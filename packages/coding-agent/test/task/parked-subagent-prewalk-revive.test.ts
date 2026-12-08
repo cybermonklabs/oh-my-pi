@@ -138,7 +138,9 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 		),
 	);
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	const catalogAll = modelRegistry.getAll.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [exact, switched, ...catalogAvailable(kind)]);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [exact, switched, ...catalogAll()]);
 	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockResolvedValue(undefined);
 	// Both models are operator-approved, so only the revive's model choice can move the worker.
 	const settings = quietWorkerSettings({

@@ -39,10 +39,11 @@ import type { SessionStorage } from "../session/session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
-import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
+import { persistedAgentDefinition, persistedAgentName, tighterLimit } from "./persisted-revive";
 import { readStepProgress } from "./steps";
 import { formatTaskResultSummary } from "./result-summary";
 import { cfgTaskMaxRuntimeMs } from "./settings";
+import { readSpawnSpec } from "./spawn-spec";
 
 const SUBAGENT_REACTIVATION_CUSTOM_TYPE = "subagent_reactivation";
 
@@ -185,6 +186,8 @@ async function startRevival(
 	const agentName = persistedAgentName(ref.displayName, init);
 	const steps = readStepProgress(revival.entries);
 	const continuing = continuingOf(id, revivals);
+	// Restore the spawn's wake contract without relaxing the restoring process's runtime limit.
+	const wake = readSpawnSpec(init).wake;
 	// Persist ownership before launching a revival: its transcript may remain
 	// unchanged if the process dies inside ensureLive or restoreInterruptedTurn.
 	session.sessionManager.appendCustomEntry(SUBAGENT_REACTIVATION_CUSTOM_TYPE, id);
@@ -195,9 +198,12 @@ async function startRevival(
 		async ({ signal }) => {
 			const result = await runSubagentFollowUpTurn({
 				id,
-				agent: persistedAgentDefinition(ref.displayName, init),
+				agent: wake?.agent ?? persistedAgentDefinition(ref.displayName, init),
 				message: init.task,
 				restore: true,
+				index: wake?.index,
+				description: wake?.description,
+				parentToolCallId: wake?.parentToolCallId,
 				continuing,
 				steps,
 				workPoolYieldItems: init.workPoolYieldItems,
@@ -208,7 +214,7 @@ async function startRevival(
 				subagentEventBus: options.subagentEventBus,
 				artifactsDir: path.dirname(sessionFile),
 				storeMaskCwd: session.settings.getCwd(),
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+				maxRuntimeMs: tighterLimit(wake?.maxRuntimeMs, cfgTaskMaxRuntimeMs.get(session.settings)),
 				...softRequestBudgetFor(agentName, session.settings),
 			});
 			const text = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });

@@ -154,6 +154,19 @@ describe("AgentSession plan-mode convergence", () => {
 		expect(result.details).toMatchObject({ planFilePath: "local://handlerless-plan.md", planExists: true });
 	});
 
+	it("T2b: an idle IRC message folded into plan context retains its sent timestamp", async () => {
+		const { session } = createPlanSession([]);
+		const msg = { id: "m1", from: "peer", to: "me", body: "ping", ts: Date.now() - 1_000 };
+		expect(await session.deliverIrcMessage(msg)).toBe("injected");
+		const held = session.agent.state.messages.find(
+			message => message.role === "custom" && message.customType === "irc:incoming",
+		);
+		const reread = session.sessionManager
+			.buildSessionContext()
+			.messages.find(message => message.role === "custom" && message.customType === "irc:incoming");
+		expect({ held: held?.timestamp, reread: reread?.timestamp }).toEqual({ held: msg.ts, reread: msg.ts });
+	});
+
 	it("T4: plan rules stop reaching the model once plan mode exits, live and on restore", async () => {
 		const { session, mock } = createPlanSession([call("ask")]);
 		const requestText = (mockCall: MockCall | undefined) => JSON.stringify(mockCall?.context.messages);

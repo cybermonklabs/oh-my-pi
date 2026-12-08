@@ -62,6 +62,7 @@ import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings"
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
 import { cfgToolsMaxTimeout } from "./settings";
+import { renderInputsSnapshot, sameRenderInputs } from "./render-inputs";
 
 /** Language tokens the eval tool accepts, in stable display order. */
 type EvalLanguageToken = "py" | "js";
@@ -251,7 +252,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	}
 
 	get description(): string {
-		return getEvalToolDescription(this.#descriptionOptions());
+		const options = this.#descriptionOptions();
+		// Compared with a copy of the options the description was rendered from, so a prelude or tool name list the
+		// embedder changes in place still renders it again.
+		if (!sameRenderInputs(this.#descriptionInputs, options)) {
+			this.#description = getEvalToolDescription(options);
+			this.#descriptionInputs = renderInputsSnapshot(options);
+		}
+		return this.#description;
 	}
 
 	/** `help://eval/<topic>` docs follow the live prelude set, so a newly announced prelude is readable at once. */
@@ -273,6 +281,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		);
 		const perCallModel = perCallModelEnabled(session.settings, "eval");
 		const perCallModelAdvertisement =
+			session.advertisedPerCallModels?.() ??
 			session.advertisedPerCallModel?.() ??
 			(perCallModel
 				? getPerCallModelAdvertisement(session.settings, session.getActiveModel?.(), session.modelRegistry)
@@ -304,8 +313,14 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		},
 	];
 	get examples(): readonly ToolExample<typeof evalSchema.infer>[] {
-		const langs = new Set(this.#enabledLanguages());
-		return EvalTool.#examples.filter(ex => "call" in ex && langs.has(ex.call.language));
+		const langs = this.#enabledLanguages();
+		const key = langs.join(",");
+		if (this.#examplesKey !== key) {
+			const enabled = new Set(langs);
+			this.#cachedExamples = EvalTool.#examples.filter(ex => "call" in ex && enabled.has(ex.call.language));
+			this.#examplesKey = key;
+		}
+		return this.#cachedExamples;
 	}
 
 	/** Session-scoped schema advertising only the enabled runtimes and the configured timeout ceiling. */
@@ -328,6 +343,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	readonly #proxyExecutor?: EvalProxyExecutor;
 	#paramsKey?: string;
 	#cachedParams?: typeof evalSchema;
+	#descriptionInputs?: EvalToolDescriptionOptions;
+	#description = "";
+	// The examples by the enabled languages they were filtered for: one array per list, so the tool's per-tool key
+	// (and with it the declared-tools memo) stays the same while the list does.
+	#examplesKey?: string;
+	#cachedExamples: readonly ToolExample<typeof evalSchema.infer>[] = [];
 	readonly #environmentModes: Partial<Record<EvalLanguage, "managed" | "project">> = {};
 
 	/**

@@ -80,7 +80,7 @@ export interface TaskItem {
 	name?: string;
 	/** Agent type to run this item (e.g. "scout"). Defaults to the spawn policy's default agent. */
 	agent?: string;
-	/** One exact per-call model, gated by `task.perCallModel`. */
+	/** One approval-gated per-call model. */
 	model?: string;
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;

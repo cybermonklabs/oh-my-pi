@@ -34,7 +34,8 @@ import {
 	buildTransformedCodexRequestBody,
 	type OpenAICodexCompactionBody,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {

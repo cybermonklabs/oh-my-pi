@@ -58,6 +58,7 @@ describe("ACP task descendants' extension agents API", () => {
 			const extensionPath = workspace.join("agents-extension.ts");
 			const extension: PreparedExtension = {
 				path: extensionPath,
+				scope: "inline",
 				resolvedPath: extensionPath,
 				error: null,
 				factory: api => {

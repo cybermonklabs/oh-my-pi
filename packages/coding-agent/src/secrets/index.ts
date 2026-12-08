@@ -161,23 +161,36 @@ export { secretEntriesNeedPlaceholderKey, secretEntryNeedsPlaceholderKey } from 
 export * from "./store";
 
 /**
- * Load secrets from project-local and global secrets.yml files.
- * Project-local entries override global entries with matching content.
+ * Load secrets from project-local and global secrets.yml files: the project file of `cwd`, and that of each
+ * of `extraProjectDirs` (each directory read once). Project-local entries override global entries with
+ * matching content, and the entries of `cwd`'s project those of the other projects.
  */
-export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
-	const projectPath = projectSecretsFilePath(cwd);
-	const globalPath = globalSecretsFilePath(agentDir);
-
-	const globalEntries = await loadSecretsFile(globalPath);
-	const projectEntries = await loadSecretsFile(projectPath);
+export async function loadSecrets(
+	cwd: string,
+	agentDir: string,
+	extraProjectDirs: readonly string[] = [],
+): Promise<SecretEntry[]> {
+	const globalEntries = await loadSecretsFile(globalSecretsFilePath(agentDir));
+	// `cwd`'s project first, whole; each other project adds only the contents no project before it holds.
+	const projectEntries: SecretEntry[] = [];
+	const projectContents = new Set<string>();
+	const read = new Set<string>();
+	for (const dir of [cwd, ...extraProjectDirs]) {
+		const resolved = path.resolve(dir);
+		if (read.has(resolved)) continue;
+		read.add(resolved);
+		const entries = await loadSecretsFile(projectSecretsFilePath(resolved));
+		for (const entry of entries) {
+			if (!projectContents.has(entry.content)) projectEntries.push(entry);
+		}
+		for (const entry of entries) projectContents.add(entry.content);
+	}
 
 	if (globalEntries.length === 0) return projectEntries;
 	if (projectEntries.length === 0) return globalEntries;
 
 	// Merge: project overrides global by content match
-	const projectContents = new Set(projectEntries.map(e => e.content));
-	const merged = [...globalEntries.filter(e => !projectContents.has(e.content)), ...projectEntries];
-	return merged;
+	return [...globalEntries.filter(e => !projectContents.has(e.content)), ...projectEntries];
 }
 
 /** Collect environment variable values that look like secrets. */
@@ -222,12 +235,12 @@ export interface BuildSecretObfuscatorOptions {
 	includeScanner: boolean;
 	/** Only secrets the user has introduced in this session. */
 	namedSecrets?: readonly NamedSecretEntry[];
+	extraProjectDirs?: readonly string[];
 }
 
 /**
- * Build a session's obfuscator without loading any other named secrets. Explicit
- * entries that need stable tokens force key creation; built-in patterns resolve
- * the key lazily.
+ * Build a session's obfuscator without loading unauthorized named secrets. Explicit
+ * entries needing stable tokens force key creation; built-in patterns resolve it lazily.
  */
 export async function buildSecretObfuscator({
 	cwd,
@@ -235,9 +248,11 @@ export async function buildSecretObfuscator({
 	keyDir,
 	includeScanner,
 	namedSecrets,
+	extraProjectDirs,
 }: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
 	const entries = includeScanner ? collectEnvSecrets() : [];
-	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir)));
+	if (includeScanner)
+		entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir, extraProjectDirs)));
 	const placeholderKey =
 		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
 			? await getSecretPlaceholderKey(keyDir)

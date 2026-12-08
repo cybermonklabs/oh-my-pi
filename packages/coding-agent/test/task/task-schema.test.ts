@@ -134,6 +134,23 @@ describe("task spawn validation", () => {
 		return result.content.find(part => part.type === "text")?.text ?? "";
 	}
 
+	it("does not advertise the retired consultant or silently dispatch it as an ordinary task", async () => {
+		const agents = loadBundledAgents();
+		expect(agents.some(agent => agent.name === "seance")).toBe(false);
+		mockDiscovery(agents);
+		const tool = await TaskTool.create(createSession());
+		expect(JSON.stringify(tool.parameters.toJsonSchema())).not.toContain("sourceSession");
+		expect(tool.description).not.toContain("Historical consults:");
+		const result = await tool.execute("retired-consult", {
+			agent: "seance",
+			task: "Consult an earlier conversation.",
+			solutionSpace: "historical evidence",
+		});
+		expect(result.isError).toBe(true);
+		const text = result.content.find(part => part.type === "text")?.text ?? "";
+		expect(text).toContain('Unknown agent "seance"');
+	});
+
 	it("defaults a missing agent to `task`", async () => {
 		// With no `agent`, execute() normalizes to the `task` default, so the
 		// failure is unknown-agent (none discovered), not missing-agent.
@@ -168,10 +185,11 @@ describe("task spawn validation", () => {
 			solutionSpace: "focused inspection",
 			model: "anthropic/claude-sonnet-4-5",
 		};
-		expect(schema(params) instanceof type.errors).toBe(false);
+		const parsed = schema(params);
+		if (parsed instanceof type.errors) throw new Error(parsed.summary);
 		const scout = loadBundledAgents().find(agent => agent.name === "scout");
 		if (!scout) throw new Error("Expected the bundled scout agent");
-		expect(await executeText(params, [scout])).toContain("task.perCallModel: off");
+		expect(await executeText(parsed, [scout])).toContain("task.perCallModel: off");
 	});
 
 	it("advertises approved selectors only while task.perCallModel is on", async () => {

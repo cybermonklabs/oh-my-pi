@@ -20,7 +20,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionPathEntry, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -60,9 +60,9 @@ const sol = () => bundledModel("openai-codex", "gpt-5.6-sol");
 const sonnet = () => bundledModel("anthropic", "claude-sonnet-4-5");
 
 function preloaded(extensionPath: string, toolPath: string) {
-	const preloadedExtensionPaths = [extensionPath];
+	const preloadedExtensionPaths: ExtensionPathEntry[] = [{ path: extensionPath, scope: "project" }];
 	const preloadedPreparedExtensions: PreparedExtension[] = [
-		{ path: extensionPath, resolvedPath: extensionPath, factory: () => {}, error: null },
+		{ path: extensionPath, scope: "project", resolvedPath: extensionPath, factory: () => {}, error: null },
 	];
 	const preloadedCustomToolPaths: ToolPathWithSource[] = [
 		{ path: toolPath, source: { provider: "config", providerName: "Config", level: "project" } },
@@ -124,7 +124,12 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 			if (peers === undefined) continue;
 			const prompt = forwarded?.systemPrompt;
 			const resolved = typeof prompt === "function" ? prompt(["default"]) : prompt;
-			const text = Array.isArray(resolved) ? resolved.join("\n") : (resolved ?? "");
+			const text =
+				typeof resolved === "string"
+					? resolved
+					: Array.isArray(resolved)
+						? resolved.join("\n")
+						: (resolved?.systemPrompt.join("\n") ?? "");
 			expect(text.includes("# Peers")).toBe(peers);
 		}
 	});

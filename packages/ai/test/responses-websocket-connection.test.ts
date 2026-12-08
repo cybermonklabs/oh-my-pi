@@ -316,6 +316,7 @@ describe("a Responses WebSocket frame behind a dispatch hold", () => {
 	])("%s", async (_name, refused) => {
 		const exchange = create();
 		let held = false;
+		let observed = 0;
 		const removeGuard = addModelCallGuard({
 			refuse: candidate => (held && candidate.id === exchange.model.id ? "held: cyber_policy" : undefined),
 		});
@@ -324,6 +325,7 @@ describe("a Responses WebSocket frame behind a dispatch hold", () => {
 			// Another call of the session tree meets a refusal while this frame waits.
 			if (refused) held = true;
 		};
+		hold.onDispatch = () => observed++;
 		try {
 			const socket = connection();
 			await socket.connect();
@@ -332,10 +334,12 @@ describe("a Responses WebSocket frame behind a dispatch hold", () => {
 				await expect(reader.next()).rejects.toBeInstanceOf(ModelCallRefusedError);
 				expect(sent).toHaveLength(0);
 				expect(socket.hasActiveRequest()).toBe(false);
+				expect(observed).toBe(0);
 			} else {
 				const result: Record<string, unknown>[] = [];
 				for await (const frame of reader) result.push(frame);
 				expect(sent).toEqual([{ type: "response.create" }]);
+				expect(observed).toBe(1);
 			}
 		} finally {
 			removeGuard();

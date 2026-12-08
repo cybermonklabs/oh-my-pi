@@ -115,4 +115,52 @@ describe("session store masking of signed thinking on replay", () => {
 		expect(sent.content.some(block => block.type === "text" && block.text.includes(thought(ENV_MARKER)))).toBe(true);
 		expect(JSON.stringify(request).includes(ENV_VALUE)).toBe(false);
 	});
+	it.each([false, true])("keeps prompt metadata paired after masking (prompt changed: %s)", async changesPrompt => {
+		spyOn(storeMask, "processSessionStoreMasker").mockReturnValue(
+			new storeMask.SessionStoreMasker({ env: () => ({ SERVICE_API_KEY: ENV_VALUE }), agentDir: tmp.join("agent") }),
+		);
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(cwd, tmp.join("sessions"), storage);
+		manager.setStoreMasking({ enabled: () => true, agentDir: tmp.join("agent") });
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		const prompt = changesPrompt ? `rules: ${ENV_VALUE}` : "public rules";
+		try {
+			manager.appendSessionInit({
+				systemPrompt: [prompt],
+				systemPromptRequestSwitches: { pruneToolDescriptions: false, intentTracing: false },
+				systemPromptSources: [
+					{
+						id: "rules",
+						kind: "instruction-files",
+						label: "rules",
+						path: `/${ENV_VALUE}/rules.md`,
+						block: 0,
+						start: 0,
+						end: prompt.length,
+					},
+				],
+				task: "continue",
+				tools: ["read"],
+			});
+			manager.appendMessage({ role: "user", content: "continue", timestamp: NOW });
+			await manager.flush();
+			await storage.drain();
+		} finally {
+			await manager.close();
+		}
+		const peek = await SessionManager.peekSessionInit(file, storage);
+		expect(peek?.init?.systemPrompt).toEqual([changesPrompt ? `rules: ${ENV_MARKER}` : prompt]);
+		expect(peek?.init?.systemPromptRequestSwitches).toEqual({ pruneToolDescriptions: false, intentTracing: false });
+		if (changesPrompt) {
+			expect(peek?.init?.systemPromptSources).toBeUndefined();
+		} else {
+			expect(peek?.init?.systemPromptSources?.[0]).toMatchObject({
+				kind: "instruction-files",
+				path: `/${ENV_MARKER}/rules.md`,
+				start: 0,
+				end: prompt.length,
+			});
+		}
+	});
 });

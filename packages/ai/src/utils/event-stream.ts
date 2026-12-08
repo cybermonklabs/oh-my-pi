@@ -217,11 +217,12 @@ export class EventStream<T, R = T> implements AsyncIterable<T> {
 
 export class AssistantMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
 	/** When each open thinking block's `thinking_start` passed (`performance.now()`), by content index. */
-	readonly #thinkingSince = new Map<number, number>();
+	readonly #thinkingSince: Map<number, number> | undefined;
 	/** Each ended thinking block's duration (ms), by content index, for the final message. */
-	readonly #thinkingTook = new Map<number, number>();
+	readonly #thinkingTook: Map<number, number> | undefined;
 
-	constructor() {
+	/** Disable local timing when a proxy's server owns the final thinking metadata. */
+	constructor(trackThinking = true) {
 		super(
 			event => event.type === "done" || event.type === "error",
 			event => {
@@ -233,6 +234,10 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 				throw new AIError.ProviderResponseError("Unexpected event type for final result", { kind: "envelope" });
 			},
 		);
+		if (trackThinking) {
+			this.#thinkingSince = new Map();
+			this.#thinkingTook = new Map();
+		}
 	}
 
 	override push(event: AssistantMessageEvent): void {
@@ -261,21 +266,26 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 	#timeThinking(event: AssistantMessageEvent): void {
 		switch (event.type) {
 			case "thinking_start":
-				this.#thinkingSince.set(event.contentIndex, performance.now());
+				this.#thinkingSince?.set(event.contentIndex, performance.now());
 				return;
 			case "thinking_end": {
-				const since = this.#thinkingSince.get(event.contentIndex);
+				const starts = this.#thinkingSince;
+				const durations = this.#thinkingTook;
+				if (!starts || !durations) return;
+				const since = starts.get(event.contentIndex);
 				if (since === undefined) return;
-				this.#thinkingSince.delete(event.contentIndex);
+				starts.delete(event.contentIndex);
 				const took = Math.round(performance.now() - since);
-				this.#thinkingTook.set(event.contentIndex, took);
+				durations.set(event.contentIndex, took);
 				stampThinking(event.partial, event.contentIndex, took);
 				return;
 			}
 			case "done":
 			case "error": {
+				const durations = this.#thinkingTook;
+				if (!durations) return;
 				const message = event.type === "done" ? event.message : event.error;
-				for (const [index, took] of this.#thinkingTook) stampThinking(message, index, took);
+				for (const [index, took] of durations) stampThinking(message, index, took);
 				return;
 			}
 		}

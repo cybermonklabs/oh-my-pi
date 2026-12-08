@@ -14,8 +14,10 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { persistedSpawnSpec, spawnSpecFromSpawn } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -44,6 +46,7 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * `user-prompt` first has the operator prompt it and get a `yield` in that pause.
  * The job is an eval cell, which holds the run; `backgroundKind: "bash"` starts a bash
  * job, which passes to the parent (`task.pendingJobs: handoff`) instead.
+ * `settings` go over the restoring process's settings.
  */
 async function restoreInterruptedChild(
 	options: {
@@ -51,6 +54,8 @@ async function restoreInterruptedChild(
 		yields?: boolean;
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
+		settings?: Readonly<Record<string, unknown>>;
+		wakeLimit?: number;
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
@@ -83,6 +88,45 @@ async function restoreInterruptedChild(
 		tools: options.yields ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
+		...(options.wakeLimit === undefined
+			? {}
+			: {
+					spawnSpec: persistedSpawnSpec(
+						spawnSpecFromSpawn({
+							options: { cwd, toolNames: ["read"], requireYieldTool: false, enableLsp: false, enableMCP: false },
+							prompt: {
+								id: AGENT_ID,
+								agentSystemPrompt: "test",
+								context: "",
+								planReference: "",
+								planReferencePath: "",
+								worktree: "",
+								cwd,
+								structured: false,
+								outputSchema: undefined,
+								outputSchemaOverridesAgent: false,
+								ircEnabled: false,
+							},
+							wake: {
+								id: AGENT_ID,
+								agent: { name: "task", description: "restored task", systemPrompt: "test", source: "bundled" },
+								index: 7,
+								description: "saved wake",
+								parentToolCallId: "call_spawn",
+								maxRuntimeMs: options.wakeLimit,
+								storeMaskCwd: cwd,
+							},
+							model: `mock/${SPAWN_MODEL}`,
+							prewalk: undefined,
+							perCallModel: false,
+							keepTodo: false,
+							settings: { layers: { global: {}, overrides: {}, derived: true }, rootThresholds: undefined },
+							mountedToolNames: [],
+							customTools: [],
+							liveInputs: [],
+						}),
+					),
+				}),
 	});
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
@@ -169,6 +213,7 @@ async function restoreInterruptedChild(
 		"todo.enabled": false,
 		modelRoles: { default: `mock/${SPAWN_MODEL}` },
 		defaultThinkingLevel: Effort.Medium,
+		...options.settings,
 	});
 	const session = {
 		sessionManager: active,
@@ -269,6 +314,47 @@ it.each(["async-result", "user-prompt"] as const)(
 
 		expect(deliveredIds).toEqual([AGENT_ID]);
 		expect(workspace.manager.getAllJobs().map(job => job.id)).not.toContain(`${AGENT_ID}-2`);
+	},
+	20_000,
+);
+it("omp --restore of a subagent whose record has no spawn spec runs its turn on the record's agent and the live wake limit", async () => {
+	const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn");
+	const { delivered } = await restoreInterruptedChild({ settings: { "task.maxRuntimeMs": 60_000 } });
+
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+	expect(followUp).toHaveBeenCalledTimes(1);
+	const [turn] = followUp.mock.calls[0] ?? [];
+	// The record's own agent name and prompt, with the runtime-neutral source and no spawn's description,
+	// index or spawning tool call; the live wake limit.
+	expect(turn?.agent).toEqual({ name: AGENT_ID, description: "", systemPrompt: "test", source: "user" });
+	expect(turn?.description).toBeUndefined();
+	expect(turn?.index ?? 0).toBe(0);
+	expect(turn?.parentToolCallId).toBeUndefined();
+	expect(turn?.maxRuntimeMs).toBe(60_000);
+}, 20_000);
+
+it.each([
+	{ stored: 30_000, live: 60_000, expected: 30_000 },
+	{ stored: 60_000, live: 30_000, expected: 30_000 },
+	{ stored: 30_000, live: 0, expected: 30_000 },
+])(
+	"restores the saved wake metadata and keeps the tighter runtime limit ($stored/$live)",
+	async ({ stored, live, expected }) => {
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn");
+		const { delivered } = await restoreInterruptedChild({
+			wakeLimit: stored,
+			settings: { "task.maxRuntimeMs": live },
+		});
+		expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+		expect(followUp).toHaveBeenCalledTimes(1);
+		const [turn] = followUp.mock.calls[0] ?? [];
+		expect(turn).toMatchObject({
+			agent: { name: "task", description: "restored task", systemPrompt: "test", source: "bundled" },
+			index: 7,
+			description: "saved wake",
+			parentToolCallId: "call_spawn",
+			maxRuntimeMs: expected,
+		});
 	},
 	20_000,
 );

@@ -157,4 +157,12 @@ describe("a session's task tool after another session in its directory discovere
 		},
 		60_000,
 	);
+
+	it("uses a callback's empty explicit roots rather than a previous session's roots", async () => {
+		if (!first) throw new Error("The first session was not built");
+		expect(await view(first, false)).toEqual({ offers: true, callback: false });
+		const firstRoots = first.effectiveExtensionRoots;
+		const second = await build({ extensionRoots: () => ({ ...firstRoots, explicit: [] }) });
+		expect(await view(second, true)).toEqual({ offers: false, callback: false, spawn: "unknown agent" });
+	}, 60_000);
 });

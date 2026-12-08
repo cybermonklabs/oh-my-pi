@@ -34,6 +34,29 @@ All providers emit the same shape (`AssistantMessageEvent` in `packages/ai/src/t
   result rejects `result()` rather than leaving it pending
 - events are delivered to consumers immediately, in push order (no batching or merging)
 
+## Dispatch holds and actual-send observation
+
+`StreamOptions.beforeDispatch` can carry `DispatchHold.onDispatch`. The transport
+calls this observer after its synchronous inference-send operation returns. An
+HTTP operation is the underlying `fetch` call; socket operations are a Responses
+`response.create` or `response.steer`, a GitLab Workflow request frame, or a
+Cursor HTTP/2 request. This reports local submission, not network delivery or a
+successful provider response. An asynchronous HTTP rejection does not undo the
+notification; a synchronous send exception produces no notification.
+
+The observer does not run for a wait-only `dispatchWhenOpen` call, provider
+preparation, a socket handshake, or setup/credential/cleanup traffic. A composed
+hold preserves the observer, but neither its hold function nor its `isClosed`
+probe calls it. Observer exceptions are logged without replacing the transport's
+result. Custom transports can provide the observer at their actual-send boundary too.
+
+The agent loop uses the first actual-send notification of a main request to record its per-call
+context messages. Legacy custom `streamFn` and `streamSimple` providers need no new mandatory observer:
+inference response headers (not a WebSocket handshake), nonempty response content, or successful
+completion also settle that request's record once. Response evidence never invokes the physical-send
+observer. A start marker, empty delta, local preparation failure, or a hold that answers before
+cancellation or re-pause must not make an unsent message count as previously sent history.
+
 ## Delta throttling behavior
 
 `AssistantMessageEventStream` does not throttle or merge delta events — every provider event is delivered as pushed. Tool-call argument parsing uses `parseStreamingJsonThrottled()` (`packages/utils/src/json-parse.ts`): the first nonempty buffer is parsed, then reparsing requires growth of `max(STREAMING_JSON_PARSE_MIN_GROWTH, buffer.length >> 5)`, with a default floor of 256 string code units. The geometric gate avoids fixed-cadence full-buffer reparsing for large arguments. The final parse at the tool-call boundary is unconditional and authoritative.

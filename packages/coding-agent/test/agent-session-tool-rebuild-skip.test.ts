@@ -931,14 +931,19 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(systemPrompts.at(-1)?.join("\n")).not.toContain("find");
 	});
 
-	it.each([false, true])(
-		"delivers a pending mount despite a maintenance rebuild (before_agent_start override: %p)",
-		async override => {
+	it.each([
+		{ override: false, prefixBound: false },
+		{ override: true, prefixBound: false },
+		{ override: false, prefixBound: true },
+	])(
+		"delivers a pending mount despite maintenance (override: $override, bound prefix: $prefixBound)",
+		async ({ override, prefixBound }) => {
 			const replacementPrompt = ["extension replacement"];
 			const { session, contexts, systemPrompts } = newSession({
 				toolCommands: true,
 				responses: 2,
 				exposeToolCommandCatalog: true,
+				prefixBound,
 				beforeAgentStartSystemPrompt: override ? replacementPrompt : undefined,
 			});
 			await session.refreshMCPTools([SEARCH]);

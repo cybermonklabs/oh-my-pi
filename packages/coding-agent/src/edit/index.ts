@@ -531,6 +531,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
 	readonly #sessions = new Map<string, OpenEditSession>();
+	#description: { mode: EditMode; variant: Model["editPromptVariant"] | undefined; value: string } | undefined;
+	#customFormat: { mode: EditMode; value: { syntax: "lark"; definition: string } | undefined } | undefined;
 
 	constructor(
 		private readonly session: ToolSession,
@@ -563,7 +565,14 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	get description(): string {
 		if (this.#magic) return prompt.render(magicEditDescription);
-		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
+		const mode = this.mode;
+		const model = this.session.getActiveModel?.();
+		const variant = model?.editPromptVariant;
+		const cached = this.#description;
+		if (cached && Object.is(cached.mode, mode) && Object.is(cached.variant, variant)) return cached.value;
+		const value = resolveEditToolDescription(mode, model);
+		this.#description = { mode, variant, value };
+		return value;
 	}
 
 	get parameters(): TInput {
@@ -590,8 +599,12 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 
 	get customFormat(): { syntax: "lark"; definition: string } | undefined {
 		if (this.#magic) return MAGIC_EDIT_GRAMMAR;
-		const definition = editGrammar(this.mode);
-		return definition === null ? undefined : { syntax: "lark", definition };
+		const mode = this.mode;
+		const cached = this.#customFormat;
+		if (cached && Object.is(cached.mode, mode)) return cached.value;
+		const definition = editGrammar(mode);
+		this.#customFormat = { mode, value: definition === null ? undefined : { syntax: "lark", definition } };
+		return this.#customFormat.value;
 	}
 
 	get customWireName(): string | undefined {

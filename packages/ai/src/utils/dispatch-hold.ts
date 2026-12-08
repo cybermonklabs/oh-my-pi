@@ -1,3 +1,4 @@
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import * as AIError from "../error";
 import type { DispatchHold } from "../types";
 import { raceWithSignal } from "./abort";
@@ -31,6 +32,40 @@ import { raceWithSignal } from "./abort";
  */
 export async function holdBeforeDispatch(hold: DispatchHold | undefined, signal?: AbortSignal | null): Promise<void> {
 	if (hold) await dispatchWhenOpen(hold, signal, () => {});
+}
+
+/**
+ * Report a successful invocation of the inference-send primitive. Call only after that operation, never from a hold or probe.
+ * This observes local submission, not network acknowledgement. Observer errors cannot change a request already submitted.
+ */
+export function notifyRequestDispatched(hold: DispatchHold | readonly DispatchHold[] | undefined): void {
+	if (!hold) return;
+	if (typeof hold === "function") {
+		notifyDispatchObserver(hold.onDispatch);
+		return;
+	}
+	const count = hold.length;
+	for (let index = 0; index < count; index++) {
+		const observer = hold[index]!.onDispatch;
+		if (!observer) continue;
+		let duplicate = false;
+		for (let prior = 0; prior < index; prior++) {
+			if (hold[prior]!.onDispatch === observer) {
+				duplicate = true;
+				break;
+			}
+		}
+		if (!duplicate) notifyDispatchObserver(observer);
+	}
+}
+
+function notifyDispatchObserver(observer: (() => void) | undefined): void {
+	if (!observer) return;
+	try {
+		observer();
+	} catch (error) {
+		logger.warn("Dispatch observer failed", { error: error instanceof Error ? error.message : String(error) });
+	}
 }
 
 /**

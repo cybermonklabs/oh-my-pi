@@ -66,6 +66,13 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 		...createSessionDefaults(),
 		state: { messages: [] },
 		agent: { state: { systemPrompt: ["test"] } },
+		get baseSystemPromptState() {
+			return {
+				systemPrompt: fake.session.agent.state.systemPrompt,
+				pruneToolDescriptions: false,
+				intentTracing: false,
+			};
+		},
 		model: undefined,
 		extensionRunner: undefined,
 		sessionManager: { appendSessionInit: () => {} },
@@ -169,8 +176,11 @@ export function fakeModelRegistry(
 	return {
 		authStorage: {},
 		refresh: async () => {},
+		refreshInBackground: () => {},
 		awaitBackgroundRefresh: async () => {},
 		getAvailable: () => available,
+		getAll: () => available,
+		find: (provider: string, id: string) => available.find(model => model.provider === provider && model.id === id),
 		getApiKey,
 		hasConfiguredAuth: () => true,
 	} as unknown as ModelRegistry;

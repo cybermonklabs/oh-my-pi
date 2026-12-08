@@ -182,6 +182,97 @@ describe("settings registry", () => {
 		expect(restored.grantAuthority().getModelRole("review")).toBe(derived ? undefined : "mock/target");
 	});
 
+	it("checks each restored overlay setting as overlay() checks its overrides", () => {
+		const parent = Settings.isolated();
+		const layers = { global: {}, overrides: {}, derived: true };
+		expect(() => parent.restoreOverlay({ ...layers, overrides: { nope: { nope: 1 } } })).toThrow(
+			'Unknown setting "nope.nope"',
+		);
+		expect(() => parent.restoreOverlay({ ...layers, global: { temperature: "hot" } })).toThrow(
+			"Invalid value for temperature",
+		);
+		expect(cfgTemperature.get(parent.restoreOverlay({ ...layers, overrides: { temperature: 0.2 } }))).toBe(0.2);
+	});
+
+	it("keeps only the given settings of stored overlay layers and reports a value of any other", () => {
+		const kept = Settings.isolated().keptOverlayLayers(
+			{
+				global: { advisor: { enabled: false } },
+				overrides: { compaction: { thresholdPercent: 80, midTurnEnabled: true }, temperature: 0.2 },
+				derived: true,
+			},
+			["compaction.thresholdPercent", "advisor.enabled"],
+		);
+		expect(kept).toEqual({
+			layers: {
+				global: { advisor: { enabled: false } },
+				overrides: { compaction: { thresholdPercent: 80 } },
+				derived: true,
+			},
+			dropped: true,
+		});
+	});
+
+	it("reports no dropped value where every stored value is one of the given settings", () => {
+		const layers = { global: {}, overrides: { compaction: { thresholdPercent: 80 } }, derived: false };
+		expect(Settings.isolated().keptOverlayLayers(layers, ["compaction.thresholdPercent"])).toEqual({
+			layers,
+			dropped: false,
+		});
+	});
+
+	it("refuses stored layers holding a value its setting rejects, even of a setting it would not keep", () => {
+		const layers = { global: {}, overrides: { temperature: "hot" }, derived: true };
+		expect(() => Settings.isolated().keptOverlayLayers(layers, ["compaction.thresholdPercent"])).toThrow(
+			"Invalid value for temperature",
+		);
+	});
+
+	it("preserves a derived view's host authority when cloning for cwd", async () => {
+		const operator = Settings.isolated();
+		const host = operator.overlay({ modelRoles: { review: "mock/target" } });
+		const child = host.overlay({ modelRoles: { advisor: "mock/other" } }, { derived: true });
+		const clone = await child.cloneForCwd(host.getCwd());
+		expect(clone.grantAuthority().getModelRole("review")).toBe("mock/target");
+		expect(clone.grantAuthority().getModelRole("advisor")).toBeUndefined();
+		const hostClone = await host.cloneForCwd(host.getCwd());
+		expect(hostClone.grantAuthority().getModelRole("review")).toBe("mock/target");
+	});
+
+	it("delivers every synchronous parent write to an overlay", async () => {
+		const parent = Settings.isolated();
+		const child = parent.overlay();
+		const grandchild = child.overlay();
+		const seen: string[] = [];
+		cfgTemperature.listen(child, value => {
+			seen.push(`temperature=${value}`);
+		});
+		cfgTopP.listen(child, value => {
+			seen.push(`topP=${value}`);
+		});
+
+		cfgTopP.listen(grandchild, value => {
+			seen.push(`grandchild topP=${value}`);
+		});
+		cfgSteeringMode.listen(grandchild, value => {
+			seen.push(`grandchild steeringMode=${value}`);
+		});
+
+		cfgTemperature.override(parent, 0.7);
+		cfgTopP.override(parent, 0.33);
+		cfgSteeringMode.override(parent, "all");
+		expect(cfgTopP.get(child)).toBe(0.33);
+		expect(cfgSteeringMode.get(child)).toBe("all");
+		expect(cfgSteeringMode.get(grandchild)).toBe("all");
+		await tick();
+		expect(seen.sort()).toEqual([
+			"grandchild steeringMode=all",
+			"grandchild topP=0.33",
+			"temperature=0.7",
+			"topP=0.33",
+		]);
+	});
+
 	it("treats a reordered record as a change, since record order carries precedence", async () => {
 		const settings = Settings.isolated({ "edit.modelVariants": { claude: "patch", sonnet: "replace" } });
 		const seen: string[][] = [];

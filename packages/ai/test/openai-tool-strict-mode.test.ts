@@ -1,7 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { restoreOpenAICompletionsStrictToolsFallback } from "@oh-my-pi/pi-ai/providers/openai-completions-state";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { restoreOpenAIResponsesStrictToolsFallback } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { providerFallbacks } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
 import type {
 	Context,
 	FetchImpl,
@@ -14,6 +17,7 @@ import type {
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type Body, bodyFetch, capturePayload, chatSse, jsonResponse, responsesSse } from "./helpers/tai12";
+import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 
 type Api = "openai-completions" | "openai-responses";
 
@@ -322,4 +326,41 @@ describe("OpenAI tool strict mode", () => {
 		}
 		expect(bodies.map(body => strictFlags(api, body))).toEqual(expectedFlags);
 	});
+	it.each(["openai-completions", "openai-responses"] as const)(
+		"restores a recorded %s strict-tools fallback after an endpoint gains a trailing slash",
+		async api => {
+			const spec = { ...toModelSpec(openRouterDeepseek), api } as ModelSpec<typeof api>;
+			const model = buildModel(spec);
+			const slashed = buildModel({ ...spec, baseUrl: `${spec.baseUrl}/` });
+			const { fetch, bodies } = bodyFetch(body =>
+				strictFlags(api, body).includes(true)
+					? jsonResponse(400, { error: { message: "Provider returned error", code: 400 } })
+					: api === "openai-responses"
+						? responsesSse("Recovered")
+						: chatSse("Recovered"),
+			);
+			const before = new Map<string, ProviderSessionState>();
+			expect((await send(model, { apiKey: "test-key", providerSessionState: before, fetch })).stopReason).toBe(
+				"stop",
+			);
+			const recorded = providerFallbacks(before);
+			expect(recorded).toHaveLength(1);
+			const resumed = new Map<string, ProviderSessionState>();
+			for (const fallback of recorded) {
+				if (fallback.api === "openai-responses") {
+					restoreOpenAIResponsesStrictToolsFallback(resumed, slashed as Model<"openai-responses">, fallback);
+				} else if (fallback.api === "openai-completions") {
+					restoreOpenAICompletionsStrictToolsFallback(resumed, fallback);
+				}
+			}
+			expect((await send(slashed, { apiKey: "test-key", providerSessionState: resumed, fetch })).stopReason).toBe(
+				"stop",
+			);
+			expect(bodies.map(body => strictFlags(api, body).map(flag => flag === true))).toEqual([
+				[true],
+				[false],
+				[false],
+			]);
+		},
+	);
 });

@@ -674,8 +674,8 @@ export interface BuildSystemPromptResult {
 	/**
 	 * Names of mounted commands whose catalog section this prompt renders.
 	 * Empty/undefined when no catalog was emitted (no mounted commands, or a custom
-	 * prompt template that omits the section). Lets the session fold these commands
-	 * into its announced-mount baseline so a same-turn mount notice does not re-list
+	 * prompt template that omits the section). Lets the session count these commands
+	 * as known to a request carrying this prompt, so its mount notice does not re-list
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	toolCommandCatalogNames?: readonly string[];

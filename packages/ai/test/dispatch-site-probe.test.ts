@@ -141,6 +141,7 @@ describe("the provider-dispatch chokepoint", () => {
 
 	test("dispatches to the provider only while no probed gate reads closed", async () => {
 		let onDispatch: (() => void) | undefined;
+		let observed = 0;
 		registerCustomApi(
 			api,
 			() => {
@@ -168,12 +169,14 @@ describe("the provider-dispatch chokepoint", () => {
 		);
 
 		const { closedFirst, sentClosed } = await closeAtEachDepth((hold, onWire) => {
+			hold.onDispatch = () => observed++;
 			onDispatch = onWire;
 			return stream(model, context, { beforeDispatch: hold }).result();
 		});
 
 		expect(sentClosed).toEqual([]);
 		expect(closedFirst.length).toBeGreaterThan(0);
+		expect(observed).toBe(0);
 	});
 });
 
@@ -230,10 +233,12 @@ describe("Cursor HTTP/2", () => {
 
 	test("opens its request stream only while no probed gate reads closed", async () => {
 		let onRequest: (() => void) | undefined;
+		let observed = 0;
 		const connect = spyOn(http2, "connect").mockImplementation((() =>
 			fakeSession(() => onRequest?.())) as unknown as typeof http2.connect);
 		try {
 			const { closedFirst, sentClosed } = await closeAtEachDepth((hold, onWire) => {
+				hold.onDispatch = () => observed++;
 				const abort = new AbortController();
 				onRequest = () => {
 					onWire();
@@ -250,6 +255,7 @@ describe("Cursor HTTP/2", () => {
 
 			expect(sentClosed).toEqual([]);
 			expect(closedFirst.length).toBeGreaterThan(0);
+			expect(observed).toBe(MAX_DEPTH);
 		} finally {
 			connect.mockRestore();
 		}
@@ -332,6 +338,7 @@ describe("Cursor HTTP/2", () => {
 describe("native judge", () => {
 	test("sends an attempt only while no probed gate reads closed", async () => {
 		let onFetch: (() => void) | undefined;
+		let observed = 0;
 		const judge = new NativeJudge({
 			apiKey: "k",
 			fetch: async () => {
@@ -345,6 +352,7 @@ describe("native judge", () => {
 		});
 
 		const { closedFirst, sentClosed } = await closeAtEachDepth((hold, onWire) => {
+			hold.onDispatch = () => observed++;
 			onFetch = onWire;
 			return judge.judge(
 				{ state: "s", questions: { urgent: { type: "noul", instructions: "Urgent?" } } },
@@ -354,5 +362,6 @@ describe("native judge", () => {
 
 		expect(sentClosed).toEqual([]);
 		expect(closedFirst.length).toBeGreaterThan(0);
+		expect(observed).toBe(MAX_DEPTH);
 	});
 });

@@ -42,6 +42,8 @@ interface SessionOptions {
 	beforeRequest?: () => Promise<void>;
 	/** Prompt-cache key inherited from the session a fork was taken from. */
 	forkPromptCacheKey?: string;
+	/** Digest of the operator inputs, as the SDK passes it. */
+	operatorPromptDigest?: string;
 }
 
 function newSession(model: Model, options: SessionOptions = {}): TestSession {
@@ -51,7 +53,10 @@ function newSession(model: Model, options: SessionOptions = {}): TestSession {
 		[read.name, read],
 		[bash.name, bash],
 	]);
-	const mock = createMockModel({ responses: [{ content: ["ok"] }, { content: ["ok"] }] });
+	// Each reply comes from the session's model and writes the prompt cache, as a Claude reply does, so a resumed
+	// transcript has a cache entry to keep.
+	const reply = { content: ["ok"], usage: { cacheWrite: 100 } };
+	const mock = createMockModel({ id: model.id, provider: model.provider, responses: [reply, reply] });
 	const contexts: Message[][] = [];
 	const systemPrompts: string[][] = [];
 	const promptCacheKeys: (string | undefined)[] = [];
@@ -85,7 +90,11 @@ function newSession(model: Model, options: SessionOptions = {}): TestSession {
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+		modelRegistry: {
+			getApiKey: async () => "test-key",
+			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
+			isUsingOAuth: () => false,
+		} as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
 		providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
@@ -98,6 +107,7 @@ function newSession(model: Model, options: SessionOptions = {}): TestSession {
 		rebuildSystemPrompt: async toolNames => ({
 			systemPrompt: [await rebuilder.rebuildSystemPrompt(toolNames)],
 		}),
+		operatorPromptDigest: options.operatorPromptDigest,
 	});
 	return {
 		session,
@@ -186,13 +196,16 @@ describe("prefix-bound tool roster changes", () => {
 
 	describe("after a resume", () => {
 		/** Transcript of a process that sent its first turn with `toolNames` active. */
-		async function liveTranscript(toolNames = ["read", "bash"]): Promise<{
+		async function liveTranscript(
+			toolNames = ["read", "bash"],
+			operatorPromptDigest?: string,
+		): Promise<{
 			sessionManager: SessionManager;
 			replyEntryId: string;
 			systemPrompt: string[];
 		}> {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ sessionManager, operatorPromptDigest });
 			await roster(live, toolNames);
 			await live.session.prompt("first");
 			const reply = sessionManager
@@ -356,6 +369,34 @@ describe("prefix-bound tool roster changes", () => {
 
 			expect(resumed.systemPrompts[0]).toEqual(["tools:read"]);
 			expect(requestText(resumed, 0)).toContain("Now available: bash.");
+		});
+
+		describe("whose process builds another prompt from the same operator inputs", () => {
+			const operatorPromptDigest = "operator-inputs";
+
+			it("keeps the stored prompt through a tool that registers late", async () => {
+				const transcript = await liveTranscript(["read", "bash"], operatorPromptDigest);
+				const resumed = fixture({ sessionManager: transcript.sessionManager, operatorPromptDigest });
+				resumed.changePromptInputs();
+				await roster(resumed, ["read"]);
+				await roster(resumed, ["read", "bash"]);
+
+				await resumed.session.prompt("second");
+
+				expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
+				expect(requestText(resumed, 0)).not.toContain("Tool availability changed.");
+			});
+
+			it("sends the fresh build when a tool the stored prompt lists is gone", async () => {
+				const transcript = await liveTranscript(["read", "bash"], operatorPromptDigest);
+				const resumed = fixture({ sessionManager: transcript.sessionManager, operatorPromptDigest });
+				await roster(resumed, ["read"]);
+
+				await resumed.session.prompt("second");
+
+				expect(resumed.systemPrompts[0]).toEqual(["tools:read"]);
+				expect(requestText(resumed, 0)).not.toContain("Tool availability changed.");
+			});
 		});
 
 		/** Kept out of the test body so no strong local binding outlives the capture. */

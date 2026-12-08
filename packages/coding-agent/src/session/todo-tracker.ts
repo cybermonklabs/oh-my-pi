@@ -90,6 +90,11 @@ export interface TodoTrackerHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/**
+	 * The settings the declarations the requests send were written for: under a held settings change, the values the
+	 * bound prompt and the kept tool definitions were sent with (`AgentSession.requestSettings`).
+	 */
+	requestSettings(): Settings;
 	model(): Model | undefined;
 	agentKind(): "main" | "sub";
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
@@ -391,7 +396,7 @@ export class TodoTracker {
 		const registry = this.#host.toolRegistry();
 		return {
 			toolRefs: { task: toolWireName(registry, "task"), todo: toolWireName(registry, "todo") },
-			taskBatch: cfgTaskBatch.get(this.#host.settings),
+			taskBatch: cfgTaskBatch.get(this.#host.requestSettings()),
 		};
 	}
 

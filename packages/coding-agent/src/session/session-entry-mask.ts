@@ -110,6 +110,7 @@ type PositionName =
 	| "snapcompactView"
 	| "btwRecord"
 	| "btwTurn"
+	| "systemPromptSource"
 	| "btwImage";
 
 /**
@@ -150,6 +151,8 @@ type ListedField = "strings" | "stringArrays" | "wholeObjects";
  * and only in the shape the row declares; anywhere else the same name holds free data and is masked.
  */
 const POSITIONS: Readonly<Record<PositionName, Position>> = {
+	/** Presentation ranges: keep the source-kind discriminator, mask labels, ids and paths. */
+	systemPromptSource: { strings: ["kind"] },
 	/** KR1: every entry; KR3 adds the fields of each entry `type`. */
 	entry: {
 		strings: ["type", "id", "parentId", "timestamp", "activeLeafId"],
@@ -202,6 +205,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 					],
 					stringArrays: ["tools", "mountedTools", "skills", "hiddenSkills"],
 					objects: { retryFallback: "retryFallback" },
+					elements: { systemPromptSources: "systemPromptSource" },
 				},
 				/** KR3. `data` is masked. */
 				mode_change: { strings: ["mode"] },
@@ -615,7 +619,16 @@ export function maskSessionEntry<T>(entry: T, mask: SessionStoreMask | null): T 
 	if (mask === null || mask.empty) return entry;
 	const walk = new MaskWalk(mask);
 	if (!isPlainObject(entry)) return maskFree(entry, "", walk) as T;
-	return maskObject(entry, walk, entry.type === "session" ? POSITIONS.header : POSITIONS.entry) as T;
+	const stored = maskObject(entry, walk, entry.type === "session" ? POSITIONS.header : POSITIONS.entry);
+	if (
+		entry.type === "session_init" &&
+		entry.systemPromptSources !== undefined &&
+		stored.systemPrompt !== entry.systemPrompt
+	) {
+		// The old UTF-16 offsets do not describe blocks whose text masking changed.
+		stored.systemPromptSources = undefined;
+	}
+	return stored as T;
 }
 
 /** `record`, a `/btw` history record, with every held secret replaced by its marker, for the stored copy only. */

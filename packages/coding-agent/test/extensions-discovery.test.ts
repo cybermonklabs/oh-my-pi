@@ -1,16 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import { type ExtensionModule, extensionModuleCapability } from "@oh-my-pi/pi-coding-agent/capability/extension-module";
+import { type Hook, hookCapability } from "@oh-my-pi/pi-coding-agent/capability/hook";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
+import { getCapability, initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
+import { withOmpExtensionRootScope } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import {
 	discoverAndLoadExtensions,
 	discoverExtensionPaths,
 	loadExtensions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import type { ExtensionPathEntry } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { discoverSessionExtensionPaths } from "@oh-my-pi/pi-coding-agent/sdk";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getPluginsDir, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { filterUserScoped } from "./utils/filter-user-extensions";
 
 describe("extensions discovery", () => {
@@ -177,9 +183,8 @@ describe("extensions discovery", () => {
 		const permissionError = Object.assign(new Error("permission denied"), { code: "EACCES" });
 		const readdirSpy = vi.spyOn(fsPromises, "readdir").mockRejectedValueOnce(permissionError);
 		try {
-			await expect(
-				discoverExtensionPaths([packageDir], tempDir.path(), undefined, { ambient: false }),
-			).resolves.toEqual([entry]);
+			const entries = await discoverExtensionPaths([packageDir], tempDir.path(), undefined, { ambient: false });
+			expect(entries.map(item => item.path)).toEqual([entry]);
 		} finally {
 			readdirSpy.mockRestore();
 		}
@@ -308,10 +313,11 @@ describe("extensions discovery", () => {
 	it("can exclude ambient hooks without disabling native provider extensions", async () => {
 		const hookPath = hook("models-poison.ts");
 		const nativeExtensionPath = write(extensionsDir, "provider.ts");
-		const paths = await discoverExtensionPaths([], tempDir.path(), undefined, {
+		const entries = await discoverExtensionPaths([], tempDir.path(), undefined, {
 			ambient: true,
 			includeAmbientHooks: false,
 		});
+		const paths = entries.map(entry => entry.path);
 		expect(paths).toContain(nativeExtensionPath);
 		expect(paths).not.toContain(hookPath);
 	});
@@ -325,11 +331,200 @@ describe("extensions discovery", () => {
 		fs.writeFileSync(explicitPath, extensionCodeWithTool("explicit"));
 
 		// Use loadExtensions directly to skip discovery
-		const result = await loadExtensions([explicitPath], tempDir.path());
+		const result = await loadExtensions([{ path: explicitPath, scope: "explicit" }], tempDir.path());
 
 		expect(result.errors).toHaveLength(0);
 		expect(result.extensions).toHaveLength(1);
 		expect(result.extensions[0].tools.has("explicit")).toBe(true);
 		expect(result.extensions[0].tools.has("discovered")).toBe(false);
+	});
+
+	it("loads a bare extension path as the caller's explicit entry", async () => {
+		// A caller that passes a path string, not an entry, still loads it: as its own file, which a moved revive keeps.
+		const bare = tempDir.join("bare.ts");
+		fs.writeFileSync(bare, extensionCodeWithTool("bare"));
+
+		const result = await loadExtensions([bare], tempDir.path());
+
+		expect(result.errors).toEqual([]);
+		expect(result.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["bare"]);
+		expect(result.preparedExtensions?.map(({ path, scope }) => ({ path, scope }))).toEqual([
+			{ path: bare, scope: "explicit" },
+		]);
+	});
+
+	it("discoverExtensionPaths only invokes the native extension-module provider (#4198)", async () => {
+		// The extension-module capability has multiple providers
+		// (native, claude, codex, gemini, opencode), but discoverExtensionPaths
+		// only surfaces native-provider paths. Regression: pre-fix it still
+		// invoked every provider's load() and then dropped foreign items,
+		// running four unused directory walks per startup (worst on Windows).
+		const capability = getCapability<ExtensionModule>(extensionModuleCapability.id);
+		expect(capability, "extension-modules capability must be registered").toBeDefined();
+
+		const providers = capability?.providers ?? [];
+		const foreignIds = providers.map(p => p.id).filter(id => id !== "native");
+		// Guard the invariant this test is defending — without foreign providers
+		// the test would trivially pass and hide a future regression.
+		expect(foreignIds.length).toBeGreaterThan(0);
+
+		const spies = providers.map(provider => vi.spyOn(provider, "load"));
+		try {
+			await discoverExtensionPaths([], tempDir.path());
+
+			const callsById = new Map(providers.map((provider, i) => [provider.id, spies[i].mock.calls.length]));
+			expect(callsById.get("native")).toBe(1);
+			for (const id of foreignIds) {
+				expect(callsById.get(id), `foreign provider ${id} must not be walked`).toBe(0);
+			}
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+	});
+
+	describe("the scope discoverExtensionPaths gives each entry", () => {
+		let settingsState: SettingsTestState;
+		let userExtensionsDir: string;
+
+		beforeEach(() => {
+			settingsState = beginSettingsTest();
+			setAgentDir(tempDir.join("agent"));
+			userExtensionsDir = path.join(getAgentDir(), "extensions");
+			fs.mkdirSync(userExtensionsDir, { recursive: true });
+		});
+		afterEach(() => {
+			restoreSettingsTestState(settingsState);
+		});
+
+		/** Each entry under this test's directory, as its file name and scope; a moved revive keeps only `explicit`. */
+		const scopes = (entries: ExtensionPathEntry[]) =>
+			filterUserScoped(entries, tempDir.path()).map(entry => [path.basename(entry.path), entry.scope] as const);
+		const discoverScopes = async (configuredPaths: string[]) =>
+			scopes(await discoverExtensionPaths(configuredPaths, tempDir.path(), undefined, { ambient: true }));
+
+		it("is project for a native project module", async () => {
+			fs.writeFileSync(path.join(extensionsDir, "own.ts"), extensionCode);
+
+			expect(await discoverScopes([])).toEqual([["own.ts", "project"]]);
+		});
+
+		it("is user for an agent-directory module", async () => {
+			fs.writeFileSync(path.join(userExtensionsDir, "mine.ts"), extensionCode);
+
+			expect(await discoverScopes([])).toEqual([["mine.ts", "user"]]);
+		});
+
+		it("is explicit for a configured path", async () => {
+			const configured = tempDir.join("configured.ts");
+			fs.writeFileSync(configured, extensionCode);
+
+			expect(await discoverScopes([configured])).toEqual([["configured.ts", "explicit"]]);
+		});
+
+		it("is explicit, in one entry, for a project module also passed explicitly", async () => {
+			// Found first as the project's own, then as an explicit path: the user chose it, so a moved revive keeps it.
+			const both = path.join(extensionsDir, "both.ts");
+			fs.writeFileSync(both, extensionCode);
+
+			expect(await discoverScopes([both])).toEqual([["both.ts", "explicit"]]);
+		});
+
+		it("is an installed plugin's install scope for its module and hook, project or user", async () => {
+			// The user plugin root follows the home directory: one under this test's directory keeps its entries in view.
+			const home = tempDir.join("home");
+			vi.spyOn(os, "homedir").mockReturnValue(home);
+			// On Linux and macOS the resolver prefers `$XDG_DATA_HOME/omp` over the home config root when that
+			// directory exists, so the XDG roots are cleared too; the environment is restored after each test.
+			for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete process.env[key];
+			// Where the config-root override exists, it replaces the home config root, so it is cleared too.
+			delete process.env.OMP_CONFIG_ROOT;
+			// Rebuild the directory resolver, which reads the home directory when it is built.
+			setAgentDir(getAgentDir());
+			/** Installs plugin `name` in `pluginsDir`: a manifest module `<name>.ts` and a hook `<name>-hook.ts`. */
+			const install = (pluginsDir: string, name: string) => {
+				const pluginDir = path.join(pluginsDir, "node_modules", name);
+				const manifest = { name, version: "1.0.0", omp: { extensions: [`./${name}.ts`] } };
+				const dependencies = { [name]: manifest.version };
+				fs.mkdirSync(path.join(pluginDir, "hooks", "pre"), { recursive: true });
+				fs.writeFileSync(path.join(pluginsDir, "package.json"), JSON.stringify({ dependencies }));
+				fs.writeFileSync(path.join(pluginDir, "package.json"), JSON.stringify(manifest));
+				fs.writeFileSync(path.join(pluginDir, `${name}.ts`), extensionCode);
+				fs.writeFileSync(path.join(pluginDir, "hooks", "pre", `${name}-hook.ts`), extensionCode);
+			};
+			install(path.join(getProjectAgentDir(tempDir.path()), "plugins"), "project-plugin");
+			install(getPluginsDir(home), "user-plugin");
+
+			expect(Object.fromEntries(await discoverScopes([]))).toEqual({
+				"project-plugin.ts": "project",
+				"project-plugin-hook.ts": "project",
+				"user-plugin.ts": "user",
+				"user-plugin-hook.ts": "user",
+			});
+		});
+
+		it("is explicit for an explicit or configured package root's hooks; a native hook keeps its level", async () => {
+			const projectConfigDir = getProjectAgentDir(tempDir.path());
+			const explicitRoot = tempDir.join("explicit-package");
+			const configuredRoot = tempDir.join("configured-package");
+			const hooks = [
+				path.join(projectConfigDir, "hooks", "pre", "native.ts"),
+				path.join(explicitRoot, "hooks", "pre", "from-explicit.ts"),
+				path.join(configuredRoot, "hooks", "pre", "from-configured.ts"),
+			];
+			for (const hook of hooks) {
+				fs.mkdirSync(path.dirname(hook), { recursive: true });
+				fs.writeFileSync(hook, extensionCode);
+			}
+			// The project's `extensions` setting, which hook discovery reads from disk outside a session.
+			fs.writeFileSync(
+				path.join(projectConfigDir, "config.yml"),
+				`extensions: ${JSON.stringify([configuredRoot])}\n`,
+			);
+
+			// A session's `--extension` roots reach hook discovery through its invocation scope.
+			const entries = await withOmpExtensionRootScope([explicitRoot], "merge", () =>
+				discoverExtensionPaths([explicitRoot, configuredRoot], tempDir.path(), undefined, { ambient: true }),
+			);
+
+			expect(Object.fromEntries(scopes(entries))).toEqual({
+				"native.ts": "project",
+				"from-explicit.ts": "explicit",
+				"from-configured.ts": "explicit",
+			});
+		});
+
+		it("is another provider's hook's own level even where its origin reads `explicit`; an omp-plugins hook of an explicit root is explicit", async () => {
+			const explicitRoot = tempDir.join("explicit-package");
+			const ownHook = path.join(explicitRoot, "hooks", "pre", "own.ts");
+			const foreignHook = tempDir.join("foreign-plugin", "hooks", "pre", "foreign.ts");
+			for (const hook of [ownHook, foreignHook]) {
+				fs.mkdirSync(path.dirname(hook), { recursive: true });
+				fs.writeFileSync(hook, extensionCode);
+			}
+			// A project hook of a marketplace plugin whose origin, in that provider's own vocabulary, spells `explicit`.
+			const foreign: Hook = {
+				name: "foreign",
+				path: foreignHook,
+				type: "pre",
+				tool: "*",
+				level: "project",
+				_source: {
+					provider: "claude-plugins",
+					providerName: "Claude Code Marketplace",
+					path: foreignHook,
+					level: "project",
+					origin: "explicit",
+				},
+			};
+			const provider = getCapability<Hook>(hookCapability.id)?.providers.find(item => item.id === "claude-plugins");
+			if (!provider) throw new Error("the claude-plugins hook provider is not registered");
+			vi.spyOn(provider, "load").mockResolvedValue({ items: [foreign] });
+
+			const entries = await withOmpExtensionRootScope([explicitRoot], "merge", () =>
+				discoverExtensionPaths([explicitRoot], tempDir.path(), undefined, { ambient: true }),
+			);
+
+			expect(Object.fromEntries(scopes(entries))).toEqual({ "own.ts": "explicit", "foreign.ts": "project" });
+		});
 	});
 });

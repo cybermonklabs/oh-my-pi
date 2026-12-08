@@ -1553,6 +1553,12 @@ async function runLoopBody(
 					}
 					laps?.lap("syncContextMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					// A message the call must carry that the context lacks joins this turn's inputs.
+					for (const message of (await config.getMissingContextMessages?.(currentContext)) ?? []) {
+						currentContext.messages.push(message);
+						newMessages.push(message);
+						turnMessages.push(message);
+					}
 
 					if (!directiveResolvedForTurn) {
 						const directive = signal?.aborted ? undefined : config.getToolChoice?.();
@@ -2131,6 +2137,10 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/**
+	 * Records this call's per-call messages once a transport send or a provider response proves the request went out.
+	 */
+	perCallMessagesSent?: () => void;
 }
 
 /**
@@ -2237,6 +2247,14 @@ async function prepareProviderCall(
 			tools: normalizeTools(context.tools, toolOptions),
 		};
 	}
+	// After the append-only log, which keeps the object it first synced for each byte-stable position: a repeated
+	// per-call message it holds from an earlier request still goes out as history.
+	let perCallMessagesSent: (() => void) | undefined;
+	if (config.repeatedPerCallMessages) {
+		const settled = config.repeatedPerCallMessages.settle(llmContext.messages);
+		if (settled.messages !== llmContext.messages) llmContext = { ...llmContext, messages: settled.messages };
+		perCallMessagesSent = settled.sent;
+	}
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns. Standby tools are normalized like
 	// `tools`, so a standby tool's definition matches the one it is sent with once active.
@@ -2265,7 +2283,7 @@ async function prepareProviderCall(
 		// The transformed standby definitions, when no request has declared tools yet.
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, perCallMessagesSent };
 }
 
 /**
@@ -2372,9 +2390,18 @@ async function streamAssistantResponse(
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
 	// stealing them from the configured hook.
 	let capturedHeaders: Readonly<Record<string, string>> | undefined;
+	let recordSent = providerCall.perCallMessagesSent;
+	const recordPerCallMessagesSent = recordSent
+		? () => {
+				const record = recordSent;
+				recordSent = undefined;
+				record?.();
+			}
+		: undefined;
 	const userOnResponse = config.onResponse;
 	const captureOnResponse: AgentLoopConfig["onResponse"] = (response, modelInfo) => {
 		capturedHeaders = response.headers;
+		if (response.metadata?.phase !== "handshake") recordPerCallMessagesSent?.();
 		return userOnResponse?.(response, modelInfo);
 	};
 
@@ -2464,6 +2491,13 @@ async function streamAssistantResponse(
 	// the request.
 	beforeDispatch.isClosed = () =>
 		agentPauseGate.paused || finalRequestSignal?.aborted === true || callerHold?.isClosed?.() === true;
+	// A hold answering does not prove a send. The transport reports after its actual send operation returns.
+	if (recordSent || callerHold?.onDispatch) {
+		beforeDispatch.onDispatch = () => {
+			recordPerCallMessagesSent?.();
+			callerHold?.onDispatch?.();
+		};
+	}
 
 	try {
 		return await runInActiveSpan(chatSpan, async () => {
@@ -2591,9 +2625,31 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					// Legacy stream functions may report only a response. Start markers alone prove no send.
+					if (
+						recordSent &&
+						(((event.type === "text_delta" ||
+							event.type === "thinking_delta" ||
+							event.type === "toolcall_delta") &&
+							event.delta.length > 0) ||
+							((event.type === "text_end" || event.type === "thinking_end") && event.content.length > 0) ||
+							event.type === "image_end" ||
+							event.type === "toolcall_end")
+					) {
+						recordPerCallMessagesSent?.();
+					}
 					if (event.type === "done" || event.type === "error") {
+						const received = await response.result();
+						if (
+							recordSent &&
+							event.type === "done" &&
+							received.stopReason !== "error" &&
+							received.stopReason !== "aborted"
+						) {
+							recordPerCallMessagesSent?.();
+						}
 						let finalMessage = recoverTransientErrorToolTurn(
-							retainCompletedToolCalls(await response.result(), completedToolCallIds),
+							retainCompletedToolCalls(received, completedToolCallIds),
 							context.tools ?? [],
 						);
 						if (harmonyMitigationEnabled) {
@@ -2858,8 +2914,12 @@ async function streamAssistantResponse(
 			}
 
 			try {
+				const received = await response.result();
+				if (recordSent && received.stopReason !== "error" && received.stopReason !== "aborted") {
+					recordPerCallMessagesSent?.();
+				}
 				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
+					retainCompletedToolCalls(received, completedToolCallIds),
 					context.tools ?? [],
 				);
 				if (harmonyMitigationEnabled) {

@@ -11,7 +11,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "@oh-my-pi/pi-ai/types";
 import { dispatchWhenOpen, holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
-import { transportFetch, withoutDispatchHold } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { transportFetch, withoutDispatchHold, withoutDispatchObservation } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 const ENDPOINT = "https://example.invalid/v1/messages";
 
@@ -450,5 +450,184 @@ describe("unheld transport", () => {
 
 		expect(builds).toBe(1);
 		expect(calls).toEqual(["request"]);
+	});
+});
+
+describe("actual inference dispatch observation", () => {
+	test("does not notify for a wait-only hold or an outer preparation factory", async () => {
+		let observed = 0;
+		const hold: DispatchHold = () => {};
+		hold.onDispatch = () => observed++;
+		await holdBeforeDispatch(hold);
+		const value = await dispatchWhenOpen(hold, undefined, async () => "prepared");
+		expect(value).toBe("prepared");
+		expect(observed).toBe(0);
+	});
+
+	test("notifies after the HTTP send invocation and does not change the returned response", async () => {
+		const events: string[] = [];
+		const hold: DispatchHold = () => {};
+		hold.onDispatch = () => {
+			events.push("observed");
+		};
+		const response = new Response("refused", { status: 503 });
+		const base: FetchImpl = async () => {
+			events.push("send");
+			return response;
+		};
+		const received = await transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" });
+		expect(events).toEqual(["send", "observed"]);
+		expect(received).toBe(response);
+		expect(received.status).toBe(503);
+	});
+
+	test("does not notify when cancellation follows the hold's answer but prevents the send", async () => {
+		const abort = new AbortController();
+		const reason = new Error("cancelled after the hold answered");
+		let sent = 0;
+		let observed = 0;
+		const hold: DispatchHold = () => {
+			queueMicrotask(() => abort.abort(reason));
+		};
+		hold.isClosed = () => abort.signal.aborted;
+		hold.onDispatch = () => observed++;
+		const base: FetchImpl = async () => {
+			sent++;
+			return new Response();
+		};
+		await expect(
+			transportFetch(model(), base, hold)(ENDPOINT, { method: "POST", signal: abort.signal }),
+		).rejects.toBe(reason);
+		expect({ sent, observed }).toEqual({ sent: 0, observed: 0 });
+	});
+
+	test("does not notify while a gate re-closes after its hold answers, then notifies once when released", async () => {
+		const gate = probedGate();
+		let armed = true;
+		let sent = 0;
+		let observed = 0;
+		const hold: DispatchHold = () => {
+			if (!armed) return gate.hold();
+			armed = false;
+			const answered = Promise.resolve();
+			void answered.then(() => gate.close());
+			return answered;
+		};
+		hold.isClosed = gate.hold.isClosed;
+		hold.onDispatch = () => observed++;
+		const base: FetchImpl = async () => {
+			sent++;
+			return new Response();
+		};
+		const pending = transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" });
+		try {
+			expect(await heldForATurn(pending)).toBe(true);
+			expect({ sent, observed }).toEqual({ sent: 0, observed: 0 });
+		} finally {
+			gate.open();
+		}
+		await pending;
+		expect({ sent, observed }).toEqual({ sent: 1, observed: 1 });
+	});
+
+	test("does not notify for a synchronous send failure but preserves an asynchronous HTTP failure after notifying", async () => {
+		const failure = new Error("wire operation failed");
+		let observed = 0;
+		const hold: DispatchHold = () => {};
+		hold.onDispatch = () => observed++;
+		const sync: FetchImpl = () => {
+			throw failure;
+		};
+		await expect(transportFetch(model(), sync, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(failure);
+		expect(observed).toBe(0);
+		const asyncFailure: FetchImpl = async () => {
+			throw failure;
+		};
+		await expect(transportFetch(model(), asyncFailure, hold)(ENDPOINT, { method: "POST" })).rejects.toBe(failure);
+		expect(observed).toBe(1);
+	});
+
+	test("keeps a submitted response when its dispatch observer throws", async () => {
+		let observed = 0;
+		const hold: DispatchHold = () => {};
+		hold.onDispatch = () => {
+			observed++;
+			throw new Error("observer failed");
+		};
+		const response = new Response("ok", { status: 200 });
+		const base: FetchImpl = async () => response;
+		expect(await transportFetch(model(), base, hold)(ENDPOINT, { method: "POST" })).toBe(response);
+		expect(observed).toBe(1);
+	});
+
+	test("notifies a forwarded observer once when composed transports carry the same callback", async () => {
+		let observed = 0;
+		const notify = () => observed++;
+		const first: DispatchHold = () => {};
+		const second: DispatchHold = () => {};
+		first.onDispatch = notify;
+		second.onDispatch = notify;
+		const base: FetchImpl = async () => new Response();
+		const fetch = transportFetch(model(), transportFetch(model(), base, first), second);
+		await fetch(ENDPOINT, { method: "POST" });
+		expect(observed).toBe(1);
+	});
+
+	test("keeps live holds and wrapper state for setup traffic without reporting a model send", async () => {
+		const calls: string[] = [];
+		let observed = 0;
+		let builds = 0;
+		const hold: DispatchHold = () => {
+			calls.push("hold");
+		};
+		hold.onDispatch = () => observed++;
+		const base: FetchImpl = async () => {
+			calls.push("send");
+			return new Response();
+		};
+		const fetch = transportFetch(model(), base, hold, inner => {
+			builds++;
+			return (input, init) => {
+				calls.push("wrap");
+				return inner(input, init);
+			};
+		});
+		const setup = withoutDispatchObservation(fetch);
+		transportFetch(model(), fetch, () => {
+			calls.push("late");
+		});
+		await setup(ENDPOINT, { method: "POST" });
+		expect(calls).toEqual(["wrap", "hold", "late", "send"]);
+		expect(observed).toBe(0);
+		calls.length = 0;
+		await fetch(ENDPOINT, { method: "POST" });
+		expect(calls).toEqual(["wrap", "hold", "late", "send"]);
+		expect(observed).toBe(1);
+		expect(builds).toBe(1);
+	});
+
+	test("still removes holds and caller wrappers from cleanup derived from the setup transport", async () => {
+		const gate = probedGate();
+		const calls: string[] = [];
+		let observed = 0;
+		gate.hold.onDispatch = () => observed++;
+		const base: FetchImpl = async () => {
+			calls.push("send");
+			return new Response();
+		};
+		const fetch = transportFetch(model(), base, gate.hold, inner => (input, init) => {
+			calls.push("wrap");
+			return inner(input, init);
+		});
+		gate.close();
+		const cleanup = withoutDispatchHold(withoutDispatchObservation(fetch))(ENDPOINT, { method: "PATCH" });
+		try {
+			expect(await heldForATurn(cleanup)).toBe(false);
+		} finally {
+			gate.open();
+		}
+		await cleanup;
+		expect(calls).toEqual(["send"]);
+		expect(observed).toBe(0);
 	});
 });

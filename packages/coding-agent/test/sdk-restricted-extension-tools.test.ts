@@ -43,7 +43,7 @@ const toolsExtension: ExtensionFactory = pi => {
 };
 
 const prepared = (factory: ExtensionFactory): PreparedExtension[] => [
-	{ path: "<inline-0>", resolvedPath: "<inline-0>", factory, error: null },
+	{ path: "<inline-0>", scope: "inline", resolvedPath: "<inline-0>", factory, error: null },
 ];
 
 describe("restricted sessions and extension tools (#20291)", () => {

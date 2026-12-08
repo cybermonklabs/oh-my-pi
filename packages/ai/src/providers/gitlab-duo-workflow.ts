@@ -22,11 +22,11 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
-import { withoutDispatchHold } from "../utils/transport-fetch";
+import { withoutDispatchHold, withoutDispatchObservation } from "../utils/transport-fetch";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
 import { createInitialAssistantMessage } from "./assistant-stream";
@@ -1092,7 +1092,7 @@ async function runGitLabDuoWorkflow(
 	const apiKey = options.apiKey;
 	if (!apiKey) throw new AIError.MissingApiKeyError("gitlab-duo-agent");
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
-	const fetchImpl = options.fetch ?? fetch;
+	const fetchImpl = withoutDispatchObservation(options.fetch ?? fetch);
 	const providerSessionState = getGitLabDuoWorkflowProviderSessionState(
 		options.providerSessionState,
 		baseUrl,
@@ -2189,7 +2189,10 @@ export function runGitLabDuoWorkflowSocket(
 			// waits and the hold can outlast the call's own read.
 			if (holdsSend()) return;
 			try {
-				for (const frame of frames) ws.send(JSON.stringify(frame));
+				for (const frame of frames) {
+					ws.send(JSON.stringify(frame));
+					notifyRequestDispatched(options.beforeDispatch);
+				}
 			} catch (error) {
 				close();
 				settle("closed", error);

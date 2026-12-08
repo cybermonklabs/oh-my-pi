@@ -283,6 +283,20 @@ Related APIs:
 
 `origin: "outside"` marks input that crossed the session's outer boundary: a person, or a harness or RPC client on their behalf. After an OpenAI `cyber_policy` refusal, the session holds every route to an OpenAI model (and to models the catalog cannot classify) for the whole session tree, every model call included; only outside input to the root session ends that hold. Another session tree in the same process is not held; a call the host makes outside every session is held while any tree's hold stands. Unset, input counts as made inside the session (loops, job results, extensions, other agents) and keeps it. The TUI, print mode, RPC and ACP set it on what a person or client sends.
 
+### System-prompt overrides and saved copies
+
+`systemPrompt` accepts fixed text, fixed blocks, or a callback over the generated blocks. A fixed replacement does not contain a generated tool inventory, so it does not by itself enable wire-description pruning.
+
+Internal fixed copies can pass `systemPromptRequestSwitches` with the exact `pruneToolDescriptions` and `intentTracing` booleans of the copied build, including explicit `false`. This option applies only to fixed text or blocks; passing it beside an arbitrary callback does not bind it to the callback's output.
+
+`session.baseSystemPromptState` captures the committed blocks, source ranges and both decisions together. `session.withheldPromptBuildState` captures the matching future build while a change is held. A `/tan` clone selects one complete state rather than combining held blocks with the live agent's flags.
+
+An internal revival callback can return that complete state while it replays held blocks. After the hold ends, it returns the newly generated blocks instead, so their own inventory and request decisions apply. Ordinary callback results still use the generated-inventory rules.
+
+Saved prompt copies record the decisions of the request that used them. Older copies are reused when their original pair is recorded or proved by historical explicit settings. Missing or ambiguous decisions are not treated as `false`: the session retains the conversation and notices, records why it refused that copy, and sends a fresh build with its own pair. A later request can reuse the newly recorded complete copy.
+
+Stored source paths are omitted from shared exports. If session-store masking changes prompt text, its old source ranges are dropped rather than being applied to the changed text.
+
 ## Idle maintenance
 
 A session starts no autonomous idle work until its owner opts in with `session.enableIdleMaintenance({ isBlocked?, scheduledTurn?, onRecap? })`; the interactive TUI does, SDK, RPC and print sessions do not. After a turn whose last message is a generated assistant reply (text, thinking or a tool call, even if the turn was then aborted), once nothing is live, admitted, queued or scheduled, the session generates the idle recap (`recap.*` settings), journals it in the history database and passes the full nonblank reply to `onRecap`; the recap never enters the transcript or model context. Idle compaction (`compaction.idle*` settings) also waits until no background job or delivery can wake the session. `isBlocked` says the owner wants no autonomous work (a draft being composed, a view that left, startup unfinished); `scheduledTurn` says the owner has decided to start a turn it has not yet admitted. Call `session.refreshIdleMaintenance()` when either answer changes: work that is no longer wanted is dropped and what the stretch still owes is re-armed with a fresh delay. Repeated activation keeps the first owner's options; session disposal owns cleanup.
@@ -327,8 +341,10 @@ Only after work capable of appending session entries has settled does disposal c
   in `toolNames`; the extension can enable or hide tools afterwards with
   `pi.setActiveTools(...)`. Extension sources stay restricted (no discovery,
   inline `extensions`, or extension paths). Restricted task subagents of the
-  session, including revived ones, inherit the opt-in. Isolated (worktree)
-  subagents bind no parent extensions, so nothing is admitted there.
+  session, including revived ones, inherit the opt-in. Cold revival reads it from
+  the live parent's tool session, or the root session when no parent tool session
+  is available, never from the stored contract. Isolated (worktree) subagents bind
+  no parent extensions, so nothing is admitted there.
 - In a restricted session, SDK-supplied `customTools` are excluded unless
   `allowRestrictedCustomTools: true` and their names also appear in
   `toolNames`.

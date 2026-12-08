@@ -41,7 +41,12 @@ import {
 	type MockResponseSource,
 } from "@oh-my-pi/pi-ai/providers/mock";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isPerCallContextMessage,
+	kCursorExecResolved,
+	markPerCallContextMessage,
+	setStreamingPartialJson,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
@@ -2380,6 +2385,41 @@ describe("agentLoop pre-model-call gate", () => {
 		let calls = 0;
 		return () => (++calls === n ? overBudget : undefined);
 	};
+
+	it("compares a per-call message with the last request sent, not with one the gate stopped", async () => {
+		const contexts: Context[] = [];
+		const mock = createMockModel({
+			responses: [
+				context => {
+					contexts.push(context);
+					return { content: ["first"] };
+				},
+				context => {
+					contexts.push(context);
+					return { content: ["third"] };
+				},
+			],
+		});
+		let note = "status: idle";
+		const agent = new Agent({
+			initialState: { model: mock.model },
+			// The mock consumes and reports the real dispatch at its request boundary.
+			streamFn: mock.stream,
+			transformContext: async messages => {
+				const status: AgentMessage = { role: "user", content: note, timestamp: 0 };
+				markPerCallContextMessage(status);
+				return [status, ...messages];
+			},
+		});
+		agent.setBeforeModelCall(stopOnCall(2));
+		await agent.prompt("first");
+		note = "status: busy";
+		await agent.prompt("second");
+		await agent.prompt("third");
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1]?.messages[0]?.content).toBe("status: busy");
+		expect(isPerCallContextMessage(contexts[1]?.messages[0])).toBe(true);
+	});
 
 	it("gates the provider-bound context before opening the initial turn", async () => {
 		const providerMessage = createUserMessage("provider") as Message;
