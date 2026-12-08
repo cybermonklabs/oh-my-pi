@@ -2526,12 +2526,8 @@ function toImportSpecifier(resolvedPath: string): string {
 	return url.pathToFileURL(stripWindowsExtendedLengthPathPrefix(resolvedPath)).href;
 }
 
-/** Code keys name exactly one prepared context; native assets have a separate query. */
-const LOAD_KEY_QUERY = /\?(mtime|omp-context)=(\d+)$/;
-
-function withLoadKey(value: string, tag: string | null, contextRank?: string): string {
-	return tag ? `${value}?mtime=${tag}` : contextRank ? `${value}?omp-context=${contextRank}` : value;
-}
+const TAGGED_LOAD_QUERY = "mtime";
+const CONTEXT_LOAD_QUERY = "omp-context";
 
 /**
  * The query of a native asset key ({@link nativeAssetSpecifier}). No source
@@ -2541,6 +2537,20 @@ function withLoadKey(value: string, tag: string | null, contextRank?: string): s
  */
 const NATIVE_ASSET_QUERY = "omp-native-import";
 
+/** A context's builtin module adapter, separate from all code and asset keys. */
+const NODE_MODULE_QUERY = "omp-node-module";
+
+/** Code keys name exactly one prepared context; native assets have a separate query. */
+const LOAD_KEY_QUERY = new RegExp(`\\?(?:${TAGGED_LOAD_QUERY}|${CONTEXT_LOAD_QUERY})=(\\d+)$`);
+
+function withLoadKey(value: string, tag: string | null, contextRank?: string): string {
+	return tag
+		? `${value}?${TAGGED_LOAD_QUERY}=${tag}`
+		: contextRank
+			? `${value}?${CONTEXT_LOAD_QUERY}=${contextRank}`
+			: value;
+}
+
 /**
  * The key by which a native asset reach of `resolvedPath` imports it as
  * `assetType`: the raw path, whose query Bun keeps (a `file:` URL loses it),
@@ -2548,7 +2558,7 @@ const NATIVE_ASSET_QUERY = "omp-native-import";
  * later load reads the file as it is then.
  */
 function nativeAssetSpecifier(resolvedPath: string, assetType: string, tag: string | null): string {
-	const query = `${NATIVE_ASSET_QUERY}=${assetType}${tag ? `&mtime=${tag}` : ""}`;
+	const query = `${NATIVE_ASSET_QUERY}=${assetType}${tag ? `&${TAGGED_LOAD_QUERY}=${tag}` : ""}`;
 	return `${stripWindowsExtendedLengthPathPrefix(resolvedPath)}?${query}`;
 }
 
@@ -2557,11 +2567,15 @@ function isNativeAssetTarget(resolvedPath: string): boolean {
 	return path.isAbsolute(resolvedPath) && !isBundledVirtualSpecifier(resolvedPath);
 }
 
-function nativeAssetTarget(specifier: string, importerPath: string): string | null {
+function nativeAssetTarget(
+	specifier: string,
+	importerPath: string,
+	resolvedGraphImport?: string | null,
+): string | null {
 	if (isBuiltinSpecifier(specifier) || isHostServedSpecifier(specifier)) return null;
 	try {
 		const resolved =
-			resolveGraphImport(specifier, importerPath) ??
+			(resolvedGraphImport === undefined ? resolveGraphImport(specifier, importerPath) : resolvedGraphImport) ??
 			Bun.resolveSync(
 				specifier.startsWith("file:") ? url.fileURLToPath(specifier) : specifier,
 				path.dirname(importerPath),
@@ -2600,16 +2614,14 @@ function runtimeImportEdits({ call, options }: RuntimeImportSpans, prefix: strin
 function splitLoadKey(value: string): {
 	sourcePath: string;
 	rank: string | null;
-	family: "mtime" | "omp-context" | null;
 } {
 	const match = LOAD_KEY_QUERY.exec(value);
 	return match
 		? {
 				sourcePath: value.slice(0, match.index),
-				rank: match[2],
-				family: match[1] as "mtime" | "omp-context",
+				rank: match[1],
 			}
-		: { sourcePath: value, rank: null, family: null };
+		: { sourcePath: value, rank: null };
 }
 
 /** A relative specifier (`.`, `..`, `./…`, `../…`), which carries its importer's tag. */
@@ -2622,6 +2634,12 @@ interface GraphSpecifierTags {
 	readonly context?: LegacyPiLoad;
 	/** Default reloads refresh assets even when their importer has a context key. */
 	readonly asset?: string | null;
+}
+
+const OWNER_FREE_TAGS: GraphSpecifierTags = { relative: null, resolved: () => null };
+
+function assetRankOf(tags: GraphSpecifierTags): string | null {
+	return tags.asset === undefined ? tags.relative : tags.asset;
 }
 
 function contextRankFor(tags: GraphSpecifierTags, resolvedPath: string): string | undefined {
@@ -2695,9 +2713,6 @@ function bindFactories(
 	}
 	return edits;
 }
-
-/** A context's builtin module adapter, separate from all code and asset keys. */
-const NODE_MODULE_QUERY = "omp-node-module";
 
 /** Import a builtin module adapter without changing the physical resolution base. */
 function nodeModuleSource(importerPath: string, tag: string): string {
@@ -2802,7 +2817,7 @@ function rewriteLegacyExtensionSource(
 ): string {
 	const analysis = getExtensionSourceAnalysis(source, importerPath);
 	const edits: SourceEdit[] = [];
-	const assetRank = tags.asset === undefined ? tags.relative : tags.asset;
+	const assetRank = assetRankOf(tags);
 	for (const reference of analysis.references) {
 		if (reference.kind !== "import") continue;
 		const specifier = reference.specifier;
@@ -2815,6 +2830,7 @@ function rewriteLegacyExtensionSource(
 		}
 		let replacement: string | null = null;
 		let resolved: string | null = null;
+		let resolvedGraphImport: string | null | undefined;
 		const remapped = remapLegacyPiSpecifier(specifier);
 		if (remapped) {
 			try {
@@ -2833,7 +2849,7 @@ function rewriteLegacyExtensionSource(
 				contextRankFor(tags, resolved),
 			);
 		} else if (specifier.startsWith("#") || isBareExtensionDependencySpecifier(specifier)) {
-			resolved = resolveGraphImport(specifier, importerPath);
+			resolved = resolvedGraphImport = resolveGraphImport(specifier, importerPath);
 			if (resolved) {
 				replacement = toGraphImportSpecifier(
 					resolved,
@@ -2843,11 +2859,18 @@ function rewriteLegacyExtensionSource(
 			}
 		} else if (RELATIVE_SPECIFIER.test(specifier) && !specifier.includes("?")) {
 			try {
-				resolved = resolveGraphImport(specifier, importerPath);
+				resolved = resolvedGraphImport = resolveGraphImport(specifier, importerPath);
 				if (resolved) {
 					const tag = tags.resolved("import", resolved);
 					const rank = contextRankFor(tags, resolved);
-					if (tag || rank) replacement = toGraphImportSpecifier(resolved, tag, rank);
+					if (tag || rank) {
+						// Bun cuts an import specifier at its first `?`: a real path holding one
+						// keeps the relative spelling, which resolves through its links.
+						replacement =
+							specifier !== "." && specifier !== ".." && resolved.includes("?")
+								? withLoadKey(specifier, tag, rank)
+								: toGraphImportSpecifier(resolved, tag, rank);
+					}
 				} else if (tags.relative && !tags.context) {
 					// The source-only rewrite seam keeps the importer's tag policy.
 					replacement = withLoadKey(specifier, tags.relative);
@@ -2859,7 +2882,7 @@ function rewriteLegacyExtensionSource(
 				// Leave unresolved edges for Bun's native diagnostic.
 			}
 		} else if (isAbsoluteOrFileUrlSpecifier(specifier)) {
-			resolved = resolveAbsoluteOrFileUrlImport(specifier, importerPath);
+			resolved = resolvedGraphImport = resolveAbsoluteOrFileUrlImport(specifier, importerPath);
 			if (resolved) {
 				const tag = tags.resolved("import", resolved);
 				const rank = contextRankFor(tags, resolved);
@@ -2868,7 +2891,7 @@ function rewriteLegacyExtensionSource(
 		}
 		const assetPath =
 			reference.runtimeImport && !isHostServedSpecifier(specifier)
-				? nativeAssetTarget(specifier, importerPath)
+				? nativeAssetTarget(specifier, importerPath, resolvedGraphImport)
 				: null;
 		if (reference.runtimeImport && assetPath) {
 			edits.push(
@@ -3965,7 +3988,7 @@ function resolveExtensionSpecifierTargets(
 /** Pin literal reaches by target, independently of their importing file's key family. */
 function pinSpecifiers(references: readonly ResolvedSpecifierReference[], tags: GraphSpecifierTags): SpecifierPin[] {
 	const pins: SpecifierPin[] = [];
-	const assetRank = tags.asset === undefined ? tags.relative : tags.asset;
+	const assetRank = assetRankOf(tags);
 	for (const reference of references) {
 		const assetPath = isNativeAssetTarget(reference.resolved) ? reference.resolved : null;
 		if (reference.assetType !== undefined && assetPath) {
@@ -4340,9 +4363,9 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad): unknown
 }
 
 /** Public bridge registration stays first-wins across host module instances. */
-function evaluateGraphCommonJsByPath(modulePath: string, load?: LegacyPiLoad): unknown {
+function evaluateGraphCommonJsByPath(modulePath: string): unknown {
 	const { sourcePath, rank } = splitLoadKey(modulePath);
-	const owner = load ?? (rank ? legacyPiLoads.get(rank) : selectUnownedLoad(sourcePath));
+	const owner = rank ? legacyPiLoads.get(rank) : selectUnownedLoad(sourcePath);
 	if (!owner || !owner.graph.commonJs.has(sourcePath)) return createRequire(sourcePath)(sourcePath);
 	return evaluateGraphCommonJs(sourcePath, owner);
 }
@@ -4414,7 +4437,7 @@ function graphRequireCall(
 		const graphPath = realpathOrSelf(resolved);
 		if (load?.graph.commonJs.has(graphPath)) {
 			const moduleExports = evaluateGraphCommonJs(graphPath, load);
-			const key = loadRecordKey(load, graphPath);
+			const key = load.commonJs.modules.get(graphPath)?.key ?? loadRecordKey(load, graphPath);
 			const module = load.commonJs.cache.get(graphPath);
 			if (module && !load.commonJs.evaluating.has(graphPath) && !bunRequireCacheOf()[key]) {
 				// Publish a real CJS record, not a namespace which would invoke
@@ -4576,9 +4599,12 @@ function importComputed(
 		let resolved: string | null = null;
 		try {
 			const remapped = remapLegacyPiSpecifier(text);
-			resolved = remapped
-				? resolveCanonicalPiSpecifier(remapped)
-				: (resolveGraphImport(text, importerPath) ?? nativeAssetTarget(text, importerPath));
+			if (remapped) {
+				resolved = resolveCanonicalPiSpecifier(remapped);
+			} else {
+				resolved = resolveGraphImport(text, importerPath);
+				resolved ??= nativeAssetTarget(text, importerPath, resolved);
+			}
 		} catch {
 			// Native import reports resolution failures, with its own error.
 		}
@@ -4646,7 +4672,6 @@ function nextLegacyPiLoadTag(): string {
  */
 interface LegacyPiLoad {
 	readonly rank: string;
-	readonly entry: string;
 	readonly mode: "default" | "memo";
 	readonly taggedModules: ReadonlySet<string>;
 	readonly graph: GraphFiles;
@@ -4654,7 +4679,7 @@ interface LegacyPiLoad {
 }
 
 const legacyPiLoads = new Map<string, LegacyPiLoad>();
-const loadsByPath = new Map<string, LegacyPiLoad[]>();
+const earliestLoadByPath = new Map<string, LegacyPiLoad>();
 const memoLegacyPiLoads = new Map<string, { readonly rank: string; readonly result: Promise<unknown> }>();
 const inFlightLegacyPiLoads = new Set<LegacyPiLoad>();
 
@@ -4683,11 +4708,7 @@ function selectUnownedLoad(modulePath: string): LegacyPiLoad | undefined {
 	if (isCanonicalHostFile(modulePath) || packageDependencyModules.has(modulePath)) return undefined;
 	const tagging = inFlightLoadTagging(modulePath);
 	if (tagging) return tagging;
-	let first: LegacyPiLoad | undefined;
-	for (const load of loadsByPath.get(modulePath) ?? []) {
-		if (!first || Number(load.rank) < Number(first.rank)) first = load;
-	}
-	return first;
+	return earliestLoadByPath.get(modulePath);
 }
 
 /** Resolve symlinks in a path, falling back to the input if realpath fails. */
@@ -4733,7 +4754,6 @@ interface ExtensionGraphEdge {
 	readonly kind: ExtensionSpecifierReference["kind"];
 	readonly spelling: "relative" | "imports" | "absolute" | "file" | "package";
 	readonly purpose: "resolve" | "call" | "reexport";
-	readonly origin: string;
 }
 
 /** Own membership is the relative/# least fixed point, not a traversal flag. */
@@ -5044,7 +5064,6 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				kind: reference.kind,
 				spelling,
 				purpose: reference.base ? "call" : "resolve",
-				origin,
 			};
 			const recordEdges = (): void => {
 				outgoing.push(edge);
@@ -5070,16 +5089,13 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			}
 			const selectedEsmBranch =
 				spelling === "package" && !isRequired && isSelectedNoTypeEsmPackageBranch(specifier, file, target);
-			const inheritedTargetKind =
-				isRequired || spelling !== "package"
-					? sourceIsCommonJs
-						? "commonjs"
-						: !isRequired && esmBranch
-							? "esm"
-							: undefined
-					: selectedEsmBranch
-						? "esm"
-						: undefined;
+			let inheritedTargetKind: ExtensionModuleKind | undefined;
+			if (isRequired || spelling !== "package") {
+				if (sourceIsCommonJs) inheritedTargetKind = "commonjs";
+				else if (!isRequired && esmBranch) inheritedTargetKind = "esm";
+			} else if (selectedEsmBranch) {
+				inheritedTargetKind = "esm";
+			}
 			let targetIsCommonJs: boolean;
 			try {
 				targetIsCommonJs = await isCommonJsModulePath(sources, target, undefined, inheritedTargetKind);
@@ -5141,14 +5157,13 @@ export async function __collectLegacyPiExtensionSourcesForTests(
 	await ensureLegacyPiOverridesReady();
 	const graph = await collectExtensionModules(entryRealPath);
 	const served = new Map<string, string>();
-	const tags: GraphSpecifierTags = { relative: null, resolved: () => null };
 	for (const [modulePath, source] of graph.modules) {
 		const commonJs = graph.commonJsModules.get(modulePath);
 		served.set(
 			modulePath,
 			commonJs
-				? pinGraphCommonJsSource(source, modulePath, commonJs.references, commonJs.bindings, tags).source
-				: rewriteLegacyExtensionSource(source, modulePath, tags, graph.sources),
+				? pinGraphCommonJsSource(source, modulePath, commonJs.references, commonJs.bindings, OWNER_FREE_TAGS).source
+				: rewriteLegacyExtensionSource(source, modulePath, OWNER_FREE_TAGS, graph.sources),
 		);
 	}
 	return served;
@@ -5234,6 +5249,10 @@ function exportsDefault(modulePath: string, source: string): boolean {
 	return hasDefault;
 }
 
+function readGraphSourceSync(sourcePath: string, walk: ExtensionGraphSources | undefined): string {
+	return walk ? walk.readSync(sourcePath) : fs.readFileSync(sourcePath, "utf8");
+}
+
 /** Inspect this record's served shape, not another context's source or a later disk edit. */
 function recordExportsDefault(sourcePath: string, key: string): boolean {
 	const record = bunRequireCacheOf()[key];
@@ -5241,12 +5260,16 @@ function recordExportsDefault(sourcePath: string, key: string): boolean {
 	const served = servedDefaultExports.get(key);
 	if (served !== undefined) return served;
 	const walk = pendingGraphSources.get(key);
-	return exportsDefault(sourcePath, walk ? walk.readSync(sourcePath) : fs.readFileSync(sourcePath, "utf8"));
+	return exportsDefault(sourcePath, readGraphSourceSync(sourcePath, walk));
 }
 
 /** Re-export native live bindings and TLA state without evaluating another copy of the file. */
-function serveReexport(served: ServedGraphModule, target: string): { contents: string; loader: "js" } {
-	const hasDefault = recordExportsDefault(served.sourcePath, target);
+function serveReexport(
+	served: ServedGraphModule,
+	target: string,
+	targetCacheKey = target,
+): { contents: string; loader: "js" } {
+	const hasDefault = recordExportsDefault(served.sourcePath, targetCacheKey);
 	if (!servedDefaultExports.has(served.servedPath)) servedDefaultExports.set(served.servedPath, hasDefault);
 	const key = JSON.stringify(target);
 	return {
@@ -5259,10 +5282,8 @@ function serveReexport(served: ServedGraphModule, target: string): { contents: s
 function serveGraphSourceModule(served: ServedGraphModule) {
 	const walk = pendingGraphSources.get(served.servedPath);
 	pendingGraphSources.delete(served.servedPath);
-	const raw = walk ? walk.readSync(served.sourcePath) : fs.readFileSync(served.sourcePath, "utf8");
-	const tags: GraphSpecifierTags = served.load
-		? graphSpecifierTags(served.load, served.sourcePath)
-		: { relative: null, resolved: () => null };
+	const raw = readGraphSourceSync(served.sourcePath, walk);
+	const tags = served.load ? graphSpecifierTags(served.load, served.sourcePath) : OWNER_FREE_TAGS;
 	const contents = rewriteLegacyExtensionSource(raw, served.sourcePath, tags, walk);
 	if (!servedDefaultExports.has(served.servedPath)) {
 		try {
@@ -5332,7 +5353,7 @@ function servePlainPathRecord(served: ServedGraphModule) {
 		const selected = selectUnownedLoad(served.sourcePath);
 		if (selected?.graph.commonJs.has(served.sourcePath)) return serveGraphCommonJsModule(served, selected);
 	}
-	return serveReexport(served, toImportSpecifier(served.sourcePath));
+	return serveReexport(served, toImportSpecifier(served.sourcePath), served.sourcePath);
 }
 
 function serveUnownedPlainPath(served: ServedGraphModule) {
@@ -5360,10 +5381,16 @@ function serveUnownedPlainPath(served: ServedGraphModule) {
 
 /** Host plain paths never match: Bun's onLoad cannot decline back to native loading. */
 function installExtensionGraphHook(entryRealPath: string, modulePaths: ReadonlySet<string>): void {
-	const keyed = [...modulePaths].map(value => RegExp.escape(value)).join("|");
-	const plain = [...modulePaths].filter(value => !isCanonicalHostFile(value)).map(value => RegExp.escape(value));
-	const alternatives = [`(?:${keyed})\\?(?:mtime|omp-context)=\\d+`];
-	if (plain.length) alternatives.push(`(?:${plain.join("|")})`);
+	const nonHost: string[] = [];
+	const host: string[] = [];
+	for (const value of modulePaths) {
+		(isCanonicalHostFile(value) ? host : nonHost).push(RegExp.escape(value));
+	}
+	const query = `\\?(?:${TAGGED_LOAD_QUERY}|${CONTEXT_LOAD_QUERY})=\\d+`;
+	const alternatives: string[] = [];
+	if (nonHost.length) alternatives.push(`(?:${nonHost.join("|")})(?:${query})?`);
+	if (host.length) alternatives.push(`(?:${host.join("|")})${query}`);
+	if (!alternatives.length) return;
 	const filter = new RegExp(`^(?:${alternatives.join("|")})$`);
 	const hookId = Bun.hash(`${entryRealPath}\0${[...modulePaths].join("\0")}`).toString(36);
 	Bun.plugin({
@@ -5401,7 +5428,6 @@ async function ensureExtensionGraphHook(
 	}
 	const load: LegacyPiLoad = {
 		rank,
-		entry: entryRealPath,
 		mode,
 		taggedModules: mode === "default" ? graph.taggedModules : new Set<string>(),
 		graph: files,
@@ -5434,9 +5460,8 @@ async function ensureExtensionGraphHook(
 	}
 	legacyPiLoads.set(rank, load);
 	for (const modulePath of files.modules) {
-		const holders = loadsByPath.get(modulePath);
-		if (holders) holders.push(load);
-		else loadsByPath.set(modulePath, [load]);
+		const earliest = earliestLoadByPath.get(modulePath);
+		if (!earliest || Number(load.rank) < Number(earliest.rank)) earliestLoadByPath.set(modulePath, load);
 		if (isCanonicalHostFile(modulePath)) continue;
 		if (files.commonJs.has(modulePath) && !plainPathCommonJsRecords.has(modulePath)) {
 			const record = plainPathRecord(modulePath);

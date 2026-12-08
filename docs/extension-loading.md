@@ -72,15 +72,15 @@ A plugin package may declare `omp.skills` (or, when the package has no `omp` key
 
 ```json
 {
-  "name": "my-plugin",
-  "omp": {
-    "extensions": ["./src/main.ts"],
-    "skills": ["./skills/curated", "./skills/standalone-skill"]
-  }
+	"name": "my-plugin",
+	"omp": {
+		"extensions": ["./src/main.ts"],
+		"skills": ["./skills/curated", "./skills/standalone-skill"]
+	}
 }
 ```
 
-- **Replaces, not merges**: when `skills` is present (even `[]`), it *replaces* the conventional `<plugin>/skills` directory scan entirely for that plugin — the fallback directory is not also scanned.
+- **Replaces, not merges**: when `skills` is present (even `[]`), it _replaces_ the conventional `<plugin>/skills` directory scan entirely for that plugin — the fallback directory is not also scanned.
 - **Resolution**: each entry resolves against the plugin package root, not the caller's cwd.
 - **Containment**: a resolved entry that escapes the plugin root is skipped with a warning; it never contributes skills.
 - Each declared directory is scanned like a normal skills collection (`<dir>/<name>/SKILL.md`), but an entry may also point directly at an individual skill directory containing `SKILL.md` (e.g. `"./skills/standalone-skill"` with `standalone-skill/SKILL.md`) — that shape loads too.
@@ -318,18 +318,73 @@ the discovered order.
 
 Each candidate path is loaded via `loadLegacyPiModule()` (`src/extensibility/plugins/legacy-pi-compat.ts`):
 
-- the entry's realpath is resolved, then dynamically imported with a per-load `?mtime` cache-buster. The loader uses filesystem-path specifiers (on Windows without the extended-length prefix), not `file://` URLs, whose query strings Bun ignores, and the same tag propagates through extension-owned relative imports, package `imports` aliases (`#alias/*`), and extension-local dependencies so same-process re-imports pick up graph edits. Host-resolved rewrites (pi-package specifiers and the TypeBox shim) stay untagged because they point at in-process host code
+- the entry's real path is resolved, then dynamically imported with a per-context key. Tagged files use `?mtime=<rank>`, and all other context-owned source files use `?omp-context=<rank>`. The loader uses filesystem-path specifiers without the Windows extended-length prefix, not `file://` URLs, whose query strings Bun ignores. The same rank applies to extension-owned relative imports, package `imports` aliases (`#alias/*`) and extension-local dependencies. Default reloads therefore read graph edits in the same process. Host-resolved rewrites, including pi-package specifiers and the TypeBox shim, stay untagged unless an own relative or `#imports` path admits the host file
 - an entry whose path, or realpath, contains `?` is refused before the import, with an error that names the path and says Bun cannot load a module from such a path (`src/extensibility/module-path.ts`): Bun reads the path cut at the `?`, whatever the specifier's form. Paths with `#`, `%`, a space or `'` load and reload. A source module (TypeScript or JavaScript) that the entry imports, whose realpath holds `?` through a link, still loads, because the graph's `onLoad` hooks serve its source; non-source modules (JSON, WASM, assets) are left to Bun's own loaders, where the limit applies. A relative specifier that spells a `?` starts a query, as in any ESM loader. The hooks, custom-commands and share-script loaders make the same check as the entry's
 - a scoped Bun `onLoad` hook rewrites legacy pi-package specifiers (`@mariozechner/*`, `@earendil-works/*`) and bare `@sinclair/typebox` onto the host-bundled copies before evaluation. Legacy Pi package-root imports resolve through compat shims: catalog symbols that moved to `@oh-my-pi/pi-catalog/models` (`calculateCost`, `modelsAreEqual`, `getBundledProviders`, plus `getModel`/`getModels` aliases) are re-exported by the legacy pi-ai shim (`src/extensibility/legacy-pi-ai-shim.ts`), and legacy `@oh-my-pi/pi-coding-agent` imports — including `DefaultResourceLoader` — resolve to the compat loader in `src/extensibility/legacy-pi-coding-agent-shim.ts`
-- graph-owned CommonJS modules use synchronous Bun `onLoad` object modules exposing runtime own-string export keys, including computed and non-enumerable names; `default` remains the complete `module.exports` value. The shared evaluator preserves cycles and `require`/import identity, while required host ESM shims are prepared before synchronous evaluation. No generated facade files or AST named-export reconstruction are needed
+- graph-owned CommonJS modules use synchronous Bun `onLoad` object modules exposing runtime own-string export keys, including computed and non-enumerable names. `default` remains the complete `module.exports` value. The per-context evaluator preserves cycles and `require`/import identity. Required host ESM shims are prepared before synchronous evaluation. No generated facade files or AST named-export reconstruction are needed
 - bundled host modules use Bun's native object loader. Modules exporting `theme` add a thin ESM binding bridge so the existing `theme` import follows host assignments synchronously without replacing the UI's change listener
 - package `imports` and `exports` patterns prefer the longest prefix before `*`, then the longest complete pattern; exact matches take precedence and excluded targets never fall back to broader patterns
 - factory is selected by `getExtensionFactory(module)`: the module itself if it is a function, otherwise `module.default`
 - factory must be a function (`ExtensionFactory`) and may return `void` or a promise; loading awaits it before continuing to the next path
 
-Custom tools (`docs/custom-tools.md`) load through the same function with `reload: false`: the entry and its relative imports are imported without the `?mtime` tag, so each is evaluated once per process and shared between tools and sessions, while host-package rewriting still applies.
-
 If export is not a function, that path fails with a structured error and loading continues.
+
+### Contexts and reload
+
+- Custom tools use `loadLegacyPiModule()` with `reload: false`. Repeated or concurrent calls reuse one context, graph walk and entry import per canonical entry, under `?omp-context=<rank>`. The canonical entry is its real path, so symlink aliases reuse the same context. Each session still calls the tool factory with its own API.
+- Within each context, imports, re-exports and owned `require()` calls share one source record per graph file. Different canonical entries and default reloads use separate source records, including shared helpers and package dependencies.
+- A default reload reads edited source without replacing the entry's `reload: false` context. Default reloads re-evaluate reached package graph files and add separate records.
+- Each context keeps an immutable graph, module kinds, own/dependency classification and start rank. A process-wide counter assigns the rank before graph preparation.
+
+### Keys and diagnostics
+
+- Tagged records use `?mtime=<rank>`. All other context-owned source records use `?omp-context=<rank>`, with the same rank. Builtin adapters use `?omp-node-module=<rank>`.
+- Context keys appear in `require.cache`, `import.meta.url`, Bun messages and stack traces, including generated CommonJS frames. Graph CommonJS `require.cache` views hide ES records.
+- Physical `__filename`, `__dirname` and `fileURLToPath(import.meta.url)` results stay unchanged. Bare, relative, `#imports`, package-self, `import.meta.resolve` and `createRequire(import.meta.url)` resolution keep their physical bases.
+
+### Discovery and `require` ownership
+
+- Only relative or `#imports` paths from the entry make graph files extension-own. Package-name, absolute-path and `file:`-URL reaches alone make graph files package dependencies, including workspace packages. A package-name reach does not cancel an independent own path. Classification uses graph edges, not `node_modules` placement, and does not depend on traversal order.
+- Borrowed `require` calls resolve from their exporting file and retain the path to that exporter.
+- Literal imports, re-exports, `import()` and recognized direct/`.call`/`.apply` require calls discover source files. Discovery includes own-base `createRequire` results and exported graph require functions.
+- Required CommonJS package files join the graph when their require paths lead back to graph files, including across package roots. A foreign-base `createRequire` adds no discovery edge. Computed-only, hidden, `eval` and generated reaches discover no new target.
+- Owned require functions include CommonJS wrapper require, Bun's available ESM require, `import.meta.require` and results of bound `createRequire` factories. Calls to known graph targets keep the function's originating context. This includes stored, passed, exported, returned, indirect and computed calls, including calls from generated code. Computed `import()` of an already-known graph target also keeps the context. Other targets keep native resolution and identity.
+- The loader preserves statically referenced and captured require bindings. It does not give eval-only code a require binding that Bun would not supply.
+- `createRequire` acquisitions bind through literal static imports/re-exports, literal or computed `import()`, and owned require calls for `node:module` or `module`. They also bind through `process.getBuiltinModule` with literal or computed arguments.
+- Recognized process sources are global `process`, `globalThis.process` and the default `node:process` export. Dot access, destructuring and computed getter reads are recognized. Single-assignment `const`, `let` and `var` aliases of these process sources and getter values are included.
+- Bound factories return owned require functions with either the file's base or a foreign base. Fresh factories acquired by generated code or opaque outside code remain native. The loader neither patches global `Module.createRequire` nor infers a function's defining record from a call stack.
+
+### Host files, unowned selection and native preloads
+
+- Host-file identity follows the running host's actual resolutions and package real paths after symlinks. A separate same-name package at another real path is not a host file. Host native records remain independent, and host plain paths stay native.
+- A relative or `#imports` own path can admit a host file under that context's key. Once admitted, every reach within that context uses its contextual record. A context with no own path uses the host's native record, including relative reaches from a package dependency.
+- Unowned calls first respect existing bindings, native preloads and the ES package-dependency plain-record exception described below. Otherwise they select the prepared in-flight context tagging the target with the smallest rank. Without such a tagger, they select the earliest-started prepared retained context holding the target, including `reload: false` contexts.
+- Selection materializes only that context's record, without another host-only evaluation. Graphs remain private until preparation succeeds. A later preparation can change which context wins subsequent unowned calls, while earlier holders retain their records.
+- The ES package-dependency exception uses one independent plain-path record with native, unowned require capabilities. It also applies to absolute-path-only and `file:`-URL-only reaches, and without an in-flight tagger. It adds one separately counted plain evaluation if that record is absent.
+- A user's command or script can load an extension file natively by plain path before the hook serves it. The context never adopts that native record. The extension can still reach it through an existing holder and that holder's original imports and require bindings. This can add a native evaluation outside context evaluations.
+- Native host evaluations count separately once per file version, without counting the same preload twice. These are separate counts, not a fixed process-wide evaluation ceiling.
+
+### First ES-own transitions
+
+- The first ES-own transition removes the plain `require.cache` key, except canonical host native records, reserved ES package-dependency records and qualifying CommonJS records.
+- A CommonJS record qualifies only when the file's own facts do not establish ES kind. The hook must also have served that CommonJS record, or a walk must hold the file as CommonJS.
+- An earlier CommonJS-own join is not an ES-own transition. An ES namespace does not qualify as an ordinary CommonJS record. Existing holders keep removed records.
+
+### Preparation/evaluation failures and top-level `await`
+
+- If preparation fails before entry import, joined callers receive that error and the failed context is not retained. A later `reload: false` call starts a new context, rank and graph walk.
+- Read errors for resolved graph files fail preparation, except missing-file errors.
+- Once entry import starts, initialization failures follow the same Bun version's native cache behavior. On Bun 1.4.5, a failed CommonJS body runs again on the next require. An ES initialization failure stays cached. Failed attempts count separately from completed evaluations.
+- CommonJS primitive exports, late mutations/reassignments, partial cycle exports and `module.loaded` match native Bun for ES-import and require entry. ES live bindings, cycles, default/no-default shape and `__esModule` interop follow native Bun.
+- After entry settlement, a first lazy reach reads disk, then later reaches reuse its record.
+- An owned require during pending top-level await gets Bun's native refusal without a second evaluation. After settlement, it gets the context's record.
+
+### Native assets and Bun 1.4.5 plain-path typed-import limit
+
+- Graph-owned asset imports use `?omp-native-import=<type>` for Bun's native asset interpretation, including `text`, `file` and `json`. Asset reaches do not add code-discovery edges.
+- Static attributes and runtime import options preserve native values, unsupported-type errors and getter order.
+- Default reloads append `&mtime=<rank>` for fresh assets, including assets reached from package dependencies. `reload: false` retains its first native asset record, including native live-handle behavior.
+- On Bun 1.4.5, an outside-load plain-path typed import intercepted by the code hook receives the code module, not the asset. This is a Bun hook limitation, not graph-owned asset behavior.
 
 ---
 
