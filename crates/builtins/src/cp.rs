@@ -3992,6 +3992,9 @@ fn copy_data(
 	let source_file = filesystem.open(&source_fs).map_err(|e| {
 		CpError::IoErrContext(e, format!("cannot open {} for reading", source.quote()))
 	})?;
+	// Claim the native source before any path clone or streamed copy: those
+	// routes must not leave each source open in the command's VFS pool.
+	let source_native = source_file.native();
 	let opened = source_file.metadata().ok().and_then(|metadata| metadata.file_id());
 	let replaced =
 		|| CpError::Error(format!("skipping file {}, as it was replaced while being copied", source.quote()));
@@ -4014,13 +4017,12 @@ fn copy_data(
 	}
 
 	let mut reflink_debug = OffloadReflinkDebug::No;
-	// `always`, and every clone on macOS, goes by path: a failed clone then
-	// leaves no empty `dest` behind, and an APFS clone carries the source's
-	// timestamps, which a copy does not. The clone opens the source again by
-	// its path, which must still name the file opened above: where it no
-	// longer does, `always` fails as above, and `auto` copies the file opened,
-	// as GNU cp, which clones from its descriptor, does. A swap between this
-	// check and the clone's own lookup is not seen.
+	// `always`, and every clone on macOS, creates by path: a failed clone
+	// then leaves no empty `dest` behind, and an APFS clone carries the
+	// source's timestamps. The path must still name the file opened above:
+	// otherwise `always` fails, and `auto` copies the opened file. Platforms
+	// with descriptor cloning reuse that validated source; macOS still
+	// clones by path, so a swap after this check is not seen there.
 	let clone_by_path = native
 		&& !source_is_stream
 		&& match options.reflink_mode {
@@ -4039,7 +4041,14 @@ fn copy_data(
 		} else {
 			// The clone creates `dest` without the filesystem facade.
 			filesystem.note_change(&dest_fs);
-			match omp_iso::cow::clone_file(&source_fs, &dest_fs) {
+			#[cfg(any(target_os = "linux", target_os = "android", windows))]
+			let cloned = match source_native {
+				Some(source) => omp_iso::cow::clone_file_from(source, &dest_fs),
+				None => omp_iso::cow::clone_file(&source_fs, &dest_fs),
+			};
+			#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+			let cloned = omp_iso::cow::clone_file(&source_fs, &dest_fs);
+			match cloned {
 				Ok(clone) => {
 					// The clone's times, owner and mode are set through the
 					// descriptor it was made with, as GNU sets them on the one it
@@ -4138,6 +4147,13 @@ fn copy_data(
 		Err(error) => return Err(cannot_create(error)),
 	};
 
+	// Claim the destination as soon as it is open, as the source is: every
+	// return below then closes it, rather than leave it in the command's VFS
+	// pool while cp goes on to other files.
+	let dest_native = dest_file.native();
+	#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+	let _ = (source_native, dest_native);
+
 	// `always` gets here only with a source that is not a regular file (any
 	// other was cloned by path above, or refused): GNU cp asks for the clone
 	// on its descriptors here too, and reports the answer. A destination this
@@ -4145,7 +4161,7 @@ fn copy_data(
 	// cp has already truncated it.
 	let always_cloned = if options.reflink_mode == ReflinkMode::Always {
 		#[cfg(any(target_os = "linux", target_os = "android", windows))]
-		let answer = match (source_file.native(), dest_file.native()) {
+		let answer = match (source_native, dest_native) {
 			(Some(source_native), Some(dest_native)) => omp_iso::cow::clone_open(source_native, dest_native),
 			_ => Err(operation_not_supported()),
 		};
@@ -4171,7 +4187,7 @@ fn copy_data(
 	// share extents (another filesystem, ext4, NTFS, ...). A source
 	// filesystem that refused once is not asked again.
 	#[cfg(any(target_os = "linux", target_os = "android", windows))]
-	let cloned = match (source_file.native(), dest_file.native()) {
+	let cloned = match (source_native, dest_native) {
 		_ if always_cloned => true,
 		(Some(source_native), Some(dest_native))
 			if native && !source_is_stream && options.reflink_mode == ReflinkMode::Auto =>
@@ -4226,7 +4242,7 @@ fn copy_data(
 		}
 	} else {
 		#[cfg(any(target_os = "linux", target_os = "android"))]
-		let fast = match (native, source_file.native(), dest_file.native(), source_metadata.native()) {
+		let fast = match (native, source_native, dest_native, source_metadata.native()) {
 			(true, Some(source_native), Some(dest_native), Some(source_stat)) => {
 				// Only a FIFO the open found, possibly through a symlink, is one.
 				let dest_is_fifo = match dest_metadata {
@@ -7082,6 +7098,79 @@ mod tests {
 		}
 	}
 
+	/// An explicit clone into a new or singly-linked destination needs only
+	/// the validated source and one destination descriptor. Even where the
+	/// filesystem cannot clone, it must report the clone's error, not EMFILE
+	/// from reopening the source. The isolated child owns the process limit.
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[test]
+	fn a_forced_clone_needs_only_two_copy_descriptors() {
+		if !crate::own_process::own_process() {
+			return;
+		}
+		let fixture = crate::deep_tree::tempdir();
+		let source = fixture.path().join("a");
+		fs::write(&source, b"A").unwrap();
+		let probe = fixture.path().join("probe");
+		let answer = omp_iso::cow::clone_open(
+			&fs::File::open(&source).unwrap(),
+			&fs::OpenOptions::new().write(true).create_new(true).open(&probe).unwrap(),
+		);
+		fs::remove_file(&probe).unwrap();
+		let _limit = crate::deep_tree::limit_descriptors(32);
+
+		for existing in [false, true] {
+			let dest = fixture.path().join("b");
+			if existing {
+				fs::write(&dest, b"old").unwrap();
+			}
+			let mut held = Vec::new();
+			loop {
+				match fs::File::open("/dev/null") {
+					Ok(file) => held.push(file),
+					Err(error) => {
+						assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+						break;
+					},
+				}
+			}
+			// Leave exactly two slots for cp, independently of libtest's
+			// own descriptors, and retain every other slot through assertions.
+			drop(held.pop().expect("one descriptor slot"));
+			drop(held.pop().expect("a second descriptor slot"));
+			let (code, capture) =
+				run_util::<Cp>(&["--reflink=always", "a", "b"], "", fixture.path());
+			match &answer {
+				Ok(()) => {
+					assert_eq!((code, capture.err()), (0, String::new()), "existing={existing}");
+					assert_eq!(fs::read(&dest).unwrap(), b"A");
+				},
+				Err(error) => {
+					assert_eq!(
+						(code, capture.err()),
+						(1, format!("cp: failed to clone 'b' from 'a': {}\n", crate::host::strip_errno(error))),
+						"existing={existing}"
+					);
+					if existing {
+						assert_eq!(fs::read(&dest).unwrap(), b"old");
+					} else {
+						assert!(fs::symlink_metadata(&dest).is_err());
+					}
+				},
+			}
+			let mut names: Vec<_> = fs::read_dir(fixture.path())
+				.unwrap()
+				.map(|entry| entry.unwrap().file_name())
+				.collect();
+			names.sort();
+			let expected: &[&str] = if existing || answer.is_ok() { &["a", "b"] } else { &["a"] };
+			assert_eq!(names, expected, "no temporary clone is left");
+			if dest.exists() {
+				fs::remove_file(&dest).unwrap();
+			}
+		}
+	}
+
 	/// `cp --reflink=always` reports the answer of the clone itself, as GNU
 	/// cp 9.4 and 9.7 do (`failed to clone 'b' from 'a': ` and its error
 	/// text), and leaves no `b` behind: in one directory, whatever `FICLONE`
@@ -7416,10 +7505,8 @@ mod tests {
 
 	/// `cp -r` copies a tree deeper than the open-file limit, as GNU cp does:
 	/// the walk reads each directory whole before it goes below, so it holds
-	/// no descriptor per level (100 levels under a limit of 32, where cp's
-	/// walk failed with "Too many open files" while it still held a descriptor
-	/// per level). In a process of its own, since the limit belongs to the
-	/// whole process.
+	/// no descriptor per level (300 levels under a limit of 32). In a process
+	/// of its own, since the limit belongs to the whole process.
 	#[cfg(unix)]
 	#[test]
 	fn copies_a_tree_deeper_than_the_descriptor_limit() {
@@ -7430,19 +7517,17 @@ mod tests {
 		}
 		let fixture = crate::deep_tree::tempdir();
 		let _trees = [RemoveTree(fixture.path().join("src")), RemoveTree(fixture.path().join("dst"))];
-		file_chain(&fixture.path().join("src"), 100);
+		file_chain(&fixture.path().join("src"), 300);
 		let _limit = limit_descriptors(32);
 		let (code, capture) = run_util::<Cp>(&["-r", "src", "dst"], "", fixture.path());
 		assert_eq!((code, capture.err().as_str()), (0, ""));
-		assert_file_chain(&fixture.path().join("dst"), 100);
+		assert_file_chain(&fixture.path().join("dst"), 300);
 	}
 
-	/// `cp -r` copies a chain of 200 levels on a thread with 256 KiB of
+	/// `cp -r` copies a chain of 1,500 levels on a thread with 256 KiB of
 	/// stack: the walk keeps its directories on a stack of its own, so depth
-	/// costs no thread stack. Before it did, the walk recursed per level and
-	/// overflowed that stack by 63 levels in a debug build; deeper chains
-	/// prove nothing more, and each level's lookups by path cost more. An
-	/// overflow ends the process, so the test runs in a process of its own.
+	/// costs no thread stack. An overflow ends the process, so the test runs
+	/// in a process of its own.
 	#[cfg(unix)]
 	#[test]
 	fn copies_a_tree_deeper_than_the_stack() {
@@ -7453,7 +7538,7 @@ mod tests {
 		}
 		let fixture = crate::deep_tree::tempdir();
 		let _trees = [RemoveTree(fixture.path().join("src")), RemoveTree(fixture.path().join("dst"))];
-		file_chain(&fixture.path().join("src"), 200);
+		file_chain(&fixture.path().join("src"), 1_500);
 		let cwd = fixture.path().to_path_buf();
 		let (code, err) = std::thread::Builder::new()
 			.stack_size(256 * 1024)
@@ -7465,7 +7550,7 @@ mod tests {
 			.join()
 			.unwrap();
 		assert_eq!((code, err.as_str()), (0, ""));
-		assert_file_chain(&fixture.path().join("dst"), 200);
+		assert_file_chain(&fixture.path().join("dst"), 1_500);
 	}
 
 	/// The walk follows a symbolic link deep in the tree only when asked: `-r`

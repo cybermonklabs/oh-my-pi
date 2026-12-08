@@ -2325,9 +2325,10 @@ mod tests {
 	/// out of its subdirectory. Redox removes through the provider walk rather
 	/// than the descriptor walk, so it is not covered.
 	///
-	/// Keep the chain shallow beyond that: on macOS every file operation slows
-	/// with its directory's depth, so building and removing the chain grows
-	/// quadratically, and 5,000 levels took over five minutes.
+	/// This 1,100-level case uses the ambient open-file limit. On macOS every
+	/// file operation slows with its directory's depth, so building and
+	/// removing the chain grows quadratically. Historically, 5,000 levels took
+	/// over five minutes.
 	#[cfg(all(unix, not(target_os = "redox")))]
 	#[test]
 	fn removes_a_directory_chain_deeper_than_the_stack() {
@@ -2340,6 +2341,9 @@ mod tests {
 		const { assert!(DEPTH * (NAME.len() + 1) > libc::PATH_MAX as usize) };
 		let cwd = tempdir().unwrap();
 		let root = cwd.path().join("deep");
+		// Whatever rm leaves is removed before `cwd` drops, whose
+		// `remove_dir_all` would hold one descriptor per level of the chain.
+		let _chain = crate::deep_tree::RemoveTree(root.clone());
 		std::fs::create_dir(&root).unwrap();
 		let mut dir = DirFd::open(&root, SymlinkBehavior::NoFollow).unwrap();
 		for _ in 0..DEPTH {
@@ -2352,6 +2356,100 @@ mod tests {
 		let cwd_path = cwd.path().to_path_buf();
 		let (code, err) = std::thread::Builder::new()
 			.stack_size(256 * 1024)
+			.spawn(move || {
+				let (code, capture) = run_util::<Rm>(&["-rf", "deep"], "", cwd_path);
+				(code, capture.err())
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert!(!root.exists(), "rm -rf left the chain behind");
+	}
+
+	/// A 400-level directory chain past `PATH_MAX`, with a file at every
+	/// level, must be removed on a 256 KiB stack under an open-file limit of
+	/// 32. The limit belongs to the whole process, so the test runs in its
+	/// own process.
+	#[cfg(all(unix, not(target_os = "redox")))]
+	#[test]
+	fn removes_a_directory_chain_deeper_than_the_stack_with_32_descriptors() {
+		use std::ffi::OsStr;
+
+		use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		const DEPTH: usize = 400;
+		const NAME: &str = "level-of-the-chain";
+		const { assert!(DEPTH * (NAME.len() + 1) > libc::PATH_MAX as usize) };
+		let cwd = crate::deep_tree::tempdir();
+		let root = cwd.path().join("deep");
+		// Whatever rm leaves is removed before `cwd` drops, whose
+		// `remove_dir_all` would hold one descriptor per level of the chain.
+		let _chain = crate::deep_tree::RemoveTree(root.clone());
+		std::fs::create_dir(&root).unwrap();
+		let mut dir = DirFd::open(&root, SymlinkBehavior::NoFollow).unwrap();
+		for _ in 0..DEPTH {
+			dir.open_file_at(OsStr::new("f")).unwrap();
+			dir.mkdir_at(OsStr::new(NAME), 0o755).unwrap();
+			dir = dir.open_subdir(OsStr::new(NAME), SymlinkBehavior::NoFollow).unwrap();
+		}
+		drop(dir);
+		let _limit = crate::deep_tree::limit_descriptors(32);
+
+		let cwd_path = cwd.path().to_path_buf();
+		let (code, err) = std::thread::Builder::new()
+			.stack_size(256 * 1024)
+			.spawn(move || {
+				let (code, capture) = run_util::<Rm>(&["-rf", "deep"], "", cwd_path);
+				(code, capture.err())
+			})
+			.unwrap()
+			.join()
+			.unwrap();
+
+		assert_eq!((code, err.as_str()), (0, ""));
+		assert!(!root.exists(), "rm -rf left the chain behind");
+	}
+
+	/// A 5,000-level directory chain must be removed on a 512 KiB stack.
+	/// Every level holds an empty file, so the walk resumes listing after
+	/// returning from a subdirectory. An overflow aborts the process, so
+	/// the test runs in its own process.
+	///
+	/// This isolated workload deliberately retains all 5,000 levels despite
+	/// the historical macOS cost noted above.
+	#[cfg(all(unix, not(target_os = "redox")))]
+	#[test]
+	fn removes_a_5000_level_directory_chain_deeper_than_the_stack() {
+		use std::ffi::OsStr;
+
+		use uucore::safe_traversal::{DirFd, SymlinkBehavior};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		const DEPTH: usize = 5_000;
+		let cwd = crate::deep_tree::tempdir();
+		let root = cwd.path().join("deep");
+		// Whatever rm leaves is removed before `cwd` drops, whose
+		// `remove_dir_all` would hold one descriptor per level of the chain.
+		let _chain = crate::deep_tree::RemoveTree(root.clone());
+		std::fs::create_dir(&root).unwrap();
+		let mut dir = DirFd::open(&root, SymlinkBehavior::NoFollow).unwrap();
+		for _ in 0..DEPTH {
+			dir.open_file_at(OsStr::new("f")).unwrap();
+			dir.mkdir_at(OsStr::new("d"), 0o755).unwrap();
+			dir = dir.open_subdir(OsStr::new("d"), SymlinkBehavior::NoFollow).unwrap();
+		}
+		drop(dir);
+
+		let cwd_path = cwd.path().to_path_buf();
+		let (code, err) = std::thread::Builder::new()
+			.stack_size(512 * 1024)
 			.spawn(move || {
 				let (code, capture) = run_util::<Rm>(&["-rf", "deep"], "", cwd_path);
 				(code, capture.err())

@@ -13,6 +13,11 @@
 
 ### Fixed
 
+- Fixed the bash tool's `find` crashing the whole session with a stack overflow on deep directory trees; traversal no longer adds a thread-stack frame per level
+- Fixed the embedded shell's `cp -r` and cross-filesystem directory `mv` failing on deep trees: native copying holds at most two copy descriptors at a time except for transactional cloning into a hard-linked destination, whose rollback backup uses a bounded number independent of depth; the copy no longer uses a stack frame per level, and moved-source removal uses a bounded number of descriptors (300 levels under a limit of 32; 1,500 levels on a 256 KiB stack)
+- An explicit native `cp --reflink=always` into a new or singly-linked file reuses its already-open source instead of opening the source a second time, including when the filesystem refuses the clone
+- The bash tool's built-in `rsync` now escapes non-ASCII bytes in the file names it prints when the shell's locale is C/POSIX, the way rsync 3.5.1 does; a UTF-8 locale and `--8-bit-output` print them unescaped ([#17401](https://github.com/can1357/oh-my-pi/pull/17401) by [@sjawhar](https://github.com/sjawhar))
+- Native filesystem cleanup can remove a directory from a writable, searchable parent without permission to read that parent's entries on Linux, Android, macOS and iOS; symbolic-link operands on FreeBSD, DragonFly, NetBSD and OpenBSD are removed without following them instead of failing with a symlink error
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 - A walk of a host directory that does not follow symlinks (`grep()`, `grep -r`, `rg`, `find -delete` without `-L`, `ast-grep` and `astGrep`/`astEdit` without following links) no longer reads, rewrites or deletes a file through a symlink swapped in after the walk listed it: the file is reached below the walk's own open root, and a swapped directory makes that file's read, write or removal fail instead of reaching outside the tree
 - `find -delete` reports a failed removal as GNU find does (`find: cannot delete 'path': reason`, exit status 1), and `find . -delete` keeps `.` without an error

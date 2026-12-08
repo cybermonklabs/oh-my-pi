@@ -20,11 +20,11 @@ use crate::{
 	types::{FileId, FileKind, FileTime, NodeKind, Permissions, StatFs, SymlinkKind},
 };
 
-fn cstr(path: &Path) -> io::Result<CString> {
+pub(super) fn cstr(path: &Path) -> io::Result<CString> {
 	CString::new(path.as_os_str().as_bytes()).map_err(|_| nul_in_path())
 }
 
-fn cvt(ret: libc::c_int) -> io::Result<()> {
+pub(super) fn cvt(ret: libc::c_int) -> io::Result<()> {
 	(ret != -1).ok_or_else(io::Error::last_os_error)
 }
 

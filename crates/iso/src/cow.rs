@@ -73,6 +73,24 @@ use std::{
 /// back failed too, `dst` is left empty and the error names the file beside
 /// it that holds its data.
 pub fn clone_file(src: &Path, dst: &Path) -> io::Result<File> {
+	clone_file_with(CloneSource::Path(src), dst)
+}
+
+/// [`clone_file`] using an already-open source without reopening its path.
+///
+/// Destination creation, replacement, ownership, permissions and failure
+/// cleanup are the same as for a path source. The source's position is not
+/// changed.
+///
+/// # Errors
+///
+/// As [`clone_file`], except the source is already open.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+pub fn clone_file_from(src: &File, dst: &Path) -> io::Result<File> {
+	clone_file_with(CloneSource::Open(src), dst)
+}
+
+fn clone_file_with(src: CloneSource<'_>, dst: &Path) -> io::Result<File> {
 	let existing = match fs::metadata(dst) {
 		Ok(metadata) if metadata.is_file() => Some(metadata),
 		Ok(_) => return Err(unsupported("destination is not a regular file")),
@@ -80,7 +98,7 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<File> {
 		Err(err) => return Err(err),
 	};
 	match existing {
-		None => clone_new(src, dst).map(clone_of),
+		None => src.clone_new(dst),
 		// Swap the file a symlinked `dst` names, as an in-place copy writes it.
 		Some(metadata) => clone_over(src, &fs::canonicalize(dst)?, &metadata),
 	}
@@ -150,12 +168,37 @@ const fn clone_of(dst: File) -> File {
 	dst
 }
 
+/// A path opened only when cloning starts, or a descriptor the caller owns.
+enum CloneSource<'a> {
+	Path(&'a Path),
+	#[cfg(any(target_os = "linux", target_os = "android", windows))]
+	Open(&'a File),
+}
+
+impl CloneSource<'_> {
+	fn clone_new(self, dst: &Path) -> io::Result<File> {
+		match self {
+			Self::Path(src) => clone_new(src, dst).map(clone_of),
+			#[cfg(any(target_os = "linux", target_os = "android", windows))]
+			Self::Open(src) => clone_new_from(src, dst),
+		}
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn with_open<T>(self, clone: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+		match self {
+			Self::Path(src) => clone(&File::open(src)?),
+			Self::Open(src) => clone(src),
+		}
+	}
+}
+
 /// Replaces the regular file `dst` (described by `metadata`) with a clone of
 /// `src` made beside it, when the swap passes for an in-place copy. The
 /// clone takes `dst`'s owner and mode through its own descriptor before the
 /// rename, and is returned open. A `dst` with other hard links is cloned
 /// into instead ([`clone_in_place`]).
-fn clone_over(src: &Path, dst: &Path, metadata: &Metadata) -> io::Result<File> {
+fn clone_over(src: CloneSource<'_>, dst: &Path, metadata: &Metadata) -> io::Result<File> {
 	let file = fs::OpenOptions::new()
 		.write(true)
 		.open(dst)
@@ -166,7 +209,7 @@ fn clone_over(src: &Path, dst: &Path, metadata: &Metadata) -> io::Result<File> {
 	drop(file);
 
 	let temp = temp_beside(dst);
-	let clone = clone_of(clone_new(src, &temp)?);
+	let clone = src.clone_new(&temp)?;
 	#[cfg(test)]
 	AFTER_CLONE.with_borrow_mut(|hook| {
 		if let Some(hook) = hook.as_mut() {
@@ -226,27 +269,38 @@ thread_local! {
 /// destination's own end (`EINVAL` otherwise), so a shorter such source goes
 /// through [`clone_shrinking`].
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn clone_in_place(src: &Path, dst: &Path, file: File, metadata: &Metadata) -> io::Result<File> {
-	let src = File::open(src)?;
-	let source = src.metadata()?;
-	match imp::clone_into(&src, &file) {
-		Ok(()) => {
-			file.set_len(source.len())?;
-			Ok(file)
-		},
-		Err(err)
-			if err.raw_os_error() == Some(libc::EINVAL)
-				&& source.is_file()
-				&& source.len() < metadata.len() =>
-		{
-			clone_shrinking(&src, dst, file, metadata)
-		},
-		Err(err) => Err(err),
-	}
+fn clone_in_place(
+	src: CloneSource<'_>,
+	dst: &Path,
+	file: File,
+	metadata: &Metadata,
+) -> io::Result<File> {
+	src.with_open(|src| {
+		let source = src.metadata()?;
+		match imp::clone_into(src, &file) {
+			Ok(()) => {
+				file.set_len(source.len())?;
+				Ok(file)
+			},
+			Err(err)
+				if err.raw_os_error() == Some(libc::EINVAL)
+					&& source.is_file()
+					&& source.len() < metadata.len() =>
+			{
+				clone_shrinking(src, dst, file, metadata)
+			},
+			Err(err) => Err(err),
+		}
+	})
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn clone_in_place(_src: &Path, _dst: &Path, _file: File, _metadata: &Metadata) -> io::Result<File> {
+fn clone_in_place(
+	_src: CloneSource<'_>,
+	_dst: &Path,
+	_file: File,
+	_metadata: &Metadata,
+) -> io::Result<File> {
 	Err(unsupported("destination has other hard links"))
 }
 
@@ -265,6 +319,10 @@ fn clone_in_place(_src: &Path, _dst: &Path, _file: File, _metadata: &Metadata) -
 /// `dst` is left empty and the kept file is left in place, and the error
 /// names it: the old data is never lost. This path needs read access to
 /// `dst` and write access to its directory, which GNU does not.
+///
+/// Alongside the caller's source and writable destination, this holds one
+/// readable destination and one backup: four clone descriptors, independent
+/// of tree depth, not a count of the caller's other descriptors.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn clone_shrinking(src: &File, dst: &Path, file: File, metadata: &Metadata) -> io::Result<File> {
 	use std::os::unix::{
@@ -427,17 +485,24 @@ fn clone_new(src: &Path, dst: &Path) -> io::Result<File> {
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub(crate) fn clone_new(src: &Path, dst: &Path) -> io::Result<(File, File)> {
 	let src = File::open(src)?;
+	let dst = clone_new_from(&src, dst)?;
+	Ok((src, dst))
+}
+
+/// Exclusive creation and clone cleanup shared by path and open sources.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+fn clone_new_from(src: &File, dst: &Path) -> io::Result<File> {
 	let mut options = fs::OpenOptions::new();
 	options.write(true).create_new(true);
 	#[cfg(unix)]
 	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
 	let dst_file = options.open(dst)?;
-	if let Err(err) = imp::clone_into(&src, &dst_file) {
+	if let Err(err) = imp::clone_into(src, &dst_file) {
 		drop(dst_file);
 		let _ = fs::remove_file(dst);
 		return Err(err);
 	}
-	Ok((src, dst_file))
+	Ok(dst_file)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
@@ -698,6 +763,107 @@ mod tests {
 			.collect();
 		names.sort();
 		names
+	}
+
+	/// The transactional helper needs four clone descriptors, not three:
+	/// source, writable destination, readable destination and backup. Call it
+	/// directly so even a filesystem without reflinks reaches the real
+	/// backup FICLONE under the same budget, rather than skipping the path.
+	#[test]
+	fn shrinking_clone_has_a_four_descriptor_budget() {
+		const CHILD: &str = "OMP_ISO_SHRINK_DESCRIPTOR_CHILD";
+		const COMPLETE: &str = "shrinking clone descriptor probe completed";
+
+		let current = std::thread::current();
+		let test = current.name().expect("the test thread has its exact name");
+		if !std::env::var_os(CHILD).is_some_and(|name| name == test) {
+			// Follow builtins' exact-test re-exec convention, locally: only
+			// this child's limit changes, never the shared libtest process.
+			let ran = std::process::Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", test, "--test-threads=1", "--nocapture"])
+				.env(CHILD, test)
+				.output()
+				.unwrap();
+			let out = String::from_utf8_lossy(&ran.stdout);
+			let err = String::from_utf8_lossy(&ran.stderr);
+			assert!(ran.status.success(), "{test} failed in its child:\n{out}{err}");
+			assert!(
+				out.contains(&format!("test {test} ..."))
+					&& out.contains("1 passed")
+					&& out.lines().any(|line| line == COMPLETE),
+				"{test} did not complete exactly in its child:\n{out}{err}"
+			);
+			print!("{out}");
+			eprint!("{err}");
+			return;
+		}
+
+		let mut old = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+		// SAFETY: reads this process's limit; the result is checked.
+		assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut old) }, 0);
+		let limit = libc::rlimit { rlim_cur: old.rlim_cur.min(32), rlim_max: old.rlim_max };
+		// SAFETY: this exact-test child only lowers its own soft limit.
+		// It exits after this test, so no limit is raised to restore it.
+		assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) }, 0);
+
+		let temp = Scratch::under(&std::env::temp_dir()).unwrap();
+		let src = temp.0.join("a");
+		let dst = temp.0.join("b");
+		let other = temp.0.join("c");
+		fs::write(&src, b"new").unwrap();
+		fs::write(&dst, b"older").unwrap();
+		fs::hard_link(&dst, &other).unwrap();
+		// This is the helper's first clone: the old destination into a new
+		// backup. Its actual syscall result is the four-slot row's oracle.
+		let backup_error = kernel(&dst, &temp.0);
+		for budget in [3, 4] {
+			fs::write(&dst, b"older").unwrap();
+			let before = names(&temp.0);
+			let source = File::open(&src).unwrap();
+			let file = fs::OpenOptions::new().write(true).open(&dst).unwrap();
+			let metadata = file.metadata().unwrap();
+			assert_eq!(metadata.nlink(), 2);
+			let mut held = Vec::new();
+			loop {
+				match File::open("/dev/null") {
+					Ok(file) => held.push(file),
+					Err(error) => {
+						assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+						break;
+					},
+				}
+			}
+			// Source and writable destination already occupy two slots.
+			for _ in 2..budget {
+				drop(held.pop().expect("a reserved helper descriptor slot"));
+			}
+			let got = super::clone_shrinking(&source, &dst, file, &metadata).map(drop);
+			drop(source);
+			drop(held);
+			let want = if budget == 3 {
+				Some(libc::EMFILE)
+			} else {
+				backup_error
+			};
+			assert_eq!(
+				got.map_err(|error| error.raw_os_error()),
+				want.map_or(Ok(()), |code| Err(Some(code))),
+				"budget={budget}"
+			);
+			let expected = if budget == 4 && backup_error.is_none() {
+				&b"new"[..]
+			} else {
+				&b"older"[..]
+			};
+			for path in [&dst, &other] {
+				assert_eq!(fs::read(path).unwrap(), expected, "budget={budget}: {path:?}");
+				let after = fs::metadata(path).unwrap();
+				assert_eq!((after.dev(), after.ino()), (metadata.dev(), metadata.ino()));
+				assert_eq!(after.nlink(), 2);
+			}
+			assert_eq!(names(&temp.0), before, "budget={budget}: no backup is left");
+		}
+		println!("\n{COMPLETE}");
 	}
 
 	/// Clones `src` to a new `b` and over an existing `c` in `dir`, and

@@ -2033,4 +2033,38 @@ mod tests {
 			(code, capture.err())
 		});
 	}
+
+	/// A cross-filesystem move copies and removes all 300 levels under a
+	/// 32-descriptor limit. The limit belongs to the isolated process.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn moves_a_tree_deeper_than_the_descriptor_limit_to_another_file_system() {
+		use std::os::unix::fs::MetadataExt as _;
+
+		use crate::deep_tree::{RemoveTree, assert_file_chain, file_chain, limit_descriptors};
+
+		let temp_root = crate::deep_tree::temp_root();
+		let device = |path: &std::path::Path| fs::metadata(path).map(|metadata| metadata.dev());
+		match (device("/dev/shm".as_ref()), device(&temp_root)) {
+			(Ok(shm), Ok(temp)) if shm != temp => {},
+			(shm, temp) => {
+				eprintln!("skipped: /dev/shm ({shm:?}) and the temporary directory ({temp:?}) are not two file systems");
+				return;
+			},
+		}
+		if !crate::own_process::own_process() {
+			return;
+		}
+		let to = tempfile::tempdir_in(&temp_root).unwrap();
+		let from = tempfile::tempdir_in("/dev/shm").unwrap();
+		let src = from.path().join("src");
+		let dst = to.path().join("dst");
+		let _trees = [RemoveTree(src.clone()), RemoveTree(dst.clone())];
+		file_chain(&src, 300);
+		let _limit = limit_descriptors(32);
+		let (code, capture) = run_util::<Mv>(&[src.to_str().unwrap(), dst.to_str().unwrap()], "", to.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert!(!src.exists(), "the source is gone");
+		assert_file_chain(&dst, 300);
+	}
 }

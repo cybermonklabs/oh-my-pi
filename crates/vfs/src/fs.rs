@@ -1315,7 +1315,7 @@ impl Fs {
 		match route {
 			Route::Native => {
 				self.scope.touch(path);
-				std::fs::remove_dir_all(path)
+				native::remove_dir_all(path)
 			},
 			Route::Provider(provider) => self.guard(provider.remove_dir_all(path)).await,
 			Route::Mounted(_) => Err(not_permitted()),
@@ -1993,7 +1993,7 @@ impl BlockingFs {
 		match route {
 			Route::Native => {
 				self.fs.scope.touch(path);
-				std::fs::remove_dir_all(path)
+				native::remove_dir_all(path)
 			},
 			Route::Provider(provider) => self.run(provider.remove_dir_all(path)),
 			Route::Mounted(_) => Err(not_permitted()),

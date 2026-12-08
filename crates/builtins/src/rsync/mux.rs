@@ -2934,8 +2934,12 @@ mod tests {
 	/// The timeout is large against a stall of the reading thread: the product
 	/// times out, rightly, once a stall passes half the timeout (at `--timeout=2`
 	/// a 1.5 s stall did).
+	/// It runs in its own process, away from other tests' threads.
 	#[test]
 	fn blocked_sender_sends_keepalives_instead_of_timing_out() {
+		if !crate::own_process::own_process() {
+			return;
+		}
 		let timeout = Duration::from_secs(10);
 		let (mut r, _tx, cancel) = blocking_reader(Some(timeout));
 		let sink = Sink::default();
