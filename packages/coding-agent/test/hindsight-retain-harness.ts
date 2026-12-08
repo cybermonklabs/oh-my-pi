@@ -848,12 +848,13 @@ export class Process {
 	}
 }
 
-/**
- * Listeners start retains without exposing a promise; each `Bun.sleep(0)` drains every
- * microtask the fake bank chains, and five bound the wait.
- */
+/** Drains microtasks and I/O over five real event-loop turns, even with fake timers. */
 export async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await Bun.sleep(0);
+	for (let i = 0; i < 5; i++) {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await promise;
+	}
 }
 
 /** How long a test waits for a held call: a client that never makes it fails the test on an assertion. */
