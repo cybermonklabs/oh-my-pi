@@ -1,9 +1,10 @@
 /**
- * A staged preview asks the model to resolve it with `write`; when the model calls another tool, the agent loop forces
- * `write` for one turn. Anthropic keys the cached messages on `tool_choice`, so on a model that takes a forced choice
- * that turn writes messages the next request, back on the default choice, does not read, and refreshes none of the
- * entry the turn before it left: the entry the session tracks (its status, what the warmer keeps warm) must stay that
- * one. A model that takes no forced choice gets the turn with `auto`, which reads and extends the entry as any turn does.
+ * A staged preview asks the model to resolve it with a `resolve` or `reject` command of `bash`; when the model calls
+ * another tool, the agent loop forces `bash` for one turn. Anthropic keys the cached messages on `tool_choice`, so on
+ * a model that takes a forced choice that turn writes messages the next request, back on the default choice, does not
+ * read, and refreshes none of the entry the turn before it left: the entry the session tracks (its status, what the
+ * warmer keeps warm) must stay that one. A model that takes no forced choice gets the turn with `auto`, which reads
+ * and extends the entry as any turn does.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -82,12 +83,12 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 					modelRegistry,
 					settings: Settings.isolated({ "providers.cacheRetention": "long" }),
 					model,
-					toolNames: ["read", "write"],
+					toolNames: ["read", "bash"],
 					contextFiles: [],
 					skills: [],
 				}));
 				try {
-					// A staged preview the model is asked to resolve with a `write` to xd://resolve.
+					// A staged preview the model is asked to resolve with a `resolve` command of `bash`.
 					session.toolChoiceQueue.registerPendingInvoker("preview-1", "ast_edit", () => "applied");
 					await session.prompt("apply the staged edit");
 				} finally {
@@ -102,7 +103,7 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 			if (!first || !second || !third) throw new Error("Expected three requests");
 			// Preconditions: only the second request carries a tool choice, forced or sent as auto.
 			expect(first.tool_choice).toBeUndefined();
-			expect(second.tool_choice).toEqual(forced ? { type: "tool", name: "write" } : { type: "auto" });
+			expect(second.tool_choice).toEqual(forced ? { type: "tool", name: "bash" } : { type: "auto" });
 			expect(third.tool_choice).toBeUndefined();
 
 			// The third request reads the entry the first one left, or the one the second one refreshed.

@@ -1,7 +1,7 @@
 /**
- * `/tan` starts its clone on the parent's system prompt as sent, a fixed prompt that lists the parent's `xd://`
- * devices in its catalog. The clone's first request sends that prompt byte for byte; it must not also carry a hidden
- * notice that the device inventory changed: no device was mounted or unmounted since that prompt was built, and the
+ * `/tan` starts its clone on the parent's system prompt as sent, a fixed prompt that lists the parent's tool
+ * commands in its catalog. The clone's first request sends that prompt byte for byte; it must not also carry a hidden
+ * notice that the command inventory changed: no command was mounted or unmounted since that prompt was built, and the
  * release sent no such notice.
  */
 import { afterEach, expect, it, vi } from "bun:test";
@@ -18,7 +18,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, gatewayModelsYml, mockGatewayFetch, textOf, withoutCacheControl } from "../helpers/anthropic-gateway";
 
-const MOUNT_NOTICE = "xd:// device inventory changed";
+const MOUNT_NOTICE = "Tool command inventory changed.";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -26,7 +26,7 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-it("sends no device inventory notice from a /tan clone of a prompt that lists the devices", async () => {
+it("sends no command inventory notice from a /tan clone of a prompt that lists the commands", async () => {
 	using dir = TempDir.createSync("@omp-tan-clone-device-notice-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 	const gateway = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
@@ -102,10 +102,11 @@ it("sends no device inventory notice from a /tan clone of a prompt that lists th
 		const parentRequest = gateway.requests[parentRequests - 1];
 		const cloneRequest = gateway.requests[parentRequests];
 		if (!parentRequest || !cloneRequest) throw new Error("Expected the parent's and the clone's requests");
-		// Preconditions: the clone sends the parent's prompt as sent, which lists the devices, and the parent's request
+		// Preconditions: the clone sends the parent's prompt as sent, which lists the commands, and the parent's request
 		// carried no notice.
 		expect(withoutCacheControl(cloneRequest.system)).toBe(withoutCacheControl(parentRequest.system));
-		expect(textOf(cloneRequest.system)).toContain("xd://ast_edit");
+		const cloneSystem = textOf(cloneRequest.system);
+		expect(cloneSystem.slice(cloneSystem.indexOf("# Tool Commands"))).toContain("ast_edit");
 		expect(textOf(parentRequest.messages)).not.toContain(MOUNT_NOTICE);
 
 		// Nothing was mounted after that prompt was built: no message tells the clone the inventory changed.

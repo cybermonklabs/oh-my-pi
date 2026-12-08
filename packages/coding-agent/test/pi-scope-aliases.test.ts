@@ -29,7 +29,7 @@ it("remaps plugin imports to the same bundled module instance (#973)", async () 
 	}
 	await Bun.write(entry, [...imports, ...checks, "export default function () {}"].join("\n"));
 
-	const result = await loadExtensions([entry], dir.path());
+	const result = await loadExtensions([{ path: entry, scope: "explicit" }], dir.path());
 	expect(result.errors).toEqual([]);
 	expect(result.extensions.map(extension => extension.path)).toEqual([entry]);
 });

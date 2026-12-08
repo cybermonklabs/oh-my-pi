@@ -1565,6 +1565,14 @@ describe("AgentSession message pipeline", () => {
 		setMnemopiSessionState(session, {
 			aliasOf: undefined,
 			setSessionId(_sessionId: string) {},
+			conversationTracking() {
+				return {
+					lastRetainedTurn: 0,
+					retentionCursorLoaded: false,
+					hasRecalledForFirstTurn: memory.remembered,
+					lastRecallSnippet: undefined,
+				};
+			},
 			resetConversationTracking() {
 				memory.remembered = false;
 			},

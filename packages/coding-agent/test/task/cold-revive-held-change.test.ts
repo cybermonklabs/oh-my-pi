@@ -19,7 +19,7 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import {
 	createInMemoryAuthStorage,
 	noticeDeadline,
@@ -118,6 +118,7 @@ describe("a parked subagent that held a settings change, revived cold", () => {
 			agentDir: path.join(root, "home", ".omp", "agent"),
 			configFiles: [overlay],
 		});
+		const contextFile = { path: path.join(cwd, "AGENTS.md"), content: "Context for the held-prompt source range." };
 		let requested = Promise.withResolvers<void>();
 		let synced: Promise<void> = Promise.resolve();
 		const gateway = mockGatewayFetch(turn => {
@@ -125,6 +126,7 @@ describe("a parked subagent that held a settings change, revived cold", () => {
 			if (turn === 1) {
 				synced = (async () => {
 					const subagent = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+					contextFile.content += " The pending build includes this additional instruction.";
 					await reloadOverlay(
 						{ session: subagent, settings, overlay },
 						`${INITIAL}includeModelInPrompt: false\n`,
@@ -155,13 +157,24 @@ describe("a parked subagent that held a settings change, revived cold", () => {
 			authStorage,
 			modelRegistry,
 			settings,
+			contextFiles: [contextFile],
 			enableLsp: false,
 			enableMCP: false,
 			enableIrc: false,
 		});
 		await synced;
 		expect(result.exitCode).toBe(0);
+		const subagent = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		const pending = subagent.withheldPromptBuildState;
+		const sessionFile = subagent.sessionManager.getSessionFile();
+		if (!pending?.sources || !sessionFile) throw new Error("Expected a withheld build with prompt sources");
+		expect(pending.sources.sources.length).toBeGreaterThan(0);
+		expect(pending.sources.sources).not.toEqual(subagent.systemPromptSources?.sources);
 		await AgentLifecycleManager.global().park(AGENT_ID);
+		const entries: unknown[] = Bun.JSONL.parse(await Bun.file(sessionFile).text());
+		const init = entries.filter(isRecord).findLast(entry => entry.type === "session_init");
+		expect(init?.systemPrompt).toEqual(pending.systemPrompt);
+		expect(init?.systemPromptSources).toEqual(pending.sources.sources);
 		return {
 			cwd,
 			settings,

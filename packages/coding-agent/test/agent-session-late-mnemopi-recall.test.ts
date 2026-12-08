@@ -11,7 +11,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { findDeliveredRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
-import { getMnemopiSessionState, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -64,13 +64,6 @@ it("keeps a late Mnemopi recall out of a system prompt rebuilt after its token b
 	});
 	// The memory store fails every lookup of the first turn, so the first recall succeeds on the second.
 	let storeDown = true;
-	const lookup = MnemopiSessionState.prototype.collectScopedRecallResults;
-	vi.spyOn(MnemopiSessionState.prototype, "collectScopedRecallResults").mockImplementation(function (
-		this: MnemopiSessionState,
-		query: string,
-	) {
-		return storeDown ? Promise.reject(new Error("memory store unavailable")) : lookup.call(this, query);
-	});
 	const settings = Settings.isolated({
 		"providers.cacheRetention": "long",
 		"compaction.enabled": false,
@@ -103,11 +96,20 @@ it("keeps a late Mnemopi recall out of a system prompt rebuilt after its token b
 		await started.promise;
 		const state = getMnemopiSessionState(session);
 		if (!state) throw new Error("Expected Mnemopi to start");
-		state.rememberScoped("The deploy host is alpha-7.");
-		state.rememberScoped(`The deploy host runbook: ${"drain the queue, then rotate the keys. ".repeat(5)}`);
-		state.rememberScoped(`The deploy host checklist: ${"restart the workers, then watch the logs. ".repeat(5)}`);
+		await state.rememberScoped("The deploy host is alpha-7.");
+		await state.rememberScoped(`The deploy host runbook: ${"drain the queue, then rotate the keys. ".repeat(5)}`);
+		await state.rememberScoped(
+			`The deploy host checklist: ${"restart the workers, then watch the logs. ".repeat(5)}`,
+		);
+		const bank = state.getScopedRecallTargets()[0]?.memory;
+		if (!bank) throw new Error("Expected the global recall bank");
+		const lookup = bank.recallEnhanced.bind(bank);
+		vi.spyOn(bank, "recallEnhanced").mockImplementation((...args) =>
+			storeDown ? Promise.reject(new Error("memory store unavailable")) : lookup(...args),
+		);
 
 		await session.prompt("Where is the deploy host?");
+		expect(state.hasRecalledForFirstTurn).toBe(false);
 		storeDown = false;
 		await session.prompt("And where is the deploy host now?");
 		// The recall went out as a hidden message, cut by the budget.

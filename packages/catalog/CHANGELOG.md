@@ -2,11 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `getCacheTokenPrices()`, the per-token cache read and write prices at a five-minute or one-hour lifetime for a request not yet sent, priced the way usage is billed (long-context tiers and time-based prices included); a card that prices cache reads but no cache write gets its writes at the input rate at either lifetime, since its provider bills the tokens a request writes as uncached input, and a card that prices neither a cache read nor a cache write gets both at 0
+
 ### Fixed
 
 - OpenRouter Gemini models now receive JSON-wrapped tool results, preserving surrounding tool-output text the gateway previously dropped
 - Claude models on OpenRouter no longer emit synthetic `"reasoning unavailable"` items or duplicate foreign reasoning across tool-call turns
 - Fixed Antigravity CLI usage showing $0: its models now carry their API list prices, so plan usage shows the pay-as-you-go equivalent cost
+- Fixed one-hour cache writes on a card without a cache-write price billing at twice the input rate; they bill at the card's write price, as five-minute writes do
 
 ## [19.4.8] - 2026-12-07
 
@@ -461,20 +466,6 @@
 ### Fixed
 
 - Morph (`api.morphllm.com`) requests now send `x-session-id`, keeping a conversation on the worker that holds its prompt cache ([#18704](https://github.com/can1357/oh-my-pi/pull/18704) by [@wolfiesch](https://github.com/wolfiesch))
-- `productIdentityKey` (`@oh-my-pi/pi-catalog/identity`) gives one key to a model across its providers, spellings and routes, and separate keys to products that share a class, family and revision; `productIdentityKeys` gives a row the keys of both the id its provider is sent and its own catalog id ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
-- Added `writeModelCacheInSlices` and `fingerprintStaticModelsSteps`, which do the work of `writeModelCache` and `fingerprintStaticModels` in slices that return to the event loop, and `takeModelCacheRowTurn`, which orders one cache row's sliced read-merge-write passes in this process
-- Added `collapseVariantsSteps`, `collapseBuiltVariantsSteps` and `applyCatalogMetricsSteps`: the work of `collapseVariants`, `collapseBuiltVariants` and `applyCatalogMetrics` as steps, one per provider collapsed, logical model rebuilt or model scored
-- Added `readModelCacheSteps`, which reads a provider's cache row in one step and parses it in the next; `readModelCache` runs it to completion
-- Added `getCacheTokenPrices()`, the per-token cache read and write prices at a five-minute or one-hour lifetime for a request not yet sent, priced the way usage is billed (long-context tiers and time-based prices included); a card that prices cache reads but no cache write gets its writes at the input rate at either lifetime, since its provider bills the tokens a request writes as uncached input, and a card that prices neither a cache read nor a cache write gets both at 0
-
-### Fixed
-
-- Provider model resolution no longer holds the event loop while it builds, merges, fingerprints or writes a large catalog: it gives the loop a turn after each 10 ms slice of its work, plus at most one step ([#17121](https://github.com/can1357/oh-my-pi/issues/17121))
-- Model discovery decodes and parses each fetched model list and model metadata response, and maps an OpenAI-compatible endpoint's rows, in slices, so two responses that arrive together no longer hold timers for both parses
-- Provider model resolution reads each cache row and parses it in separate slices, and collapses variants and fills catalog metrics in slices; a corrupt row is deleted only if no write replaced it since it was read
-- Model cache commits no longer wait for an fsync on the main thread: the cache now uses WAL's `synchronous = NORMAL`, as omp's other regenerable caches do
-- Concurrent refreshes of one provider read, merge and write its cache row one at a time, in the order their fetches resolved, each from the row the earlier ones left, as they did before the work was sliced; a slow refresh can no longer write an older catalog over a newer one or drop rows another refresh fetched
-- Fixed one-hour cache writes on a card without a cache-write price billing at twice the input rate; they bill at the card's write price, as five-minute writes do
 
 ## [18.18.6] - 2026-11-09
 

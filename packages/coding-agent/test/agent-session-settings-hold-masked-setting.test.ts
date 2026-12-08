@@ -112,7 +112,7 @@ describe("a held change whose setting renders only beside another held setting",
 		expect(withoutCacheControl(second.tools)).toContain("(default 300s)");
 		const result = toolResultOf(third, "toolu_2");
 		// Run under the live one-second ceiling the hold left out, the call is cut off and clamped.
-		expect(textOf(result?.content)).not.toContain("Timeout clamped");
+		expect(textOf(result?.content)).not.toContain("[timeout clamped");
 		expect(result?.is_error).not.toBe(true);
 		expect(textOf(result?.content)).toContain("finished");
 	}, 60_000);

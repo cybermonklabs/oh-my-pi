@@ -1,8 +1,8 @@
 /**
  * A subagent the task tool spawns gets its system prompt from a `systemPrompt` function that wraps the default prompt,
- * device catalog included, and drops the parent-owned `todo` tool before its first prompt
- * (`session.setActiveToolsByName`), which rebuilds that prompt. Its first request lists the `xd://` devices in the
- * system prompt; it must not also carry a hidden notice that the device inventory changed: nothing was mounted after
+ * tool-command catalog included, and drops the parent-owned `todo` tool before its first prompt
+ * (`session.setActiveToolsByName`), which rebuilds that prompt. Its first request lists the tool commands in the
+ * system prompt; it must not also carry a hidden notice that the command inventory changed: nothing was mounted after
  * the prompt was built, and the release sent no such notice.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
@@ -21,7 +21,7 @@ import {
 	textOf,
 } from "./helpers/anthropic-gateway";
 
-const MOUNT_NOTICE = "xd:// device inventory changed";
+const MOUNT_NOTICE = "Tool command inventory changed.";
 
 /**
  * Opens a session on the gateway's model with the default tools, its prompt from `systemPrompt` when given, drops
@@ -72,14 +72,14 @@ describe("a subagent-shaped session whose system prompt a function wraps", () =>
 		vi.restoreAllMocks();
 	});
 
-	it("sends no device inventory notice for the devices its prompt lists", async () => {
+	it("sends no command inventory notice for the commands its prompt lists", async () => {
 		using tempDir = TempDir.createSync("@pi-custom-prompt-xdev-notice-");
 		const request = await firstRequest(tempDir, defaultPrompt => [...defaultPrompt]);
 
-		// Precondition: the system prompt lists the mounted devices.
+		// Precondition: the system prompt lists the mounted commands.
 		const system = textOf(request.system);
-		expect(system).toContain("# xd:// Tool Devices");
-		expect(system).toContain("xd://ast_edit");
+		expect(system).toContain("# Tool Commands");
+		expect(system.slice(system.indexOf("# Tool Commands"))).toContain("ast_edit");
 
 		// Nothing was mounted after the prompt was built: no message tells the model the inventory changed.
 		expect(textOf(request.messages)).not.toContain(MOUNT_NOTICE);
@@ -89,7 +89,8 @@ describe("a subagent-shaped session whose system prompt a function wraps", () =>
 		using tempDir = TempDir.createSync("@pi-custom-prompt-xdev-notice-");
 		const request = await firstRequest(tempDir, undefined);
 
-		expect(textOf(request.system)).toContain("xd://ast_edit");
+		const control = textOf(request.system);
+		expect(control.slice(control.indexOf("# Tool Commands"))).toContain("ast_edit");
 		expect(textOf(request.messages)).not.toContain(MOUNT_NOTICE);
 	}, 30_000);
 });

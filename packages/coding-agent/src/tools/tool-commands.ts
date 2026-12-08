@@ -385,8 +385,11 @@ function shouldInlineToolCommand(
 function resolveRequiredToolCommand(state: ToolCommandState, name: string): Tool {
 	const inst = resolveToolCommand(state, name);
 	if (!inst) {
+		// The commands the catalog lists: a mounted name with no tool in the canonical map (a command a held settings
+		// change disabled, until the rebuild) refuses every call, so it is not named as one to run.
+		const mounted = listToolCommands(state).map(tool => tool.name);
 		throw new ToolError(
-			`No such tool command: ${name}. Mounted commands: ${[...state.mountedNames].join(", ")}. Active top-level tools are also dispatchable.`,
+			`No such tool command: ${name}. Mounted commands: ${mounted.join(", ")}. Active top-level tools are also dispatchable.`,
 		);
 	}
 	return inst;

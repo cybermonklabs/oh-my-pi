@@ -88,7 +88,8 @@ capped with a deterministic hash suffix; use the final capped name rather than t
 
 The sanitizer lowercases names and retains letters, digits, and underscores. For MCP names changed by the older digit-stripping sanitizer, a legacy `deny` or `prompt` key is inherited only when no current-name policy applies; legacy `allow` is never inherited.
 
-A decision's `policyKey` selects `tools.approval.<policyKey>` first, falling back to the invoking tool's policy when the keyed policy is missing or invalid. A call to a tool that a held settings change disabled (see [config usage](./config-usage.md)) gets a tool `deny` carrying the hold's reason, in every mode, so nobody is asked to approve a call that cannot run.
+A decision's `policyKey` selects `tools.approval.<policyKey>` first, falling back to the invoking tool's policy when the keyed policy is missing or invalid. A call to a tool that a held settings change disabled (see [config usage](./config-usage.md)) is refused with the hold's reason before approval resolution, in every mode, so nobody is asked to approve a call that cannot run.
+
 Resolution per tool call:
 
 1. Evaluate `tool.approval(args)`; omitted/malformed decisions default to tier `exec`.

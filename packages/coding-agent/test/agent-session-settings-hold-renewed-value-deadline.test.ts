@@ -13,6 +13,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import pragmaticPersonality from "../src/prompts/system/personalities/pragmatic.md" with { type: "text" };
 import {
 	createInMemoryAuthStorage,
 	personalityOverlay,
@@ -31,6 +32,9 @@ import {
 } from "./helpers/anthropic-gateway";
 
 const MINUTE_MS = 60_000;
+
+/** The first line the pragmatic personality renders. */
+const PRAGMATIC_TEXT = pragmaticPersonality.split("\n", 1)[0] ?? "";
 
 /** The times the settings notices in `text` say their change goes out at, in order. */
 function toldDeadlines(text: string): number[] {
@@ -132,7 +136,7 @@ describe("a held change to the value an ended hold's notice told", () => {
 		expect(firstTold).toContain('`personality`: `"default"` → `"pragmatic"`');
 		expect(toldDeadlines(firstTold)).toHaveLength(1);
 		expect(withoutCacheControl(afterRestart.system)).toBe(withoutCacheControl(changeTold.system));
-		expect(textOf(afterRestart.system)).not.toContain("Pragmatic, effective senior engineer.");
+		expect(textOf(afterRestart.system)).not.toContain(PRAGMATIC_TEXT);
 
 		// The newest time the model was told the change goes out at is still ahead of the request that holds it.
 		const newest = toldDeadlines(textOf(afterRestart.messages)).at(-1) ?? 0;

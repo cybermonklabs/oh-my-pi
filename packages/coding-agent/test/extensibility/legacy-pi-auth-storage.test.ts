@@ -23,7 +23,7 @@ it("legacy AuthStorage creates a fresh agent database while a provider extension
 	);
 	setAgentDir(freshAgentDir);
 	try {
-		const result = await loadExtensions([extensionPath], projectDir.path());
+		const result = await loadExtensions([{ path: extensionPath, scope: "explicit" }], projectDir.path());
 		expect(result.errors).toEqual([]);
 		expect(result.extensions).toHaveLength(1);
 		expect(await Bun.file(path.join(freshAgentDir, "agent.db")).exists()).toBe(true);

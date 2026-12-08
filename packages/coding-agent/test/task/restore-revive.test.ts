@@ -209,6 +209,8 @@ async function restoreInterruptedChild(
 	);
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...catalogAvailable(kind)]);
+	const catalogAll = modelRegistry.getAll.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [...mocks, ...catalogAll()]);
 	const settings = quietWorkerSettings({
 		"todo.enabled": false,
 		modelRoles: { default: `mock/${SPAWN_MODEL}` },

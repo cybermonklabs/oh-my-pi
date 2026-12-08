@@ -4,7 +4,7 @@ import type { AgentIdentity } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { effortCeilingFor, modelSupportsEffortCeiling, type ThinkingLevelCeiling } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -57,6 +57,7 @@ import {
 	type ExplicitBuildModel,
 	type LegacyBuildModel,
 	liveEffortCeiling,
+	MEMORY_OFF_SETTINGS,
 	perCallModelAssertion,
 	RevivedModels,
 	reopenParkedSubagent,
@@ -720,7 +721,30 @@ function coldReviveSettings(target: ColdReviveTarget, stored: SpawnSpecSettings)
 		});
 		return undefined;
 	}
-	if (kept.dropped) {
+	// `memory: false` writes only these disabling values. A stored overlay cannot opt back in,
+	// even though the settings definitions also accept enabling values.
+	let dropped = kept.dropped;
+	for (const layer of [kept.layers.global, kept.layers.overrides]) {
+		const memory = layer.memory;
+		if (
+			isRecord(memory) &&
+			memory.backend !== undefined &&
+			memory.backend !== MEMORY_OFF_SETTINGS["memory.backend"]
+		) {
+			delete memory.backend;
+			dropped = true;
+		}
+		const autolearn = layer.autolearn;
+		if (
+			isRecord(autolearn) &&
+			autolearn.enabled !== undefined &&
+			autolearn.enabled !== MEMORY_OFF_SETTINGS["autolearn.enabled"]
+		) {
+			delete autolearn.enabled;
+			dropped = true;
+		}
+	}
+	if (dropped) {
 		logger.warn("Revived subagent's stored settings hold values no spawn writes; they read through to the parent", {
 			subagent: target.id,
 		});

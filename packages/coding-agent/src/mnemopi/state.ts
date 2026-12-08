@@ -867,15 +867,15 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			return truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
 		});
 		const recall = await this.#recallBlock(truncated, signal, budget);
-		// An aborted or failed relevance check delivers nothing yet still consumes the first turn: one
-		// attempt per session, so the system prompt never changes mid-session. Nothing is persisted, so a
-		// resume recalls afresh.
-		const record = recall && this.#deliveredRecall(recall, budget, truncated);
+		// A failed or cancelled lookup adopts nothing. The next turn may retry, and the session
+		// sends a late success as a hidden message on a prefix-bound model.
+		if (!recall || signal?.aborted) return undefined;
+		const record = this.#deliveredRecall(recall, budget, truncated);
 		// The staged block and the transcript carry it as delivered; the session caches the
 		// full one, which every later prompt render cuts to the current budget.
 		return {
-			context: record?.text || undefined,
-			commit: () => this.#commitRecall(generation, recall?.text ?? "", record),
+			context: record.text || undefined,
+			commit: () => this.#commitRecall(generation, recall.text, record),
 		};
 	}
 
@@ -1045,8 +1045,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			try {
 				const budget = (block: string) => this.budgetRecallBlock(block);
 				const recall = await this.#recallBlock(truncated, undefined, budget);
-				record = recall && this.#deliveredRecall(recall, budget, truncated);
-				context = recall?.text;
+				if (!recall) return;
+				record = this.#deliveredRecall(recall, budget, truncated);
+				context = recall.text;
 			} catch (error) {
 				logger.warn("Mnemopi: auto-recall failed", {
 					bank: this.config.bank,

@@ -1,10 +1,10 @@
 /**
  * Older records: a parked subagent whose `session_init` an older omp wrote, with no spawn spec, revives cold
  * as the cold revive did before spawn specs, part by part, with the values the reviving omp's spawn gives every
- * subagent applied to it. Each fixture under `test/fixtures/session-init/` is a parked subagent transcript a
- * released omp wrote (`<release>-<shape>.jsonl`); a test copies it into its own workspace, points its header at
- * that workspace, and revives it through the persisted reviver factory, reading `createAgentSession`'s options
- * through the harness's call-through spy and the wake turn's lifecycle frames from the event bus.
+ * subagent applied to it. A prompt without its original request switches is refreshed, not paired with guessed
+ * flags. Each fixture under `test/fixtures/session-init/` is a parked subagent transcript a released omp wrote
+ * (`<release>-<shape>.jsonl`); a test copies it into its own workspace, points its header at that workspace, and
+ * revives it through the persisted reviver factory, recording build options, provider requests and lifecycle frames.
  *
  * Two legacy branches no captured release can show are held by existing tests: the strip of a synthetic
  * `write` from a read-only record (every captured release already leaves `write` out of a read-only agent's
@@ -23,8 +23,18 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
+import { REPORT_ISSUE_COMMAND_NAME } from "@oh-my-pi/pi-coding-agent/tools/report-issue-command";
+import { isAutoQaEnabled } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { openReviveEnv, type RecordedRequest, type ReviveEnv, type RevivedSubagent, userTexts } from "./revive-harness";
+import {
+	openReviveEnv,
+	PROMPT_PROBE,
+	type RecordedRequest,
+	type ReviveEnv,
+	type RevivedSubagent,
+	sessionInitRecords,
+	userTexts,
+} from "./revive-harness";
 
 const FIXTURE_DIR = path.join(import.meta.dir, "..", "fixtures", "session-init");
 /** Every fixture, by file name. */
@@ -93,6 +103,9 @@ interface RevivedFixture {
 	revived: RevivedSubagent;
 	frames: Frame[];
 	warn: Mock<typeof logger.warn>;
+	debug: Mock<typeof logger.debug>;
+	request: RecordedRequest;
+	storedInits: Line[];
 }
 
 /** Bound on the wait for the woken subagent's first request: a revive that built no usable session sends none. */
@@ -140,6 +153,7 @@ async function reviveFixture(
 		const { status, agentSource, description, parentToolCallId, index } = payload;
 		frames.push({ status, agentSource, description, parentToolCallId, index });
 	});
+	const debug = vi.spyOn(logger, "debug");
 	const revived = await env.revive(id);
 	// A record that holds a batch's yield items revives behind that pooled yield contract, which queues an IRC
 	// message instead of waking a turn; the pool releases it with an empty batch, as here, before the wake.
@@ -147,11 +161,14 @@ async function reviveFixture(
 	const warn = vi.spyOn(logger, "warn");
 	const bound = Promise.withResolvers<undefined>();
 	const timer = setTimeout(() => bound.resolve(undefined), FIRST_REQUEST_BOUND_MS);
+	let request: RecordedRequest | undefined;
 	try {
-		await Promise.race([env.wake(revived.session, id), bound.promise]);
+		request = await Promise.race([env.wake(revived.session, id), bound.promise]);
 	} finally {
 		clearTimeout(timer);
 	}
+	if (!request) throw new Error(`${id} sent no request within ${FIRST_REQUEST_BOUND_MS} ms`);
+	await revived.session.sessionManager.flush();
 	return {
 		env,
 		id,
@@ -160,6 +177,9 @@ async function reviveFixture(
 		revived,
 		frames,
 		warn,
+		debug,
+		request,
+		storedInits: await sessionInitRecords(sessionFile),
 	};
 }
 
@@ -188,6 +208,25 @@ function expectLegacyModel(options: CreateAgentSessionOptions, fixture: RevivedF
 	expect(options.model).toBeUndefined();
 	expect(options.modelPattern).toEqual(pattern);
 	expect(options.modelPatternParentFallback).toBe(resolvedModel);
+}
+
+/** Unannotated release fixtures retain their old record and save the fresh prompt with its resolved switches. */
+function expectLegacyPromptRefresh(fixture: RevivedFixture): void {
+	const { id, init, revived, debug, request, storedInits } = fixture;
+	expect(init).not.toHaveProperty("systemPromptRequestSwitches");
+	expect(revived.prompt).toEqual([PROMPT_PROBE, expect.any(String)]);
+	expect(storedInits).toContainEqual(init);
+	expect(storedInits.at(-1)).toMatchObject({
+		systemPrompt: request.system,
+		systemPromptRequestSwitches: {
+			pruneToolDescriptions: expect.any(Boolean),
+			intentTracing: expect.any(Boolean),
+		},
+	});
+	expect(debug).toHaveBeenCalledWith(
+		"Kept freshly rendered revival prompt because stored request switches are unknown",
+		{ id, reason: "Missing or ambiguous original pruneToolDescriptions/intentTracing metadata" },
+	);
 }
 
 function defineFixtureCases(fixture: string, result: () => RevivedFixture): void {
@@ -220,7 +259,7 @@ function defineFixtureCases(fixture: string, result: () => RevivedFixture): void
 	}, 30_000);
 
 	it(`${fixture}: tools take the legacy variant, with no custom tool`, () => {
-		const { init, revived } = result();
+		const { env, init, revived } = result();
 		const options = revived.build.options;
 		const tools = stringList(init.tools);
 		const mounted = stringList(init.mountedTools);
@@ -230,7 +269,12 @@ function defineFixtureCases(fixture: string, result: () => RevivedFixture): void
 		expect(options.mountedToolNames).toEqual(mounted);
 		expect(options.customTools ?? []).toEqual([]);
 		const allowed = new Set([...expected, ...mounted]);
-		expect(revived.session.getActiveToolNames().filter(name => !allowed.has(name))).toEqual([]);
+		// U exposes Auto-QA as a special top-level tool when no bash transport is selected.
+		const special =
+			!expected.includes("bash") && init.restrictToolNames !== true && isAutoQaEnabled(env.settings)
+				? [REPORT_ISSUE_COMMAND_NAME]
+				: [];
+		expect(revived.session.getActiveToolNames().filter(name => !allowed.has(name))).toEqual(special);
 	}, 30_000);
 
 	it(`${fixture}: policy takes the legacy variant`, () => {
@@ -246,9 +290,8 @@ function defineFixtureCases(fixture: string, result: () => RevivedFixture): void
 		expect(options.taskDepth).toBe(1);
 	}, 30_000);
 
-	it(`${fixture}: every prompt build before the first model call returns the record's system prompt`, () => {
-		const { init, revived } = result();
-		expect(revived.prompt).toEqual(init.systemPrompt);
+	it(`${fixture}: unknown request switches refresh the prompt without deleting its original record`, () => {
+		expectLegacyPromptRefresh(result());
 	}, 30_000);
 
 	it(`${fixture}: the wake turn takes the legacy wake inputs`, () => {
@@ -328,6 +371,38 @@ describe("subagent revive of an older record whose spawn spec has another versio
 		expectLegacyModel(options, revived);
 		expect(options.thinkingLevel).toBeUndefined();
 		expect(options.toolNames).toEqual(stringList(revived.init.tools));
-		expect(revived.revived.prompt).toEqual(revived.init.systemPrompt);
+		expectLegacyPromptRefresh(revived);
 	}, 30_000);
 });
+
+it.each([
+	{ pruneToolDescriptions: false, intentTracing: false },
+	{ pruneToolDescriptions: false, intentTracing: true },
+	{ pruneToolDescriptions: true, intentTracing: false },
+	{ pruneToolDescriptions: true, intentTracing: true },
+])(
+	"reuses a legacy prompt with its recorded request switches %j",
+	async switches => {
+		const env = await openFixtureProcess();
+		try {
+			// Explicit metadata is the authority for this variant; the captured release fixture above has none.
+			const fixture = await reviveFixture(env, VERSIONED_FIXTURE, "PairedLegacyPrompt", init => ({
+				...init,
+				systemPromptRequestSwitches: switches,
+			}));
+			expect(fixture.revived.prompt).toMatchObject({ systemPrompt: fixture.init.systemPrompt, ...switches });
+			expect(fixture.request.system).toEqual(fixture.init.systemPrompt);
+			expect(fixture.storedInits.at(-1)).toMatchObject({
+				systemPrompt: fixture.init.systemPrompt,
+				systemPromptRequestSwitches: switches,
+			});
+			const refreshed = fixture.debug.mock.calls.filter(([message]) =>
+				message.includes("request switches are unknown"),
+			);
+			expect(refreshed).toEqual([]);
+		} finally {
+			await env.close();
+		}
+	},
+	30_000,
+);

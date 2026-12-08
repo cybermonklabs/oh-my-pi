@@ -1,5 +1,5 @@
 /**
- * A process held an extension suspend (its tool, an `xd://` device, refused) and exited before the held rebuild. A
+ * A process held an extension suspend (its tool, a tool command, refused) and exited before the held rebuild. A
  * process that resumes the session while the cache entry is warm keeps the stored prompt, and its settings notices go
  * on from what the earlier process's notices told. A settings change in that process starts a held rebuild on the kept
  * prompt: its notice names what changed since, and must not reverse what the earlier notices told while it still
@@ -36,7 +36,7 @@ const LONG_ENTRIES = "providers:\n  cacheRetention: long\n";
 /** {@link LONG_ENTRIES} with the extension below disabled. */
 const GUARD_DISABLED = `${LONG_ENTRIES}disabledExtensions:\n  - extension-module:guard\n`;
 
-/** A project extension with one tool of its own, mounted as an `xd://` device. */
+/** A project extension with one tool of its own, mounted as a tool command. */
 const GUARD_EXTENSION = `export default function (pi) {
 	const { Type } = pi.typebox;
 	pi.registerTool({
@@ -91,8 +91,8 @@ describe("a held rebuild started on a kept restored prompt", () => {
 			modelRegistry,
 			settings,
 			model,
-			// `write` selected: without the extension's device it would otherwise leave the tool definitions.
-			toolNames: ["read", "write"],
+			// `bash` selected: it carries the extension's command; without it the tool would leave the tool definitions.
+			toolNames: ["read", "bash"],
 			contextFiles: [],
 			skills: [],
 		});

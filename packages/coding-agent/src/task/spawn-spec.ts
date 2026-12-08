@@ -68,7 +68,7 @@ type StoredToolOptionKeys = "toolNames" | "restrictToolNames" | "requireYieldToo
 
 /** The tools the spawn asked for. */
 export interface SpawnSpecTools extends Pick<CreateAgentSessionOptions, StoredToolOptionKeys> {
-	/** Names the session presented as `xd://` devices at spawn. */
+	/** Names the session presented as mounted tool commands at spawn. */
 	mountedToolNames: string[];
 	/** Todos are parent-owned and stripped from a subagent, except under prewalk. */
 	keepTodo: boolean;

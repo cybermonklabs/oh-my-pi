@@ -886,6 +886,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const isolationEnabled = cfgTaskIsolationEnabled.get(this.session.settings);
 		const perCallModel = perCallModelEnabled(this.session.settings, "task");
 		const perCallModelAdvertisement =
+			this.session.advertisedPerCallModels?.() ??
 			this.session.advertisedPerCallModel?.() ??
 			(perCallModel
 				? getPerCallModelAdvertisement(

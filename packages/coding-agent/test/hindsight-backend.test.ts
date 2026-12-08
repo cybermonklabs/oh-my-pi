@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	hindsightBackend,
@@ -22,9 +23,20 @@ import {
 	cfgHindsightScoping,
 } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
 import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import {
+	answer,
+	continuesCachedPrompt,
+	gatewayModelsYml,
+	gatewaySessionOptions,
+	mockGatewayFetch,
+	withoutCacheControl,
+} from "./helpers/anthropic-gateway";
 
 interface FakeSessionDeps {
 	sessionId: string;
@@ -292,7 +304,7 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 	});
 
-	it("consumes the first turn when recall fails, so a later success cannot rewrite the system prompt (#21424)", async () => {
+	it("retries a failed recall on the next turn, adopting only the successful preparation", async () => {
 		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": false }), {
 			sessionId: "s-failed-recall",
 		});
@@ -301,11 +313,28 @@ describe("hindsightBackend first-turn injection", () => {
 			.mockResolvedValue({ results: [{ id: "0", text: "The deploy host is alpha-7." }] } as never);
 
 		const first = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "first prompt");
-		expect(first?.context).toBeUndefined();
-		expect(first?.commit()).toBe(true);
+		expect(first).toBeUndefined();
+		expect(state(session).hasRecalledForFirstTurn).toBe(false);
 
-		// The first request went out without <memories>; adding them now would change its cached prefix.
+		const second = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "second prompt");
+		expect(second?.context).toContain("alpha-7");
+		expect(state(session).hasRecalledForFirstTurn).toBe(false);
+		expect(second?.commit()).toBe(true);
+		expect(state(session).hasRecalledForFirstTurn).toBe(true);
+		expect(await hindsightBackend.beforeAgentStartPrompt?.(session as never, "third prompt")).toBeUndefined();
+	});
+
+	it("adopts a successful empty recall once instead of treating it as a retryable failure", async () => {
+		const session = await startSession(hsSettings({ "hindsight.mentalModelsEnabled": false }), {
+			sessionId: "s-empty-recall",
+		});
+		const recall = stubRecall();
+		const prepared = await hindsightBackend.beforeAgentStartPrompt?.(session as never, "first prompt");
+		expect(prepared?.context).toBeUndefined();
+		expect(prepared?.commit()).toBe(true);
+		expect(state(session).hasRecalledForFirstTurn).toBe(true);
 		expect(await hindsightBackend.beforeAgentStartPrompt?.(session as never, "second prompt")).toBeUndefined();
+		expect(recall).toHaveBeenCalledTimes(1);
 	});
 
 	it("places the <mental_models> block above the <memories> recall block in developer instructions", async () => {
@@ -315,6 +344,8 @@ describe("hindsightBackend first-turn injection", () => {
 		state(session).lastRecallSnippet = "<memories>\nrecalled fact\n</memories>";
 
 		const prompt = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never);
+		expect(prompt).toContain("Use `recall` proactively");
+		expect(prompt).toContain("Use `retain` to record");
 		// The static instructions mention the tags too; match the injected block opener (tag + newline).
 		const mmIdx = prompt!.indexOf("<mental_models>\n");
 		expect(mmIdx).toBeGreaterThanOrEqual(0);
@@ -679,3 +710,53 @@ it("delivers a queued retain even when the session pointer clears before the flu
 	expect(items[0].content).toBe("durable fact");
 	expect(items[0].timestamp).toBeInstanceOf(Date);
 });
+
+it("delivers a real Hindsight retry after new content without changing the answered system prompt", async () => {
+	using dir = TempDir.createSync("@hindsight-late-recall-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	const recall = vi
+		.spyOn(HindsightApi.prototype, "recall")
+		.mockRejectedValueOnce(new Error("memory server unavailable"))
+		.mockResolvedValue({ results: [{ id: "late-host", text: "The deploy host is alpha-7." }] } as never);
+	const gateway = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
+	const authStorage = createInMemoryAuthStorage();
+	let session: AgentSession | undefined;
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's prefix-bound model");
+		({ session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			model,
+			settings: hsSettings({
+				"providers.cacheRetention": "long",
+				"compaction.enabled": false,
+				"hindsight.mentalModelsEnabled": false,
+				"hindsight.autoRetain": false,
+			}),
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+		}));
+		await session.prompt("Where is the deploy host?");
+		await session.prompt("Try the memory server again.");
+		await session.refreshBaseSystemPrompt();
+		await session.prompt("And now?");
+		const [first, second, third] = gateway.requests;
+		if (!first || !second || !third) throw new Error("Expected three requests");
+		expect(recall).toHaveBeenCalledTimes(2);
+		expect(withoutCacheControl(first.system)).not.toContain("alpha-7");
+		expect(withoutCacheControl(second.system)).toBe(withoutCacheControl(first.system));
+		expect(withoutCacheControl(second.messages.slice(first.messages.length))).toContain("alpha-7");
+		expect(continuesCachedPrompt(first, second)).toBe(true);
+		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(first.system));
+		expect(continuesCachedPrompt(second, third)).toBe(true);
+	} finally {
+		await session?.dispose();
+		authStorage.close();
+		gateway.restore();
+	}
+}, 30_000);

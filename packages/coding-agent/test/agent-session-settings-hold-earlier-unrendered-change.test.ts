@@ -1,7 +1,7 @@
 /**
  * The notice of a held settings change names the settings whose change the rebuild sends: the change that started the
  * hold, and an earlier one the held prompt renders that moved nothing alone. A setting changed in an earlier reload
- * that the prompt's build reads but renders nothing of (`task.maxConcurrency` in a session with no `task` tool) moves
+ * that the prompt's build reads but renders nothing of (`task.batch` in a session with no `task` tool) moves
  * nothing beside the later change either. Naming it would tell the model a setting waits for a rebuild that never
  * shows it.
  */
@@ -30,8 +30,8 @@ import {
 /** A `--config` overlay a configuration sync rewrites under a running session: one-hour cache entries. */
 const LONG_ENTRIES = "providers:\n  cacheRetention: long\n";
 
-/** The first sync: a concurrency limit the prompt states only in the delegation guidance of the `task` tool. */
-const CONCURRENCY = `${LONG_ENTRIES}task:\n  maxConcurrency: 4\n`;
+/** The first sync: a batching switch the prompt states only in the delegation guidance of the `task` tool. */
+const BATCHING = `${LONG_ENTRIES}task:\n  batch: false\n`;
 
 const MINUTE_MS = 60_000;
 
@@ -65,8 +65,8 @@ describe("a held settings change after an earlier change the prompt renders noth
 		try {
 			setClock(0);
 			await session.prompt("first");
-			await reloadOverlay({ session, settings, overlay }, CONCURRENCY, RELOAD_CALLS);
-			await reloadOverlay({ session, settings, overlay }, `${CONCURRENCY}personality: pragmatic\n`, RELOAD_CALLS);
+			await reloadOverlay({ session, settings, overlay }, BATCHING, RELOAD_CALLS);
+			await reloadOverlay({ session, settings, overlay }, `${BATCHING}personality: pragmatic\n`, RELOAD_CALLS);
 			setClock(MINUTE_MS);
 			await session.prompt("after both changes");
 		} finally {
@@ -83,6 +83,6 @@ describe("a held settings change after an earlier change the prompt renders noth
 		expect(notices).toContain(SETTINGS_NOTICE);
 		expect(notices).toContain("`personality`");
 
-		expect(notices).not.toContain("task.maxConcurrency");
+		expect(notices).not.toContain("task.batch");
 	}, 60_000);
 });

@@ -31,10 +31,10 @@ const LEARNING = `${LONG_ENTRIES}autolearn:\n  enabled: true\nmemory:\n  backend
 /** {@link LEARNING} with memory switched off, which withdraws `learn`. */
 const LEARNING_OFF = `${LONG_ENTRIES}autolearn:\n  enabled: true\nmemory:\n  backend: off\n`;
 
-/** Mnemopi kept quiet (no embeddings, no model calls), its memory tools mounted as `xd://` devices. */
+/** Mnemopi kept quiet (no embeddings, no model calls), its memory tools mounted as tool commands. */
 const MNEMOPI_ON = `${LONG_ENTRIES}mnemopi:\n  noEmbeddings: true\n  llmMode: none\n  autoRecall: false\n  autoRetain: false\nmemory:\n  backend: mnemopi\n`;
 
-/** {@link MNEMOPI_ON} with memory switched off, which withdraws the memory devices. */
+/** {@link MNEMOPI_ON} with memory switched off, which withdraws the memory commands. */
 const MNEMOPI_OFF = MNEMOPI_ON.replace("backend: mnemopi", "backend: off");
 
 /** Every call that is not read-only asks the user first. */
@@ -43,7 +43,7 @@ const ALWAYS_ASK = "tools:\n  approvalMode: always-ask\n";
 /** Both eval backends switched off, which withdraws `eval`. */
 const EVAL_OFF = `${LONG_ENTRIES}eval:\n  py: false\n  js: false\n`;
 
-/** What a call to the held `recall` device is refused with. */
+/** What a call to the held `recall` command is refused with. */
 const RECALL_REFUSED = "`recall` is disabled by a settings change";
 
 /** What the test does once the switch is held, and how the gateway answers. */
@@ -160,22 +160,22 @@ describe("a tool a held settings change disables, reached other than by a direct
 		expect(result).toContain("`learn` is disabled by a settings change");
 	}, 60_000);
 
-	it("answers a read of its `xd://` docs with the reason a call to it is refused", async () => {
-		const requests = await switchThenCall(MNEMOPI_ON, MNEMOPI_OFF, undefined, ["read", { path: "xd://recall" }]);
+	it("answers the `--help` of its command with the reason a call to it is refused", async () => {
+		const requests = await switchThenCall(MNEMOPI_ON, MNEMOPI_OFF, undefined, ["bash", { command: "recall --help" }]);
 		const [first, , withResult] = requests;
-		// Precondition: the system prompt the held switch keeps lists the device.
-		expect(withoutCacheControl(first?.system)).toContain("xd://recall");
+		// Precondition: the system prompt the held switch keeps lists the command.
+		expect(withoutCacheControl(first?.system)).toContain("`recall`");
 
 		const result = textOf(toolResultOf(withResult, "toolu_2")?.content);
 		expect(result).toContain(RECALL_REFUSED);
 	}, 60_000);
 
-	it("answers a read of one of its `xd://` doc topics with the reason a call to it is refused", async () => {
+	it("answers a read of its help topic with the reason a call to it is refused", async () => {
 		const requests = await switchThenCall(
 			LONG_ENTRIES,
 			EVAL_OFF,
 			["read", "eval"],
-			["read", { path: "xd://eval/helpers" }],
+			["read", { path: "help://eval/helpers" }],
 		);
 		const [first, , withResult] = requests;
 		// Precondition: the tool list the held switch keeps offers `eval`.
@@ -185,11 +185,14 @@ describe("a tool a held settings change disables, reached other than by a direct
 		expect(result).toContain("`eval` is disabled by a settings change");
 	}, 60_000);
 
-	// The model may call a device by its bare name or its URL; the loop resolves either to the device.
-	it.each(["recall", "xd://recall"])(
-		"refuses a call named `%s` with the reason a direct call gets",
-		async name => {
-			const requests = await switchThenCall(MNEMOPI_ON, MNEMOPI_OFF, undefined, [name, { query: "deploy host" }]);
+	// The model may call a command by its bare name as a tool, or run it in `bash`; both resolve to the held command.
+	it.each([
+		["a call named `recall`", ["recall", { query: "deploy host" }]],
+		["a `bash` run of `recall`", ["bash", { command: "recall --query 'deploy host'" }]],
+	] as [string, [name: string, args: Record<string, unknown>]][])(
+		"refuses %s with the reason a direct call gets",
+		async (_label, call) => {
+			const requests = await switchThenCall(MNEMOPI_ON, MNEMOPI_OFF, undefined, call);
 
 			const result = textOf(toolResultOf(requests[2], "toolu_2")?.content);
 			expect(result).toContain(RECALL_REFUSED);
@@ -197,24 +200,26 @@ describe("a tool a held settings change disables, reached other than by a direct
 		60_000,
 	);
 
-	it("leaves it out of the `xd://` listing and out of the count the listing gives", async () => {
-		const requests = await switchThenCall(MNEMOPI_ON, MNEMOPI_OFF, undefined, ["read", { path: "xd://" }]);
-
-		const result = textOf(toolResultOf(requests[2], "toolu_2")?.content);
-		const count = result.match(/xd:\/\/ (\d+) mounted tool devices\./)?.[1];
-		const listed = result.split("\n").filter(line => /^xd:\/\/\w+ /.test(line));
-		expect(listed.map(line => line.split(" ")[0])).not.toContain("xd://recall");
-		expect(count).toBe(String(listed.length));
+	it("filters a held-disabled tool out of the live command inventory while the prompt still lists it", async () => {
+		let names: string[] = [];
+		const requests = await withHeldSwitch(MNEMOPI_ON, MNEMOPI_OFF, {
+			reply: turn => answer(turn, { cacheWriteTokens: 100 }),
+			run: async session => {
+				names = session.getToolCommandEntries().map(entry => entry.name);
+				await session.prompt("go on");
+			},
+		});
+		expect(withoutCacheControl(requests[0]?.system)).toContain("`recall`");
+		for (const name of ["recall", "retain", "reflect", "memory_edit"]) expect(names).not.toContain(name);
 	}, 60_000);
 
-	it("leaves it out of the devices a read of an unknown device names", async () => {
-		const requests = await switchThenCall(MNEMOPI_ON, MNEMOPI_OFF, undefined, ["read", { path: "xd://remember" }]);
+	it("does not offer held commands after a call names an unknown tool", async () => {
+		const requests = await switchThenCall(MNEMOPI_ON, MNEMOPI_OFF, undefined, ["remember", { query: "deploy host" }]);
 
 		const result = textOf(toolResultOf(requests[2], "toolu_2")?.content);
-		const mounted = result.match(/No such tool: xd:\/\/remember\. Mounted devices: ([^.]*)\./)?.[1];
-		if (mounted === undefined) throw new Error(`Expected the unknown-device answer, got: ${result}`);
-		expect(mounted.split(", ")).not.toContain("recall");
-		expect(mounted.split(", ")).not.toContain("retain");
+		expect(result).toContain("Tool remember not found");
+		expect(result).not.toContain("recall");
+		expect(result).not.toContain("retain");
 	}, 60_000);
 
 	it("does not suggest it for a mistyped call", async () => {
@@ -225,7 +230,7 @@ describe("a tool a held settings change disables, reached other than by a direct
 
 		const result = textOf(toolResultOf(requests[2], "toolu_2")?.content);
 		expect(result).toContain("Tool memory_recall not found");
-		// A held device refuses every call, so naming it only leads the model to a refusal.
+		// A held command refuses every call, so naming it only leads the model to a refusal.
 		expect(result.replaceAll("memory_recall", "")).not.toContain("recall");
 	}, 60_000);
 
@@ -254,7 +259,7 @@ describe("a tool a held settings change disables, reached other than by a direct
 		expect(textOf(result?.content)).toContain(RECALL_REFUSED);
 	}, 60_000);
 
-	it("refuses a write to it without asking the user to approve the call first", async () => {
+	it("refuses a `bash` run of it without asking the user to approve the call first", async () => {
 		const asked: string[] = [];
 		const ui = {
 			select: async (title: string) => {
@@ -267,13 +272,13 @@ describe("a tool a held settings change disables, reached other than by a direct
 			`${MNEMOPI_ON}${ALWAYS_ASK}`,
 			`${MNEMOPI_OFF}${ALWAYS_ASK}`,
 			undefined,
-			["write", { path: "xd://recall", content: JSON.stringify({ query: "deploy host" }) }],
+			["bash", { command: "recall --query 'deploy host'" }],
 			ui,
 		);
 
 		const result = textOf(toolResultOf(requests[2], "toolu_2")?.content);
 		expect(result).toContain(RECALL_REFUSED);
-		// A call that can only be refused is no question for the user.
+		// A line made only of mounted commands is read tier, and a call that can only be refused asks nobody.
 		expect(asked).toEqual([]);
 	}, 60_000);
 });
