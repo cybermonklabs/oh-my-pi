@@ -996,13 +996,18 @@ static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
 /// hold a name: each create is exclusive, and a name already held moves on
 /// to the next.
 fn temp(purpose: TempPurpose) -> io::Result<TempNode> {
+	temp_in(&TEMP_SEQ, purpose)
+}
+
+/// [`temp`], with the name's number drawn from `seq_from`.
+fn temp_in(seq_from: &AtomicU32, purpose: TempPurpose) -> io::Result<TempNode> {
 	#[cfg(windows)]
 	if let TempPurpose::ProcSub { output } = purpose {
-		return pipe::create(output, TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
+		return pipe::create(output, seq_from.fetch_add(1, Ordering::Relaxed));
 	}
 	let fifo = matches!(purpose, TempPurpose::ProcSub { .. }) && cfg!(unix);
 	loop {
-		let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+		let seq = seq_from.fetch_add(1, Ordering::Relaxed);
 		let path = std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
 		match create_temp_node(&path, fifo) {
 			Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
@@ -1484,6 +1489,49 @@ mod tests {
 			assert!(!mine.contains(&path), "{purpose:?} took a name already held: {path:?}");
 			fs::remove_file(&path).unwrap();
 		}
+	}
+
+	/// Four occupied names must lead to the fifth name, with the right FIFO
+	/// flag for each purpose. Private counters keep other tests from
+	/// consuming this test's collision window.
+	#[cfg(unix)]
+	#[test]
+	fn a_temp_name_left_behind_is_skipped() {
+		/// Removes only this test's nodes, including when an assertion panics.
+		struct Made(Vec<std::path::PathBuf>);
+
+		impl Drop for Made {
+			fn drop(&mut self) {
+				for path in &self.0 {
+					let _ = fs::remove_file(path);
+				}
+			}
+		}
+
+		let name =
+			|seq: u32| std::env::temp_dir().join(format!("obash-{}-{seq}", std::process::id()));
+		let mut made = Made(Vec::new());
+		let (fifo_base, file_base) = (1 << 31, (1 << 31) + 64);
+		let mut got = Vec::new();
+		for (base, purpose) in
+			[(fifo_base, TempPurpose::ProcSub { output: false }), (file_base, TempPurpose::HereDoc)]
+		{
+			for seq in base..base + 4 {
+				let path = name(seq);
+				match fs::File::create_new(&path) {
+					Ok(_) => made.0.push(path),
+					Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+					Err(e) => panic!("{path:?}: {e}"),
+				}
+			}
+			let node = temp_in(&AtomicU32::new(base), purpose).map(|node| {
+				let host = host_path(&node.path).unwrap().to_path_buf();
+				made.0.push(host.clone());
+				(host, node.fifo)
+			});
+			got.push(node.map_err(|e| e.kind()));
+		}
+		assert_eq!(got, [Ok((name(fifo_base + 4), true)), Ok((name(file_base + 4), false))]);
 	}
 
 	#[test]

@@ -950,6 +950,24 @@ mod tests {
 		assert!(p.poll(&mut cx).is_pending());
 		assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
 		assert!(matches!(p.poll(&mut cx), Poll::Ready(Ok(()))));
+
+		for res in [Ok(7), Err(io::ErrorKind::NotFound.into())] {
+			let expected = res.as_ref().copied().map_err(io::Error::kind);
+			let mut p = Delayed::start(res, 0);
+			while Arc::strong_count(&p.waker) > 1 {
+				thread::yield_now();
+			}
+			std::sync::atomic::fence(Ordering::Acquire);
+			let wakes = Arc::new(Count(AtomicU64::new(0)));
+			let waker = Waker::from(Arc::clone(&wakes));
+			let mut cx = Context::from_waker(&waker);
+			assert!(p.poll(&mut cx).is_pending());
+			assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
+			let Poll::Ready(got) = p.poll(&mut cx) else {
+				panic!("the second poll is pending");
+			};
+			assert_eq!(got.map_err(|e| e.kind()), expected);
+		}
 	}
 
 	#[test]
