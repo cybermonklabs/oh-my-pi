@@ -49,8 +49,11 @@ setDefaultTimeout(ROW_GUARD_MS);
 const HELD_WAIT_MS = 2000;
 /** Lease timings under which a process's heartbeat comes soon: a takeover or a lost row is found in a second. */
 const SHORT_LEASE = { expiryMs: 3000, heartbeatMs: 500 };
-/** Long lease timings for rows that age a holder's lease themselves instead of waiting for its expiry. */
-const STILL_LEASE = { expiryMs: 600_000, heartbeatMs: 300_000 };
+/**
+ * Lease timings for rows that age the database lease explicitly.
+ * Database expiry and the local self-fence (expiryMs - heartbeatMs) both outlast {@link ROW_GUARD_MS}.
+ */
+const STILL_LEASE = { expiryMs: ROW_GUARD_MS * 3, heartbeatMs: ROW_GUARD_MS };
 /** File storage's wait for a holder that is still ending: {@link SESSION_OPEN_CLAIM_WAIT_MS}, which no option moves. */
 const FILE_RESUME_WAIT_MS = SESSION_OPEN_CLAIM_WAIT_MS;
 
@@ -200,7 +203,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		it("keeps the id when the holder was killed: the resume waits out its lease and appends to the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const session = await storedSession(db);
-			// A lease that no clock ends within the row: the row ages it once the resume says it waits on it.
+			// The lease outlasts the row guard: age it once the resume reports its wait.
 			const still = { ...session.config, lease: STILL_LEASE };
 			const holder = await LeaseProcess.start(still, db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
@@ -500,7 +503,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("has its next write after a takeover refused by the database fence, and moves off without writing X", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const session = await storedSession(db);
-			// Timings under which the holder's own clock still proves its claim after the stop.
+			// The holder's local self-fence outlasts the row guard despite the explicit database lease aging.
 			const still = { ...session.config, lease: STILL_LEASE };
 			await using holder = await LeaseProcess.start(still, db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
