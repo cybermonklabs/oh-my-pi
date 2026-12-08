@@ -4326,6 +4326,53 @@ export declare function readTextFromClipboard(): Promise<string | undefined | nu
 /** waitpid for a direct child (also one inherited across execReplace). */
 export declare function reapChild(pid: number): Promise<RawExit>
 
+/**
+ * Move `source` to `destination` in one rename that never replaces an
+ * existing entry.
+ *
+ * Resolves `moved` when `source` now lives at `destination`, and `occupied`
+ * when anything already occupied `destination`: a file, a directory (empty or
+ * not) or a symlink (dangling or not). Resolves `unsupported`, naming the
+ * filesystem, when Linux answers `ENOSYS` (kernel before 3.15) or `EINVAL`
+ * (a filesystem without `RENAME_NOREPLACE`; the observed 9p mount answers so
+ * for free and occupied names alike). `EINVAL` also refuses a directory moved
+ * into its own subtree, which an ordinary rename refuses the same way.
+ * `source` is then left where it was. Every other failure rejects with the
+ * operating system's error, including a move to another filesystem and a
+ * permission failure; it never copies and never falls back to a replacing
+ * rename.
+ *
+ * Linux uses `renameat2` with `RENAME_NOREPLACE` (kernel 3.15 or later),
+ * macOS `renamex_np` with `RENAME_EXCL`, and Windows `MoveFileExW` without
+ * `MOVEFILE_REPLACE_EXISTING` or `MOVEFILE_COPY_ALLOWED`. Other operating
+ * systems reject as unsupported. Runs on the libuv thread pool.
+ */
+export declare function renameNoReplace(source: string, destination: string): Promise<RenameNoReplaceResult>
+
+/** What `renameNoReplace` did. */
+export declare enum RenameNoReplaceOutcome {
+  /** `source` now lives at `destination`. */
+  Moved = 'moved',
+  /** Something already occupied `destination`; nothing moved. */
+  Occupied = 'occupied',
+  /**
+   * Linux answered `ENOSYS` or `EINVAL`: this kernel or filesystem cannot
+   * refuse an occupied name in a rename. Nothing moved.
+   */
+  Unsupported = 'unsupported',
+}
+
+/** What `renameNoReplace` resolves to. */
+export interface RenameNoReplaceResult {
+  outcome: RenameNoReplaceOutcome
+  /**
+   * For `unsupported` only: the type of the filesystem holding
+   * `destination`'s directory, from the mount table or else as its `statfs`
+   * magic number, when it can be read.
+   */
+  filesystem?: string
+}
+
 /** Render HTML as Markdown or plain text on a worker thread. */
 export declare function renderHtml(html: string, options?: RenderHtmlOptions | undefined | null): Promise<string>
 

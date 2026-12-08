@@ -158,6 +158,7 @@ export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
+export const renameNoReplace = nativeBindings.renameNoReplace ?? missingNativeExport("renameNoReplace");
 export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
 export const renderSnapcompactPng = nativeBindings.renderSnapcompactPng ?? missingNativeExport("renderSnapcompactPng");
@@ -294,6 +295,11 @@ export const MacOSAppearance = {
 export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
+};
+export const RenameNoReplaceOutcome = {
+	Moved: "moved",
+	Occupied: "occupied",
+	Unsupported: "unsupported",
 };
 export const ShellAccess = {
 	Read: "read",
