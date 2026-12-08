@@ -8,10 +8,13 @@
 //! - [`fault`]: the fault injector (pause/resume and externalize → drop →
 //!   restore at every k-th safepoint) and its oracle.
 //! - [`store_conformance`]: the `StateStore` contract, for any store.
+//! - [`child`] (Unix): a pipe gate for coordinating fixture processes.
 //! - `program` (Unix): a program a test writes and then runs, written so that
 //!   no other test's child can make the kernel refuse to run it.
 //! - [`golden`]: the golden event checker.
 
+#[cfg(unix)]
+pub mod child;
 mod conformance;
 pub mod fault;
 pub mod golden;
