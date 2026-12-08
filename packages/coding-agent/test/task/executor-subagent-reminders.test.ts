@@ -138,7 +138,13 @@ async function run(session: AgentSession | undefined, overrides: Partial<Executo
 async function followUp(id: string, session?: AgentSession, extra: object = {}) {
 	if (session) AgentRegistry.global().register({ id, displayName: id, kind: "sub", status: "idle", session });
 	try {
-		return await runSubagentFollowUpTurn({ ...baseOptions, id, message: "batch work", ...extra });
+		return await runSubagentFollowUpTurn({
+			...baseOptions,
+			id,
+			message: "batch work",
+			storeMaskCwd: "/tmp",
+			...extra,
+		});
 	} finally {
 		AgentRegistry.global().unregister(id);
 	}

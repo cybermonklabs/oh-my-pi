@@ -170,7 +170,7 @@ function idleChild(harness: SessionHarness, artifactsDir?: string): WakeObserver
 		status: "idle",
 	});
 	if (artifactsDir) harness.session.sessionManager.getArtifactsDir = () => artifactsDir;
-	attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent, artifactsDir });
+	attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent, artifactsDir, storeMaskCwd: "/tmp" });
 	const observer = harness.wakeObserver();
 	if (!observer) throw new Error("wake-turn observer was not registered");
 	return observer;
@@ -324,7 +324,10 @@ describe("runSubprocess result acceptance", () => {
 	it("terminalizes an existing ref on a follow-up turn whose run-state mirror omits idle", async () => {
 		registerRunning(createHarness().session);
 
-		expect((await runSubagentFollowUpTurn({ id: AGENT_ID, agent: taskAgent, message: "continue" })).exitCode).toBe(0);
+		expect(
+			(await runSubagentFollowUpTurn({ id: AGENT_ID, agent: taskAgent, message: "continue", storeMaskCwd: "/tmp" }))
+				.exitCode,
+		).toBe(0);
 		expectTerminalized();
 	});
 
@@ -373,6 +376,7 @@ describe("runSubprocess result acceptance", () => {
 				agent: taskAgent,
 				message: "continue",
 				eventBus,
+				storeMaskCwd: "/tmp",
 			});
 			expect(result.exitCode).toBe(0);
 			expect(attempts).toBe(2);
@@ -385,7 +389,7 @@ describe("runSubprocess result acceptance", () => {
 	it("terminalizes the ref when an autonomous wake turn's yield is accepted", async () => {
 		const harness = createHarness();
 		registerRunning(harness.session);
-		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent });
+		attachIrcWakeTurnMonitor(harness.session, { id: AGENT_ID, agent: taskAgent, storeMaskCwd: "/tmp" });
 		const finish = harness.wakeObserver()?.([
 			{
 				role: "custom",
@@ -558,6 +562,7 @@ describe("runSubprocess result acceptance", () => {
 			message: "continue",
 			artifactsDir,
 			signal: AbortSignal.abort("cancelled"),
+			storeMaskCwd: "/tmp",
 		});
 
 		expect(result.aborted).toBe(true);
