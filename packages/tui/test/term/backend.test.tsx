@@ -1186,13 +1186,15 @@ describe("TermBackend bounded exit flush", () => {
 			const { driver, surface, backend } = mount(
 				() => ({
 					main: [<rows lines={head} />, <rows lines={["tail"]} />],
+					dock: <rows lines={["dock"]} />,
 				}),
-				{ rows: 4, separator: () => 1 },
+				{ rows: 5, separator: () => 1 },
 			);
 			for (const node of surface.main()) settle(node);
 			backend.renderNow();
 			expect(driver.history).toEqual(lines("a", 6));
 			head.set(lines("a", 6));
+			// Four transcript rows initially; the dock leaves none after the shrink.
 			driver.rows = 1;
 			if (path === "pressure") {
 				backend.renderNow();

@@ -107,7 +107,7 @@ export interface FrameImageSettler {
 	 * images, so the frame must be painted again before it is presented.
 	 */
 	settle(): boolean;
-	/** Re-establish addition order while repainting a shutdown batch in display order. */
+	/** Re-establish addition order while repainting measured image-owning blocks in display order. */
 	order?(paint: () => void): void;
 }
 

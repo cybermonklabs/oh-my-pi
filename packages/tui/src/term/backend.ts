@@ -497,7 +497,7 @@ function lowerBound(values: readonly number[], value: number): number {
 	return lo;
 }
 
-/** Drop a fitted dock block's caches together with the child blocks it composes. */
+/** Drop a block's caches together with the child blocks it composes. */
 function releasePaintTree(node: UiNode): void {
 	releasePaintCache(node);
 	for (const child of node.children()) releasePaintTree(child);
@@ -509,6 +509,9 @@ export class TermBackend {
 	readonly #driver: TerminalDriver;
 	readonly #options: TermBackendOptions;
 	readonly #env: PaintEnvironment;
+	/** Top-level block being painted; nested painters share its image ownership. */
+	#painting: UiNode | undefined;
+	readonly #imageNodes = new WeakSet<UiNode>();
 	// A content frame can absorb a tick in the same millisecond as the last sample. Clock readers
 	// still have to run to renew their request for ticks, even if the wall time hasn't changed.
 	readonly #clock: Signal<number> = signal(Date.now(), { equals: false });
@@ -598,6 +601,17 @@ export class TermBackend {
 		this.#textSizing = signal(options.driver.capabilities.textSizing);
 		const terminalTextSizing = this.#textSizing;
 		const allowTextSizing = options.textSizing;
+		const images = options.images;
+		const paintImages: PaintImages | undefined = images
+			? {
+					rows: (source, request) => {
+						if (this.#painting) this.#imageNodes.add(this.#painting);
+						return images.rows(source, request);
+					},
+					cell: () => images.cell(),
+					...(images.pending ? { pending: () => images.pending!() } : {}),
+				}
+			: undefined;
 		this.#env = {
 			theme: options.theme,
 			clock: smooth => {
@@ -610,7 +624,7 @@ export class TermBackend {
 			hover: this.#hover,
 			hyperlinks,
 			...(allowTextSizing ? { textSizing: () => allowTextSizing() && terminalTextSizing() } : {}),
-			...(options.images ? { images: options.images } : {}),
+			...(paintImages ? { images: paintImages } : {}),
 		};
 	}
 
@@ -938,7 +952,13 @@ export class TermBackend {
 	};
 
 	#paint(node: UiNode, width: number, height?: number): Block {
-		return paintNode(this.#env, node, width, height);
+		const previous = this.#painting;
+		this.#painting = node;
+		try {
+			return paintNode(this.#env, node, width, height);
+		} finally {
+			this.#painting = previous;
+		}
 	}
 
 	/**
@@ -1271,7 +1291,16 @@ export class TermBackend {
 		const blocks: (Block | undefined)[] = [];
 		const skips: (number | undefined)[] = [];
 		const leads: (number | undefined)[] = [];
-		const blockAt = (i: number): Block => (blocks[i] ??= this.#paint(main[first + i]!, width));
+		let imageBlocks: number[] | undefined;
+		const blockAt = (i: number): Block => {
+			let block = blocks[i];
+			if (block === undefined) {
+				const node = main[first + i]!;
+				block = blocks[i] = this.#paint(node, width);
+				if (!flush && this.#imageNodes.has(node)) (imageBlocks ??= []).push(i);
+			}
+			return block;
+		};
 		// Rows of a live block already in history (a streaming head), not repainted in the viewport.
 		const skipAt = (i: number): number => {
 			let skip = skips[i];
@@ -1339,6 +1368,28 @@ export class TermBackend {
 			blockAt(i);
 			return !this.#options.images?.pending?.();
 		};
+		if (
+			!flush &&
+			!pending &&
+			boundary >= 0 &&
+			this.#driver.capabilities.images !== null &&
+			this.#driver.images?.order
+		) {
+			// Retirement can discover older images after the backwards viewport walk.
+			// Paint that prefix first, then order only the measured image-owning blocks.
+			let end = 0;
+			while (end <= boundary && final(end)) end++;
+			const ordered = imageBlocks?.sort((a, b) => a - b);
+			if (ordered) {
+				this.#driver.images.order(() => {
+					for (const i of ordered) {
+						const node = main[first + i]!;
+						releasePaintTree(node);
+						blocks[i] = this.#paint(node, width);
+					}
+				});
+			}
+		}
 		if (pending) {
 			history = pending.history;
 		} else if (boundary >= 0 || ledger) {

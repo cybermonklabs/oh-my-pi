@@ -132,15 +132,14 @@ describe("outer startup collaboration gate", () => {
 		const startupFailure = new Error("initial replay failed");
 		const finished = new Error("finished observing startup");
 		const renderInitialMessages = InteractiveMode.prototype.renderInitialMessages;
-		vi.spyOn(InteractiveMode.prototype, "renderInitialMessages").mockImplementation(async function (
-			this: InteractiveMode,
-			options,
-		) {
-			await renderInitialMessages.call(this, options);
-			enteredReplay.resolve(this);
-			await releaseReplay.promise;
-			if (result === "fails") throw startupFailure;
-		});
+		vi.spyOn(InteractiveMode.prototype, "renderInitialMessages").mockImplementation(
+			async function (this: InteractiveMode, options) {
+				await renderInitialMessages.call(this, options);
+				enteredReplay.resolve(this);
+				await releaseReplay.promise;
+				if (result === "fails") throw startupFailure;
+			},
+		);
 		vi.spyOn(InteractiveMode.prototype, "getUserInput").mockRejectedValue(finished);
 		type GuestOutcome = "refused" | "prompt" | "abort" | "agent";
 		let outcome = Promise.withResolvers<GuestOutcome>();
@@ -484,7 +483,10 @@ describe("startup prepaint frame", () => {
 	)(
 		"flushes a $state session through $route using the session policy except on signals and disconnect",
 		async ({ state, route }) => {
-			const lease = await prepaint({ columns: 40, rows: 10 });
+			// Keep all rows pending so this matrix measures exit policy, not pressure retirement.
+			const lease = await prepaint({ columns: 40, rows: 10, preferences: { screen: "fullscreen" } });
+			// Startup normally plays or skips this intro in init(); this fixture adopts without init().
+			lease.frame.welcome.skipIntro();
 			const { mode, session, sessionManager } = await adopt(lease, { inMemory: state === "unsaved" });
 			if (state !== "unsaved") await sessionManager.ensureOnDisk();
 			if (state === "unconfirmed") {

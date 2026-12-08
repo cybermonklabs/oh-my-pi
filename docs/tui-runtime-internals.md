@@ -110,6 +110,13 @@ Fullscreen overlays use the alternate buffer and never append history. Normal ov
 
 Inline image data and purge commands are emitted before row placements. Active images may remain graphical in the viewport; finalized history uses textual fallback unless the protocol can account for stable physical rows.
 
+Before pressure retirement, measured image-owning blocks repaint in transcript
+display order, including older blocks first discovered by retirement after the
+backwards viewport measurement. The image budget therefore demotes older images
+before their rows become immutable history. Text-only blocks keep their paint
+caches; capped shutdown still measures only its retained suffix and the first
+excluded older block before its display-order repaint.
+
 ## Native surfaces
 
 A supported Tern Surface Protocol handshake bypasses the row/history renderer.

@@ -11,7 +11,7 @@
 
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
 - Fixed capped shutdown flushes rendering older blocks that will not be written. Exiting flushes cancel queued destructive replays without erasing committed scrollback, stop at active predecessors, and report the number of skipped older blocks ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed shutdown flushes preferring older inline images when their row measurements ran out of display order ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed pressure retirement and shutdown flushes preferring older inline images when their row measurements ran out of display order ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed inline editor and job-control handoffs leaving settled transcript rows out of scrollback; inline handoffs flush in full while fullscreen handoffs still flush nothing ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.8] - 2026-12-07

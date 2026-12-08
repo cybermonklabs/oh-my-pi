@@ -238,11 +238,13 @@ is left as it was.
   them, Escape restores the reading position and draft. Inline and native
   hosts decline transcript actions.
 - Nothing reaches history until the shutdown flush, which composes the usual
-  inline frame: the writer leaves the alternate screen and writes every block
-  after the commit frontier below where the session started. With
-  `tui.exitTranscript: false`, fullscreen exits without this flush. Emergency
-  restoration never invokes application painters: the crash reporter prints a
-  resume command after cleanup when the session reached durable storage.
+  inline frame: the writer leaves the alternate screen and writes the eligible
+  settled prefix after the commit frontier below where the session started.
+  With `tui.exitTranscript: false`, fullscreen exits without this flush.
+  Emergency restoration uses the same eligible prefix and exit policy, with
+  signals and disconnects always capped (see section 3.1).
+  The crash reporter prints a resume command after cleanup when the session
+  reached durable storage.
 - The commit frontier survives switching modes at runtime: blocks committed
   inline stay committed, a fullscreen stretch commits nothing, and the next
   inline frame retires from the frontier on, so every block reaches history
