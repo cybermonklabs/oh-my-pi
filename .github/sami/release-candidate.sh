@@ -236,7 +236,7 @@ verify() {
 		echo "tag=${tags[0]}"
 		echo "files=$pub/*.tar.gz"
 		echo "notes<<$delim"
-		printf '%s\n' "$(tr -d '"`$\\' <"$notes")"
+		printf '%s\n' "$(tr -d '\\"`$' <"$notes")"
 		echo "$delim"
 	} >>"$GITHUB_OUTPUT"
 
@@ -248,6 +248,7 @@ verify() {
 		echo "| Archive | sha256 |"
 		echo "| --- | --- |"
 		for i in "${!archives[@]}"; do
+			# shellcheck disable=SC2016 # literal Markdown backticks
 			printf '| `%s` | `%s` |\n' "${archives[$i]##*/}" "${sums[$i]}"
 		done
 	} >>"$summary"

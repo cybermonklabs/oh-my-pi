@@ -55,6 +55,7 @@ pass() { # <TMPDIR> <filterset> <JUnit copy> <log>: one nextest run; returns its
 	local rc=$? j
 	for j in "${junits[@]}"; do
 		if sudo test -f "$j"; then
+			# shellcheck disable=SC2024 # the log/output file is owned by the runner user
 			sudo cat "$j" > "$3"
 			break
 		fi

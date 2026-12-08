@@ -29,8 +29,9 @@ sudo mkdir -p /mnt/sc
 sudo mount -o loop "$RUNNER_TEMP/sc-reflink.img" /mnt/sc
 sudo install -d -o "$(id -u)" -g "$(id -g)" -m 0755 /mnt/sc/tmp-runner
 sudo install -d -o root -g root -m 0755 /mnt/sc/tmp-root
-echo probe > /mnt/sc/tmp-runner/p && cp --reflink=always /mnt/sc/tmp-runner/p /mnt/sc/tmp-runner/p2 ||
+if ! echo probe > /mnt/sc/tmp-runner/p || ! cp --reflink=always /mnt/sc/tmp-runner/p /mnt/sc/tmp-runner/p2; then
 	fail "/mnt/sc takes no reflink"
+fi
 rm -f /mnt/sc/tmp-runner/p /mnt/sc/tmp-runner/p2
 # Names fold in /mnt/sc-fold/tmp-<user>: `chattr +F` on an empty directory of an ext4 made with
 # casefold, so what is made in it folds too. No filesystem here has both reflinks and casefold,
@@ -80,6 +81,7 @@ done
 for l in en_US.utf8 sv_SE.utf8 de_DE.utf8; do
 	locale -a | grep -qx "$l" || fail "the locale $l is not generated"
 done
+# shellcheck disable=SC2016 # zsh expands its own parameter expressions
 mb=$(env LANG=en_US.UTF-8 /bin/zsh -fc 'print ${#${:-é漢}}')
 [ "$mb" = 2 ] || fail "zsh in en_US.UTF-8 counts 'é漢' as '$mb' characters, not 2"
 infocmp xterm-256color > /dev/null 2>&1 || fail "no terminfo entry xterm-256color"

@@ -24,7 +24,9 @@ fetch() { # <name> <file> <sha256> <url>...: the first url whose bytes have the 
 	return 1
 }
 
+# shellcheck disable=SC2024 # the log/output file is owned by the runner user
 sudo apt-get -q -o Acquire::Retries=5 update > "$SC/apt.log"
+# shellcheck disable=SC2024 # the log/output file is owned by the runner user
 sudo apt-get -q -o Acquire::Retries=5 install -y --no-install-recommends \
 	libncurses-dev libxxhash-dev liblz4-dev libzstd-dev libacl1-dev libidn2-dev >> "$SC/apt.log"
 

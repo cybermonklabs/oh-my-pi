@@ -29,7 +29,7 @@ addon)
 	n=$(printf '%s\n' "$found" | grep -c . || true)
 	echo "ADDONS $n: $found"
 	[ "$n" = 1 ] || { echo "::error title=Addon::expected exactly one addon where the loader looks, found $n"; exit 1; }
-	sha256sum $found
+	sha256sum "$found"
 	;;
 chrome)
 	exe=$(bun "$(dirname "$0")/chrome.ts" "$SC_TREE" "$RUNNER_TEMP/chrome" | tail -n 1)
