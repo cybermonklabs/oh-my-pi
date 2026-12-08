@@ -1152,6 +1152,22 @@ interface PendingDrop {
 	settled: PromiseWithResolvers<void>;
 }
 
+/**
+ * A {@link SessionManager.moveTo} relocation in flight: the journal's path before and after the move, and where the
+ * move has it now.
+ */
+interface SessionFileRelocation {
+	source: string;
+	dest: string;
+	/**
+	 * `"source"` until a rename of the journal starts, `"renaming"` until that rename settles, and `"dest"` once it
+	 * has landed; a rollback's rename runs back from `"dest"` to `"source"`.
+	 */
+	phase: "source" | "renaming" | "dest";
+	/** File storage fell back to a cross-device copy: the source stays the live path until the copy removes it. */
+	copying?: boolean;
+}
+
 interface AtomicEntryBatch {
 	collecting: boolean;
 	entryIds: Set<string>;
@@ -1812,11 +1828,11 @@ export class SessionManager {
 	#atomicRewriteDirty = false;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
-	 * full body to the live path: source while it still exists, destination
-	 * once rename has landed (source gone). Never recreates a vacated source.
+	 * full body to the live path, which its `phase` decides
+	 * ({@link #liveRelocationWritePath}). Never recreates a vacated source.
 	 * `null` outside an active relocation.
 	 */
-	#sessionFileRelocating: { source: string; dest: string; copying?: boolean } | null = null;
+	#sessionFileRelocating: SessionFileRelocation | null = null;
 	/** Atomic entry batch currently staged for a full-file commit. */
 	#atomicEntryBatch: AtomicEntryBatch | undefined;
 
@@ -3764,20 +3780,30 @@ export class SessionManager {
 	}
 
 	/**
-	 * Live path for concurrent completed appends during {@link moveTo}.
-	 * Prefers destination once rename has landed (source gone); otherwise
-	 * source. Never invents a path that does not already exist. On a store
-	 * whose rename never replaces (`renameNoReplace`), a destination that
-	 * exists while the source does holds another session, which the rename
-	 * refuses to replace: the source stays the live path until it is gone, as
-	 * it does while a cross-device copy runs. File storage's rename replaces
-	 * what it moves onto, and writes go to an existing destination there.
+	 * Live path for concurrent completed appends during {@link moveTo}: `null`
+	 * outside one, and `undefined` while no path is confirmed, when the entries
+	 * wait in memory for the move to settle. Once the journal's rename has
+	 * landed (phase `"dest"`) it is the destination, whoever writes the source
+	 * path since. On a store whose rename never replaces (`renameNoReplace`,
+	 * the indexed stores) the phase alone decides: the source until the rename
+	 * starts, and no path while it runs. That store's index already shows the
+	 * rename as landed (source gone, destination present) while its backend can
+	 * still refuse it, because a peer wrote the destination; a write to either
+	 * path queued then lands after the rename, onto a destination the move does
+	 * not have or a source it vacated. The move's own rewrite at the destination
+	 * publishes the waiting entries once the rename lands, and after a refusal
+	 * the next append, `flush()` or `close()` writes them to the source. File
+	 * storage answers existence from the filesystem: there the source stays the
+	 * live path while it exists and a cross-device copy runs, an existing path
+	 * is written otherwise, and its rename replaces what it moves onto, so
+	 * writes go to an existing destination there.
 	 */
-	#liveRelocationWritePath(): string | null {
+	#liveRelocationWritePath(): string | null | undefined {
 		const relocating = this.#sessionFileRelocating;
 		if (!relocating) return null;
-		const sourceUntilGone = relocating.copying || this.#storage.renameNoReplace !== undefined;
-		if (sourceUntilGone && this.#storage.existsSync(relocating.source)) return relocating.source;
+		if (relocating.phase === "dest") return relocating.dest;
+		if (this.#storage.renameNoReplace) return relocating.phase === "source" ? relocating.source : undefined;
+		if (relocating.copying && this.#storage.existsSync(relocating.source)) return relocating.source;
 		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
 		if (this.#storage.existsSync(relocating.source)) return relocating.source;
 		// Rename in flight with neither path visible (rare cross-device edge):
@@ -3792,13 +3818,16 @@ export class SessionManager {
 	 *
 	 * During {@link moveTo}, writes to the live relocation path (source pre-
 	 * rename, destination post-rename) rather than always `#sessionFile`, so
-	 * concurrent completed entries are durable without recreating a vacated source.
+	 * concurrent completed entries are durable without recreating a vacated
+	 * source, and writes nothing while a refusing rename is unconfirmed.
 	 */
 	#rewriteSynchronously(): void {
 		if (this.#released) return;
 		if (!this.#persist || !this.#shouldHaveSessionFile()) return;
 		if (this.#deferRewriteForPendingDrop()) return;
-		let targetPath = this.#liveRelocationWritePath() ?? this.#sessionFile;
+		const livePath = this.#liveRelocationWritePath();
+		if (livePath === undefined) return;
+		let targetPath = livePath ?? this.#sessionFile;
 		if (!targetPath) return;
 		// This manager's own publish of the path is still unconfirmed: its
 		// confirmation re-issues the transcript (see #unconfirmedPublishPath).
@@ -4124,7 +4153,8 @@ export class SessionManager {
 		// a Windows EPERM replace could detach from the current JSONL path.
 		// - moveTo: write a full body to the live relocation path (source pre-
 		//   rename, destination post-rename) so completed entries are durable
-		//   without recreating a vacated source.
+		//   without recreating a vacated source. While a refusing rename is
+		//   unconfirmed there is none: the entry waits for the move to settle.
 		// - in-place atomic fence: supersede the pending publish with a
 		//   synchronous full-body rewrite; bumping `#diskEpoch` abandons the
 		//   in-flight atomic via its `commitGuard`. Not on a store that
@@ -5541,7 +5571,12 @@ export class SessionManager {
 
 	/**
 	 * Delete a session file and its artifact directory. ENOENT is treated as
-	 * success. For the current session file:
+	 * success. Another session file goes through {@link deleteSessionFile},
+	 * refused while another live omp process holds it. It is another file when
+	 * it is another path in file storage, and another key in any other storage
+	 * (`sameSessionKey`), so the absolute key a relative current key resolves
+	 * to, which can hold another session, is deleted as that session and the
+	 * current one keeps saving. For the current session file:
 	 * - From the moment this is called, nothing this manager starts writes
 	 *   that path: no append, heal, rewrite or title write. A publish already
 	 *   on the disk queue lands before the delete; an authoritative repair
@@ -5574,7 +5609,7 @@ export class SessionManager {
 	 */
 	async dropSession(sessionPath: string): Promise<void> {
 		const sessionFile = this.#sessionFile;
-		if (sessionFile === undefined || path.resolve(sessionFile) !== path.resolve(sessionPath)) {
+		if (sessionFile === undefined || !sameSessionKey(this.#storage, sessionFile, sessionPath)) {
 			await this.#drainAndCloseWriter();
 			try {
 				await SessionManager.deleteSessionFile(sessionPath, this.#storage);
@@ -5798,16 +5833,28 @@ export class SessionManager {
 	 * copy runs reach the destination too. On a storage with a refusing rename
 	 * neither a `"move"` nor a `"rollback"` replaces: a destination (or, for a
 	 * rollback, an old path) another client wrote since fails with `EEXIST`
-	 * and changes neither path.
+	 * and changes neither path. The relocation's phase is `"renaming"` while
+	 * the rename runs, then where it left the journal: the destination of a
+	 * `"move"` that landed or a `"rollback"` that failed, else the source.
 	 */
 	async #moveSessionFile(from: string, to: string, mode: "move" | "rollback"): Promise<void> {
+		const relocating = this.#sessionFileRelocating;
+		if (relocating) relocating.phase = "renaming";
+		let landed = false;
 		try {
-			if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
-			else await this.#storage.rename(from, to);
-		} catch (error) {
-			if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV") throw error;
-			if (mode === "move" && this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
-			await moveFileAcrossDevices(from, to);
+			try {
+				if (this.#storage.renameNoReplace) await this.#storage.renameNoReplace(from, to);
+				else await this.#storage.rename(from, to);
+			} catch (error) {
+				if (!(this.#storage instanceof FileSessionStorage) || !isFsError(error) || error.code !== "EXDEV")
+					throw error;
+				if (mode === "move" && relocating) relocating.copying = true;
+				await moveFileAcrossDevices(from, to);
+			}
+			landed = true;
+		} finally {
+			// A move that landed, or a rollback that did not, leaves the journal at the destination.
+			if (relocating) relocating.phase = landed === (mode === "move") ? "dest" : "source";
 		}
 	}
 
@@ -5904,14 +5951,15 @@ export class SessionManager {
 
 		let sessionFileExisted = false;
 		// Track source+dest for concurrent completed appends during relocation
-		// (see `#sessionFileRelocating`). Existence of either path decides the
-		// live write target — not a `#diskEpoch` bump, which would cancel any
-		// disk task already queued at the current epoch (e.g. a header-only
-		// `ensureOnDisk()` materializing rewrite) before the drain below runs it.
+		// (see `#sessionFileRelocating`). The relocation's phase decides the live
+		// write target (see `#liveRelocationWritePath`) — not a `#diskEpoch` bump,
+		// which would cancel any disk task already queued at the current epoch
+		// (e.g. a header-only `ensureOnDisk()` materializing rewrite) before the
+		// drain below runs it.
 		if (this.#persist && this.#sessionFile) {
 			const source = this.#sessionFile;
 			const dest = path.join(nextSessionDir, path.basename(source));
-			this.#sessionFileRelocating = { source, dest };
+			this.#sessionFileRelocating = { source, dest, phase: "source" };
 		}
 
 		try {

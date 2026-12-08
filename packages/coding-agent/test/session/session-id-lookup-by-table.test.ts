@@ -6,9 +6,12 @@
  * the header stored now: after another store rewrote a file with the same size and mtime, the file
  * opens as the session it holds now, and a later file is followed as a continuation only while its
  * stored header says it continues the session. `--continue`'s walk up to the session its pick
- * continues finds it by its generated name on every store, file storage included. SQLite always;
- * PostgreSQL (with and without the index on `path COLLATE "C"`), MySQL and Redis when
- * `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
+ * continues finds it by its generated name on every store, file storage included. On SQL and Redis
+ * storage a listing names a file whose stored text starts with a byte order mark by the header its
+ * open adopts: none for a transcript the open parses whole, the header after the mark for one it
+ * streams. SQLite always; PostgreSQL (with and without the index on `path COLLATE "C"`), MySQL and
+ * Redis when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name
+ * throwaway ones.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -20,6 +23,8 @@ import {
 	listSessions,
 	resolveResumableSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { probeSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -35,6 +40,9 @@ const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
 const X = "01a1f800-1111-7000-8000-0000000000a1";
 /** The id the file's generated name records. */
 const Y = "02b2e900-2222-7000-8000-0000000000b2";
+
+/** The size from which a load streams a stored transcript instead of parsing its whole text. */
+const STREAMED_BYTES = 8 * 1024 * 1024;
 
 const STORES: ReadonlyArray<{
 	name: string;
@@ -415,8 +423,23 @@ describe("a leading BOM is stored text, not part of a session header", () => {
 					);
 					await storage.drain();
 					expect((await storage.findPathsById?.(X)) ?? []).toEqual([]);
-					// Display keeps its lenient read and its cache; neither can authorize an open or a link.
-					expect((await listSessions(dir, storage)).some(session => session.id === X)).toBe(true);
+					// The open parses this transcript (under 8 MiB) from its whole stored text, where a leading byte
+					// order mark makes the first line malformed: on SQL and Redis storage the open adopts no header, so no
+					// listing may name the file X. File storage's read drops the mark, and its listing is its own.
+					const listed = (await listSessions(dir, storage)).some(session => session.id === X);
+					if (store.kind === "file") expect(listed).toBe(true);
+					else {
+						const probed = (await probeSessionFile(file, storage)).header?.id;
+						const opened = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true }).then(
+							async manager => {
+								const id = manager.getSessionId();
+								await manager.close();
+								return id;
+							},
+							() => undefined,
+						);
+						expect({ probed, opened, listed }).toEqual({ probed: undefined, opened: undefined, listed: false });
+					}
 					const result = {
 						whole: (await resolveResumableSession(X, cwd, undefined, storage))?.session.id,
 						prefix: (await resolveResumableSession(X.slice(0, 8), cwd, undefined, storage))?.session.id,
@@ -436,6 +459,40 @@ describe("a leading BOM is stored text, not part of a session header", () => {
 				}
 			},
 			60_000,
+		);
+	}
+	for (const store of STORES) {
+		// If this regresses, a transcript the open streams, whose stored bytes start with a byte order mark and then
+		// the header of X, opens as X but no listing names it, so the picker and ACP's load by id cannot reach it.
+		it.skipIf(!store.url)(
+			`lists a streamed transcript under the header after its leading byte order mark, which its open adopts, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				const { storage, dispose } = await openStore(store);
+				try {
+					const cwd = tempDir.join("role");
+					fs.mkdirSync(cwd, { recursive: true });
+					const dir = computeDefaultSessionDir(cwd, storage);
+					storage.ensureDirSync(dir);
+					const file = path.join(dir, `2026-12-05T00-00-02-000Z_${X}.jsonl`);
+					// The load streams the stored bytes, whose parse reads past a byte order mark that starts them.
+					const records = lines([
+						header(X, cwd, "2026-12-05T00:00:00.000Z"),
+						prompt("u1", "2026-12-05T00:00:01.000Z"),
+					]);
+					const body = `\uFEFF${records}`;
+					await storage.writeText(file, `${body}${" ".repeat(STREAMED_BYTES - Buffer.byteLength(body))}\n`);
+					await storage.drain();
+					const manager = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
+					const opened = manager.getSessionId();
+					await manager.close();
+					const listed = (await listSessions(dir, storage)).find(session => session.path === file)?.id;
+					expect({ opened, listed }).toEqual({ opened: X, listed: X });
+				} finally {
+					await dispose();
+				}
+			},
+			120_000,
 		);
 	}
 });

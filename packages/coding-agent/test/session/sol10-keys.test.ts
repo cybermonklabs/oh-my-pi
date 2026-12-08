@@ -1,0 +1,32 @@
+import * as path from "node:path";
+import { type BunPlugin, plugin } from "bun";
+
+// Keep the reviewers' original inputs immutable while registering their tests in this bun:test module. The
+// reviewers' source stays byte for byte in `sol10-keys.test.ts.source`; this module runs its recorded adaptation,
+// `sol10-keys.sqlite-holder.test.ts.source`, which changes only the SQLite delete-held-alias cases: every store of one
+// process shares that process's SQLite claim locks, so there the session's holder is another process that claims it
+// with this checkout's store.
+const testSource = path.join(import.meta.dir, "sol10-keys.sqlite-holder.test.ts.source");
+const fixtureSource = path.join(import.meta.dir, "sol8-fixture.ts.source");
+const sourcePaths = [testSource, fixtureSource];
+const sourceFilter = new RegExp(
+	`^(?:${sourcePaths.map(file => file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})$`,
+);
+const originalInputs: BunPlugin = {
+	name: "sol10-original-keys-inputs",
+	target: "bun",
+	setup(build) {
+		build.onResolve({ filter: /^\.\/sol8-fixture$/ }, args => {
+			if (args.importer === testSource) return { path: fixtureSource };
+			return undefined;
+		});
+		build.onLoad({ filter: sourceFilter }, async args => ({
+			contents: await Bun.file(args.path).text(),
+			loader: "ts",
+			resolveDir: import.meta.dir,
+		}));
+	},
+};
+plugin(originalInputs);
+// A static import would run before the exact-path TypeScript loader is registered.
+await import(testSource);

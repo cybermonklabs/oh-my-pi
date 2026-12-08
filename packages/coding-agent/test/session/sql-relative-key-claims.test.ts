@@ -2,12 +2,14 @@
  * A session SQL storage holds under the relative key `target.jsonl`, beside another session under the absolute key
  * that path resolves to. The store keeps the two keys apart, as `SessionManager.open` and the store's claims do: a
  * move never writes over the absolute key's session, not even with an append that lands while the move waits at its
- * rename; a move to a free key carries the session and its claim, and a move to the absolute key itself, from the
- * same cwd and directory, carries the session's subagent transcripts and draft to the absolute key's names without
- * renaming the one directory on disk both keys name; and a write that a lease takeover made stale is refused by the
- * claim held under the relative key. Runs against SQLite always, and against PostgreSQL (`en_US.UTF-8` and `C`)
- * and MySQL or MariaDB when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_POSTGRES_C_URL` and `OMP_TEST_SQL_MYSQL_URL`
- * name a database. A lease takeover needs a lease row, so that case skips SQLite, whose claim is an OS lock.
+ * rename, and once its rename has landed an append goes to the new key, never to a session another client writes at
+ * the key the rename vacated; a move to a free key carries the session and its claim, and a move to the absolute key
+ * itself, from the same cwd and directory, carries the session's subagent transcripts and draft to the absolute key's
+ * names without renaming the one directory on disk both keys name; and a write that a lease takeover made stale is
+ * refused by the claim held under the relative key. Runs against SQLite always, and against PostgreSQL
+ * (`en_US.UTF-8` and `C`) and MySQL or MariaDB when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_POSTGRES_C_URL` and
+ * `OMP_TEST_SQL_MYSQL_URL` name a database. A lease takeover needs a lease row, so that case skips SQLite, whose claim
+ * is an OS lock.
  */
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -165,6 +167,59 @@ for (const [kind, url] of configs) {
 			};
 			console.log("RELATIVE_KEY_MOVE_RACE", JSON.stringify({ kind, ...actual, error: String(error) }));
 			expect(actual).toEqual({ held: true, refused: true, file: REL, kept: true, absolute: true });
+		},
+		60_000,
+	);
+	// If this regresses, an append and a synchronous flush that land once the move's rename has landed, but before the
+	// move returns, go to the key the rename vacated when another client has written a session there again: the moving
+	// session's whole body replaces that client's session.
+	it.skipIf(!url)(
+		`a landed move on ${kind} writes what lands after its rename to the new key, never to a session written at the old key`,
+		async () => {
+			await using scope = new AsyncDisposableStack();
+			const { tmp, db, storage, other } = await aliasedKeys(scope, kind, url!, false);
+			const manager = await SessionManager.open(REL, tmp.path(), storage, { suppressBreadcrumb: true });
+			scope.defer(() => manager.close());
+			// Hold the move once its rename of the session landed, before the move hears of it.
+			const landed = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			scope.defer(() => release.resolve());
+			const renameNoReplace = storage.renameNoReplace.bind(storage);
+			const renameSpy = spyOn(storage, "renameNoReplace").mockImplementation(async (from: string, to: string) => {
+				await renameNoReplace(from, to);
+				if (from === REL) {
+					landed.resolve();
+					await release.promise;
+				}
+			});
+			scope.defer(() => renameSpy.mockRestore());
+			const destination = tmp.join("destination");
+			const move = manager.moveTo(tmp.join("moved"), destination).then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+			const held = await Promise.race([landed.promise.then(() => true), move.then(() => false)]);
+			// Another client writes a session of its own at the vacated key, and this store sees it there.
+			await other.writeText(REL, transcript(Y, tmp.path()));
+			await other.drain();
+			await storage.refresh();
+			const recreated = await db.row(REL);
+			manager.appendMessage({ role: "user", content: "after the rename", timestamp: 2 });
+			manager.flushSync();
+			await storage.drain();
+			release.resolve();
+			const error = await move;
+			await manager.flush();
+			const moved = path.join(destination, REL);
+			const actual = {
+				held,
+				error,
+				file: manager.getSessionFile(),
+				oldKey: Bun.deepEquals(await db.row(REL), recreated),
+				moved: (await db.row(moved))?.content.includes("after the rename"),
+			};
+			console.log("RELATIVE_KEY_MOVE_LANDED", JSON.stringify({ kind, ...actual, error: String(error) }));
+			expect(actual).toEqual({ held: true, error: undefined, file: moved, oldKey: true, moved: true });
 		},
 		60_000,
 	);

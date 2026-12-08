@@ -34,8 +34,8 @@ There are two different listing pipelines:
 
 1. `getRecentSessions(sessionDir, limit = 4)` (welcome/summary view)
    - Lists files and sorts by `mtime` descending.
-   - Uses the `history.db` session-title index to avoid reading indexed files.
-   - For files without an indexed title, uses the same prefix/tail scan and assistant-detection fallback as full listings, skips untitled empty stubs, and backfills discovered titles into the index.
+   - On file storage, an indexed title selects a header check: one 4 KiB prefix for an ordinary indexed row. A file whose current load adopts no header is not listed, and the current adopted title controls its name.
+   - Files without an indexed title, and indexed files whose adopted header has no title, use the same prefix/tail scan and assistant-detection fallback as full listings, skip untitled empty stubs, and backfill discovered titles into the index.
    - Understands current fixed-width title-slot files and legacy header-first files.
    - Returns lightweight `RecentSessionInfo` (`path`, `name`, `timeAgo`).
 
