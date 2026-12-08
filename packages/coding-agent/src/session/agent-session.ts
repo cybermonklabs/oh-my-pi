@@ -3304,7 +3304,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the paused run with nothing to wait on.
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(this.#agentId, (jobId, text, job) =>
 				this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)).finally(() =>
-					this.#scheduleRunCheck(),
+					this.#notifyWakeState(),
 				),
 			);
 			this.yieldQueue.register<AsyncResultEntry>("async-result", {
@@ -3312,12 +3312,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				build: buildAsyncResultBatchMessage,
 			});
 		}
-		// Wake sources that change without a session event: a job settling (cancelled ones
-		// deliver nothing), a child agent's run ending, a child starting or ending a block on this
-		// agent. Each may end a paused run that no longer has anything to wait on, change
+		// Wake sources that change without a session event: jobs settling or their results
+		// being consumed, a child agent's run ending, a child starting or ending a block on
+		// this agent. Each may end a paused run or a background-only busy stretch, change
 		// {@link hasPendingWake}, or leave an agent blocked on this one (the stall guard).
 		if (this.#asyncJobManager) {
-			this.#disposers.push(this.#asyncJobManager.onJobSettled(() => this.#notifyWakeState()));
+			this.#disposers.push(this.#asyncJobManager.onJobsChanged(() => this.#notifyWakeState()));
 		}
 		const registry = this.#agentRegistry;
 		if (registry && this.#agentId) {
@@ -7684,6 +7684,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#isDisposed = true;
 		this.#wakeInFlightDrainWaiters();
 		this.#wakeQueueDrainWaiters();
+		this.#notifyWakeState();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
@@ -15511,11 +15512,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Observe changes of {@link ircWakesPending} and {@link hasPendingWake} that no session
-	 * event carries: an IRC wake hold taken or released, an idle compaction's waiting wakes
-	 * settling, an owned job settling, a child agent's status or any block changing. A
-	 * worker-homed session's publisher republishes on them, so main's lifecycle parks it once
-	 * it may and agents waiting on it read a current {@link hasPendingWake}.
+	 * Observe changes of {@link ircWakesPending}, {@link hasPendingWake} and {@link wakeSources}
+	 * that no session event carries: an IRC wake hold taken or released, an idle compaction's
+	 * waiting wakes settling, a job or its delivery changing, a child agent's status or any block
+	 * changing. A worker-homed session's publisher republishes on them, so main's lifecycle
+	 * parks it once it may and agents waiting on it read a current {@link hasPendingWake}.
 	 */
 	subscribeWakeState(listener: () => void): () => void {
 		this.#wakeStateListeners.add(listener);

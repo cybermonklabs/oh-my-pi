@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
@@ -9,7 +10,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { fakeSettleSession } from "./helpers/settle-session";
-import { createExtensionSession, disposeTestSessions } from "./helpers/t-agent-session-7";
+import { createExtensionSession, createTestSession, disposeTestSessions } from "./helpers/t-agent-session-7";
 
 const agentStart: AgentSessionEvent = { type: "agent_start" };
 const yieldedPause: AgentSessionEvent = { type: "agent_pause", messages: [], yielded: true, awaiting: true };
@@ -54,6 +55,70 @@ describe("RpcSessionSettleWatcher", () => {
 		await settleLoop();
 
 		expect(frames).toEqual([{ type: "session_settled" }]);
+	});
+
+	test("isSettled() reporting false for pending background work settles once that work ends, with no agent_start", async () => {
+		const session = fakeSettleSession();
+		let waitCalls = 0;
+		let releaseCalls = 0;
+		const subscribeWakeState = session.subscribeWakeState;
+		session.subscribeWakeState = listener => {
+			waitCalls++;
+			const unsubscribe = subscribeWakeState(listener);
+			return () => {
+				releaseCalls++;
+				unsubscribe();
+			};
+		};
+		session.wakeSources = { jobs: ["background-job"], agents: [], queued: false };
+		const { frames, watcher } = harness(session);
+
+		expect(session.isRunActive).toBe(false);
+		expect(watcher.isSettled()).toBe(false);
+		expect(watcher.isSettled()).toBe(false);
+		expect(waitCalls).toBe(1);
+		await settleLoop();
+		expect(frames).toEqual([]);
+
+		// The result is still pending delivery: a wake-state change alone must not settle.
+		session.wakeSources = { jobs: ["background-job"], agents: [], queued: true };
+		await settleLoop();
+		expect(frames).toEqual([]);
+		expect(waitCalls).toBe(1);
+
+		// No run event or explicit check follows: background completion closes the busy answer.
+		session.wakeSources = undefined;
+		await settleLoop();
+		expect(frames).toEqual([{ type: "session_settled" }]);
+		expect(releaseCalls).toBe(1);
+		expect(session.isRunActive).toBe(false);
+		expect(watcher.isSettled()).toBe(true);
+		await watcher.check();
+		expect(frames).toEqual([{ type: "session_settled" }]);
+	});
+
+	test("disposing a background-only session releases its wake subscription without rearming", async () => {
+		const session = fakeSettleSession();
+		let waitCalls = 0;
+		let releaseCalls = 0;
+		const subscribeWakeState = session.subscribeWakeState;
+		session.subscribeWakeState = listener => {
+			waitCalls++;
+			const unsubscribe = subscribeWakeState(listener);
+			return () => {
+				releaseCalls++;
+				unsubscribe();
+			};
+		};
+		session.wakeSources = { jobs: ["background-job"], agents: [], queued: false };
+		const { frames, watcher } = harness(session);
+		expect(watcher.isSettled()).toBe(false);
+
+		session.isDisposed = true;
+		await settleLoop();
+		expect(waitCalls).toBe(1);
+		expect(releaseCalls).toBe(1);
+		expect(frames).toEqual([]);
 	});
 
 	test("does not settle while another run is live, then settles on that run's end once", async () => {
@@ -300,6 +365,58 @@ describe("AgentSession settle waits on dispose", () => {
 		} finally {
 			release.resolve();
 			await prompt.catch(() => {});
+		}
+	});
+});
+
+describe("AgentSession background-only settlement", () => {
+	afterEach(async () => {
+		await disposeTestSessions();
+	});
+
+	test("waits for a background job and its delivery to finish without any run events", async () => {
+		const background = Promise.withResolvers<string>();
+		const deliveryEntered = Promise.withResolvers<void>();
+		const deliveryReleased = Promise.withResolvers<void>();
+		const jobs = new AsyncJobManager({
+			onJobComplete: async () => {
+				deliveryEntered.resolve();
+				await deliveryReleased.promise;
+			},
+		});
+		const { session } = createTestSession({ config: { ownedAsyncJobManager: jobs } });
+		const frames: object[] = [];
+		const runEvents: string[] = [];
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start" || event.type === "agent_end") runEvents.push(event.type);
+			watcher.observe(event);
+		});
+		jobs.register("bash", "background work before any run", () => background.promise);
+
+		try {
+			expect(session.isRunActive).toBe(false);
+			expect(watcher.isSettled()).toBe(false);
+			await settleLoop();
+			expect(frames).toEqual([]);
+
+			background.resolve("finished");
+			await withTimeout(deliveryEntered.promise, 1_000, "background delivery never started");
+			await settleLoop();
+			expect(watcher.isSettled()).toBe(false);
+			expect(frames).toEqual([]);
+
+			deliveryReleased.resolve();
+			expect(await jobs.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+			await settleLoop();
+			expect(watcher.isSettled()).toBe(true);
+			expect(frames).toEqual([{ type: "session_settled" }]);
+			expect(runEvents).toEqual([]);
+			expect(session.isRunActive).toBe(false);
+		} finally {
+			background.resolve("finished");
+			deliveryReleased.resolve();
+			unsubscribe();
 		}
 	});
 });
