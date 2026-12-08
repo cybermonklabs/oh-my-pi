@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the embedded shell losing a command's last output on a loaded machine (`status 0`, no output): once a command ended, the run cancelled its output reader after 250 ms of quiet and dropped what the pipe still held. A cancelled reader now reads what the pipe holds before it stops (on Windows, once it has ended its read in flight), and the run waits for it. A command that ended before the run's timeout keeps its exit status while its output is still being taken; past the timeout, a consumer that takes nothing for 2 s (5 s on Windows) ends that wait, the output it did not take is dropped, and the result says so (`ShellRunResult.outputDropped: true`)
+- Fixed the embedded shell losing a command's last output on a loaded machine (`status 0`, no output). With a configured timeout, a cancelled reader now drains what its pipe holds at the consumer's pace (on Windows, after settling its in-flight read), and a command that ended before the timeout keeps its exit status. Past the timeout, a consumer that takes nothing for 2 s (5 s on Windows) ends the drain with `ShellRunResult.outputDropped: true`. Without a timeout, reader shutdown has a fixed total bound, even when the consumer keeps progressing; explicit abort also retains its fixed shutdown bound. These shutdown losses set `outputIncomplete`, not `outputDropped`.
 - Fixed `execute_shell_streams` holding a runtime thread while a bounded sink was full: its readers now wait for the consumer as the text readers do
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 

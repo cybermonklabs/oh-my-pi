@@ -764,9 +764,10 @@ impl std::error::Error for DeadlinePassed {}
 const DRAIN_STALL: Duration = CANCEL_RUN_GRACE;
 
 /// Drain stopped readers at their consumer's pace before a configured
-/// deadline, then with a per-chunk stall bound. Explicit cancellation has a
-/// fixed shutdown bound even when output keeps arriving. `None` tells the
-/// caller to abort the readers; every such loss is recorded in `deadline`.
+/// deadline, then with a per-chunk stall bound. Without a deadline, or after
+/// explicit cancellation, shutdown has a fixed total bound even when output
+/// keeps arriving. `None` tells the caller to abort the readers; every such
+/// loss is recorded in `deadline`.
 async fn drain_readers<F: Future>(
 	readers: F,
 	activity: &flume::Receiver<()>,
@@ -790,8 +791,8 @@ async fn drain_readers<F: Future>(
 			output = &mut readers => return Some(output),
 			msg = activity.recv_async(), if activity_open => {
 				activity_open = msg.is_ok();
-				if activity_open && armed {
-					stall.as_mut().reset(time::Instant::now() + stall_for);
+				if activity_open && armed && deadline.has_deadline {
+					stall.as_mut().reset(time::Instant::now() + DRAIN_STALL);
 				}
 			}
 			() = deadline.past.cancelled(), if !armed => {

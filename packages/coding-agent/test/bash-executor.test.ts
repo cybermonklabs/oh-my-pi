@@ -584,6 +584,69 @@ describe("executeBash", () => {
 		expect(result.output.trim()).toBe("done");
 	});
 
+	it.skipIf(process.platform !== "linux")(
+		"keeps real native output progressing beyond deadline plus five seconds",
+		async () => {
+			const sessionKey = crypto.randomUUID();
+			const payload = "drain-output\n".repeat(32 * 1024);
+			const input = path.join(tempDir, "drain-input");
+			const written = path.join(tempDir, "drain-written");
+			fs.writeFileSync(input, payload);
+			const timeout = 1_000;
+			const deadline = new piNatives.ShellDeadline(timeout);
+			// Start the deadline only once the producer has written everything.
+			// This is a drain regression, not a race against command startup.
+			deadline.pause();
+			const controller = new AbortController();
+			const chunks: string[] = [];
+			let lastConsumedAt = 0;
+			let drainStartedAt: number | undefined;
+			let writerReady = false;
+			try {
+				const result = await run(`cat ${shellQuote(input)}; printf ready > ${shellQuote(written)}; exit 17`, {
+					timeout,
+					deadline,
+					sessionKey,
+					signal: controller.signal,
+					minimize: false,
+					chunkThrottleMs: 0,
+					onChunk: chunk => {
+						if (drainStartedAt === undefined) {
+							// Hold the first real N-API callback while the bounded
+							// payload queues. No mock forwards or manufactures chunks.
+							const until = performance.now() + 5_000;
+							while (!fs.existsSync(written) && performance.now() < until) Bun.sleepSync(1);
+							writerReady = fs.existsSync(written);
+							if (!writerReady) {
+								controller.abort();
+								return;
+							}
+							drainStartedAt = performance.now();
+							deadline.resume();
+						}
+						chunks.push(chunk);
+						lastConsumedAt = performance.now() - drainStartedAt;
+						// Actual synchronous consumer work backpressures call_async.
+						Bun.sleepSync(2_500);
+					},
+				});
+				expect(writerReady).toBe(true);
+				expect(lastConsumedAt).toBeGreaterThan(timeout + 5_000);
+				expect(chunks.join("")).toBe(payload);
+				expect(result).toMatchObject({ exitCode: 17, cancelled: false, exited: true });
+				expect(result.timedOut).not.toBe(true);
+				expect(result.outputIncomplete).not.toBe(true);
+				expect(result.output).not.toContain(OUTPUT_DROPPED_NOTICE);
+				expect(result.output).not.toContain("shell unresponsive");
+				expect(result.output).not.toContain("[output incomplete:");
+			} finally {
+				controller.abort();
+				releaseShellSessions(sessionKey);
+			}
+		},
+		30_000,
+	);
+
 	itUnix("returns promptly and runs follow-ups on a fork while native abort cleanup stalls", async () => {
 		const originalRun = piNatives.Shell.prototype.run;
 		let runCalls = 0;

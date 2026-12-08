@@ -144,6 +144,77 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
 }
 
+/// Without a deadline, taking another chunk must not restart reader shutdown.
+/// The consumer keeps progressing, but the run still returns within the
+/// post-exit wait (at most 2 s) plus the fixed reader grace.
+#[tokio::test(start_paused = true)]
+async fn a_progressing_no_deadline_drain_has_a_finite_total_shutdown() {
+	let _lines = OneReadPerLine::new();
+	let (tx, rx) = flume::bounded::<String>(0);
+	let consumer = slow_consumer(rx);
+	let started = time::Instant::now();
+	let shell = Shell::new(None);
+	let run = shell.run(
+		ShellRunOptions { command: TEN_LINES.into(), ..Default::default() },
+		Some(tx),
+		CancelToken::default(),
+	);
+	let result = time::timeout(Duration::from_secs(60), run)
+		.await
+		.expect("reader shutdown must not wait for every chunk")
+		.expect("run");
+	let ran = started.elapsed();
+	assert_eq!((result.exit_code, result.cancelled, result.timed_out), (Some(0), false, false));
+	assert!(result.output_incomplete);
+	assert!(!result.output_dropped, "no deadline passed");
+	assert!(
+		ran <= Duration::from_secs(2) + CANCEL_READER_GRACE + Duration::from_millis(250),
+		"progress extended reader shutdown to {ran:?}"
+	);
+	let taken = consumer.await.expect("consumer");
+	assert!(taken.len() >= 2 && taken.len() < 10, "expected progress followed by a cut");
+	assert_eq!(taken, ten_chunks()[..taken.len()]);
+}
+
+/// An abort's reader grace is a total bound, not an inactivity timeout,
+/// whether or not the configured command deadline has already passed.
+#[tokio::test(start_paused = true)]
+async fn an_explicit_abort_bounds_a_progressing_drain() {
+	for timeout in [Duration::from_secs(60), DEADLINE] {
+		let _lines = OneReadPerLine::new();
+		let (tx, rx) = flume::bounded::<String>(0);
+		let consumer = slow_consumer(rx);
+		let mut cancel = CancelToken::with_timeout(Some(timeout));
+		let abort = cancel.emplace_abort_token();
+		let shell = Shell::new(None);
+		let started = time::Instant::now();
+		let run = shell.run(
+			ShellRunOptions { command: TEN_LINES.into(), ..Default::default() },
+			Some(tx),
+			cancel,
+		);
+		let aborting = async {
+			time::sleep(Duration::from_secs(2)).await;
+			abort.abort(AbortReason::Signal);
+		};
+		let (result, ()) = tokio::join!(time::timeout(Duration::from_secs(60), run), aborting);
+		let result = result
+			.expect("explicit abort bounds progress")
+			.expect("run");
+		let ran = started.elapsed();
+		assert_eq!((result.exit_code, result.cancelled, result.timed_out), (None, true, false));
+		assert!(result.output_incomplete);
+		assert!(!result.output_dropped, "explicit cancellation is not a deadline stall");
+		assert!(
+			ran <= Duration::from_secs(2) + CANCEL_RUN_GRACE + Duration::from_millis(250),
+			"progress extended abort shutdown to {ran:?}"
+		);
+		let taken = consumer.await.expect("consumer");
+		assert!(taken.len() >= 2 && taken.len() < 10, "expected progress followed by a cut");
+		assert_eq!(taken, ten_chunks()[..taken.len()]);
+	}
+}
+
 /// An explicit abort bounds a stalled drain both before and after the run's
 /// deadline. Its lost output is incomplete, not a past-deadline stall drop,
 /// and clean cancellation leaves the persistent session usable.
