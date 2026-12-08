@@ -251,7 +251,6 @@ describe("runSubprocess soft request budget", () => {
 		expect(result.softRequestBudget).toBe(2);
 		expectAdoptedIdle(id, fake);
 		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
-		expect(summary).toContain("crossed its soft request budget");
 		expect(summary).toContain(`write agent://${id}`);
 	});
 

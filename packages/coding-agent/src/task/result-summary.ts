@@ -71,9 +71,10 @@ export function formatTaskResultSummary(
 	// abort) stays messageable; tell the parent so it can resume via irc
 	// instead of redoing the work. The same "still live, not isolated" check
 	// also applies to a run that crossed budget but cooperated and completed
-	// normally — it is still the same resumable, kept-alive agent. Isolated
-	// runs are parked without a reviver (their worktree is gone), so they must
-	// not read as resumable.
+	// normally — it is still the same resumable, kept-alive agent. Its request
+	// count resets for the next turn, but the configured soft budget still applies.
+	// Isolated runs are parked without a reviver (their worktree is gone), so
+	// they must not read as resumable.
 	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
 	const budgetCrossed = result.budgetCrossed === true;
 	const render = (truncated: boolean): string =>

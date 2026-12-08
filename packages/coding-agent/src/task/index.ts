@@ -1609,6 +1609,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				ircEnabled,
 				resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
 				transcriptAvailable,
+				// A continuation keeps its session context, but its request count
+				// resets for the next turn and the configured soft budget still applies.
 				budgetCrossed: budget !== undefined,
 				budgetRequests: budget?.requests,
 				budgetLimit: budget?.limit,

@@ -9,7 +9,7 @@
 {{agentId}} ran isolated and cannot be resumed or messaged — transcript at history://{{agentId}}
 {% else %}
 {% if resumable %}
-{{agentId}} is now idle{% if budgetCrossed %} after crossing its soft request budget ({{budgetRequests}}/{{budgetLimit}} requests) and wrapping up on its own{% endif %} — {% if ircEnabled %}message it via `write agent://{{agentId}}` to follow up{% if budgetCrossed %} and continue it in the same session with full context and no request budget on that turn{% endif %}; {% endif %}transcript at history://{{agentId}}
+{{agentId}} is now idle{% if budgetCrossed %} after crossing its soft request budget ({{budgetRequests}}/{{budgetLimit}} requests) and wrapping up on its own{% endif %} — {% if ircEnabled %}message it via `write agent://{{agentId}}` to follow up{% if budgetCrossed %} and continue it in the same session with full context and a fresh per-turn soft request budget{% endif %}; {% endif %}transcript at history://{{agentId}}
 {% else %}
 {{agentId}} stopped and cannot be messaged — {% if transcriptAvailable %}transcript at history://{{agentId}}{% else %}transcript unavailable{% endif %}
 {% endif %}

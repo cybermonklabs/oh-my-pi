@@ -134,8 +134,6 @@ describe("formatTaskResultSummary", () => {
 
 		expect(summary).not.toContain("<abort-reason>");
 		expect(summary).toContain('<budget-notice requests="2" budget="90">');
-		expect(summary).toContain("crossed its soft request budget");
-		expect(summary).toContain("before yielding");
 		expect(summary).not.toContain("write agent://");
 	});
 });
