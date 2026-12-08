@@ -8499,20 +8499,20 @@ mod tests {
 	/// `clonefile`'s, and setting attributes on a device is refused; 5,545
 	/// rows differ there.
 	/// How many pieces the matrix runs in. Each piece is a test of its own
-	/// with its own bound in `.config/nextest.toml`, so a run of the whole
-	/// binary reports a result every piece: the gate's runner fails a test
-	/// only after nothing has been reported for the longest bound among the
-	/// tests it is running (`libtest-bound.py`), and one test that took the
-	/// whole matrix reported nothing for its own 1,200 s bound. Measured on
-	/// runc beside 64 busy loops, the whole matrix took up to 1,413 s and was
-	/// stopped at 1,552 s.
+	/// with its own bound in `.config/nextest.toml`. The originating fork's
+	/// shared-libtest gate (`libtest-bound.py`) stopped a binary after no
+	/// result for the longest bound among its started, unreported tests.
+	/// The single matrix test reported nothing for its 1,200 s bound.
+	/// Measured on runc beside 64 busy loops, the whole matrix took up to
+	/// 1,413 s and was stopped at 1,552 s.
 	///
-	/// Four, not more: libtest runs as many tests at once as it has test
-	/// threads, and eight pieces held every one of them under heavy load,
-	/// leaving no other test to report and so nothing to reset the runner's
-	/// quiet timer — the binary was stopped with every piece named and 2,027
-	/// tests never run. Fewer pieces than the binary has test threads keeps
-	/// the rest of the run reporting while the matrix works.
+	/// Four, not more: in that shared-libtest run, eight pieces occupied
+	/// every test thread under heavy load, leaving no other test to reset
+	/// the gate's quiet timer. The binary stopped with every piece named and
+	/// 2,027 tests never run. Fewer pieces than test threads leave other tests
+	/// able to report while the matrix works. The parent-side lock below
+	/// serializes pieces only within a shared libtest parent; nextest runs
+	/// pieces in separate processes, so their locks do not coordinate them.
 	#[cfg(target_os = "linux")]
 	const MATRIX_PIECES: usize = 4;
 
@@ -8522,9 +8522,9 @@ mod tests {
 	/// (`the_probe_matrix_pieces_run_every_row_exactly_once`).
 	#[cfg(target_os = "linux")]
 	fn probe_matrix_piece(piece: usize) {
-		// Hold the turn in the libtest parent as well as its isolated child:
-		// `umask` belongs to the process, but pieces must not compete for the
-		// worker pool in separate children either.
+		// Hold the turn in a shared libtest parent while its isolated child
+		// runs, and in the child before changing process-wide `umask`.
+		// Separate nextest test processes have independent locks.
 		static IN_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 		let _turn = IN_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		if !crate::own_process::own_process() {
@@ -8799,14 +8799,10 @@ mod tests {
 			}
 			answers
 		}
-		// The rows every piece runs, prepared once for the process: decoding and
-		// parsing the matrix, applying the root rows, the kernel and filesystem
-		// overlays and the stated rows, and probing this kernel, cost the same
-		// whichever piece asks for them, and a piece that repeated them took
-		// that work away from the rest of the binary.
-		type Prepared = (String, String, String, String, (i32, String, String, String));
-		static PREPARED: std::sync::OnceLock<Vec<Prepared>> = std::sync::OnceLock::new();
-		let prepared = PREPARED.get_or_init(|| {
+		// Prepare and validate the whole matrix once per executed piece before
+		// selecting its rows. `own_process` runs each piece in its own child,
+		// even with a shared libtest parent, so pieces cannot reuse preparation.
+		let rows = {
 			let root_probe = tempdir().unwrap();
 
 			// SAFETY: `umask` only sets the process's file mode creation mask; the
@@ -8963,20 +8959,14 @@ mod tests {
 			}
 			assert_eq!(stated_rows, stated.len(), "a stated row names no row of the matrix");
 
-			rows.into_iter().map(|row| (row.id, row.setup, row.args, row.input, row.want)).collect()
-		});
-		let whole = prepared.len();
-		let rows: Vec<Row> = prepared
-			.iter()
+			rows
+		};
+		let whole = rows.len();
+		let rows: Vec<Row> = rows
+			.into_iter()
 			.enumerate()
 			.filter(|(place, _)| place % MATRIX_PIECES == piece)
-			.map(|(_, (id, setup, args, input, want))| Row {
-				id:    id.clone(),
-				setup: setup.clone(),
-				args:  args.clone(),
-				input: input.clone(),
-				want:  want.clone(),
-			})
+			.map(|(_, row)| row)
 			.collect();
 
 		let total = rows.len();
@@ -8986,14 +8976,13 @@ mod tests {
 		let next = Arc::new(Mutex::new(0_usize));
 		let running = Arc::new(Mutex::new(BTreeSet::new()));
 		let (done, results) = mpsc::channel();
-		// One piece at a time, each with the machine: pieces that ran together
-		// with a share of the workers each all finished at about the moment the
-		// whole matrix would have, so the run still waited as long for its
-		// first result. Taken in turn, a piece runs its quarter of the rows on
-		// the whole pool and reports in about a quarter of the matrix's time,
-		// and the run gets a result four times rather than once. A piece
-		// waiting its turn reports nothing, which is why there are fewer
-		// pieces than the binary has test threads.
+		// A shared libtest parent's IN_TURN lock gives each piece the whole
+		// worker pool in turn. Pieces that shared the workers all finished
+		// about when the whole matrix would have, delaying the first result.
+		// Taken in turn, each reports after about a quarter of the matrix's
+		// time, four results rather than one. Waiting pieces report nothing,
+		// hence fewer pieces than libtest threads. Under nextest the pieces
+		// can run concurrently in separate processes, each with its own pool.
 		let threads = std::thread::available_parallelism().map_or(4, |count| count.get());
 		for _ in 0..threads {
 			let (rows, next, running, done, base) =

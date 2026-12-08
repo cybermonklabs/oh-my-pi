@@ -1931,13 +1931,13 @@ mod tests {
 	use super::{Rm, clean_trailing_slashes};
 	use crate::host::{Host, Utility, run_util};
 
-	/// How many tests each of the swapping runs is split into. Each piece is a
-	/// test of its own with its own bound in `.config/nextest.toml`: a run of
-	/// the whole binary then reports a result every piece, and the gate's
-	/// runner, which fails the tests it is running once nothing has been
-	/// reported for the longest bound among them, sees progress while the
-	/// swapping goes on. The whole 2,000 runs took up to 922 s on runc beside
-	/// 64 busy loops, reporting nothing until they ended.
+	/// How many tests each swapping run is split into. Each piece has its
+	/// own bound in `.config/nextest.toml`, and a whole-binary run reports
+	/// every piece. The originating fork's shared-libtest gate stopped a
+	/// binary after no result for the longest bound of its unreported tests;
+	/// nextest instead bounds each test's duration in a separate process.
+	/// The whole 2,000 runs took up to 922 s on runc beside 64 busy loops,
+	/// reporting nothing until they ended.
 	#[cfg(unix)]
 	const SWAP_PIECES: usize = 4;
 
