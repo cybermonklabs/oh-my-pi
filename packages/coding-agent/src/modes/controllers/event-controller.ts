@@ -260,6 +260,24 @@ function usageLimitLabel(errorMessage: string, provider?: string, baseUrl?: stri
 	return `${subject} usage limit reached${reset}`;
 }
 
+/** Match the pinned raw error while retaining display text and retry-recovery annotations. */
+function retryFailureDisplayText(
+	message: Pick<AssistantMessage, "errorMessage" | "errorDisplayMessage">,
+	finalError: string | undefined,
+	attempt: number,
+): string | undefined {
+	let errorMessage = message.errorMessage;
+	if (!errorMessage || finalError === undefined) return undefined;
+	const budgetPrefix = `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: `;
+	const stripBudgetPrefix = errorMessage.startsWith(budgetPrefix) && !finalError.startsWith(budgetPrefix);
+	if (stripBudgetPrefix) errorMessage = errorMessage.slice(budgetPrefix.length);
+	if (finalError !== errorMessage && !finalError.startsWith(`${errorMessage}\n\n`)) return undefined;
+
+	let shown = AIError.errorDisplayText(message)!;
+	if (stripBudgetPrefix && shown.startsWith(budgetPrefix)) shown = shown.slice(budgetPrefix.length);
+	return shown + finalError.slice(errorMessage.length);
+}
+
 export class EventController {
 	#lastReadGroup: PendingTool | undefined = undefined;
 	/** Read groups closed to new reads whose block settles once their last pending read lands. */
@@ -2942,18 +2960,15 @@ export class EventController {
 		this.#retryPending = false;
 		this.ctx.clearWorking("retry");
 		const pinned = this.#pinnedErrorMessage;
-		// Show the failure as omp displays it: the live message's text when the
-		// retry end names it, else the text it had when pinned.
-		const pinnedFailure =
-			event.finalError === undefined || pinned === undefined
+		// Recovery can prefix the live text before pinning and append pool/context-fit
+		// diagnostics to finalError. Match raw text, then retain both kinds of detail.
+		const pinnedFailureText =
+			pinned === undefined
 				? undefined
-				: pinned.live.errorMessage === event.finalError
-					? pinned.live
-					: pinned.atPin.errorMessage === event.finalError
-						? pinned.atPin
-						: undefined;
+				: (retryFailureDisplayText(pinned.live, event.finalError, event.attempt) ??
+					retryFailureDisplayText(pinned.atPin, event.finalError, event.attempt));
 		const terminalFailurePinned =
-			!event.success && this.#pinnedErrorComponent !== undefined && pinnedFailure !== undefined;
+			!event.success && this.#pinnedErrorComponent !== undefined && pinnedFailureText !== undefined;
 		let stalePinnedErrorCleared = false;
 		if (!event.success && this.#pinnedErrorComponent && !terminalFailurePinned) {
 			this.#pinnedErrorComponent.errorPinned.set(false);
@@ -3001,12 +3016,10 @@ export class EventController {
 		this.#clearRetrySupersededAssistantComponents();
 		if (!event.success) {
 			if (terminalFailurePinned) {
-				// The banner shows omp's display text for the same failure, which
-				// names the request dump and any provider explanation.
-				const shown = (pinnedFailure && AIError.errorDisplayText(pinnedFailure)) ?? event.finalError;
+				// Keep the request dump, provider explanation and terminal annotations.
 				const terminalError = this.#restorePinnedErrorInline
-					? `Retry failed after ${event.attempt} attempts: ${shown || "Unknown error"}`
-					: shown;
+					? `Retry failed after ${event.attempt} attempts: ${pinnedFailureText || "Unknown error"}`
+					: pinnedFailureText;
 				if (terminalError) this.ctx.showPinnedError(terminalError);
 				this.#restorePinnedErrorInline = true;
 			} else {
