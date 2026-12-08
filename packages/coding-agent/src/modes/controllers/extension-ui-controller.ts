@@ -393,6 +393,7 @@ export class ExtensionUiController {
 			...createExtensionAgentActions({
 				scopeAgentId: this.ctx.session.getAgentId() ?? MAIN_AGENT_ID,
 				getScopeSessionFile: () => this.ctx.sessionManager?.getSessionFile?.() ?? null,
+				getScopeStorage: () => this.ctx.sessionManager?.getStorage?.(),
 			}),
 			setLabel: (targetId, label) => {
 				sessionManager.appendLabelChange(targetId, label);

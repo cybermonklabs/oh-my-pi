@@ -6,6 +6,7 @@ import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
+import { defaultSessionStorage, type SessionStorage, type SessionStorageStat } from "../session/session-storage";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
@@ -52,12 +53,15 @@ interface PersistedTranscript {
 /** Size and mtime of a transcript when a ref's history was last read from it; an unchanged transcript is not read again. */
 const historyStamps = new WeakMap<AgentRef, string>();
 
-async function transcriptStamp(sessionFile: string): Promise<string | undefined> {
+function transcriptStamp(sessionFile: string, storage: SessionStorage): string | undefined {
+	const stat = transcriptStat(sessionFile, storage);
+	return stat && `${stat.size}:${stat.mtimeMs}`;
+}
+
+function transcriptStat(sessionFile: string, storage: SessionStorage): SessionStorageStat | undefined {
 	try {
-		const stat = await fs.promises.stat(sessionFile);
-		return `${stat.size}:${stat.mtimeMs}`;
+		return storage.statSync(sessionFile);
 	} catch (error) {
-		// A vanished transcript reads as empty history, as before.
 		if (isFilesystemError(error)) throw error;
 		return undefined;
 	}
@@ -166,6 +170,7 @@ function isFilesystemError(error: unknown): boolean {
 async function readPersistedAgentHistory(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
+	storage: SessionStorage,
 ): Promise<AgentHistorySummary> {
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
@@ -231,6 +236,7 @@ async function readPersistedAgentHistory(
 			// (lower-bound) cost/tokens rather than freezing `hub list`.
 			{
 				shouldContinue,
+				storage,
 				maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
 					? MAX_ADVISOR_HISTORY_LINES
 					: undefined,
@@ -331,6 +337,17 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 		.map(name => path.join(dir, name));
 }
 
+/** Sidecars stay local even when the transcripts are database rows. */
+async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
+	try {
+		return await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
+		throw error;
+	}
+}
+
 /**
  * Read only the small session prefix needed by the Hub. A subagent's first
  * `session_init` is written before its conversation, so this never walks a
@@ -339,18 +356,9 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
+	storage: SessionStorage,
 ): Promise<PersistedAgentMetadata> {
-	// Settle immediately instead of leaving a rejecting promise pending while
-	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
-	// surface as an unhandled rejection if the stream errors first or takes
-	// long. ENOENT stays the tolerated optional-file race (a transcript listed
-	// by readdir can vanish before its metadata is read); the fault is captured
-	// and rethrown only after the stream has settled, so the roster latch drops
-	// and the next call retries.
-	const stat: Promise<{ file?: fs.Stats; error?: unknown }> = fs.promises.stat(sessionFile).then(
-		file => ({ file }),
-		error => (isFilesystemError(error) ? { error } : { file: undefined }),
-	);
+	const stat = transcriptStat(sessionFile, storage);
 	const artifactBase = sessionFile.slice(0, -".jsonl".length);
 	const outputPath = `${artifactBase}.md`;
 	const patchPath = `${artifactBase}.patch`;
@@ -402,7 +410,7 @@ async function readPersistedAgentMetadata(
 				};
 				return false;
 			},
-			{ maxRecords: MAX_METADATA_LINES },
+			{ maxRecords: MAX_METADATA_LINES, storage },
 		);
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
@@ -413,15 +421,11 @@ async function readPersistedAgentMetadata(
 		// prefix still yields what it can.
 		if (isFilesystemError(error)) throw error;
 	}
-	const [statResult, [hasOutput, hasPatch]] = await Promise.all([stat, artifactFiles]);
-	// A transient stat fault surfaces now that both reads have settled; ENOENT
-	// already degraded to an undefined file above.
-	if (statResult.error !== undefined) throw statResult.error;
-	const file = statResult.file;
+	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
 		activity,
-		createdAt: createdAt ?? file?.birthtimeMs,
-		lastActivity: file?.mtimeMs,
+		createdAt: createdAt ?? stat?.birthtimeMs,
+		lastActivity: stat?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
 		history: {
 			...history,
@@ -432,7 +436,11 @@ async function readPersistedAgentMetadata(
 	};
 }
 
-async function readPersistedVibeChildIds(sessionFile: string, shouldContinue: () => boolean): Promise<Set<string>> {
+async function readPersistedVibeChildIds(
+	sessionFile: string,
+	shouldContinue: () => boolean,
+	storage: SessionStorage,
+): Promise<Set<string>> {
 	const ids = new Set<string>();
 	try {
 		await visitEntriesFromFileStream(
@@ -440,7 +448,7 @@ async function readPersistedVibeChildIds(sessionFile: string, shouldContinue: ()
 			entry => {
 				for (const id of persistedVibeChildIds([entry])) ids.add(id);
 			},
-			{ shouldContinue },
+			{ shouldContinue, storage },
 		);
 		return ids;
 	} catch (error) {
@@ -457,13 +465,15 @@ export async function scanPersistedSubagents(
 	const shouldContinue = options.shouldContinue ?? (() => true);
 	const hydrateHistory = options.hydrateHistory ?? true;
 	if (!shouldContinue()) return;
+	const storage = options.storage ?? defaultSessionStorage();
+	await storage.refresh?.();
 	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
-	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue));
+	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined;
-	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile));
+	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
@@ -474,6 +484,7 @@ export async function scanPersistedSubagents(
 		transcripts,
 		shouldContinue,
 		sessionFile,
+		storage,
 		options.owned,
 		options.rootParentId !== undefined,
 		options.onCopiedRef,
@@ -488,9 +499,9 @@ export async function scanPersistedSubagents(
 			if (!transcript) return;
 			const ref = registry.get(transcript.id);
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
-			const stamp = await transcriptStamp(transcript.sessionFile);
+			const stamp = transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue);
+			const history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
 			if (!shouldContinue()) return;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
@@ -536,44 +547,38 @@ async function registerPersistedSubagentsFromDir(
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
+	storage: SessionStorage,
 	owned: Map<string, string> | undefined,
 	// Unscoped roster refreshes retain their existing cross-root supersession behavior.
 	scoped: boolean,
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
 	if (!shouldContinue()) return;
-	let entries: fs.Dirent[];
-	try {
-		entries = await fs.promises.readdir(dir, { withFileTypes: true });
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return;
-		throw error;
-	}
-	if (!shouldContinue()) return;
-	const childDirectories = new Set<string>();
-	for (const entry of entries) {
-		if (entry.isDirectory()) childDirectories.add(entry.name);
-	}
+	const names = storage
+		.listFilesSync(dir, "*.jsonl")
+		.map(file => path.basename(file))
+		.filter(name => !name.includes(".bak"))
+		.sort();
+	const localEntries = await localDirEntries(dir);
+	if (!shouldContinue() || names.length === 0) return;
+	const childDirectories = new Set(storage.listDirsSync(dir));
 	let entriesSinceYield = 0;
-	for (const entry of entries) {
+	for (const name of names) {
 		if (!shouldContinue()) return;
 		if (++entriesSinceYield >= 16) {
 			entriesSinceYield = 0;
 			await Bun.sleep(0);
 		}
 		if (!shouldContinue()) return;
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl") || entry.name.includes(".bak")) continue;
-		const sessionFile = path.join(dir, entry.name);
+		const sessionFile = path.join(dir, name);
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
-		if (isAdvisorTranscriptName(entry.name)) {
+		if (isAdvisorTranscriptName(name)) {
 			const owner = parentId ?? MAIN_AGENT_ID;
 			// `__advisor.jsonl` → the default advisor (no slug); `__advisor.<slug>.jsonl`
 			// → a named advisor, keyed and labeled by its slug.
-			const slug =
-				entry.name === ADVISOR_TRANSCRIPT_FILENAME ? "" : entry.name.slice("__advisor.".length, -".jsonl".length);
+			const slug = name === ADVISOR_TRANSCRIPT_FILENAME ? "" : name.slice("__advisor.".length, -".jsonl".length);
 			const advisorId = slug ? `${owner}/advisor:${slug}` : `${owner}/advisor`;
 			const displayName = slug ? `advisor:${slug}` : "advisor";
 			const existing = registry.get(advisorId);
@@ -581,7 +586,10 @@ async function registerPersistedSubagentsFromDir(
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
 			if (existing?.sessionFile !== sessionFile) {
-				const [metadata, rootId] = await Promise.all([readPersistedAgentMetadata(sessionFile), rootSessionId()]);
+				const [metadata, rootId] = await Promise.all([
+					readPersistedAgentMetadata(sessionFile, [], storage),
+					rootSessionId(),
+				]);
 				if (!shouldContinue()) return;
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
@@ -616,7 +624,7 @@ async function registerPersistedSubagentsFromDir(
 			}
 			continue;
 		}
-		const fsId = entry.name.slice(0, -6);
+		const fsId = name.slice(0, -6);
 		const existingBare = registry.get(fsId);
 		if (existingBare?.sessionFile !== sessionFile && (await vibeOwned()).has(fsId)) continue;
 		let tombstoned = false;
@@ -653,8 +661,8 @@ async function registerPersistedSubagentsFromDir(
 				existing.status !== "parked"
 			) {
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([
-					readSessionHeaderId(existing.sessionFile),
-					readSessionHeaderId(sessionFile),
+					readSessionHeaderId(existing.sessionFile, storage),
+					readSessionHeaderId(sessionFile, storage),
 				]);
 				if (!shouldContinue()) return;
 				if (sourceHeaderId !== undefined && sourceHeaderId === copiedHeaderId && registry.get(id) === existing) {
@@ -679,7 +687,7 @@ async function registerPersistedSubagentsFromDir(
 		} else {
 			const expected = existing ?? null;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, entry.name, entries)),
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, localEntries), storage),
 				rootSessionId(),
 			]);
 			if (!shouldContinue()) return;
@@ -739,6 +747,7 @@ async function registerPersistedSubagentsFromDir(
 				transcripts,
 				shouldContinue,
 				rootSessionFile,
+				storage,
 				owned,
 				scoped,
 				onCopiedRef,

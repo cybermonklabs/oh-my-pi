@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
@@ -24,6 +24,7 @@ import { generateTaskName } from "../../task/name-generator";
 import { AgentOutputManager } from "../../task/output-manager";
 import type { AgentDefinition, SubagentRunEnd } from "../../task/types";
 import { cleanTinyMessage, formatTitleConversationContext, MAX_TINY_MESSAGE_CHARS } from "../../tiny/message-preproc";
+import type { SessionStorage } from "../../session/session-storage";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
 import { VIBE_TOOL_NAMES } from "../../tools/vibe";
@@ -129,11 +130,37 @@ function tanRunEnd(last: AssistantMessage | undefined): SubagentRunEnd {
 	return last?.stopReason === "error" ? "failed" : "completed";
 }
 
-async function removeCloneSession(cloneFile: string): Promise<void> {
-	await Promise.allSettled([
-		fs.rm(cloneFile, { force: true }),
-		fs.rm(cloneFile.slice(0, -6), { recursive: true, force: true }),
-	]);
+/**
+ * Remove a clone whose dispatch failed. Its manager is sealed first, so
+ * closing it writes nothing more and only gives up the clone's ownership lease
+ * and writer. Then its transcript goes from the storage the fork wrote it to
+ * (the parent session's; a row under `session.storage: sql`), with its local
+ * artifacts directory. A fork that failed before writing leaves only the
+ * directory, if anything.
+ */
+async function removeCloneSession(
+	cloneFile: string,
+	clone: SessionManager | undefined,
+	storage: SessionStorage,
+): Promise<void> {
+	if (clone) {
+		clone.seal();
+		await clone.close().catch((error: unknown) => {
+			logger.warn("/tan: failed to close the clone of a failed dispatch", { cloneFile, error: String(error) });
+		});
+	}
+	try {
+		await storage.deleteSessionWithArtifacts(cloneFile);
+		return;
+	} catch (error) {
+		if (!isEnoent(error)) {
+			logger.warn("/tan: failed to remove the clone of a failed dispatch", { cloneFile, error: String(error) });
+			return;
+		}
+	}
+	await fs.rm(cloneFile.slice(0, -".jsonl".length), { recursive: true, force: true }).catch(error => {
+		logger.warn("/tan: failed to remove the clone's artifacts", { cloneFile, error: String(error) });
+	});
 }
 
 export class TanCommandController {
@@ -231,14 +258,21 @@ export class TanCommandController {
 		// comes from the same allocator; registry ids cover agents not yet on disk.
 		const name = (await naming) ?? generateTaskName();
 		const ids =
-			session.agentOutputManager ?? new AgentOutputManager(() => sessionDir, { settings: this.ctx.settings });
+			session.agentOutputManager ??
+			new AgentOutputManager(() => sessionDir, {
+				settings: this.ctx.settings,
+				storage: this.ctx.sessionManager.getStorage(),
+			});
 		await ids.reserve(agentRegistry.list().map(ref => ref.id));
 		const cloneId = await ids.allocate(name);
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
 
+		// The clone lives where this session lives, so a failed dispatch removes it from there.
+		const parentStorage = this.ctx.sessionManager.getStorage();
 		let jobId = "";
+		let forkedClone: SessionManager | undefined;
 		try {
-			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
+			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, parentStorage, {
 				trigger: "tan",
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
@@ -254,6 +288,7 @@ export class TanCommandController {
 				repairInterruptedTail: true,
 			});
 			cloneManager.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, cloneManager.getSessionId());
+			forkedClone = cloneManager;
 
 			jobId = manager.register(
 				"task",
@@ -491,7 +526,7 @@ export class TanCommandController {
 				{ ownerId, agentId: cloneId, request: trimmedWork },
 			);
 		} catch (error) {
-			if (cloneFile) await removeCloneSession(cloneFile);
+			await removeCloneSession(cloneFile, forkedClone, parentStorage);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}

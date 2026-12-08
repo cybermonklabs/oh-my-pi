@@ -18,6 +18,7 @@ import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
@@ -177,6 +178,7 @@ function createContext(overrides: ContextOptions = {}) {
 	const getSessionId = vi.fn(() => "parent-local-session");
 	const sessionManager = {
 		getHeader: vi.fn(() => undefined),
+		getStorage: vi.fn(() => defaultSessionStorage()),
 		getSessionFile: vi.fn(() => parentFile),
 		getCwd: vi.fn(() => tempDir.path()),
 		getSessionDir: vi.fn(() => tempDir.path()),
@@ -276,7 +278,7 @@ describe("TanCommandController", () => {
 			harness.parentFile,
 			harness.tempDir.path(),
 			harness.parentArtifactsDir,
-			undefined,
+			defaultSessionStorage(),
 			{
 				trigger: "tan",
 				copyArtifacts: false,

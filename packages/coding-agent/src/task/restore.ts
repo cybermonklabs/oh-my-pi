@@ -35,6 +35,7 @@ import {
 } from "../session/exit-diagnostics";
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import { extractSessionInit } from "../session/session-manager";
+import type { SessionStorage } from "../session/session-storage";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
@@ -80,6 +81,8 @@ function lastMessageTime(entries: readonly SessionEntry[]): number | undefined {
 export interface RestoreOptions {
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
+	/** Storage the session's subagent transcripts live in (its manager's); default: the default session storage. */
+	storage?: SessionStorage;
 }
 
 /** What `omp --restore` went on with. */
@@ -100,7 +103,7 @@ export async function restoreSession(session: AgentSession, options: RestoreOpti
 	const manager = session.asyncJobManager;
 	let revivals: Revival[] = [];
 	if (manager) {
-		revivals = await findRevivals(session);
+		revivals = await findRevivals(session, options.storage);
 		for (const revival of revivals) await startRevival(session, manager, revival, revivals, options);
 	}
 	if (revivals.length > 0) logger.info("Restored interrupted subagents", { ids: revivals.map(r => r.id) });
@@ -131,7 +134,7 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
  * Every subagent of `session` that its last process left mid-turn and that can go on
  * (see the module docs), parents before their children. None for a session without a file.
  */
-async function findRevivals(session: AgentSession): Promise<Revival[]> {
+async function findRevivals(session: AgentSession, storage?: SessionStorage): Promise<Revival[]> {
 	const sessionFile = session.sessionManager.getSessionFile();
 	if (!sessionFile) return [];
 	const previous = previousActivation(session.sessionManager.getEntries());
@@ -140,9 +143,10 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 		return [];
 	}
 	const registry = AgentRegistry.global();
-	await ensurePersistedRoster(registry, sessionFile);
+	await ensurePersistedRoster(registry, sessionFile, storage);
 	const subSessions = await collectSubSessions(sessionFile, {
 		onUnreadable: key => logger.warn("Subagent transcript unreadable; not restored", { key }),
+		storage,
 	});
 	// Parents first: a child's result is delivered to its parent's session.
 	const keys = Object.keys(subSessions).sort((a, b) => a.split("/").length - b.split("/").length);

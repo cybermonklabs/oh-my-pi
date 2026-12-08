@@ -136,6 +136,8 @@ import {
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
+import { setDefaultSessionStorage } from "./session/session-storage";
+import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -221,15 +223,19 @@ type SessionPicker = (
 
 /** Resume/import-only graph boundary; ordinary launches never construct a picker. */
 async function loadSessionPicker(init?: { foreign?: boolean }): Promise<SessionPicker> {
-	const [{ selectSession }, { HistoryStorage }, { loadPinnedSessionIds, setSessionPinned }, { FileSessionStorage }] =
-		await Promise.all([
-			import("./cli/session-picker"),
-			import("./session/history-storage"),
-			import("./session/session-pins"),
-			import("./session/session-storage"),
-		]);
+	const [
+		{ selectSession },
+		{ HistoryStorage },
+		{ loadPinnedSessionIds, setSessionPinned },
+		{ defaultSessionStorage },
+	] = await Promise.all([
+		import("./cli/session-picker"),
+		import("./session/history-storage"),
+		import("./session/session-pins"),
+		import("./session/session-storage"),
+	]);
 	return (sessions, options) => {
-		const storage = new FileSessionStorage();
+		const storage = defaultSessionStorage();
 		// The picker runs before interactive mode loads the user's keymap, and its pin keys are remappable.
 		KeybindingsManager.create();
 		return selectSession(sessions, options, {
@@ -1797,6 +1803,17 @@ export async function runRootCommand(
 			if (reportInvalidFlagValues(parsedArgs)) process.exit(2);
 			let result: string;
 			try {
+				// The session to export is read through the configured storage (a table row
+				// under `session.storage: sql`); the install below runs only after this branch.
+				// A refusal exits through the catch with the same message that install prints.
+				setDefaultSessionStorage(
+					await resolveSessionStorage({
+						settings:
+							deps.settings ??
+							(await Settings.loadReadOnly({ cwd: getProjectDir(), configFiles: parsedArgs.config })),
+						env: process.env,
+					}),
+				);
 				const { exportFromFile } = await import("./export/html");
 				result = await exportFromFile(parsedArgs.export, parsedArgs.messages[0]);
 			} catch (error: unknown) {
@@ -1892,6 +1909,22 @@ export async function runRootCommand(
 		// setup-time checks see it too.
 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
 		if (approvalMode) cfgToolsApprovalMode.override(settingsInstance, approvalMode);
+		// Install the configured session storage before anything lists or opens a
+		// session — every session listing and SessionManager below reads through
+		// this default. A refusal names only the variable or setting and the path;
+		// it never echoes the connection string.
+		try {
+			setDefaultSessionStorage(
+				await logger.time("resolveSessionStorage", resolveSessionStorage, {
+					settings: settingsInstance,
+					env: process.env,
+				}),
+			);
+		} catch (error) {
+			if (!(error instanceof SessionStorageConfigError)) throw error;
+			process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
+			process.exit(1);
+		}
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
@@ -2504,6 +2537,7 @@ export async function runRootCommand(
 			enableLsp: sessionOptions.enableLsp ?? true,
 			eventBus,
 			subagentEventBus,
+			storage: session.sessionManager.getStorage(),
 		};
 		let revive: PersistedSubagentReviverFactory | undefined;
 		AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
@@ -2688,7 +2722,11 @@ export async function runRootCommand(
 					parsedArgs.restore
 						? async () => {
 								const { restoreSession } = await import("./task/restore");
-								return restoreSession(session, { eventBus, subagentEventBus });
+								return restoreSession(session, {
+									eventBus,
+									subagentEventBus,
+									storage: session.sessionManager.getStorage(),
+								});
 							}
 						: undefined,
 					modelFallbackMessage,

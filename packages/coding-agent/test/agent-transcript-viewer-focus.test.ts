@@ -31,6 +31,7 @@ beforeEach(async () => {
 	await Settings.init({ inMemory: true });
 });
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const dispose of teardown.splice(0)) dispose();
 	resetSettingsForTest();
 	await tempDir.remove();
@@ -122,9 +123,12 @@ it("names each reply's edit target in the mode its model selects", async () => {
 		editReply("sl", "openai", "gpt-5.5", "*** Edit File: src/sloppy-target.ts\n*** Find\nold\n*** Replace\nnew\n"),
 	];
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
 	const { model } = viewerModel("sub", 40, sessionFile);
 	const viewer = mountLayer(() => AgentTranscriptViewer({ model }), { columns: 120, rows: 40 });
 	teardown.push(() => viewer.dispose());
+	await Promise.resolve(reads.mock.results[0]?.value);
+	await Promise.resolve();
 
 	const heads = viewer
 		.render(120)
@@ -196,7 +200,10 @@ it("shows a backgrounded call's output and files from the session's record of it
 		},
 	];
 	await Bun.write(sessionFile, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
 	const { model } = viewerModel("sub", 40, sessionFile);
+	await Promise.resolve(reads.mock.results[0]?.value);
+	await Promise.resolve();
 	const blocks = model.blocks();
 	expect(blocks.map(block => `${block.kind}:${block.id}`)).toEqual([
 		"assistant:call",

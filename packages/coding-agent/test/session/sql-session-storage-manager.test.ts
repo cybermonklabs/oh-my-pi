@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { createAssistantMessage as assistant } from "../helpers/agent-session-setup";
+import { readStoredSession } from "../helpers/sql-session-storage";
 
 // Storage keys are platform paths; `/sessions/...` is only drive-relative on Windows,
 // so a resolved `open()` would address a different key than `create()` wrote.
@@ -73,10 +74,9 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		}
 		expect(files[0].startsWith(sessionDir)).toBe(true);
 
-		const [row] = (await client.unsafe(`SELECT content FROM omp_session_files WHERE path = ?`, [files[0]])) as Array<{
-			content: string;
-		}>;
-		const lines = row.content
+		const stored = await readStoredSession(client, "omp_session_files", files[0]);
+		expect(stored).not.toBeNull();
+		const lines = (stored ?? "")
 			.trim()
 			.split("\n")
 			.map(line => JSON.parse(line));
@@ -107,6 +107,44 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 
 		await expect(first.rewriteEntries()).rejects.toBeInstanceOf(SessionWriteConflictError);
 		expect(await secondStorage.readText(sessionFile)).toContain("durable SQL peer turn");
+		await client.end();
+	});
+	it("recovers a fenced rewrite size conflict with the real SQLite backend", async () => {
+		const client = new SQL("sqlite::memory:");
+		const heldClient = new HeldSqlClient(client);
+		const storage = await SqlSessionStorage.create({ client: heldClient });
+		const manager = SessionManager.create("/cwd", virtualDir("/sessions/rewrite-race"), storage);
+		await manager.ensureOnDisk();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected session file");
+
+		manager.appendMessage(assistant("seed reply"));
+		manager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
+		await manager.flush();
+		await storage.drain();
+		const turn = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
+		if (turn?.type !== "message" || turn.message.role !== "user") throw new Error("Expected user turn");
+		turn.message.content = "pruned before rewrite";
+
+		// The size-checked replace opens with the session row's size lock, then rewrites the parts.
+		heldClient.holdQueryPrefix = "SELECT byte_len FROM omp_session_files WHERE path";
+		heldClient.holdNextReplace = true;
+		const rewritePublished = manager.rewriteEntries();
+		await heldClient.replaceStarted.promise;
+		manager.appendMessage({ role: "user", content: "fenced append", timestamp: Date.now() });
+		heldClient.allowReplace.resolve();
+		await rewritePublished.catch(() => {});
+		await manager.flush().catch(() => {});
+
+		manager.appendMessage({ role: "user", content: "later turn", timestamp: Date.now() });
+		await manager.flush().catch(() => {});
+		await storage.drain().catch(() => {});
+
+		const body = await storage.readText(sessionFile);
+		expect(body).toContain("fenced append");
+		expect(body).toContain("later turn");
+		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		await manager.close();
 		await client.end();
 	});
 
@@ -175,10 +213,13 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 	const raw = new SQL(url);
 	const table = `omp_rewrite_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const client = new HeldSqlClient(raw);
-	client.holdQueryPrefix = `UPDATE ${table} SET content`;
+	client.holdQueryPrefix = `INSERT INTO ${table} (path, content, mtime_ms, title,`;
 	const close = async (): Promise<void> => {
 		client.allowReplace.resolve();
-		if (adapter !== "sqlite") await raw.unsafe(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+		if (adapter !== "sqlite") {
+			await raw.unsafe(`DROP TABLE IF EXISTS ${table}_parts`).catch(() => undefined);
+			await raw.unsafe(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+		}
 		await raw.end();
 	};
 	try {
@@ -192,7 +233,6 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 		manager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
 		await manager.flush();
 		await storage.drain();
-		const placeholder = adapter === "postgres" ? "$1" : "?";
 		return {
 			client,
 			storage,
@@ -200,8 +240,8 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			sessionFile,
 			failures,
 			/** A full write of the table's rows, stated against a size or not; an append never runs it. */
-			fullWrite: new RegExp(`^(UPDATE ${table} SET content|INSERT INTO ${table} \\(path, content, mtime_ms, title)`),
-			append: new RegExp(`^INSERT INTO ${table} \\(path, content, mtime_ms\\) VALUES`),
+			fullWrite: new RegExp(`^INSERT INTO ${table} \\(path, content, mtime_ms, title,`),
+			append: new RegExp(`^(?:WITH s AS \\()?INSERT INTO ${table} \\(path, content, mtime_ms, byte_len\\) VALUES`),
 			/**
 			 * Edit an entry in place and start `rewriteEntries()` (as `#markPendingRetryErrors` does); once its full write
 			 * is held at the store, record {@link WAITING_ENTRY}. Returns the rewrite, its rejection swallowed.
@@ -227,10 +267,7 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			},
 			/** Counts of each text in the stored row (read past the storage index) and whether it matches the journal. */
 			async check(texts: string[]) {
-				const rows = (await raw.unsafe(`SELECT content FROM ${table} WHERE path = ${placeholder}`, [
-					sessionFile,
-				])) as Array<{ content: string }>;
-				const body = rows[0]?.content ?? "";
+				const body = (await readStoredSession(raw, table, sessionFile, adapter)) ?? "";
 				const ids = body
 					.split("\n")
 					.filter(line => line.length > 0)
