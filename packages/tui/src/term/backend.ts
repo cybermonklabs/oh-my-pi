@@ -80,6 +80,8 @@ import "./painters";
 
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
 const SMOOTH_TICK_MS = 1000 / 20;
+/** Minimum frame and animation interval when the terminal has no audience. */
+const NO_AUDIENCE_FLOOR_MS = 1_000;
 
 /**
  * Where a session draws: `inline` on the normal screen (settled blocks retire into terminal
@@ -829,7 +831,7 @@ export class TermBackend {
 
 	#renderDelayMs(now: number): number {
 		const interval = untrack(() => read(this.#options.frameInterval ?? 16));
-		const floor = this.#driver.hasAudience === false ? Math.max(interval, 1_000) : interval;
+		const floor = this.#driver.hasAudience === false ? Math.max(interval, NO_AUDIENCE_FLOOR_MS) : interval;
 		return Math.max(0, this.#lastFrame + floor - now);
 	}
 
@@ -914,7 +916,7 @@ export class TermBackend {
 		const ordinaryDelay = smooth
 			? SMOOTH_TICK_MS
 			: Math.min(untrack(this.#env.spinnerInterval) || DEFAULT_SPINNER_INTERVAL_MS, DEFAULT_SPINNER_INTERVAL_MS);
-		const delay = this.#driver.hasAudience === false ? Math.max(ordinaryDelay, 1_000) : ordinaryDelay;
+		const delay = this.#driver.hasAudience === false ? Math.max(ordinaryDelay, NO_AUDIENCE_FLOOR_MS) : ordinaryDelay;
 		if (this.#tick !== undefined) {
 			if (this.#tickDelay <= delay) return;
 			clearTimeout(this.#tick);

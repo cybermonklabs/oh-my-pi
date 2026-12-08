@@ -8,7 +8,7 @@ const DA1 = "\x1b[?62;22c";
 const BASE = "\x1b]11;rgb:7777/7777/7777\x07";
 const DARK = "\x1b]11;rgb:0000/0000/0000\x07";
 const LIGHT = "\x1b]11;rgb:ffff/ffff/ffff\x07";
-const TMUX = { KITTY_WINDOW_ID: "1", TMUX: "/legion/scratch/tmp/appearance,1,0" };
+const TMUX = { KITTY_WINDOW_ID: "1", TMUX: "/tmp/appearance,1,0" };
 
 class Stdin extends EventEmitter {
 	readonly isTTY = true;

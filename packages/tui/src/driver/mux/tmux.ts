@@ -152,7 +152,9 @@ const TMUX_ATTACHMENT_FORMAT = "#{session_attached}\t#{session_group_attached}\t
 /** Only an owned pane with parseable zero client counts establishes an empty audience. */
 export function parseTmuxAttachmentReport(report: string, ownsTty: (paneTty: string) => boolean): boolean | undefined {
 	const [attached, groupAttached, paneTty] = report.split("\t");
+	// GUI terminals launched from a pane inherit TMUX/TMUX_PANE without sharing its tty.
 	if (!paneTty?.trim() || !ownsTty(paneTty.trim())) return undefined;
+	// A client on a grouped sibling also watches this pane; both session counts matter.
 	const counts = [attached, groupAttached]
 		.map(field => Number.parseInt(field ?? "", 10))
 		.filter(count => !Number.isNaN(count));
@@ -161,7 +163,7 @@ export function parseTmuxAttachmentReport(report: string, ownsTty: (paneTty: str
 
 function paneIsOwnTerminal(paneTty: string): boolean {
 	try {
-		// The driver keeps its terminal here while fd 1 is redirected to the log.
+		// Stdout may be a log; compare against the private terminal descriptor the driver renders through.
 		return fs.statSync(paneTty).rdev === fs.fstatSync(terminalOutputFd() ?? 1).rdev;
 	} catch {
 		return false;

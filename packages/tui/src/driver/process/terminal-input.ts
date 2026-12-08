@@ -207,7 +207,9 @@ const BACKGROUND_LATE_REPLY_DEADLINES = 2;
 const BACKGROUND_MAX_CLAIMS = 2;
 const AUDIENCE_PROBE_MIN_INTERVAL_MS = 2_000;
 const AUDIENCE_PROBE_MAX_INTERVAL_MS = 30_000;
+/** Aim for a 1% probe duty cycle, subject to the min/max intervals. */
 const AUDIENCE_PROBE_DUTY = 100;
+/** A child in an uninterruptible read can outlive SIGKILL; do not keep the in-flight gate closed forever. */
 const ABANDONED_AUDIENCE_PROBE_MS = 5_000;
 const CPR_TIMEOUT_MS = 500;
 /**
@@ -434,6 +436,8 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	#invalidateAudience(): void {
+		// Input/resize invalidates an in-flight negative sample, but only cached false
+		// reopens polling: keys in a watched pane must not trigger a probe per render.
 		this.#audienceGeneration++;
 		if (this.#audience !== false) return;
 		this.#audience = undefined;
