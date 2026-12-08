@@ -99,12 +99,27 @@ function validateEvalEnvPassthrough(field: "names" | "prefixes", value: unknown)
 	}
 }
 
+function validateEvalEnvPassthroughRecord(value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new Error("Invalid eval.envPassthrough: expected { names?: string[], prefixes?: string[] }.");
+	}
+	for (const [key, entries] of Object.entries(value)) {
+		if (key !== "names" && key !== "prefixes") {
+			throw new Error(`Invalid eval.envPassthrough.${key}: only names and prefixes are supported.`);
+		}
+		validateEvalEnvPassthrough(key, entries);
+	}
+}
+
 /** Extra variable names Python kernels (and Python-hosted tool runtimes) inherit; provider API keys stay blocked. */
 export const cfgEvalEnvPassthroughNames = register({
 	id: "eval.envPassthrough.names",
 	type: "array",
 	default: EMPTY_STRING_ARRAY,
 	validate: raw => validateEvalEnvPassthrough("names", raw),
+	validateRaw: validateEvalEnvPassthroughRecord,
+	validateRawPath: "eval.envPassthrough",
 });
 
 /** Extra variable-name prefixes Python kernels inherit; blank prefixes are ignored. */

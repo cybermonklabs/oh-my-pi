@@ -395,8 +395,8 @@ interface LayerRefresh {
 
 /**
  * Dotted-path prefixes that name settings groups (e.g. "tui" for "tui.*").
- * A prefix may simultaneously be a schema leaf; those accept their declared
- * value shape and are excluded from shadow detection.
+ * A schema leaf or a path owned by a raw validator accepts its declared value
+ * shape and is excluded from shadow detection.
  */
 let groupOnlyPrefixes: Readonly<Record<string, true>> | undefined;
 
@@ -408,7 +408,12 @@ function settingsGroupOnlyPrefixes(): Readonly<Record<string, true>> {
 			prefixes[id.slice(0, dot)] = true;
 		}
 	}
-	for (const { id } of allSettings()) delete prefixes[id];
+	for (const setting of allSettings()) {
+		delete prefixes[setting.id];
+		if (setting.definition.validateRaw && setting.definition.validateRawPath) {
+			delete prefixes[setting.definition.validateRawPath];
+		}
+	}
 	groupOnlyPrefixes = prefixes;
 	return prefixes;
 }
@@ -4485,7 +4490,7 @@ export class Settings {
 	 */
 	#validateAll(merged: RawSettings = this.#mergedView(), cwd: string = this.#cwd): void {
 		for (const setting of allSettings()) {
-			const raw = getByPath(merged, setting.segments);
+			const raw = getByPath(merged, setting.rawValidationSegments);
 			if (raw !== undefined && raw !== null) setting.checkRaw(raw);
 			setting.checkConfigured(this, configuredValue(merged, setting, cwd));
 		}

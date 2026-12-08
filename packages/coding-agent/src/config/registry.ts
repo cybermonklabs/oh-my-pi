@@ -125,6 +125,8 @@ interface DefinitionBase {
 	 * {@link configuredValue} flattens path-scoped entries on file load/reload.
 	 */
 	validateRaw?: (raw: unknown) => void;
+	/** Ancestor path to validate instead of this leaf; its shape is owned by {@link validateRaw}. */
+	validateRawPath?: string;
 	/**
 	 * Canonicalizes a value on its way in — text parsed by {@link Setting.parse} and every
 	 * `set`/`override` — e.g. flooring request limits. May throw like `validate`.
@@ -516,6 +518,8 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	readonly id: Id;
 	/** {@link id} split into its dotted path, as addressed within a settings layer. */
 	readonly segments: readonly string[];
+	/** Raw validation's path, parsed once; defaults to this setting's {@link segments}. */
+	readonly rawValidationSegments: readonly string[];
 	readonly definition: SettingDefinition;
 	readonly #sources: readonly AnySetting[];
 	/** Environment variable supplying this value, if declared (see {@link SettingEnv}). */
@@ -531,6 +535,7 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 		super();
 		this.id = definition.id;
 		this.segments = definition.id.split(".");
+		this.rawValidationSegments = definition.validateRawPath?.split(".") ?? this.segments;
 		this.definition = definition;
 		this.#sources = [this];
 		const env = definition.env;

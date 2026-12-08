@@ -12,7 +12,9 @@ import {
 	resolvePythonRuntime,
 	settingsPythonEnv,
 } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
+import { evalEnvPassthrough } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import * as piUtils from "@oh-my-pi/pi-utils";
+import { useSettingsSandbox, writeYaml } from "../helpers/tcodingagen35-settings";
 
 describe("Python gateway environment filtering", () => {
 	it("keeps allowlisted and XDG/LC/PI-prefixed variables, drops secrets and unknowns", () => {
@@ -78,6 +80,70 @@ describe("eval.envPassthrough settings validation", () => {
 				`Invalid eval.envPassthrough.${field}: expected a list of strings.`,
 			);
 		}
+	});
+});
+
+describe("eval.envPassthrough loaded-config validation", () => {
+	const box = useSettingsSandbox();
+	const recordError = "Invalid eval.envPassthrough: expected { names?: string[], prefixes?: string[] }.";
+	const invalid = [
+		["scalar parent", 7, recordError],
+		["array parent", ["KERNEL_SESSION_ID"], recordError],
+		[
+			"unknown field",
+			{ namez: ["KERNEL_SESSION_ID"] },
+			"Invalid eval.envPassthrough.namez: only names and prefixes are supported.",
+		],
+		[
+			"non-string names",
+			{ names: ["KERNEL_SESSION_ID", 1] },
+			"Invalid eval.envPassthrough.names: expected a list of strings.",
+		],
+		["non-string prefixes", { prefixes: [1] }, "Invalid eval.envPassthrough.prefixes: expected a list of strings."],
+	] as const;
+
+	for (const source of ["global", "overlay", "project"] as const) {
+		it.each(invalid)(`rejects loaded %s in ${source} config and on reload`, async (_label, value, error) => {
+			const configFile = {
+				global: box.configPath,
+				overlay: box.path("overlay.yml"),
+				project: path.join(box.cwd, ".omp", "config.yml"),
+			}[source];
+			await writeYaml(configFile, { eval: { envPassthrough: value } });
+			const options = {
+				cwd: box.cwd,
+				agentDir: box.agentDir,
+				configFiles: source === "overlay" ? [configFile] : [],
+			};
+			await expect(Settings.loadReadOnly(options)).rejects.toThrow(error);
+
+			const admitted = { names: ["KERNEL_SESSION_ID"], prefixes: [] };
+			await writeYaml(configFile, { eval: { envPassthrough: admitted } });
+			const settings = await Settings.loadIsolated(options);
+			await writeYaml(configFile, { eval: { envPassthrough: value } });
+			await expect(settings.reloadFromDisk()).rejects.toThrow(error);
+			expect(evalEnvPassthrough(settings)).toEqual(admitted);
+		});
+	}
+
+	it.each([
+		["null parent", null],
+		["empty parent", {}],
+		["null fields", { names: null, prefixes: null }],
+	] as const)("treats a loaded %s as unset passthrough", async (_label, value) => {
+		await writeYaml(box.configPath, { eval: { envPassthrough: value } });
+		const settings = await Settings.loadReadOnly({ cwd: box.cwd, agentDir: box.agentDir });
+		expect(evalEnvPassthrough(settings)).toEqual({ names: [], prefixes: [] });
+	});
+
+	it("keeps null leaves and blank prefixes valid without rejecting unrelated extension keys", async () => {
+		await writeYaml(box.configPath, {
+			eval: { envPassthrough: { names: null, prefixes: ["", " KERNEL_ "] } },
+			extensionSettings: 7,
+		});
+		const settings = await Settings.loadReadOnly({ cwd: box.cwd, agentDir: box.agentDir });
+		expect(evalEnvPassthrough(settings)).toEqual({ names: [], prefixes: ["", " KERNEL_ "] });
+		expect(settings.getGlobalSettings().extensionSettings).toBe(7);
 	});
 });
 
