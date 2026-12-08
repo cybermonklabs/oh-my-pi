@@ -75,6 +75,42 @@ describe("TermBackend animation", () => {
 		expect(driver.viewport).toEqual([source === "clock" ? "250" : source === "input" ? "typed" : "streamed"]);
 	});
 
+	it("defers an armed clock tick to an increased live frame interval without delaying explicit renders", () => {
+		vi.useFakeTimers({ now: 0 });
+		vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+		const interval = signal(16);
+		defineRolePainter("rows", "test.live-repaint-floor", (_node, cx) => ({ rows: [String(cx.now())] }));
+		const { driver, render } = mount(() => ({ dock: <rows role="test.live-repaint-floor" lines={[]} /> }), {
+			frameInterval: interval,
+		});
+		expect(driver.viewport).toEqual(["0"]);
+
+		vi.advanceTimersByTime(10);
+		interval.set(250);
+		vi.advanceTimersByTime(70); // The clock tick was armed at the original 80 ms cadence.
+		expect(driver.frames.length).toBe(1);
+		expect(driver.viewport).toEqual(["0"]);
+		vi.advanceTimersByTime(169);
+		expect(driver.frames.length).toBe(1);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(2);
+		expect(driver.viewport).toEqual(["250"]);
+		vi.advanceTimersByTime(249);
+		expect(driver.frames.length).toBe(2);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(3);
+		expect(driver.viewport).toEqual(["500"]);
+
+		vi.advanceTimersByTime(10);
+		expect(render()).toEqual(["510"]);
+		expect(driver.frames.length).toBe(4);
+		vi.advanceTimersByTime(249);
+		expect(driver.frames.length).toBe(4);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(5);
+		expect(driver.viewport).toEqual(["760"]);
+	});
+
 	it("keeps ticking past identical output and presents cursor-only changes", () => {
 		vi.useFakeTimers();
 		const start = Date.now();

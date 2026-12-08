@@ -917,6 +917,17 @@ export class TermBackend {
 	}
 
 	readonly #onTick = (): void => {
+		const interval = read(this.#options.frameInterval ?? 16);
+		// A live increase can leave a tick armed below the current floor. Defer the clock sample
+		// too, so the eventual frame paints the time at that frame rather than this early tick.
+		if (interval > this.#tickDelay) {
+			const wait = this.#lastFrame + interval - performance.now();
+			if (wait > 0) {
+				this.#tickDelay = wait;
+				this.#tick = setTimeout(this.#onTick, wait);
+				return;
+			}
+		}
 		this.#tick = undefined;
 		this.#inTick = true;
 		try {
