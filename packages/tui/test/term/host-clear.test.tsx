@@ -4,9 +4,92 @@
  * launch) erases the display in the same write as its first frame, never drawing it below.
  */
 import { expect, it } from "bun:test";
-import { settle, signal } from "@oh-my-pi/pi-tui";
+import { type Host, type HostOptions, settle, signal, startHost } from "@oh-my-pi/pi-tui";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { KittyTerminal } from "kitty-vt-wasm";
 import { memoryHost } from "../helpers/ttui1";
+
+/** Memory-terminal writes are synchronous; drain history/replay follow-ups without a time window. */
+async function runUntilIdle(host: Host): Promise<void> {
+	let idleFrames = 0;
+	for (let round = 0; round < 500; round++) {
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		const off = host.onFrame(frame => {
+			off();
+			resolve(frame.history.length === 0 && !frame.reset);
+		});
+		host.requestFrame();
+		idleFrames = (await promise) ? idleFrames + 1 : 0;
+		// An empty history batch also schedules a follow-up; wait for its history-free frame.
+		if (idleFrames === 2) return;
+	}
+	throw new Error("Host history did not settle after 500 frames");
+}
+
+/** Thirty one-row blocks above a five-row dock: pressure must retire exactly 25 blocks. */
+async function overlayTranscript(covered: boolean, options: Pick<HostOptions, "exitFlush"> = {}) {
+	const vt = KittyTerminal.createSync({ columns: 40, rows: 10, scrollback: 200 });
+	const overlay = signal(covered);
+	const hostOptions = {
+		theme: () => PLAIN_THEME,
+		separator: () => 0,
+		frameInterval: 0,
+		...options,
+	};
+	try {
+		const s = await memoryHost(
+			() => ({
+				main: Array.from({ length: 30 }, (_, i) => <rows key={`row-${i}`} lines={[`row-${i}`]} />),
+				dock: <rows lines={["editor", "", "", "", ""]} />,
+				layer: () =>
+					overlay() ? (
+						<overlay size="full">
+							<rows lines={["overlay"]} />
+						</overlay>
+					) : undefined,
+			}),
+			{
+				terminal: { columns: 40, rows: 10, onWrite: data => vt.write(data), cursor: () => vt.cursor },
+				host: hostOptions,
+			},
+		);
+		for (const node of s.surface.main()) settle(node);
+		let host = s.host;
+		return {
+			surface: s.surface,
+			overlay,
+			get host() {
+				return host;
+			},
+			buffer: () =>
+				vt
+					.dump({ history: true })
+					.split("\n")
+					.map(row => row.trimEnd())
+					.filter(Boolean),
+			async restart() {
+				host = await startHost({
+					surface: s.surface,
+					native: false,
+					driver: s.term.options,
+					clear: true,
+					...hostOptions,
+				});
+			},
+			async [Symbol.asyncDispose]() {
+				try {
+					await host.stop();
+				} finally {
+					s.surface.dispose();
+					vt.dispose();
+				}
+			},
+		};
+	} catch (error) {
+		vt.dispose();
+		throw error;
+	}
+}
 
 it("startHost clear erases the display in the write that draws the first frame", async () => {
 	await using s = await memoryHost(() => ({ main: <rows lines={["welcome"]} /> }), {
@@ -72,29 +155,35 @@ it("flushes every settled inline block before handing the terminal to an externa
 	expect(exitFlushes).toBe(0);
 });
 
+it("retires the same rows after closing an overlay following a handoff or a full exit", async () => {
+	await using handoff = await overlayTranscript(true);
+	await using full = await overlayTranscript(true);
+	await handoff.host.suspend(async () => {
+		expect(handoff.surface.main().some(node => handoff.host.retired(node))).toBe(false);
+		expect(handoff.buffer().some(row => row.startsWith("row-"))).toBe(false);
+	});
+	await full.host.stop();
+	expect(full.surface.main().every(node => full.host.retired(node))).toBe(true);
+	expect(full.buffer().filter(row => row.startsWith("row-"))).toHaveLength(30);
+	await full.restart();
+
+	for (const s of [handoff, full]) {
+		await runUntilIdle(s.host);
+		s.overlay.set(false);
+		await runUntilIdle(s.host);
+	}
+	expect(handoff.buffer()).toEqual(full.buffer());
+	expect(handoff.buffer()).toEqual([...Array.from({ length: 30 }, (_, i) => `row-${i}`), "editor"]);
+});
+
 it("suspends under a fullscreen overlay without flushing, then replays a queued clear once it closes", async () => {
-	const overlay = signal(false);
 	let exitFlushes = 0;
-	await using s = await memoryHost(
-		() => ({
-			main: Array.from({ length: 30 }, (_, i) => <rows key={`row-${i}`} lines={[`row-${i}`]} />),
-			layer: () =>
-				overlay() ? (
-					<overlay size="full">
-						<rows lines={["overlay"]} />
-					</overlay>
-				) : undefined,
-		}),
-		{
-			host: {
-				exitFlush: () => {
-					exitFlushes++;
-					return { maxRows: 10 };
-				},
-				frameInterval: 0,
-			},
+	await using s = await overlayTranscript(false, {
+		exitFlush: () => {
+			exitFlushes++;
+			return { maxRows: 10 };
 		},
-	);
+	});
 	let history: string[] = [];
 	s.host.onFrame(frame => {
 		if (frame.reset) history = [];
@@ -103,23 +192,11 @@ it("suspends under a fullscreen overlay without flushing, then replays a queued 
 			if (text.startsWith("row-")) history.push(text);
 		}
 	});
-	for (const node of s.surface.main()) settle(node);
-	const retired = Promise.withResolvers<void>();
-	const offRetired = s.host.onFrame(frame => {
-		if (frame.history.length > 0) retired.resolve();
-	});
-	s.host.requestFrame();
-	await retired.promise;
-	offRetired();
-	expect(history.length).toBeGreaterThan(0);
-	overlay.set(true);
-	const covered = Promise.withResolvers<void>();
-	const offCovered = s.host.onFrame(frame => {
-		if (frame.alt) covered.resolve();
-	});
-	s.host.requestFrame();
-	await covered.promise;
-	offCovered();
+	await runUntilIdle(s.host);
+	expect(s.surface.main().filter(node => s.host.retired(node))).toHaveLength(25);
+	expect(history).toEqual(Array.from({ length: 25 }, (_, i) => `row-${i}`));
+	s.overlay.set(true);
+	await runUntilIdle(s.host);
 	s.host.replayHistory();
 	const before = [...history];
 	await s.host.suspend(async () => {
@@ -127,14 +204,9 @@ it("suspends under a fullscreen overlay without flushing, then replays a queued 
 		expect(exitFlushes).toBe(0);
 	});
 	expect(exitFlushes).toBe(0);
-	overlay.set(false);
-	const replayed = Promise.withResolvers<void>();
-	const offReplayed = s.host.onFrame(frame => {
-		if (frame.reset) replayed.resolve();
-	});
-	s.host.requestFrame();
-	await replayed.promise;
-	offReplayed();
+	s.overlay.set(false);
+	await runUntilIdle(s.host);
+	expect(s.buffer()).toEqual([...Array.from({ length: 30 }, (_, i) => `row-${i}`), "editor"]);
 	await s.host.stop();
 	expect(history).toEqual(Array.from({ length: 30 }, (_, i) => `row-${i}`));
 	expect(exitFlushes).toBe(1);
