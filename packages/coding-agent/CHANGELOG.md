@@ -23,6 +23,7 @@
 ### Fixed
 
 - Daemon services can be stopped after an earlier unpinned launch exits and is restarted; managed children remain killable after a failed wait without signalling a reaped child's recycled PID.
+- Daemon shutdowns and upgrades attempt every required stop and cleanup before reporting failures.
 - Browser cleanup reports termination refusals instead of treating them as successful stops.
 - Bash tool: `timeout` and `nohup` keep C-locale diagnostic quoting when a non-CTYPE category cannot load, even if the command supplies a different `LOCPATH`.
 - Daemon clients reject malformed process start marks and non-finite launch ages before passing replies or events to callers.
