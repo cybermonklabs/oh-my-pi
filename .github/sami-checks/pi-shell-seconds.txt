@@ -1,0 +1,21 @@
+# Seconds each omp-shell test binary takes in one sami-checks shard (one libtest process,
+# --test-threads=4, on ubuntu-24.04), for the shard assignment (sc.py assign: longest first onto
+# the lightest shard). `<seconds> <binary id>` for both users; `<seconds> <binary id> root` where
+# root's time differs. A binary not named here counts 5 s. Update from a run's "Units by time".
+# Measured: run 45231893264 (509a2d77, 2026-11-23); binaries under 5 s are left out.
+270 omp-shell::zsh_computil_args_pty
+106 omp-shell::zle_widgets_pty
+84 omp-shell::zsh_comp_y03
+72 omp-shell::zle_hist_pty
+67 omp-shell
+41 omp-shell::zsh_comp_pty
+26 omp-shell::zle_pty
+26 omp-shell::zsh_computil_pty
+26 omp-shell::zsh_compctl_pty
+24 omp-shell::zsh_comp_y02
+24 omp-shell::zsh_comp_y01
+20 omp-shell::feed_reads
+8 omp-shell::deferred_spawn_fds
+7 omp-shell::zsh_parity_pty
+5 omp-shell::history_write
+600 omp-shell::zsh_comp_pty root
