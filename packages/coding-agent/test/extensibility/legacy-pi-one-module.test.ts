@@ -23,6 +23,7 @@ import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as url from "node:url";
 import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { isRecord, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -9351,6 +9352,325 @@ describe("one legacy extension load evaluates each source file once", () => {
 				got,
 				"R1, a load-owned require gets native require's refusal while its target's top-level await waits, and the load's record once it settled: second.ts's owned require of pkg-f/index.ts while index.ts's load's record of it waits must end as native require ends for a module that waits, and once both loads settled must get that record of version 1, with its own default export or none, and evaluate nothing",
 			).toEqual(expected);
+		});
+	});
+
+	describe("an untagged load whose factory first requires its own target while a tagged load waits", () => {
+		const rows: {
+			id: string;
+			label: string;
+			acquisition: string[];
+			files: Record<string, string>;
+		}[] = [
+			{
+				id: "I122",
+				label: 'a stored import("node:module") promise',
+				// A static import cannot test a factory obtained from a stored import() promise.
+				acquisition: ['const pending = import("node:module");', "const { createRequire } = await pending;"],
+				files: {},
+			},
+			{
+				id: "I123",
+				label: "a re-exported createRequire factory",
+				acquisition: ['import { createRequire } from "pkg-r";'],
+				files: {
+					"node_modules/pkg-r/package.json": packageJson("pkg-r", { ".": "./index.ts" }),
+					"node_modules/pkg-r/index.ts": 'export { createRequire } from "node:module";',
+				},
+			},
+			{
+				id: "I124",
+				label: "node:module obtained through an ES module's owned require",
+				acquisition: [
+					'const moduleName = ["node:", "module"].join("");',
+					"const { createRequire } = require(moduleName);",
+				],
+				files: {},
+			},
+			{
+				id: "I125",
+				label: "node:module obtained through a CommonJS file's owned require",
+				acquisition: ['import factory from "./factory.cjs";', "const { createRequire } = factory;"],
+				files: {
+					"factory.cjs": [
+						'const moduleName = ["node:", "module"].join("");',
+						"module.exports = { createRequire: require(moduleName).createRequire };",
+					].join("\n"),
+				},
+			},
+		];
+
+		// Predicted at a corrected candidate: all four rows pass.
+		// Predicted at 4ac0c7342291: A's first factory-created require gets B's object.
+		// Predicted at 2d2c3e339550: Bun refuses A's require of the asynchronously served target.
+		// Predicted at d23523483a7a: all four rows pass through A's retained plain-path record.
+		for (const row of rows) {
+			it(`keeps the untagged load's object through ${row.label} while a tagged load waits and after it settles (${row.id})`, async () => {
+				const outsideId = `${row.id}.outside`;
+				const dir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`untagged-factory-${row.id}`),
+						"b.ts": esmFileUnderTest(row.id),
+						"node_modules/outside-pkg/package.json": commonJsPackageJson("outside-pkg"),
+						"node_modules/outside-pkg/index.cjs": outsidePackage(outsideId),
+						...row.files,
+						"index.ts": [
+							'import { obj, version } from "./b.ts";',
+							...row.acquisition,
+							'const name = ["./b", "ts"].join(".");',
+							'const outside = ["outside", "pkg"].join("-");',
+							"export const direct = obj;",
+							"export const directVersion = version;",
+							"export function requireTarget() { return createRequire(import.meta.url)(name); }",
+							"export function requireOutside() { return createRequire(import.meta.url)(outside); }",
+							ENTRY_DEFAULT_EXPORT,
+						].join("\n"),
+						"second.ts": heldEntry(
+							row.id,
+							[
+								'import { obj, version } from "./b.ts";',
+								"export const direct = obj;",
+								"export const directVersion = version;",
+								'const name = ["./b", "ts"].join(".");',
+								"export function requireTarget() { return require(name); }",
+							],
+							"direct, directVersion, requireTarget",
+						),
+					}),
+				);
+				const entry = path.join(dir, "index.ts");
+				const { result: first, added: byFirst } = await counting(row.id, () => loadUntaggedRecord(entry));
+				const { result: held, added: bySecond } = await counting(row.id, () =>
+					holdLoad(row.id, path.join(dir, "second.ts")),
+				);
+				let firstDuring: Record<string, unknown>;
+				let secondDuring: Record<string, unknown>;
+				let outsideDuring: Record<string, unknown>;
+				let byDuring: string[];
+				let second: Record<string, unknown>;
+				try {
+					const before = evaluations(row.id).length;
+					// A first creates and calls its require only after B publishes its barrier.
+					firstDuring = callReach(first, "requireTarget");
+					secondDuring = callReach(held.pending, "requireTarget");
+					outsideDuring = callReach(first, "requireOutside");
+					byDuring = evaluations(row.id).slice(before);
+				} finally {
+					held.release();
+					second = await held.settled;
+				}
+				const { result: after, added: byAfter } = await counting(row.id, async () => ({
+					first: callReach(first, "requireTarget"),
+					second: callReach(second, "requireTarget"),
+					outside: callReach(first, "requireOutside"),
+				}));
+				const native = createRequire(entry);
+				const nativeOutside: unknown = native("outside-pkg");
+
+				expect(byFirst, "A evaluates its known own target once").toHaveLength(1);
+				expect(bySecond, "B evaluates its own tagged target once").toHaveLength(1);
+				expect(held.pending.direct, "B must not reuse A's object").not.toBe(first.direct);
+				expect(firstDuring.obj, "A's first factory-created require must keep A's object while B waits").toBe(
+					first.direct,
+				);
+				expect(after.first.obj, "A's factory must keep A's object after B settles").toBe(first.direct);
+				expect(secondDuring.obj, "B's owned require must keep B's object while B waits").toBe(held.pending.direct);
+				expect(second.direct, "B's import must keep its object when its barrier settles").toBe(held.pending.direct);
+				expect(after.second.obj, "B's owned require must keep B's object after B settles").toBe(second.direct);
+				for (const mod of [first, held.pending, second]) expect(mod.directVersion).toBe("v1");
+				for (const mod of [firstDuring, secondDuring, after.first, after.second]) expect(mod.version).toBe("v1");
+				expect(byDuring, "Neither load's owned reaches may evaluate b.ts again while B waits").toEqual([]);
+				expect(byAfter, "Neither load's owned reaches may evaluate b.ts again after B settles").toEqual([]);
+				expect(evaluations(row.id), "The two loads must make only their two evaluations of b.ts").toHaveLength(2);
+				expect<unknown>(outsideDuring, "A's factory must use native require outside A's graph while B waits").toBe(
+					nativeOutside,
+				);
+				expect<unknown>(
+					after.outside,
+					"A's factory must keep native behavior outside A's graph after B settles",
+				).toBe(nativeOutside);
+				expect(outsideDuring.filename, "A's factory must resolve the outside package from its base").toBe(
+					native.resolve("outside-pkg"),
+				);
+				expect(evaluations(outsideId), "The outside package must have one native evaluation").toEqual([
+					native.resolve("outside-pkg"),
+				]);
+			});
+		}
+	});
+
+	describe("a known own target reached by relative, literal absolute and file URL imports", () => {
+		const reaches: ReachDescriptions = {
+			absoluteStatic: "the literal absolute static import",
+			fileUrlStatic: "the literal file URL static import",
+			relativeDynamic: "the relative import()",
+			absoluteDynamic: "the literal absolute import()",
+			fileUrlDynamic: "the literal file URL import()",
+		};
+
+		async function writeEntry(fixtureId: string): Promise<string> {
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson(`known-target-imports-${fixtureId}`),
+					"b.ts": esmFileUnderTest(fixtureId),
+				}),
+			);
+			const target = path.join(dir, "b.ts");
+			const absolute = JSON.stringify(target);
+			const fileUrl = JSON.stringify(url.pathToFileURL(target).href);
+			// Static imports cannot test the later import() reaches below.
+			const source = [
+				'import { obj, version } from "./b.ts";',
+				`import * as absoluteStatic from ${absolute};`,
+				`import * as fileUrlStatic from ${fileUrl};`,
+				"export const direct = obj;",
+				"export const directVersion = version;",
+				"export async function allReaches() {",
+				"\treturn {",
+				"\t\tabsoluteStatic, fileUrlStatic,",
+				'\t\trelativeDynamic: await import("./b.ts"),',
+				`\t\tabsoluteDynamic: await import(${absolute}),`,
+				`\t\tfileUrlDynamic: await import(${fileUrl}),`,
+				"\t};",
+				"}",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n");
+			const entry = path.join(dir, "index.ts");
+			await Bun.write(entry, source);
+			return entry;
+		}
+
+		async function loadAndReach(entry: string): Promise<Record<string, unknown>> {
+			const mod = await loadRecord(entry);
+			return { ...mod, reached: await callImport(mod, "allReaches") };
+		}
+
+		// Predicted at a corrected candidate: I126 and L27 pass for every spelling.
+		// Predicted at 4ac0c7342291: the second load's absolute and file URL reaches keep the first load's object.
+		// Predicted at 2d2c3e339550 and d23523483a7a: the first load evaluates plain and tagged records.
+		it("gives two successive loads separate objects with one evaluation per load through every import spelling (I126)", async () => {
+			const entry = await writeEntry("I126");
+			const first = await counting("I126", () => loadAndReach(entry));
+			const second = await counting("I126", () => loadAndReach(entry));
+
+			for (const { result: mod, added } of [first, second]) {
+				expectReachesOneModule(added, mod, "b.ts", reaches);
+				expect(mod.directVersion).toBe("v1");
+				for (const key of Object.keys(reaches)) expect(reachedThrough(mod, key).version).toBe("v1");
+			}
+			expect(second.result.direct, "The second load must allocate its own b.ts object").not.toBe(
+				first.result.direct,
+			);
+		});
+
+		it("gives every import spelling the edited target's object and version with one evaluation on reload (L27)", async () => {
+			const entry = await writeEntry("L27");
+			const first = await counting("L27", () => loadAndReach(entry));
+			await editFile(path.join(path.dirname(entry), "b.ts"), esmFileUnderTest("L27", "v2"));
+			const second = await counting("L27", () => loadAndReach(entry));
+
+			expectReachesOneModule(first.added, first.result, "b.ts", reaches);
+			expect(first.result.directVersion).toBe("v1");
+			for (const key of Object.keys(reaches)) expect(reachedThrough(first.result, key).version).toBe("v1");
+			expectReachesEdited(second.added, second.result, "b.ts", reaches);
+			expect(second.result.direct, "The edited target must allocate a new object on reload").not.toBe(
+				first.result.direct,
+			);
+		});
+	});
+
+	describe("a package dependency whose plain path no earlier reach has loaded", () => {
+		// Predicted at a corrected candidate: I127 passes with one independent plain-path evaluation.
+		// Predicted at 4ac0c7342291: the first host require borrows T's tagged record and evaluates nothing.
+		// Predicted at 2d2c3e339550: Bun refuses the first host require of the asynchronously served target.
+		// Predicted at d23523483a7a: I127 passes with a separate plain-path record.
+		it("keeps the first unowned plain-path record separate from a waiting tagged package load and from an own-file load (I127)", async () => {
+			const fixtureId = "I127";
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("package-dependency-first-plain-reach"),
+					"node_modules/pkg-e/package.json": packageJson("pkg-e", { ".": "./index.ts" }),
+					"node_modules/pkg-e/index.ts": esmFileUnderTest(fixtureId),
+					"own.ts": [
+						'import { obj, version } from "./node_modules/pkg-e/index.ts";',
+						'const name = ["./node_modules/pkg-e/index", "ts"].join(".");',
+						"export const direct = obj;",
+						"export const directVersion = version;",
+						"export function requireTarget() { return require(name); }",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+					"tagged.ts": heldEntry(
+						fixtureId,
+						[
+							'import { obj, version } from "pkg-e";',
+							'const name = ["pkg", "e"].join("-");',
+							"export const direct = obj;",
+							"export const directVersion = version;",
+							"export function requireTarget() { return require(name); }",
+						],
+						"direct, directVersion, requireTarget",
+					),
+				}),
+			);
+			const target = path.join(dir, "node_modules/pkg-e/index.ts");
+			const { result: own, added: byOwn } = await counting(fixtureId, () => loadRecord(path.join(dir, "own.ts")));
+			const { result: held, added: byTagged } = await counting(fixtureId, () =>
+				holdLoad(fixtureId, path.join(dir, "tagged.ts")),
+			);
+			let host: Record<string, unknown>;
+			let hostAgain: Record<string, unknown>;
+			let ownDuring: Record<string, unknown>;
+			let taggedDuring: Record<string, unknown>;
+			let byHost: string[];
+			let byRepeated: string[];
+			let tagged: Record<string, unknown>;
+			try {
+				expect(
+					createRequire(import.meta.url).cache[target],
+					"Setup must leave F's plain path unloaded",
+				).toBeUndefined();
+				// Neither setup load reaches F's plain key before this first unowned require.
+				({ result: host, added: byHost } = await counting(fixtureId, async () => hostRequire(target)));
+				({ result: hostAgain, added: byRepeated } = await counting(fixtureId, async () => hostRequire(target)));
+				ownDuring = callReach(own, "requireTarget");
+				taggedDuring = callReach(held.pending, "requireTarget");
+			} finally {
+				held.release();
+				tagged = await held.settled;
+			}
+			const { result: after, added: byAfter } = await counting(fixtureId, async () => ({
+				host: hostRequire(target),
+				own: callReach(own, "requireTarget"),
+				tagged: callReach(tagged, "requireTarget"),
+			}));
+
+			expect(byOwn, "The own-file load evaluates F once").toHaveLength(1);
+			expect(byTagged, "T evaluates its tagged package dependency once").toHaveLength(1);
+			expect(held.pending.direct, "The two loads must retain separate F objects").not.toBe(own.direct);
+			expect(byHost, "The package-dependency exception must make F's missing plain-path record once").toHaveLength(
+				1,
+			);
+			expect(host.obj, "The first host require must not borrow the own-file load's record").not.toBe(own.direct);
+			expect(host.obj, "The first host require must not borrow T's tagged record while T waits").not.toBe(
+				held.pending.direct,
+			);
+			expect(hostAgain, "Repeated host calls while T waits must keep the first plain-path record").toBe(host);
+			expect(after.host, "Host calls after T settles must keep the first plain-path record").toBe(host);
+			expect(ownDuring.obj, "The own-file load must keep its object while T waits").toBe(own.direct);
+			expect(after.own.obj, "The own-file load must keep its object after T settles").toBe(own.direct);
+			expect(taggedDuring.obj, "T's owned require must keep T's object while T waits").toBe(held.pending.direct);
+			expect(tagged.direct, "T's import must keep its object when the barrier settles").toBe(held.pending.direct);
+			expect(after.tagged.obj, "T's owned require must keep T's object after it settles").toBe(tagged.direct);
+			for (const mod of [own, held.pending, tagged]) expect(mod.directVersion).toBe("v1");
+			for (const mod of [host, hostAgain, ownDuring, taggedDuring, after.host, after.own, after.tagged]) {
+				expect(mod.version).toBe("v1");
+			}
+			expect(byRepeated, "A repeated host require while T waits must evaluate nothing").toEqual([]);
+			expect(byAfter, "No reach after T settles may evaluate F again").toEqual([]);
+			expect(
+				evaluations(fixtureId),
+				"F must have one record for each load and one plain-path evaluation",
+			).toHaveLength(3);
 		});
 	});
 });
