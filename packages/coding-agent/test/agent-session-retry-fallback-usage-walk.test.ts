@@ -244,7 +244,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			Bun.YAML.stringify({
 				providers: {
 					openrouter: {
-						api: OPENROUTER_OPUS.api,
+						api: "openai-completions",
 						baseUrl: OPENROUTER_OPUS.baseUrl,
 						apiKey: `${OPENROUTER_OPUS.provider}-test-key`,
 						models: [OPENROUTER_OPUS_FAST, OPENROUTER_OPUS_BATCH].map(model => ({
@@ -257,6 +257,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			}),
 		);
 		modelRegistry = new ModelRegistry(authStorage, modelsPath);
+		expect(modelRegistry.getError()).toBeUndefined();
 	});
 
 	afterAll(() => {
