@@ -624,7 +624,7 @@ describe("v18 reach provenance", () => {
 		for (const file of ["B", "outer", "middle"]) expect(events(id, file)).toHaveLength(2);
 	});
 
-	for (const form of ["shadow", "foreign", "comma", "eval", "generated"] as const) {
+	for (const form of ["shadow", "foreign", "comma", "generated"] as const) {
 		it(`inventories literal discovery and edited reloads D.native-limit/${form} adds no hidden target`, async () => {
 			const id = `D.native-limit.${form}`;
 			const code =
@@ -634,9 +634,7 @@ describe("v18 reach provenance", () => {
 						? `import {createRequire} from "node:module";const r=createRequire(new URL("./foreign/base.cjs",import.meta.url));export const get=()=>r("./hidden.cjs");`
 						: form === "comma"
 							? `export const get=()=>(0,require)("./hidden.cjs");`
-							: form === "eval"
-								? `export const get=()=>eval('require')("./hidden.cjs");`
-								: `export const get=()=>new Function('r','return r("./hidden.cjs")')(require);`;
+							: `export const get=()=>new Function('r','return r("./hidden.cjs")')(require);`;
 			const root = await writePackage({
 				"package.json": pkg(id),
 				"e.ts": `import {createRequire as nativeFactory} from "node:module";const native=nativeFactory(import.meta.url);${code}`,
@@ -654,6 +652,69 @@ describe("v18 reach provenance", () => {
 			expect(events(id, form === "foreign" ? "foreign" : "hidden")).toHaveLength(1);
 		});
 	}
+
+	it("inventories literal discovery and edited reloads D.native-limit/eval adds no hidden target", async () => {
+		const id = "D.native-limit.eval";
+		// Bun gives a direct eval in an ES module only the bindings in scope, and e.ts
+		// declares no require. The graph must not create a require binding that the
+		// same-Bun native twin lacks.
+		async function fixture(native: boolean) {
+			const key = `${id}.${native ? "native" : "owned"}`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"e.ts": `import {createRequire as nativeFactory} from "node:module";const native=nativeFactory(import.meta.url);export const get=()=>eval('require')("./hidden.cjs");`,
+				"hidden.cjs": source(key, "hidden", "cjs"),
+				"foreign/hidden.cjs": source(key, "foreign", "cjs"),
+			});
+			const entryPath = path.join(root, "e.ts");
+			const mod = record(native ? await nativeImport(entryPath) : await load(entryPath));
+			const first = await outcome(() => call(mod, "get"));
+			return { key, entryPath, target: path.join(root, "hidden.cjs"), mod, first };
+		}
+		const project = (result: { ok: boolean; error?: unknown }) =>
+			result.ok
+				? { ok: true, errorClass: null, message: null }
+				: {
+						ok: false,
+						errorClass: errorClass(result.error),
+						message: result.error instanceof Error ? result.error.message : String(result.error),
+					};
+		const native = await fixture(true);
+		const owned = await fixture(false);
+		const nativeFirst = project(native.first);
+		const ownedFirst = project(owned.first);
+		console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFirst, graph: ownedFirst }));
+		expect(ownedFirst, `${id}: the graph's eval('require') follows its same-Bun native twin`).toEqual(nativeFirst);
+		if (nativeFirst.ok) {
+			// This Bun build gives the eval a require: the hidden target keeps its native record.
+			const first = record(owned.first.value);
+			expect(first).toBe(hostRequire(owned.target));
+			await editFile(owned.target, source(owned.key, "hidden", "cjs", "v2"));
+			const next = await load(owned.entryPath);
+			expect(call(next, "get"), "hidden-only target keeps its native record across reload").toBe(first);
+			expect(first.version).toBe("v1");
+			expect(events(owned.key, "hidden")).toHaveLength(1);
+		} else {
+			for (const twin of [native, owned])
+				expect(
+					events(twin.key, "hidden"),
+					`${twin.key}: a failed eval('require') evaluates no hidden target`,
+				).toHaveLength(0);
+			for (const twin of [native, owned]) await editFile(twin.target, source(twin.key, "hidden", "cjs", "v2"));
+			const nativeAgain = project(await outcome(() => call(native.mod, "get")));
+			const next = await load(owned.entryPath);
+			const ownedAgain = project(await outcome(() => call(next, "get")));
+			expect(
+				ownedAgain,
+				`${id}: after the edit and a default reload, the graph still follows its same-Bun native twin`,
+			).toEqual(nativeAgain);
+			for (const twin of [native, owned])
+				expect(
+					events(twin.key, "hidden"),
+					`${twin.key}: the edit and reload evaluate no hidden target`,
+				).toHaveLength(0);
+		}
+	});
 
 	for (let s = 1; s <= 8; s++)
 		for (const order of ["reach-first", "qualifying-first"] as const)
