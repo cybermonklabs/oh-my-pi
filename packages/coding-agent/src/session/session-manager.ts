@@ -1444,6 +1444,8 @@ export class SessionManager {
 	#atomicRewriteFenceEpoch: number | null = null;
 	/** Set by synchronous appends that land while an atomic replacement is active. */
 	#atomicRewriteDirty = false;
+	/** A fenced indexed rewrite canceled by seal can still owe content after its waiting entries are appended. */
+	#sealSupersededRewrite = false;
 	/**
 	 * Active {@link moveTo} relocation. Concurrent completed appends write a
 	 * full body to the live path: source while it still exists, destination
@@ -2202,6 +2204,7 @@ export class SessionManager {
 			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
 		) {
 			this.#rewriteRequired = false;
+			this.#sealSupersededRewrite = false;
 			this.#clearDiskError();
 		}
 	}
@@ -2457,9 +2460,8 @@ export class SessionManager {
 
 	/**
 	 * Fenced atomic-rewrite loop behind `#rewriteAtomically`. Holds
-	 * `#atomicRewriteActive` across
-	 * the writer close and the full-file replace, and loops on
-	 * `#atomicRewriteDirty` so any fenced append that lands during the rewrite
+	 * `#atomicRewriteFenceEpoch` across the writer close and full-file replace,
+	 * and loops on `#atomicRewriteDirty` so any fenced append during the rewrite
 	 * is captured before the task resolves. On a store that defers its
 	 * publishes, entries recorded while the body published follow it as one
 	 * append when they are all the body lacks, instead of another full
@@ -4308,9 +4310,9 @@ export class SessionManager {
 
 	/**
 	 * Write the entries storage is missing, then close the append writer.
-	 * Rejects only while storage is still not proven to hold every entry.
-	 * While a {@link dropSession} deletes the current file, this waits for the
-	 * delete to settle first.
+	 * Rejects while entries or a seal-superseded indexed rewrite remain unproven
+	 * durable. While a {@link dropSession} deletes the current file, this waits
+	 * for the delete to settle first.
 	 */
 	async close(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
@@ -4355,23 +4357,33 @@ export class SessionManager {
 				() => undefined,
 			);
 		}
-		if (this.#sessionFile && this.#storage.defersSyncPublish && !this.#entriesReleased && this.#hasUnsavedEntries()) {
+		if (
+			this.#sessionFile &&
+			this.#storage.defersSyncPublish &&
+			!this.#entriesReleased &&
+			(this.#hasUnsavedEntries() || this.#sealSupersededRewrite)
+		) {
 			// Deferred-publish only: a synchronous backend's drain() is a
 			// no-op, so any failure there is a genuine external conflict or a
 			// permanent write failure, not a self-race this retry can catch
 			// up on. seal() disabled the ordinary mid-life repair path, so
-			// close() issues the terminal write directly instead, also for
-			// entries that waited on a rewrite the seal superseded.
-			const operationError =
-				this.#diskFailure ?? new Error("Session entries recorded during a superseded rewrite were not saved.");
+			// close() issues the terminal write directly instead. A superseded
+			// rewrite can also owe a title slot/header after its entries have
+			// been recovered by append alone.
+			const operationError = this.#diskFailure ?? new Error("A superseded session rewrite was not saved.");
 			const sessionFile = this.#sessionFile;
 			await this.#scheduleDiskWork(async () => {
 				await this.#publishAuthoritativeBody(sessionFile, operationError);
 			}).catch(() => undefined);
 		}
-		// After a terminal release the entries are gone, so a latched failure
-		// cannot be shown harmless.
-		if (this.#diskFailure && (this.#entriesReleased || !this.#allEntriesHandedToStorage())) throw this.#diskFailure;
+		// Missing content from a seal-superseded rewrite is not settled by its
+		// entries' appends. Released entries cannot prove a failure harmless either.
+		if (
+			this.#diskFailure &&
+			(this.#entriesReleased || !this.#allEntriesHandedToStorage() || this.#sealSupersededRewrite)
+		) {
+			throw this.#diskFailure;
+		}
 	}
 
 	/**
@@ -4390,6 +4402,10 @@ export class SessionManager {
 	 */
 	seal(): void {
 		if (this.#released) return;
+		this.#sealSupersededRewrite =
+			this.#storage.defersSyncPublish === true &&
+			this.#atomicRewriteFenceEpoch === this.#diskEpoch &&
+			this.#rewriteRequired;
 		this.#released = true;
 		this.#diskEpoch++;
 	}

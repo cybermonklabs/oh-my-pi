@@ -184,6 +184,30 @@ describe("SessionManager + indexed backend durability", () => {
 		await manager.close();
 	});
 
+	it("keeps a rejected append out of the durable size until a later turn recovers it", async () => {
+		const { backend, storage, manager, sessionFile, user, durableSize } = await setup(true);
+		const before = durableSize();
+		const storedBefore = backend.files.get(sessionFile);
+		backend.failAppends = 1;
+		user("lost turn");
+
+		// Settle the backend rejection without flush()'s missing-entry recovery.
+		await expect(storage.drain()).rejects.toThrow("transient backend append failure");
+		expect(backend.appendCalls).toBe(1);
+		expect(durableSize()).toBe(before);
+		expect(backend.files.get(sessionFile)).toBe(storedBefore);
+
+		user("recovered turn");
+		await manager.flush();
+		await storage.drain();
+		expect(durableSize()).toBe(Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8"));
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["lost turn", "recovered turn"]);
+		expect(userTurnsOf(reopened.getEntries())).toEqual(["lost turn", "recovered turn"]);
+		await reopened.close();
+		await manager.close();
+	});
+
 	it("refuses one switch when an indexed append rejects during its writer drain", async () => {
 		const backend = new FakeBackend();
 		const storage = new DrainRejectingIndexedStorage(backend);
@@ -236,7 +260,9 @@ describe("SessionManager + indexed backend durability", () => {
 		expect(body).toContain("durable turn");
 		expect(body).toContain("recovered turn");
 		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		manager.seal();
 		await manager.close();
+		expect(backend.fullWriteCalls).toBe(fullWritesBeforeRecovery);
 	});
 
 	it("keeps a hot append durable through a following atomic batch", async () => {
@@ -374,6 +400,75 @@ describe("SessionManager + indexed backend durability", () => {
 			expect(turns).toEqual(["pruned before rewrite", "fenced append", "after fenced append", "next turn"]);
 		}
 	});
+
+	it.each(["confirmed", "rejected once"] as const)(
+		"reopens the stored title when seal supersedes the rename's second rewrite and close is %s",
+		async outcome => {
+			const { backend, storage, manager, sessionFile, user } = await setup(true);
+			user("before rewrite");
+			await manager.flush();
+			const hold = Promise.withResolvers<void>();
+			const secondWriteStarted = Promise.withResolvers<void>();
+			const sealed = Promise.withResolvers<void>();
+			const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+			let fullWrites = 0;
+			const publish = spyOn(storage, "writeTextAtomic").mockImplementation(async (requested, content, options) => {
+				if (requested === sessionFile && ++fullWrites === 2) {
+					secondWriteStarted.resolve();
+					await sealed.promise;
+				}
+				return writeTextAtomic(requested, content, options);
+			});
+			backend.holdNextWrite = hold;
+			const rewrite = manager.rewriteEntries();
+			try {
+				await backend.writeHeld.promise;
+				user("waiting turn");
+				const renamed = manager.setSessionName("renamed during the rewrite", "user").catch(() => false);
+				hold.resolve();
+				const sealedAtSecondWrite = await Promise.race([
+					secondWriteStarted.promise.then(() => true),
+					rewrite.then(() => false),
+				]);
+				manager.seal();
+				sealed.resolve();
+				await rewrite;
+				expect(await renamed).toBe(true);
+				expect(sealedAtSecondWrite).toBe(true);
+				if (outcome === "rejected once") {
+					backend.failWrites = 1;
+					await expect(manager.close()).rejects.toThrow("indeterminate");
+				}
+				await manager.close();
+
+				const body = backend.files.get(sessionFile) ?? "";
+				const stored = parseSessionContent(body);
+				expect(stored.titleSlot).toMatchObject({ title: "renamed during the rewrite", source: "user" });
+				// The parser overlays the slot on the header, so inspect the physical header separately.
+				expect(JSON.parse(body.split("\n")[1]!)).toMatchObject({
+					type: "session",
+					title: "renamed during the rewrite",
+					titleSource: "user",
+				});
+				const reopened = await reopenIndexed(backend, sessionFile);
+				expect(reopened.getSessionName()).toBe("renamed during the rewrite");
+				expect(reopened.getHeader()).toMatchObject({
+					title: "renamed during the rewrite",
+					titleSource: "user",
+				});
+				expect(userTurnsOf(reopened.getBranch())).toEqual(["before rewrite", "waiting turn"]);
+				expect(reopened.getEntries().filter(entry => entry.type === "title_change")).toHaveLength(1);
+				expect(orphanedRecords(body)).toEqual([]);
+				await reopened.close();
+			} finally {
+				hold.resolve();
+				sealed.resolve();
+				await rewrite.catch(() => undefined);
+				publish.mockRestore();
+				await manager.close().catch(() => undefined);
+			}
+		},
+	);
 
 	it("refuses a fail-closed open whose row another process deleted during the cwd probe", async () => {
 		const { backend, storage, manager } = await setup(true);
