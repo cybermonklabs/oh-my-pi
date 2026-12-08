@@ -1,0 +1,2574 @@
+import type { BunFile } from "bun";
+import { Database } from "bun:sqlite";
+import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as url from "node:url";
+import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
+
+// INFRA-8096 plan v50, spec v22 / Verification v21. The v18 group names are
+// frozen external selectors. Only the public loader is used, including at the
+// before-controls. Each parameterized title identifies a real fixture execution.
+const roots: string[] = [];
+const LOG = "omp.test.load-context.v50";
+const hostRequire = createRequire(import.meta.url);
+// Deliberately native runtime boundaries: neither function is rewritten by a graph.
+const nativeImport = new Function("p", "options", "return import(p, options)") as (
+	p: string,
+	options?: unknown,
+) => Promise<unknown>;
+
+type Mod = Record<string, unknown>;
+type Kind = "es" | "cjs";
+type Mode = "default" | "memo";
+interface Event {
+	file: string;
+	version: string;
+	phase: "start" | "complete" | "failed";
+	key: string;
+}
+interface Gate {
+	entered: { promise: Promise<void>; resolve(): void };
+	release: { promise: Promise<void>; resolve(): void };
+	pending?: Mod;
+}
+interface State {
+	events: Event[];
+	gates: Record<string, Gate>;
+	observations: unknown[];
+}
+const states = new Map<string, State>();
+function state(id: string): State {
+	let value = states.get(id);
+	if (!value) {
+		value = { events: [], gates: {}, observations: [] };
+		states.set(id, value);
+		Reflect.set(globalThis, Symbol.for(`${LOG}.${id}`), value);
+	}
+	return value;
+}
+function ref(id: string): string {
+	state(id);
+	return `globalThis[Symbol.for(${JSON.stringify(`${LOG}.${id}`)})]`;
+}
+function event(id: string, file: string, kind: Kind, version = "v1", phase = "complete"): string {
+	return `${ref(id)}.events.push({file:${JSON.stringify(file)},version:${JSON.stringify(version)},phase:${JSON.stringify(phase)},key:${kind === "es" ? "import.meta.url" : "new Error().stack"}});`;
+}
+function events(id: string, file: string, phase: Event["phase"] = "complete"): Event[] {
+	return state(id).events.filter(e => e.file === file && e.phase === phase);
+}
+function source(id: string, file: string, kind: Kind = "es", version = "v1", extra = ""): string {
+	const body = `{obj:{},version:${JSON.stringify(version)},physical:${kind === "es" ? "import.meta.path" : "__filename"}}`;
+	return [
+		event(id, file, kind, version),
+		kind === "es"
+			? `export const value=${body}; export const obj=value.obj; export const version=value.version; export default value;`
+			: `module.exports=${body};`,
+		extra,
+	].join("\n");
+}
+function record(value: unknown): Mod {
+	assert(isRecord(value), "fixture reach must return a module record");
+	return value;
+}
+function call(mod: Mod, name: string, ...args: unknown[]): unknown {
+	const fn = mod[name];
+	assert(typeof fn === "function", `fixture exports ${name}`);
+	return Reflect.apply(fn, undefined, args);
+}
+function valueOf(namespace: unknown, kind: Kind): Mod {
+	const mod = record(namespace);
+	return kind === "cjs" ? record(mod.default) : mod;
+}
+async function load(entry: string, mode: Mode = "default"): Promise<Mod> {
+	return record(await loadLegacyPiModule(entry, mode === "memo" ? { reload: false } : {}));
+}
+async function writePackage(files: Record<string, string | Uint8Array>): Promise<string> {
+	const root = await fs.promises.mkdtemp(path.join(process.env.TMPDIR ?? os.tmpdir(), "omp-context-v50-"));
+	roots.push(root);
+	for (const [name, content] of Object.entries(files)) await Bun.write(path.join(root, name), content);
+	return fs.promises.realpath(root);
+}
+async function editFile(file: string, content: string | Uint8Array): Promise<void> {
+	const before = await fs.promises.stat(file);
+	await Bun.write(file, content);
+	const next = new Date(Math.ceil(before.mtimeMs) + 2_000);
+	await fs.promises.utimes(file, next, next);
+}
+function pkg(name = "fixture", extra: Mod = {}): string {
+	return JSON.stringify({ name, version: "1.0.0", type: "module", ...extra });
+}
+function rank(key: string): number | null {
+	const match = /[?&](?:mtime|omp-context)=(\d+)/.exec(key);
+	return match ? Number(match[1]) : null;
+}
+function codeKeys(file: string): string[] {
+	return Object.keys(hostRequire.cache).filter(key => key === file || key.startsWith(`${file}?`));
+}
+function gate(id: string, name: string): Gate {
+	const value = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+	state(id).gates[name] = value;
+	return value;
+}
+function heldCode(id: string, name: string, declarations: string, published: string): string {
+	return `${declarations}\nconst g=${ref(id)}.gates[${JSON.stringify(name)}];g.pending={${published}};g.entered.resolve();await g.release.promise;`;
+}
+async function held(id: string, name: string, entry: string, mode: Mode = "default") {
+	const g = gate(id, name);
+	const settled = load(entry, mode);
+	try {
+		await Promise.race([
+			g.entered.promise,
+			settled.then(() => {
+				throw new Error(`${name} did not enter its TLA barrier`);
+			}),
+		]);
+		return { pending: record(g.pending), settled, release: () => g.release.resolve() };
+	} catch (error) {
+		g.release.resolve();
+		throw error;
+	}
+}
+async function outcome(
+	run: () => unknown | Promise<unknown>,
+): Promise<{ ok: boolean; value?: unknown; error?: unknown }> {
+	try {
+		return { ok: true, value: await run() };
+	} catch (error) {
+		return { ok: false, error };
+	}
+}
+function errorClass(error: unknown): string {
+	return error instanceof Error ? error.constructor.name : typeof error;
+}
+function readCounter(root: string) {
+	const counts = new Map<string, { async: number; sync: number }>();
+	const bump = (file: unknown, kind: "async" | "sync") => {
+		const name = file instanceof URL ? url.fileURLToPath(file) : typeof file === "string" ? file : "";
+		if (!name.startsWith(`${root}${path.sep}`)) return;
+		const old = counts.get(name) ?? { async: 0, sync: 0 };
+		old[kind]++;
+		counts.set(name, old);
+	};
+	const originalFile = Bun.file;
+	const originalRead = fs.readFileSync;
+	const fileSpy = spyOn(Bun, "file").mockImplementation(
+		new Proxy(originalFile, {
+			apply(target, receiver, args) {
+				const file: BunFile = Reflect.apply(target, receiver, args);
+				if (typeof args[0] !== "string" || !args[0].startsWith(`${root}${path.sep}`)) return file;
+				const text = file.text.bind(file);
+				file.text = () => {
+					bump(args[0], "async");
+					return text();
+				};
+				return file;
+			},
+		}),
+	);
+	const syncSpy = spyOn(fs, "readFileSync").mockImplementation(
+		new Proxy(originalRead, {
+			apply(target, receiver, args) {
+				bump(args[0], "sync");
+				return Reflect.apply(target, receiver, args);
+			},
+		}),
+	);
+	return {
+		counts,
+		snapshot: () => JSON.stringify([...counts].sort(([a], [b]) => a.localeCompare(b))),
+		restore() {
+			syncSpy.mockRestore();
+			fileSpy.mockRestore();
+		},
+	};
+}
+function preparationGate(filePath: string, failure?: Error) {
+	const entered = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	const original = Bun.file;
+	let reads = 0;
+	Bun.file = new Proxy(original, {
+		apply(target, receiver, args) {
+			const file: BunFile = Reflect.apply(target, receiver, args);
+			if (args[0] !== filePath) return file;
+			const text = file.text.bind(file);
+			file.text = async () => {
+				const body = await text();
+				reads++;
+				entered.resolve();
+				await resume.promise;
+				if (failure) throw failure;
+				return body;
+			};
+			return file;
+		},
+	});
+	let restored = false;
+	return {
+		entered: entered.promise,
+		release: () => resume.resolve(),
+		reads: () => reads,
+		restore() {
+			if (!restored) {
+				Bun.file = original;
+				restored = true;
+			}
+		},
+	};
+}
+afterAll(async () => {
+	for (const root of roots) await removeWithRetries(root);
+	for (const id of states.keys()) Reflect.deleteProperty(globalThis, Symbol.for(`${LOG}.${id}`));
+});
+
+describe("v18 contexts", () => {
+	let cell = 0;
+	for (const place of ["relative", "node_modules", "workspace"] as const)
+		for (const kind of ["cjs", "es"] as const)
+			for (const prep of ["AX", "XA"] as const)
+				for (const first of ["A", "X"] as const)
+					for (const acquire of ["require", "import"] as const) {
+						const id = `C${++cell}`;
+						it(`inventories context/key/kind transitions ${id} ${place}/${kind}/prepare-${prep}/execute-${first}/${acquire}`, async () => {
+							const ext = kind === "cjs" ? "cjs" : "ts";
+							const cFile =
+								place === "relative"
+									? `c.${ext}`
+									: `${place === "workspace" ? "packages" : "node_modules"}/shared/c.${ext}`;
+							const cName = place === "relative" ? `./${cFile}` : "shared";
+							const bName = place === "relative" ? "./b.ts" : "../../b.ts";
+							const cBody = `${event(id, "C", kind)}\n${kind === "cjs" ? `module.exports={obj:{},read:()=>require([${JSON.stringify(bName.slice(0, -3))},"ts"].join("."))};` : `export const obj={};export const read=()=>require([${JSON.stringify(bName.slice(0, -3))},"ts"].join("."));`}`;
+							const reach = `export const getC=()=>require(${JSON.stringify(cName)});export const importC=()=>import(${JSON.stringify(cName)});export const key=import.meta.url;`;
+							const root = await writePackage({
+								"package.json": pkg(id),
+								"b.ts": source(id, "B"),
+								[cFile]: cBody,
+								"a.ts": `import * as b from "./b.ts";export {b};${reach}`,
+								"x.ts": reach,
+								"t.ts": heldCode(id, "T", 'import * as b from "./b.ts";export {b};', "b"),
+								...(place === "relative"
+									? {}
+									: { [`${path.dirname(cFile)}/package.json`]: pkg("shared", { exports: `./c.${ext}` }) }),
+							});
+							if (place === "workspace") {
+								await fs.promises.mkdir(path.join(root, "node_modules"));
+								await fs.promises.symlink(
+									path.join(root, "packages/shared"),
+									path.join(root, "node_modules/shared"),
+									"dir",
+								);
+							}
+							const entries: Record<string, Mod> = {};
+							for (const who of prep)
+								entries[who] = await load(path.join(root, `${who.toLowerCase()}.ts`), "memo");
+							expect(events(id, "C"), `${id}: discovery does not execute C`).toEqual([]);
+							const t = await held(id, "T", path.join(root, "t.ts"));
+							try {
+								const cs: Record<string, Mod> = {};
+								for (const who of [first, first === "A" ? "X" : "A"]) {
+									cs[who] =
+										acquire === "require"
+											? record(call(entries[who], "getC"))
+											: valueOf(await call(entries[who], "importC"), kind);
+								}
+								expect(cs.A.obj, `${id}: A.C differs from X.C`).not.toBe(cs.X.obj);
+								expect(events(id, "C"), `${id}: separate once-per-context C bodies`).toHaveLength(2);
+								const check = () => {
+									const before = events(id, "B").length;
+									expect(record(call(cs.A, "read")).obj, `${id}: A knows B`).toBe(record(entries.A.b).obj);
+									const sameMoment = record(hostRequire(path.join(root, "b.ts")));
+									expect(record(call(cs.X, "read")).obj, `${id}: X uses same-moment native B`).toBe(
+										sameMoment.obj,
+									);
+									expect(events(id, "B")).toHaveLength(before);
+								};
+								check();
+								t.release();
+								await t.settled;
+								check();
+								await editFile(path.join(root, "b.ts"), source(id, "B", "es", "v2"));
+								const next = await load(path.join(root, "a.ts"));
+								const nextC =
+									acquire === "require"
+										? record(call(next, "getC"))
+										: valueOf(await call(next, "importC"), kind);
+								expect(nextC.obj).not.toBe(cs.A.obj);
+								expect(record(call(nextC, "read")).obj).toBe(record(next.b).obj);
+								expect(record(next.b).version).toBe("v2");
+								check();
+								expect(events(id, "C")).toHaveLength(3);
+							} finally {
+								t.release();
+								await t.settled;
+							}
+						});
+					}
+
+	for (const n of [1, 2, 4, 5] as const)
+		it(`M${n} canonical memo keeps one graph while edits and other entries create independent contexts`, async () => {
+			const id = `M${n}`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"b.ts": source(id, "B"),
+				"e.ts":
+					'import * as b from "./b.ts";export {b};export const version="v1";export const key=import.meta.url;',
+				"x.ts": 'export * from "./e.ts";',
+			});
+			const entry = path.join(root, "e.ts");
+			const alias = path.join(root, "alias.ts");
+			if (n === 2) await fs.promises.symlink(entry, alias);
+			const reads = readCounter(root);
+			try {
+				const a = await load(entry, "memo");
+				const firstReads = reads.snapshot();
+				await editFile(
+					entry,
+					'import * as b from "./b.ts";export {b};export const version="v2";export const key=import.meta.url;',
+				);
+				await editFile(path.join(root, "b.ts"), source(id, "B", "es", "v2"));
+				if (n === 4) {
+					const x = await load(path.join(root, "x.ts"), "memo");
+					expect(record(x.b).obj).not.toBe(record(a.b).obj);
+					expect(x.version).toBe("v2");
+				} else if (n === 5) {
+					const fresh = await load(entry);
+					expect(fresh.version).toBe("v2");
+					expect(record(fresh.b).version).toBe("v2");
+					expect(record(fresh.b).obj).not.toBe(record(a.b).obj);
+				}
+				const beforeRepeat = reads.snapshot();
+				const again = await load(n === 2 ? alias : entry, "memo");
+				expect(reads.snapshot(), `${id}: both async and synchronous reads remain unchanged`).toBe(beforeRepeat);
+				expect(again).toBe(a);
+				expect(again.version).toBe("v1");
+				expect(record(again.b).version).toBe("v1");
+				expect(rank(String(again.key))).toBe(rank(String(a.key)));
+				expect(events(id, "B")).toHaveLength(n === 4 || n === 5 ? 2 : 1);
+				if (n === 1 || n === 2) expect(reads.snapshot()).toBe(firstReads);
+			} finally {
+				reads.restore();
+			}
+		});
+
+	it("M3 concurrent canonical entry callers join its one pending TLA import and graph walk", async () => {
+		const id = "M3";
+		const root = await writePackage({
+			"package.json": pkg(id),
+			"b.ts": source(id, "B"),
+			"e.ts": heldCode(
+				id,
+				"E",
+				`${event(id, "E", "es")}import * as b from "./b.ts";export {b};export const key=import.meta.url;`,
+				"b,key",
+			),
+		});
+		const reads = readCounter(root);
+		const g = gate(id, "E");
+		const first = load(path.join(root, "e.ts"), "memo");
+		let second: Promise<Mod> | undefined;
+		try {
+			await Promise.race([g.entered.promise, first]);
+			const snapshot = reads.snapshot();
+			second = load(path.join(root, "e.ts"), "memo");
+			g.release.resolve();
+			const [a, b] = await Promise.all([first, second]);
+			expect(reads.snapshot(), "M3: joining never prepares again").toBe(snapshot);
+			expect(a).toBe(b);
+			expect(events(id, "E")).toHaveLength(1);
+			expect(events(id, "B")).toHaveLength(1);
+		} finally {
+			g.release.resolve();
+			await Promise.allSettled([first, ...(second ? [second] : [])]);
+			reads.restore();
+		}
+	});
+
+	it("M8 preflight failures check twice, read no graph, and allocate no rank", async () => {
+		const root = await writePackage({
+			"package.json": pkg("M8"),
+			"ok.ts": "export const key=import.meta.url;",
+			"next.ts": "export const key=import.meta.url;",
+			"bad?.ts": "export {};",
+		});
+		const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+		const reads = readCounter(root);
+		try {
+			const before = await load(path.join(root, "ok.ts"), "memo");
+			const snapshot = reads.snapshot();
+			const errors: unknown[] = [];
+			for (let i = 0; i < 2; i++) {
+				const result = await outcome(() => load(path.join(root, "bad?.ts"), "memo"));
+				expect(result.ok).toBe(false);
+				expect(record(result.error).name).toBe("UnloadableModulePathError");
+				expect(reads.snapshot()).toBe(snapshot);
+				errors.push(result.error);
+			}
+			expect(errors[0], "M8: each explicit call performs preflight again").not.toBe(errors[1]);
+			const next = await load(path.join(root, "next.ts"), "memo");
+			expect(rank(String(next.key)), "M8: failed preflight consumes no rank").toBe(
+				Number(rank(String(before.key))) + 1,
+			);
+		} finally {
+			reads.restore();
+			clock.mockRestore();
+		}
+	});
+
+	for (const failure of ["parse", "read"] as const)
+		it(`M9.${failure} joined preparation failures share one walk/error and recovery gets a new memo`, async () => {
+			const id = `M9.${failure}`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"e.ts": `${event(id, "E", "es")}export const lazy=()=>import("./bad.ts");export const key=import.meta.url;`,
+				"bad.ts": failure === "parse" ? "export const broken = ;" : source(id, "BAD"),
+				"rank.ts": "export const key=import.meta.url;",
+			});
+			const reads = readCounter(root);
+			const injected = new Error(`${id}: injected EIO`);
+			const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+			const pending: Promise<unknown>[] = [];
+			const g = preparationGate(path.join(root, "bad.ts"), failure === "read" ? injected : undefined);
+			try {
+				const first = outcome(() => load(path.join(root, "e.ts"), "memo"));
+				pending.push(first);
+				await Promise.race([g.entered, first]);
+				const second = outcome(() => load(path.join(root, "e.ts"), "memo"));
+				pending.push(second);
+				g.release();
+				const [a, b] = await Promise.all([first, second]);
+				expect(a.ok).toBe(false);
+				expect(b.ok).toBe(false);
+				expect(
+					{ reads: g.reads(), sameError: a.error === b.error },
+					`${id}: one failed causal walk, including error identity`,
+				).toEqual({ reads: 1, sameError: true });
+				for (const name of ["e.ts", "bad.ts"])
+					expect(reads.counts.get(path.join(root, name))?.async, `${id}: ${name} is read by one preparation`).toBe(
+						1,
+					);
+				expect(events(id, "E")).toEqual([]);
+				expect(codeKeys(path.join(root, "e.ts"))).toEqual([]);
+				g.restore();
+				const intervening = await load(path.join(root, "rank.ts"), "memo");
+				await editFile(path.join(root, "bad.ts"), source(id, "BAD", "es", "fixed"));
+				const fixed = await load(path.join(root, "e.ts"), "memo");
+				expect(rank(String(fixed.key))).toBe(Number(rank(String(intervening.key))) + 1);
+				const body = record(await call(fixed, "lazy"));
+				expect(body.version).toBe("fixed");
+				const snapshot = reads.snapshot();
+				expect(await load(path.join(root, "e.ts"), "memo")).toBe(fixed);
+				expect(reads.snapshot()).toBe(snapshot);
+				expect(events(id, "BAD")).toHaveLength(1);
+				expect(events(id, "E")).toHaveLength(1);
+			} finally {
+				g.release();
+				await Promise.allSettled(pending);
+				g.restore();
+				reads.restore();
+				clock.mockRestore();
+			}
+		});
+
+	for (const failure of ["parse", "read"] as const)
+		it(`M10.${failure} a private failed preparation never owns the host record or retains its rank`, async () => {
+			const id = `M10.${failure}`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"c.ts": source(id, "C"),
+				"bad.ts": failure === "parse" ? "export const broken = ;" : "export {};",
+				"e.ts": `${event(id, "E", "es")}export const bad=()=>import("./bad.ts");export const c=()=>import("./c.ts");export const key=import.meta.url;`,
+				"x.ts": "export const key=import.meta.url;",
+			});
+			const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+			const g = preparationGate(
+				path.join(root, "bad.ts"),
+				failure === "read" ? new Error("injected EIO") : undefined,
+			);
+			const pending = outcome(() => load(path.join(root, "e.ts"), "memo"));
+			try {
+				await Promise.race([g.entered, pending]);
+				const x = await load(path.join(root, "x.ts"), "memo"); // X deliberately does not discover C.
+				const native = record(hostRequire(path.join(root, "c.ts")));
+				const nativeEvents = events(id, "C");
+				state(id).observations.push({ phase: "private-host", native, events: nativeEvents });
+				g.release();
+				const rejected = await pending;
+				expect(rejected.ok).toBe(false);
+				expect(events(id, "E")).toEqual([]);
+				expect(events(id, "C").filter(e => rank(e.key) !== null)).toEqual([]);
+				const failedRank = Number(rank(String(x.key))) - 1;
+				expect(
+					Object.keys(hostRequire.cache).filter(key => key.startsWith(root) && rank(key) === failedRank),
+				).toEqual([]);
+				g.restore();
+				await editFile(path.join(root, "bad.ts"), "export {};");
+				const fixed = await load(path.join(root, "e.ts"), "memo");
+				expect(rank(String(fixed.key))).toBe(Number(rank(String(x.key))) + 1);
+				const c = record(await call(fixed, "c"));
+				expect(c.obj).not.toBe(native.obj);
+				expect(events(id, "C").filter(e => rank(e.key) === rank(String(fixed.key)))).toHaveLength(1);
+				expect(events(id, "C").filter(e => rank(e.key) === failedRank)).toEqual([]);
+				const after = record(hostRequire(path.join(root, "c.ts")));
+				expect(after.obj).not.toBeUndefined();
+				expect(events(id, "C").filter(e => rank(e.key) === failedRank)).toEqual([]);
+			} finally {
+				g.release();
+				await pending;
+				g.restore();
+				clock.mockRestore();
+			}
+		});
+});
+
+const runtimeForms = [
+	["direct", "r(NAME)"],
+	["comma", "(0,r)(NAME)"],
+	["call", "r.call(null,NAME)"],
+	["apply", "r.apply(null,[NAME])"],
+	["variable", "(()=>{const saved=r;return saved(NAME)})()"],
+	["property", "({read:r}).read(NAME)"],
+	["passed", "((fn)=>fn(NAME))(r)"],
+	["exported", "capability(NAME)"],
+	["returned", "(()=>r)()(NAME)"],
+	["eval", "eval('r')(NAME)"],
+	["generated", "new Function('fn','name','return fn(name)')(r,NAME)"],
+] as const;
+function runtimeBody(name: string): string {
+	return `return [${runtimeForms.map(([form, expression]) => `{form:${JSON.stringify(form)},value:${expression.replaceAll("NAME", name)}}`).join(",")}];`;
+}
+
+describe("v18 reach provenance", () => {
+	const discoveries = [
+		["D1", "import * as b from './b.ts';export {b};"],
+		["D2", "export { value as b } from './b.ts';"],
+		["D3", "export * from './barrel.ts';"],
+		["D4", "export const get=()=>import('./b.ts');"],
+		["D5", "wrapper"],
+		["D6", "require"],
+		["D7", "import.meta.require"],
+		["D8", "stored"],
+		["D9", "immediate"],
+		["D10", "borrowed"],
+	] as const;
+	for (const [id, discovery] of discoveries)
+		for (const form of id === "D1" || id === "D2" || id === "D3" || id === "D4"
+			? ["direct"]
+			: ["direct", "call", "apply"])
+			for (const alias of id === "D10" ? ["direct", "local", "barrel"] : ["direct"]) {
+				it(`inventories literal discovery and edited reloads ${id}/${form}/${alias}`, async () => {
+					const invoke = (r: string) =>
+						form === "call"
+							? `${r}.call(null,"./b.ts")`
+							: form === "apply"
+								? `${r}.apply(null,["./b.ts"])`
+								: `${r}("./b.ts")`;
+					let entry = discovery as string;
+					const files: Record<string, string> = {
+						"package.json": pkg(id),
+						"b.ts": source(`${id}.${form}.${alias}`, "B"),
+						"barrel.ts": "export {value as b} from './b.ts';",
+						"helper.ts":
+							"import {createRequire as factory} from 'node:module';export const borrowed=factory(import.meta.url);",
+						"reexport.ts": "export {borrowed as borrowed} from './helper.ts';",
+					};
+					if (id === "D5") {
+						files["wrapper.cjs"] = `const b=${invoke("require")};module.exports={get:()=>b};`;
+						entry = "import wrapper from './wrapper.cjs';export const get=wrapper.get;";
+					} else if (id === "D6" || id === "D7") entry = `export const get=()=>${invoke(discovery)};`;
+					else if (id === "D8")
+						entry = `import {createRequire as factory} from 'module';const r=factory(import.meta.url);export const get=()=>${invoke("r")};`;
+					else if (id === "D9")
+						entry = `import {createRequire as factory} from 'node:module';export const get=()=>${form === "direct" ? 'factory(import.meta.url)("./b.ts")' : form === "call" ? 'factory(import.meta.url).call(null,"./b.ts")' : 'factory(import.meta.url).apply(null,["./b.ts"])'};`;
+					else if (id === "D10")
+						entry = `import {borrowed} from "./${alias === "barrel" ? "reexport" : "helper"}.ts";${alias === "local" ? "const local=borrowed;" : ""}export const get=()=>${invoke(alias === "local" ? "local" : "borrowed")};`;
+					files["e.ts"] = entry;
+					const root = await writePackage(files);
+					const fixture = `${id}.${form}.${alias}`;
+					const reach = async (mod: Mod) =>
+						id === "D1" || id === "D2" || id === "D3" ? record(mod.b) : record(await call(mod, "get"));
+					const a = await load(path.join(root, "e.ts"));
+					const av = await reach(a);
+					expect(av.version, `${fixture}: discovered literal reaches v1`).toBe("v1");
+					expect(await reach(a)).toBe(av);
+					await editFile(path.join(root, "b.ts"), source(fixture, "B", "es", "v2"));
+					const b = await load(path.join(root, "e.ts"));
+					const bv = await reach(b);
+					expect(bv.version, `${fixture}: discovered target gets edited export`).toBe("v2");
+					expect(bv.obj).not.toBe(av.obj);
+					expect(events(fixture, "B").map(e => e.version)).toEqual(["v1", "v2"]);
+				});
+			}
+
+	it("inventories literal discovery and edited reloads D5.cross-package CommonJS closure returns to the known graph across roots", async () => {
+		const id = "D5.cross-package";
+		const root = await writePackage({
+			"package.json": pkg(id),
+			"b.ts": source(id, "B"),
+			"e.ts": 'import * as b from "./b.ts";export {b};export const get=()=>require("outer");',
+			"node_modules/outer/package.json": pkg("outer", { type: "commonjs", main: "./index.cjs" }),
+			"node_modules/outer/index.cjs": `${event(id, "outer", "cjs")}module.exports=require("middle");`,
+			"node_modules/middle/package.json": pkg("middle", { type: "commonjs", main: "./index.cjs" }),
+			"node_modules/middle/index.cjs": `${event(id, "middle", "cjs")}module.exports=require("../../b.ts");`,
+		});
+		for (const version of ["v1", "v2"]) {
+			if (version === "v2") await editFile(path.join(root, "b.ts"), source(id, "B", "es", version));
+			const mod = await load(path.join(root, "e.ts"));
+			expect(record(call(mod, "get")).obj).toBe(record(mod.b).obj);
+			expect(record(call(mod, "get")).version).toBe(version);
+		}
+		for (const file of ["B", "outer", "middle"]) expect(events(id, file)).toHaveLength(2);
+	});
+
+	for (const form of ["shadow", "foreign", "comma", "eval", "generated"] as const) {
+		it(`inventories literal discovery and edited reloads D.native-limit/${form} adds no hidden target`, async () => {
+			const id = `D.native-limit.${form}`;
+			const code =
+				form === "shadow"
+					? `const require=(p)=>native(p);export const get=()=>require("./hidden.cjs");`
+					: form === "foreign"
+						? `import {createRequire} from "node:module";const r=createRequire(new URL("./foreign/base.cjs",import.meta.url));export const get=()=>r("./hidden.cjs");`
+						: form === "comma"
+							? `export const get=()=>(0,require)("./hidden.cjs");`
+							: form === "eval"
+								? `export const get=()=>eval('require')("./hidden.cjs");`
+								: `export const get=()=>new Function('r','return r("./hidden.cjs")')(require);`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"e.ts": `import {createRequire as nativeFactory} from "node:module";const native=nativeFactory(import.meta.url);${code}`,
+				"hidden.cjs": source(id, "hidden", "cjs"),
+				"foreign/hidden.cjs": source(id, "foreign", "cjs"),
+			});
+			const target = path.join(root, form === "foreign" ? "foreign/hidden.cjs" : "hidden.cjs");
+			const a = await load(path.join(root, "e.ts"));
+			const first = record(call(a, "get"));
+			expect(first).toBe(hostRequire(target));
+			await editFile(target, source(id, form === "foreign" ? "foreign" : "hidden", "cjs", "v2"));
+			const next = await load(path.join(root, "e.ts"));
+			expect(call(next, "get"), "hidden-only target keeps its native record across reload").toBe(first);
+			expect(first.version).toBe("v1");
+			expect(events(id, form === "foreign" ? "foreign" : "hidden")).toHaveLength(1);
+		});
+	}
+
+	for (let s = 1; s <= 8; s++)
+		for (const order of ["reach-first", "qualifying-first"] as const)
+			for (const kind of ["es", "cjs"] as const) {
+				const id = `S${s}.${order}.${kind}`;
+				it(`${id} exporter provenance and relative/# fixed point classify the target and its child`, async () => {
+					const own = s > 4;
+					const shape = (s - 1) % 4;
+					const pFile = `node_modules/exporter/p.${kind === "es" ? "ts" : "cjs"}`;
+					const root = await writePackage({
+						"package.json": pkg(id, { imports: { "#p": `./own-p.${kind === "es" ? "ts" : "cjs"}` } }),
+						"node_modules/exporter/package.json": pkg("exporter", { exports: "./factory.ts" }),
+						"node_modules/exporter/factory.ts":
+							"import {createRequire as make} from 'module';export const r=make(import.meta.url);",
+						"barrel.ts": "export {r} from 'exporter';",
+						[pFile]:
+							kind === "es"
+								? `import * as child from "./child.ts";${source(id, "P")}export {child};`
+								: `${source(id, "P", "cjs")}module.exports.child=require("./child.ts");`,
+						"node_modules/exporter/child.ts": source(id, "child"),
+					});
+					const target = path.join(root, pFile);
+					await fs.promises.symlink(
+						path.join(root, pFile),
+						path.join(root, `own-p.${kind === "es" ? "ts" : "cjs"}`),
+					);
+					const direct = own ? `import * as ownP from "#p";` : "";
+					const primary =
+						shape < 2
+							? `import * as reached from ${JSON.stringify(shape === 0 ? target : url.pathToFileURL(target).href)};const p=${kind === "cjs" ? "reached.default" : "reached"};`
+							: `import {r as exported} from ${JSON.stringify(shape === 2 ? "exporter" : "./barrel.ts")};const local=exported;const p=local(${JSON.stringify(`./p.${kind === "es" ? "ts" : "cjs"}`)});`;
+					await Bun.write(
+						path.join(root, "e.ts"),
+						heldCode(
+							id,
+							"E",
+							`${order === "qualifying-first" ? direct + primary : primary + direct}export {p};`,
+							"p",
+						),
+					);
+					const e = await held(id, "E", path.join(root, "e.ts"));
+					try {
+						const p = record(e.pending.p);
+						const before = events(id, "child").length;
+						const nativeChild = record(hostRequire(path.join(root, "node_modules/exporter/child.ts")));
+						if (own) expect(nativeChild.obj).toBe(record(p.child).obj);
+						else expect(nativeChild.obj).not.toBe(record(p.child).obj);
+						expect(events(id, "child")).toHaveLength(before + (own ? 0 : 1));
+						if (kind === "es") {
+							const nativeP = record(hostRequire(target));
+							if (own) expect(nativeP.obj).toBe(p.obj);
+							else expect(nativeP.obj).not.toBe(p.obj);
+						}
+						expect(events(id, "P").filter(e => rank(e.key) !== null)).toHaveLength(1);
+					} finally {
+						e.release();
+						await e.settled;
+					}
+					await editFile(
+						target,
+						kind === "es"
+							? `import * as child from "./child.ts";${source(id, "P", "es", "v2")}export {child};`
+							: `${source(id, "P", "cjs", "v2")}module.exports.child=require("./child.ts");`,
+					);
+					await editFile(path.join(root, "node_modules/exporter/child.ts"), source(id, "child", "es", "v2"));
+					const again = await held(id, "E", path.join(root, "e.ts"));
+					try {
+						expect(record(again.pending.p).version).toBe("v2");
+						expect(record(record(again.pending.p).child).version).toBe("v2");
+					} finally {
+						again.release();
+						await again.settled;
+					}
+				});
+			}
+});
+
+describe("v18 owned acquisitions", () => {
+	let ownId = 0;
+	for (const origin of ["wrapper", "bun", "meta", "factory"] as const)
+		for (const name of ["literal", "computed"] as const) {
+			const id = `O${++ownId}`;
+			it(`inventories owned require sources and runtime call forms ${id}/${origin}/${name}`, async () => {
+				const common = origin === "wrapper";
+				const fixture = `${id}.${origin}.${name}`;
+				const cap =
+					origin === "wrapper" || origin === "bun"
+						? "require"
+						: origin === "meta"
+							? "import.meta.require"
+							: "make(import.meta.url)";
+				const declarations = `${origin === "factory" ? 'import {createRequire as make} from "node:module";' : ""}const r=${cap};${common ? "" : "export "}const capability=r;`;
+				const known = name === "literal" ? '"./b.ts"' : '["./b","ts"].join(".")';
+				const outside = name === "literal" ? '"./outside.cjs"' : '["./outside","cjs"].join(".")';
+				const functions = `function known(){${runtimeBody(known)}}function outside(){${runtimeBody(outside)}}`;
+				const root = await writePackage({
+					"package.json": pkg(fixture),
+					"b.ts": source(fixture, "B"),
+					"outside.cjs": source(fixture, "outside", "cjs"),
+					[`cap.${common ? "cjs" : "ts"}`]: `${declarations}${functions}${common ? "module.exports={known,outside,capability};" : "export {known,outside};"}`,
+					"a.ts": `import * as b from "./b.ts";import ${common ? "cap" : "* as cap"} from "./cap.${common ? "cjs" : "ts"}";export {b,cap};`,
+					"x.ts": `import * as b from "./b.ts";import ${common ? "cap" : "* as cap"} from "./cap.${common ? "cjs" : "ts"}";export {b,cap};`,
+				});
+				const check = (mod: Mod, version: string) => {
+					const cap = record(mod.cap);
+					const before = events(fixture, "B").length;
+					for (const got of call(cap, "known") as { form: string; value: Mod }[]) {
+						expect(got.value.obj, `${id}/${got.form}: known target retains origin`).toBe(record(mod.b).obj);
+						expect(got.value.version).toBe(version);
+					}
+					expect(
+						record(call(cap, "capability", "./b.ts")).obj,
+						`${id}: host calls the exported capability itself`,
+					).toBe(record(mod.b).obj);
+					const native = hostRequire(path.join(root, "outside.cjs"));
+					for (const got of call(cap, "outside") as { form: string; value: Mod }[])
+						expect(got.value, `${id}/${got.form}: outside remains native`).toBe(native);
+					expect(events(fixture, "B")).toHaveLength(before);
+				};
+				const a = await load(path.join(root, "a.ts"), "memo");
+				check(a, "v1");
+				const [x, y] = await Promise.all([load(path.join(root, "a.ts")), load(path.join(root, "x.ts"))]);
+				check(x, "v1");
+				check(y, "v1");
+				expect(record(x.b).obj).not.toBe(record(y.b).obj);
+				await editFile(path.join(root, "b.ts"), source(fixture, "B", "es", "v2"));
+				const edited = await load(path.join(root, "a.ts"));
+				check(edited, "v2");
+				check(a, "v1");
+				expect(events(fixture, "B").map(e => e.version)).toEqual(["v1", "v1", "v1", "v2"]);
+				expect(events(fixture, "outside")).toHaveLength(1);
+			});
+		}
+
+	const acquisitions = [
+		["AC1", "import {createRequire as factory} from MODULE;"],
+		["AC2", "import * as acquired from MODULE;const factory=acquired.createRequire;"],
+		["AC3", "import acquired from MODULE;const factory=acquired.createRequire;"],
+		["AC4", 'import {factory} from "./bridge.ts";'],
+		["AC5", 'import {acquired} from "./bridge.ts";const factory=acquired.createRequire;'],
+		["AC6", 'import * as acquired from "./bridge.ts";const factory=acquired.createRequire;'],
+		["AC7", "const {createRequire:factory}=await import(MODULE);"],
+		["AC8", "const spec=MODULE;const {createRequire:factory}=await import(spec);"],
+		["AC9", "const spec=MODULE;const pending=import(spec);const factory=(await pending).createRequire;"],
+		["AC10", "const factory=require(MODULE).createRequire;"],
+		["AC11", "const factory=require(MODULE).createRequire;"],
+		["AC12", "const factory=import.meta.require(MODULE).createRequire;"],
+		[
+			"AC13",
+			'import {createRequire as seed} from "node:module";const owned=seed(import.meta.url);const factory=owned(MODULE).createRequire;',
+		],
+	] as const;
+	for (const [id, acquisition] of acquisitions)
+		for (const moduleName of ["node:module", "module"])
+			for (const base of ["own", "foreign"] as const)
+				for (const mode of ["default", "memo"] as const)
+					for (const order of ["T-first", "entry-first"] as const)
+						for (const resultForm of ["stored", "immediate"] as const) {
+							it(`inventories builtin acquisitions and native limits ${id}/${moduleName}/${base}/${mode}/${order}/${resultForm}`, async () => {
+								await acquisitionCase(
+									`${id}.${moduleName}.${base}.${mode}.${order}.${resultForm}`,
+									acquisition.replaceAll("MODULE", JSON.stringify(moduleName)),
+									{ id, moduleName, base, mode, order, resultForm },
+								);
+							});
+						}
+	for (const moduleName of ["node:module", "module"])
+		for (const processSource of ["process", "globalThis.process", "importedProcess"])
+			for (const sourceBinding of ["direct", "const", "let", "var"] as const)
+				for (const read of ["dot", "destructure", "computed"] as const)
+					for (const argument of ["literal", "computed"] as const)
+						for (const binding of ["direct", "const", "let", "var"] as const)
+							for (const base of ["own", "foreign"] as const)
+								for (const mode of ["default", "memo"] as const)
+									for (const order of ["T-first", "entry-first"] as const) {
+										const id = `AC14/${moduleName}/${processSource}/${sourceBinding}/${read}/${argument}/${binding}/${base}/${mode}/${order}`;
+										it(`inventories builtin acquisitions and native limits ${id}`, async () => {
+											const bind = (kind: string, name: string, expression: string) =>
+												kind === "direct"
+													? ""
+													: kind === "const"
+														? `const ${name}=${expression};`
+														: `${kind} ${name};${name}=${expression};`;
+											const p = sourceBinding === "direct" ? processSource : "p";
+											const getter =
+												read === "dot"
+													? `${p}.getBuiltinModule`
+													: read === "computed"
+														? `${p}[["get","BuiltinModule"].join("")]`
+														: "destructured";
+											const argumentText =
+												argument === "literal"
+													? JSON.stringify(moduleName)
+													: `["${moduleName.startsWith("node:") ? "node:" : ""}","module"].join("")`;
+											const acquisition = `import importedProcess from "node:process";${bind(sourceBinding, "p", processSource)}${read === "destructure" ? `const {getBuiltinModule:destructured}=${p};` : ""}${bind(binding, "get", getter)}const factory=${binding === "direct" ? getter : "get"}(${argumentText}).createRequire;export const unrelated=${p}.getBuiltinModule("node:path");`;
+											await acquisitionCase(id, acquisition, {
+												id: "AC14",
+												moduleName,
+												base,
+												mode,
+												order,
+												resultForm: "stored",
+											});
+										});
+									}
+});
+
+interface AcquisitionRow {
+	id: string;
+	moduleName: string;
+	base: "own" | "foreign";
+	mode: Mode;
+	order: "T-first" | "entry-first";
+	resultForm: "stored" | "immediate";
+}
+async function acquisitionCase(fixture: string, acquisition: string, row: AcquisitionRow): Promise<void> {
+	const common = row.id === "AC10";
+	const base =
+		row.base === "own"
+			? common
+				? "__filename"
+				: "import.meta.url"
+			: common
+				? 'require("node:path").join(__dirname,"foreign/base.cjs")'
+				: 'new URL("./foreign/base.cjs",import.meta.url)';
+	const code = common ? acquisition.replaceAll("export const unrelated=", "const unrelated=") : acquisition;
+	const r = row.resultForm === "stored" ? "const r=factory(BASE);" : "const r=(name)=>factory(BASE)(name);";
+	const runtime = `${r.replace("BASE", base)}const capability=r;function known(name){${runtimeBody("name")}}function outside(){${runtimeBody('"./outside.cjs"')}}`;
+	const root = await writePackage({
+		"package.json": pkg("acquisition"),
+		"b.ts": source(fixture, "B"),
+		"outside.cjs": source(fixture, "own-outside", "cjs"),
+		"foreign/outside.cjs": source(fixture, "foreign-outside", "cjs"),
+		"bridge.ts":
+			row.id === "AC4"
+				? `export {createRequire as factory} from ${JSON.stringify(row.moduleName)};`
+				: row.id === "AC5"
+					? `export * as acquired from ${JSON.stringify(row.moduleName)};`
+					: `export * from ${JSON.stringify(row.moduleName)};`,
+		[`cap.${common ? "cjs" : "ts"}`]: `${code}${runtime}${common ? "module.exports={known,outside};" : "export {known,outside};"}`,
+		"e.ts": `import * as b from "./b.ts";import ${common ? "cap" : "* as cap"} from "./cap.${common ? "cjs" : "ts"}";export {b,cap};`,
+		"t.ts": heldCode(fixture, "T", 'import * as b from "./b.ts";export {b};', "b"),
+	});
+	let t: Awaited<Promise<{ pending: Mod; settled: Promise<Mod>; release(): void }>> | undefined;
+	try {
+		if (row.order === "T-first") t = await held(fixture, "T", path.join(root, "t.ts"));
+		const e = await load(path.join(root, "e.ts"), row.mode);
+		if (!t) t = await held(fixture, "T", path.join(root, "t.ts"));
+		const before = events(fixture, "B").length;
+		const target = path.join(root, "b.ts");
+		const names = [target, row.base === "own" ? "./b.ts" : "../b.ts"];
+		for (const name of names)
+			for (const got of call(record(e.cap), "known", name) as { form: string; value: Mod }[]) {
+				expect(got.value.obj, `${fixture}/${got.form}: acquisition owns known B`).toBe(record(e.b).obj);
+			}
+		expect(events(fixture, "B")).toHaveLength(before);
+		const outsidePath = path.join(root, row.base === "own" ? "outside.cjs" : "foreign/outside.cjs");
+		const native = hostRequire(outsidePath);
+		for (const got of call(record(e.cap), "outside") as { form: string; value: Mod }[]) {
+			expect(got.value, `${fixture}/${got.form}: native outside identity and base`).toBe(native);
+			expect(got.value.physical).toBe(outsidePath);
+		}
+		expect(events(fixture, row.base === "own" ? "own-outside" : "foreign-outside")).toHaveLength(1);
+		expect(events(fixture, row.base === "own" ? "foreign-outside" : "own-outside")).toEqual([]);
+		if (row.id === "AC14") expect(record(e.cap).unrelated).toBe(hostRequire("node:path"));
+		t.release();
+		await t.settled;
+		for (const got of call(record(e.cap), "known", target) as { value: Mod }[])
+			expect(got.value.obj).toBe(record(e.b).obj);
+		await editFile(path.join(root, "b.ts"), source(fixture, "B", "es", "v2"));
+		const reloaded = await load(path.join(root, "e.ts"));
+		for (const got of call(record(reloaded.cap), "known", target) as { value: Mod }[]) {
+			expect(got.value.obj).toBe(record(reloaded.b).obj);
+			expect(got.value.version).toBe("v2");
+		}
+		for (const got of call(record(e.cap), "known", target) as { value: Mod }[]) {
+			expect(got.value.obj).toBe(record(e.b).obj);
+			expect(got.value.version).toBe("v1");
+		}
+		expect(record(reloaded.b).obj).not.toBe(record(e.b).obj);
+	} finally {
+		if (t) {
+			t.release();
+			await t.settled;
+		}
+	}
+}
+
+describe("v18 owned acquisitions", () => {
+	for (const n of [1, 2, 3, 4] as const)
+		for (const mechanism of ["eval", "generated"] as const) {
+			it(`inventories builtin acquisitions and native limits ACR${n}/${mechanism}`, async () => {
+				const id = `ACR${n}.${mechanism}`;
+				const fresh =
+					mechanism === "eval"
+						? `(await eval('import("node:module")')).createRequire`
+						: `(await new Function('return import("node:module")')()).createRequire`;
+				const acquire =
+					n === 1
+						? `const factory=${fresh};const r=factory(import.meta.url);`
+						: n === 2
+							? `const opaque=native("./opaque.cjs");const r=opaque.${mechanism === "eval" ? "returned" : "stored"}(import.meta.url);`
+							: n === 3
+								? mechanism === "eval"
+									? `let p=process;p={getBuiltinModule:()=>native("module")};const r=p.getBuiltinModule("module").createRequire(import.meta.url);`
+									: `function shadow(process){return process.getBuiltinModule("module").createRequire(import.meta.url)}const r=shadow({getBuiltinModule:()=>native("module")});`
+								: `const r=owned(import.meta.url);`;
+				const callCode =
+					mechanism === "eval" ? `eval("r")(name)` : `new Function("r","name","return r(name)")(r,name)`;
+				const root = await writePackage({
+					"package.json": pkg(id),
+					"b.ts": source(id, "B"),
+					"hidden.cjs": source(id, "hidden", "cjs"),
+					"opaque.cjs":
+						'const m=require("node:module");module.exports={returned:base=>m.createRequire(base),stored:m.createRequire};',
+					"t.ts": heldCode(id, "T", 'import * as b from "./b.ts";export {b};', "b"),
+				});
+				// Opaque acquisition must actually originate outside the graph. Passing
+				// the host's native capability avoids acquiring it through a bound import.
+				state(id).observations.push(hostRequire);
+				await Bun.write(
+					path.join(root, "e.ts"),
+					`import {createRequire as owned} from "node:module";import * as b from "./b.ts";export {b};const native=${ref(id)}.observations[0]("node:module").createRequire(import.meta.url);${acquire}export function read(){const name=["./b","ts"].join(".");return ${callCode}}export const hidden=()=>r(["./hidden","cjs"].join("."));`,
+				);
+				const a = await load(path.join(root, "e.ts"));
+				const t = await held(id, "T", path.join(root, "t.ts"));
+				try {
+					const before = events(id, "B").length;
+					const native = record(hostRequire(path.join(root, "b.ts")));
+					const read = record(call(a, "read"));
+					expect(read.obj).toBe(n === 4 ? record(a.b).obj : native.obj);
+					expect(events(id, "B")).toHaveLength(before);
+					expect(call(a, "hidden")).toBe(hostRequire(path.join(root, "hidden.cjs")));
+					expect(events(id, "hidden")).toHaveLength(1);
+				} finally {
+					t.release();
+					await t.settled;
+				}
+			});
+		}
+});
+
+describe("v18 contexts", () => {
+	for (const n of [1, 2, 3, 4, 5, 6] as const) {
+		const mode: Mode = n === 2 || n >= 4 ? "memo" : "default";
+		const kind: Kind = n < 3 ? "cjs" : "es";
+		const label = n === 5 ? "F5/M6" : n === 6 ? "F6/M7" : `F${n}`;
+		it(`${label} ${kind}/${mode} failed initialization follows a same-Bun native twin`, async () => {
+			const id = `FAIL.${n}`;
+			async function fixture(native: boolean) {
+				const key = `${id}.${native ? "native" : "owned"}`;
+				const file = kind === "cjs" ? "body.cjs" : "body.ts";
+				const attempt = `${ref(key)}.events.filter(e=>e.file==="body"&&e.phase==="start").length`;
+				const fail = `${event(key, "body", kind, "v1", "start")}const attempt=${attempt};${event(key, "body", kind, "v1", "failed")}throw new Error("fixture failure "+attempt);`;
+				const firstOnly =
+					kind === "cjs"
+						? `${event(key, "body", kind, "v1", "start")}if(${attempt}===1){${event(key, "body", kind, "v1", "failed")}throw new Error("first attempt");}${source(key, "body", "cjs")}`
+						: fail;
+				const entry =
+					n === 5
+						? firstOnly
+						: n === 6
+							? `import "./${file}";`
+							: `export const read=()=>${kind === "cjs" ? `require("./${file}")` : `import("./${file}")`};`;
+				const root = await writePackage({ "package.json": pkg(key), [file]: firstOnly, "e.ts": entry });
+				const entryPath = path.join(root, "e.ts");
+				const get = () => (native ? nativeImport(entryPath) : load(entryPath, mode));
+				const reads = readCounter(root);
+				try {
+					const entryResult = n > 4 ? undefined : record(await get());
+					const run = () => (entryResult ? call(entryResult, "read") : get());
+					const first = await outcome(run);
+					const firstCached = codeKeys(path.join(root, file)).length;
+					const beforeRepeat = reads.snapshot();
+					const second = await outcome(run);
+					if (!native && n > 4)
+						expect(reads.snapshot(), `${label}: failed entry-import memo does not walk again`).toBe(beforeRepeat);
+					return {
+						key,
+						root,
+						first,
+						second,
+						firstCached,
+						finalCached: codeKeys(path.join(root, file)).length,
+						attempts: events(key, "body", "start").length,
+						failed: events(key, "body", "failed").length,
+						completed: events(key, "body").length,
+					};
+				} finally {
+					reads.restore();
+				}
+			}
+			const native = await fixture(true);
+			const owned = await fixture(false);
+			expect({
+				first: owned.first.ok,
+				second: owned.second.ok,
+				attempts: owned.attempts,
+				failed: owned.failed,
+				completed: owned.completed,
+				sameError: owned.first.error === owned.second.error,
+				cachedAfterFirst: owned.firstCached > 0,
+				cachedFinally: owned.finalCached > 0,
+			}).toEqual({
+				first: native.first.ok,
+				second: native.second.ok,
+				attempts: native.attempts,
+				failed: native.failed,
+				completed: native.completed,
+				sameError: native.first.error === native.second.error,
+				cachedAfterFirst: native.firstCached > 0,
+				cachedFinally: native.finalCached > 0,
+			});
+			if (!native.first.ok) expect(errorClass(owned.first.error)).toBe(errorClass(native.first.error));
+		});
+	}
+	for (const order of ["owner-first", "entry-first"] as const)
+		for (const commonType of [false, true]) {
+			const id = commonType ? "K2" : "K1";
+			it(`inventories context/key/kind transitions ${id}/${order} keeps each walk's kind for a later lazy importer`, async () => {
+				const fixture = `${id}.${order}`;
+				const body = `${ref(fixture)}.observations.push(typeof arguments==="object"?"cjs":"es");if(typeof arguments==="object")Reflect.set(arguments[2],"exports",{obj:{},kind:"cjs"});`;
+				const root = await writePackage({
+					"package.json": pkg(fixture, { type: commonType ? "commonjs" : undefined }),
+					"x.js": body,
+					"a.ts": "import * as x from './x.js';export {x};export const lazy=()=>import('./lazy.ts');",
+					"lazy.ts": "import * as x from './x.js';export {x};export const read=()=>require('./x.js');",
+				});
+				let a: Mod;
+				let x: Mod;
+				if (order === "entry-first") {
+					x = await load(path.join(root, "x.js"), "memo");
+					a = await load(path.join(root, "a.ts"), "memo");
+				} else {
+					a = await load(path.join(root, "a.ts"), "memo");
+					x = await load(path.join(root, "x.js"), "memo");
+				}
+				const lazy = record(await call(a, "lazy"));
+				expect(lazy.x, `${fixture}: later walk cannot rewrite A's target kind`).toBe(a.x);
+				const initial = record(a.x);
+				const target = isRecord(initial.default) ? initial.default : initial;
+				const required = record(call(lazy, "read"));
+				expect(required).toBe(target);
+				expect(x).not.toBe(a.x);
+				expect(state(fixture).observations.filter(x => x === "cjs")).toHaveLength(1);
+				expect(state(fixture).observations.filter(x => x === "es")).toHaveLength(1);
+			});
+		}
+	for (const primitive of [17, "primitive", null]) {
+		it(`inventories context/key/kind transitions K3 primitive CommonJS ${JSON.stringify(primitive)} retains native exports`, async () => {
+			const id = `K3.${JSON.stringify(primitive)}`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"p.cjs": `${event(id, "P", "cjs")}module.exports=${JSON.stringify(primitive)};`,
+				"e.ts": "import p from './p.cjs';export {p};export const read=()=>require('./p.cjs');",
+			});
+			for (const mode of ["memo", "default"] as const) {
+				const e = await load(path.join(root, "e.ts"), mode);
+				expect(e.p).toBe(primitive);
+				expect(call(e, "read")).toBe(primitive);
+			}
+			expect(events(id, "P")).toHaveLength(2);
+		});
+	}
+	it("inventories context/key/kind transitions K4 saved native CommonJS holders and plain record survive a tagging flight", async () => {
+		const id = "K4";
+		const root = await writePackage({
+			"package.json": pkg(id),
+			"p.cjs": source(id, "P", "cjs"),
+			"e.ts": heldCode(
+				id,
+				"E",
+				'import p from "./p.cjs";export {p};export const read=()=>require("./p.cjs");',
+				"p,read",
+			),
+		});
+		const target = path.join(root, "p.cjs");
+		const native = hostRequire(target);
+		const nativeRecord = hostRequire.cache[target];
+		const e = await held(id, "E", path.join(root, "e.ts"));
+		try {
+			expect(e.pending.p).not.toBe(native);
+			expect(call(e.pending, "read")).toBe(e.pending.p);
+			expect(hostRequire(target)).toBe(e.pending.p);
+			expect(nativeRecord?.exports).toBe(native);
+		} finally {
+			e.release();
+			await e.settled;
+		}
+		expect(hostRequire(target)).toBe(native);
+		expect(hostRequire.cache[target]).toBe(nativeRecord);
+		expect(events(id, "P")).toHaveLength(2);
+	});
+	for (const mode of ["default", "memo"] as const) {
+		const id = mode === "default" ? "K5/E1" : "K6";
+		it(`inventories context/key/kind transitions ${id} CJS-to-ES edit preserves old context and first ES-own transition`, async () => {
+			const fixture = id.replace("/", ".");
+			const root = await writePackage({
+				"package.json": pkg(fixture, { type: undefined }),
+				"p.js": source(fixture, "P", "cjs"),
+				"e.ts": "import * as p from './p.js';export {p};export const key=import.meta.url;",
+			});
+			const first = await load(path.join(root, "e.ts"), "memo");
+			const old = record(record(first.p).default);
+			const holder = hostRequire(path.join(root, "p.js"));
+			await editFile(path.join(root, "p.js"), source(fixture, "P", "es", "v2"));
+			const second = await load(path.join(root, "e.ts"), mode);
+			if (mode === "memo") {
+				expect(second).toBe(first);
+				expect(record(record(second.p).default).version).toBe("v1");
+			} else {
+				expect(record(second.p).version).toBe("v2");
+				expect(record(second.p).obj).not.toBe(old.obj);
+				expect(
+					hostRequire.cache[path.join(root, "p.js")],
+					"E1: the earlier CJS-own join did not consume ES-own removal",
+				).toBeUndefined();
+			}
+			expect(old.version).toBe("v1");
+			expect(record(holder).version).toBe("v1");
+		});
+	}
+
+	for (const competing of ["same-kind", "cross-kind"] as const) {
+		const id = competing === "same-kind" ? "Q1" : "Q2";
+		it(`${id} publication and lazy preparation facts belong to one context (${competing})`, async () => {
+			if (competing === "cross-kind") {
+				await crossKindPublication(id);
+				return;
+			}
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"b.ts": source(id, "B"),
+				"a.ts": "import * as b from './b.ts';export {b};export const lazy=()=>import('./factory.cjs');",
+				"factory.cjs": `${event(id, "factory", "cjs")}const pending=import("node:module");module.exports={read:()=>require(["./b","ts"].join(".")),factory:async()=>(await pending).createRequire(__filename)(["./b","ts"].join("."))};`,
+				"x.ts": "export const block=()=>import('./block.ts');export const lazy=()=>import('./factory.cjs');",
+				"block.ts": "export {};",
+				"t.ts": heldCode(id, "T", "import * as b from './b.ts';export {b};", "b"),
+			});
+			const a = await load(path.join(root, "a.ts"), "memo");
+			const t = await held(id, "T", path.join(root, "t.ts"));
+			const g = preparationGate(path.join(root, "block.ts"));
+			const x = load(path.join(root, "x.ts"), "memo");
+			try {
+				await Promise.race([g.entered, x]);
+				const f = valueOf(await call(a, "lazy"), "cjs");
+				expect(record(call(f, "read")).obj).toBe(record(a.b).obj);
+				expect(record(await call(f, "factory")).obj).toBe(record(a.b).obj);
+				g.release();
+				await x;
+				expect(record(call(f, "read")).obj).toBe(record(a.b).obj);
+				expect(events(id, "factory")).toHaveLength(1);
+			} finally {
+				g.release();
+				await Promise.allSettled([x]);
+				g.restore();
+				t.release();
+				await t.settled;
+			}
+		});
+	}
+	it("Q3 cleanup of A cannot consume B's queued lazy source/default shape; settled first lazy reads are fresh", async () => {
+		const id = "Q3";
+		const root = await writePackage({
+			"package.json": pkg(id),
+			"f.ts": source(id, "F"),
+			"a.ts": heldCode(id, "A", 'export const lazy=()=>import("./f.ts");', "lazy"),
+			"b.ts": heldCode(id, "B", 'export const lazy=()=>import("./f.ts");', "lazy"),
+			"c.ts": 'export const lazy=()=>import("./f.ts");',
+		});
+		const a = await held(id, "A", path.join(root, "a.ts"), "memo");
+		let b: { pending: Mod; release(): void; settled: Promise<Mod> } | undefined;
+		try {
+			b = await held(id, "B", path.join(root, "b.ts"), "memo");
+			await editFile(
+				path.join(root, "f.ts"),
+				`${event(id, "F", "es", "v2")}export const obj={};export const version="v2";`,
+			);
+			a.release();
+			await a.settled;
+			const fromB = record(await call(b.pending, "lazy"));
+			expect(fromB.version, "B still owns its queued v1 source").toBe("v1");
+			expect(Object.hasOwn(fromB, "default")).toBe(true);
+			expect(await call(b.pending, "lazy")).toBe(fromB);
+			const host = record(hostRequire(path.join(root, "f.ts")));
+			expect(host.obj).not.toBe(fromB.obj); // Earliest retained A, not B.
+			b.release();
+			await b.settled;
+			const c = await load(path.join(root, "c.ts"), "memo");
+			await editFile(path.join(root, "f.ts"), source(id, "F", "es", "v3"));
+			const fresh = record(await call(c, "lazy"));
+			expect(fresh.version).toBe("v3");
+			expect(await call(c, "lazy")).toBe(fresh);
+			expect(events(id, "F").filter(e => e.version === "v1")).toHaveLength(1);
+			expect(events(id, "F").filter(e => e.version === "v3")).toHaveLength(1);
+		} finally {
+			a.release();
+			b?.release();
+			await Promise.allSettled([a.settled, ...(b ? [b.settled] : [])]);
+		}
+	});
+});
+
+describe("v18 keys and diagnostics", () => {
+	let ky = 0;
+	for (const own of [true, false])
+		for (const kind of ["es", "cjs"] as const)
+			for (const mode of ["default", "memo"] as const) {
+				const id = `KY${++ky}`;
+				it(`${id} ${own ? "own" : "dependency"}/${kind}/${mode} contextual cache keys, physical aliases and source diagnostics`, async () => {
+					const suffix = kind === "es" ? "ts" : "cjs";
+					const targetName = own ? `target.${suffix}` : `node_modules/leaf/index.${suffix}`;
+					const targetSpecifier = own ? `./${targetName}` : "middle";
+					const es = `import {fileURLToPath} from "node:url";export const metadata={filename:__filename,dirname:__dirname,url:import.meta.url,path:import.meta.path,dir:import.meta.dir,fromURL:fileURLToPath(import.meta.url)};export function fail(){throw new Error("diagnostic")};export const missing=()=>import("./absent.ts");`;
+					const cjs = `module.exports.metadata={filename:__filename,dirname:__dirname};module.exports.fail=()=>{throw new Error("diagnostic")};module.exports.missing=()=>require("./absent.ts");`;
+					const targetSource = `${source(id, "target", kind)}${kind === "es" ? es : cjs}`;
+					const files = {
+						"package.json": pkg(id),
+						[targetName]: targetSource,
+						"node_modules/middle/package.json": pkg("middle", { exports: "./index.ts" }),
+						"node_modules/middle/index.ts": `export * from "leaf";${kind === "cjs" ? 'export {default} from "leaf";' : ""}`,
+						"node_modules/leaf/package.json": pkg("leaf", { exports: `./index.${suffix}` }),
+						"reader.cjs":
+							'module.exports={keys:()=>Object.keys(require.cache),failed:()=>require("./failed.cjs")};',
+						"failed.cjs": `${event(id, "failed", "cjs", "v1", "start")}throw new Error("owned CJS failure");`,
+						"e.ts": `import ${kind === "es" ? "* as target" : "target"} from ${JSON.stringify(targetSpecifier)};import reader from "./reader.cjs";export {target,reader};export const discover=()=>import("./failed.cjs");export const key=import.meta.url;`,
+					};
+					const root = await writePackage(files);
+					const nativeRoot = await writePackage({
+						"package.json": pkg(`${id}-native`),
+						[targetName]: targetSource,
+					});
+					const native =
+						kind === "es"
+							? record(await nativeImport(path.join(nativeRoot, targetName)))
+							: record(hostRequire(path.join(nativeRoot, targetName)));
+					const mod = await load(path.join(root, "e.ts"), mode);
+					const target = record(mod.target);
+					const physical = path.join(root, targetName);
+					const entryRank = rank(String(mod.key));
+					const keys = codeKeys(physical);
+					expect(
+						keys.filter(k => k === physical),
+						`${id}: owned code never takes the plain key`,
+					).toEqual([]);
+					expect(keys.some(key => /\?omp-untagged/.test(key))).toBe(false);
+					expect(keys.filter(key => rank(key) === entryRank)).toHaveLength(1);
+					const key = keys.find(key => rank(key) === entryRank);
+					assert(key);
+					expect(entryRank, `${id}: both key families use the load's rank`).not.toBeNull();
+					expect(key).toMatch(mode === "default" && own ? /\?mtime=\d+$/ : /\?omp-context=\d+$/);
+					const graphKeys = call(record(mod.reader), "keys") as string[];
+					if (kind === "es") expect(graphKeys).not.toContain(key);
+					else expect(graphKeys).toContain(key);
+					const metadata = record(target.metadata);
+					expect(metadata.filename).toBe(physical);
+					expect(metadata.dirname).toBe(path.dirname(physical));
+					if (kind === "es") {
+						expect(url.fileURLToPath(String(metadata.url))).toBe(physical);
+						expect(metadata.fromURL).toBe(physical);
+						expect(rank(String(metadata.url))).toBe(entryRank);
+						expect(metadata.path).toBe(physical);
+						expect(metadata.dir).toBe(path.dirname(physical));
+						const nativeMetadata = record(native.metadata);
+						expect(path.relative(nativeRoot, String(nativeMetadata.path))).toBe(targetName);
+						expect(path.relative(nativeRoot, String(nativeMetadata.dir))).toBe(
+							path.dirname(targetName) === "." ? "" : path.dirname(targetName),
+						);
+					}
+					for (const name of ["fail", "missing"]) {
+						const failed = await outcome(() => call(target, name));
+						expect(failed.ok, `${id}: ${name} reaches the actual failure`).toBe(false);
+						const error = record(failed.error);
+						const diagnostic = `${String(error.message)}\n${String(error.stack)}`;
+						expect(diagnostic, `${id}: ${name} identifies physical source`).toContain(physical);
+						expect(diagnostic, `${id}: ${name} identifies contextual source query`).toContain(
+							key.slice(key.indexOf("?")),
+						);
+					}
+					for (let attempt = 0; attempt < 2; attempt++) {
+						expect((await outcome(() => call(record(mod.reader), "failed"))).ok).toBe(false);
+						expect(
+							codeKeys(path.join(root, "failed.cjs")).filter(key => key === path.join(root, "failed.cjs")),
+						).toEqual([]);
+					}
+					expect(events(id, "failed", "start")).toHaveLength(2);
+				});
+			}
+});
+
+describe("v18 host selection", () => {
+	for (const kind of ["es", "cjs"] as const)
+		for (const order of ["AX", "XA"] as const)
+			for (const evaluated of ["neither", "A", "X", "both"] as const) {
+				const n = evaluated === "neither" ? 3 : evaluated === "A" ? 4 : evaluated === "X" ? 5 : 6;
+				const id = `HS${n}.${kind}.${order}`;
+				it(`${id} no-tagger selection follows retained start rank with ${evaluated} C evaluations`, async () => {
+					const ext = kind === "es" ? "ts" : "cjs";
+					const root = await writePackage({
+						"package.json": pkg(id),
+						"b.ts": source(id, "B"),
+						[`c.${ext}`]: `${event(id, "C", kind)}${kind === "es" ? 'export const obj={};export const read=()=>require(["./b","ts"].join("."));' : 'module.exports={obj:{},read:()=>require(["./b","ts"].join("."))};'}`,
+						"a.ts": `import * as b from "./b.ts";export {b};export const c=()=>import("./c.${ext}");export const key=import.meta.url;`,
+						"x.ts": `export const c=()=>import("./c.${ext}");export const key=import.meta.url;`,
+						"t.ts": heldCode(id, "T", 'import * as b from "./b.ts";export {b};', "b"),
+					});
+					const modules: Record<string, Mod> = {};
+					for (const who of order) modules[who] = await load(path.join(root, `${who.toLowerCase()}.ts`), "memo");
+					const cs: Record<string, Mod> = {};
+					for (const who of ["A", "X"])
+						if (evaluated === who || evaluated === "both") cs[who] = valueOf(await call(modules[who], "c"), kind);
+					const t = await held(id, "T", path.join(root, "t.ts"));
+					try {
+						const selected = record(hostRequire(path.join(root, `c.${ext}`)));
+						const first = order[0];
+						cs[first] ??= valueOf(await call(modules[first], "c"), kind);
+						expect(selected.obj, `${id}: host materializes earliest retained context`).toBe(cs[first].obj);
+						const expectedB = first === "A" ? record(modules.A.b) : record(hostRequire(path.join(root, "b.ts")));
+						expect(record(call(selected, "read")).obj).toBe(expectedB.obj);
+						expect(events(id, "C")).toHaveLength(
+							evaluated === "both" ? 2 : evaluated === "neither" || evaluated === first ? 1 : 2,
+						);
+						t.release();
+						await t.settled;
+						expect(record(hostRequire(path.join(root, `c.${ext}`))).obj).toBe(cs[first].obj);
+						expect(record(call(selected, "read")).obj).toBe(
+							first === "A" ? record(modules.A.b).obj : record(hostRequire(path.join(root, "b.ts"))).obj,
+						);
+					} finally {
+						t.release();
+						await t.settled;
+					}
+				});
+			}
+	for (const count of [1, 2] as const)
+		for (const kind of ["es", "cjs"] as const) {
+			const id = `HS${count}.${kind}`;
+			it(`${id} smallest eligible in-flight tag wins before first materialization and after the later tag settles`, async () => {
+				const file = `c.${kind === "es" ? "ts" : "cjs"}`;
+				const root = await writePackage({
+					"package.json": pkg(id),
+					[file]: source(id, "C", kind),
+					"a.ts": heldCode(
+						id,
+						"A",
+						`export const c=()=>import("./${file}");export const key=import.meta.url;`,
+						"c,key",
+					),
+					"x.ts": heldCode(
+						id,
+						"X",
+						`export const c=()=>import("./${file}");export const key=import.meta.url;`,
+						"c,key",
+					),
+				});
+				const a = await held(id, "A", path.join(root, "a.ts"));
+				let x: { pending: Mod; settled: Promise<Mod>; release(): void } | undefined;
+				try {
+					if (count === 2) x = await held(id, "X", path.join(root, "x.ts"));
+					expect(events(id, "C")).toEqual([]);
+					const host = record(hostRequire(path.join(root, file)));
+					const ac = valueOf(await call(a.pending, "c"), kind);
+					expect(host.obj).toBe(ac.obj);
+					expect(events(id, "C")).toHaveLength(1);
+					if (x) {
+						const xc = valueOf(await call(x.pending, "c"), kind);
+						expect(xc.obj).not.toBe(ac.obj);
+						x.release();
+						await x.settled;
+					}
+					expect(record(hostRequire(path.join(root, file))).obj).toBe(ac.obj);
+					a.release();
+					await a.settled;
+					expect(record(hostRequire(path.join(root, file))).obj).toBe(ac.obj);
+				} finally {
+					a.release();
+					x?.release();
+					await Promise.allSettled([a.settled, ...(x ? [x.settled] : [])]);
+				}
+			});
+		}
+	for (const n of [7, 8, 9, 10, 11] as const)
+		for (const kind of (n < 9 ? ["es", "cjs"] : ["es"]) as Kind[]) {
+			it(`HS${n}/${kind} preparation publication and first execution cannot replace retained start order`, async () => {
+				const id = `HS${n}.${kind}`;
+				const cFile = `c.${kind === "es" ? "ts" : "cjs"}`;
+				const declarations = `export const block=()=>import("./block.ts");export const c=()=>import("./${cFile}");export const key=import.meta.url;`;
+				const root = await writePackage({
+					"package.json": pkg(id),
+					[cFile]: source(id, "C", kind),
+					"block.ts": n === 10 ? "export const broken=;" : "export {};",
+					"a.ts": n === 11 ? heldCode(id, "A", declarations, "c,key") : declarations,
+					"x.ts": `export const c=()=>import("./${cFile}");export const key=import.meta.url;`,
+				});
+				const g = preparationGate(path.join(root, "block.ts"));
+				const pending = outcome(() => load(path.join(root, "a.ts"), n === 11 ? "default" : "memo"));
+				const tla = n === 11 ? gate(id, "A") : undefined;
+				try {
+					await Promise.race([g.entered, pending]);
+					const x = await load(path.join(root, "x.ts"), "memo");
+					let xc: Mod | undefined;
+					if (n === 8 || n >= 9) xc = valueOf(await call(x, "c"), kind);
+					const firstHost = n >= 9 ? record(hostRequire(path.join(root, cFile))) : undefined;
+					if (firstHost) expect(firstHost.obj).toBe(xc?.obj);
+					g.release();
+					if (n === 11) {
+						assert(tla);
+						await Promise.race([tla.entered.promise, pending]);
+						const a = record(tla.pending);
+						const ac = valueOf(await call(a, "c"), kind);
+						expect(
+							record(hostRequire(path.join(root, cFile))).obj,
+							"HS11: entering flight invalidates only the old loader forwarder",
+						).toBe(ac.obj);
+						expect(ac.obj).not.toBe(xc?.obj);
+						tla.release.resolve();
+						await pending;
+					} else {
+						const result = await pending;
+						if (n === 10) {
+							expect(result.ok).toBe(false);
+							expect(record(hostRequire(path.join(root, cFile))).obj).toBe(xc?.obj);
+						} else {
+							expect(result.ok).toBe(true);
+							const a = record(result.value);
+							const ac = valueOf(await call(a, "c"), kind);
+							expect(
+								record(hostRequire(path.join(root, cFile))).obj,
+								`HS${n}: earlier start wins after successful publication`,
+							).toBe(ac.obj);
+							if (xc) expect(ac.obj).not.toBe(xc.obj);
+							expect(rank(String(a.key))).toBeLessThan(Number(rank(String(x.key))));
+							expect(events(id, "C").filter(e => rank(e.key) === rank(String(a.key)))).toHaveLength(1);
+						}
+					}
+				} finally {
+					g.release();
+					tla?.release.resolve();
+					await pending;
+					g.restore();
+				}
+			});
+		}
+
+	let hp = 0;
+	for (const order of ["AX", "XA"] as const)
+		for (const first of ["import", "require"] as const) {
+			const id = `HP${++hp}`;
+			it(`${id} package plain record is owner-free (${order}/${first}-first)`, async () => {
+				const root = await writePackage({
+					"package.json": pkg(id),
+					"b.ts": source(id, "B"),
+					"node_modules/p/package.json": pkg("p", { exports: "./index.ts" }),
+					"node_modules/p/index.ts": `${event(id, "P", "es")}export const obj={};export const read=()=>require(["../../b","ts"].join("."));`,
+					"a.ts": 'import * as b from "./b.ts";import * as p from "p";export {b,p};',
+					"x.ts": 'import * as p from "p";export {p};',
+					"t.ts": heldCode(id, "T", 'import * as b from "./b.ts";export {b};', "b"),
+				});
+				const modules: Record<string, Mod> = {};
+				for (const who of order) modules[who] = await load(path.join(root, `${who.toLowerCase()}.ts`), "memo");
+				const target = path.join(root, "node_modules/p/index.ts");
+				const native = first === "import" ? record(await nativeImport(target)) : record(hostRequire(target));
+				const other = first === "import" ? record(hostRequire(target)) : record(await nativeImport(target));
+				expect(native.obj).toBe(other.obj);
+				for (const who of ["A", "X"]) expect(record(modules[who].p).obj).not.toBe(native.obj);
+				expect(record(modules.A.p).obj).not.toBe(record(modules.X.p).obj);
+				const t = await held(id, "T", path.join(root, "t.ts"));
+				try {
+					for (const stage of ["held", "settled"]) {
+						expect(record(call(native, "read")).obj).toBe(record(hostRequire(path.join(root, "b.ts"))).obj);
+						expect(record(call(record(modules.A.p), "read")).obj).toBe(record(modules.A.b).obj);
+						if (stage === "held") {
+							t.release();
+							await t.settled;
+						}
+					}
+					expect(events(id, "P")).toHaveLength(3);
+					expect(events(id, "P").filter(e => rank(e.key) === null)).toHaveLength(1);
+				} finally {
+					t.release();
+					await t.settled;
+				}
+			});
+		}
+
+	for (const n of [1, 2, 3, 4, 5, 6] as const)
+		for (const edge of n === 1
+			? ["absolute", "file"]
+			: n === 4
+				? ["absolute", "file", "package"]
+				: n === 2
+					? ["borrowed", "barrel"]
+					: n === 5
+						? ["relative", "imports"]
+						: ["package"]) {
+			it(`${n === 6 ? "H6/E5" : `H${n}`}/${edge} exception precedence while a tagging owner holds and after it settles`, async () => {
+				const id = `H${n}.${edge}`;
+				if (n === 6) {
+					await unknownKindCache();
+					return;
+				}
+				const file = "p.ts";
+				const root = await writePackage({
+					"package.json": pkg(id, { imports: { "#p": `./${file}` }, exports: `./${file}` }),
+					[file]: source(id, "P"),
+					"node_modules/exporter/package.json": pkg("exporter", { exports: "./index.ts" }),
+					"node_modules/exporter/index.ts":
+						"import {createRequire} from 'node:module';export const r=createRequire(import.meta.url);",
+					"barrel.ts": "export {r} from 'exporter';",
+				});
+				const target = path.join(root, file);
+				if (edge === "package") await fs.promises.symlink(root, path.join(root, "node_modules/p"), "dir");
+				let native: Mod | undefined;
+				if (n === 3) native = record(hostRequire(target));
+				const dependency =
+					edge === "absolute"
+						? target
+						: edge === "file"
+							? url.pathToFileURL(target).href
+							: edge === "relative"
+								? `./${file}`
+								: edge === "imports"
+									? "#p"
+									: "p";
+				const reach =
+					edge === "borrowed" || edge === "barrel"
+						? `import {r} from ${JSON.stringify(edge === "borrowed" ? "exporter" : "./barrel.ts")};const p=r(${JSON.stringify(`../../${file}`)});export {p};`
+						: `import * as p from ${JSON.stringify(dependency)};export {p};`;
+				await Bun.write(path.join(root, "e.ts"), reach);
+				const e = await load(path.join(root, "e.ts"), "memo");
+				await Bun.write(
+					path.join(root, "t.ts"),
+					heldCode(id, "T", `import * as p from "./${file}";export {p};`, "p"),
+				);
+				const t = await held(id, "T", path.join(root, "t.ts"));
+				try {
+					const before = events(id, "P").length;
+					const host = record(hostRequire(target));
+					if (n === 5) expect(host.obj).toBe(record(t.pending.p).obj);
+					else if (native) expect(host).toBe(native);
+					else {
+						expect(host.obj).not.toBe(record(t.pending.p).obj);
+						expect(host.obj).not.toBe(record(e.p).obj);
+					}
+					expect(events(id, "P")).toHaveLength(before + (n === 5 || native ? 0 : 1));
+					t.release();
+					await t.settled;
+					if (n === 5) expect(record(hostRequire(target)).obj).toBe(record(e.p).obj);
+					else expect(record(hostRequire(target)).obj).toBe(host.obj);
+					expect(record(e.p).obj).not.toBe(record(t.pending.p).obj);
+				} finally {
+					t.release();
+					await t.settled;
+				}
+			});
+		}
+
+	for (const n of [2, 3, 4, 6] as const) {
+		it(`E${n} plain-cache reservations retain exact native records without context adoption`, async () => {
+			const id = `E${n}`;
+			const file = "p.ts";
+			const root = await writePackage({
+				"package.json": pkg(id),
+				[file]: source(id, "P"),
+				"e.ts": `export * from "./${file}";`,
+			});
+			const target = path.join(root, file);
+			let native: unknown;
+			if (n === 3 || n === 6) native = n === 6 ? await nativeImport(target) : hostRequire(target);
+			if (n === 2 || n === 3 || n === 4) {
+				await Bun.write(
+					path.join(root, "dep.ts"),
+					`export * from ${JSON.stringify(n === 4 ? url.pathToFileURL(target).href : target)};`,
+				);
+				const dep = await load(path.join(root, "dep.ts"), "memo");
+				const plain = hostRequire(target);
+				if (native) expect(plain).toBe(native);
+				native = plain;
+				expect(record(dep).obj).not.toBe(record(plain).obj);
+			}
+			const nativeRecord = hostRequire.cache[target];
+			const own = await load(path.join(root, "e.ts"));
+			if (n === 6) {
+				expect(
+					hostRequire.cache[target],
+					"native ES namespaces are not qualifying CommonJS records",
+				).toBeUndefined();
+				expect(record(own).obj).not.toBe(record(native).obj);
+			} else {
+				expect(hostRequire.cache[target]).toBe(nativeRecord);
+				expect(hostRequire(target)).toBe(native);
+			}
+		});
+	}
+});
+
+describe("v18 native parity", () => {
+	for (const link of ["real", "symlink"] as const)
+		for (const mode of ["default", "memo"] as const) {
+			it(`NP1 ${link}/${mode} resolves imports, self names, conditions and metadata from physical bases`, async () => {
+				async function fixture(native: boolean) {
+					const id = `NP1.${link}.${mode}.${native}`;
+					const root = await writePackage({
+						"package.json": pkg(id),
+						"packages/self/package.json": pkg("self", {
+							exports: { ".": "./main.ts", "./value": "./sibling.js" },
+							imports: { "#value": "./sibling.js" },
+						}),
+						"packages/self/sibling.js": `${event(id, "sibling", "es")}export const version='value';export const obj={};`,
+						"packages/self/main.ts": [
+							'import * as bare from "dep";import * as internal from "#value";import * as self from "self/value";',
+							'import {createRequire} from "node:module";import * as builtin from "node:path";',
+							"const req=createRequire(import.meta.url);",
+							'export {bare,internal,self,builtin};export const meta={resolved:import.meta.resolve("#value"),sibling:new URL("./sibling.js",import.meta.url).href,required:req("dep"),requirePath:req.resolve("dep"),filename:__filename,dirname:__dirname};',
+							'export async function read(){const bareName=["d","ep"].join("");const hashName=["#","value"].join("");return {bare:await import(bareName),internal:await import(hashName),self:await import("self/value")}}',
+						].join("\n"),
+						"packages/self/node_modules/dep/package.json": pkg("dep", {
+							exports: { ".": { import: "./import.ts", require: "./require.cjs" } },
+						}),
+						"packages/self/node_modules/dep/import.ts": `${event(id, "import-branch", "es")}export const branch='import';export const obj={};`,
+						"packages/self/node_modules/dep/require.cjs": `${event(id, "require-branch", "cjs")}module.exports={branch:'require',obj:{}};`,
+					});
+					await fs.promises.mkdir(path.join(root, "node_modules"));
+					await fs.promises.symlink(path.join(root, "packages/self"), path.join(root, "node_modules/self"), "dir");
+					const entry = path.join(root, link === "real" ? "packages/self/main.ts" : "node_modules/self/main.ts");
+					return { id, root, mod: record(await (native ? nativeImport(entry) : load(entry, mode))) };
+				}
+				const native = await fixture(true);
+				const owned = await fixture(false);
+				for (const { root, mod } of [native, owned]) {
+					const dynamic = record(await call(mod, "read"));
+					expect(dynamic.bare).toBe(mod.bare);
+					expect(dynamic.internal).toBe(mod.internal);
+					expect(dynamic.self).toBe(mod.self);
+					expect(record(mod.internal).obj).toBe(record(mod.self).obj);
+					expect(record(mod.bare).branch).toBe("import");
+					expect(record(record(mod.meta).required).branch).toBe("require");
+					expect(mod.builtin).toBe(await nativeImport("node:path"));
+					const physical = path.join(root, "packages/self");
+					const id = root === native.root ? native.id : owned.id;
+					for (const file of ["sibling", "import-branch", "require-branch"])
+						expect(events(id, file)).toHaveLength(1);
+					expect(url.fileURLToPath(String(record(mod.meta).resolved))).toBe(path.join(physical, "sibling.js"));
+					expect(url.fileURLToPath(String(record(mod.meta).sibling))).toBe(path.join(physical, "sibling.js"));
+					expect(record(mod.meta).filename).toBe(path.join(physical, "main.ts"));
+					expect(record(mod.meta).dirname).toBe(physical);
+					expect(record(mod.meta).requirePath).toBe(path.join(physical, "node_modules/dep/require.cjs"));
+				}
+				expect(Object.keys(owned.mod).sort()).toEqual(Object.keys(native.mod).sort());
+				expect(record(owned.mod.internal).obj).not.toBe(record(native.mod.internal).obj);
+			});
+		}
+
+	const assetTypes = [
+		"json",
+		"jsonc",
+		"toml",
+		"yaml",
+		"xml",
+		"md",
+		"text",
+		"file",
+		"sqlite",
+		"css",
+		"html",
+		"wasm",
+		"napi",
+		"bytes",
+		"js",
+		"unknown",
+	] as const;
+	for (const type of assetTypes)
+		for (const form of ["static", "dynamic", "runtime"] as const)
+			for (const importer of ["own", "dependency"] as const)
+				for (const mode of ["default", "memo"] as const) {
+					it(`inventories native asset interpretations NP2/${type}/${form}/${importer}/${mode}`, async () => {
+						const id = `NP2.${type}.${form}.${importer}.${mode}`;
+						const make = async (native: boolean, version: number) => {
+							const root = await writePackage({ "package.json": pkg("assets") });
+							const dir = importer === "own" ? root : path.join(root, "node_modules/holder");
+							const asset = path.join(dir, "asset.js");
+							const bytes = assetBytes(type, version);
+							if (type === "sqlite") {
+								await fs.promises.mkdir(dir, { recursive: true });
+								const db = new Database(asset, { create: true });
+								try {
+									db.run("CREATE TABLE values_table (value INTEGER)");
+									db.query("INSERT INTO values_table VALUES (?)").run(version);
+								} finally {
+									db.close();
+								}
+							} else await Bun.write(asset, bytes);
+							const code = assetImporter(type, form, version);
+							await Bun.write(path.join(dir, "importer.ts"), code);
+							if (importer === "dependency") {
+								await Bun.write(path.join(dir, "package.json"), pkg("holder", { exports: "./importer.ts" }));
+								await Bun.write(
+									path.join(root, "node_modules/outer/package.json"),
+									pkg("outer", { exports: "./index.ts" }),
+								);
+								await Bun.write(path.join(root, "node_modules/outer/index.ts"), 'export * from "holder";');
+							}
+							await Bun.write(
+								path.join(root, "e.ts"),
+								importer === "own" ? 'export * from "./importer.ts";' : 'export * from "outer";',
+							);
+							const run = () =>
+								native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"), mode);
+							const result = await outcome(run);
+							return { root, dir, asset, result, run };
+						};
+						const native = await make(true, 1);
+						const owned = await make(false, 1);
+						const nativeResult = await observeAsset(native.result, native.root, type, form);
+						const ownedResult = await observeAsset(owned.result, owned.root, type, form);
+						expect(ownedResult, `${id}: native twin decides success or unsupported/error outcome`).toEqual(
+							nativeResult,
+						);
+						expect(
+							events("asset-code", "asset").filter(e => e.key.includes(`${owned.root}/`)).length,
+							`${id}: native asset/code evaluation count`,
+						).toBe(events("asset-code", "asset").filter(e => e.key.includes(`${native.root}/`)).length);
+						if (record(nativeResult).ok === true && owned.result.ok) {
+							const before = record(owned.result.value);
+							const first = await assetValue(before, type, form);
+							const repeated = await assetValue(before, type, form);
+							expect(repeated.value, `${id}: repeated reach retains its asset record`).toBe(first.value);
+							if (type === "sqlite") {
+								const db = new Database(owned.asset);
+								try {
+									db.run("UPDATE values_table SET value=2");
+								} finally {
+									db.close();
+								}
+							} else await editFile(owned.asset, assetBytes(type, 2));
+							await editFile(path.join(owned.dir, "importer.ts"), assetImporter(type, form, 2));
+							const changed = await outcome(owned.run);
+							if (mode === "memo") {
+								expect(changed.value).toBe(owned.result.value);
+								expect(record(changed.value).version).toBe(1);
+								if (type === "sqlite") {
+									// A native SQLite import can expose a live handle. Compare that
+									// behavior with the retained native twin rather than invent a snapshot.
+									const db = new Database(native.asset);
+									try {
+										db.run("UPDATE values_table SET value=2");
+									} finally {
+										db.close();
+									}
+									expect(await observeAsset(changed, owned.root, type, form)).toEqual(
+										await observeAsset(native.result, native.root, type, form),
+									);
+								} else expect(await observeAsset(changed, owned.root, type, form)).toEqual(ownedResult);
+							} else {
+								const secondNative = await make(true, 2);
+								expect(await observeAsset(changed, owned.root, type, form)).toEqual(
+									await observeAsset(secondNative.result, secondNative.root, type, form),
+								);
+								expect(
+									events("asset-code", "asset").filter(
+										e => e.key.includes(`${owned.root}/`) && e.version === "2",
+									).length,
+								).toBe(
+									events("asset-code", "asset").filter(
+										e => e.key.includes(`${secondNative.root}/`) && e.version === "2",
+									).length,
+								);
+								expect(record(changed.value).version).toBe(2);
+							}
+						} else {
+							// Unsupported native interpretations remain error rows, not skips.
+							expect(await observeAsset(owned.result, owned.root, type, form)).toEqual(
+								await observeAsset(native.result, native.root, type, form),
+							);
+						}
+					});
+				}
+
+	for (const behavior of ["dynamic", "primitive", "cycle", "late"] as const) {
+		it(`NP3/${behavior} CommonJS dynamic exports, primitive values, late changes and cycles match native`, async () => {
+			const run = async (native: boolean) => {
+				const id = `NP3.${behavior}.${native}`;
+				const body =
+					behavior === "primitive"
+						? "module.exports=29;"
+						: behavior === "dynamic"
+							? 'exports["dy"+"namic"]=3;Object.defineProperty(exports,"defined",{enumerable:true,value:7});'
+							: behavior === "late"
+								? "module.exports={value:1};module.exports.change=()=>{module.exports.value=2};module.exports.replace=()=>{module.exports={value:3}};"
+								: 'exports.name="a";exports.loading=module.loaded;const b=require("./b.cjs");exports.partial=b.partial;exports.loadedDuring=b.loadedDuring;';
+				const root = await writePackage({
+					"package.json": pkg(id),
+					"a.cjs": `${event(id, "A", "cjs")}${body}`,
+					"b.cjs": 'const a=require("./a.cjs");module.exports={partial:a.name,loadedDuring:a.loading};',
+					"e.ts":
+						'import a from "./a.cjs";export {a};export * from "./a.cjs";export const read=()=>require("./a.cjs");',
+				});
+				const mod = record(await (native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"))));
+				const first = mod.a;
+				expect(call(mod, "read")).toBe(first);
+				let changed: unknown;
+				let replaced: unknown;
+				if (behavior === "late") {
+					call(record(first), "change");
+					changed = record(call(mod, "read")).value;
+					call(record(first), "replace");
+					replaced = record(call(mod, "read")).value;
+				}
+				expect(events(id, "A")).toHaveLength(1);
+				return {
+					names: Object.keys(mod).sort(),
+					value:
+						behavior === "primitive"
+							? first
+							: behavior === "cycle"
+								? { partial: record(first).partial, loadedDuring: record(first).loadedDuring }
+								: behavior === "dynamic"
+									? { dynamic: record(first).dynamic, defined: record(first).defined }
+									: { changed, replaced, held: record(first).value },
+				};
+			};
+			expect(await run(false)).toEqual(await run(true));
+		});
+	}
+	for (const behavior of ["simple-cycle", "package-cycle", "live", "default-shape", "interop"] as const) {
+		it(`NP4/${behavior} ES live values, cycles and default/__esModule shape match native`, async () => {
+			const run = async (native: boolean) => {
+				const id = `NP4.${behavior}.${native}`;
+				const inPackage = behavior === "package-cycle";
+				const base = inPackage ? "node_modules/live/" : "";
+				const body =
+					behavior === "interop"
+						? "export const __esModule=true;export default {value:1};export const obj={};"
+						: behavior === "live"
+							? "export let value=1;export const obj={};export const read=()=>value;export const change=()=>{value++};export default obj;"
+							: 'import {readA} from "./b.ts";export let value=1;export const obj={};export const read=()=>readA();export const change=()=>{value++};export default obj;';
+				const root = await writePackage({
+					"package.json": pkg(id),
+					[`${base}a.ts`]: `${event(id, "A", "es")}${body}`,
+					[`${base}b.ts`]: 'import {value} from "./a.ts";export const readA=()=>value;',
+					...(inPackage ? { "node_modules/live/package.json": pkg("live", { exports: "./a.ts" }) } : {}),
+					"e.ts": `import * as a from ${JSON.stringify(inPackage ? "live" : "./a.ts")};export {a};`,
+				});
+				const mod = record(await (native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"))));
+				const a = record(mod.a);
+				if (behavior !== "interop") {
+					expect(call(a, "read")).toBe(1);
+					call(a, "change");
+					expect(a.value).toBe(2);
+					expect(call(a, "read")).toBe(2);
+				}
+				const shapes = [Object.keys(a).sort()];
+				if (behavior === "default-shape") {
+					for (const hasDefault of [false, true]) {
+						await editFile(
+							path.join(root, "a.ts"),
+							`${event(id, "A", "es", hasDefault ? "added" : "removed")}export const obj={};export const value=3;${hasDefault ? "export default obj;" : ""}`,
+						);
+						const next = native
+							? record(await nativeImport(`${path.join(root, "a.ts")}?native-version=${hasDefault}`))
+							: record((await load(path.join(root, "e.ts"))).a);
+						shapes.push(Object.keys(next).sort());
+						expect(Object.hasOwn(next, "default")).toBe(hasDefault);
+					}
+				}
+				expect(events(id, "A")).toHaveLength(behavior === "default-shape" ? 3 : 1);
+				return {
+					shapes,
+					value: a.value,
+					esModule: a.__esModule,
+					defaultShape: isRecord(a.default) ? Object.keys(a.default).sort() : typeof a.default,
+				};
+			};
+			expect(await run(false)).toEqual(await run(true));
+		});
+	}
+
+	for (const place of ["own", "dependency"] as const)
+		for (const mode of ["default", "memo"] as const) {
+			it(`NP5/${place}/${mode} pending and settled TLA owned require follows the same-Bun refusal without another evaluation`, async () => {
+				const run = async (native: boolean) => {
+					const id = `NP5.${place}.${mode}.${native}`;
+					const target = place === "own" ? "target.ts" : "node_modules/tla/index.ts";
+					const spec = place === "own" ? "./target.ts" : "tla";
+					const root = await writePackage({
+						"package.json": pkg(id),
+						[target]:
+							heldCode(id, "target", `${event(id, "target", "es", "v1", "start")}export const obj={};`, "obj") +
+							event(id, "target", "es"),
+						"node_modules/tla/package.json": pkg("tla", { exports: "./index.ts" }),
+						"e.ts": `export const start=()=>import(${JSON.stringify(spec)});export const read=()=>require(${JSON.stringify(spec)});`,
+					});
+					const entry = record(
+						await (native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"), mode)),
+					);
+					const g = gate(id, "target");
+					const pending = Promise.resolve(call(entry, "start"));
+					try {
+						await Promise.race([g.entered.promise, pending]);
+						const refused = await outcome(() => call(entry, "read"));
+						expect(events(id, "target", "start")).toHaveLength(1);
+						g.release.resolve();
+						const ns = record(await pending);
+						const settled = await outcome(() => call(entry, "read"));
+						expect(settled.ok).toBe(true);
+						expect(record(settled.value).obj).toBe(ns.obj);
+						expect(events(id, "target")).toHaveLength(1);
+						return {
+							refused: refused.ok,
+							error: errorClass(refused.error),
+							starts: events(id, "target", "start").length,
+						};
+					} finally {
+						g.release.resolve();
+						await pending;
+					}
+				};
+				expect(await run(false)).toEqual(await run(true));
+			});
+		}
+	it("NP6 lazy first reach reads disk, later reaches reuse the record, default reload reads a later edit beside native twins", async () => {
+		for (const native of [true, false]) {
+			const id = `NP6.${native}`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"f.ts": source(id, "F"),
+				"e.ts": 'export const lazy=()=>import("./f.ts");',
+			});
+			const e = record(
+				await (native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"), "memo")),
+			);
+			await editFile(path.join(root, "f.ts"), source(id, "F", "es", "v2"));
+			const first = record(await call(e, "lazy"));
+			expect(first.version).toBe("v2");
+			expect(await call(e, "lazy")).toBe(first);
+			await editFile(
+				path.join(root, "f.ts"),
+				`${event(id, "F", "es", "v3")}export const version="v3";export const obj={};`,
+			);
+			expect(await call(e, "lazy")).toBe(first);
+			const next = native
+				? record(await nativeImport(`${path.join(root, "f.ts")}?native-reload=3`))
+				: record(await call(await load(path.join(root, "e.ts")), "lazy"));
+			expect(next.version).toBe("v3");
+			expect(Object.hasOwn(next, "default")).toBe(false);
+			expect(next.obj).not.toBe(first.obj);
+			expect(events(id, "F").map(e => e.version)).toEqual(["v2", "v3"]);
+		}
+	});
+	it("NP7 discloses the unowned plain typed-import outcome without calling it graph asset parity", async () => {
+		const id = "NP7";
+		const root = await writePackage({
+			"package.json": pkg(id),
+			"asset.js": `${source(id, "code")}export const marker="code";`,
+			"e.ts": 'export * from "./asset.js";',
+		});
+		const mod = await load(path.join(root, "e.ts"));
+		const observed = await outcome(() => nativeImport(path.join(root, "asset.js"), { with: { type: "text" } }));
+		state(id).observations.push({
+			bun: Bun.version,
+			codeObject: mod.obj,
+			outcome: observed,
+			evaluations: events(id, "code"),
+		});
+		console.info(
+			JSON.stringify({
+				case: id,
+				bun: Bun.version,
+				outcome: observed.ok
+					? {
+							ok: true,
+							exports: Object.keys(record(observed.value)).sort(),
+							defaultType: typeof record(observed.value).default,
+						}
+					: { ok: false, error: errorClass(observed.error) },
+				events: events(id, "code"),
+			}),
+		);
+		// The raw outcome is the disclosure evidence. This assertion protects the
+		// already-created graph record, not an unsupported promise for host assets.
+		expect(mod.version).toBe("v1");
+		expect(events(id, "code").filter(e => rank(e.key) === rank(events(id, "code")[0].key))).toHaveLength(1);
+	});
+});
+
+function assetBytes(type: string, version: number): string | Uint8Array {
+	switch (type) {
+		case "json":
+			return `{"value":${version}}\n`;
+		case "jsonc":
+			return `// asset\n{"value":${version},}\n`;
+		case "toml":
+			return `value = ${version}\n`;
+		case "yaml":
+			return `value: ${version}\n`;
+		case "xml":
+			return `<value>${version}</value>`;
+		case "md":
+			return `# Asset ${version}\n`;
+		case "text":
+			return `\tasset ${version}\n`;
+		case "css":
+			return `.asset { opacity: ${version / 10}; }\n`;
+		case "html":
+			return `<html><body>asset ${version}</body></html>`;
+		case "wasm":
+			return new Uint8Array([
+				0,
+				97,
+				115,
+				109,
+				1,
+				0,
+				0,
+				0,
+				1,
+				5,
+				1,
+				96,
+				0,
+				1,
+				127,
+				3,
+				2,
+				1,
+				0,
+				7,
+				7,
+				1,
+				3,
+				114,
+				117,
+				110,
+				0,
+				0,
+				10,
+				6,
+				1,
+				4,
+				0,
+				65,
+				version,
+				11,
+			]);
+		case "napi":
+			return "not a native shared object\n";
+		default:
+			return `${event("asset-code", "asset", "es", String(version))}export const value=${version};export default {value};\n`;
+	}
+}
+function assetImporter(type: string, form: string, version: number): string {
+	// These literal import forms are the loading boundary under test.
+	const body =
+		form === "static"
+			? `import data from "./asset.js" with {type:${JSON.stringify(type)}};export const read=()=>data;`
+			: form === "dynamic"
+				? `export const read=()=>import("./asset.js",{with:{type:${JSON.stringify(type)}}}).then(m=>m.default);`
+				: 'export const read=options=>import("./asset.js",options).then(m=>m.default);';
+	return `${body}export const version=${version};`;
+}
+async function assetValue(mod: Mod, type: string, form: string): Promise<{ value: unknown; reads: string[] }> {
+	const reads: string[] = [];
+	const logged = (name: string, value: Mod) =>
+		new Proxy(value, {
+			get(target, key, receiver) {
+				reads.push(`${name}.get:${String(key)}`);
+				return Reflect.get(target, key, receiver);
+			},
+			ownKeys(target) {
+				reads.push(`${name}.keys`);
+				return Reflect.ownKeys(target);
+			},
+			getOwnPropertyDescriptor(target, key) {
+				reads.push(`${name}.descriptor:${String(key)}`);
+				return Reflect.getOwnPropertyDescriptor(target, key);
+			},
+		});
+	const options = logged("options", { with: logged("attributes", { type }) });
+	return { value: await call(mod, "read", ...(form === "runtime" ? [options] : [])), reads };
+}
+async function assetObservation(value: unknown, root: string): Promise<unknown> {
+	if (typeof value === "string") return value.replaceAll(root, "<root>");
+	if (value instanceof Uint8Array) return [...value];
+	if (value instanceof ArrayBuffer) return [...new Uint8Array(value)];
+	if (value instanceof WebAssembly.Module) {
+		const instance = new WebAssembly.Instance(value);
+		const run = Reflect.get(instance.exports, "run");
+		return {
+			exports: WebAssembly.Module.exports(value),
+			imports: WebAssembly.Module.imports(value),
+			run: typeof run === "function" ? run() : undefined,
+		};
+	}
+	if (value instanceof WebAssembly.Instance) {
+		const run = Reflect.get(value.exports, "run");
+		return { names: Object.keys(value.exports), run: typeof run === "function" ? run() : undefined };
+	}
+	if (value instanceof Database) return value.query("SELECT value FROM values_table").get();
+	if (Array.isArray(value)) return Promise.all(value.map(v => assetObservation(v, root)));
+	if (isRecord(value)) {
+		const result: Mod = {};
+		for (const key of Object.keys(value).sort())
+			result[key] = typeof value[key] === "function" ? "function" : await assetObservation(value[key], root);
+		return result;
+	}
+	return value;
+}
+async function observeAsset(
+	result: { ok: boolean; value?: unknown; error?: unknown },
+	root: string,
+	type: string,
+	form: string,
+): Promise<unknown> {
+	if (!result.ok) return { ok: false, error: errorClass(result.error) };
+	const observed = await outcome(() => assetValue(record(result.value), type, form));
+	if (!observed.ok) return { ok: false, error: errorClass(observed.error) };
+	const value = observed.value as { value: unknown; reads: string[] };
+	return {
+		ok: true,
+		version: record(result.value).version,
+		value: await assetObservation(value.value, root),
+		reads: value.reads,
+	};
+}
+
+interface HostRow {
+	id: string;
+	root: "real" | "symlink";
+	mode: Mode;
+	importer?: "own" | "dependency";
+	reach?: "absolute" | "file" | "require" | "borrowed" | "relative" | "imports";
+	qualifier?: "relative" | "imports";
+	order?: "qualifying-first" | "qualifying-last" | "AX" | "XA";
+	nativeFirst?: boolean;
+	population?: "package" | "relative" | "imports" | "example" | "nested" | "unrelated";
+}
+
+// A staged real host is necessary for #imports: the actual loader runs from
+// this matching source tree in the child. Installed manifests are never edited.
+let stagedHostPromise: Promise<string> | undefined;
+async function stagedHost(): Promise<string> {
+	if (stagedHostPromise) return stagedHostPromise;
+	stagedHostPromise = (async () => {
+		const root = await writePackage({ "package.json": pkg("private-running-host") });
+		const findRoot = async (resolved: string) => {
+			let dir = path.dirname(await fs.promises.realpath(resolved));
+			for (;;) {
+				try {
+					await fs.promises.access(path.join(dir, "package.json"));
+					return dir;
+				} catch {
+					const parent = path.dirname(dir);
+					assert.notEqual(parent, dir);
+					dir = parent;
+				}
+			}
+		};
+		const coding = await findRoot(
+			hostRequire.resolve("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat"),
+		);
+		const utils = await findRoot(hostRequire.resolve("@oh-my-pi/pi-utils"));
+		const repository = path.dirname(path.dirname(coding));
+		for (const [from, name] of [
+			[coding, "coding-agent"],
+			[utils, "utils"],
+		]) {
+			const to = path.join(root, "packages", name);
+			await fs.promises.cp(path.join(from, "src"), path.join(to, "src"), { recursive: true });
+			const manifest = record(await Bun.file(path.join(from, "package.json")).json());
+			if (name === "coding-agent") {
+				manifest.imports = {
+					...(isRecord(manifest.imports) ? manifest.imports : {}),
+					"#fixture": "./src/context-fixture.ts",
+				};
+				manifest.exports = { ...record(manifest.exports), "./context-fixture": "./src/context-fixture.ts" };
+			}
+			await Bun.write(path.join(to, "package.json"), JSON.stringify(manifest));
+		}
+		const originalModules = path.join(repository, "node_modules");
+		await fs.promises.mkdir(path.join(root, "node_modules/@oh-my-pi"), { recursive: true });
+		for (const entry of await fs.promises.readdir(originalModules, { withFileTypes: true })) {
+			if (entry.name === "@oh-my-pi") continue;
+			await fs.promises.symlink(
+				path.join(originalModules, entry.name),
+				path.join(root, "node_modules", entry.name),
+				entry.isDirectory() ? "dir" : "file",
+			);
+		}
+		for (const entry of await fs.promises.readdir(path.join(originalModules, "@oh-my-pi"), { withFileTypes: true })) {
+			const target =
+				entry.name === "pi-coding-agent"
+					? path.join(root, "packages/coding-agent")
+					: entry.name === "pi-utils"
+						? path.join(root, "packages/utils")
+						: path.join(originalModules, "@oh-my-pi", entry.name);
+			await fs.promises.symlink(target, path.join(root, "node_modules/@oh-my-pi", entry.name), "dir");
+		}
+		const host = path.join(root, "packages/coding-agent");
+		await Bun.write(
+			path.join(host, "src/context-fixture.ts"),
+			[
+				'((globalThis[Symbol.for("HB.events")]??=[])).push({key:import.meta.url,version:1});',
+				"export const obj={};export const version=1;export const key=import.meta.url;",
+			].join("\n"),
+		);
+		await fs.promises.symlink(host, path.join(root, "linked-host"), "dir");
+		return root;
+	})();
+	return stagedHostPromise;
+}
+
+describe("v18 native parity", () => {
+	const rows: HostRow[] = [];
+	for (const root of ["real", "symlink"] as const)
+		for (const mode of ["default", "memo"] as const) {
+			for (const importer of ["own", "dependency"] as const)
+				for (const reach of ["absolute", "file", "require", "borrowed"] as const)
+					rows.push({ id: "HB-a", root, mode, importer, reach });
+			for (const reach of ["relative", "imports"] as const)
+				rows.push({ id: "HB-a", root, mode, importer: "dependency", reach });
+			for (const qualifier of ["relative", "imports"] as const)
+				for (const order of ["qualifying-first", "qualifying-last"] as const)
+					rows.push({ id: "HB-b", root, mode, qualifier, order });
+			for (const order of ["AX", "XA"] as const)
+				for (const nativeFirst of [false, true]) rows.push({ id: "HB-c", root, mode, order, nativeFirst });
+			for (const population of ["package", "relative", "imports"] as const)
+				rows.push({ id: "HB-d", root, mode, population });
+			for (const population of ["example", "nested"] as const) rows.push({ id: "HB-e", root, mode, population });
+			for (const reach of ["absolute", "file"] as const)
+				rows.push({ id: "HB-e", root, mode, population: "unrelated", reach });
+		}
+	for (const row of rows) {
+		const title = `${row.id}/${row.root}/${row.mode}/${row.importer ?? row.population ?? row.qualifier ?? "overlap"}/${row.reach ?? row.order ?? "ordinary"}/${row.nativeFirst ?? ""}`;
+		it(`inventories canonical host reach classes ${title}`, async () => {
+			const stage = await stagedHost();
+			const work = await fs.promises.mkdtemp(path.join(stage, "case-"));
+			const runner = path.join(work, "runner.ts");
+			const host = path.join(stage, row.root === "real" ? "packages/coding-agent" : "linked-host");
+			await Bun.write(
+				runner,
+				[
+					'import assert from "node:assert/strict";import * as fs from "node:fs";import * as path from "node:path";import * as url from "node:url";import {createRequire} from "node:module";import {removeWithRetries} from "@oh-my-pi/pi-utils";',
+					`import {loadLegacyPiModule} from ${JSON.stringify(path.join(host, "src/extensibility/plugins/legacy-pi-compat.ts"))};`,
+					`const row=${JSON.stringify(row)};const work=${JSON.stringify(work)};const host=${JSON.stringify(host)};`,
+					HOST_SCENARIO,
+				].join("\n"),
+			);
+			const child = Bun.spawn([process.execPath, runner], {
+				cwd: stage,
+				env: {
+					...process.env,
+					HOME: path.join(work, "home"),
+					TMPDIR: work,
+					PI_CODING_AGENT_DIR: path.join(work, "agent"),
+					BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(work, "cache"),
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, exit] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect(exit, `${title}: child runtime assertions\n${stderr}`).toBe(0);
+			const result = record(JSON.parse(stdout));
+			expect(result.id).toBe(row.id);
+			expect(result.asserted).toBe(
+				row.id === "HB-c"
+					? "native/own overlap counts and identities"
+					: row.id === "HB-a"
+						? "native identity at every non-own reach"
+						: row.id === "HB-b"
+							? "one contextual record at every own reach"
+							: "ordinary classification and edited reload",
+			);
+		}, 120_000);
+	}
+});
+
+const HOST_SCENARIO = String.raw`
+const native=createRequire(import.meta.url);
+const P=fs.realpathSync(native.resolve("@oh-my-pi/pi-coding-agent/context-fixture"));
+const actualRoot=fs.realpathSync(path.dirname(path.dirname(P)));
+assert.equal(actualRoot,fs.realpathSync(host));
+const log=()=>globalThis[Symbol.for("HB.events")]??[];
+const write=async(name,body)=>{const target=path.join(work,name);await Bun.write(target,body);return target};
+const packageJson=(name,extra={})=>JSON.stringify({name,type:"module",version:"1.0.0",...extra});
+await write("package.json",packageJson("host-boundary-extension"));
+const load=p=>loadLegacyPiModule(p,row.mode==="memo"?{reload:false}:{});
+const importer=(name,from)=>"import * as "+name+" from "+JSON.stringify(from)+";";
+const fileURL=url.pathToFileURL(P).href;
+const relative=from=>{const p=path.relative(path.dirname(from),P);return p.startsWith(".")?p:"./"+p};
+let asserted;
+if(row.id==="HB-a"){
+  const entry=path.join(work,"e.ts");
+  const importerPath=row.importer==="dependency"?path.join(work,"node_modules/dep/index.ts"):entry;
+  await write("helper.ts",'import {createRequire} from "node:module";export const r=createRequire(import.meta.url);');
+  let code;
+  if(row.reach==="borrowed")code='import {r} from '+JSON.stringify(row.importer==="dependency"?"../../helper.ts":"./helper.ts")+';export const p=r('+JSON.stringify(P)+');';
+  else if(row.reach==="require")code='export const p=require('+JSON.stringify(P)+');';
+  else code=importer("p",row.reach==="file"?fileURL:row.reach==="relative"?relative(importerPath):row.reach==="imports"?"#fixture":P)+"export {p};";
+  if(row.importer==="dependency"){
+    await write("node_modules/dep/package.json",packageJson("dep",{exports:"./index.ts",imports:{"#fixture":"./via.ts"}}));
+    await write("node_modules/dep/via.ts","export * from "+JSON.stringify(P)+";");
+    await write("node_modules/dep/index.ts",code);code='export {p} from "dep";';
+  }
+  const before=log().length;
+  const mod=await load(await write("e.ts",code));
+  const hostRecord=native(P);
+  assert.equal(mod.p.obj,hostRecord.obj);
+  assert.equal((await import(P)).obj,hostRecord.obj);
+  assert.equal(log().filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,0);
+  assert.equal(log().length-before,1);
+  assert.equal(native.cache[P].exports.obj,hostRecord.obj);
+  asserted="native identity at every non-own reach";
+}else if(row.id==="HB-b"){
+  const ownDir=await fs.promises.mkdtemp(path.join(actualRoot,"context-own-"));
+  try{
+    const entry=path.join(ownDir,"e.ts");
+    await Bun.write(path.join(ownDir,"helper.ts"),'import {createRequire} from "module";export const r=createRequire(import.meta.url);');
+    const qualifying=importer("p",row.qualifier==="imports"?"#fixture":relative(entry));
+    const other=importer("absolute",P)+importer("file",fileURL)+importer("bare","@oh-my-pi/pi-coding-agent/context-fixture")+'import {r} from "./helper.ts";const borrowed=r('+JSON.stringify(P)+');';
+    await Bun.write(entry,(row.order==="qualifying-first"?qualifying+other:other+qualifying)+"export {p};export const reaches={absolute,file,bare,borrowed};");
+    const mod=await load(entry);
+    for(const value of Object.values(mod.reaches))assert.equal(value.obj,mod.p.obj);
+    const nativeP=native(P);assert.notEqual(nativeP.obj,mod.p.obj);
+    assert.equal(native.cache[P].exports.obj,nativeP.obj);
+    assert.equal(log().filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,1);
+    assert.equal(log().filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).length,1);
+    asserted="one contextual record at every own reach";
+  }finally{await removeWithRetries(ownDir)}
+}else if(row.id==="HB-c"){
+  const ownDir=await fs.promises.mkdtemp(path.join(actualRoot,"context-overlap-"));
+  const entered=Promise.withResolvers();const release=Promise.withResolvers();globalThis[Symbol.for("HB.gate")]={entered,release};
+  let aPromise;
+  try{
+    const a=path.join(ownDir,"a.ts");
+    await Bun.write(a,importer("p",relative(a))+'export {p};globalThis[Symbol.for("HB.gate")].p=p;globalThis[Symbol.for("HB.gate")].entered.resolve();await globalThis[Symbol.for("HB.gate")].release.promise;');
+    const x=await write("x.ts",importer("p",P)+"export {p};");
+    const beforeNative=row.nativeFirst?native(P):undefined;
+    let xm;
+    if(row.order==="XA")xm=await load(x);
+    aPromise=load(a);await Promise.race([entered.promise,aPromise]);
+    if(!xm)xm=await load(x);
+    const ap=globalThis[Symbol.for("HB.gate")].p;
+    const hp=native(P);
+    assert.equal(xm.p.obj,hp.obj);assert.notEqual(ap.obj,hp.obj);
+    if(beforeNative)assert.equal(hp,beforeNative);
+    assert.equal((await import(P)).obj,hp.obj);assert.equal(native.cache[P].exports.obj,hp.obj);
+    assert.equal(log().filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,1);
+    assert.equal(log().filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).length,1);
+    release.resolve();const am=await aPromise;assert.equal(am.p.obj,ap.obj);
+    assert.equal(native(P),hp);assert.equal(xm.p.obj,hp.obj);
+    assert.equal(log().length,2);
+    asserted="native/own overlap counts and identities";
+  }finally{release.resolve();if(aPromise)await aPromise;await removeWithRetries(ownDir)}
+}else{
+  const nested=row.population==="nested";
+  const packageRoot=nested?await fs.promises.mkdtemp(path.join(actualRoot,"nested-context-")):path.join(work,"node_modules/vendored");
+  const p=path.join(packageRoot,"p.ts");
+  const child=path.join(packageRoot,"child.ts");
+  await Bun.write(path.join(packageRoot,"package.json"),packageJson("@oh-my-pi/pi-coding-agent",{exports:"./p.ts"}));
+  const body=v=>'((globalThis[Symbol.for("HB.ordinary")]??=[])).push({key:import.meta.url,version:'+v+'});import * as child from "./child.ts";export {child};export const obj={};export const version='+v+';';
+  const childBody=v=>'((globalThis[Symbol.for("HB.child")]??=[])).push({key:import.meta.url,version:'+v+'});export const obj={};export const version='+v+';';
+  await Bun.write(p,body(1));await Bun.write(child,childBody(1));
+  const own=row.population==="relative"||row.population==="imports"||row.population==="example";
+  const entry=row.population==="example"?path.join(actualRoot,"examples/context-"+path.basename(work)+".ts"):path.join(work,"ordinary.ts");
+  try{
+    if(row.population==="imports"){await fs.promises.symlink(packageRoot,path.join(work,"vendor"),"dir");await write("package.json",packageJson("extension",{imports:{"#ordinary":"./vendor/p.ts"}}))}
+    const target=row.population==="package"?"vendored":row.population==="imports"?"#ordinary":own?(()=>{const r=path.relative(path.dirname(entry),p);return r.startsWith(".")?r:"./"+r})():row.population==="unrelated"&&row.reach==="file"?url.pathToFileURL(p).href:p;
+    await Bun.write(entry,importer("p",target)+"export {p};");
+    const one=await load(entry);assert.equal(one.p.version,1);assert.equal(one.p.child.version,1);
+    const plain=native(p);if(own)assert.equal(plain.obj,one.p.obj);else assert.notEqual(plain.obj,one.p.obj);
+    if(!own)assert.equal(native(p),plain);
+    await Bun.write(p,body(2));await Bun.write(child,childBody(2));
+    const two=await loadLegacyPiModule(entry);
+    assert.equal(two.p.version,2);assert.equal(two.p.child.version,2);assert.notEqual(two.p.obj,one.p.obj);
+    const evaluations=globalThis[Symbol.for("HB.ordinary")];
+    assert.equal(evaluations.filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,2);
+    assert.equal(globalThis[Symbol.for("HB.child")].filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,2);
+    assert.equal(globalThis[Symbol.for("HB.child")].filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).length,own?0:1);
+    asserted="ordinary classification and edited reload";
+  }finally{if(row.population==="example")await fs.promises.rm(entry,{force:true});if(nested)await removeWithRetries(packageRoot)}
+}
+process.stdout.write(JSON.stringify({id:row.id,asserted,events:log()}));
+`;
+
+async function crossKindPublication(id: string): Promise<void> {
+	const root = await writePackage({
+		"package.json": pkg(id),
+		"b.ts": source(id, "B"),
+		"a.ts": 'import * as b from "./b.ts";import helper from "./helper.cjs";export {b};export const lazy=helper.lazy;',
+		"helper.cjs": 'module.exports={lazy:()=>require("dual/shared.js")};',
+		"node_modules/dual/package.json": JSON.stringify({ name: "dual", version: "1.0.0", module: "./esm.js" }),
+		"node_modules/dual/esm.js": 'import * as shared from "./shared.js";export {shared};',
+		"node_modules/dual/shared.js": `${event(id, "shared", "cjs")}if(typeof arguments==="object"){const r=arguments[1],filename=arguments[3];const pending=import("node:module");Reflect.set(arguments[2],"exports",{read:()=>r(["../../b","ts"].join(".")),factory:async()=>(await pending).createRequire(filename)(["../../b","ts"].join("."))});}`,
+		"x.ts": 'import {shared} from "dual";export {shared};',
+		"t.ts": heldCode(id, "T", 'import * as b from "./b.ts";export {b};', "b"),
+	});
+	const a = await load(path.join(root, "a.ts"), "memo");
+	const t = await held(id, "T", path.join(root, "t.ts"));
+	try {
+		const x = await load(path.join(root, "x.ts"), "memo");
+		expect(Object.hasOwn(record(x.shared), "default")).toBe(false);
+		const f = record(call(a, "lazy"));
+		expect(record(call(f, "read")).obj).toBe(record(a.b).obj);
+		expect(record(await call(f, "factory")).obj).toBe(record(a.b).obj);
+		expect(record(call(f, "read")).obj).not.toBe(record(t.pending.b).obj);
+		expect(events(id, "shared")).toHaveLength(2);
+	} finally {
+		t.release();
+		await t.settled;
+	}
+}
+
+describe("v18 native parity", () => {
+	for (const form of ["static", "dynamic", "runtime"] as const) {
+		it(`inventories native asset interpretations NP2.mixed/${form} one file has separate code and text records through edits`, async () => {
+			const id = `NP2.mixed.${form}`;
+			const run = async (native: boolean) => {
+				const key = `${id}.${native}`;
+				const original = `${source(key, "code")}export const marker="original";\n`;
+				const root = await writePackage({
+					"package.json": pkg(key),
+					"asset.js": original,
+					"e.ts": `import * as code from "./asset.js";${assetImporter("text", form, 1)}export {code};export const requireCode=()=>require("./asset.js");`,
+				});
+				const mod = record(await (native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"))));
+				expect((await assetValue(mod, "text", form)).value).toBe(original);
+				expect(record(call(mod, "requireCode")).obj).toBe(record(mod.code).obj);
+				expect(events(key, "code")).toHaveLength(1);
+				const edited = `${event(key, "code", "es", "v2")}export const obj={};export const version="v2";\n`;
+				await editFile(path.join(root, "asset.js"), edited);
+				const next = native
+					? record(await nativeImport(`${path.join(root, "asset.js")}?native-mixed=v2`))
+					: await load(path.join(root, "e.ts"));
+				if (native) expect(next.version).toBe("v2");
+				else {
+					expect((await assetValue(next, "text", form)).value).toBe(edited);
+					expect(record(next.code).version).toBe("v2");
+					expect(Object.hasOwn(record(next.code), "default")).toBe(false);
+				}
+				expect(events(key, "code").map(e => e.version)).toEqual(["v1", "v2"]);
+				return {
+					oldShape: Object.keys(record(mod.code)).sort(),
+					version: native ? next.version : record(next.code).version,
+				};
+			};
+			expect(await run(false)).toEqual(await run(true));
+		});
+	}
+	it("NP5.entry concurrent callers await one native-equivalent entry TLA evaluation", async () => {
+		for (const native of [true, false]) {
+			const id = `NP5.entry.${native}`;
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"e.ts":
+					heldCode(id, "E", `${event(id, "entry", "es", "v1", "start")}export const obj={};`, "obj") +
+					event(id, "entry", "es"),
+			});
+			const g = gate(id, "E");
+			const run = () => (native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"), "memo"));
+			const first = run();
+			let second: Promise<unknown> | undefined;
+			try {
+				await Promise.race([g.entered.promise, first]);
+				second = run();
+				expect(events(id, "entry", "start")).toHaveLength(1);
+				g.release.resolve();
+				const [a, b] = await Promise.all([first, second]);
+				expect(a).toBe(b);
+				expect(events(id, "entry")).toHaveLength(1);
+			} finally {
+				g.release.resolve();
+				await Promise.allSettled([first, ...(second ? [second] : [])]);
+			}
+		}
+	});
+});
+
+async function unknownKindCache(): Promise<void> {
+	const id = "H6.E5";
+	const ownEntry =
+		'import {shared as fromDual} from "dual";import * as p from "./node_modules/dual/shared.js";export {p,fromDual};';
+	const root = await writePackage({
+		"package.json": pkg(id, { type: undefined }),
+		"node_modules/dual/package.json": JSON.stringify({ name: "dual", version: "1.0.0", module: "./esm.js" }),
+		"node_modules/dual/esm.js": 'import * as shared from "./shared.js";export {shared};',
+		"node_modules/dual/shared.js": `${event(id, "P", "cjs")}if(typeof arguments==="object")Reflect.set(arguments[2],"exports",{obj:{},version:"v1"});`,
+		"helper.cjs": 'module.exports=require("dual/shared.js");',
+		"c.ts": 'import p from "./helper.cjs";export {p};',
+		"own.ts": ownEntry,
+		"t.ts": heldCode(id, "T", ownEntry, "p,fromDual"),
+	});
+	const c = await load(path.join(root, "c.ts"), "memo");
+	const target = path.join(root, "node_modules/dual/shared.js");
+	const plain = hostRequire(target);
+	const original = hostRequire.cache[target];
+	const es = await load(path.join(root, "own.ts"), "memo");
+	expect(es.p).toBe(es.fromDual);
+	expect(es.p).not.toBe(c.p);
+	expect(hostRequire(target)).toBe(plain);
+	expect(hostRequire.cache[target]).toBe(original);
+	const t = await held(id, "T", path.join(root, "t.ts"));
+	try {
+		expect(t.pending.p).toBe(t.pending.fromDual);
+		expect(t.pending.p).not.toBe(es.p);
+		expect(hostRequire(target)).toBe(t.pending.p);
+		expect(record(plain).version).toBe("v1");
+	} finally {
+		t.release();
+		await t.settled;
+	}
+	expect(hostRequire(target)).toBe(plain);
+	expect(hostRequire.cache[target]).toBe(original);
+	expect(events(id, "P")).toHaveLength(3);
+}
