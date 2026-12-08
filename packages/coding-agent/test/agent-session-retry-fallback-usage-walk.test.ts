@@ -246,6 +246,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 					openrouter: {
 						api: OPENROUTER_OPUS.api,
 						baseUrl: OPENROUTER_OPUS.baseUrl,
+						apiKey: `${OPENROUTER_OPUS.provider}-test-key`,
 						models: [OPENROUTER_OPUS_FAST, OPENROUTER_OPUS_BATCH].map(model => ({
 							id: model.id,
 							contextWindow: model.contextWindow,
@@ -2422,6 +2423,28 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
+		for (const route of [OPENROUTER_OPUS_FAST, OPENROUTER_OPUS_BATCH]) {
+			it(`can request ${route.id} through the fallback walk before its product refuses`, async () => {
+				authStorage.keys.setRuntime(route.provider, `${route.provider}-test-key`);
+				stubUsageReads({});
+				const requestedModels: string[] = [];
+				const run = startSession(
+					createWalkAgent(OPUS, requestedModels, model => providerErrorStream(model, SERVER_ERROR, 500)),
+					walkSettings(OPUS, {
+						"retry.maxRetries": 1,
+						"retry.fallbackChains": chainOf(route, NEXT_FALLBACK),
+					}),
+				);
+
+				await runTurn(run.session, "Recover from the server error");
+
+				expect(requestedModels).toEqual([formatModelString(OPUS), formatModelString(route)]);
+				expect(run.fallbacks).toEqual([formatModelString(route)]);
+				expect(modelOf(run.session)).toBe(formatModelString(route));
+				expect(lastAssistant(run.session).stopReason).toBe("stop");
+			});
+		}
+
 		it("passes over the routes of a model that refused in the turn, to the model after it", async () => {
 			// OpenRouter's fast and batch routes of Claude Opus 4.8 serve the model
 			// that refused. Both have a key, so only the refusal can pass them over.
@@ -2430,6 +2453,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(modelRegistry.hasConfiguredAuth(OPENROUTER_OPUS_BATCH)).toBe(true);
 			for (const model of [OPENROUTER_OPUS_FAST, OPENROUTER_OPUS_BATCH]) {
 				expect(resolveModelOverride([formatModelString(model)], modelRegistry).model?.id).toBe(model.id);
+				expect(await modelRegistry.getApiKey(model)).toBe(`${model.provider}-test-key`);
 			}
 			stubUsageReads({});
 			const requestedModels: string[] = [];
