@@ -301,6 +301,7 @@ function coreCarryCustomTypes(): ReadonlySet<string> {
 		"provider-fallbacks",
 		"provider-image-drop",
 		"session-transfer",
+		"session-stop-continuation",
 		"model-cooldown",
 		"model_mention",
 		CONTEXT_NOTES_ENTRY_TYPE,

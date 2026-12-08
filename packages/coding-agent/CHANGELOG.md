@@ -101,6 +101,7 @@
 - A compaction's resume record now holds each completed reply as the session file stores it, so a resume from the record reads the same memory transcript as a full read of the session.
 - Partial resumes no longer decompress and validate every unchanged reducer state again for each reader.
 - Message-deduplication state no longer crowds entry ids out of compaction resume records in long sessions.
+- Hidden session-stop continuations no longer crowd entry ids out of compaction resume records in long sessions.
 - A resumed session no longer reads its older history before the first model request when a prompt has the same millisecond and attribution as an older message.
 - The normal history-read path of a resumed session fetches only the stored prefix before its compaction cut on file and SQL storage; Redis reads at most three extra bytes for UTF-8 alignment.
 - A session resumed from its newest compaction that has to move to a new session id (another process or manager holds it, its lease was taken over, or a write conflict ends in a move) reads its older history first, so the new session holds every entry; when that history can no longer be read, flush and close report it and the session keeps its id, file and entries instead of moving.
