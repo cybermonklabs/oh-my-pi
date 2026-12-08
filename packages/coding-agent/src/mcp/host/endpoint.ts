@@ -16,6 +16,12 @@
  * lists, `resources/read`) and the host's own subscription; once any other
  * request or a forwarded resource subscription reached it, it carries session
  * state and stays up until the unit stops. A restarted upstream starts clean.
+ *
+ * The unit's spec, credentials included, never changes. When a handshake-era
+ * server refuses to resume the stream of a request it accepted, the host asks
+ * the session of that request ({@link MCP_CREDENTIALS_METHOD}; for a shared
+ * fetch, one whose request still waits) and sends what it answers on the
+ * resume GETs of that stream alone.
  */
 import { isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ChildSpawn, ManagedChild, ManagedChildState, ModuleTunnel, ModuleUnit } from "../../daemon/module";
@@ -36,6 +42,7 @@ import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_CREDENTIALS_METHOD,
 	MCP_NO_STORE,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
@@ -49,7 +56,15 @@ import {
 	mcpPublicIdentity,
 	OmpMeta,
 } from "./contract";
-import type { McpPeer, McpPeerDeps, McpPeerState, McpPeerSubscription, McpRoot, McpUpstreams } from "./peer";
+import type {
+	McpPeer,
+	McpPeerDeps,
+	McpPeerRequestOptions,
+	McpPeerState,
+	McpPeerSubscription,
+	McpRoot,
+	McpUpstreams,
+} from "./peer";
 import { cacheParamsKey, isFresh, MCP_ERA_RECHECK_MS, type McpCacheEntry, type McpStore } from "./store";
 
 type RequestId = string | number;
@@ -161,6 +176,15 @@ interface PeerRecord {
 	exit?: McpUpstreamExit;
 }
 
+/** One request of an attached link that the host is serving. */
+interface Requester {
+	link: Link;
+	/** The link's own id of the request. */
+	id: RequestId;
+	/** Aborts when the request is cancelled or its link detaches. */
+	signal: AbortSignal;
+}
+
 /** One upstream fetch shared by every link that asked for the same cacheable result. */
 interface Flight {
 	/** Its entry in the in-flight lookup. */
@@ -173,6 +197,8 @@ interface Flight {
 	promise: Promise<Record<string, unknown>>;
 	controller: AbortController;
 	waiters: number;
+	/** The link requests among the waiters, in the order they joined. */
+	requesters: Set<Requester>;
 	progress: Set<(progress: Record<string, unknown>) => void>;
 }
 
@@ -191,6 +217,9 @@ class Link {
 	readonly listens = new Map<RequestId, Listen>();
 	roots: McpRoot[] = [];
 	closed = false;
+	/** The host's own requests to the session that wait for its answer, by their id. */
+	readonly asks = new Map<number, (answer: Record<string, unknown>) => void>();
+	lastAsk = 0;
 	#queue: string[] = [];
 	#blocked = false;
 
@@ -260,6 +289,16 @@ async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promis
 	} finally {
 		signal.removeEventListener("abort", onAbort);
 	}
+}
+
+/** The request headers a session's answer to {@link MCP_CREDENTIALS_METHOD} carries; undefined for none. */
+function answeredHeaders(answer: Record<string, unknown>): Record<string, string> | undefined {
+	const headers = isRecord(answer.result) ? answer.result.headers : undefined;
+	if (!isRecord(headers)) return undefined;
+	for (const name in headers) {
+		if (typeof headers[name] !== "string") return undefined;
+	}
+	return headers as Record<string, string>;
 }
 
 function parseRoots(value: unknown): McpRoot[] {
@@ -649,8 +688,13 @@ export class McpEndpoint implements ModuleUnit {
 			logger.debug("MCP link sent a malformed line", { server: this.#name, error: String(error) });
 			return;
 		}
-		if (!isRecord(message) || typeof message.method !== "string") return;
+		if (!isRecord(message)) return;
 		const { id, method } = message;
+		if (typeof method !== "string") {
+			// The session's answer to one of the host's own requests.
+			if (typeof id === "number") link.asks.get(id)?.(message);
+			return;
+		}
 		const params = isRecord(message.params) ? message.params : undefined;
 		if (typeof id === "string" || typeof id === "number") {
 			void this.#serve(link, id, method, params);
@@ -729,7 +773,8 @@ export class McpEndpoint implements ModuleUnit {
 				: undefined;
 		let response: unknown;
 		try {
-			const result = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
+			const requester: Requester = { link, id, signal: controller.signal };
+			const result = await this.#answer(requester, method, forwarded, meta[OmpMeta.cache], onProgress);
 			response = { jsonrpc: "2.0", id, result };
 		} catch (error) {
 			response = errorResponse(id, this.#encode(error));
@@ -741,13 +786,13 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	async #answer(
-		link: Link,
+		requester: Requester,
 		method: string,
 		params: Record<string, unknown>,
 		hint: unknown,
-		signal: AbortSignal,
 		onProgress: ((progress: Record<string, unknown>) => void) | undefined,
 	): Promise<Record<string, unknown>> {
+		const signal = requester.signal;
 		// The store is bypassed for results that are not cacheable, for MRTR retries, and on request.
 		if (
 			!isCacheableMethod(method) ||
@@ -755,9 +800,13 @@ export class McpEndpoint implements ModuleUnit {
 			params.requestState !== undefined ||
 			hint === MCP_NO_STORE
 		) {
-			this.#served = link;
+			this.#served = requester.link;
 			try {
-				return await this.#call(method, params, { signal, onProgress });
+				return await this.#call(method, params, {
+					signal,
+					onProgress,
+					resumeCredentials: bound => this.#askCredentials(requester, bound),
+				});
 			} catch (error) {
 				this.#noteUnknownTool(method, error);
 				throw error;
@@ -775,8 +824,8 @@ export class McpEndpoint implements ModuleUnit {
 			const stored = isRecord(entry.result._meta) ? entry.result._meta : undefined;
 			return { ...entry.result, _meta: { ...stored, [OmpMeta.stale]: true } };
 		}
-		this.#served = link;
-		return await this.#join(this.#flight(method, params, key, !mayAskUser(params)), signal, onProgress);
+		this.#served = requester.link;
+		return await this.#join(this.#flight(method, params, key, !mayAskUser(params)), signal, onProgress, requester);
 	}
 
 	/** A `tools/call` rejected as invalid while a tools list is stored suggests the list is out of date. */
@@ -796,7 +845,7 @@ export class McpEndpoint implements ModuleUnit {
 	async #call(
 		method: string,
 		params: Record<string, unknown>,
-		options: { signal: AbortSignal; onProgress?: (progress: Record<string, unknown>) => void },
+		options: McpPeerRequestOptions & { signal: AbortSignal },
 	): Promise<Record<string, unknown>> {
 		this.#inflight++;
 		this.#armIdle();
@@ -811,6 +860,54 @@ export class McpEndpoint implements ModuleUnit {
 		} finally {
 			this.#inflight--;
 			this.#armIdle();
+		}
+	}
+
+	/**
+	 * Ask the session of `requester` for request headers with fresh credentials
+	 * to resume its request ({@link MCP_CREDENTIALS_METHOD}). Undefined when it
+	 * has none, or when the wait ends first: the request ends, its link
+	 * detaches or `signal` aborts.
+	 */
+	async #askCredentials(requester: Requester, signal: AbortSignal): Promise<Record<string, string> | undefined> {
+		const { link } = requester;
+		if (link.closed || requester.signal.aborted || signal.aborted) return undefined;
+		const id = ++link.lastAsk;
+		const answered = Promise.withResolvers<Record<string, string> | undefined>();
+		const leave = (): void => answered.resolve(undefined);
+		link.asks.set(id, answer => answered.resolve(answeredHeaders(answer)));
+		requester.signal.addEventListener("abort", leave, { once: true });
+		signal.addEventListener("abort", leave, { once: true });
+		try {
+			link.send({ jsonrpc: "2.0", id, method: MCP_CREDENTIALS_METHOD, params: { requestId: requester.id } });
+			return await answered.promise;
+		} finally {
+			link.asks.delete(id);
+			requester.signal.removeEventListener("abort", leave);
+			signal.removeEventListener("abort", leave);
+		}
+	}
+
+	/**
+	 * Fresh credentials to resume a shared fetch, from the session of a request
+	 * that still waits for it: the earliest to join, then the next whenever the
+	 * one asked leaves before answering. The first answer decides.
+	 */
+	async #flightCredentials(
+		requesters: ReadonlySet<Requester>,
+		signal: AbortSignal,
+	): Promise<Record<string, string> | undefined> {
+		for (;;) {
+			let next: Requester | undefined;
+			for (const requester of requesters) {
+				if (!requester.signal.aborted) {
+					next = requester;
+					break;
+				}
+			}
+			if (!next || signal.aborted) return undefined;
+			const headers = await this.#askCredentials(next, signal);
+			if (headers || !next.signal.aborted) return headers;
 		}
 	}
 
@@ -912,11 +1009,21 @@ export class McpEndpoint implements ModuleUnit {
 		const existing = this.#flights.get(id);
 		if (existing) return existing;
 		const controller = new AbortController();
+		const requesters = new Set<Requester>();
 		const progress = new Set<(progress: Record<string, unknown>) => void>();
 		const promise = this.#call(method, params, {
 			signal: controller.signal,
 			onProgress: update => {
 				for (const sink of progress) sink(update);
+			},
+			resumeCredentials: async bound => {
+				const headers = await this.#flightCredentials(requesters, bound);
+				if (headers) {
+					// The continuation used another identity: do not cache it here or take new waiters.
+					flight.superseded = true;
+					if (this.#flights.get(id) === flight) this.#flights.delete(id);
+				}
+				return headers;
 			},
 		})
 			.then(result => {
@@ -928,26 +1035,40 @@ export class McpEndpoint implements ModuleUnit {
 			});
 		// Waiters observe the outcome through `#join`; a flight abandoned by all of them rejects unobserved.
 		promise.catch(() => {});
-		const flight: Flight = { id, method, key, superseded: false, promise, controller, waiters: 0, progress };
+		const flight: Flight = {
+			id,
+			method,
+			key,
+			superseded: false,
+			promise,
+			controller,
+			waiters: 0,
+			requesters,
+			progress,
+		};
 		this.#flights.set(id, flight);
 		return flight;
 	}
 
 	/**
-	 * Wait for `flight` on behalf of one requester. When its last requester
-	 * leaves, the flight is aborted and leaves the lookup, so a later request
-	 * fetches anew instead of joining one that is about to fail.
+	 * Wait for `flight` on behalf of one waiter: `requester`, a link's request,
+	 * or work of the host's own. When its last waiter leaves, the flight is
+	 * aborted and leaves the lookup, so a later request fetches anew instead
+	 * of joining one that is about to fail.
 	 */
 	async #join(
 		flight: Flight,
 		signal: AbortSignal,
 		onProgress?: (progress: Record<string, unknown>) => void,
+		requester?: Requester,
 	): Promise<Record<string, unknown>> {
 		flight.waiters++;
 		if (onProgress) flight.progress.add(onProgress);
+		if (requester) flight.requesters.add(requester);
 		try {
 			return await untilAborted(flight.promise, signal);
 		} finally {
+			if (requester) flight.requesters.delete(requester);
 			if (onProgress) flight.progress.delete(onProgress);
 			if (--flight.waiters === 0) {
 				if (this.#flights.get(flight.id) === flight) this.#flights.delete(flight.id);

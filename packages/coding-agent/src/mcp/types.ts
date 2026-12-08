@@ -310,6 +310,15 @@ export interface MCPRequestOptions {
 	onRequestId?: (id: string | number) => void;
 	/** Client capabilities declared in this request's `_meta`; {@link MCP_CLIENT_CAPABILITIES} when absent. */
 	capabilities?: MCPClientCapabilities;
+	/**
+	 * For the MCP host's handshake-era HTTP upstream, which alone resumes a
+	 * response stream; every other transport ignores it. Resolves with request
+	 * headers that carry fresh credentials of the session the request is for,
+	 * or undefined for none. Asked at most once, when the server refuses with
+	 * 401 or 403 to resume the stream it accepted the request on, and sent on
+	 * that stream's resume GETs only, never on the request itself.
+	 */
+	resumeCredentials?: (signal: AbortSignal) => Promise<Record<string, string> | undefined>;
 }
 
 /**

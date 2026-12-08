@@ -28,8 +28,12 @@ import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
-/** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+/**
+ * `mcp` module protocol version advertised in the daemon's caps. A session
+ * uses a daemon only when its version is the same, so both ends of a tunnel
+ * know the same `omp/*` methods. 2 added {@link MCP_CREDENTIALS_METHOD}.
+ */
+export const MCP_MODULE_VERSION = 2;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -227,6 +231,16 @@ export const MCP_RESTART_METHOD = "omp/restart";
  * answers itself.
  */
 export const MCP_ROOTS_METHOD = "omp/roots";
+
+/**
+ * Host → session request `{ requestId }`: the server accepted the session's
+ * request `requestId`, then refused, with 401 or 403, to resume the response
+ * stream it is answering on. The session answers `{ headers }`, its refreshed
+ * request headers, or `{}` for none. The host sends them only on the GETs that
+ * resume that stream, never the request itself; the session moves its later
+ * requests to them.
+ */
+export const MCP_CREDENTIALS_METHOD = "omp/credentials";
 
 /** How an upstream went away. */
 export interface McpUpstreamExit {
