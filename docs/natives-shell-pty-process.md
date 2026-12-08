@@ -54,7 +54,7 @@ Rust starts a `omp_shell::session::Session` (the bash engine driven by a task on
 - skip-list for shell-sensitive vars (`PS1`, `PWD`, `SHLVL`, bash function exports, etc.),
 - a non-exported `env="$env"` fallback so PowerShell-style `$env:NAME` survives parameter expansion unless the user shadows `env`.
 
-`timeout` and `nohup` classify their operand using borrowed name bytes and the session's tool configuration, without constructing an owned `PATH`/working-directory lookup. Utilities that resolve executable paths (`env`, `xargs`, `find -exec`) retain their owned lookup state. For diagnostics, `nohup` borrows its command name from the retained original arguments only after an exec failure. It skips exactly one leading `--`: `nohup -- --help` attempts to run `--help`. Invalid filename and argument bytes remain unchanged.
+`timeout` and `nohup` classify their operand using borrowed name bytes and the session's tool configuration, without constructing an owned `PATH`/working-directory lookup. Utilities that resolve executable paths, such as `env`, `xargs`, and `find -exec`, retain their owned lookup state. For diagnostics, `nohup` borrows its command name from the retained original arguments only after an exec failure. It skips exactly one leading `--`: `nohup -- --help` attempts to run `--help`. Invalid filename and argument bytes remain unchanged.
 
 An empty command operand does not name the working directory. `exec` skips its missing-command directory check for that operand, so `timeout 5 ""` and `nohup ""` report not found (127). Both wrappers still report actual directory operands as permission denied (126).
 
