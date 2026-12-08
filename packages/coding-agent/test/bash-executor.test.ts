@@ -585,54 +585,62 @@ describe("executeBash", () => {
 	});
 
 	it.skipIf(process.platform !== "linux")(
-		"keeps real native output progressing beyond deadline plus five seconds",
+		"keeps a real native bridge tail after the JavaScript watchdog's former total cap",
 		async () => {
 			const sessionKey = crypto.randomUUID();
-			const payload = "drain-output\n".repeat(32 * 1024);
-			const input = path.join(tempDir, "drain-input");
-			const written = path.join(tempDir, "drain-written");
-			fs.writeFileSync(input, payload);
+			const release = path.join(tempDir, "bridge-release");
 			const timeout = 1_000;
-			const deadline = new piNatives.ShellDeadline(timeout);
-			// Start the deadline only once the producer has written everything.
-			// This is a drain regression, not a race against command startup.
-			deadline.pause();
+			const formerCap = timeout + 5_000;
+			const realSetTimeout = globalThis.setTimeout;
+			let watchdog: (() => void) | undefined;
+			let watchdogChecked = false;
+			// Run the actual watchdog after the first native callback returns,
+			// before another N-API callback can race it. Time itself stays real.
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+				handler: () => void,
+				ms?: number,
+				...rest: unknown[]
+			) => {
+				if (ms === formerCap && watchdog === undefined) {
+					watchdog = handler;
+					return realSetTimeout(() => {}, ms);
+				}
+				return realSetTimeout(handler, ms, ...rest);
+			}) as typeof globalThis.setTimeout);
 			const controller = new AbortController();
 			const chunks: string[] = [];
+			let firstDeliveredAt: number | undefined;
 			let lastConsumedAt = 0;
-			let drainStartedAt: number | undefined;
-			let writerReady = false;
 			try {
-				const result = await run(`cat ${shellQuote(input)}; printf ready > ${shellQuote(written)}; exit 17`, {
+				const result = await run(`printf 'first\\n'; ${awaitRelease(release)}; printf 'last\\n'; exit 17`, {
 					timeout,
-					deadline,
 					sessionKey,
 					signal: controller.signal,
 					minimize: false,
 					chunkThrottleMs: 0,
 					onChunk: chunk => {
-						if (drainStartedAt === undefined) {
-							// Hold the first real N-API callback while the bounded
-							// payload queues. No mock forwards or manufactures chunks.
-							const until = performance.now() + 5_000;
-							while (!fs.existsSync(written) && performance.now() < until) Bun.sleepSync(1);
-							writerReady = fs.existsSync(written);
-							if (!writerReady) {
-								controller.abort();
-								return;
-							}
-							drainStartedAt = performance.now();
-							deadline.resume();
-						}
+						const first = firstDeliveredAt === undefined;
+						firstDeliveredAt ??= performance.now();
 						chunks.push(chunk);
-						lastConsumedAt = performance.now() - drainStartedAt;
-						// Actual synchronous consumer work backpressures call_async.
-						Bun.sleepSync(2_500);
+						lastConsumedAt = performance.now() - firstDeliveredAt;
+						if (!first) return;
+						// Release the producer; never wait for it in this callback.
+						// All 11 output bytes fit the 64-slot bridge even with
+						// one-byte reads. This tests the bridge/JS backstop, not
+						// the core reader's separately tested DRAIN_STALL.
+						fs.writeFileSync(release, "");
+						Bun.sleepSync(formerCap + 250);
+						queueMicrotask(() => {
+							if (watchdog) {
+								watchdogChecked = true;
+								watchdog();
+							}
+						});
 					},
 				});
-				expect(writerReady).toBe(true);
-				expect(lastConsumedAt).toBeGreaterThan(timeout + 5_000);
-				expect(chunks.join("")).toBe(payload);
+				expect(watchdogChecked).toBe(true);
+				expect(lastConsumedAt).toBeGreaterThan(formerCap);
+				expect(chunks.join("")).toBe("first\nlast\n");
 				expect(result).toMatchObject({ exitCode: 17, cancelled: false, exited: true });
 				expect(result.timedOut).not.toBe(true);
 				expect(result.outputIncomplete).not.toBe(true);
