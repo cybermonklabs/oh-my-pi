@@ -112,6 +112,7 @@ import {
 	logger,
 	postmortem,
 	prompt,
+	Serial,
 	Snowflake,
 	stringProperty,
 	toError,
@@ -874,6 +875,48 @@ interface LoopEnd {
 	paused: boolean;
 }
 
+export type StopRoute =
+	| "normal"
+	| "no-assistant-message"
+	| "skip-post-turn-maintenance"
+	| "skip-superseded-speculative-maintenance"
+	| "successful-yield"
+	| "active-goal-compaction-blocked"
+	| "aborted"
+	| "trailing-tool-call"
+	| "compaction-blocked"
+	| "maintenance-failed";
+
+export type StopContinuation = "allowed" | "refused";
+
+const STOP_CONTINUATION: Record<StopRoute, StopContinuation> = {
+	normal: "allowed",
+	"no-assistant-message": "refused",
+	"skip-post-turn-maintenance": "refused",
+	"skip-superseded-speculative-maintenance": "refused",
+	"successful-yield": "refused",
+	"active-goal-compaction-blocked": "refused",
+	aborted: "refused",
+	"trailing-tool-call": "refused",
+	"compaction-blocked": "refused",
+	"maintenance-failed": "refused",
+};
+
+type DeferredAgentEnd = {
+	event: AgentEndEvent;
+	messages: AgentMessage[];
+	lastAssistantMessage: AssistantMessage | undefined;
+	generation: number;
+	promptSequence: number;
+	loopEpoch: number;
+	stopAfterAsyncWork?: { route: StopRoute; continuation: StopContinuation };
+};
+
+type AgentRunStopState = {
+	deferredEnd?: DeferredAgentEnd;
+	droppedContinuation?: StopContinuation;
+};
+
 type PostPromptSkipReason = "aborted" | "stale-generation";
 
 /** Request inputs outside the transcript that are part of the prompt cache key. */
@@ -984,6 +1027,8 @@ type ScheduledAgentContinueOptions = {
 type ScheduledAgentContinueRequest = {
 	schedulerToken: number;
 	options: ScheduledAgentContinueOptions;
+	stopState: AgentRunStopState;
+	generation: number;
 };
 
 type AgentContinueOutcome =
@@ -1293,8 +1338,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runStartedAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
 	#runEpoch = 0;
-	/** The last core `agent_end` handed to {@link #endLoop}; a failed maintenance pass ends any other. */
-	#settledAgentEnd: AgentEndEvent | undefined;
+	#settledAgentEnds = new WeakSet<AgentEndEvent>();
+	#sessionStopPasses = new WeakSet<AgentEndEvent>();
+	/** Keep overlapping stop passes paired with their extension end notifications. */
+	readonly #stopAgentEndSerial = new Serial();
+	#agentRunStopState: AgentRunStopState = {};
 	/** A run is open: from its first `agent_start` until its `agent_end` (see {@link isRunActive}). */
 	#runActive = false;
 	/** The open run's latest loop end; undefined while that loop is live or still routing. */
@@ -1701,7 +1749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		},
 	};
 	#promptSequence = 0;
-	#skippedPostTurnSpeculationCompletion: Promise<void> | undefined;
+	#postTurnHandoffSpeculation: { timestamp: number; completion: Promise<void> } | undefined;
 	#inFlightSettledCallbacks: Array<() => void | Promise<void>> = [];
 	#sessionStopContinuationCount = 0;
 	#sessionStopHookActive = false;
@@ -3327,6 +3375,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// {@link hasPendingWake}, or leave an agent blocked on this one (the stall guard).
 		if (this.#asyncJobManager) {
 			this.#disposers.push(this.#asyncJobManager.onJobSettled(() => this.#notifyWakeState()));
+			this.#disposers.push(this.#asyncJobManager.onDeliverySettled(() => this.#notifyWakeState()));
 		}
 		const registry = this.#agentRegistry;
 		if (registry && this.#agentId) {
@@ -5081,6 +5130,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return processing;
 		}
 		const loopEpoch = this.#runEpoch;
+		const generation = this.#activeAgentPromptGeneration;
+		const promptSequence = this.#promptSequence;
+		const stopState = this.#agentRunStopState;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
 		this.#inFlightAgentEndMaintenance.add(promise);
@@ -5096,7 +5148,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = toError(error).message;
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
-			if (this.#settledAgentEnd !== event) this.#endLoop(event, [...this.agent.state.messages], loopEpoch);
+			if (!this.#settledAgentEnds.has(event)) {
+				const messages = [...this.agent.state.messages];
+				if (!this.#sessionStopPasses.has(event)) {
+					const lastAssistantMessage = event.messages.findLast(
+						(message): message is AssistantMessage => message.role === "assistant",
+					);
+					await this.#settleStoppedAgentEnd(
+						stopState,
+						{ event, messages, lastAssistantMessage, generation, promptSequence, loopEpoch },
+						"maintenance-failed",
+					);
+				} else {
+					this.#endLoop(event, messages, loopEpoch);
+				}
+			}
 		} finally {
 			this.#inFlightAgentEndMaintenance.delete(promise);
 			resolve();
@@ -5523,12 +5589,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eventPromptGeneration = this.#promptGeneration;
 		// Snapshot before any await: a loop end routed after a newer loop started is folded into the run.
 		const loopEpoch = this.#runEpoch;
-		if (event.type === "agent_end" && this.#activeAgentContinue) {
-			this.#activeAgentContinue.turnEnded = true;
+		const stopState = this.#agentRunStopState;
+		const eventPromptSequence = this.#promptSequence;
+		if (event.type === "agent_end") {
+			stopState.deferredEnd = undefined;
+			stopState.droppedContinuation = undefined;
+			if (this.#activeAgentContinue) this.#activeAgentContinue.turnEnded = true;
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			this.#agentRunStopState = {};
 			this.#activeAgentPromptGeneration = eventPromptGeneration;
 			// A run resumed from an unpaired assistant tail (retry of a failed tool
 			// batch) executes that turn's calls without a new message_end.
@@ -5809,8 +5880,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						assistantTurnDelivered(presentNarrationAsAnswer(assistantMsg)) ||
 						assistantMsg.content.some(content => content.type === "anthropicServerTool"))
 				) {
-					this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = assistantMsg.timestamp;
-					this.#skippedPostTurnSpeculationCompletion = speculativeHandoff;
+					this.#postTurnHandoffSpeculation = {
+						timestamp: assistantMsg.timestamp,
+						completion: speculativeHandoff,
+					};
 				}
 				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
 				// Broker deployments: report this request's burn so the broker can
@@ -5920,13 +5993,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// TTSR retry work runs concurrently and clears the live flag before
 			// maintenance can emit agent_end, so preserve the state at settle entry.
 			const ttsrAbortPendingAtAgentEnd = this.#ttsr.abortPending;
-			const endLoop = (options?: LoopEndOptions) => this.#endLoop(event, activeMessages, loopEpoch, options);
 			await this.#goalRuntime.onAgentEnd({ currentUsage: () => this.#goalUsage() });
 			const fallbackAssistant = settledMessages.findLast(
 				(message): message is AssistantMessage => message.role === "assistant",
 			);
 			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
 			this.#lastAssistantMessage = undefined;
+			const end: DeferredAgentEnd = {
+				event,
+				messages: activeMessages,
+				lastAssistantMessage: msg,
+				generation: eventPromptGeneration,
+				promptSequence: eventPromptSequence,
+				loopEpoch,
+			};
+			const stop = (route: StopRoute, messages = activeMessages) =>
+				this.#settleStoppedAgentEnd(stopState, { ...end, messages }, route);
+			const settleContinuing = () => this.#settleContinuingAgentEnd(stopState, end);
 			if (!msg) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				logger.debug("agent_end maintenance routing", {
@@ -5934,7 +6017,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					goalModeEnabled: this.#goalModeState?.enabled === true,
 					goalStatus: this.#goalModeState?.goal.status,
 				});
-				endLoop();
+				await stop("no-assistant-message");
 				return;
 			}
 			// A turn that ended on its own (not the interrupt's aborted message) closes the stopped run.
@@ -5989,11 +6072,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			if (this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp === msg.timestamp) {
-				const skippedSpeculationCompletion = this.#skippedPostTurnSpeculationCompletion;
-				this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = undefined;
-				this.#skippedPostTurnSpeculationCompletion = undefined;
+			const skipPostTurnMaintenance = this.isCompacting;
+			const handoffSpeculation = this.#postTurnHandoffSpeculation;
+			if (skipPostTurnMaintenance || handoffSpeculation?.timestamp === msg.timestamp) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
+			}
+			if (skipPostTurnMaintenance) {
+				maintenanceRoute("skip-post-turn-maintenance");
+				await stop("skip-post-turn-maintenance");
+				return;
+			}
+			if (handoffSpeculation?.timestamp === msg.timestamp) {
+				this.#postTurnHandoffSpeculation = undefined;
 				const model = this.model;
 				const requiresSpeculativeRecovery =
 					model !== undefined &&
@@ -6001,29 +6091,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					msg.model === model.id &&
 					(msg.stopReason === "length" ||
 						(msg.stopReason === "error" && AIError.isContextOverflow(msg, model.contextWindow ?? 0)));
-				const speculationCompletion = requiresSpeculativeRecovery ? skippedSpeculationCompletion : undefined;
-				if (speculationCompletion) {
-					const promptSequence = this.#promptSequence;
-					const promptGeneration = this.#promptGeneration;
+				if (requiresSpeculativeRecovery) {
+					const messagesBeforeWait = [...activeMessages];
 					maintenanceRoute("await-speculative-compaction");
-					await speculationCompletion;
+					await handoffSpeculation.completion;
 					if (
 						this.#isDisposed ||
 						this.#abortInProgress ||
-						this.#promptGeneration !== promptGeneration ||
-						this.#promptSequence !== promptSequence
+						this.#promptGeneration !== eventPromptGeneration ||
+						this.#promptSequence !== eventPromptSequence
 					) {
 						maintenanceRoute("skip-superseded-speculative-maintenance");
-						endLoop();
+						await stop("skip-superseded-speculative-maintenance", messagesBeforeWait);
 						return;
 					}
 					maintenanceRoute("resume-post-turn-maintenance");
 				} else if (msg.stopReason !== "error") {
 					maintenanceRoute("skip-post-turn-maintenance");
-					endLoop();
+					// Speculation skips maintenance, not stop hooks or their continuation policy.
+					if (successfulYieldMessage || this.#yieldTerminationPending) {
+						await stop("successful-yield");
+					} else if (msg.stopReason === "aborted") {
+						this.#recovery.resolveRetry();
+						this.#resetSessionStopContinuationState();
+						if (ttsrAbortPendingAtAgentEnd) settleContinuing();
+						else await stop("aborted");
+					} else if (msg.content.some(content => content.type === "toolCall")) {
+						await stop("trailing-tool-call");
+					} else {
+						await stop("normal");
+					}
 					return;
+				} else {
+					maintenanceRoute("speculative-handoff-running");
 				}
-				// Provider failures that don't need compaction can recover while the handoff is still generating.
 			}
 
 			const activeGoal = this.#goalModeState?.enabled === true && this.#goalModeState.goal.status === "active";
@@ -6049,7 +6150,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					maintenanceRoute("post-yield-trailing-stop-suppressed");
 				}
-				endLoop();
+				await stop("successful-yield");
 				return;
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
@@ -6064,7 +6165,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg);
 			if (emptyOutputRecovery === "continue") {
 				maintenanceRoute("empty-stop-handled");
-				endLoop({ continuing: true });
+				settleContinuing();
 				return;
 			}
 			if (emptyOutputRecovery === "terminal") {
@@ -6089,7 +6190,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				) {
 					const didRetry = await this.#recovery.handleRetryableError(msg, { hardErrorFallback: true });
 					if (didRetry) {
-						endLoop({ continuing: true });
+						settleContinuing();
 						return;
 					}
 				}
@@ -6111,14 +6212,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
 					this.#recovery.resolveRetry();
-					endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+					if (compactionResult.continuationScheduled) settleContinuing();
+					else await stop("active-goal-compaction-blocked");
 					return;
 				}
 			}
 
 			if (await this.#recovery.handleUnexpectedAssistantStop(msg)) {
 				maintenanceRoute("unexpected-stop-handled");
-				endLoop({ continuing: true });
+				settleContinuing();
 				return;
 			}
 
@@ -6131,7 +6233,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: { allowModelFallback: false },
 				);
 				if (didRetry) {
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 			}
@@ -6142,13 +6244,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (msg.stopReason === "aborted") {
 				this.#recovery.resolveRetry();
 				this.#resetSessionStopContinuationState();
-				endLoop(ttsrAbortPendingAtAgentEnd ? { continuing: true } : undefined);
+				if (ttsrAbortPendingAtAgentEnd) settleContinuing();
+				else await stop("aborted");
 				return;
 			}
 			const requestBodyTimeoutRecovery = await this.#recovery.handleResponsesRequestBodyReadTimeout(msg);
 			if (requestBodyTimeoutRecovery === "handled-retry") {
 				maintenanceRoute("responses-request-body-timeout-retry");
-				endLoop({ continuing: true });
+				settleContinuing();
 				return;
 			}
 			const requestBodyTimeoutTerminal = requestBodyTimeoutRecovery === "handled-terminal";
@@ -6158,7 +6261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!requestBodyTimeoutTerminal && this.#recovery.isFireworksFastFallbackEligible(msg)) {
 				const didRetry = await this.#recovery.handleRetryableError(msg, { fireworksFastFallback: true });
 				if (didRetry) {
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 			}
@@ -6169,7 +6272,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					resumeResolvedStreamStall ? { preserveFailedTurn: true } : undefined,
 				);
 				if (didRetry) {
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleMalformedFunctionCallStop(msg)) {
@@ -6177,14 +6280,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
 				maintenanceRoute("malformed-function-call-handled");
-				endLoop({ continuing: true });
+				settleContinuing();
 				return;
 			} else if (!requestBodyTimeoutTerminal && this.#recovery.handleCommittedTextStreamStall(msg)) {
 				// The stream died after text rendered: replay would duplicate it and
 				// a trailing assistant prefill is rejected, so keep the partial turn
 				// and continue from where it stopped.
 				maintenanceRoute("committed-text-stream-stall-continued");
-				endLoop({ continuing: true });
+				settleContinuing();
 				return;
 			} else if (!requestBodyTimeoutTerminal && this.#recovery.isHardErrorFallbackEligible(msg)) {
 				// A non-retryable hard error on a model covered by a configured
@@ -6194,7 +6297,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// backoff-retry of the failing model) when no switch happens.
 				const didRetry = await this.#recovery.handleRetryableError(msg, { hardErrorFallback: true });
 				if (didRetry) {
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 			}
@@ -6235,6 +6338,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
 			}
 			await this.#recovery.onErrorSettledWithoutRetry(msg, compactionResult);
+			if (compactionResult.continuationScheduled) {
+				settleContinuing();
+				return;
+			}
 			// Stop-time todo reconciliation only fires at a text-only final stop. A run
 			// that ends still mid-tool-use (deadline hit, context full, etc.) skips the
 			// reminder so we don't pile a follow-up onto an already in-flight turn.
@@ -6242,57 +6349,45 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool-use loop still gets prodded to keep the live HUD honest (issue #3651).
 			const hasToolCalls = msg.content.some(content => content.type === "toolCall");
 			if (hasToolCalls) {
-				endLoop();
+				await stop("trailing-tool-call");
 				return;
 			}
-			// When compaction queued recovery or hit a deliberate dead-end, skip the
-			// rewind/todo/session_stop passes: any reminder or hook continuation we append
-			// here would race the retry, auto-continue prompt, queued-message drain, or
-			// the explicit pause that is preventing a compaction loop.
-			if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-				endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+			// Do not restart the run after a compaction dead end.
+			if (compactionResult.automaticContinuationBlocked) {
+				await stop("compaction-blocked");
 				return;
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
 			// must not restart it after recovery has declared the turn terminal.
 			if (msg.stopReason !== "error" && emptyOutputRecovery !== "terminal") {
 				if (this.#enforceRewindBeforeYield()) {
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 				const planModeContinuationScheduled = await this.#enforcePlanModeDecisionAtSettle();
 				if (planModeContinuationScheduled) {
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 				const todoContinuationScheduled =
 					this.#stopTimeTodoRemindersEnabled && (await this.#todo.checkCompletion(msg));
 				if (todoContinuationScheduled) {
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 				if (await this.#leftoverProcesses.remind()) {
 					this.#scheduleAgentContinue({ source: "leftover-processes", generation: this.#promptGeneration });
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
-				// Ahead of the wake-source pause and the stop hooks: agents blocked on this one stay
-				// blocked once nothing wakes it (a subagent's job that waits on it included).
+				// Agents blocked on this one still need its notice turn before stop hooks run.
 				if (this.#continueForStalledWaiters()) {
 					maintenanceRoute("stalled-waiters-notice");
-					endLoop({ continuing: true });
+					settleContinuing();
 					return;
 				}
 			}
-			// Something outside the model will resume the run (a background job, a child agent, a
-			// queued peer message): the run pauses until it does, so stop hooks wait for a loop that
-			// actually ends the run (the todo reminder above defers the same way).
-			if (this.#wakeSources()) {
-				endLoop();
-				return;
-			}
-			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
-			endLoop(sessionStopWillContinue ? { continuing: true } : undefined);
+			await stop("normal");
 		}
 	};
 
@@ -6317,11 +6412,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			.catch(() => {})
 			.finally(() => {
 				this.#postPromptTasks.delete(task);
-				if (this.#postPromptTasks.size === 0) {
-					this.#resolvePostPromptTasks();
-					// A skipped or failed continuation never starts its loop: the run may be over.
-					this.#scheduleRunCheck();
-				}
+				if (this.#postPromptTasks.size !== 0) return;
+				this.#resolvePostPromptTasks();
+				this.#scheduleRunCheck();
 			});
 	}
 
@@ -6359,6 +6452,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			source: request.options.source,
 			schedulerToken: request.schedulerToken,
 		});
+		// A guard can reject a continuation before maintenance publishes its settle.
+		if (reason === "should-continue-false" || (reason === "session-unavailable" && this.isCompacting)) {
+			this.#recordDroppedContinuation(request);
+		}
 		request.options.onSkip?.(reason);
 	}
 
@@ -6366,7 +6463,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (outcome.status === "skipped") {
 			this.#skipAgentContinue(outcome.reason, request);
 		} else if (outcome.status === "failed") {
+			this.#recordDroppedContinuation(request);
 			request.options.onError?.(outcome.error);
+		}
+	}
+
+	#recordDroppedContinuation(request: ScheduledAgentContinueRequest): void {
+		if (
+			request.generation !== this.#promptGeneration ||
+			this.#abortInProgress ||
+			this.#isDisposed ||
+			request.stopState !== this.#agentRunStopState
+		) {
+			return;
+		}
+		const continuation = this.isCompacting ? "refused" : "allowed";
+		if (request.stopState.droppedContinuation !== "refused") {
+			request.stopState.droppedContinuation = continuation;
 		}
 	}
 
@@ -6451,6 +6564,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const request: ScheduledAgentContinueRequest = {
 			schedulerToken: ++this.#agentContinueSchedulerToken,
 			options,
+			stopState: this.#agentRunStopState,
+			generation: options.generation ?? this.#promptGeneration,
 		};
 		logger.debug("agent.continue scheduled", {
 			source: options.source,
@@ -6636,6 +6751,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #cancelPostPromptTasks(reason?: string): Promise<void> {
 		this.#postPromptTasksAbortController.abort(reason);
 		this.#postPromptTasksAbortController = new AbortController();
+		this.#agentRunStopState = {};
 		this.#ttsr.resolveResume();
 
 		const pendingTasks = Array.from(this.#postPromptTasks);
@@ -6825,12 +6941,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session scheduled its own follow-up (retry, compaction continuation, reminder,
 	 * hook turn), so the loop pauses now. Otherwise the model yielded, and
 	 * {@link #checkRun} decides once the session is quiet whether something resumes
-	 * the run (pause) or nothing can (the run's `agent_end`). Every core `agent_end`
-	 * MUST reach this exactly once; `#dispatchAgentEvent` calls it when maintenance
-	 * throws first.
+	 * the run (pause) or nothing can (the run's `agent_end`). Deferred stop hooks
+	 * can update this routing after outside work or a scheduled continuation drains.
 	 */
 	#endLoop(event: AgentEndEvent, activeMessages: AgentMessage[], loopEpoch: number, options?: LoopEndOptions): void {
-		this.#settledAgentEnd = event;
+		this.#settledAgentEnds.add(event);
 		// Maintenance awaits before routing, and a wake, steer or scheduled continuation can
 		// start the next loop meanwhile. Its `agent_start` already told subscribers the run
 		// goes on, so this end folds into the run instead of being announced after it;
@@ -6842,7 +6957,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A loop whose start was never observed (it began while the agent was disconnected)
 		// still belongs to a run that must end.
 		this.#openRun();
-		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
+		const end: LoopEnd = {
+			event,
+			activeMessages,
+			yielded: !options?.continuing,
+			paused: this.#loopEnd?.event === event && this.#loopEnd.paused,
+		};
 		this.#loopEnd = end;
 		if (options?.continuing) this.#pauseLoop(end);
 		this.#scheduleRunCheck();
@@ -6937,6 +7057,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pauseLoop(this.#loopEnd, true);
 			return;
 		}
+		this.#maybeFinishDeferredAgentEnd();
+		if (this.#postPromptTasks.size > 0) return;
 		const end = this.#loopEnd;
 		this.#closeRun();
 		void this.#emitSessionEvent(end.event).catch(error =>
@@ -6959,34 +7081,141 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#closeRun(): void {
 		this.#runActive = false;
 		this.#loopEnd = undefined;
+		this.#agentRunStopState = {};
 		this.#emitRunState("idle");
 		const ended = this.#runEnded;
 		this.#runEnded = undefined;
 		ended?.resolve();
 	}
 
+	#settleStoppedAgentEnd(stopState: AgentRunStopState, end: DeferredAgentEnd, route: StopRoute): Promise<void> {
+		return this.#stopAgentEndSerial.run(async () => {
+			const continuation = STOP_CONTINUATION[route];
+			if (
+				route !== "skip-superseded-speculative-maintenance" &&
+				stopState === this.#agentRunStopState &&
+				end.generation === this.#promptGeneration &&
+				end.generation === this.#activeAgentPromptGeneration &&
+				end.promptSequence === this.#promptSequence &&
+				!this.#abortInProgress &&
+				!this.#isDisposed &&
+				this.#wakeSources()
+			) {
+				stopState.deferredEnd = {
+					...end,
+					messages: [...end.messages],
+					stopAfterAsyncWork: { route, continuation },
+				};
+				this.#endLoop(end.event, end.messages, end.loopEpoch);
+				return;
+			}
+			const { event, messages, lastAssistantMessage, generation, promptSequence } = end;
+			const willContinue = await this.#emitSessionStopEvent(messages, lastAssistantMessage, {
+				event,
+				generation,
+				promptSequence,
+				route,
+				continuation,
+			});
+			this.#endLoop(event, messages, end.loopEpoch, willContinue ? { continuing: true } : undefined);
+		});
+	}
+
+	#settleContinuingAgentEnd(stopState: AgentRunStopState, end: DeferredAgentEnd): void {
+		if (
+			stopState === this.#agentRunStopState &&
+			end.generation === this.#promptGeneration &&
+			end.promptSequence === this.#promptSequence
+		) {
+			stopState.deferredEnd = { ...end, messages: [...end.messages] };
+		}
+		this.#endLoop(end.event, end.messages, end.loopEpoch, { continuing: true });
+	}
+
+	/** Called only after #checkRun has ruled out every source that can resume this run. */
+	#maybeFinishDeferredAgentEnd(): void {
+		const stopState = this.#agentRunStopState;
+		const end = stopState.deferredEnd;
+		if (!end || this.#abortInProgress) return;
+		stopState.deferredEnd = undefined;
+		if (
+			end.generation !== this.#promptGeneration ||
+			end.promptSequence !== this.#promptSequence ||
+			end.loopEpoch !== this.#runEpoch ||
+			this.#sessionStopPasses.has(end.event)
+		) {
+			return;
+		}
+		const asyncStop = end.stopAfterAsyncWork;
+		const continuation = asyncStop?.continuation ?? stopState.droppedContinuation ?? "allowed";
+		const task = this.#stopAgentEndSerial.run(async () => {
+			const willContinue = await this.#emitSessionStopEvent(end.messages, end.lastAssistantMessage, {
+				event: end.event,
+				generation: end.generation,
+				promptSequence: end.promptSequence,
+				route: asyncStop?.route === "normal" ? "async-wait-ended" : (asyncStop?.route ?? "continuation-dropped"),
+				continuation,
+			});
+			if (
+				willContinue &&
+				stopState === this.#agentRunStopState &&
+				end.generation === this.#promptGeneration &&
+				end.loopEpoch === this.#runEpoch
+			) {
+				if (this.#loopEnd?.event === end.event && this.#loopEnd.paused) {
+					void this.#notifyExtensionsLoopEnd(end.messages, { awaiting: false });
+				}
+				this.#endLoop(end.event, end.messages, end.loopEpoch, { continuing: true });
+			}
+		});
+		this.#trackPostPromptTask(task);
+	}
+
 	/** @returns true when a hidden session_stop continuation turn was scheduled. */
 	async #emitSessionStopEvent(
 		messages: AgentMessage[],
-		lastAssistantMessage = this.getLastAssistantMessage(),
+		lastAssistantMessage: AssistantMessage | undefined,
+		options: {
+			event: AgentEndEvent;
+			generation: number;
+			promptSequence: number;
+			route: StopRoute | "async-wait-ended" | "continuation-dropped";
+			continuation: StopContinuation;
+		},
 	): Promise<boolean> {
-		if (this.#abortInProgress || this.#isDisposed || this.#activeAgentPromptGeneration !== this.#promptGeneration) {
-			this.#resetSessionStopContinuationState();
+		const { event, generation, promptSequence, route, continuation } = options;
+		const refused = continuation === "refused";
+		if (
+			this.#abortInProgress ||
+			this.#isDisposed ||
+			this.#activeAgentPromptGeneration !== this.#promptGeneration ||
+			generation !== this.#promptGeneration
+		) {
+			if (!refused || this.#promptSequence === promptSequence) this.#resetSessionStopContinuationState();
 			return false;
 		}
 		if (this.#agentKind === "sub" || !this.#extensionRunner?.hasHandlers("session_stop")) {
 			return false;
 		}
-		const generation = this.#promptGeneration;
-		const result = await this.#extensionRunner.emitSessionStop({
-			messages,
-			turn_id: Math.max(0, this.#turnIndex - 1),
-			last_assistant_message: lastAssistantMessage,
-			session_id: this.sessionId,
-			session_file: this.sessionFile,
-			stop_hook_active: this.#sessionStopHookActive,
-			signal: this.#postPromptTasksAbortController.signal,
-		});
+		if (this.#sessionStopPasses.has(event)) return false;
+		this.#sessionStopPasses.add(event);
+		const result = await this.#extensionRunner.emitSessionStop(
+			{
+				messages,
+				turn_id: Math.max(0, this.#turnIndex - 1),
+				last_assistant_message: lastAssistantMessage,
+				session_id: this.sessionId,
+				session_file: this.sessionFile,
+				stop_hook_active: (!refused || this.#promptSequence === promptSequence) && this.#sessionStopHookActive,
+				signal: this.#postPromptTasksAbortController.signal,
+			},
+			refused ? { runEveryHandler: true } : undefined,
+		);
+		if (refused) {
+			if (this.#promptSequence === promptSequence) this.#resetSessionStopContinuationState();
+			logger.debug("session_stop continuation refused", { route });
+			return false;
+		}
 		if (this.#promptGeneration !== generation || this.#abortInProgress || this.#isDisposed) {
 			this.#resetSessionStopContinuationState();
 			return false;

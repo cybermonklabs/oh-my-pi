@@ -981,13 +981,15 @@ Each command replaces the whole filter state: omitting `messageUpdates` resets i
 
 `yielded` is `true` when the agent finished its turn: the end is terminal, or the session resumes only for queued input or background-job results. It is `false` while the agent continues its own work (retry, compaction continuation, stop-time reminders). Frames from older runtimes omit it; treat those as yielded only when terminal.
 
-`isTerminal: false` means the run goes on: a continuation, queued input or
-outside work resumes it. `awaitingAsyncWork: true` identifies a non-terminal end
+`isTerminal: false` means the run remains open for a continuation, queued input
+or outside work. `awaitingAsyncWork: true` identifies a non-terminal end
 whose only possible resume is outside work: a background-job result, a message
 from a child agent still running, or a queued peer message. Every run ends with
-exactly one terminal `agent_end`, also when that outside work goes away without
-resuming it (a cancelled job, a child that finishes without writing back). The
-optional fields keep older frames terminal-compatible when `isTerminal` is
+exactly one terminal `agent_end`, even if a scheduled continuation is dropped
+or outside work goes away without resuming it (a cancelled or suppressed job
+delivery, or a child that finishes without writing back). A non-terminal end
+therefore does not guarantee another model loop. The optional fields keep
+older frames terminal-compatible when `isTerminal` is
 absent. Use `yielded` for a prompt's yield and `session_settled` for quiescence.
 
 ### Progress events

@@ -771,7 +771,6 @@ export class SessionMaintenance {
 	 * request and the threshold pass falls back to the next method instead.
 	 */
 	#failedRemoteSpeculation: string | undefined;
-	#skipPostTurnMaintenanceAssistantTimestamp: number | undefined;
 	/**
 	 * Consecutive no-progress `response.incomplete` (length-stop) recoveries in
 	 * the current continuation loop. Bounded by {@link INCOMPLETE_RECOVERY_MAX_RETRIES};
@@ -928,15 +927,6 @@ export class SessionMaintenance {
 		if (!run) return;
 		this.#speculation = undefined;
 		run.controller.abort();
-	}
-
-	/** Assistant timestamp whose post-turn maintenance must be skipped once. */
-	get skipPostTurnMaintenanceAssistantTimestamp(): number | undefined {
-		return this.#skipPostTurnMaintenanceAssistantTimestamp;
-	}
-
-	set skipPostTurnMaintenanceAssistantTimestamp(timestamp: number | undefined) {
-		this.#skipPostTurnMaintenanceAssistantTimestamp = timestamp;
 	}
 
 	/**
@@ -2655,7 +2645,7 @@ export class SessionMaintenance {
 	}
 
 	/** Install and launch one background speculation run for `method`. */
-	#startSpeculationRun(contextTokens: number, method: "remote" | "handoff" | "soft", bridge = false): SpeculationRun {
+	#startSpeculationRun(contextTokens: number, method: SpeculationRun["method"], bridge = false): SpeculationRun {
 		const controller = new AbortController();
 		const run: SpeculationRun = {
 			method,
@@ -2669,7 +2659,7 @@ export class SessionMaintenance {
 		// Keyed now: the session can switch before the run settles.
 		const remoteKey = model && this.#remoteSpeculationKey(model);
 		this.#speculation = run;
-		run.promise = this.#runSpeculation(run, method, contextTokens).catch(error => {
+		run.promise = this.#runSpeculation(run, contextTokens).catch(error => {
 			logger.debug("Speculative compaction failed", {
 				method,
 				error: error instanceof Error ? error.message : String(error),
@@ -2822,11 +2812,8 @@ export class SessionMaintenance {
 	}
 
 	/** Produce and arm one speculative compaction result off a branch snapshot. */
-	async #runSpeculation(
-		run: SpeculationRun,
-		method: "remote" | "handoff" | "soft",
-		contextTokens: number,
-	): Promise<void> {
+	async #runSpeculation(run: SpeculationRun, contextTokens: number): Promise<void> {
+		const { method } = run;
 		const clear = () => {
 			if (this.#speculation === run) this.#speculation = undefined;
 		};

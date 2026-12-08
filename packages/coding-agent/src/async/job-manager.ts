@@ -398,6 +398,8 @@ export interface AsyncJobManagerApi {
 	 * background, had its result consumed, or was evicted. Pass ids to watch only those jobs.
 	 */
 	onJobsChanged(listener: () => void, ids?: readonly string[]): () => void;
+	/** Calls `listener` after an owned delivery attempt leaves the pending-delivery bookkeeping. */
+	onDeliverySettled(listener: () => void): () => void;
 	/** Start tracking `run` as a job; returns its id. */
 	register(type: AsyncJobType, label: string, run: AsyncJobRun, options?: AsyncJobRegisterOptions): string;
 	/** Deliver an already-completed result without consuming a running-job slot. */
@@ -545,6 +547,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	widgets: JobWidgetRegistry | undefined;
 	readonly #settleListeners = new Set<() => void>();
 	readonly #changeListeners = new Set<(id: string) => void>();
+	readonly #deliverySettleListeners = new Set<() => void>();
 
 	/**
 	 * Calls `listener` whenever a job settles (completed, failed or cancelled), so
@@ -581,6 +584,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				});
 			}
 		}
+	}
+
+	onDeliverySettled(listener: () => void): () => void {
+		this.#deliverySettleListeners.add(listener);
+		return () => {
+			this.#deliverySettleListeners.delete(listener);
+		};
 	}
 
 	#filterJobs(jobs: Iterable<AsyncJob>, filter?: AsyncJobFilter): AsyncJob[] {
@@ -1665,6 +1675,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				ownerId: delivery.ownerId,
 			});
 			delivery.promise = Promise.resolve();
+			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
 		}
 		const promise = (async () => {
@@ -1713,9 +1724,24 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			if (delivered && !this.#consumedJobResults.has(delivery.jobId)) {
 				this.#consumeJobResult(delivery.jobId);
 			}
+			this.#notifyDeliverySettled(delivery);
 		})();
 		delivery.promise = promise;
 		return promise;
+	}
+
+	#notifyDeliverySettled(delivery: AsyncJobDelivery): void {
+		if (delivery.ownerId === undefined) return;
+		for (const listener of this.#deliverySettleListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Async job delivery settle listener failed", {
+					jobId: delivery.jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	/**

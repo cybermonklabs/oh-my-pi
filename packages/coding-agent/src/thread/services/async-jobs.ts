@@ -211,6 +211,11 @@ function serveManager(
 				threadId,
 				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
+		onDeliverySettled: (manager, listener) =>
+			subscriptions.track(
+				threadId,
+				manager.onDeliverySettled(() => ignoreSettle(listener())),
+			),
 		register: (manager, type, label, run, options) => {
 			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
 			return manager.register(

@@ -252,6 +252,11 @@ keep their per-loop shape: every stopped loop is an `agent_end`, with
 `isTerminal: false` (RPC/JSON/collab) or `willContinue: true` (extensions) while
 the run goes on.
 
+If a scheduled continuation is dropped or outside work ends without a wake,
+those per-loop consumers can receive a second, terminal `agent_end` for the
+same loop. SDK subscribers instead receive `agent_pause` followed by the
+run's single `agent_end`; a pause does not guarantee another model loop.
+
 ## Prompt lifecycle
 
 `session.prompt(text, options?)` is the primary entry point.
