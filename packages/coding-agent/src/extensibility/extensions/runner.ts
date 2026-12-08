@@ -1187,10 +1187,15 @@ export class ExtensionRunner {
 		await this.emit({ type: "mcp_notification", ...event });
 	}
 
-	/** Emits a session stop pass that can be cancelled with the active settle signal. */
-	async emitSessionStop(event: Omit<SessionStopEvent, "type">): Promise<SessionStopEventResult | undefined> {
+	/** Emits a cancellable stop pass; notification-only passes ignore decisions and reach every handler. */
+	async emitSessionStop(
+		event: Omit<SessionStopEvent, "type">,
+		options?: { runEveryHandler: true },
+	): Promise<SessionStopEventResult | undefined> {
 		if (event.signal.aborted) return undefined;
-		return await this.emit({ type: "session_stop", ...event });
+		const stopEvent = { type: "session_stop" as const, ...event };
+		if (options?.runEveryHandler) return this.#emitTo(this.extensions, stopEvent, true);
+		return this.emit(stopEvent);
 	}
 
 	/**
@@ -2423,6 +2428,7 @@ export class ExtensionRunner {
 	async #emitTo<TEvent extends RunnerEmitEvent>(
 		extensions: readonly Extension[],
 		event: TEvent,
+		runEveryStopHandler = false,
 	): Promise<RunnerEmitResult<TEvent>> {
 		// Defer the per-event context allocation (and the Promise.race/Bun.sleep
 		// timeout machinery) to the first matching handler. Streaming sessions emit
@@ -2505,7 +2511,7 @@ export class ExtensionRunner {
 						};
 					}
 
-					if (event.type === "session_stop" && handlerResult) {
+					if (event.type === "session_stop" && handlerResult && !runEveryStopHandler) {
 						const stopResult = handlerResult as SessionStopEventResult;
 						if (stopResult.decision === "block") {
 							return stopResult as RunnerEmitResult<TEvent>;
