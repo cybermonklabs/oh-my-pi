@@ -79,16 +79,20 @@ describe.skipIf(process.platform === "win32")("daemon scope lock", () => {
 		await attempt(runtimeDir, false);
 	}, 30_000);
 
-	it.skipIf(process.platform !== "linux")("steps back while an older Linux build holds the abstract lock name", async () => {
-		using tempDir = TempDir.createSync("@omp-daemon-older-linux-");
-		const runtimeDir = tempDir.join("runtime");
-		await fs.mkdir(runtimeDir);
-		const release = holdAsAnOlderLinuxBuild(path.join(runtimeDir, "daemon.lock"));
-		try {
-			await attempt(runtimeDir, true);
-		} finally {
-			release();
-		}
-		await attempt(runtimeDir, false);
-	}, 30_000);
+	it.skipIf(process.platform !== "linux")(
+		"steps back while an older Linux build holds the abstract lock name",
+		async () => {
+			using tempDir = TempDir.createSync("@omp-daemon-older-linux-");
+			const runtimeDir = tempDir.join("runtime");
+			await fs.mkdir(runtimeDir);
+			const release = holdAsAnOlderLinuxBuild(path.join(runtimeDir, "daemon.lock"));
+			try {
+				await attempt(runtimeDir, true);
+			} finally {
+				release();
+			}
+			await attempt(runtimeDir, false);
+		},
+		30_000,
+	);
 });
