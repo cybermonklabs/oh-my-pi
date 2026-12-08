@@ -15,7 +15,7 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 	});
 	isolated.track(neighbor.pid);
 	const store = DaemonStore.open(daemonDbPath());
-	const table = new UnitTable({ store, modules: [], resumed: false, onLivenessChange() {} });
+	const table = new UnitTable({ store, modules: [], resumed: false, leaseGraceMs: 5_000, onLivenessChange() {} });
 	await table.start();
 	const ref = { kind: "proc", scope: GLOBAL_SCOPE, key: "draining-child" };
 	const spawned: { child?: ManagedChild } = {};
@@ -92,7 +92,7 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 		await table.list({ op: "list" });
 		expect(store.loadUnits().find(unit => unit.key === ref.key)?.snapshot.processStart).toBeUndefined();
 		await expect(table.send({ op: "send", unit: ref, signal: "SIGTERM" })).rejects.toThrow("cannot be pinned");
-		expect(realFromPid(neighbor.pid)?.status()).toBe("running");
+		expect(realFromPid(neighbor.pid)?.status()).toBe(natives.ProcessStatus.Running);
 	} finally {
 		holdCloses = false;
 		for (const close of closes) close();

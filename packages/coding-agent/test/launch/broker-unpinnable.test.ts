@@ -494,7 +494,7 @@ it("recovers its own pipe child's missing mark while an exit wait is pending wit
 			while (persistedMark() === null) await Bun.sleep(20);
 			expect(mark).not.toBeNull();
 			expect(mark).not.toBeUndefined();
-			expect(persistedMark()).toBe(mark);
+			expect(persistedMark()).toBe(mark ?? "no mark");
 		} finally {
 			failing.now = false;
 			failing.onFailure = undefined;
