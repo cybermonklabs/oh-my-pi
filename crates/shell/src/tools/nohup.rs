@@ -67,8 +67,6 @@ pub(super) struct Nohup {
 	out:              Out,
 	/// The command, until it starts.
 	command:          Option<Vec<BString>>,
-	/// The command's name, once it started.
-	name:             BString,
 	/// The answer without running anything.
 	exit:             Option<i32>,
 	/// Whether the failure to run the command was reported.
@@ -93,15 +91,7 @@ impl Nohup {
 				(None, Some(EXIT_FAILURE))
 			},
 		};
-		Self {
-			child: Child::default(),
-			call,
-			out,
-			command,
-			name: BString::default(),
-			exit,
-			reported: false,
-		}
+		Self { child: Child::default(), call, out, command, exit, reported: false }
 	}
 
 	pub(super) fn advance(
@@ -110,7 +100,6 @@ impl Nohup {
 		turn: &mut Turn<'_>,
 	) -> Option<CallOutcome> {
 		if let Some(command) = self.command.take() {
-			self.name = command.first().cloned().unwrap_or_default();
 			self
 				.child
 				.start(api, turn, &self.call, command, true, "", true);
@@ -132,7 +121,9 @@ impl Nohup {
 					env.get(var.as_bytes())
 						.and_then(|value| value.to_str().ok())
 				});
-				let name = omp_builtins::extras::gnu_quote_shell_bytes(utf8, &self.name);
+				// `parse` skips one leading `--`; the original argv is retained.
+				let operand = 1 + usize::from(self.call.argv[1] == "--");
+				let name = omp_builtins::extras::gnu_quote_shell_bytes(utf8, &self.call.argv[operand]);
 				self
 					.out
 					.push(2, format!("nohup: failed to run command {name}: {text}\n"));

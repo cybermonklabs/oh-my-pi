@@ -713,10 +713,7 @@ impl Child {
 			&& let Some(name) = argv.first()
 			&& !api.has_function(name.as_bstr())
 		{
-			if extra::Lookup::for_call(call, turn.config)
-				.builtin(&name.to_os_str_lossy())
-				.is_some()
-			{
+			if extra::builtin(turn.config, name.as_bytes()).is_some() {
 				too_long_to_host = call.too_long_to_caller
 					&& extra::Program::Builtin.hands_up_too_long(name.as_bytes());
 			} else {

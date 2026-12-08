@@ -2289,14 +2289,16 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			run_builtin(k, vp, cx, line, IntrinsicId::Fg)
 		},
 		Target::NotFound | Target::Search if st(vp).exec_as.is_some() => {
-			// bash's `exec`: a name not found that is a directory "cannot
-			// execute" (126).
+			// bash's `exec`: a nonempty name not found that is a directory
+			// "cannot execute" (126); an empty name never names the cwd.
 			let name = argv0(vp);
-			let path = absolute(&vp.cwd, &name);
-			let dir = match command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
-				Err(key) => return Some(Flow::Block(key)),
-				Ok(ProbeResult::Stat(Some(st))) => st.kind == StatKind::Dir,
-				Ok(_) => false,
+			let dir = !name.is_empty() && {
+				let path = absolute(&vp.cwd, &name);
+				match command_probe(k, cx, vp, &Probe::Stat { path, follow: true }) {
+					Err(key) => return Some(Flow::Block(key)),
+					Ok(ProbeResult::Stat(Some(st))) => st.kind == StatKind::Dir,
+					Ok(_) => false,
+				}
 			};
 			// A tool that reports what it cannot run (`timeout`, `nohup`) hears
 			// of it as `execvp` would fail: `ENOENT`, or `EACCES` for a

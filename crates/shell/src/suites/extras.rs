@@ -1115,6 +1115,7 @@ async fn nohup_reports_a_command_it_cannot_run_as_coreutils() {
 	let dir = cannot_run_dir();
 	for locale in ["C", utf8_locale()] {
 		for (program, status, stderr) in [
+			("", 127, "nohup: failed to run command '': No such file or directory\n"),
 			(
 				"no-such-command-here",
 				127,
@@ -1128,7 +1129,22 @@ async fn nohup_reports_a_command_it_cannot_run_as_coreutils() {
 			("./d", 126, "nohup: failed to run command './d': Permission denied\n"),
 		] {
 			let expected = (status, "", stderr);
-			assert_wrapper_as_coreutils(dir.path(), "nohup", program, locale, &[], expected).await;
+			for wrapper in ["nohup", "nohup --"] {
+				assert_wrapper_as_coreutils(dir.path(), wrapper, program, locale, &[], expected).await;
+			}
+		}
+		for program in ["--", "--help", "--version"] {
+			let stderr =
+				format!("nohup: failed to run command '{program}': No such file or directory\n");
+			assert_wrapper_as_coreutils(
+				dir.path(),
+				"nohup --",
+				program,
+				locale,
+				&[],
+				(127, "", &stderr),
+			)
+			.await;
 		}
 	}
 }
@@ -1245,7 +1261,11 @@ async fn wrappers_quote_a_name_they_cannot_run_as_coreutils() {
 		.map(|(locale, name, said)| (locale, name.as_bytes(), said))
 		.chain(byte_cases)
 	{
-		for (wrapper, stderr) in ["env", "timeout 5", "nohup"].into_iter().zip(said) {
+		for (wrapper, stderr) in ["env", "timeout 5", "nohup"]
+			.into_iter()
+			.zip(said)
+			.chain([("nohup --", said[2])])
+		{
 			let expected = (127, "", stderr);
 			assert_wrapper_as_coreutils(
 				dir.path(),
@@ -1365,9 +1385,14 @@ async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
 		std::env::var("PATH").unwrap()
 	);
 	let echo = crate::testkit::child::on_path("echo");
-	for wrapper in ["timeout 5", "nohup"] {
-		let path = [("PATH", path.as_str())];
-		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (0, found, "")).await;
+	crate::testkit::program::write(
+		&p.join("b").join(std::ffi::OsStr::from_bytes(b"echo\xff")),
+		"#!/bin/sh\nprintf '<%s>\\n' \"$@\"\n",
+		0o755,
+	);
+	for wrapper in ["timeout 5", "nohup", "nohup --"] {
+		let vars = [("PATH", path.as_str())];
+		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &vars, (0, found, "")).await;
 		let ran =
 			run(&mut session_in(p, &[]), &format!("hash -p {echo} myecho; {wrapper} myecho hi")).await;
 		assert_eq!(
@@ -1375,6 +1400,23 @@ async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
 			(0, "hi\n", ""),
 			"{wrapper}"
 		);
+		for locale in ["C", utf8_locale()] {
+			let ran = run(
+				&mut session_in(p, &[("PATH", path.as_str()), ("LC_ALL", locale)]),
+				&format!("{wrapper} $'echo\\377' $'arg\\376 with space' > received"),
+			)
+			.await;
+			assert_eq!(
+				(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+				(0, "", ""),
+				"{locale} {wrapper}"
+			);
+			assert_eq!(
+				std::fs::read(p.join("received")).unwrap(),
+				b"<arg\xfe with space>\n",
+				"{locale} {wrapper}"
+			);
+		}
 	}
 }
 
@@ -1388,7 +1430,7 @@ async fn timeout_and_nohup_trace_only_their_own_command_line() {
 	let mut s = session_in(dir.path(), &[]);
 	let (echo, truth) =
 		(crate::testkit::child::on_path("echo"), crate::testkit::child::on_path("true"));
-	for wrapper in ["timeout 5", "nohup"] {
+	for wrapper in ["timeout 5", "nohup", "nohup --"] {
 		let ran = run(&mut s, &format!("set -x; {wrapper} {echo} hi")).await;
 		assert_eq!(
 			(ran.stdout.as_str(), ran.stderr.as_str()),
@@ -1423,7 +1465,7 @@ async fn timeout_and_nohup_trace_only_their_own_command_line() {
 async fn timeout_and_nohup_still_run_functions_and_builtins() {
 	let dir = cannot_run_dir();
 	let mut s = session_in(dir.path(), &[]);
-	for wrapper in ["timeout 5", "nohup"] {
+	for wrapper in ["timeout 5", "nohup", "nohup --"] {
 		let ran =
 			run(&mut s, &format!("f() {{ echo F \"$@\"; }}; {wrapper} f 1; {wrapper} echo b")).await;
 		assert_eq!((ran.status, ran.stdout.as_str()), (0, "F 1\nb\n"), "{wrapper}: {}", ran.stderr);

@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Embedded-shell `timeout` and `nohup` start commands with less temporary copying.
+
 ### Fixed
 
+- Embedded-shell `exec`, `timeout`, and `nohup` report empty command names as not found instead of treating the working directory as the command.
 - Fixed shell runs reporting complete output when a backpressured output reader exceeds its shutdown deadline, a reader encounters an I/O error, or its output consumer disconnects ([#18250](https://github.com/can1357/oh-my-pi/issues/18250)).
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 - Fixed embedded-shell `xargs` and `find -exec ... {} +` failing with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, whose gVisor can say `ENAMETOOLONG` instead; or, for `find`, exported shell variables its count leaves out): like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error (`xargs` status 1, with GNU's `can't call exec() due to argument size restrictions`; `find` status 1)

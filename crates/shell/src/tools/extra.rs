@@ -607,7 +607,7 @@ fn cancelled() -> io::Error {
 }
 
 /// What a command name runs, as of the utility's start.
-pub(super) struct Lookup {
+struct Lookup {
 	/// The utility's `PATH`.
 	path:   Option<String>,
 	/// The utility's working directory.
@@ -616,17 +616,6 @@ pub(super) struct Lookup {
 }
 
 impl Lookup {
-	pub(super) fn for_call(call: &ToolCall, config: &ToolConfig) -> Self {
-		Self {
-			path:   call
-				.env
-				.get(b"PATH")
-				.map(|path| path.to_str_lossy().into_owned()),
-			cwd:    call.cwd.to_path_lossy().into_owned(),
-			config: config.clone(),
-		}
-	}
-
 	/// How `command` runs; `NotFound` when nothing has its name,
 	/// `PermissionDenied` when only files that cannot be executed have it.
 	fn program(&self, command: &ShellCommand) -> io::Result<Program> {
@@ -642,7 +631,7 @@ impl Lookup {
 		let builtin = if has_separator(name) {
 			None
 		} else {
-			self.builtin(name)
+			builtin(&self.config, name.as_encoded_bytes())
 		};
 		match builtin {
 			Some(Builtin::Shell)
@@ -715,30 +704,28 @@ impl Lookup {
 		let name = args.get(skip)?;
 		if name.is_empty()
 			|| name.as_encoded_bytes().first() == Some(&b'-')
-			|| self.builtin(name).is_some()
+			|| builtin(&self.config, name.as_encoded_bytes()).is_some()
 		{
 			return None;
 		}
 		let path = self.find(command.env_changes(), name, cwd).ok()?;
 		Some(Program::Path { path, skip })
 	}
+}
 
-	/// What runs `name` in-process: an engine intrinsic or a shell the engine
-	/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
-	/// them, a tool, an extra this shell offers, or a session command of the
-	/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
-	pub(super) fn builtin(&self, name: &OsStr) -> Option<Builtin> {
-		let name = os_bytes(name);
-		if IntrinsicId::lookup(&name, ModeId::Bash).is_some()
-			|| crate::sys::shebang::is_self_shell(&name)
-		{
-			return Some(Builtin::Shell);
-		}
-		(self.config.lookup(name.as_bstr()).is_some()
-			|| self.config.native_extra(name.as_bstr()).is_some()
-			|| self.config.commands.lookup(name.as_bstr()).is_some())
-		.then_some(Builtin::Added)
+/// What runs `name` in-process: an engine intrinsic or a shell the engine
+/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
+/// them, a tool, an extra this shell offers, or a session command of the
+/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
+pub(super) fn builtin(config: &ToolConfig, name: &[u8]) -> Option<Builtin> {
+	if IntrinsicId::lookup(name, ModeId::Bash).is_some() || crate::sys::shebang::is_self_shell(name)
+	{
+		return Some(Builtin::Shell);
 	}
+	(config.lookup(name.as_bstr()).is_some()
+		|| config.native_extra(name.as_bstr()).is_some()
+		|| config.commands.lookup(name.as_bstr()).is_some())
+	.then_some(Builtin::Added)
 }
 
 /// What a name that runs in-process is.
