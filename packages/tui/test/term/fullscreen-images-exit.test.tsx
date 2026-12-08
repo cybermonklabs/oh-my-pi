@@ -234,6 +234,25 @@ describe("fullscreen handoff on a real terminal grid", () => {
 		expect(s.vt.dump({ history: true })).not.toContain("draft");
 	});
 
+	it.each(["stop", "crash"] as const)(
+		"leaves the normal screen untouched when no transcript is eligible at %s",
+		async exit => {
+			await using s = await session("kitty");
+			s.host.setMouse("drag");
+			const mark = s.terminal.output.length;
+			if (exit === "stop") await s.host.stop();
+			else emergencyTerminalRestore();
+			expect(s.vt.isMainScreen).toBe(true);
+			expect(s.vt.cursor).toMatchObject({ x: 9, y: 1, visible: true });
+			expect([s.vt.mode(7), s.vt.mode(1002), s.vt.mode(2004)]).toEqual([1, 0, 0]);
+			expect(s.terminal.output.slice(mark).join("")).not.toContain("draft");
+			expect(s.vt.dump({ history: true })).not.toContain("draft");
+			expect(s.vt.line(0).trimEnd()).toBe("old shell output");
+			s.vt.write("continued");
+			expect(s.vt.line(1).trimEnd()).toBe("partial> continu");
+		},
+	);
+
 	it.each([false, true])(
 		"restores terminal modes synchronously on a crash (exit transcript=%s)",
 		async exitTranscript => {

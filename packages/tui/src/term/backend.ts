@@ -873,6 +873,8 @@ export class TermBackend {
 		let plan = this.#composeWatched();
 		// An image budget change after painting means the rows it painted are stale.
 		for (let pass = 0; pass < 3 && this.#driver.images?.settle(); pass++) plan = this.#composeWatched();
+		// No transcript to append: leave the normal screen and shell cursor untouched.
+		if (plan.flush && this.#options.screen?.() === "fullscreen" && !plan.history?.rows.length) return;
 		const written = this.#driver.present(plan);
 		// A frame whose history the driver did not write was not drawn inline either: the screen is as it was.
 		if (!plan.history || written === plan.history.id) this.#pin = this.#nextPin;

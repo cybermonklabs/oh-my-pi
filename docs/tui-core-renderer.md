@@ -299,6 +299,8 @@ The renderer never probes the user's scroll position.
 `Host.stop()` flushes before it hands the terminal back
 (`TermBackend.flush(options)`): one last frame writes the eligible settled
 `main` prefix before its first active block and keeps the dock as the viewport.
+A fullscreen flush with no history rows leaves the normal screen and its
+shell cursor untouched instead of writing only the dock.
 A row cap selects the newest whole blocks from that prefix; acknowledgement
 also retires the older omitted blocks. An exiting flush cancels a queued
 destructive clear/replay, preserving history the terminal already owns.
