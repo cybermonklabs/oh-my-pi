@@ -4415,8 +4415,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * A client deferring agent-initiated turns, or a user interrupt that stopped the run,
 	 * folds background deliveries into context. IRC records follow #strandedRecordWakes:
-	 * a `triggerTurn` aside sent since that interrupt still gets its turn. While a paused
-	 * run has wake sources it awaits them; stop-time passes defer to the run's end.
+	 * peers and `triggerTurn` asides sent since that interrupt can still get a turn. While a
+	 * paused run has wake sources it awaits them; stop-time passes defer to the run's end.
 	 */
 	get wakeSources(): WakeSources | undefined {
 		return this.#wakeSources();
@@ -4424,12 +4424,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#wakeSources(): WakeSources | undefined {
 		if (this.#agentInitiatedTurnsSuppressed()) {
-			// A `triggerTurn` aside sent since the interrupt still gets its turn (#strandedRecordWakes),
-			// unless a client that defers agent-initiated turns owns the turn lifecycle.
-			const turnRequested =
+			// Use delivery's decision for queued peers and `triggerTurn` asides, unless a
+			// client that defers agent-initiated turns owns the turn lifecycle.
+			const queued =
 				!this.#clientBridge?.deferAgentInitiatedTurns &&
-				this.#irc.someWakeable(record => this.#turnRequestingAsides.get(record) === this.#userInterruptCount);
-			return turnRequested ? { jobs: [], agents: [], queued: true } : undefined;
+				this.#irc.someWakeable(record => this.#strandedRecordWakes(record));
+			return queued ? { jobs: [], agents: [], queued: true } : undefined;
 		}
 		const jobs = new Set<string>();
 		const manager = this.#asyncJobManager;

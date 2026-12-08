@@ -1615,6 +1615,58 @@ describe("AgentSession triggerTurn aside", () => {
 		expect(runEvents).toEqual(["pause", "end"]);
 	});
 
+	it("keeps an interrupted run open for an ordinary peer queued while drains are paused", async () => {
+		const { session, mock, runEvents } = await createHarness();
+		const streamReached = Promise.withResolvers<void>();
+		const releaseStream = Promise.withResolvers<void>();
+		mock.push(async () => {
+			streamReached.resolve();
+			await releaseStream.promise;
+			return { content: ["Interrupted."] };
+		});
+		let run: Promise<unknown> | undefined;
+		let aborted: Promise<void> | undefined;
+		try {
+			await session.withQueueDrainPaused(async () => {
+				run = session.prompt("LIVE_RUN");
+				await streamReached.promise;
+				aborted = session.abort({ reason: USER_INTERRUPT_LABEL });
+				// The peer arrives after suppression latches, before the aborted loop can stop.
+				expect(
+					await session.deliverIrcMessage({
+						id: "peer-during-abort",
+						from: "Peer",
+						to: "Main",
+						body: "PEER_DURING_ABORT",
+						ts: Date.now(),
+					}),
+				).toBe("injected");
+				releaseStream.resolve();
+				await aborted;
+				await run;
+				await session.waitForIdle();
+				await setImmediate();
+
+				expect(session.getLastAssistantMessage()?.stopReason).toBe("aborted");
+				expect(mock.calls).toHaveLength(1);
+				expect(session.wakeSources).toEqual({ jobs: [], agents: [], queued: true });
+				expect(session.isRunActive).toBe(true);
+				expect(runEvents).toEqual(["pause"]);
+			});
+			await settle(session);
+			await session.waitForRunEnd();
+		} finally {
+			releaseStream.resolve();
+			await aborted?.catch(() => {});
+			await run?.catch(() => {});
+		}
+
+		expect(mock.calls).toHaveLength(2);
+		expect(requestsContaining(mock, "PEER_DURING_ABORT")).toBe(1);
+		expect(runEvents).toEqual(["pause", "end"]);
+		expect(session.isRunActive).toBe(false);
+	});
+
 	it("keeps a run inside a mode-exit teardown open for the aside that teardown parks", async () => {
 		let sent = false;
 		const harness = await createHarness(async () => {
