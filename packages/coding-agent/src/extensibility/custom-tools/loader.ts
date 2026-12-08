@@ -92,9 +92,9 @@ async function loadTool(
 	}
 
 	try {
-		// `reload: false`: a tool module and its helpers are evaluated once per
-		// process and shared, as with a native import; each session still calls
-		// the factory with its own API.
+		// `reload: false` reuses one context, graph walk and entry import per
+		// canonical entry. Other entries and default reloads use separate source
+		// records, including helpers. Each session calls the factory with its own API.
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload: false }))) as {
 			default?: unknown;
 		};
