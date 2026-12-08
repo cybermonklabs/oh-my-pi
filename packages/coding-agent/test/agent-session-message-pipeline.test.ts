@@ -489,13 +489,14 @@ describe("AgentSession message pipeline", () => {
 				],
 				signal: caller.signal,
 			});
-			// Attach before disposal so the expected rejection is never unhandled.
-			const rejected = expect(turn).rejects.toThrow("Session disposed");
+			// Bun's promise matchers wait eagerly; observe settlement without blocking disposal.
+			const settled = turn.catch(() => {});
 			const signal = await entered.promise;
 			await session.dispose();
 			expect(signal.aborted).toBe(true);
 			expect(caller.signal.aborted).toBe(false);
-			await rejected;
+			await settled;
+			await expect(turn).rejects.toThrow("Session disposed");
 			await stopped.promise;
 			agentPauseGate.resume();
 			expect(side.contexts).toHaveLength(0);
