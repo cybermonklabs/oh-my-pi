@@ -748,43 +748,49 @@ async function scanSessionFileOnce(
 }
 
 async function collectSessionsFromFileStride(
-	files: string[],
-	storage: SessionStorage,
+	files: readonly string[],
+	scan: (file: string) => Promise<SessionInfo | undefined>,
 	startIndex: number,
 	stride: number,
-	withStatus: boolean,
-	fresh: boolean,
 ): Promise<SessionInfo[]> {
 	const sessions: SessionInfo[] = [];
 
 	for (let i = startIndex; i < files.length; i += stride) {
-		const session = await scanSessionFile(files[i], storage, withStatus, undefined, fresh);
+		const session = await scan(files[i]);
 		if (session) sessions.push(session);
 	}
 
 	return sessions;
 }
 
-/** The sessions `files` hold, newest first; `fresh` reads stored headers and caches nothing (see {@link scanSessionFileOnce}). */
-async function collectSessionsFromFiles(
-	files: string[],
-	storage: SessionStorage,
-	withStatus: boolean,
-	fresh = false,
+/** The rows `scan` returns for `files`, newest first, read by a bounded number of workers striding over `files`. */
+async function collectSessions(
+	files: readonly string[],
+	scan: (file: string) => Promise<SessionInfo | undefined>,
 ): Promise<SessionInfo[]> {
 	const workerCount = getSessionListWorkerCount(files.length);
 	const sessions =
 		workerCount === 1
-			? await collectSessionsFromFileStride(files, storage, 0, 1, withStatus, fresh)
+			? await collectSessionsFromFileStride(files, scan, 0, 1)
 			: (
 					await Promise.all(
 						Array.from({ length: workerCount }, (_, workerIndex) =>
-							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, withStatus, fresh),
+							collectSessionsFromFileStride(files, scan, workerIndex, workerCount),
 						),
 					)
 				).flat();
 
 	return sessions.sort(compareNewestFirst);
+}
+
+/** The sessions `files` hold, newest first; `fresh` reads stored headers and caches nothing (see {@link scanSessionFileOnce}). */
+function collectSessionsFromFiles(
+	files: string[],
+	storage: SessionStorage,
+	withStatus: boolean,
+	fresh = false,
+): Promise<SessionInfo[]> {
+	return collectSessions(files, file => scanSessionFile(file, storage, withStatus, undefined, fresh));
 }
 
 /** Newest `modified` first; ties break on `created`, then path, so every listing orders alike. */
@@ -974,10 +980,11 @@ export interface PickerListing extends SessionListing<SessionInfo> {
 /**
  * Resume-picker listing of `sessionDir` plus `siblingDirs` (the folder's
  * session directories in other worktrees). `sessions` holds the rows whose
- * title history.db indexes, validated against their current content. `complete`
- * settles with the full scan, newest first, untitled empties dropped unless
- * pinned. Both passes reuse the stat-keyed scan cache. With no validated
- * indexed rows, `sessions` waits for the full scan.
+ * title history.db indexes, validated against their current header. A titled
+ * file longer than 4 KiB reads only that prefix; prompt and status wait for
+ * `complete`. The full scan settles newest first, untitled empties dropped
+ * unless pinned, and keeps its stat-keyed cache. With no validated indexed
+ * rows, `sessions` waits for the full scan.
  */
 export async function listSessionsForPicker(
 	sessionDir: string,
@@ -1040,7 +1047,7 @@ async function pickerListing(
 	const useIndex = storage instanceof FileSessionStorage;
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
 	const sessions = filterSessionsForPicker(await indexedSessions(files, titles, storage), pinnedIds);
-	// Reuse the validated candidates through the scan cache while scanning the remaining files.
+	// Start completion after header validation; header-only rows leave its full-scan cache untouched.
 	const complete = scan().then(scanned => {
 		if (useIndex) indexScannedTitles(scanned, titles);
 		return filterSessionsForPicker(scanned, pinnedIds);
@@ -1050,7 +1057,7 @@ async function pickerListing(
 
 /**
  * Preliminary picker rows for files selected by the title index. The index selects candidates, never supplies
- * identity or title: scan their current content with the same bounded concurrency and cache as the full listing.
+ * identity or title: validate their adopted headers with bounded concurrency, leaving body metadata to completion.
  * Keep one validated row per adopted session id.
  */
 async function indexedSessions(
@@ -1063,7 +1070,7 @@ async function indexedSessions(
 		const id = sessionIdFromSessionPath(file);
 		return id !== undefined && sanitizeSessionName(titles.get(id)) !== undefined;
 	});
-	const sessions = await collectSessionsFromFiles(candidates, storage, true);
+	const sessions = await collectSessions(candidates, file => scanIndexedSessionFile(file, storage));
 	const seen = new Set<string>();
 	return sessions.filter(session => {
 		if (seen.has(session.id)) return false;
@@ -1072,9 +1079,40 @@ async function indexedSessions(
 	});
 }
 
+/** Read an indexed candidate's adopted header, retaining the full scan when its prefix already holds the file. */
+async function scanIndexedSessionFile(file: string, storage: SessionStorage): Promise<SessionInfo | undefined> {
+	let stat: SessionStorageStat;
+	try {
+		stat = storage.statSync(file);
+	} catch {
+		return undefined;
+	}
+	// When the whole file fits in the prefix, file storage slices the tail from those same bytes, without another
+	// read. Keep the existing full scan and cache for that case, including its prompt, status and empty filtering.
+	if (stat.size <= SESSION_LIST_PREFIX_BYTES) return scanSessionFile(file, storage, true, stat);
+	const header = await adoptedListHeader(file, storage, stat.size);
+	if (!header) return undefined;
+	// A cleared title needs the usual prompt/turn evidence before the picker can decide whether the row is empty.
+	if (!sanitizeSessionName(header.title)) return scanSessionFile(file, storage, true, stat);
+	return {
+		path: file,
+		id: header.id,
+		cwd: header.cwd ?? "",
+		title: header.title,
+		parentSessionPath: header.parentSession,
+		continuationOf: header.continuationOf,
+		created: new Date(header.timestamp ?? ""),
+		modified: stat.mtime,
+		messageCount: 0,
+		size: stat.size,
+		firstMessage: "",
+		allMessagesText: "",
+	};
+}
+
 /**
- * Upsert the scanned titles history.db lacks or holds differently, e.g. of
- * sessions titled before the index existed, so the next listing pre-populates them.
+ * Upsert the scanned titles history.db lacks or holds differently, so a later
+ * listing can select those files as candidates for current-header validation.
  */
 function indexScannedTitles(sessions: readonly SessionInfo[], indexed: ReadonlyMap<string, string>): void {
 	const changed = new Map<string, string>();
