@@ -47,7 +47,14 @@ export interface SessionStorageBackend {
 	append(path: string, line: string, mtimeMs: number): Promise<void>;
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
+	/** Remove only the supplied paths, without discovering directory children. */
 	remove(paths: string[]): Promise<void>;
+	/**
+	 * Remove `paths` and keys discovered under `dir` in the same atomic step.
+	 * Without this capability, directory deletion keeps its original captured
+	 * paths and per-path publication ordering through `remove`.
+	 */
+	removeDirectory?(paths: string[], dir: string): Promise<void>;
 	move(src: string, dst: string, mtimeMs: number): Promise<void>;
 }
 
@@ -75,6 +82,8 @@ interface EnqueueOptions {
 	 * superseding title update over a failed one).
 	 */
 	abortOnPredecessorFailure?: boolean;
+	/** Hold later publications of new children until this directory removal settles. */
+	removePrefix?: string;
 }
 
 /** Optimistic index entry a queued append installed, kept for failure rollback. */
@@ -129,6 +138,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #pathTails = new Map<string, Promise<void>>();
 	readonly #pathPending = new Map<string, Promise<void>>();
 	readonly #drainPending = new Set<Promise<void>>();
+	readonly #directoryTails = new Map<string, { paths: ReadonlySet<string>; tail: Promise<void> }>();
 	/**
 	 * Live optimistic index frames per path, oldest first. Every synchronous
 	 * index update whose backend op is still queued pushes a frame; settlement
@@ -425,6 +435,15 @@ export class IndexedSessionStorage implements SessionStorage {
 		}
 
 		for (const path of paths) await this.#awaitPath(path);
+		const removeDirectory = this.#backend.removeDirectory;
+		if (removeDirectory) {
+			// Only directory-aware backends can discover and delete new children.
+			// Include their index entries and wait for their existing publications.
+			const declared = new Set(paths);
+			for (const key of this.#index.keys()) {
+				if (key.startsWith(prefix) && !declared.has(key)) paths.push(key);
+			}
+		}
 
 		const previous = new Map<string, IndexEntry>();
 		for (const path of paths) {
@@ -438,7 +457,14 @@ export class IndexedSessionStorage implements SessionStorage {
 
 		let removeError: Error | undefined;
 		try {
-			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
+			await this.#enqueuePaths(
+				paths,
+				() => {
+					if (removeDirectory) return removeDirectory.call(this.#backend, paths, prefix);
+					return this.#backend.remove(paths);
+				},
+				{ trackDrain: false, removePrefix: removeDirectory ? prefix : undefined },
+			);
 			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
 			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
@@ -655,6 +681,9 @@ export class IndexedSessionStorage implements SessionStorage {
 			path =>
 				(options.abortOnPredecessorFailure ? this.#pathPending.get(path) : this.#pathTails.get(path)) ?? RESOLVED,
 		);
+		for (const [prefix, removal] of this.#directoryTails) {
+			if (unique.some(path => path.startsWith(prefix) && !removal.paths.has(path))) previous.push(removal.tail);
+		}
 		const operation = Promise.all(previous).then(task);
 		const tracked = operation.catch(err => {
 			const error = toError(err);
@@ -662,6 +691,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			throw error;
 		});
 		const tail = tracked.catch(() => {});
+		// Capture predecessors before installing the gate: this delete must never
+		// wait for a new child's publication that is itself waiting for the delete.
+		const removePrefix = options.removePrefix;
+		if (removePrefix !== undefined) {
+			this.#directoryTails.set(removePrefix, { paths: new Set(unique), tail });
+		}
 		for (const path of unique) {
 			this.#pathTails.set(path, tail);
 			this.#pathPending.set(path, tracked);
@@ -669,6 +704,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
+			}
+			if (removePrefix !== undefined && this.#directoryTails.get(removePrefix)?.tail === tail) {
+				this.#directoryTails.delete(removePrefix);
 			}
 		});
 		tracked

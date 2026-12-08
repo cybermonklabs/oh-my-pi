@@ -4,7 +4,10 @@ export interface FakeRedis extends RedisSessionStorageClient {
 	calls: { method: string; args: unknown[] }[];
 	strings: Map<string, string>;
 	hashes: Map<string, Map<string, string>>;
-	/** Make the next call to `method` reject with `error`. */
+	/**
+	 * Make the next call to `method` reject with `error`. An `OMP_REMOVE` script also consumes an armed `del`
+	 * or `hdel` failure at its matching internal step, rejects its `send`, and records no internal call.
+	 */
 	failNext(method: string, error: Error): void;
 }
 
@@ -14,6 +17,11 @@ export function createFakeRedis(): FakeRedis {
 	const hashes = new Map<string, Map<string, string>>();
 	const calls: FakeRedis["calls"] = [];
 	const failures = new Map<string, Error>();
+	const takeFailure = (method: string) => {
+		const error = failures.get(method);
+		failures.delete(method);
+		if (error) throw error;
+	};
 	const getHash = (key: string) => {
 		let h = hashes.get(key);
 		if (!h) hashes.set(key, (h = new Map()));
@@ -23,9 +31,7 @@ export function createFakeRedis(): FakeRedis {
 		<A extends unknown[], R>(method: string, fn: (...args: A) => R) =>
 		async (...args: A) => {
 			calls.push({ method, args });
-			const error = failures.get(method);
-			failures.delete(method);
-			if (error) throw error;
+			takeFailure(method);
 			return fn(...args);
 		};
 	const appendTo = (key: string, value: string) => {
@@ -62,6 +68,23 @@ export function createFakeRedis(): FakeRedis {
 				getHash(keys[0]).set(argv[0], argv[1]);
 				getHash(keys[1]).set(argv[0], argv[2]);
 				return 1;
+			}
+			if (script.startsWith("-- OMP_REMOVE")) {
+				const [filePrefix, directoryKey] = argv;
+				const fileKeys = keys.slice(2);
+				const declared = new Set(fileKeys);
+				const discovered = [...strings.keys()]
+					.filter(key => key.startsWith(directoryKey) && !declared.has(key))
+					.map(key => key.slice(filePrefix.length));
+				if (discovered.length > 0) return [0, ...discovered];
+				takeFailure("del");
+				for (const key of fileKeys) strings.delete(key);
+				const paths = fileKeys.map(key => key.slice(filePrefix.length));
+				for (const hashKey of keys.slice(0, 2)) {
+					takeFailure("hdel");
+					for (const path of paths) hashes.get(hashKey)?.delete(path);
+				}
+				return [1];
 			}
 			throw new Error("Unsupported Redis script");
 		}),

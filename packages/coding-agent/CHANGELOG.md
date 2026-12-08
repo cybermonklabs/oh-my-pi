@@ -17,6 +17,7 @@
 
 ### Fixed
 
+- Deleting a Redis-backed session also removes artifacts that another agent renamed just before deletion, except for Redis users denied `EVAL`, whose deletes keep the previous behavior.
 - Resuming a session file stored under a named profile (`--resume ~/.omp/profiles/<name>/…`) now opens it in that profile; a conflicting `--profile` is refused ([#22120](https://github.com/can1357/oh-my-pi/issues/22120))
 - A custom `SYSTEM.md` is separated from the sections omp appends (skills, rules, secret placeholders) by a blank line instead of running into them ([#22208](https://github.com/can1357/oh-my-pi/issues/22208))
 - A tool command's approval prompt no longer lets its `bash` timeout run out while you decide, and a prompt left by a cancelled or finished run closes instead of running the tool when answered later ([#22214](https://github.com/can1357/oh-my-pi/issues/22214))

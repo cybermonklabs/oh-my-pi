@@ -698,6 +698,20 @@ Implementations and adapters:
 
 `SessionStorageWriter` exposes `append`, optional `appendSync`, `flush`, optional `flushSync`, `isOpen`, `close`, and `getError`.
 
+### Redis session storage
+
+`RedisSessionStorage.deleteSessionWithArtifacts()` deletes the transcript and its artifact directory with the `OMP_REMOVE` Lua script. Each script starts with a read-only discovery step: it SCANs the keyspace with a literal, escaped directory pattern. When it finds a file key under the directory that the client did not declare, it returns those paths and writes nothing; the client declares them and sends the script again. The first script whose scan finds no undeclared key performs the one atomic deletion, so a child that a peer renamed before that script ran is deleted too. Redis checks permissions for every declared key, including the metadata and title hashes, before each script runs.
+
+A delete sends at most six scripts, so it can scan the whole keyspace up to six times. Each script blocks other Redis commands while it runs, which makes deletion costly on a large shared keyspace; `scanCount` sets the SCAN batch hint, not the total work. When the last script still discovers an undeclared child, deletion rejects with `Redis session directory kept changing during removal: <directory>`. Discovery attempts write nothing, so the local entries are restored as unconfirmed, and history and stats stay because the transcript is still present.
+
+The deletion step deletes file keys first, then metadata hash fields, then title hash fields, each in chunks for Lua's argument limit. Redis does not roll back a script error: an error in the metadata step leaves the file keys deleted and the hashes untouched, the same partial state as the native DEL, metadata HDEL, title HDEL order.
+
+If Redis refuses the EVAL command itself with an ACL `NOPERM` or unknown-command reply, directory deletion falls back to the native DEL, metadata HDEL, title HDEL calls. This fallback retains the old race: a peer rename between capturing the path list and DEL can leave the renamed child and its metadata behind. Errors raised inside a running script, and declared-key permission errors, do not trigger the fallback. Single-file `unlink` still uses the separate native calls.
+
+The backend's optional `removeDirectory(paths, dir)` capability enables discovery and the same-store publication gate: children this store published before the delete was enqueued are included in it, and later same-store writes or moves into the directory wait until the delete settles. Backends without `removeDirectory`, such as SQL and third-party backends, delete only the captured paths through `remove(paths)` with their existing per-path queue ordering. Only on those backends does a child published while the delete waits on its captured paths survive in both the backend and the local index.
+
+The real-server cases in `test/session/redis-session-delete-window.test.ts` run only when `OMP_TEST_REDIS_URL` names a disposable Redis whose user may run ACL SETUSER and ACL DELUSER. Each case writes under its own random prefix and removes only its keys and test user.
+
 ### Manual storage maintenance
 
 `omp gc` previews maintenance by default; `--apply` is required to sweep unreferenced blobs, archive eligible cold sessions, checkpoint database WALs, or prune stale state. Storage maintenance is separate from model-context compaction.

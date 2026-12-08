@@ -38,7 +38,7 @@ export interface RedisSessionStorageOptions {
 	 */
 	prefix?: string;
 	/**
-	 * Maximum number of keys returned per SCAN batch when warming the metadata index.
+	 * SCAN batch-size hint for warming the metadata index and discovering directory children.
 	 * Default 500.
 	 */
 	scanCount?: number;
@@ -46,6 +46,7 @@ export interface RedisSessionStorageOptions {
 
 const DEFAULT_PREFIX = "omp:sessions:";
 const DEFAULT_SCAN_COUNT = 500;
+const REMOVE_ATTEMPTS = 6;
 
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 local expected = ARGV[6]
@@ -76,6 +77,53 @@ const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return 1`;
+
+const REMOVE_SCRIPT = `-- OMP_REMOVE
+if redis.replicate_commands then redis.replicate_commands() end
+local declared = {}
+local paths = {}
+for i = 3, #KEYS do
+	declared[KEYS[i]] = true
+	paths[#paths + 1] = string.sub(KEYS[i], string.len(ARGV[1]) + 1)
+end
+local discovery = {0}
+local seen = {}
+local cursor = "0"
+repeat
+	local batch = redis.call("SCAN", cursor, "MATCH", ARGV[3], "COUNT", ARGV[4])
+	cursor = batch[1]
+	for _, key in ipairs(batch[2]) do
+		if string.sub(key, 1, string.len(ARGV[2])) == ARGV[2] and not declared[key] and not seen[key] then
+			seen[key] = true
+			discovery[#discovery + 1] = string.sub(key, string.len(ARGV[1]) + 1)
+		end
+	end
+until cursor == "0"
+if #discovery > 1 then return discovery end
+for first = 3, #KEYS, 500 do
+	redis.call("DEL", unpack(KEYS, first, math.min(first + 499, #KEYS)))
+end
+for first = 1, #paths, 500 do
+	redis.call("HDEL", KEYS[1], unpack(paths, first, math.min(first + 499, #paths)))
+end
+for first = 1, #paths, 500 do
+	redis.call("HDEL", KEYS[2], unpack(paths, first, math.min(first + 499, #paths)))
+end
+return {1}`;
+
+/** Escape Redis glob syntax so a SCAN pattern matches `text` literally. */
+function literalGlob(text: string): string {
+	return text.replace(/[\\*?[\]]/g, "\\$&");
+}
+
+/** Only dispatch-time refusals of EVAL, never errors raised while a script runs. */
+function isEvalRefused(error: unknown): boolean {
+	const message = toError(error).message;
+	return (
+		/^NOPERM (?:this user|User .+) has no permissions to run the ['`]eval['`] command\b/is.test(message) ||
+		/^ERR unknown command ['`]eval['`](?:,|$)/i.test(message)
+	);
+}
 
 function encodeTitleMeta(title: SessionTitleUpdate): string {
 	return JSON.stringify(title);
@@ -247,6 +295,39 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		await this.#client.del(...paths.map(path => this.#fileKey(path)));
 		await this.#client.hdel(this.#metaKey(), ...paths);
 		await this.#client.hdel(this.#titleMetaKey(), ...paths);
+	}
+
+	async removeDirectory(paths: string[], dir: string): Promise<void> {
+		if (paths.length === 0) return;
+		const declared = new Set(paths);
+		const filePrefix = this.#fileKey("");
+		const directoryKey = this.#fileKey(dir);
+		const directoryPattern = `${literalGlob(directoryKey)}*`;
+		for (let attempt = 0; attempt < REMOVE_ATTEMPTS; attempt++) {
+			let result: unknown;
+			try {
+				result = await this.#client.send("EVAL", [
+					REMOVE_SCRIPT,
+					String(declared.size + 2),
+					this.#metaKey(),
+					this.#titleMetaKey(),
+					...Array.from(declared, path => this.#fileKey(path)),
+					filePrefix,
+					directoryKey,
+					directoryPattern,
+					String(this.#scanCount),
+				]);
+			} catch (err) {
+				if (!isEvalRefused(err)) throw err;
+				// EVAL never ran. Preserve the native DEL/HDEL/HDEL behavior for this user.
+				return this.remove(paths);
+			}
+			if (!Array.isArray(result) || Number(result[0]) !== 0) return;
+			if (attempt === REMOVE_ATTEMPTS - 1) {
+				throw new Error(`Redis session directory kept changing during removal: ${dir}`);
+			}
+			for (const path of result.slice(1)) declared.add(String(path));
+		}
 	}
 
 	async move(src: string, dst: string, mtimeMs: number): Promise<void> {

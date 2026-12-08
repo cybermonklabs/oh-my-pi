@@ -86,39 +86,40 @@ describe("SessionManager + RedisSessionStorage", () => {
 	});
 
 	it("does not count a session as resumable while its Redis removal is in flight", async () => {
-		// remove() deletes the file key before the metadata HDEL; an exit-time resume hint read
-		// while the HDEL is stalled would advertise a session whose content is already gone.
+		// The removal script has deleted the content, but its reply is still in flight:
+		// an exit-time resume hint must not advertise a session whose content is already gone.
 		const redis = createFakeRedis();
-		const hdelStarted = Promise.withResolvers<void>();
-		const allowHdel = Promise.withResolvers<void>();
-		const hdel = redis.hdel.bind(redis);
-		redis.hdel = async (key, ...fields) => {
-			hdelStarted.resolve();
-			await allowHdel.promise;
-			return hdel(key, ...fields);
+		const removeRan = Promise.withResolvers<void>();
+		const allowReply = Promise.withResolvers<void>();
+		const send = redis.send.bind(redis);
+		redis.send = async (command, args) => {
+			const result = await send(command, args);
+			if (args[0].startsWith("-- OMP_REMOVE")) {
+				removeRan.resolve();
+				await allowReply.promise;
+			}
+			return result;
 		};
 		const { storage, sessionDir } = await setup("removing", redis);
 		const { manager, sessionFile } = await createOnDisk(storage, sessionDir);
 		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
 
 		const removal = manager.dropSession(sessionFile);
-		await hdelStarted.promise;
+		await removeRan.promise;
 		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
 		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
 
-		allowHdel.resolve();
+		allowReply.resolve();
 		await removal;
 		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
 	});
 
 	it("keeps a session unconfirmed after a Redis removal fails past its file delete", async () => {
-		// remove() deletes the file key, then the metadata HDEL rejects: the rollback restores the
-		// index entry, but the content is gone, so an exit-time resume hint must not offer it.
+		// The removal script deletes the file key, then its metadata HDEL rejects: the rollback
+		// restores the index entry, but the missing content must not appear in an exit-time resume hint.
 		const { redis, storage, sessionDir } = await setup("failed-removal");
 		const { manager, sessionFile } = await createOnDisk(storage, sessionDir);
-		redis.hdel = async () => {
-			throw new Error("connection lost");
-		};
+		redis.failNext("hdel", new Error("connection lost"));
 
 		await expect(manager.dropSession(sessionFile)).rejects.toThrow("connection lost");
 		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);

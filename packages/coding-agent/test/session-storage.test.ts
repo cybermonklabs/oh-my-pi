@@ -366,6 +366,70 @@ CREATE TABLE composer_prediction_accepts (
 		}
 	});
 
+	it("keeps a child published during a captured-path wait on snapshot-only backends", async () => {
+		const draft = `${sessionPath.slice(0, -6)}/draft`;
+		const child = `${sessionPath.slice(0, -6)}/new-child`;
+		const content = header("snapshot-delete", tempDir);
+		const files = new Map([
+			[sessionPath, content],
+			[draft, "old draft"],
+		]);
+		const writeStarted = Promise.withResolvers<void>();
+		const allowWrite = Promise.withResolvers<void>();
+		const indexed = new IndexedSessionStorage(
+			stubBackend({
+				loadIndex: async () =>
+					Array.from(files, ([path, body]) => ({ path, size: Buffer.byteLength(body), mtimeMs: 1 })),
+				readFull: async path => files.get(path) ?? null,
+				writeFull: async (path, body) => {
+					if (path === draft) {
+						writeStarted.resolve();
+						await allowWrite.promise;
+					}
+					files.set(path, body);
+				},
+				remove: async paths => {
+					for (const path of paths) files.delete(path);
+				},
+			}),
+		);
+		await indexed.initialize();
+		indexed.writeTextSync(draft, "pending draft");
+		await writeStarted.promise;
+
+		const readStarted = Promise.withResolvers<void>();
+		const transcript = Promise.withResolvers<string>();
+		vi.spyOn(indexed, "readText").mockImplementationOnce(() => {
+			readStarted.resolve();
+			return transcript.promise;
+		});
+		const deletion = indexed.deleteSessionWithArtifacts(sessionPath, {
+			historyDbPath: path.join(tempDir, "history.db"),
+			statsDbPath: path.join(tempDir, "stats.db"),
+		});
+		try {
+			await readStarted.promise;
+			transcript.resolve(content);
+			// The delete registered its await first. Our await resumes after it
+			// captures the paths and yields on the first per-path predecessor.
+			await transcript.promise;
+			indexed.writeTextSync(child, "new child");
+			await indexed.confirmWrites(child);
+			expect(files.get(child)).toBe("new child");
+		} finally {
+			transcript.resolve(content);
+			allowWrite.resolve();
+			await deletion;
+			await indexed.drain();
+		}
+
+		expect([...files]).toEqual([[child, "new child"]]);
+		expect(indexed.existsSync(sessionPath)).toBe(false);
+		expect(indexed.existsSync(draft)).toBe(false);
+		expect(indexed.existsSync(child)).toBe(true);
+		expect(await indexed.readText(child)).toBe("new child");
+	});
+
 	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"deletes an unreadable transcript even though its rows cannot be resolved",
 		async () => {
