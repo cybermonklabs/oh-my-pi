@@ -1607,6 +1607,39 @@ describe("RelayBridge multiple extension instances", () => {
 		expect(bridge.listTargets().map(t => t.title)).toEqual(["Chrome tab"]);
 	});
 
+	// SOURCE-DERIVED predictions, not observed: b645a3d4 fails restoration because it permanently records
+	// a hello omission for the named browser session. Deployed base 9058ab9d restores the target through both branches.
+	for (const recovery of ["tabUpdated", "hello"] as const) {
+		it(`restores a live target through ${recovery} after a stale uncounted hello omits it`, () => {
+			const bridge = new RelayBridge({});
+			const initial = new FakeExtSocket();
+			const baseline = tab({ tabId: 1, url: "https://example.com/stable" });
+			connectInstance(bridge, initial, "chrome", [baseline], [], "run-1");
+			bridge.extMessage(
+				initial,
+				JSON.stringify({ t: "tabCreated", tab: tab({ tabId: 2, url: "https://example.com/live" }) }),
+			);
+			expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([
+				[pageId(1, "chrome/run-1"), "https://example.com/stable"],
+				[pageId(2, "chrome/run-1"), "https://example.com/live"],
+			]);
+
+			const reconnected = new FakeExtSocket();
+			connectInstance(bridge, reconnected, "chrome", [baseline], [], "run-1");
+			// No tabRemoved event occurred: omission must not reject later reports from this browser run.
+			const fresh = tab({ tabId: 2, url: "https://example.com/fresh" });
+			if (recovery === "tabUpdated") {
+				bridge.extMessage(reconnected, JSON.stringify({ t: "tabUpdated", tab: fresh }));
+			} else {
+				connectInstance(bridge, new FakeExtSocket(), "chrome", [baseline, fresh], [], "run-1");
+			}
+			expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([
+				[pageId(1, "chrome/run-1"), "https://example.com/stable"],
+				[pageId(2, "chrome/run-1"), "https://example.com/fresh"],
+			]);
+		});
+	}
+
 	it("replaces the socket, resets runtime state, and keeps the registry when the same instance reconnects", async () => {
 		const bridge = new RelayBridge({});
 		const first = new FakeExtSocket();
