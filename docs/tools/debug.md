@@ -263,7 +263,7 @@ GDB example for an OpenOCD remote target:
    - `system` — formatted OS/arch/CPU/memory/version/cwd/shell/terminal dump.
    - `terminal` — formatted terminal subprotocol/geometry/scrollback state dump.
    - `protocols` — terminal protocol test: desktop-notification side effect plus a probe panel sampling special protocols.
-   - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, removal of saved tool outputs from sessions unused for 30 days.
+   - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, removal of saved tool outputs last modified more than 30 days ago.
 
 ## Side Effects
 
@@ -274,7 +274,7 @@ GDB example for an OpenOCD remote target:
    - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
    - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
    - Log source reads daily log files from the logs dir.
-   - Artifact-cache cleanup removes saved tool outputs (and their staging files and replacement backups) from sessions unused for 30 days. It then removes only the folders it leaves empty. Transcripts and other session files stay.
+   - Artifact-cache cleanup removes saved tool outputs (and their staging files and replacement backups) last modified more than 30 days ago. Session use does not affect eligibility. It then removes only the folders it leaves empty. Transcripts and other session files stay.
    - `resolveRawSseDebugBuffer()` reuses an explicit `rawSseDebugBuffer` property on the owner when present, otherwise caches a buffer under a private `Symbol("debug.rawSseBuffer")` key (silently skipped when the owner is non-extensible).
 - Network
    - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.
@@ -293,7 +293,7 @@ GDB example for an OpenOCD remote target:
    - `remote-debugger.ts` caches the live inspector endpoint and coalesces concurrent starts; the underlying Bun inspector is one-way for the process.
    - Each call waits for every earlier call of its batch, so the debug calls of one message run in order.
 - User-visible prompts / interactive UI
-   - The debug selector asks for confirmation before removing saved tool outputs from sessions unused for 30 days. Transcripts and other session files stay.
+   - The debug selector asks for confirmation before removing saved tool outputs last modified more than 30 days ago. Transcripts and other session files stay.
    - Performance profiling temporarily hijacks editor Enter/Escape handlers until profiling stops.
    - Log/raw-SSE viewers replace the editor pane with custom components.
 - Background work / cancellation
@@ -324,7 +324,7 @@ GDB example for an OpenOCD remote target:
    - `session-logs.txt` holds the last `MAX_LOG_LINES` same-day records whose `sessionId` is the bundled session's or one of its bundled subagent transcripts', read from whole files, not tails
    - artifact inclusion recursively follows only the current session's artifact subtree; there is no separate ten-subagent cap
 - Interactive profiling windows in `packages/coding-agent/src/debug/index.ts`: both performance and work reports request `getWorkProfile(30)`.
-- Saved tool outputs are eligible for removal after 30 days of session inactivity by default. The confirmation text names the same 30 days, and the clear keeps transcripts and other session files.
+- By default, saved tool outputs are eligible for removal when last modified more than 30 days ago, regardless of session use. The confirmation text names the same 30 days, and the clear keeps transcripts and other session files.
 
 ## Errors
 

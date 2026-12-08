@@ -94,7 +94,7 @@ const DEBUG_MENU_ITEMS = [
 	{
 		id: "clear-cache",
 		label: "Clear: artifact cache",
-		detail: `Remove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days`,
+		detail: `Remove saved tool outputs last modified more than ${ARTIFACT_CACHE_MAX_AGE_DAYS} days ago`,
 	},
 ] as const;
 
