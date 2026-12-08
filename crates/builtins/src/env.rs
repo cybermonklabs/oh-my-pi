@@ -162,8 +162,7 @@ impl Utility for Env {
 	}
 
 	fn run(self, host: &mut Host) -> i32 {
-		let utf8 = locale::ctype_is_utf8(host);
-		let mut run = Run { host, utf8, debug: false };
+		let mut run = Run { host, debug: false };
 		let matches = match self.parsed {
 			Parsed::Matches(matches) => Ok(matches),
 			Parsed::SplitString(argv) => run.expand_split_strings(argv),
@@ -412,9 +411,6 @@ type Exit = i32;
 /// One `env` invocation in progress.
 struct Run<'h> {
 	host:  &'h mut Host,
-	/// Whether the shell's `LC_CTYPE` is UTF-8, which decides whether
-	/// non-ASCII characters print as-is.
-	utf8:  bool,
 	debug: bool,
 }
 
@@ -674,7 +670,9 @@ impl Run<'_> {
 		style: QuotingStyle,
 		terminator: u8,
 	) -> Result<Exit, Exit> {
-		let encoding = if self.utf8 {
+		// Options, assignments and env0 files change only the output environment,
+		// never the host locale used to encode it.
+		let encoding = if locale::ctype_is_utf8(self.host) {
 			UEncoding::Utf8
 		} else {
 			UEncoding::Ascii
@@ -1754,6 +1752,34 @@ mod tests {
 		let (_, out, err) = env_in(&dir, &["-i", "A=b c"], &[("QUOTING_STYLE", "sh")]).await;
 		assert_eq!(out, "A='b c'\n");
 		assert_eq!(err, "env: ignoring invalid value of environment variable QUOTING_STYLE: 'sh'\n");
+	}
+
+	/// Printing uses the invoking host's CTYPE, not locale assignments in the
+	/// environment being printed, including after -S expansion or env0 reads.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn printed_environment_keeps_the_host_ctype_after_environment_changes() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("vars"), b"LC_ALL=C\0TEXT=\xc3\xa9\0").unwrap();
+		let utf8 = crate::locale::utf8_locale();
+		let vars = [("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")];
+		for args in [
+			&["-i", "LC_ALL=C", "TEXT=é"][..],
+			&["-S", "-i LC_ALL=C TEXT=é"],
+			&["-i", "--env0-from=vars"],
+		] {
+			let result = env_in(dir.path(), args, &vars).await;
+			assert_eq!(result, (0, "LC_ALL=C\nTEXT=é\n".to_owned(), String::new()), "{args:?}");
+		}
+		let assignment = format!("LC_ALL={utf8}");
+		let (code, out, err) =
+			env_in(dir.path(), &["-i", &assignment, "TEXT=é"], &[("LC_ALL", "C")]).await;
+		assert_eq!(code, 0);
+		assert!(err.is_empty(), "{err}");
+		assert!(!out.contains('é'), "the output's LC_ALL must not change the host's ASCII encoding: {out}");
+		assert_eq!(out.lines().next(), Some(assignment.as_str()));
+		assert!(out.contains("\\303\\251"), "the original UTF-8 bytes must remain escaped: {out}");
+		assert_eq!(out.lines().count(), 2);
 	}
 
 	/// Contract: usage errors exit 125 with nothing on stdout; a whitespace
