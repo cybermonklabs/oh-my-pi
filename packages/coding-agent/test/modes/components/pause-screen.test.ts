@@ -457,6 +457,70 @@ describe("pause screen", () => {
 		},
 	);
 
+	it.each([
+		["paste alone", "\x1b[200~ \r\x03\x1b[201~", [{ type: "paste", paste: { text: " \r\x03" } }], "\r"],
+		[
+			"paste with trailing Enter in the same read",
+			"\x1b[200~pasted text\x1b[201~\r",
+			[
+				{ type: "paste", paste: { text: "pasted text" } },
+				{ type: "key", key: { id: "enter", kind: "press", afterPaste: true } },
+			],
+			"\r",
+		],
+		["Kitty Enter release", "\x1b[13;1:3u", [{ type: "key", key: { id: "enter", kind: "release" } }], "\x1b[13;1:1u"],
+		["Kitty Space release", "\x1b[32;1:3u", [{ type: "key", key: { id: "space", kind: "release" } }], "\x1b[32;1:1u"],
+		[
+			"Kitty Ctrl+C release",
+			"\x1b[99;5:3u",
+			[{ type: "key", key: { id: "ctrl+c", kind: "release" } }],
+			"\x1b[99;5:1u",
+		],
+	] as const)(
+		"keeps holding without forwarding %s until a later deliberate press",
+		async (_name, raw, expected, resume) => {
+			const run = startPause();
+			const composerKey = vi.spyOn(run.ctx.composer.field.handlers, "onKey");
+			const composerPaste = vi.spyOn(run.ctx.composer.field.handlers, "onPaste");
+			const unhandledKey = vi.fn(() => false);
+			const removeGlobalKey = run.ctx.addGlobalKeyHandler(unhandledKey);
+			run.ctx.composer.setText("unsent draft");
+			try {
+				const events = decodeInput(raw, { kitty: true });
+				expect(events).toMatchObject(expected);
+				for (const event of events) run.ctx.shell.input(event);
+				await Promise.resolve();
+				expect(run.ctx.shell.overlays.open()).toBe(true);
+				expect(agentPauseGate.paused).toBe(true);
+				expect(composerKey).not.toHaveBeenCalled();
+				expect(composerPaste).not.toHaveBeenCalled();
+				expect(unhandledKey).not.toHaveBeenCalled();
+				expect(run.ctx.composer.text()).toBe("unsent draft");
+
+				const resumeEvents = decodeInput(resume, { kitty: true });
+				expect(resumeEvents).toMatchObject([{ type: "key", key: { kind: "press" } }]);
+				for (const event of resumeEvents) {
+					if (event.type === "key") expect(event.key.afterPaste).toBeUndefined();
+					run.ctx.shell.input(event);
+				}
+				await run.done;
+				expect(run.ctx.shell.overlays.open()).toBe(false);
+				expect(agentPauseGate.paused).toBe(false);
+				expect(composerKey).not.toHaveBeenCalled();
+				expect(composerPaste).not.toHaveBeenCalled();
+				expect(unhandledKey).not.toHaveBeenCalled();
+				expect(run.ctx.composer.text()).toBe("unsent draft");
+			} finally {
+				removeGlobalKey();
+				composerKey.mockRestore();
+				composerPaste.mockRestore();
+				if (run.ctx.shell.overlays.open()) run.term.press("enter");
+				await run.done;
+				run.term.dispose();
+			}
+		},
+	);
+
 	it("keeps holding for arrows, mouse input, pastes and modified space", async () => {
 		const run = startPause();
 		try {
