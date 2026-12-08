@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added `renameNoReplace(source, destination)` for atomic file/directory moves that refuse occupied names, also available on the lazy `@oh-my-pi/pi-natives/fs-publication` subpath. Linux, macOS and Windows fail rather than copy or overwrite when an exclusive move is unavailable.
+- Added `renameNoReplace(source, destination)` for atomic file/directory moves that refuse occupied names, also available on the lazy `@oh-my-pi/pi-natives/fs-publication` subpath. Results distinguish moved, occupied and unsupported Linux rename flags, with filesystem details for the unsupported case; permission and cross-device failures still reject.
 
 ### Fixed
 

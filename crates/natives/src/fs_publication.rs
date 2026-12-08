@@ -16,8 +16,10 @@
 //! filesystem without `RENAME_NOREPLACE`: `EINVAL`; a macOS volume without
 //! `RENAME_EXCL`: `ENOTSUP`), a move to another filesystem (`EXDEV`,
 //! `ERROR_NOT_SAME_DEVICE`) and a permission failure are errors, and the
-//! source stays where it was. Other operating systems have no such call here
-//! and always fail with [`io::ErrorKind::Unsupported`].
+//! source stays where it was. The JavaScript entry point reports Linux's
+//! `ENOSYS` and `EINVAL` as an `unsupported` outcome instead, so its caller can
+//! choose what to do; every other error still rejects. Other operating systems
+//! have no such call here and always fail with [`io::ErrorKind::Unsupported`].
 
 use std::{io, path::Path};
 
@@ -30,31 +32,110 @@ use crate::task;
 #[cfg(target_os = "linux")]
 const RENAME_NOREPLACE: libc::c_uint = 1;
 
+/// What `renameNoReplace` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum RenameNoReplaceOutcome {
+	/// `source` now lives at `destination`.
+	#[napi(value = "moved")]
+	Moved,
+	/// Something already occupied `destination`; nothing moved.
+	#[napi(value = "occupied")]
+	Occupied,
+	/// Linux answered `ENOSYS` or `EINVAL`: this kernel or filesystem cannot
+	/// refuse an occupied name in a rename. Nothing moved.
+	#[napi(value = "unsupported")]
+	Unsupported,
+}
+
+/// What `renameNoReplace` resolves to.
+#[napi(object, object_from_js = false)]
+pub struct RenameNoReplaceResult {
+	pub outcome:    RenameNoReplaceOutcome,
+	/// For `unsupported` only: the type of the filesystem holding
+	/// `destination`'s directory, from the mount table or else as its `statfs`
+	/// magic number, when it can be read.
+	pub filesystem: Option<String>,
+}
+
 /// Move `source` to `destination` in one rename that never replaces an
 /// existing entry.
 ///
-/// Resolves `true` when `source` now lives at `destination`, and `false` when
-/// anything already occupied `destination`: a file, a directory (empty or
-/// not) or a symlink (dangling or not). `source` is then left where it was.
-/// Every other failure rejects with the operating system's error, including a
-/// move to another filesystem and a filesystem that cannot refuse an occupied
-/// name; it never copies and never falls back to a replacing rename.
+/// Resolves `moved` when `source` now lives at `destination`, and `occupied`
+/// when anything already occupied `destination`: a file, a directory (empty or
+/// not) or a symlink (dangling or not). Resolves `unsupported`, naming the
+/// filesystem, when Linux answers `ENOSYS` (kernel before 3.15) or `EINVAL`
+/// (a filesystem without `RENAME_NOREPLACE`; the observed 9p mount answers so
+/// for free and occupied names alike). `EINVAL` also refuses a directory moved
+/// into its own subtree, which an ordinary rename refuses the same way.
+/// `source` is then left where it was. Every other failure rejects with the
+/// operating system's error, including a move to another filesystem and a
+/// permission failure; it never copies and never falls back to a replacing
+/// rename.
 ///
 /// Linux uses `renameat2` with `RENAME_NOREPLACE` (kernel 3.15 or later),
 /// macOS `renamex_np` with `RENAME_EXCL`, and Windows `MoveFileExW` without
 /// `MOVEFILE_REPLACE_EXISTING` or `MOVEFILE_COPY_ALLOWED`. Other operating
 /// systems reject as unsupported. Runs on the libuv thread pool.
 #[napi(js_name = "renameNoReplace")]
-pub fn rename_no_replace_promise(source: String, destination: String) -> task::Promise<bool> {
+pub fn rename_no_replace_promise(
+	source: String,
+	destination: String,
+) -> task::Promise<RenameNoReplaceResult> {
 	task::blocking("fs_publication.rename_no_replace", (), move |_| {
-		match rename_no_replace(Path::new(&source), Path::new(&destination)) {
-			Ok(()) => Ok(true),
-			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-			Err(error) => {
-				Err(Error::from_reason(format!("Moving {source} to {destination} failed: {error}")))
-			},
-		}
+		let (from, to) = (Path::new(&source), Path::new(&destination));
+		rename_result(from, to).map_err(|error| {
+			Error::from_reason(format!("Moving {source} to {destination} failed: {error}"))
+		})
 	})
+}
+
+/// [`rename_no_replace`] as `renameNoReplace` reports it: a collision and a
+/// missing Linux capability are outcomes, every other failure an error.
+fn rename_result(source: &Path, destination: &Path) -> io::Result<RenameNoReplaceResult> {
+	use RenameNoReplaceOutcome as Outcome;
+
+	let outcome = match rename_no_replace(source, destination) {
+		Ok(()) => Outcome::Moved,
+		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Outcome::Occupied,
+		Err(error) if no_replace_unsupported(&error) => Outcome::Unsupported,
+		Err(error) => return Err(error),
+	};
+	let filesystem = match outcome {
+		Outcome::Unsupported => filesystem_type(destination),
+		Outcome::Moved | Outcome::Occupied => None,
+	};
+	Ok(RenameNoReplaceResult { outcome, filesystem })
+}
+
+/// Linux's answer when no rename here can refuse an occupied name: `ENOSYS`
+/// before kernel 3.15, and `EINVAL` from a filesystem without
+/// `RENAME_NOREPLACE`. `EINVAL` also refuses a directory moved into its own
+/// subtree; an ordinary rename refuses that move the same way.
+#[cfg(target_os = "linux")]
+fn no_replace_unsupported(error: &io::Error) -> bool {
+	matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL))
+}
+
+/// Only Linux reports a missing capability as an outcome; elsewhere it stays
+/// an error.
+#[cfg(not(target_os = "linux"))]
+fn no_replace_unsupported(_error: &io::Error) -> bool {
+	false
+}
+
+/// The filesystem holding `destination`'s directory, for the caller's
+/// warning: its mount table type, else its `statfs` magic number.
+fn filesystem_type(destination: &Path) -> Option<String> {
+	let directory = match destination.parent() {
+		Some(parent) if !parent.as_os_str().is_empty() => parent,
+		_ => Path::new("."),
+	};
+	let stat = omp_vfs::BlockingFs::native().stat_fs(directory).ok()?;
+	if let Some(name) = stat.fs_type_name {
+		return Some(name);
+	}
+	stat.fs_type.map(|magic| format!("{magic:#x}"))
 }
 
 /// Rename `source` to `destination` only while `destination` does not exist;
@@ -278,5 +359,20 @@ mod tests {
 		// The losing stage is untouched; only the winner's name is free again.
 		assert_ne!(root.path().join("first").is_dir(), root.path().join("second").is_dir());
 		assert!(destination.is_dir());
+	}
+
+	/// Only a missing capability may send a caller to its compatibility path:
+	/// a permission, cross-device, missing-name or collision error must not.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn reports_only_enosys_and_einval_as_unsupported() {
+		let unsupported = |errno| no_replace_unsupported(&io::Error::from_raw_os_error(errno));
+
+		assert!(unsupported(libc::ENOSYS));
+		assert!(unsupported(libc::EINVAL));
+		let failures = [libc::EEXIST, libc::EACCES, libc::EPERM, libc::EXDEV, libc::ENOENT];
+		for errno in failures {
+			assert!(!unsupported(errno), "errno {errno}");
+		}
 	}
 }

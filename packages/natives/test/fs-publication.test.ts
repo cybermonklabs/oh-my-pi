@@ -23,14 +23,14 @@ describe("renameNoReplace", () => {
 		expect(JSON.parse(result.stdout)).toEqual({ callable: "function", addon: null });
 	});
 
-	test("resolves true once the staged directory lives at the free name", async () => {
+	test("reports moved once the staged directory lives at the free name", async () => {
 		const dir = tempDir("pi-rename-no-replace-");
 		const stage = path.join(dir, "stage");
 		await Bun.write(path.join(stage, "nested", "file.txt"), "staged");
 		const before = await fs.stat(stage);
 		const live = path.join(dir, "live");
 
-		expect(await renameNoReplace(stage, live)).toBe(true);
+		expect((await renameNoReplace(stage, live)).outcome).toBe("moved");
 
 		expect(await fs.lstat(stage).catch(() => undefined)).toBeUndefined();
 		const after = await fs.stat(live);
@@ -38,7 +38,7 @@ describe("renameNoReplace", () => {
 		expect(await Bun.file(path.join(live, "nested", "file.txt")).text()).toBe("staged");
 	});
 
-	test("resolves false and keeps both directories when an empty one already holds the name", async () => {
+	test("reports occupied and keeps both directories when an empty one already holds the name", async () => {
 		const dir = tempDir("pi-rename-no-replace-");
 		const stage = path.join(dir, "stage");
 		await Bun.write(path.join(stage, "file.txt"), "staged");
@@ -46,7 +46,7 @@ describe("renameNoReplace", () => {
 		await fs.mkdir(live);
 		const occupant = await fs.stat(live);
 
-		expect(await renameNoReplace(stage, live)).toBe(false);
+		expect((await renameNoReplace(stage, live)).outcome).toBe("occupied");
 
 		const after = await fs.stat(live);
 		expect([after.dev, after.ino]).toEqual([occupant.dev, occupant.ino]);
@@ -62,8 +62,8 @@ describe("renameNoReplace", () => {
 		await Bun.write(first, "first");
 		await Bun.write(second, "second");
 
-		expect(await renameNoReplace(first, live)).toBe(true);
-		expect(await renameNoReplace(second, live)).toBe(false);
+		expect((await renameNoReplace(first, live)).outcome).toBe("moved");
+		expect((await renameNoReplace(second, live)).outcome).toBe("occupied");
 
 		expect(await fs.lstat(first).catch(() => undefined)).toBeUndefined();
 		expect(await Bun.file(live).text()).toBe("first");
@@ -86,7 +86,7 @@ describe("renameNoReplace", () => {
 		const occupant = await fs.lstat(live);
 		const link = await fs.readlink(live);
 
-		expect(await renameNoReplace(stage, live)).toBe(false);
+		expect((await renameNoReplace(stage, live)).outcome).toBe("occupied");
 
 		const after = await fs.lstat(live);
 		expect(after.isSymbolicLink()).toBe(true);

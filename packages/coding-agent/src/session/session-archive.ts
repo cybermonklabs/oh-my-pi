@@ -22,7 +22,7 @@ import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { renameNoReplace } from "@oh-my-pi/pi-natives/fs-publication";
-import { getAgentDir, getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { withGcLock } from "./gc-lock";
 import { SESSION_STAGING_RE, sessionStagingPath } from "./session-storage";
@@ -207,6 +207,8 @@ interface RestoreContext {
 	artifacts: string;
 	/** Everything below an unpublished stage can be copied directly. */
 	staging?: boolean;
+	/** Warn only once per restore when directory publication cannot be exclusive. */
+	publicationWarningLogged?: boolean;
 }
 
 function directoryRecoveryPath(sessionPath: string, directory: string, staged: boolean): string {
@@ -376,14 +378,40 @@ async function recoverDirectoryStage(
 }
 
 /**
+ * Prefer an atomic no-replace rename. Only Linux EINVAL/ENOSYS may use the
+ * old member's check-then-rename path, authorized by the INFRA-8499 decision
+ * dbe88229-bf02-4b95-9c13-c8223962db1d. It retains the old race: an empty
+ * directory arriving after the check can be replaced. Stage/mode recovery
+ * ordering is unchanged; no temporarily writable directory is published.
+ */
+async function publishDirectoryStage(stage: string, destination: string, context: RestoreContext): Promise<boolean> {
+	const result = await renameNoReplace(stage, destination);
+	if (result.outcome !== "unsupported") return result.outcome === "moved";
+	if (!context.publicationWarningLogged) {
+		context.publicationWarningLogged = true;
+		logger.warn(
+			"Archive restore uses check-then-rename on this filesystem; an empty directory arriving concurrently can be replaced",
+			{ path: destination, filesystem: result.filesystem ?? "unknown" },
+		);
+	}
+	const occupied = await fs.lstat(destination).catch(error => {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	});
+	if (occupied) return false;
+	await fs.rename(stage, destination);
+	return true;
+}
+
+/**
  * Copy one entry out of the archive, resolving symlinks into real files.
  *
  * Each file is copied to a temp beside its destination and exclusively linked
- * into place. New directories are published by a destination-side rename
- * that refuses an occupied name, only after the complete subtree has its
- * archived modes. Neither kind of partial copy can be mistaken for a finished
- * live entry by a retry, and neither publication replaces an entry another
- * process created meanwhile.
+ * into place. New directories are published only after the complete subtree
+ * has its archived modes, so no partial copy is mistaken for a finished live
+ * entry by a retry. Directory publication refuses an arriving entry atomically
+ * on supporting filesystems; {@link publishDirectoryStage} documents the
+ * authorized compatibility race on unsupported ones.
  *
  * An entry the live tree already holds is left alone: when a restore is
  * finishing an interrupted attempt the live side is the newer one. A live
@@ -450,11 +478,9 @@ async function copyEntryDereferenced(
 					stage: path.basename(stage),
 				});
 				await copyEntryDereferenced(source, stage, { ...context, staging: true });
-				// The complete subtree already has its archived modes, including
-				// modes without owner write, before its live name can appear. The
-				// rename refuses a name another opener took meanwhile, even an
-				// empty directory, so no check-then-rename window remains.
-				if (await renameNoReplace(stage, destination)) {
+				// Final archived modes, including modes without owner write, are
+				// in place before publication on either filesystem path.
+				if (await publishDirectoryStage(stage, destination, context)) {
 					await syncDirectory(path.dirname(destination));
 				} else {
 					// Keep the arriving entry: drop this stage and its record, then

@@ -13,7 +13,7 @@ import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
-import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir, logger, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4b";
 const PROMPT = "reply with exactly BRIDGE-PROOF-ONE";
@@ -565,6 +565,69 @@ test.each([
 			expect(await Bun.file(archiveFile).exists()).toBe(false);
 		} finally {
 			publishSpy.mockRestore();
+		}
+	},
+);
+
+test.each([false, true])(
+	"unsupported directory publication restores complete stages and warns once (arriving directory: %s)",
+	async arriving => {
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(artifacts, "one", "file.txt"), "ARCHIVED-ONE\n");
+		await Bun.write(path.join(artifacts, "two", "file.txt"), "ARCHIVED-TWO\n");
+		await archiveEverything();
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		const one = path.join(artifacts, "one");
+		const two = path.join(artifacts, "two");
+		await fs.chmod(path.join(archivedArtifacts, "one"), 0o555);
+		await fs.chmod(path.join(archivedArtifacts, "two"), 0o777);
+		await fs.mkdir(artifacts);
+		const stages: string[] = [];
+		let occupant: { dev: number; ino: number; uid: number; gid: number } | undefined;
+		// Exercise the authorized compatibility decision on every test host.
+		// The separate unsupported-filesystem fixture proves the real addon result on 9p.
+		const publishSpy = spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
+			stages.push(source);
+			if (arriving && destination === one) {
+				await fs.mkdir(one);
+				await fs.chmod(one, 0o750);
+				await Bun.write(path.join(one, "file.txt"), "NEWER-LIVE\n");
+				const { dev, ino, uid, gid } = await fs.stat(one);
+				occupant = { dev, ino, uid, gid };
+			}
+			return { outcome: "unsupported", filesystem: "testfs" };
+		});
+		const warnings = spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			expect(await Bun.file(path.join(one, "file.txt")).text()).toBe(arriving ? "NEWER-LIVE\n" : "ARCHIVED-ONE\n");
+			expect(await Bun.file(path.join(two, "file.txt")).text()).toBe("ARCHIVED-TWO\n");
+			if (process.platform !== "win32") {
+				expect((await fs.stat(one)).mode & 0o7777).toBe(arriving ? 0o750 : 0o555);
+				expect((await fs.stat(two)).mode & 0o7777).toBe(0o777);
+			}
+			if (arriving) {
+				const { dev, ino, uid, gid } = await fs.stat(one);
+				expect({ dev, ino, uid, gid }).toEqual(occupant!);
+			}
+			const messages = warnings.mock.calls.filter(([message]) => message.includes("check-then-rename"));
+			expect(messages).toHaveLength(1);
+			expect(messages[0][0]).toContain("an empty directory arriving concurrently can be replaced");
+			expect(messages[0][1]).toEqual({ path: expect.any(String), filesystem: "testfs" });
+			expect([one, two]).toContain(messages[0][1]?.path);
+			for (const stage of stages) expect(await fs.lstat(stage).catch(() => undefined)).toBeUndefined();
+			const bucket = await fs.readdir(path.dirname(sessionFile));
+			expect(bucket.filter(name => name.startsWith(`${path.basename(sessionFile)}.restore-`))).toEqual([]);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			publishSpy.mockRestore();
+			warnings.mockRestore();
+			for (const dir of [one, two, path.join(archivedArtifacts, "one"), path.join(archivedArtifacts, "two")]) {
+				await fs.chmod(dir, 0o700).catch(() => undefined);
+			}
 		}
 	},
 );

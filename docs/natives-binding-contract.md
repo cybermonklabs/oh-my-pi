@@ -25,23 +25,33 @@ Other lazy public subpaths include:
 
 - `@oh-my-pi/pi-natives/path`: `expandWindowsLongPath(path)` and `getWindowsShortPath(path)`; native loading occurs only on Windows, while other platforms return the input unchanged.
 - `@oh-my-pi/pi-natives/vcs`: repository discovery/requirements (`git`, `repo`, `repoForDisplay`, `require`, `requireGit`, `gitInfo`, `jj`, `isPureJj`), clone/detach/patch helpers, VCS error predicates, and `watch`. Native-backed calls load and memoize the addon. `repoForDisplay` prefers Jujutsu on equal-root ties; `repo` retains Git-safe discovery precedence.
-- `@oh-my-pi/pi-natives/fs-publication`: `renameNoReplace(source, destination): Promise<boolean>`; the addon loads on the first call, not at import. Session archive code uses this subpath so normal session opening does not load the addon just by importing the restore module.
+- `@oh-my-pi/pi-natives/fs-publication`: `renameNoReplace(source, destination): Promise<RenameNoReplaceResult>`; the addon loads on the first call, not at import. Session archive code uses this subpath so normal session opening does not load the addon just by importing the restore module.
 
 Do not import unexported `native/*` implementation paths from package consumers.
 
 ## Exclusive filesystem publication
 
-`renameNoReplace(source, destination): Promise<boolean>` moves a prepared file or directory in one no-replace rename. `true` means it moved; `false` means the operating system reported a destination collision, leaving the source and destination unchanged. An occupied destination includes an empty or nonempty directory, a regular file, and a symlink even when its target is missing. The final source entry is moved, not dereferenced. Parent path components retain the operating system's normal path-resolution rules.
+`renameNoReplace(source, destination): Promise<RenameNoReplaceResult>` attempts one no-replace rename of a prepared file or directory. Its `outcome` is `"moved"` when it moved, `"occupied"` when the operating system reported a destination collision, or `"unsupported"` only when Linux returned `EINVAL` or `ENOSYS`. Nothing moves on either non-success outcome. An occupied destination includes an empty or nonempty directory, a regular file, and a symlink even when its target is missing. The final source entry is moved, not dereferenced. Parent path components retain the operating system's normal path-resolution rules.
 
-| Platform | Operation | Collision mapped to `false` |
+| Platform | Operation | Collision mapped to `"occupied"` |
 | --- | --- | --- |
 | Linux | Raw `renameat2(AT_FDCWD, source, AT_FDCWD, destination, RENAME_NOREPLACE)` syscall | `EEXIST` |
 | macOS | `renamex_np(source, destination, RENAME_EXCL)` | `EEXIST` |
 | Windows | `MoveFileExW(source, destination, 0)` | `ERROR_ALREADY_EXISTS`, `ERROR_FILE_EXISTS` |
 
-All other failures reject. These include missing sources or parents, permissions/sharing failures, different filesystems/volumes, unsupported flags/filesystems, and unsupported operating systems. Linux requires kernel 3.15 or later and filesystem support for `RENAME_NOREPLACE`; an old kernel can return `ENOSYS`, and an unsupported filesystem can return `EINVAL`. macOS requires volume support for `RENAME_EXCL`; unsupported volumes can return `ENOTSUP`. Windows omits both `MOVEFILE_REPLACE_EXISTING` and `MOVEFILE_COPY_ALLOWED`. Windows paths are passed as UTF-16 to Win32; paths exceeding `MAX_PATH` need the `\\?\` spelling unless the host process opted into long paths. Embedded NULs reject. Other operating systems reject as unsupported.
+Linux requires kernel 3.15 or later and filesystem support for `RENAME_NOREPLACE`. An old kernel can return `ENOSYS`; an unsupported filesystem can return `EINVAL`, including before checking whether the source or destination exists. `EINVAL` also refuses a directory moved into its own subtree, which an ordinary rename refuses the same way. Only these two Linux errno values produce `"unsupported"`. That result includes optional `filesystem` metadata: the type of the filesystem holding the destination's parent directory, using the existing VFS mount-table lookup or its `statfs` magic number if no name is available. If filesystem lookup fails, the field is absent; it does not change the rename outcome.
 
-The implementation never copies, removes an occupant, retries with ordinary rename, creates parents, changes permissions/ownership, or syncs file data/directory entries. The caller owns preparation and durability ordering. On Linux it calls `syscall` rather than the glibc `renameat2` wrapper, preserving the addon's glibc 2.17 baseline. `task::blocking` schedules conversion and the syscall on a libuv worker and resolves the boolean on the JavaScript thread. Native I/O rejections retain the OS error text/number in their message; they do not promise Node-style `errno` or `code` properties. The lazy wrapper also rejects addon-load failures or missing exports with the existing rebuild diagnostic; it has no fallback for an older addon.
+All other failures reject, including permissions/sharing failures, cross-filesystem/volume moves, missing sources or parents when the syscall reports them, and unsupported operating systems. `EEXIST` stays a collision rather than an unsupported result. macOS requires volume support for `RENAME_EXCL`; an unsupported volume's `ENOTSUP` still rejects. Windows omits both `MOVEFILE_REPLACE_EXISTING` and `MOVEFILE_COPY_ALLOWED`. Windows paths are passed as UTF-16 to Win32; paths exceeding `MAX_PATH` need the `\\?\` spelling unless the host process opted into long paths. Embedded NULs reject.
+
+The native implementation never copies, removes an occupant, retries with ordinary rename, creates parents, changes permissions/ownership, or syncs file data/directory entries. The caller owns preparation and durability ordering. On Linux it calls `syscall` rather than the glibc `renameat2` wrapper, preserving the addon's glibc 2.17 baseline. `task::blocking` schedules path conversion, the syscall and unsupported-only filesystem lookup on a libuv worker and resolves the result on the JavaScript thread. Native I/O rejections retain the OS error text/number in their message; they do not promise Node-style `errno` or `code` properties. Callers use the explicit result, never OS error-message matching. The lazy wrapper also rejects addon-load failures or missing exports with the existing rebuild diagnostic; it has no fallback for an older addon.
+
+### Archive compatibility on unsupported Linux filesystems
+
+`session-archive.ts` uses the old member's destination-existence check followed by ordinary rename **only** after an explicit `"unsupported"` result. It logs one warning per restore with the destination path, filesystem type (or `"unknown"` if lookup failed), and the statement that an empty directory arriving concurrently can be replaced. An entry found by the check still takes the existing live-merge/kind-conflict path. Supporting filesystems retain the atomic exclusive rename, including for occupied empty directories.
+
+This compatibility path has the old member's residual race: an empty directory created after the check and before ordinary rename can be replaced. It does **not** provide no-replace publication on that filesystem. Architect decision `dispatch://INFRA-8499/comment/dbe88229-bf02-4b95-9c13-c8223962db1d` explicitly authorizes that limitation instead of rejecting archive-directory restore on the observed 9p mount. Final archived modes are applied and synced in the private stage before either publication route. The existing identity-checked stage/mode journals, exclusive file links, merge precedence and archive retention on error remain unchanged. No final-name mkdir/chmod fallback or process-global umask change is used.
+
+The focused `packages/natives/test/fs-publication.test.ts` suite retains strict successful-move and collision assertions and must run on a supporting filesystem. The explicit `packages/natives/test/fixtures/fs-publication-unsupported.ts` acceptance fixture instead requires real `"unsupported"` results and unchanged entries on a Linux filesystem that rejects the flag for both free and occupied names, as observed on the pod's 9p mount. It also checks actual exclusive hard links; it fails rather than skips if either prerequisite is absent. Run the full archive suite as non-root on both filesystems to exercise both collision rows, exact directory modes and SIGKILL/retry recovery through the real addon. Mocked compatibility tests in that suite check the warning and branch logic; they are not real-filesystem evidence.
 
 ## Current root surface by owner
 
@@ -109,6 +119,7 @@ The generated runtime enum objects currently are:
 - `KeyEventType`
 - `MacOSAppearance`
 - `ProcessStatus`
+- `RenameNoReplaceOutcome`
 - `ShellFsFileType`
 - `ShellFsMissing`
 - `ShellFsOp`
