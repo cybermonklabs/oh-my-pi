@@ -9944,4 +9944,163 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		}
 	});
+
+	describe("a lazy CommonJS definition whose origin a later walk classes as an ES module", () => {
+		// A's reload: false ES entry imports b.ts and helper.cjs, then holds at
+		// its entry TLA so clear() cannot delete its unevaluated shared.js definition.
+		// As in splitKindFiles, dual has no type: A's helper requires shared.js,
+		// while B reaches it through dual's module entry. shared.js stays kind-open:
+		// dynamic import() adds no module declaration, arguments[1] reads the wrapper
+		// require without a global require call, and Reflect.set avoids an exports member.
+		// Its computed target adds no b.ts edge to B's graph.
+		// UNEXECUTED source prediction at 299dd1b0: the first expected failure is
+		// "A's CommonJS wrapper must keep A's already-held b.ts object after B's ESM walk".
+		// evaluateGraphCommonJs reads B's latest graph but A's surviving definition.
+		// The wrapper therefore falls through to b.ts's plain path and borrows held
+		// T's object, while the stored dynamic node:module factory retains A's scope.
+		it("keeps a lazy CommonJS module's wrapper require and stored dynamic factory on A's graph after B classes their origin as ESM while T tags the target (I132)", async () => {
+			const fixtureId = "I132";
+			const ownerId = `${fixtureId}.owner`;
+			const taggedId = `${fixtureId}.tagged`;
+			const sharedId = `${fixtureId}.shared`;
+			const outsideId = `${fixtureId}.outside`;
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("cross-kind-commonjs-ownership"),
+					"b.ts": esmFileUnderTest(fixtureId),
+					"helper.cjs": 'module.exports = { loadShared: () => require("dual/shared.js") };',
+					"owner.ts": heldEntry(
+						ownerId,
+						[
+							'import { obj, version } from "./b.ts";',
+							'import helper from "./helper.cjs";',
+							"export const direct = obj;",
+							"export const directVersion = version;",
+							"export const loadShared = helper.loadShared;",
+						],
+						"direct, directVersion, loadShared",
+					),
+					"tagged.ts": heldEntryImporting(taggedId, "./b.ts"),
+					"node_modules/dual/package.json": JSON.stringify({
+						name: "dual",
+						version: "1.0.0",
+						module: "./esm.js",
+					}),
+					"node_modules/dual/esm.js": ['import * as shared from "./shared.js";', "export { shared };"].join("\n"),
+					"node_modules/dual/shared.js": [
+						recordEvaluation(sharedId, 'typeof arguments === "object" ? "commonjs context" : "es record"'),
+						'if (typeof arguments === "object") {',
+						"\tconst wrapperRequire = arguments[1];",
+						"\tconst filename = arguments[3];",
+						'\tconst pending = import("node:module");',
+						'\tconst name = ["../../b", "ts"].join(".");',
+						'\tconst outside = ["outside", "pkg"].join("-");',
+						'\tReflect.set(arguments[2], "exports", {',
+						"\t\trequireTarget: () => wrapperRequire(name),",
+						"\t\tfactoryTarget: async () => (await pending).createRequire(filename)(name),",
+						"\t\trequireOutside: () => wrapperRequire(outside),",
+						"\t\tfactoryOutside: async () => (await pending).createRequire(filename)(outside),",
+						"\t});",
+						"}",
+					].join("\n"),
+					"esm-user.ts": [
+						'import { shared } from "dual";',
+						"export const imported = shared;",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+					"node_modules/outside-pkg/package.json": commonJsPackageJson("outside-pkg"),
+					"node_modules/outside-pkg/index.cjs": outsidePackage(outsideId),
+				}),
+			);
+			const sharedPath = path.join(dir, "node_modules/dual/shared.js");
+			const { result: owner, added: byOwner } = await counting(fixtureId, () =>
+				holdLoad(ownerId, path.join(dir, "owner.ts"), loadUntaggedRecord),
+			);
+			try {
+				const { result: tagged, added: byTagged } = await counting(fixtureId, () =>
+					holdLoad(taggedId, path.join(dir, "tagged.ts")),
+				);
+				try {
+					expect(byOwner, "A must evaluate its known own b.ts once before holding").toHaveLength(1);
+					expect(byTagged, "T must evaluate its own tagged b.ts once before holding").toHaveLength(1);
+					expect(tagged.pending.direct, "T must hold a different b.ts object from A").not.toBe(
+						owner.pending.direct,
+					);
+					expect(evaluations(sharedId), "A and T must leave shared.js unevaluated").toEqual([]);
+					const beforeB = evaluations(fixtureId).length;
+					const { added: byB } = await counting(sharedId, () => loadUntaggedRecord(path.join(dir, "esm-user.ts")));
+					expect(byB, "B's module-branch walk must evaluate shared.js as an ES record, not CommonJS").toEqual([
+						"es record",
+					]);
+					expect(evaluations(fixtureId).slice(beforeB), "B must not evaluate b.ts").toEqual([]);
+
+					// The first CommonJS evaluation happens only after B's load published its ES graph.
+					const shared = callReach(owner.pending, "loadShared");
+					expect(evaluations(sharedId), "The lazy call must first evaluate A's CommonJS definition once").toEqual([
+						"es record",
+						"commonjs context",
+					]);
+					const { result: during, added: byDuring } = await counting(fixtureId, async () => ({
+						wrapper: callReach(shared, "requireTarget"),
+						factory: await callImport(shared, "factoryTarget"),
+						tagged: callReach(tagged.pending, "requireTarget"),
+						outsideWrapper: callReach(shared, "requireOutside"),
+						outsideFactory: await callImport(shared, "factoryOutside"),
+					}));
+					const native = createRequire(sharedPath);
+					const outside: unknown = native("outside-pkg");
+					const named = { "A's held object": owner.pending.direct, "T's tagged object": tagged.pending.direct };
+					const observed = `wrapper got ${observedObject(during.wrapper.obj, named)}; dynamic factory got ${observedObject(during.factory.obj, named)}; b.ts evaluations: ${JSON.stringify(evaluations(fixtureId))}`;
+
+					expect(
+						during.wrapper.obj,
+						`A's CommonJS wrapper must keep A's already-held b.ts object after B's ESM walk; ${observed}`,
+					).toBe(owner.pending.direct);
+					expect(
+						during.factory.obj,
+						`A's stored dynamic node:module factory must keep A's already-held b.ts object; ${observed}`,
+					).toBe(owner.pending.direct);
+					expect(during.factory.obj, "A's wrapper and dynamic factory must agree").toBe(during.wrapper.obj);
+					for (const [name, mod] of [
+						["wrapper", during.wrapper],
+						["dynamic factory", during.factory],
+					] as const) {
+						expect(mod.obj, `A's ${name} must not borrow held T's tagged b.ts object`).not.toBe(
+							tagged.pending.direct,
+						);
+						expect(mod.version).toBe("v1");
+					}
+					expect(during.tagged.obj, "T's owned require must keep T's tagged b.ts object").toBe(
+						tagged.pending.direct,
+					);
+					expect(owner.pending.directVersion).toBe("v1");
+					expect(during.tagged.version).toBe("v1");
+					expect(byDuring, "Neither owned require may evaluate b.ts again").toEqual([]);
+					expect(evaluations(fixtureId), "Only A and T may evaluate b.ts, once each").toHaveLength(2);
+					for (const [name, mod] of [
+						["wrapper", during.outsideWrapper],
+						["dynamic factory", during.outsideFactory],
+					] as const) {
+						expect<unknown>(mod, `A's ${name} must preserve native identity outside its graph`).toBe(outside);
+						expect(mod.filename, `A's ${name} must resolve outside-pkg from shared.js's base`).toBe(
+							native.resolve("outside-pkg"),
+						);
+					}
+					expect(evaluations(outsideId), "Both outside calls must share one native evaluation").toEqual([
+						native.resolve("outside-pkg"),
+					]);
+					expect(evaluations(sharedId), "Neither owned reach may evaluate shared.js again").toEqual([
+						"es record",
+						"commonjs context",
+					]);
+				} finally {
+					tagged.release();
+					await tagged.settled;
+				}
+			} finally {
+				owner.release();
+				await owner.settled;
+			}
+		});
+	});
 });
