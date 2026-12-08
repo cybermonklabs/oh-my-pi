@@ -46,7 +46,8 @@
 - Restoring archived artifacts preserves read-only directory permissions and newer live files, including after a killed restore is retried
 - Restoring archived artifacts no longer replaces directories created concurrently by another opener or their newer files
 - Archived artifact directories restore on filesystems without exclusive rename using non-replacing mkdir and file links, with recorded modes recovered after a killed restore
-- Resuming an archived session reports incomplete artifact recovery instead of opening without its artifacts, and keeps the archive for retry
+- Restoring deeply nested archived artifacts no longer repeats full subtree copies on filesystems without exclusive rename
+- Resuming a partially restored session retries its retained archive even when the transcript is already live, and reports incomplete recovery with a retry command
 - `omp gc --archive` reclaims temporary recovery files left by a killed archive restore
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))

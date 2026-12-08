@@ -12,6 +12,7 @@ import {
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
@@ -1051,12 +1052,45 @@ test("an incomplete archive resume rejects opening and switching, preserving sou
 		await expect(
 			SessionManager.open(archiveFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
 		).rejects.toThrow(archiveFile);
+		expect(await Bun.file(sessionFile).exists()).toBe(true);
+		const match = await resolveResumableSession(SESSION_ID, root, path.dirname(sessionFile));
+		expect(match?.session.path).toBe(sessionFile);
+		await expect(
+			SessionManager.open(match?.session.path ?? "", undefined, undefined, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			}),
+		).rejects.toThrow(`omp gc --restore "${archiveFile}" --apply`);
+		await expect(current.setSessionFile(sessionFile)).rejects.toThrow(conflict);
+		expect(current.getSessionFile()).toBe(currentFile);
+		expect(current.getSessionId()).toBe(currentId);
+		expect(await fs.readFile(currentFile)).toEqual(currentBytes);
+		// Another backend can hold these same keys without referring to the
+		// filesystem archive or inheriting its incomplete restore.
+		const memory = new MemorySessionStorage();
+		memory.writeTextSync(sessionFile, sessionBody(currentId, "NON-FILE-SESSION\n", root));
+		memory.writeTextSync(archiveFile, sessionBody(currentId, "ANOTHER-BACKEND-KEY\n", root));
+		for (const [file, prompt] of [
+			[sessionFile, "NON-FILE-SESSION"],
+			[archiveFile, "ANOTHER-BACKEND-KEY"],
+		] as const) {
+			const nonFile = await SessionManager.open(file, undefined, memory, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			try {
+				expect(nonFile.getSessionId()).toBe(currentId);
+				expect(nonFile.getEntries().some(entry => JSON.stringify(entry).includes(prompt))).toBe(true);
+			} finally {
+				await nonFile.close();
+			}
+		}
 		expect(await fs.readFile(archiveFile)).toEqual(archived);
 		expect(await Bun.file(archivedArtifact).text()).toBe("ARCHIVED-SUBAGENT\n");
 		expect((await fs.stat(conflict)).isDirectory()).toBe(true);
 		await fs.rmdir(conflict);
 
-		const resumed = await SessionManager.open(archiveFile, undefined, undefined, {
+		const resumed = await SessionManager.open(sessionFile, undefined, undefined, {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});

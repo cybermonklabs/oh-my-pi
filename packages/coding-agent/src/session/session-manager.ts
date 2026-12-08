@@ -107,7 +107,7 @@ import {
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
-import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
+import { archivedSessionPathForLive, isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
@@ -2938,17 +2938,23 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
-		// `gc --archive` leaves cold transcripts gzipped outside the sessions
-		// tree. Bring one back to its own path before anything reads or appends
-		// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
-		// become this manager's session file.
+		// A failed restore can leave the transcript live while its artifacts
+		// remain archived. Finish the owned pair even when resume resolved the
+		// live name; remote backends and unrelated paths have no filesystem pair.
 		const requestedFile = path.resolve(sessionFile);
 		let resolvedSessionFile = requestedFile;
-		if (isArchivedSessionPath(requestedFile)) {
-			const restored = await restoreArchivedSession(requestedFile);
+		const archiveFile =
+			this.#storage instanceof FileSessionStorage
+				? isArchivedSessionPath(requestedFile)
+					? requestedFile
+					: archivedSessionPathForLive(requestedFile)
+				: undefined;
+		if (archiveFile && (archiveFile === requestedFile || (await this.#storage.exists(archiveFile)))) {
+			const restored = await restoreArchivedSession(archiveFile);
 			if (restored.notRestored.length > 0) {
 				throw new Error(
-					`Cannot resume session "${requestedFile}": could not restore ${restored.notRestored.join("; ")}. The archive was kept.`,
+					`Cannot resume session "${requestedFile}": could not restore ${restored.notRestored.join("; ")}. ` +
+						`The archive was kept. Resolve the recovery error, then retry with \`omp gc --restore "${archiveFile}" --apply\`.`,
 				);
 			}
 			resolvedSessionFile = restored.sessionPath;

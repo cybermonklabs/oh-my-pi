@@ -53,6 +53,14 @@ export function liveSessionPathForArchive(archiveFile: string, agentDir?: string
 	return path.join(getSessionsDir(agentDir), relative.slice(0, -".gz".length));
 }
 
+/** Paired archive only for a transcript inside this agent's owned live sessions tree. */
+export function archivedSessionPathForLive(sessionFile: string, agentDir?: string): string | undefined {
+	if (!sessionFile.endsWith(SESSION_SUFFIX)) return undefined;
+	const relative = path.relative(getSessionsDir(agentDir), sessionFile);
+	const archiveFile = path.join(getArchivedSessionsDir(agentDir), `${relative}.gz`);
+	return liveSessionPathForArchive(archiveFile, agentDir) === path.resolve(sessionFile) ? archiveFile : undefined;
+}
+
 /**
  * Every archived transcript, as absolute paths, newest session first. Buckets
  * and the archive root itself are commonly symlinks onto another filesystem,
@@ -220,6 +228,8 @@ interface RestoreContext {
 	artifacts: string;
 	/** Everything below an unpublished stage can be copied directly. */
 	staging?: boolean;
+	/** Devices that actually returned unsupported during this restore, never a global capability guess. */
+	unsupportedDirectoryDevices?: Set<number>;
 }
 
 function directoryRecoveryPath(sessionPath: string, directory: string, kind: "stage" | "mode" | "create"): string {
@@ -434,23 +444,21 @@ async function recoverDirectoryStage(
  * merge. The archived mode is durably recorded BEFORE mkdir: a killed creator
  * can be repaired without treating its temporary mode as a previously live one.
  * This pathname-bound intent also covers a directory arriving after the record.
+ * An occupant is left for the caller to merge after retiring any active stage record.
  */
-async function mergeDirectoryStage(
-	stage: string,
+async function createAndMergeDirectory(
+	source: string,
 	destination: string,
 	context: RestoreContext,
 	prepareParent?: () => Promise<void>,
-): Promise<void> {
+): Promise<boolean> {
 	const occupied = await fs.lstat(destination).catch(error => {
 		if (isEnoent(error)) return undefined;
 		throw error;
 	});
-	if (occupied) {
-		await copyEntryDereferenced(stage, destination, context, prepareParent);
-		return;
-	}
+	if (occupied) return false;
 	await prepareParent?.();
-	const mode = (await fs.stat(stage)).mode & 0o7777;
+	const mode = (await fs.stat(source)).mode & 0o7777;
 	const recovery = await saveDirectoryRecovery(context.sessionPath, {
 		version: 1,
 		directory: path.relative(context.artifacts, destination),
@@ -464,15 +472,14 @@ async function mergeDirectoryStage(
 		// A completed failed mkdir proves we did not create the occupant.
 		// Drop intent before merging so its live mode remains its own.
 		await removeDirectoryRecovery(recovery.file, recovery.identity);
-		await copyEntryDereferenced(stage, destination, context, prepareParent);
-		return;
+		return false;
 	}
 	const handle = await openRestoreDirectory(destination, await fs.lstat(destination));
 	try {
 		try {
 			await handle.chmod(0o700);
-			for (const entry of await fs.readdir(stage)) {
-				await copyEntryDereferenced(path.join(stage, entry), path.join(destination, entry), context);
+			for (const entry of await fs.readdir(source)) {
+				await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), context);
 			}
 		} finally {
 			await handle.chmod(mode);
@@ -483,6 +490,7 @@ async function mergeDirectoryStage(
 	} finally {
 		await handle.close();
 	}
+	return true;
 }
 
 /**
@@ -544,6 +552,13 @@ async function copyEntryDereferenced(
 		}
 		await recoverDirectoryStage(context, destination, prepareParent);
 		if (!existing) {
+			const parentDevice = (await fs.stat(path.dirname(destination))).dev;
+			if (context.unsupportedDirectoryDevices?.has(parentDevice)) {
+				if (!(await createAndMergeDirectory(source, destination, context, prepareParent))) {
+					await copyEntryDereferenced(source, destination, context, prepareParent);
+				}
+				return;
+			}
 			await prepareParent?.();
 			const stage = sessionStagingPath(destination);
 			await fs.mkdir(stage, { mode: 0o700 });
@@ -561,11 +576,16 @@ async function copyEntryDereferenced(
 				await copyEntryDereferenced(source, stage, { ...context, staging: true });
 				// Finalize the private stage before attempting exclusive publication.
 				const publication = await renameNoReplace(stage, destination);
+				if (publication.outcome === "unsupported") {
+					context.unsupportedDirectoryDevices ??= new Set();
+					context.unsupportedDirectoryDevices.add(parentDevice);
+				}
 				if (publication.outcome === "moved") {
 					await syncDirectory(path.dirname(destination));
-				} else if (publication.outcome === "unsupported") {
-					await mergeDirectoryStage(stage, destination, context, prepareParent);
-				} else {
+				} else if (
+					publication.outcome === "occupied" ||
+					!(await createAndMergeDirectory(stage, destination, context, prepareParent))
+				) {
 					// Keep the arriving entry: drop this stage and its record, then
 					// merge into it as a live directory, newer files first.
 					await removeDirectoryStage(stage, stageIdentity);
@@ -731,7 +751,10 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 		// the only way the tree comes home, so a retry resumes rather than
 		// refusing — for this session, carried on or not, never another.
 		if ((await pathExists(archiveFile)) && !(await archiveIsPrefixOfLive(archiveFile, sessionPath))) {
-			throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
+			throw new Error(
+				`Refusing to restore over a different session file: ${sessionPath}. ` +
+					`Resolve the conflict, then retry with \`omp gc --restore "${archiveFile}" --apply\`.`,
+			);
 		}
 		bytes = (await fs.stat(sessionPath)).size;
 	} else {
