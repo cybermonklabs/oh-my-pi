@@ -18,6 +18,7 @@ import { sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
 let restore: (() => void) | undefined;
+const pendingOutputDrains = new Set<() => void>();
 let restoreRegistered = false;
 let detected: DetectedTerminal | undefined;
 let stdoutErrorsHandled = false;
@@ -39,13 +40,21 @@ export function claimTerminal(
 	postmortem.register("terminal-restore", emergencyTerminalRestore);
 }
 
-/** Release ownership if `driver` holds it (its `stop`). */
-export function releaseTerminal(driver: ProcessTerminalDriver): void {
+/**
+ * Release ownership if `driver` holds it (its `stop`). Keep `drainOutput` available
+ * to emergency cleanup until the returned disposer is called after the final flush/close.
+ */
+export function releaseTerminal(driver: ProcessTerminalDriver, drainOutput?: () => void): (() => void) | undefined {
 	if (active === driver) {
 		active = null;
 		restore = undefined;
 		activeStdinListeners = null;
 	}
+	if (!drainOutput) return undefined;
+	pendingOutputDrains.add(drainOutput);
+	return () => {
+		pendingOutputDrains.delete(drainOutput);
+	};
 }
 
 /** The started driver that owns the terminal in this thread, if any. */
@@ -119,6 +128,13 @@ export function emergencyTerminalRestore(): void {
 	} catch {
 		// The terminal may already be gone.
 	} finally {
+		for (const drainOutput of pendingOutputDrains) {
+			try {
+				drainOutput();
+			} catch {
+				// One failed drain must not skip another stopped driver's output.
+			}
+		}
 		releaseTerminalOutput();
 	}
 }

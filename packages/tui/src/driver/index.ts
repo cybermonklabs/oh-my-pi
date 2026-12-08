@@ -370,7 +370,11 @@ export function createTerminalDriver(
 			const nativeClose = pendingNativeClose;
 			const outcome = dropBacklog();
 			handoffStalled = true;
-			if (outcome === "dropped" && nativeClose) sink.write(nativeClose);
+			if (outcome === "dropped") {
+				// Replay before the dropped flush's watcher forgets the undelivered screen/keyboard restore.
+				writer.reemitRestore("leave-alt");
+				if (nativeClose) sink.write(nativeClose);
+			}
 			return false;
 		} finally {
 			settlingOutput = false;
@@ -383,13 +387,32 @@ export function createTerminalDriver(
 		const inputRestore = terminal.restoreSequence?.(idempotentOnly ? { idempotentOnly: true } : undefined) ?? "";
 		if (inputRestore) sink.write(inputRestore);
 	};
+	let releaseOutputDrain: (() => void) | undefined;
+	const closeOutput = (): void => {
+		try {
+			stream?.close?.();
+		} finally {
+			releaseOutputDrain?.();
+			releaseOutputDrain = undefined;
+		}
+	};
+	const drainOutputSync = (): void => {
+		try {
+			if (!dead) {
+				if (stream?.flushSync) stream.flushSync();
+				else stream?.syncWrites?.("flush");
+			}
+		} finally {
+			closeOutput();
+		}
+	};
 	const release = (): void => {
 		if (released) return;
 		released = true;
 		try {
 			terminal.stop();
 		} finally {
-			releaseTerminal(driver);
+			releaseOutputDrain = releaseTerminal(driver, stream ? drainOutputSync : undefined);
 			if (ownsProcessTerminal) {
 				output.off("error", onStdoutError);
 				process.off("SIGWINCH", refreshSize);
@@ -469,7 +492,7 @@ export function createTerminalDriver(
 				}
 			} finally {
 				handingBack = false;
-				stream?.close?.();
+				closeOutput();
 			}
 		}
 	};
@@ -568,14 +591,7 @@ export function createTerminalDriver(
 					try {
 						release();
 					} finally {
-						try {
-							if (!dead) {
-								if (stream?.flushSync) stream.flushSync();
-								else stream?.syncWrites?.("flush");
-							}
-						} finally {
-							stream?.close?.();
-						}
+						drainOutputSync();
 					}
 				}
 			}

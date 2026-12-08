@@ -1,6 +1,7 @@
 /**
  * Quits a resumable interactive session, or exits through hard-exit/signal/fatal
- * cleanup, on a PTY the test is not reading. The final output has a large backlog.
+ * cleanup, on a PTY the test is not reading. Abrupt exits can begin while running
+ * or after an ordinary stop has released input but still holds undelivered restore bytes.
  *
  * Reports progress over IPC without holding anything up: `shutdown` as the
  * quit starts, `exit-cleanup` once it reaches postmortem's exit cleanup.
@@ -18,10 +19,13 @@ import { postmortem } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { pushTerminalTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
+import { activeTerminalDriver } from "@oh-my-pi/pi-tui/driver/session";
 
 const dir = process.argv[2];
 if (!dir) throw new Error("usage: stalled-terminal-quit.ts <dir>");
 const exitPath = process.argv[3] ?? "quit";
+const stopFirst = exitPath.startsWith("stop-");
+const trigger = stopFirst ? exitPath.slice("stop-".length) : exitPath;
 
 initTheme();
 await Settings.init({ inMemory: true, cwd: dir });
@@ -74,7 +78,16 @@ postmortem.register("report-exit-cleanup", () => {
 	process.send?.("exit-cleanup");
 });
 process.send?.("shutdown");
-switch (exitPath) {
+if (stopFirst) {
+	let stopped = false;
+	void mode.shell.host!.stop().then(() => {
+		stopped = true;
+	});
+	while (activeTerminalDriver()) await Bun.sleep(1);
+	if (stopped) throw new Error("ordinary hand-back drained before the terminal started reading");
+	process.send?.("handoff-pending");
+}
+switch (trigger) {
 	case "quit":
 		await mode.shutdown();
 		break;

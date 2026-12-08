@@ -5,11 +5,19 @@
 ### Added
 
 - `Host.renew()`: the main region shows another document from the next frame on, so Tern starts the view at its end instead of keeping the old reading position on the nodes that replaced the old ones.
+- Added `ProcessTerminalDriver.settleOutput()` to drain or drop the pre-handoff backlog before title and protocol restoration; a failed settle suppresses shutdown history retirement ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Added optional `StreamSink.flushSync()`, `discard()`, and `close()` hooks for unbounded synchronous exit draining, permanent no-write disconnects, and private-descriptor cleanup ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Added an optional final-output drain callback to `releaseTerminal()`, with a returned disposer, so emergency cleanup can drain a stopped driver's output after terminal ownership is released ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+
+### Changed
+
+- `claimTerminal(driver, restoreOwner)` now requires a synchronous restore callback so hard exits, signals, and fatal errors cannot overtake terminal restoration ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
 - Fixed stopping the terminal driver after a large write leaving restore bytes queued behind the resume hint, including when raw-mode restoration throws ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed shell cursor placement after discarded output or a quit during an in-place resize ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed a dropped fullscreen close leaving the terminal on its alternate screen with the wrong keyboard protocol ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
 

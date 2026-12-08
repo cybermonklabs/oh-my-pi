@@ -178,4 +178,51 @@ describe.skipIf(!canOpenPty())("quitting while the terminal is not reading", () 
 		},
 		180_000,
 	);
+
+	it.each([
+		["stop-exit", 0],
+		["stop-signal", 143],
+		["stop-fatal", 1],
+	] as const)(
+		"drains the released ordinary hand-back on %s beyond the cleanup deadline",
+		async (exitPath, expectedCode) => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-stalled-handoff-"));
+			cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const { master, slave } = openPty();
+			cleanups.push(() => fs.closeSync(master));
+			// Raw-mode release acts on a different PTY, so it cannot drain the stalled output.
+			const input = openPty();
+			cleanups.push(() => fs.closeSync(input.master));
+			const handoffPending = Promise.withResolvers<true>();
+			const child = Bun.spawn([process.execPath, FIXTURE, dir, exitPath], {
+				cwd: process.cwd(),
+				env: { PATH: Bun.env.PATH ?? "", HOME: dir, TERM: "xterm-256color", LANG: "C.UTF-8" },
+				stdin: input.slave,
+				stdout: slave,
+				stderr: slave,
+				ipc(message) {
+					if (message === "handoff-pending") handoffPending.resolve(true);
+				},
+			});
+			cleanups.push(() => child.kill());
+			fs.closeSync(slave);
+			fs.closeSync(input.slave);
+			const exited = child.exited.then(() => "exited" as const);
+			const reachedHandoff = await within(Promise.race([handoffPending.promise, exited]), 60_000);
+			const stillRunning = await within(exited, 12_000);
+			const output = await readTerminal(master);
+			const code = await child.exited;
+			const restoreAt = output.indexOf(STOP_RESTORE);
+			const reportAt = output.indexOf("terminal exit boundary");
+			expect(reachedHandoff).toBe(true);
+			expect(stillRunning).toBe("timeout");
+			expect(output).toContain(STREAM_RESET);
+			expect(output).toContain("\x1b[?25h");
+			expect(restoreAt).toBeGreaterThan(-1);
+			expect(reportAt).toBeGreaterThan(restoreAt);
+			expect(output.slice(reportAt)).not.toContain("x".repeat(64));
+			expect(code).toBe(expectedCode);
+		},
+		180_000,
+	);
 });

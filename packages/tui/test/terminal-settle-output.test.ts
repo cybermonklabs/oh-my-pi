@@ -5,12 +5,13 @@ import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import { ALT_LEAVE, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
-import { emergencyTerminalRestore, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { activeTerminalDriver, emergencyTerminalRestore, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { startHost } from "@oh-my-pi/pi-tui/host";
 import { UiNode } from "@oh-my-pi/pi-tui/node";
 import { createSurface } from "@oh-my-pi/pi-tui/surface";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { KittyTerminal } from "kitty-vt-wasm";
 import { terminalCapabilities } from "./helpers/Utui1";
 import { Vt } from "./driver-output/vt";
 
@@ -97,7 +98,8 @@ class HeldSink implements StreamSink {
 	readonly delivered: string[] = [];
 	readonly dropped = Promise.withResolvers<void>();
 	#queue = "";
-	#gate: PromiseWithResolvers<void> | undefined;
+	#held = false;
+	readonly #waiters: (() => void)[] = [];
 	#reset = false;
 	#dead = false;
 	syncFlushes = 0;
@@ -111,34 +113,37 @@ class HeldSink implements StreamSink {
 	pending(): number {
 		return Buffer.byteLength(this.#queue);
 	}
-	async flush(): Promise<void> {
+	flush(): Promise<void> {
 		this.flushCalls++;
-		if (this.#gate) await this.#gate.promise;
-		if (this.#queue) this.delivered.push(this.#queue);
-		this.#queue = "";
+		if (this.#held) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#waiters.push(resolve);
+			return promise;
+		}
+		this.#drain();
+		return Promise.resolve();
 	}
 	onDrain(callback: () => void): void {
 		void this.flush().then(callback);
 	}
 	stall(): void {
-		this.#gate = Promise.withResolvers<void>();
+		this.#held = true;
 	}
 	release(): void {
-		const gate = this.#gate;
-		this.#gate = undefined;
-		gate?.resolve();
+		this.#held = false;
+		this.#drain();
 	}
 	dropQueued(): "dropped" {
 		this.#queue = "";
 		this.#reset = true;
 		this.discards++;
 		this.dropped.resolve();
+		this.#notifyDrained();
 		return "dropped";
 	}
 	flushSync(): void {
 		this.syncFlushes++;
-		if (this.#queue) this.delivered.push(this.#queue);
-		this.#queue = "";
+		this.#drain();
 	}
 	syncWrites(queued: "flush" | "drop"): "flushed" | "dropped" {
 		if (queued === "drop") return this.dropQueued();
@@ -152,6 +157,14 @@ class HeldSink implements StreamSink {
 		this.#reset = false;
 		this.discards++;
 		this.release();
+	}
+	#drain(): void {
+		if (this.#queue) this.delivered.push(this.#queue);
+		this.#queue = "";
+		this.#notifyDrained();
+	}
+	#notifyDrained(): void {
+		for (const resolve of this.#waiters.splice(0)) resolve();
 	}
 }
 
@@ -269,6 +282,51 @@ describe("terminal hand-back output ordering", () => {
 		}
 	});
 
+	it("replays a fullscreen leave and its keyboard restoration when settling drops the close", async () => {
+		vi.useFakeTimers();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const sink = new HeldSink();
+		const { driver, input } = await setup(sink);
+		vi.spyOn(input, "switchScreen")
+			.mockReturnValueOnce({ before: "", after: "\x1b[>1u" })
+			.mockReturnValueOnce({ before: "\x1b[<u", after: "\x1b[=1;1u" });
+		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+		await sink.flush();
+		sink.stall();
+		driver.present({ viewport: ["reply"], cursor: null });
+		const settling = driver.settleOutput();
+		vi.advanceTimersByTime(1000);
+		expect(await settling).toBe(false);
+		// The dropped flush's watcher has now run; stop cannot recover the leave from that state.
+		await Promise.resolve();
+		writeTerminalSequence(TITLE_RESTORE);
+		const stopping = driver.stop();
+		try {
+			sink.release();
+			await stopping;
+			const output = sink.delivered.join("");
+			const leaveAt = output.indexOf(ALT_LEAVE);
+			const altPopAt = output.indexOf("\x1b[<u");
+			const mainFlagsAt = output.indexOf("\x1b[=1;1u");
+			const mainPopAt = output.indexOf("\x1b[<u", altPopAt + 1);
+			expect(sink.discards).toBe(1);
+			expect(output.split(ALT_LEAVE)).toHaveLength(2);
+			expect(altPopAt).toBeGreaterThan(-1);
+			expect(altPopAt).toBeLessThan(leaveAt);
+			expect(mainFlagsAt).toBeGreaterThan(leaveAt);
+			expect(mainPopAt).toBeGreaterThan(mainFlagsAt);
+			expect(output.indexOf(TITLE_RESTORE)).toBeGreaterThan(mainFlagsAt);
+			expect(output.indexOf(INPUT_RESTORE)).toBeGreaterThan(output.indexOf(TITLE_RESTORE));
+			const term = KittyTerminal.createSync({ columns: 40, rows: 12, scrollback: 0 });
+			term.write(output);
+			expect(term.isMainScreen).toBe(true);
+			expect(term.cursor.visible).toBe(true);
+		} finally {
+			sink.release();
+			await stopping;
+		}
+	});
+
 	it.each([1, 64 * 1024, 64 * 1024 + 1])(
 		"does not retire shutdown history behind a stalled %s-byte pre-stop backlog",
 		async bytes => {
@@ -336,6 +394,55 @@ describe("terminal hand-back output ordering", () => {
 		expect(sink.delivered.join("")).toBe(output);
 		sink.release();
 	});
+
+	it.each([false, true])(
+		"drains an ordinary stop after releasing terminal ownership (raw-mode error %s)",
+		async failStop => {
+			vi.useFakeTimers();
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const sink = new HeldSink();
+			const { driver, input } = await setup(sink, failStop);
+			sink.stall();
+			driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+			let finished = false;
+			const stopping = driver.stop().then(
+				() => {
+					finished = true;
+					return undefined;
+				},
+				error => {
+					finished = true;
+					return error as Error;
+				},
+			);
+			try {
+				for (let turn = 0; turn < 24; turn++) {
+					vi.advanceTimersByTime(200);
+					await Promise.resolve();
+				}
+				expect(input.stopped).toBe(true);
+				expect(activeTerminalDriver()).toBeNull();
+				expect(finished).toBe(false);
+				emergencyTerminalRestore();
+				const output = sink.delivered.join("");
+				expect(sink.syncFlushes).toBe(1);
+				expect(sink.pending()).toBe(0);
+				expect(output).toContain(ALT_LEAVE);
+				expect(output).toContain(CURSOR_SHOW);
+				expect(output).toContain(INPUT_RESTORE);
+				expect(output).toContain("<release>");
+				const error = await stopping;
+				if (failStop) expect(error?.message).toContain("raw mode restore failed");
+				else expect(error).toBeUndefined();
+				emergencyTerminalRestore();
+				expect(sink.syncFlushes).toBe(1);
+				expect(sink.delivered.join("")).toBe(output);
+			} finally {
+				sink.release();
+				await stopping;
+			}
+		},
+	);
 
 	it("drops a disconnected backlog once, with no output, synchronous writes, or flush waits", async () => {
 		const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
