@@ -258,26 +258,27 @@ async fn rg_line_buffering_modes_reach_a_pipe_on_a_current_thread_runtime() {
 	assert_eq!(ran, (Some(0), "x\nx\nx\nd/f\n".to_string()));
 }
 
-/// Runs `command`, its stderr merged into stdout, on the calling
-/// (current-thread) runtime three ways: on its own, through a pipe into
-/// `cat`, and inside `$(…)`. The run on its own is the reference: it must
-/// print something and end with `status`. Through the pipe and inside
-/// `$(…)`, the command must report the same status and print the same text
-/// (`$(…)` drops trailing newlines, as in bash).
+/// Compares a command's complete output and status with a pipe and `$(…)`.
+/// `redirect` sends only the expected stream into those transports:
+/// `2>/dev/null` for stdout, `2>&1 >/dev/null` for stderr.
+/// The merged reference also detects text sent to the wrong descriptor.
 #[cfg(unix)]
-async fn assert_output_reaches_a_pipe(command: &str, status: i32) {
+async fn assert_output_reaches_a_pipe(command: &str, status: i32, redirect: &str) -> String {
 	let (direct_status, direct) = run_in_tree(&format!("{command} 2>&1")).await;
 	assert_eq!(direct_status, Some(status), "`{command}` on its own: {direct:?}");
 	assert!(!direct.is_empty(), "`{command}` printed nothing on its own");
-	let piped = run_in_tree(&format!("{command} 2>&1 | cat; echo \"${{PIPESTATUS[0]}}\"")).await;
+	let piped =
+		run_in_tree(&format!("{command} {redirect} | cat; echo \"${{PIPESTATUS[0]}}\"")).await;
 	assert_eq!(piped, (Some(0), format!("{direct}{status}\n")), "`{command}` through a pipe");
 	let substituted =
-		run_in_tree(&format!("v=$({command} 2>&1); s=$?; printf '%s\\n%s\\n' \"$v\" \"$s\"")).await;
+		run_in_tree(&format!("v=$({command} {redirect}); s=$?; printf '%s\\n%s\\n' \"$v\" \"$s\""))
+			.await;
 	assert_eq!(
 		substituted,
 		(Some(0), format!("{}\n{status}\n", direct.trim_end_matches('\n'))),
 		"`{command}` inside $(…)"
 	);
+	direct
 }
 
 /// A utility's `--help`, `--version` and usage error were written before its
@@ -288,14 +289,14 @@ async fn assert_output_reaches_a_pipe(command: &str, status: i32) {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn early_output_of_a_utility_reaches_a_pipe_on_a_current_thread_runtime() {
-	for (command, status) in [
-		("grep --help", 0),
-		("grep -V", 0),
-		("cat --version", 0),
-		("grep --no-such-flag", 2),
-		("rg --help", 0),
+	for (command, status, redirect) in [
+		("grep --help", 0, "2>/dev/null"),
+		("grep -V", 0, "2>/dev/null"),
+		("cat --version", 0, "2>/dev/null"),
+		("grep --no-such-flag", 2, "2>&1 >/dev/null"),
+		("rg --help", 0, "2>/dev/null"),
 	] {
-		assert_output_reaches_a_pipe(command, status).await;
+		assert_output_reaches_a_pipe(command, status, redirect).await;
 	}
 }
 
@@ -305,8 +306,8 @@ async fn early_output_of_a_utility_reaches_a_pipe_on_a_current_thread_runtime() 
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn find_help_and_version_reach_a_pipe_on_a_current_thread_runtime() {
-	assert_output_reaches_a_pipe("find -version", 0).await;
-	assert_output_reaches_a_pipe("find -help", 0).await;
+	assert_output_reaches_a_pipe("find -version", 0, "2>/dev/null").await;
+	assert_output_reaches_a_pipe("find -help", 0, "2>/dev/null").await;
 }
 
 /// `-t` resolved a terminal name with a blocking filesystem query. For a
@@ -330,6 +331,44 @@ async fn a_terminal_named_by_a_descriptor_path_resolves_on_a_current_thread_runt
 		2,
 		"{output}"
 	);
+}
+
+/// Terminal resolution must finish before a later help option can return.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn ps_terminal_error_precedes_later_help_on_a_current_thread_runtime() {
+	for selector in ["-t omp-descriptor://0", "--tty=omp-descriptor://0"] {
+		let command = format!("{{ echo | PATH= ps {selector} --help; }}");
+		let output = assert_output_reaches_a_pipe(&command, 2, "2>&1 >/dev/null").await;
+		assert!(output.contains("ps: unknown terminal 'omp-descriptor://0'"), "{output}");
+	}
+}
+
+/// A later version option must not discard an earlier terminal error.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn ps_terminal_error_precedes_later_version_on_a_current_thread_runtime() {
+	for selector in ["--tty omp-descriptor://0", "-etomp-descriptor://0"] {
+		let command = format!("{{ echo | PATH= ps {selector} --version; }}");
+		let output = assert_output_reaches_a_pipe(&command, 2, "2>&1 >/dev/null").await;
+		assert!(output.contains("ps: unknown terminal 'omp-descriptor://0'"), "{output}");
+	}
+}
+
+/// Numeric, format and unsupported-option errors must not replace an earlier
+/// terminal error. Empty PATH keeps unsupported options in the builtin.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn ps_terminal_error_precedes_later_syntax_errors_on_a_current_thread_runtime() {
+	for arguments in [
+		"t omp-descriptor://0 --pid invalid",
+		"-t omp-descriptor://0 --format definitely_not_a_field",
+		"--tty=omp-descriptor://0 --forest",
+	] {
+		let command = format!("{{ echo | PATH= ps {arguments}; }}");
+		let output = assert_output_reaches_a_pipe(&command, 2, "2>&1 >/dev/null").await;
+		assert!(output.contains("ps: unknown terminal 'omp-descriptor://0'"), "{output}");
+	}
 }
 
 /// A background external command's FIFO redirect is opened by its child,

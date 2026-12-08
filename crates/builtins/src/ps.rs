@@ -54,8 +54,6 @@ struct PsOptions {
 	real_users:          Vec<u32>,
 	real_groups:         Vec<u32>,
 	terminals:           Vec<Option<u64>>,
-	/// Resolved only when running, not during synchronous system-ps option routing.
-	terminal_names:      Vec<String>,
 	columns:             Vec<PsColumn>,
 	sort:                Vec<PsSort>,
 }
@@ -241,6 +239,13 @@ enum ParsePsResult {
 	Version,
 }
 
+enum ParsePsStep<'a> {
+	Done,
+	Terminal(&'a str),
+	Help,
+	Version,
+}
+
 struct PsProcessRow {
 	pid:           i32,
 	ppid:          Option<i32>,
@@ -371,10 +376,15 @@ impl Process for PsCommand {
 	const USES_PATHS: bool = true;
 
 	fn lacks_option(&self) -> bool {
-		matches!(
-			parse_ps_options(&self.argv),
-			Err((_, message)) if message.ends_with(SYSTEM_PS_HINT)
-		)
+		let mut options = PsOptions::default();
+		let mut index = 0;
+		loop {
+			match parse_ps_options(&self.argv, &mut index, &mut options) {
+				Ok(ParsePsStep::Terminal(_)) => {},
+				Err((_, message)) => return message.ends_with(SYSTEM_PS_HINT),
+				_ => return false,
+			}
+		}
 	}
 
 	fn run(&self, context: &ProcContext) -> impl Future<Output = io::Result<i32>> + Send {
@@ -465,75 +475,79 @@ async fn parse_ps_args(
 	argv: &[String],
 	paths: &ShellPaths,
 ) -> std::result::Result<ParsePsResult, (u8, String)> {
-	let parsed = parse_ps_options(argv)?;
-	let ParsePsResult::Options(mut options) = parsed else {
-		return Ok(parsed);
-	};
-	for value in std::mem::take(&mut options.terminal_names) {
-		parse_terminal_list(&value, &mut options.terminals, paths).await?;
-	}
-	Ok(ParsePsResult::Options(options))
-}
-
-/// Parse syntax without filesystem work: `lacks_option` must route unsupported flags synchronously.
-fn parse_ps_options(argv: &[String]) -> std::result::Result<ParsePsResult, (u8, String)> {
 	let mut options = PsOptions::default();
 	let mut index = 0;
-	let mut options_done = false;
+	loop {
+		match parse_ps_options(argv, &mut index, &mut options)? {
+			ParsePsStep::Terminal(value) => {
+				parse_terminal_list(value, &mut options.terminals, paths).await?;
+			},
+			ParsePsStep::Done => return Ok(ParsePsResult::Options(Box::new(options))),
+			ParsePsStep::Help => return Ok(ParsePsResult::Help),
+			ParsePsStep::Version => return Ok(ParsePsResult::Version),
+		}
+	}
+}
+
+/// Stops at each terminal operand so execution resolves it before scanning on;
+/// synchronous option routing resumes without querying the filesystem.
+fn parse_ps_options<'a>(
+	argv: &'a [String],
+	start: &mut usize,
+	options: &mut PsOptions,
+) -> std::result::Result<ParsePsStep<'a>, (u8, String)> {
+	let mut index = *start;
 	while index < argv.len() {
 		let arg = &argv[index];
-		if !options_done && arg == "--" {
-			options_done = true;
-			index += 1;
-			continue;
-		}
-		if options_done {
-			parse_i32_list(arg, &mut options.pids)?;
-			index += 1;
-			continue;
+		if arg == "--" {
+			for value in &argv[index + 1..] {
+				parse_i32_list(value, &mut options.pids)?;
+			}
+			return Ok(ParsePsStep::Done);
 		}
 		match arg.as_str() {
-			"--help" => return Ok(ParsePsResult::Help),
-			"--version" => return Ok(ParsePsResult::Version),
+			"--help" => return Ok(ParsePsStep::Help),
+			"--version" => return Ok(ParsePsStep::Version),
 			"--all" | "--everyone" => options.all = true,
 			"--no-headers" => options.no_headers = true,
 			"--headers" => options.no_headers = false,
 			_ if arg == "--pid" || arg.starts_with("--pid=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--pid="), "--pid")?;
-				parse_i32_list(&value, &mut options.pids)?;
+				parse_i32_list(value, &mut options.pids)?;
 			},
 			_ if arg == "--ppid" || arg.starts_with("--ppid=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--ppid="), "--ppid")?;
-				parse_i32_list(&value, &mut options.parents)?;
+				parse_i32_list(value, &mut options.parents)?;
 			},
 			_ if arg == "--group" || arg.starts_with("--group=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--group="), "--group")?;
-				parse_i32_list(&value, &mut options.groups)?;
+				parse_i32_list(value, &mut options.groups)?;
 			},
 			_ if arg == "--sid" || arg.starts_with("--sid=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--sid="), "--sid")?;
-				parse_i32_list(&value, &mut options.sessions)?;
+				parse_i32_list(value, &mut options.sessions)?;
 			},
 			_ if arg == "--user" || arg.starts_with("--user=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--user="), "--user")?;
-				parse_user_list(&value, &mut options.effective_users)?;
+				parse_user_list(value, &mut options.effective_users)?;
 			},
 			_ if arg == "--User" || arg.starts_with("--User=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--User="), "--User")?;
-				parse_user_list(&value, &mut options.real_users)?;
+				parse_user_list(value, &mut options.real_users)?;
 			},
 			_ if arg == "--tty" || arg.starts_with("--tty=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--tty="), "--tty")?;
-				options.terminal_names.push(value);
+				*start = index + 1;
+				return Ok(ParsePsStep::Terminal(value));
 			},
 			_ if arg == "--format" || arg.starts_with("--format=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--format="), "--format")?;
-				parse_ps_format(&value, &mut options.columns)?;
+				parse_ps_format(value, &mut options.columns)?;
 				options.custom_format = true;
 			},
 			_ if arg == "--sort" || arg.starts_with("--sort=") => {
 				let value = take_ps_value(argv, &mut index, arg.strip_prefix("--sort="), "--sort")?;
-				parse_ps_sort(&value, &mut options.sort)?;
+				parse_ps_sort(value, &mut options.sort)?;
 			},
 			_ if let Some(long) = arg.strip_prefix("--") => {
 				let name = long.split_once('=').map_or(long, |(name, _)| name);
@@ -543,7 +557,12 @@ fn parse_ps_options(argv: &[String]) -> std::result::Result<ParsePsResult, (u8, 
 				if group.is_empty() {
 					return Err((1, "invalid option '-'".to_string()));
 				}
-				parse_ps_flag_group(group, FlagForm::Dashed, argv, &mut index, &mut options)?;
+				if let Some(value) =
+					parse_ps_flag_group(group, FlagForm::Dashed, argv, &mut index, options)?
+				{
+					*start = index + 1;
+					return Ok(ParsePsStep::Terminal(value));
+				}
 			},
 			_ if arg
 				.chars()
@@ -552,42 +571,47 @@ fn parse_ps_options(argv: &[String]) -> std::result::Result<ParsePsResult, (u8, 
 				parse_i32_list(arg, &mut options.pids)?;
 			},
 			_ if arg.chars().all(|character| character.is_ascii_alphabetic()) => {
-				parse_ps_flag_group(arg, FlagForm::Bare, argv, &mut index, &mut options)?;
+				if let Some(value) =
+					parse_ps_flag_group(arg, FlagForm::Bare, argv, &mut index, options)?
+				{
+					*start = index + 1;
+					return Ok(ParsePsStep::Terminal(value));
+				}
 			},
 			_ => return Err((1, format!("unsupported operand '{arg}'"))),
 		}
 		index += 1;
 	}
-	Ok(ParsePsResult::Options(Box::new(options)))
+	Ok(ParsePsStep::Done)
 }
 
-fn take_ps_value(
-	argv: &[String],
+fn take_ps_value<'a>(
+	argv: &'a [String],
 	index: &mut usize,
-	inline: Option<&str>,
+	inline: Option<&'a str>,
 	option: &str,
-) -> std::result::Result<String, (u8, String)> {
+) -> std::result::Result<&'a str, (u8, String)> {
 	if let Some(value) = inline {
 		if value.is_empty() {
 			return Err((1, format!("option '{option}' requires an argument")));
 		}
-		return Ok(value.to_string());
+		return Ok(value);
 	}
 	*index += 1;
 	argv
 		.get(*index)
 		.filter(|value| !value.is_empty())
-		.cloned()
+		.map(String::as_str)
 		.ok_or_else(|| (1, format!("option '{option}' requires an argument")))
 }
 
-fn parse_ps_flag_group(
-	group: &str,
+fn parse_ps_flag_group<'a>(
+	group: &'a str,
 	form: FlagForm,
-	argv: &[String],
+	argv: &'a [String],
 	index: &mut usize,
 	options: &mut PsOptions,
-) -> std::result::Result<(), (u8, String)> {
+) -> std::result::Result<Option<&'a str>, (u8, String)> {
 	let bsd = form == FlagForm::Bare || group.contains('x');
 	if bsd {
 		options.bsd_syntax = true;
@@ -630,9 +654,9 @@ fn parse_ps_flag_group(
 			'o' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-o")?;
-				parse_ps_format(&value, &mut options.columns)?;
+				parse_ps_format(value, &mut options.columns)?;
 				options.custom_format = true;
-				return Ok(());
+				return Ok(None);
 			},
 			'p' | 'q' => {
 				let value = take_ps_value(
@@ -641,55 +665,54 @@ fn parse_ps_flag_group(
 					(!remainder.is_empty()).then_some(remainder),
 					if option == 'p' { "-p" } else { "-q" },
 				)?;
-				parse_i32_list(&value, &mut options.pids)?;
-				return Ok(());
+				parse_i32_list(value, &mut options.pids)?;
+				return Ok(None);
 			},
 			'P' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-P")?;
-				parse_i32_list(&value, &mut options.parents)?;
-				return Ok(());
+				parse_i32_list(value, &mut options.parents)?;
+				return Ok(None);
 			},
 			'g' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-g")?;
-				parse_i32_list(&value, &mut options.groups)?;
-				return Ok(());
+				parse_i32_list(value, &mut options.groups)?;
+				return Ok(None);
 			},
 			's' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-s")?;
-				parse_i32_list(&value, &mut options.sessions)?;
-				return Ok(());
+				parse_i32_list(value, &mut options.sessions)?;
+				return Ok(None);
 			},
 			't' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-t")?;
-				options.terminal_names.push(value);
-				return Ok(());
+				return Ok(Some(value));
 			},
 			'u' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-u")?;
-				parse_user_list(&value, &mut options.effective_users)?;
-				return Ok(());
+				parse_user_list(value, &mut options.effective_users)?;
+				return Ok(None);
 			},
 			'U' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-U")?;
-				parse_user_list(&value, &mut options.real_users)?;
-				return Ok(());
+				parse_user_list(value, &mut options.real_users)?;
+				return Ok(None);
 			},
 			'G' => {
 				let value =
 					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-G")?;
-				parse_group_list(&value, &mut options.real_groups)?;
-				return Ok(());
+				parse_group_list(value, &mut options.real_groups)?;
+				return Ok(None);
 			},
 			_ => return Err(unsupported_option(&format!("unsupported option '-{option}'"))),
 		}
 	}
-	Ok(())
+	Ok(None)
 }
 
 /// Appended to every unsupported-option error: this `ps` covers a subset of
@@ -1403,6 +1426,28 @@ fn write_ps_help(mut output: impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn terminal_operands_do_not_block_synchronous_system_ps_routing() {
+		for args in [
+			&["-t", "omp-descriptor://0", "--forest"][..],
+			&["--tty=omp-descriptor://0", "--forest"][..],
+			&["-etomp-descriptor://0", "--forest"][..],
+			&["t", "omp-descriptor://0", "--forest"][..],
+		] {
+			let command = PsCommand { argv: args.iter().map(ToString::to_string).collect() };
+			assert!(command.lacks_option(), "{args:?} must defer to system ps");
+		}
+
+		for args in [
+			&["-t", "omp-descriptor://0", "--help"][..],
+			&["--tty", "omp-descriptor://0", "--version"][..],
+			&["-t", "omp-descriptor://0", "--pid", "invalid"][..],
+		] {
+			let command = PsCommand { argv: args.iter().map(ToString::to_string).collect() };
+			assert!(!command.lacks_option(), "{args:?} must stay in the builtin");
+		}
+	}
 
 	#[tokio::test]
 	async fn parses_output_field_lists_and_overrides() {
