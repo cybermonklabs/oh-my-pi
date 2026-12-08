@@ -1628,7 +1628,7 @@ impl Shell {
 mod tests {
 	use std::{
 		io::Read as _,
-		os::fd::AsRawFd as _,
+		os::fd::AsFd as _,
 		time::{Duration, Instant},
 	};
 
@@ -1750,16 +1750,7 @@ mod tests {
 			.fds
 			.set(fd, Some(FdRef::open(Box::new(at_once), FdOrigin::Host)));
 		let master = std::fs::File::from(master);
-		// SAFETY: `master` is our live, private pty master descriptor.
-		let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
-		assert!(flags >= 0, "reading the pty master's flags: {}", std::io::Error::last_os_error());
-		// SAFETY: only this fixture reads the pty master.
-		assert_eq!(
-			unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
-			0,
-			"making the pty master nonblocking: {}",
-			std::io::Error::last_os_error()
-		);
+		crate::sys::set_nonblocking(master.as_fd()).expect("making the pty master nonblocking");
 		(shell, host, store, master)
 	}
 

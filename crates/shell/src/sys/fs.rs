@@ -449,6 +449,24 @@ pub(crate) fn in_blocking_writer_process(test: &str, body: impl FnOnce()) {
 	);
 }
 
+/// Test only: sets `O_NONBLOCK` on the open file description `fd` names,
+/// for a fixture that polls a descriptor of its own (a pty master) while the
+/// engine runs.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+	use std::os::fd::AsRawFd;
+
+	let fd = fd.as_raw_fd();
+	// SAFETY: F_GETFL only reads the flags of the descriptor `fd` borrows,
+	// which stays open for the borrow.
+	let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+	// SAFETY: F_SETFL sets the status flags of that same open descriptor.
+	if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(())
+}
+
 /// Reopen a Linux pipe through procfs, producing a distinct non-blocking open
 /// file description. `dup` would share the flags with an external child.
 #[cfg(target_os = "linux")]
