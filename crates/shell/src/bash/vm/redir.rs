@@ -1309,9 +1309,13 @@ const TEE_WHOLE: usize = 4096;
 /// keeps one waker (a host file's readiness watch keeps the latest), so a
 /// caller's own waker there would be replaced by the next caller's, and the
 /// first would sleep on bytes another caller moved out, or that no caller
-/// moves once the other is cancelled. What the queue holds when the tee's
-/// last handle closes is lost: every engine writer settles before its
-/// output counts as written, and a pump flushes at its end.
+/// moves once the other is cancelled. Each write the tee takes comes with a
+/// [`Mark`] ([`File::poll_write_marked`]), done once every target has
+/// written that write out, so a writer that settles its marks counts its
+/// bytes only once they are out of the tee: an engine command's output,
+/// a [`crate::bash::fd::WriteCall`] (`syswrite`, `sysread -o`), a job notice,
+/// a pump. What the queue holds when the tee's last handle closes is lost;
+/// none of it is a write whose writer settled its mark.
 struct Tee(Arc<TeeShared>);
 
 struct TeeShared {
@@ -1422,8 +1426,9 @@ impl Wake for Waiters {
 struct TeeState {
 	targets: Vec<FdRef>,
 	/// Writes taken that not every target has had, oldest first, each with
-	/// its sequence number.
-	queue:   std::collections::VecDeque<(u64, Vec<u8>)>,
+	/// its sequence number and its writer's mark, which owns the bytes and is
+	/// done once every target has taken them and settled its last chunk.
+	queue:   std::collections::VecDeque<(u64, Mark)>,
 	/// Bytes in `queue`.
 	queued:  usize,
 	/// The sequence number the next write gets.
@@ -1517,7 +1522,7 @@ impl TeeState {
 						},
 					}
 				}
-				let Some((_, bytes)) = usize::try_from(place.seq - first)
+				let Some((_, mark)) = usize::try_from(place.seq - first)
 					.ok()
 					.and_then(|i| self.queue.get(i))
 				else {
@@ -1528,6 +1533,7 @@ impl TeeState {
 					}
 					break;
 				};
+				let bytes = mark.bytes();
 				if place.off >= bytes.len() {
 					place.seq += 1;
 					place.off = 0;
@@ -1551,10 +1557,11 @@ impl TeeState {
 				}
 			}
 		}
-		while let Some((seq, bytes)) = self.queue.front()
+		while let Some((seq, mark)) = self.queue.front()
 			&& self.places.iter().all(|p| p.seq > *seq)
 		{
-			self.queued -= bytes.len();
+			self.queued -= mark.bytes().len();
+			mark.finish(Ok(()));
 			self.queue.pop_front();
 			self.moved = true;
 		}
@@ -1571,6 +1578,10 @@ impl File for Tee {
 		Poll::Ready(Ok(0))
 	}
 
+	fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+		self.poll_write_marked(cx, buf).map_ok(|(n, _)| n)
+	}
+
 	/// Takes what fits beside what the targets have not taken yet, and
 	/// moves the queue on; `Pending`, with nothing taken, while the tee
 	/// holds [`TEE_HOLD`] bytes, or while a write of at most [`TEE_WHOLE`]
@@ -1579,10 +1590,16 @@ impl File for Tee {
 	/// program's output can be split (see [`TEE_WHOLE`]). Room is not
 	/// reserved for a waiting write: under sustained contention, longer
 	/// writes can take the room a waiting short write needs, and the short
-	/// write goes in at the first poll that finds room for it.
-	fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+	/// write goes in at the first poll that finds room for it. The write's
+	/// mark is done once every target has written it out
+	/// ([`File::poll_settle_marked`]).
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<std::io::Result<(usize, Option<Mark>)>> {
 		if buf.is_empty() {
-			return Poll::Ready(Ok(0));
+			return Poll::Ready(Ok((0, None)));
 		}
 		self.with(cx, |s, tcx| {
 			let _ = s.drive(tcx);
@@ -1594,11 +1611,12 @@ impl File for Tee {
 			}
 			let n = buf.len().min(room);
 			let seq = s.next;
-			s.queue.push_back((seq, buf[..n].to_vec()));
+			let mark = Mark::new(buf[..n].to_vec());
+			s.queue.push_back((seq, mark.clone()));
 			s.next += 1;
 			s.queued += n;
 			let _ = s.drive(tcx);
-			Poll::Ready(Ok(n))
+			Poll::Ready(Ok((n, Some(mark))))
 		})
 	}
 
@@ -1618,6 +1636,28 @@ impl File for Tee {
 	/// chunk is out, and it has settled.
 	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
 		self.with(cx, |s, tcx| s.drive(tcx).map(Ok))
+	}
+
+	/// Ready once every write whose mark is in `marks` has left the queue:
+	/// every target has taken it and settled the chunk it took last. With
+	/// no marks, [`File::poll_settle`]: every write the tee took. A tee
+	/// reports no target's failure to its writers, so this is `Ok`.
+	fn poll_settle_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		marks: &[Mark],
+	) -> Poll<std::io::Result<()>> {
+		if marks.is_empty() {
+			return self.poll_settle(cx);
+		}
+		self.with(cx, |s, tcx| {
+			let _ = s.drive(tcx);
+			if marks.iter().all(Mark::is_done) {
+				Poll::Ready(Ok(()))
+			} else {
+				Poll::Pending
+			}
+		})
 	}
 
 	fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
@@ -2544,5 +2584,24 @@ mod tests {
 		assert_eq!(waiting(&tee), 0, "the waker of a finished settle");
 		let got = drain.join().unwrap();
 		assert!(got == expected(filled, 0, b"c\n"), "the FIFO got {} bytes", got.len());
+	}
+
+	// Failure mode: a descriptor write (`syswrite`, `sysread -o`), a job
+	// notice or the zle display counted the bytes a tee had only queued as
+	// written: the tee gave its writes no mark, so nothing waited for its
+	// targets, and a tee closed next dropped what its queue held. A tee's
+	// write now has a mark, done once every target has the write.
+	#[test]
+	fn a_write_out_through_a_tee_is_done_only_once_every_target_has_it() {
+		let (gate, state) = Gate::closed();
+		let tee = FdRef::from_file(Box::new(Tee::new(vec![FdRef::from_file(Box::new(gate))])));
+		let mut write = crate::bash::fd::WriteCall::default();
+		let bytes = vec![b'A'; 100];
+		let wrote = once(|cx| write.poll(cx, &tee, &bytes));
+		assert!(wrote.is_pending(), "done with the target holding none of it: {wrote:?}");
+		open(&state);
+		let wrote = ready("the write once the target opened", |cx| write.poll(cx, &tee, &bytes));
+		assert_eq!(wrote.ok(), Some(100));
+		assert_eq!(state.lock().got, bytes, "the target's bytes");
 	}
 }
