@@ -12,7 +12,7 @@ const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 
 /** A held scope returns without serving; a free scope answers and shuts down. */
 async function attempt(runtimeDir: string, held: boolean): Promise<void> {
-	const env = {
+	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		[DAEMON_DIR_ENV]: runtimeDir,
 		PI_TEST_RUNTIME: "1",
