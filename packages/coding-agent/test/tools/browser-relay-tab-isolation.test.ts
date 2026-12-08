@@ -102,6 +102,8 @@ interface RelayFixture extends RelayBrowser {
  * read whatever it sent, which it shows by answering a ping, as it does only on a socket whose hello it has read;
  * `synced` returns so for whatever the worker has sent so far, and `pass` lets a gate go and returns once the step has
  * finished. `sent` waits until the worker has sent a message containing `text` since a gate was armed.
+ * `injectHello` sends, on the worker's last socket, a hello its own builder makes with tab `discardedTabId` marked
+ * discarded, which Chrome did not do, then returns as `synced` does. It answers `{ error }` if the tab is not listed.
  * With `holdStartupSettings`, the fixture returns before its handshake; `settings` holds all startup settings reads,
  * and `snapshot`/`hello` start armed. Startup ops invoke another connect caller, await connect calls and the actual
  * instance-id storage event, and report socket/hello counts without waiting on a clock.
@@ -400,6 +402,16 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 		const gate = testGates.get(message.gate);
 		gate.release.resolve();
 		gate.done.promise.then(() => respond({}));
+		return true;
+	} else if (message.op === "injectHello") {
+		const socket = testSocket;
+		testBuildHello(socket).then(hello => {
+			const listed = hello.tabs.find(tab => tab.tabId === message.discardedTabId);
+			if (!listed) return respond({ error: "the hello lists no tab " + message.discardedTabId });
+			listed.discarded = true;
+			socket.send(JSON.stringify(hello));
+			testSynced(respond);
+		}, error => respond({ error: String(error) }));
 		return true;
 	}
 });
@@ -1558,9 +1570,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 
 	// B6 — Source-derived prediction, not a run: at C1's predecessor (relay code as at 30f6bae0) the
 	// log-before-session-retirement assertion fails. bridge.ts:829-834 retracts the discarded tab before :861 replays
-	// the log; :1707-1720 has no page session left. Forced schedule: `snapshot`/`hello` hold the hello around a real
-	// chrome.tabs.discard on a background tab; the held snapshot gate keeps the hello's tab query from starting until
-	// the discard has answered. Setup check, not the consumer control: Chrome's answer names the same tab, discarded.
+	// the log; :1707-1720 has no page session left. Injected hello, not a Chrome discard: on chrome.tabs.discard this
+	// CI Chromium gave the tab a new id, so the relay's id was missing from the hello, which is another path. The page,
+	// its session and its console event are real. `snapshot`/`hello` hold the worker's own hello until the fixture
+	// closes, and `injectHello` sends its builder's hello for that socket, listing the same tab id as discarded.
 	// No debugger detach is fabricated here. Predicted at the fix head: replay delivers the log before retirement.
 	it("delivers a background page's event before retiring the session of a tab discarded before the snapshot", async () => {
 		const fixture = await launchRelayFixture();
@@ -1580,13 +1593,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			const line = "background page logged before discard";
 			await page.evaluate(text => console.log(text), line);
 			await workerOp(fixture, { op: "sent", text: line });
-			const discarded = await fixture.inExtension(
-				`chrome.tabs.discard(${tabId}).then(tab => ({ id: tab?.id, discarded: tab?.discarded }))`,
-			);
-			expect(discarded).toEqual({ id: tabId, discarded: true });
-			await workerOp(fixture, { op: "pass", gate: "snapshot" });
-			await workerOp(fixture, { op: "held", gate: "hello" });
-			await workerOp(fixture, { op: "release", gate: "hello" });
+			expect(await workerOp(fixture, { op: "injectHello", discardedTabId: tabId })).toEqual({});
 			const seen = client.messages.flatMap(message => {
 				if (message.sessionId === sessionId && message.method === "Runtime.consoleAPICalled") {
 					return message.params?.args?.[0]?.value === line ? ["log"] : [];
