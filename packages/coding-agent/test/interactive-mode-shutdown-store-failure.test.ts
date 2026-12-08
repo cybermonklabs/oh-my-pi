@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as natives from "@oh-my-pi/pi-natives";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
@@ -14,8 +15,8 @@ import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 // with a SINGLE press after the error (not the double-tap gate).
 //
 // The failure comes from the REAL persistence path: a file-backed session materializes its
-// file, then its directory is replaced by a regular file so every real write fails, the
-// manager latches the failure, and the real dispose()/close() rethrows it into shutdown().
+// file, then its directory is replaced by a regular file so every real write fails. An entry
+// the store never accepted makes the real dispose()/close() reject into shutdown().
 describe("InteractiveMode shutdown when the session store keeps failing (#12238)", () => {
 	const BLOCKER = "not a directory\n";
 	let h: ModeHarness;
@@ -37,8 +38,14 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		sessionDir = path.dirname(manager.getSessionFile()!);
 		await fs.rm(sessionDir, { recursive: true, force: true });
 		await Bun.write(sessionDir, BLOCKER);
-		// A real full-body rewrite now fails; the manager latches it and close() inside dispose() rethrows.
+
+		// A failed full-body rewrite latches the error but does not fail close() if every entry was saved.
+		// Append an entry the broken store refuses so close() must reject. Do not rely on dispose()'s
+		// session-exit entry: another test may have already run postmortem's exit pass, causing the exit
+		// recorder to run during session construction.
 		await manager.rewriteEntries().catch(() => undefined);
+		manager.appendMessage({ role: "user", content: "the store refuses this", timestamp: Date.now() });
+		await manager.flush().catch(() => undefined);
 
 		quitCalled = Promise.withResolvers<void>();
 		quitSpy = vi.spyOn(postmortem, "quit").mockImplementation(async () => {
@@ -91,7 +98,19 @@ describe("InteractiveMode shutdown when the session store keeps failing (#12238)
 		["shutdown", (m: InteractiveMode) => m.shutdown()],
 		["restart", (m: InteractiveMode) => m.restart()],
 	] as const)("a failed %s arms a single-Ctrl+C escape hatch", async (_name, fail) => {
+		// Guard both replacement paths so an unexpected relaunch fails the test instead of
+		// replacing this process or starting a child on its stdio.
+		const exec = vi.spyOn(natives, "execReplace").mockImplementation(() => undefined as never);
+		const spawn = vi.spyOn(Bun, "spawn").mockReturnValue({ exited: Promise.resolve(0) } as never);
+		const cleanup = vi.spyOn(postmortem, "cleanup").mockResolvedValue();
+		const drain = vi.spyOn(postmortem, "drainStdout").mockResolvedValue();
+
 		await fail(mode);
+		expect(exec).not.toHaveBeenCalled();
+		expect(spawn).not.toHaveBeenCalled();
+		expect(cleanup).not.toHaveBeenCalled();
+		expect(drain).not.toHaveBeenCalled();
+		expect(mode.teardownFailed).toBe(true);
 		quitSpy.mockClear();
 
 		// One press long after the original gesture: the 500ms double-tap gate would normally just clear the editor.
