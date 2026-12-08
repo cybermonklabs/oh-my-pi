@@ -318,13 +318,16 @@ describe("terminal hand-back output ordering", () => {
 		const sink = new HeldSink();
 		const { driver, input } = await setup(sink, failStop);
 		sink.stall();
+		driver.writeRaw("accepted before emergency");
 		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
 		emergencyTerminalRestore();
 		const output = sink.delivered.join("");
 		expect(input.stopped).toBe(true);
 		expect(sink.syncFlushes).toBe(1);
 		expect(sink.pending()).toBe(0);
-		expect(output).toContain(STREAM_RESET);
+		expect(sink.discards).toBe(0);
+		expect(output).toContain("accepted before emergency");
+		expect(output).toContain("modal");
 		expect(output).toContain(ALT_LEAVE);
 		expect(output).toContain(CURSOR_SHOW);
 		expect(output).toContain(INPUT_RESTORE);

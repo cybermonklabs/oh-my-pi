@@ -3,6 +3,7 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "stalled-terminal-quit.ts");
 // Current input-driver restore: bracketed paste and enhanced paste off.
@@ -170,6 +171,8 @@ describe.skipIf(!canOpenPty())("quitting while the terminal is not reading", () 
 			expect(stillRunning).toBe("timeout");
 			expect(restoreAt).toBeGreaterThan(-1);
 			expect(reportAt).toBeGreaterThan(restoreAt);
+			const acceptedAt = output.replaceAll(STREAM_RESET, "").indexOf("x".repeat(4 * 1024 * 1024));
+			expect(acceptedAt).toBeGreaterThan(-1);
 			expect(output.slice(reportAt)).not.toContain("x".repeat(64));
 			expect(code).toBe(expectedCode);
 		},

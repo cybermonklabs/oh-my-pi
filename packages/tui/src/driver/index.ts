@@ -549,8 +549,8 @@ export function createTerminalDriver(
 		settleOutput,
 		restoreNow() {
 			if (!running && !handingBack) return;
-			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
-			// again: it goes out. A running session drops its stale frames and tears down afresh.
+			// An exit preserves every accepted byte, even before an ordinary hand-back starts.
+			// Queue restoration behind it, then drain in finally even when releasing raw mode throws.
 			restoredNow = true;
 			try {
 				stopRenderer?.();
@@ -562,10 +562,6 @@ export function createTerminalDriver(
 						if (stream?.syncWrites?.("flush") === "in-flight") {
 							reemitPostStopRestore(true, nativeClose);
 						}
-					} else if (!dead && dropBacklog() === "dropped") {
-						pendingNativeClose = "";
-						if (nativeClose) sink.write(nativeClose);
-						writer.reemitRestore("leave-alt");
 					}
 					stopWriter(true);
 				} finally {
@@ -573,7 +569,10 @@ export function createTerminalDriver(
 						release();
 					} finally {
 						try {
-							if (!dead) stream?.flushSync?.();
+							if (!dead) {
+								if (stream?.flushSync) stream.flushSync();
+								else stream?.syncWrites?.("flush");
+							}
 						} finally {
 							stream?.close?.();
 						}
