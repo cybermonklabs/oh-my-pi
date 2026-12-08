@@ -1865,17 +1865,28 @@ describe("v18 native parity", () => {
 				expect(events(id, "A")).toHaveLength(1);
 				return {
 					names: Object.keys(mod).sort(),
+					loaded: behavior === "cycle" ? record(first).loadedDuring : undefined,
 					value:
 						behavior === "primitive"
 							? first
 							: behavior === "cycle"
-								? { partial: record(first).partial, loadedDuring: record(first).loadedDuring }
+								? { partial: record(first).partial }
 								: behavior === "dynamic"
 									? { dynamic: record(first).dynamic, defined: record(first).defined }
 									: { changed, replaced, held: record(first).value },
 				};
 			};
-			expect(await run(false)).toEqual(await run(true));
+			const owned = await run(false);
+			const nativeRun = await run(true);
+			expect({ names: owned.names, value: owned.value }).toEqual({ names: nativeRun.names, value: nativeRun.value });
+			// Bun reports module.loaded true while a CommonJS body runs under an ES import. The graph's CommonJS
+			// evaluator keeps module.loaded false there: that value is asserted for the graph and only observed for native.
+			if (behavior === "cycle") {
+				expect(owned.loaded, "NP3/cycle: module.loaded seen by the cycle partner while a is still running").toBe(
+					false,
+				);
+				state(`NP3.cycle.native-loaded`).observations.push({ bun: Bun.version, nativeLoaded: nativeRun.loaded });
+			}
 		});
 	}
 	for (const behavior of ["simple-cycle", "package-cycle", "live", "default-shape", "interop"] as const) {
@@ -2212,9 +2223,9 @@ async function stagedHost(): Promise<string> {
 			}
 		};
 		const coding = await findRoot(
-			hostRequire.resolve("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat"),
+			url.fileURLToPath(import.meta.resolve("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat")),
 		);
-		const utils = await findRoot(hostRequire.resolve("@oh-my-pi/pi-utils"));
+		const utils = await findRoot(url.fileURLToPath(import.meta.resolve("@oh-my-pi/pi-utils")));
 		const repository = path.dirname(path.dirname(coding));
 		for (const [from, name] of [
 			[coding, "coding-agent"],
