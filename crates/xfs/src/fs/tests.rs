@@ -139,6 +139,58 @@ fn a_socket_binds_in_a_directory_too_long_for_its_address() {
 	assert!(entry.file_type().is_socket(), "{:?}", entry.file_type());
 }
 
+/// A directory opened only to reach what is below it needs only its search
+/// permission on Linux, where it is opened `O_PATH`: by path, as `..` of a
+/// child, and below another directory. Each opens the subdirectory below it
+/// and has its identity, where a listing open of the directory is refused.
+/// Elsewhere each is refused as the listing open is. Root needs no permission
+/// and is skipped.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_opened_to_search_needs_only_its_search_permission() {
+	use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+	// SAFETY: `geteuid` has no preconditions.
+	if unsafe { libc::geteuid() } == 0 {
+		eprintln!("skipped: root needs no permission to read a directory");
+		return;
+	}
+	let tree = TempDir::new("search-only");
+	let top = tree.0.join("top");
+	std::fs::create_dir_all(top.join("mid/sub")).unwrap();
+	let top_id = std::fs::metadata(&top).unwrap().ino();
+	let mid_id = std::fs::metadata(top.join("mid")).unwrap().ino();
+	let fs = Fs::native();
+	let mut session = fs.session();
+	let root = session.open_dir(&tree.0).await.unwrap();
+	let mid = session.open_dir(&top.join("mid")).await.unwrap();
+	std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o311)).unwrap();
+	std::fs::set_permissions(top.join("mid"), std::fs::Permissions::from_mode(0o311)).unwrap();
+	let restore = |path: &Path| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+	let listing = session.open_dir(&top).await.map(drop);
+	let by_path = session.open_dir_to_search(&top).await;
+	let parent = session.open_parent(&mid);
+	let beneath = session.open_dir_beneath_to_search(&root, b"top/mid").await;
+	restore(&top.join("mid")).unwrap();
+	restore(&top).unwrap();
+	assert_eq!(listing.unwrap_err().kind(), io::ErrorKind::PermissionDenied, "the listing open");
+	if cfg!(target_os = "linux") {
+		for (how, opened, id) in
+			[("by path", by_path, top_id), ("as ..", parent, top_id), ("beneath", beneath, mid_id)]
+		{
+			let opened = opened.unwrap_or_else(|e| panic!("{how}: {e}"));
+			assert_eq!(session.identify_dir(&opened).await.unwrap().ino, id, "{how}: the identity");
+			session
+				.open_child(&opened, if id == top_id { b"mid" } else { b"sub" })
+				.await
+				.unwrap_or_else(|e| panic!("{how}: the child: {e}"));
+		}
+	} else {
+		for (how, opened) in [("by path", by_path), ("as ..", parent), ("beneath", beneath)] {
+			assert_eq!(opened.map(drop).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "{how}");
+		}
+	}
+}
+
 /// Full listings carry regular-file sizes and every entry's mtime.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_full_listing_has_sizes_and_mtimes() {

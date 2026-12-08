@@ -120,6 +120,8 @@ rust_library(
     aliases = aliases(),
     compile_data = glob([
         "src/*.txt",
+        # GNU cp's recorded probe matrix.
+        "src/cp-gnu-matrix*.txt.zst",
         # The `file` magic database and rule order.
         "src/file/magic*",
         # Embedded Perl modules.
