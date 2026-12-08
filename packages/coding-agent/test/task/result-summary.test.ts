@@ -122,7 +122,7 @@ describe("formatTaskResultSummary", () => {
 		expect(summary).toContain("real findings");
 	});
 
-	it("names a budget crossing on a completed (non-aborted) result, without a resume offer when the agent isn't a live kept-alive ref", () => {
+	it("names a budget crossing on a completed (non-aborted) result, without a resume offer when the caller supplies no eligibility evidence", () => {
 		// A child that cooperates settles as an ordinary completed result.
 		// `taskResult` counts one request; this run made two before it yielded.
 		const result = {

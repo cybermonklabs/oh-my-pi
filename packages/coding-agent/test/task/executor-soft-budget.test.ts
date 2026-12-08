@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { hasResolvableTranscript } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
@@ -261,7 +260,7 @@ describe("runSubprocess soft request budget", () => {
 		});
 		const parentSessionFile = `${tempDir.path()}/parent.jsonl`;
 
-		const result = await runScout(id, fake, { sessionFile: parentSessionFile, outputSchema: {}, enableIrc: true });
+		const result = await runScout(id, fake, { sessionFile: parentSessionFile, outputSchema: {} });
 
 		// One abort stops the free-running turn before the reminder; the later one is the post-yield terminate.
 		expect(abortsAtReminder).toBe(1);
@@ -275,15 +274,10 @@ describe("runSubprocess soft request budget", () => {
 		expect(result).toMatchObject({ aborted: false, exitCode: 0 });
 		expect(result.abortReason).toBeUndefined();
 		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
-		// A completed run must still report the budget intervention and how to resume it.
+		// A completed run must still report the budget intervention.
 		expect(result.budgetCrossed).toBe(true);
 		expect(result.softRequestBudget).toBe(2);
 		expectAdoptedIdle(id, fake);
-		const summary = formatTaskResultSummary(result, {
-			totalDurationMs: result.durationMs,
-			resumeAvailable: spawned?.enableIrc === true && (await hasResolvableTranscript(id)),
-		});
-		expect(summary).toContain(`write agent://${id}`);
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
