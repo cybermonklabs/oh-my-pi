@@ -1,3 +1,4 @@
+import { scheduler } from "node:timers/promises";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -646,7 +647,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			return;
 		}
 		if (this.config.retainMode === "append") {
-			await this.#appendRetain(false, userTurns, signal, kind === "remaining" ? newTurns : undefined);
+			await this.#appendRetain(kind, userTurns, signal, kind === "remaining" ? newTurns : undefined);
 			return;
 		}
 		const messages = extractMessages(entries, start);
@@ -686,8 +687,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * Session end: retains the user turns added since the last auto-retain. Auto-retain waits
 	 * for `retainEveryNTurns` new turns, so without this a session shorter than that never
 	 * reaches the bank and a longer one loses its last turns. Honors `autoRetain`; subagent
-	 * aliases, which never auto-retain, do nothing. Aborting `signal` cancels the retain,
-	 * also mid-request.
+	 * aliases, which never auto-retain, do nothing. Waits for held append retries even after
+	 * disposal. Aborting `signal` cancels the retain, also mid-request or during a retry delay.
 	 */
 	retainRemainingTurns(signal?: AbortSignal): Promise<void> {
 		if (this.aliasOf) return Promise.resolve();
@@ -705,7 +706,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			return;
 		}
 		if (this.config.retainMode === "append") {
-			await this.#appendRetain(true, userTurns);
+			await this.#appendRetain("forced", userTurns);
 			return;
 		}
 		const messages = extractMessages(entries, start);
@@ -898,11 +899,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * and appended in one synchronous step, and sent once the session's storage holds it.
 	 */
 	async #appendRetain(
-		forced: boolean,
+		kind: RetainKind,
 		userTurns: number,
 		signal?: AbortSignal,
 		everyNTurns = this.config.retainEveryNTurns,
 	): Promise<void> {
+		const forced = kind === "forced";
 		const sessionManager = this.session.sessionManager;
 		const ownership = this.#retainOwnership(sessionManager, signal);
 		// A retry held for another session ends here: the state no longer holds that session.
@@ -922,6 +924,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		};
 		let replaceAll = forced;
 		let sentMessages = 0;
+		let remainingTries = 0;
 		try {
 			for (;;) {
 				if (!(await this.#finishUnfinished(sessionManager, ownership, documentId))) return;
@@ -948,6 +951,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						this.#writeAppendState(sessionManager, scope, documentId, state);
 					}
 					if (read.open.length > 0) {
+						if (kind === "remaining") {
+							// Keep final retention in-flight: disposal must not cancel its retry
+							// timer, and retrying as auto would lose below-cadence turns.
+							const delay = HELD_RETAIN_DELAYS_MS[Math.min(remainingTries++, HELD_RETAIN_DELAYS_MS.length - 1)];
+							await scheduler.wait(delay, { signal });
+							if (!this.#ownsSession(sessionManager, ownership)) return;
+							continue;
+						}
 						this.#holdAppendRetain(forced, ownership);
 						return;
 					}
@@ -1030,6 +1041,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				});
 			}
 		} catch (err) {
+			if (signal?.aborted) return;
 			logger.warn(forced ? "Hindsight: forced retain failed" : "Hindsight: auto-retain failed", {
 				providerSessionId: this.sessionId,
 				bankId: this.bankId,

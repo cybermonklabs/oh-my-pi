@@ -38,6 +38,7 @@ import {
 	reopen,
 	requestsWhileOn,
 	sessionFileOf,
+	settle,
 	startClock,
 	stopClock,
 	switchDuringNextFlush,
@@ -1102,6 +1103,110 @@ describe("Hindsight append retain", () => {
 			await second.exit();
 		} finally {
 			vi.useRealTimers();
+		}
+	});
+
+	it.each(["before the final request", "while the final request is held", "after the final request"] as const)(
+		"a held remaining append retains one below-cadence final turn with disposal %s",
+		async disposeAt => {
+			const bank = new FakeBank();
+			const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.retainEveryNTurns": 3 }));
+			omp.userTurn("question one");
+			await omp.endTurn();
+			omp.userTurn("question two");
+			await omp.endTurn();
+			const pending = bank.next("pending-retry", { hold: true });
+			omp.userTurn("question three");
+			omp.emitEnd();
+			await arrival(pending, "the in-flight auto-retain of the first three turns");
+			const operationId = expectUuid(heldRequest(pending).operationId);
+			const documentId = heldRequest(pending).documentId;
+			omp.userTurn("question four");
+			omp.emitEnd();
+			if (disposeAt === "before the final request") omp.state.dispose();
+
+			vi.useFakeTimers();
+			const cancel = new AbortController();
+			let settled = false;
+			const remaining = omp.state.retainRemainingTurns(cancel.signal).then(() => {
+				settled = true;
+			});
+			try {
+				pending.release();
+				await settle();
+				expect(omp.state.lastRetainedTurn).toBe(3);
+				expect(bank.requests).toHaveLength(1);
+				expect(
+					bank.operationReads.some(read => read.operationId === operationId && read.status === "pending"),
+				).toBe(true);
+				expect(settled).toBe(false);
+				if (disposeAt === "while the final request is held") omp.state.dispose();
+
+				bank.runOperation(operationId);
+				const readsBeforeRetry = bank.operationReads.length;
+				const expectedAppend = bank.next("answer");
+				vi.advanceTimersByTime(2_000);
+				vi.useRealTimers();
+				await arrival(expectedAppend, "the remaining append of the single final turn");
+				await remaining;
+				if (disposeAt === "after the final request") omp.state.dispose();
+
+				const append = heldRequest(expectedAppend);
+				const completedRead = bank.operationReads
+					.slice(readsBeforeRetry)
+					.find(read => read.operationId === operationId && read.status === "completed");
+				expect(completedRead).toBeDefined();
+				expect(completedRead!.seq).toBeLessThan(append.seq);
+				expect(append.documentId).toBe(documentId);
+				expect(append.updateMode).toBe("append");
+				expect(messageTexts(append.content)).toEqual(turn("four"));
+				expect(bank.requests).toHaveLength(2);
+				expect(bank.maxInFlight).toBe(1);
+				expect(omp.state.lastRetainedTurn).toBe(4);
+				expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+			} finally {
+				cancel.abort();
+				pending.release();
+				vi.useRealTimers();
+				await remaining;
+				await omp.exit();
+			}
+		},
+	);
+
+	it("cancels a disposed state's held remaining append without sending it later", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.retainEveryNTurns": 3 }));
+		omp.userTurn("question one");
+		omp.userTurn("question two");
+		omp.userTurn("question three");
+		const pending = bank.next("pending-retry");
+		await omp.endTurn();
+		const operationId = expectUuid(heldRequest(pending).operationId);
+		omp.userTurn("question four");
+		omp.state.dispose();
+
+		vi.useFakeTimers();
+		const cancel = new AbortController();
+		const remaining = omp.state.retainRemainingTurns(cancel.signal);
+		try {
+			await settle();
+			expect(bank.operationReads.some(read => read.operationId === operationId && read.status === "pending")).toBe(
+				true,
+			);
+			cancel.abort();
+			await remaining;
+			bank.runOperation(operationId);
+			vi.advanceTimersByTime(60_000);
+			vi.useRealTimers();
+			await settle();
+			expect(bank.requests).toHaveLength(1);
+			expect(omp.state.lastRetainedTurn).toBe(3);
+		} finally {
+			cancel.abort();
+			vi.useRealTimers();
+			await remaining;
+			await omp.exit();
 		}
 	});
 
