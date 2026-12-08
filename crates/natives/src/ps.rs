@@ -507,7 +507,9 @@ mod scan {
 			let spared = hangup_spared(&members);
 			members.retain(|p| !spared.contains(&p.pid));
 		}
-		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
+		let (sent, complete) = proc::signal_each(&members, libc::SIGKILL);
+		complete?;
+		Ok(u32::try_from(sent).unwrap_or(u32::MAX))
 	}
 
 	/// Pids of `members` that ignore SIGHUP or descend from a member that
