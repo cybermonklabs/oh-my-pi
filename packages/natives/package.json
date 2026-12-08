@@ -101,6 +101,11 @@
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"
+    },
+    "./fs-publication": {
+      "types": "./native/fs-publication.d.ts",
+      "import": "./native/fs-publication.js",
+      "default": "./native/fs-publication.js"
     }
   }
 }

@@ -43,7 +43,8 @@
 - Resuming an archived session waits for a running `omp gc` instead of failing, and a damaged archive is reported as unreadable instead of as a session that does not exist
 - `omp gc --restore` rejects blank targets and incompatible phase flags, including `--strip`, before running maintenance
 - Resuming an archived session loads turns added while it waited for storage maintenance
-- Restoring archived artifacts handles read-only directories and preserves existing live directory permissions and newer files
+- Restoring archived artifacts preserves read-only directory permissions and newer live files, including after a killed restore is retried
+- Restoring archived artifacts merges into directories another opener creates during the restore, preserving their identity, permissions and newer files instead of replacing them
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

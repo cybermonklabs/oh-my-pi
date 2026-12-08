@@ -21,12 +21,27 @@ There is no `NativeBindings` declaration-merging lifecycle or `packages/natives/
 | `@oh-my-pi/pi-natives/desktop`   | `createDesktopSession(options): DesktopSession`, `desktopEscapeStops(key): number`, `forgetDesktopEscapeStops(key): void`, `closeDesktopEventTaps(): void`, and `desktopWindowRoster(): DesktopRosterWindow[]`; addon load is deferred until invocation. |
 | `@oh-my-pi/pi-natives/clipboard` | `copyToClipboard(text)` and `readImageFromClipboard()` plus the `ClipboardImage` type; addon load is deferred until invocation. |
 
-Two additional public subpaths are lazy:
+Other lazy public subpaths include:
 
 - `@oh-my-pi/pi-natives/path`: `expandWindowsLongPath(path)` and `getWindowsShortPath(path)`; native loading occurs only on Windows, while other platforms return the input unchanged.
 - `@oh-my-pi/pi-natives/vcs`: repository discovery/requirements (`git`, `repo`, `repoForDisplay`, `require`, `requireGit`, `gitInfo`, `jj`, `isPureJj`), clone/detach/patch helpers, VCS error predicates, and `watch`. Native-backed calls load and memoize the addon. `repoForDisplay` prefers Jujutsu on equal-root ties; `repo` retains Git-safe discovery precedence.
+- `@oh-my-pi/pi-natives/fs-publication`: `renameNoReplace(source, destination): Promise<boolean>`; the addon loads on the first call, not at import. Session archive code uses this subpath so normal session opening does not load the addon just by importing the restore module.
 
 Do not import unexported `native/*` implementation paths from package consumers.
+
+## Exclusive filesystem publication
+
+`renameNoReplace(source, destination): Promise<boolean>` moves a prepared file or directory in one no-replace rename. `true` means it moved; `false` means the operating system reported a destination collision, leaving the source and destination unchanged. An occupied destination includes an empty or nonempty directory, a regular file, and a symlink even when its target is missing. The final source entry is moved, not dereferenced. Parent path components retain the operating system's normal path-resolution rules.
+
+| Platform | Operation | Collision mapped to `false` |
+| --- | --- | --- |
+| Linux | Raw `renameat2(AT_FDCWD, source, AT_FDCWD, destination, RENAME_NOREPLACE)` syscall | `EEXIST` |
+| macOS | `renamex_np(source, destination, RENAME_EXCL)` | `EEXIST` |
+| Windows | `MoveFileExW(source, destination, 0)` | `ERROR_ALREADY_EXISTS`, `ERROR_FILE_EXISTS` |
+
+All other failures reject. These include missing sources or parents, permissions/sharing failures, different filesystems/volumes, unsupported flags/filesystems, and unsupported operating systems. Linux requires kernel 3.15 or later and filesystem support for `RENAME_NOREPLACE`; an old kernel can return `ENOSYS`, and an unsupported filesystem can return `EINVAL`. macOS requires volume support for `RENAME_EXCL`; unsupported volumes can return `ENOTSUP`. Windows omits both `MOVEFILE_REPLACE_EXISTING` and `MOVEFILE_COPY_ALLOWED`. Windows paths are passed as UTF-16 to Win32; paths exceeding `MAX_PATH` need the `\\?\` spelling unless the host process opted into long paths. Embedded NULs reject. Other operating systems reject as unsupported.
+
+The implementation never copies, removes an occupant, retries with ordinary rename, creates parents, changes permissions/ownership, or syncs file data/directory entries. The caller owns preparation and durability ordering. On Linux it calls `syscall` rather than the glibc `renameat2` wrapper, preserving the addon's glibc 2.17 baseline. `task::blocking` schedules conversion and the syscall on a libuv worker and resolves the boolean on the JavaScript thread. Native I/O rejections retain the OS error text/number in their message; they do not promise Node-style `errno` or `code` properties. The lazy wrapper also rejects addon-load failures or missing exports with the existing rebuild diagnostic; it has no fallback for an older addon.
 
 ## Current root surface by owner
 
@@ -40,7 +55,7 @@ Do not import unexported `native/*` implementation paths from package consumers.
 | Mermaid rendering        | `renderMermaidAscii`                                                                                                                                                                 | `mermaid/mod.rs`                                                      | sync                                |
 | Diff and vectors         | `diffLines`, `diffWords`, `diffLineRuns`, `structuredPatchHunks`, `DiffStream`, `cosineSimilarityPairs`, `mmrRerankIndices`, `vectorIndexTopK`                                       | `diff.rs` (core in `omp-diff`), `vectors.rs`                           | sync transforms; mixed `DiffStream` |
 | Shell and PTY            | `executeShell`, `Shell`, `PtySession`                                                                                                                                                | `shell.rs`, `pty.rs`                                                  | classes/promises                    |
-| Process and files        | `Process`, `FileLock`, `execReplace`                                                                                                                                                 | `ps.rs`, `file_lock/mod.rs`                                           | classes/mixed                       |
+| Process and files        | `Process`, `FileLock`, `execReplace`, `renameNoReplace`                                                                                                                              | `ps.rs`, `file_lock/mod.rs`, `fs_publication.rs`                        | classes/mixed                       |
 | Desktop and clipboard    | `DesktopSession`, `copyToClipboard`, `readImageFromClipboard`                                                                                                                        | `desktop/mod.rs`, `clipboard.rs`                                      | class, sync, promise                |
 | Audio and live media     | `AudioCapture`, `AudioPlayback`, `LiveWebRtcPeer`                                                                                                                                    | `audio.rs`, `live.rs`                                                 | classes/mixed                       |
 | Text and highlighting    | `wrapTextWithAnsi`, `truncateToWidth`, `sliceWithWidth`, `extractSegments`, `visibleWidth`, `setHangulCompatJamoWidthOverride`, `highlightCode`, `HighlightStream`, language queries | `text.rs`, `highlight.rs`                                             | sync                                |

@@ -45,6 +45,8 @@ pub mod dir_watch;
 pub mod edit;
 pub mod fd;
 pub mod file_lock;
+/// Rename that refuses to replace an existing destination.
+pub mod fs_publication;
 pub mod glob;
 pub mod grammars;
 pub mod grep;

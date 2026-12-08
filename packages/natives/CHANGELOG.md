@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `renameNoReplace(source, destination)` for atomic file/directory moves that refuse occupied names, also available on the lazy `@oh-my-pi/pi-natives/fs-publication` subpath. Linux, macOS and Windows fail rather than copy or overwrite when an exclusive move is unavailable.
+
 ### Fixed
 
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).

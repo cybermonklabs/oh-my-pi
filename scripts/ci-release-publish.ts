@@ -333,6 +333,8 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/loader-state.d.ts",
 		"native/file-poll.js",
 		"native/file-poll.d.ts",
+		"native/fs-publication.js",
+		"native/fs-publication.d.ts",
 		"native/path.js",
 		"native/path.d.ts",
 		"native/sqlite-locks.js",

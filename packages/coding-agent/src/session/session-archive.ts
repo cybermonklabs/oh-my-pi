@@ -21,9 +21,11 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { renameNoReplace } from "@oh-my-pi/pi-natives/fs-publication";
 import { getAgentDir, getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { writeFileAtomically } from "../utils/atomic-file";
 import { withGcLock } from "./gc-lock";
-import { sessionStagingPath } from "./session-storage";
+import { SESSION_STAGING_RE, sessionStagingPath } from "./session-storage";
 
 /** Suffix `gc --archive` gives a transcript it has compressed. */
 export const ARCHIVED_SESSION_SUFFIX = ".jsonl.gz";
@@ -185,13 +187,203 @@ export async function inflateArchivedTranscript(source: string, destination: str
 	}
 }
 
+interface DirectoryRecovery {
+	version: 1;
+	directory: string;
+	dev: number;
+	ino: number;
+	mode: number;
+	/** Present only for an unpublished, destination-side directory stage. */
+	stage?: string;
+}
+
+interface SavedDirectoryRecovery {
+	file: string;
+	identity: { dev: number; ino: number };
+}
+
+interface RestoreContext {
+	sessionPath: string;
+	artifacts: string;
+	/** Everything below an unpublished stage can be copied directly. */
+	staging?: boolean;
+}
+
+function directoryRecoveryPath(sessionPath: string, directory: string, staged: boolean): string {
+	const hash = new Bun.CryptoHasher("sha256").update(directory).digest("hex");
+	return `${sessionPath}.restore-${staged ? "stage" : "mode"}-${hash}.json`;
+}
+
+async function syncDirectory(directory: string): Promise<void> {
+	if (process.platform === "win32") return;
+	const handle = await fs.open(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Pin the inode before inspecting or changing permissions; never chmod a pathname. */
+async function openRestoreDirectory(directory: string, identity: { dev: number; ino: number }): Promise<fs.FileHandle> {
+	const flags = fs.constants.O_RDONLY;
+	const handle = await fs.open(
+		directory,
+		process.platform === "win32" ? flags : flags | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY,
+	);
+	try {
+		const current = await handle.stat();
+		if (!current.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino) {
+			throw new Error(`Restore directory identity changed: ${directory}`);
+		}
+		return handle;
+	} catch (error) {
+		await handle.close();
+		throw error;
+	}
+}
+
+async function removeDirectoryRecovery(file: string, identity: { dev: number; ino: number }): Promise<void> {
+	const current = await fs.lstat(file);
+	if (!current.isFile() || current.dev !== identity.dev || current.ino !== identity.ino) {
+		throw new Error(`Restore directory recovery file was replaced: ${file}`);
+	}
+	await fs.unlink(file);
+	await syncDirectory(path.dirname(file));
+}
+
+/**
+ * Immutable, exclusively published intent, outside the artifact tree. The file
+ * and its directory entry are synced BEFORE owner write is added or a stage is
+ * populated. Link, unlike atomic replacement alone, refuses an occupied name.
+ */
+async function saveDirectoryRecovery(sessionPath: string, record: DirectoryRecovery): Promise<SavedDirectoryRecovery> {
+	const file = directoryRecoveryPath(sessionPath, record.directory, record.stage !== undefined);
+	const temp = sessionStagingPath(file);
+	await writeFileAtomically(temp, JSON.stringify(record));
+	try {
+		await fs.link(temp, file);
+		const identity = await fs.lstat(temp);
+		await syncDirectory(path.dirname(file));
+		return { file, identity };
+	} finally {
+		await fs.unlink(temp);
+	}
+}
+
+async function readDirectoryRecovery(
+	context: RestoreContext,
+	file: string,
+): Promise<{ record: DirectoryRecovery; identity: { dev: number; ino: number } }> {
+	const saved = await fs.open(
+		file,
+		process.platform === "win32" ? fs.constants.O_RDONLY : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+	);
+	try {
+		const identity = await saved.stat();
+		if (!identity.isFile() || (process.getuid && identity.uid !== process.getuid())) {
+			throw new Error(`Not an owned restore directory recovery file: ${file}`);
+		}
+		const record: DirectoryRecovery = JSON.parse(await saved.readFile("utf8"));
+		if (
+			record?.version !== 1 ||
+			typeof record.directory !== "string" ||
+			typeof record.dev !== "number" ||
+			!Number.isInteger(record.dev) ||
+			typeof record.ino !== "number" ||
+			!Number.isInteger(record.ino) ||
+			typeof record.mode !== "number" ||
+			!Number.isInteger(record.mode) ||
+			record.mode < 0 ||
+			record.mode > 0o7777 ||
+			(record.stage !== undefined && typeof record.stage !== "string") ||
+			directoryRecoveryPath(context.sessionPath, record.directory, record.stage !== undefined) !== file
+		) {
+			throw new Error(`Invalid restore directory recovery file: ${file}`);
+		}
+		const directory = path.resolve(context.artifacts, record.directory);
+		const relative = path.relative(context.artifacts, directory);
+		if (
+			relative !== record.directory ||
+			relative === ".." ||
+			relative.startsWith(`..${path.sep}`) ||
+			path.isAbsolute(relative) ||
+			(record.stage !== undefined &&
+				(path.basename(record.stage) !== record.stage ||
+					SESSION_STAGING_RE.exec(record.stage)?.[1] !== path.basename(directory)))
+		) {
+			throw new Error(`Invalid restore directory recovery path: ${file}`);
+		}
+		return { record, identity };
+	} finally {
+		await saved.close();
+	}
+}
+
+/** A retry repairs recorded modes before treating temporary write access as a live mode. */
+async function recoverDirectoryModes(context: RestoreContext): Promise<void> {
+	const parent = path.dirname(context.sessionPath);
+	const prefix = `${path.basename(context.sessionPath)}.restore-mode-`;
+	for (const name of await fs.readdir(parent)) {
+		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
+		const file = path.join(parent, name);
+		const { record, identity } = await readDirectoryRecovery(context, file);
+		const handle = await openRestoreDirectory(path.resolve(context.artifacts, record.directory), record);
+		try {
+			await handle.chmod(record.mode);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await removeDirectoryRecovery(file, identity);
+	}
+}
+
+async function removeDirectoryStage(
+	stage: string,
+	identity: { dev: number; ino: number },
+	prepareParent?: () => Promise<void>,
+): Promise<void> {
+	const current = await fs.lstat(stage).catch(error => {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	});
+	if (!current) return; // Already published, or removed before a killed cleanup.
+	if (!current.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino) {
+		throw new Error(`Restore staging directory identity changed: ${stage}`);
+	}
+	await prepareParent?.();
+	await makeArchivedDirectoriesRemovable(stage);
+	await fs.rm(stage, { recursive: true });
+	await syncDirectory(path.dirname(stage));
+}
+
+/** Reclaim only a recorded staging inode, never a directory guessed from its name or mode. */
+async function recoverDirectoryStage(
+	context: RestoreContext,
+	destination: string,
+	prepareParent?: () => Promise<void>,
+): Promise<void> {
+	const file = directoryRecoveryPath(context.sessionPath, path.relative(context.artifacts, destination), true);
+	const saved = await readDirectoryRecovery(context, file).catch(error => {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	});
+	if (!saved) return;
+	const stage = path.join(path.dirname(destination), saved.record.stage!);
+	await removeDirectoryStage(stage, saved.record, prepareParent);
+	await removeDirectoryRecovery(file, saved.identity);
+}
+
 /**
  * Copy one entry out of the archive, resolving symlinks into real files.
  *
- * Each file lands on a temp beside its destination and is renamed into place,
- * so a killed restore never leaves a partial file at a real path — if it did,
- * the retry below would take that partial for a finished one, skip it, and
- * then drop the archive's complete copy.
+ * Each file is copied to a temp beside its destination and exclusively linked
+ * into place. New directories are published by a destination-side rename
+ * that refuses an occupied name, only after the complete subtree has its
+ * archived modes. Neither kind of partial copy can be mistaken for a finished
+ * live entry by a retry, and neither publication replaces an entry another
+ * process created meanwhile.
  *
  * An entry the live tree already holds is left alone: when a restore is
  * finishing an interrupted attempt the live side is the newer one. A live
@@ -201,6 +393,7 @@ export async function inflateArchivedTranscript(source: string, destination: str
 async function copyEntryDereferenced(
 	source: string,
 	destination: string,
+	context: RestoreContext,
 	prepareParent?: () => Promise<void>,
 ): Promise<void> {
 	const stat = await fs.stat(source).catch(error => {
@@ -209,37 +402,106 @@ async function copyEntryDereferenced(
 		throw error;
 	});
 	if (!stat) return;
-	const existing = await fs.lstat(destination).catch(() => undefined);
+	const existing = await fs.lstat(destination).catch(error => {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	});
 	if (stat.isDirectory()) {
 		if (existing && !existing.isDirectory()) {
 			throw new Error(`${destination} is not a directory, so ${source} cannot be restored into it`);
 		}
-		const mode = (existing ?? stat).mode & 0o7777;
+		if (context.staging) {
+			if (!existing) await fs.mkdir(destination, { mode: 0o700 });
+			// Restore owner access masked by umask, only within our private stage.
+			await fs.chmod(destination, 0o700);
+			const handle =
+				process.platform === "win32"
+					? undefined
+					: await openRestoreDirectory(destination, await fs.lstat(destination));
+			try {
+				for (const entry of await fs.readdir(source)) {
+					await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), context);
+				}
+				if (handle) {
+					await handle.chmod(stat.mode & 0o7777);
+					await handle.sync();
+				} else {
+					await fs.chmod(destination, stat.mode & 0o7777);
+				}
+			} finally {
+				await handle?.close();
+			}
+			return;
+		}
+		await recoverDirectoryStage(context, destination, prepareParent);
 		if (!existing) {
 			await prepareParent?.();
-			await fs.mkdir(destination, { mode: 0o700 });
+			const stage = sessionStagingPath(destination);
+			await fs.mkdir(stage, { mode: 0o700 });
+			const stageIdentity = await fs.lstat(stage);
+			let recovery: SavedDirectoryRecovery | undefined;
+			try {
+				recovery = await saveDirectoryRecovery(context.sessionPath, {
+					version: 1,
+					directory: path.relative(context.artifacts, destination),
+					dev: stageIdentity.dev,
+					ino: stageIdentity.ino,
+					mode: stat.mode & 0o7777,
+					stage: path.basename(stage),
+				});
+				await copyEntryDereferenced(source, stage, { ...context, staging: true });
+				// The complete subtree already has its archived modes, including
+				// modes without owner write, before its live name can appear. The
+				// rename refuses a name another opener took meanwhile, even an
+				// empty directory, so no check-then-rename window remains.
+				if (await renameNoReplace(stage, destination)) {
+					await syncDirectory(path.dirname(destination));
+				} else {
+					// Keep the arriving entry: drop this stage and its record, then
+					// merge into it as a live directory, newer files first.
+					await removeDirectoryStage(stage, stageIdentity);
+					await removeDirectoryRecovery(recovery.file, recovery.identity);
+					recovery = undefined;
+					await copyEntryDereferenced(source, destination, context, prepareParent);
+				}
+			} finally {
+				await removeDirectoryStage(stage, stageIdentity);
+				if (recovery) await removeDirectoryRecovery(recovery.file, recovery.identity);
+			}
+			return;
 		}
-		let restoreMode = !existing;
-		let prepareChild: (() => Promise<void>) | undefined;
-		if (existing && (mode & 0o200) === 0) {
-			prepareChild = async () => {
-				if (restoreMode) return;
-				// An interrupted restore may have tightened this directory.
-				// Add owner write only when a child actually needs creating.
-				await fs.chmod(destination, mode | 0o200);
-				restoreMode = true;
-			};
-		}
+		const mode = existing.mode & 0o7777;
+		let modeHandle: fs.FileHandle | undefined;
+		let recovery: SavedDirectoryRecovery | undefined;
+		const prepareChild =
+			(mode & 0o200) === 0
+				? async () => {
+						if (modeHandle) return;
+						modeHandle = await openRestoreDirectory(destination, existing);
+						recovery = await saveDirectoryRecovery(context.sessionPath, {
+							version: 1,
+							directory: path.relative(context.artifacts, destination),
+							dev: existing.dev,
+							ino: existing.ino,
+							mode,
+						});
+						await modeHandle.chmod(mode | 0o200);
+					}
+				: undefined;
 		try {
-			// Populate new directories privately before applying a restrictive
-			// archived mode. `chmod` also restores owner access masked by umask.
-			if (!existing) await fs.chmod(destination, 0o700);
 			for (const entry of await fs.readdir(source)) {
-				await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), prepareChild);
+				await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), context, prepareChild);
 			}
 		} finally {
-			// Existing live directories keep their own mode, not the archive's.
-			if (restoreMode) await fs.chmod(destination, mode);
+			try {
+				if (modeHandle && recovery) {
+					await modeHandle.chmod(mode);
+					await modeHandle.sync();
+					await removeDirectoryRecovery(recovery.file, recovery.identity);
+				}
+			} finally {
+				await modeHandle?.close();
+			}
 		}
 		return;
 	}
@@ -248,16 +510,25 @@ async function copyEntryDereferenced(
 		throw new Error(`${destination} is a directory, so the archived file ${source} cannot be restored over it`);
 	}
 	if (existing) return;
+	if (context.staging) {
+		await fs.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
+		return;
+	}
 	await prepareParent?.();
-	// Named so `omp gc` reclaims it: a killed copy leaves it behind, and the
-	// staging sweep already clears a writer's abandoned temps.
+	// Existing GC staging cleanup can reclaim an abandoned file copy.
 	const tempPath = sessionStagingPath(destination);
+	const handle = await fs.open(tempPath, "wx", 0o600);
+	await handle.close();
 	try {
 		await fs.copyFile(source, tempPath);
-		await fs.rename(tempPath, destination);
-	} catch (error) {
+		// A live file created during the copy wins too. Both names are
+		// destination-side, never across the archive and live filesystems.
+		await fs.link(tempPath, destination).catch(async error => {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			await copyEntryDereferenced(source, destination, context, prepareParent);
+		});
+	} finally {
 		await fs.rm(tempPath, { force: true });
-		throw error;
 	}
 }
 
@@ -266,16 +537,23 @@ async function makeArchivedDirectoriesRemovable(source: string): Promise<void> {
 	const stat = await fs.lstat(source);
 	// Do not chmod a symlink's target outside the archive.
 	if (!stat.isDirectory()) return;
-	if ((stat.mode & 0o300) !== 0o300) await fs.chmod(source, (stat.mode & 0o7777) | 0o300);
+	if ((stat.mode & 0o300) !== 0o300) {
+		const handle = await openRestoreDirectory(source, stat);
+		try {
+			await handle.chmod((stat.mode & 0o7777) | 0o300);
+		} finally {
+			await handle.close();
+		}
+	}
 	for (const entry of await fs.readdir(source, { withFileTypes: true })) {
 		if (entry.isDirectory()) await makeArchivedDirectoriesRemovable(path.join(source, entry.name));
 	}
 }
 
 /** Bring an archived artifact tree home, then drop the archive's copy. */
-async function copyTreeDereferenced(source: string, destination: string): Promise<void> {
+async function copyTreeDereferenced(source: string, destination: string, context: RestoreContext): Promise<void> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
-	await copyEntryDereferenced(source, destination);
+	await copyEntryDereferenced(source, destination, context);
 	await makeArchivedDirectoriesRemovable(source);
 	await fs.rm(source, { recursive: true, force: true });
 }
@@ -354,21 +632,24 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 	const notRestored: string[] = [];
 	const hasArtifacts = await pathExists(archiveArtifacts);
 	let artifactsRestored = !hasArtifacts && (await pathExists(liveArtifacts));
-	if (hasArtifacts) {
-		try {
-			await copyTreeDereferenced(archiveArtifacts, liveArtifacts);
+	const context: RestoreContext = { sessionPath, artifacts: liveArtifacts };
+	try {
+		await recoverDirectoryModes(context);
+		if (hasArtifacts) {
+			await copyTreeDereferenced(archiveArtifacts, liveArtifacts, context);
 			artifactsRestored = true;
-		} catch (error) {
-			notRestored.push(
-				`the artifact tree (subagent transcripts, tool output) at ${archiveArtifacts}: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
 		}
+	} catch (error) {
+		artifactsRestored = false;
+		notRestored.push(
+			`the artifact tree (subagent transcripts, tool output) at ${archiveArtifacts}: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
 	}
-	// Keep the archive when its artifacts did not come with it, so the next
-	// attempt still has both halves to work from.
-	if (artifactsRestored || !hasArtifacts) await fs.rm(archiveFile, { force: true });
+	// Keep both source and recovery state on any failure, including a failed
+	// mode recovery after the artifact copy was already removed.
+	if (notRestored.length === 0 && (artifactsRestored || !hasArtifacts)) await fs.rm(archiveFile, { force: true });
 	return { sessionPath, archivePath: archiveFile, bytes, artifactsRestored, notRestored };
 }
 

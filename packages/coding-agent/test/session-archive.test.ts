@@ -12,6 +12,7 @@ import {
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
 import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4b";
@@ -61,6 +62,49 @@ async function archiveEverything(): Promise<GcResult> {
 			retainNewestPerCwd: 0,
 		},
 	});
+}
+
+/** Kill this owned consumer only after it reaches the real artifact-copy boundary. */
+async function killRestoreAtCopy(source: string): Promise<string> {
+	const blocked = Promise.withResolvers<{ pid: number; destination: string }>();
+	const child = Bun.spawn(
+		[process.execPath, path.join(import.meta.dir, "fixtures", "archive-restore-crash.ts"), archiveFile, root, source],
+		{
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+			ipc(message: unknown) {
+				if (
+					message &&
+					typeof message === "object" &&
+					"pid" in message &&
+					typeof message.pid === "number" &&
+					"destination" in message &&
+					typeof message.destination === "string"
+				) {
+					blocked.resolve({ pid: message.pid, destination: message.destination });
+				}
+			},
+		},
+	);
+	const stderr = new Response(child.stderr).text();
+	try {
+		const reached = await Promise.race([
+			blocked.promise,
+			child.exited.then(async code => {
+				throw new Error(`Restore consumer exited before its copy barrier (${code}): ${await stderr}`);
+			}),
+		]);
+		expect(reached.pid).toBe(child.pid);
+		child.kill("SIGKILL");
+		await child.exited;
+		expect(child.signalCode).toBe("SIGKILL");
+		expect(await stderr).toBe("");
+		return reached.destination;
+	} finally {
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		await child.exited;
+	}
 }
 
 beforeEach(async () => {
@@ -470,6 +514,61 @@ test("a restore never overwrites a live artifact file with the archived copy", a
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toBe("NEWER-LIVE\n");
 });
 
+// Another opener can see the restored transcript and create its artifact directory outside gc.lock.
+// Created empty, an ordinary rename of the finished stage would replace it; holding a file, the
+// rename would fail and leave the session without its artifacts.
+test.each([
+	["empty", false],
+	["with a newer file", true],
+] as const)(
+	"a restore merges into an artifact directory another opener creates %s mid-restore, never replacing it",
+	async (_label, withNewer) => {
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(artifacts, "top.txt"), "ARCHIVED-TOP\n");
+		await Bun.write(path.join(artifacts, "nested", "sub.jsonl"), "ARCHIVED-NESTED\n");
+		await archiveEverything();
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		await fs.chmod(archivedArtifacts, 0o755);
+		const renameNoReplace = fsPublication.renameNoReplace;
+		let arrived: { dev: number; ino: number; uid: number; gid: number } | undefined;
+		let stage: string | undefined;
+		const publishSpy = spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
+			// Inject at the publication boundary, after any caller-side checks.
+			// Still call the real addon/syscall; no success or collision is mocked.
+			if (!arrived && destination === artifacts) {
+				stage = source;
+				await fs.mkdir(artifacts);
+				await fs.chmod(artifacts, 0o750);
+				if (withNewer) await Bun.write(path.join(artifacts, "top.txt"), "NEWER-LIVE\n");
+				const { dev, ino, uid, gid } = await fs.stat(artifacts);
+				arrived = { dev, ino, uid, gid };
+			}
+			return renameNoReplace(source, destination);
+		});
+		try {
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(arrived).toBeDefined();
+			expect(stage).not.toBe(artifacts);
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			const after = await fs.stat(artifacts);
+			expect({ dev: after.dev, ino: after.ino, uid: after.uid, gid: after.gid }).toEqual(arrived!);
+			if (process.platform !== "win32") expect(after.mode & 0o7777).toBe(0o750);
+			const top = await Bun.file(path.join(artifacts, "top.txt")).text();
+			expect(top).toBe(withNewer ? "NEWER-LIVE\n" : "ARCHIVED-TOP\n");
+			expect(await Bun.file(path.join(artifacts, "nested", "sub.jsonl")).text()).toBe("ARCHIVED-NESTED\n");
+			// The abandoned stage and its recovery record are gone, and so is the archive copy.
+			expect(await fs.lstat(stage!).catch(() => undefined)).toBeUndefined();
+			const bucket = await fs.readdir(path.dirname(sessionFile));
+			expect(bucket.filter(name => name.startsWith(`${path.basename(sessionFile)}.restore-`))).toEqual([]);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			publishSpy.mockRestore();
+		}
+	},
+);
+
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 	"a restore populates read-only archived directories before restoring their restrictive modes",
 	async () => {
@@ -525,6 +624,125 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			expect(await Bun.file(archiveFile).exists()).toBe(false);
 		} finally {
 			await fs.chmod(artifacts, 0o700);
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a killed restore retries a new read-only directory without publishing temporary permissions",
+	async () => {
+		await archiveEverything();
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		await Bun.write(path.join(archivedArtifacts, "crash-target.txt"), "COMPLETE-ARCHIVED-ARTIFACT\n");
+		await fs.mkdir(path.join(archivedArtifacts, "shared"), { mode: 0o755 });
+		await fs.chmod(path.join(archivedArtifacts, "shared"), 0o755);
+		await fs.chmod(archivedArtifacts, 0o500);
+		try {
+			const interruptedDestination = await killRestoreAtCopy(path.join(archivedArtifacts, "crash-target.txt"));
+			expect(await fs.lstat(artifacts).catch(() => undefined)).toBeUndefined();
+			expect(await Bun.file(archiveFile).exists()).toBe(true);
+			expect(await Bun.file(path.join(archivedArtifacts, "crash-target.txt")).text()).toBe(
+				"COMPLETE-ARCHIVED-ARTIFACT\n",
+			);
+
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			expect(await Bun.file(path.join(artifacts, "crash-target.txt")).text()).toBe("COMPLETE-ARCHIVED-ARTIFACT\n");
+			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o500);
+			expect((await fs.stat(path.join(artifacts, "shared"))).mode & 0o7777).toBe(0o755);
+			expect(await fs.lstat(path.dirname(interruptedDestination)).catch(() => undefined)).toBeUndefined();
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+			expect((await fs.readdir(artifacts)).sort()).toEqual(["crash-target.txt", "shared"]);
+		} finally {
+			await fs.chmod(artifacts, 0o700).catch(() => undefined);
+			await fs.chmod(archivedArtifacts, 0o700).catch(() => undefined);
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a killed restore recovers the same live read-only inode, not a replacement or its symlink target",
+	async () => {
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(artifacts, "newer.txt"), "ARCHIVED\n");
+		await Bun.write(path.join(artifacts, "crash-target.txt"), "MISSING-ARTIFACT\n");
+		await archiveEverything();
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		await fs.chmod(archivedArtifacts, 0o777);
+		await Bun.write(path.join(artifacts, "newer.txt"), "NEWER-LIVE\n");
+		await fs.chmod(artifacts, 0o500);
+		const before = await fs.stat(artifacts);
+		const moved = `${artifacts}.original`;
+		const victim = path.join(root, "not-a-restore-directory");
+		try {
+			await killRestoreAtCopy(path.join(archivedArtifacts, "crash-target.txt"));
+			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o700);
+			const recoveryNames = (await fs.readdir(path.dirname(sessionFile))).filter(name =>
+				name.startsWith(`${path.basename(sessionFile)}.restore-mode-`),
+			);
+			expect(recoveryNames).toHaveLength(1);
+			const recoveryFile = path.join(path.dirname(sessionFile), recoveryNames[0]);
+			const recoveryBytes = await Bun.file(recoveryFile).text();
+
+			// This is recovery state, not an expendable writer temp.
+			const old = new Date(Date.now() - 86_400_000);
+			await fs.utimes(recoveryFile, old, old);
+			await runGcCommand({
+				flags: { agentDir: root, archive: true, apply: true, json: true, retainNewestGlobal: 99 },
+			});
+			expect(await Bun.file(recoveryFile).text()).toBe(recoveryBytes);
+			await Bun.write(recoveryFile, "A PRE-EXISTING FILE, NOT RESTORE STATE\n");
+			const occupied = await restoreArchivedSession(archiveFile, root);
+			expect(occupied.artifactsRestored).toBe(false);
+			expect(occupied.notRestored).toHaveLength(1);
+			expect(await Bun.file(recoveryFile).text()).toBe("A PRE-EXISTING FILE, NOT RESTORE STATE\n");
+			expect(await Bun.file(archiveFile).exists()).toBe(true);
+			await Bun.write(recoveryFile, recoveryBytes);
+
+			// Recovery must not apply the original inode's mode to a new
+			// directory at the same path, or follow a replacement symlink.
+			await fs.rename(artifacts, moved);
+			await fs.mkdir(artifacts, { mode: 0o755 });
+			await fs.chmod(artifacts, 0o755);
+			const replacement = await restoreArchivedSession(archiveFile, root);
+			expect(replacement.artifactsRestored).toBe(false);
+			expect(replacement.notRestored.join("\n")).toContain("identity changed");
+			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o755);
+			await fs.rmdir(artifacts);
+			await fs.mkdir(victim, { mode: 0o755 });
+			await fs.chmod(victim, 0o755);
+			await fs.symlink(victim, artifacts, "dir");
+			const symlink = await restoreArchivedSession(archiveFile, root);
+			expect(symlink.artifactsRestored).toBe(false);
+			expect(symlink.notRestored).toHaveLength(1);
+			expect((await fs.stat(victim)).mode & 0o7777).toBe(0o755);
+			expect(await Bun.file(recoveryFile).text()).toBe(recoveryBytes);
+			expect(await Bun.file(archiveFile).exists()).toBe(true);
+			await fs.unlink(artifacts);
+			await fs.rename(moved, artifacts);
+
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			expect(await Bun.file(path.join(artifacts, "newer.txt")).text()).toBe("NEWER-LIVE\n");
+			expect(await Bun.file(path.join(artifacts, "crash-target.txt")).text()).toBe("MISSING-ARTIFACT\n");
+			const after = await fs.stat(artifacts);
+			expect(after.mode & 0o7777).toBe(0o500);
+			expect(after.dev).toBe(before.dev);
+			expect(after.ino).toBe(before.ino);
+			expect(after.uid).toBe(before.uid);
+			expect(after.gid).toBe(before.gid);
+			expect(await Bun.file(recoveryFile).exists()).toBe(false);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			// A failed assertion may leave the replacement link in place.
+			if ((await fs.lstat(artifacts).catch(() => undefined))?.isSymbolicLink()) await fs.unlink(artifacts);
+			await fs.chmod(artifacts, 0o700).catch(() => undefined);
+			await fs.chmod(moved, 0o700).catch(() => undefined);
 		}
 	},
 );
