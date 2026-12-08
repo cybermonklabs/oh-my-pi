@@ -5005,11 +5005,18 @@ export interface ShellRunResult {
   errexit: boolean
   /**
    * The output callback stopped receiving output before the command's
-   * output ended: a forward stalled past the per-chunk deadline or the
-   * callback failed, and later output was discarded so the child could not
-   * wedge. The exit status is still the command's own.
+   * output ended: a reader's finite shutdown discarded output, a forward
+   * stalled past the per-chunk deadline, or the callback failed. The exit
+   * status is still the command's own.
    */
   outputIncomplete: boolean
+  /**
+   * True when output the command wrote was dropped: the command ended
+   * within its timeout, but past the timeout the output consumer took
+   * nothing for 2 s (5 s on Windows), so the shell stopped delivering it.
+   * The exit code is still the command's. Absent otherwise.
+   */
+  outputDropped?: boolean
 }
 
 /** The application's speech synthesizer, injected into a shell run. */
@@ -5038,7 +5045,7 @@ export interface ShellSpeechRequest {
   id?: number
   /** `speak`: the text. */
   text?: string
-  /** `speak`: the voice asked for (`say -v`), verbatim. */
+  /** `speak`: the voice asked for, verbatim. */
   voice?: string
   /** `speak`: the rate asked for, in words per minute (`say -r`). */
   rate?: number

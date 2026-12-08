@@ -15,11 +15,12 @@ use crate::proctree;
 mod builtins;
 mod direnv;
 mod env_cwd;
-#[cfg(unix)]
 mod output_drain;
 mod process_control;
 mod redirections;
+mod run_deadline;
 mod session;
+mod stopped_reader;
 mod urlmap;
 
 /// The standard streams of a command a test runs on a session directly;

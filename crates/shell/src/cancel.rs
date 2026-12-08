@@ -3,11 +3,11 @@ use std::{
 		Arc, Mutex, Weak,
 		atomic::{AtomicU8, Ordering},
 	},
-	time::{Duration, Instant},
+	time::Duration,
 };
 
 use anyhow::{Error, Result};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -156,7 +156,7 @@ impl Deadline {
 			let expires = self.state().expires;
 			match expires {
 				Some(expires) => tokio::select! {
-					() = tokio::time::sleep_until(expires.into()) => if self.elapsed() { return },
+					() = tokio::time::sleep_until(expires) => if self.elapsed() { return },
 					() = &mut changed => {},
 				},
 				None => changed.await,
@@ -224,12 +224,7 @@ impl CancelToken {
 			return flag;
 		}
 
-		let by_flag = async {
-			let Some(flag) = self.flag.as_ref() else {
-				return std::future::pending().await;
-			};
-			flag.wait().await
-		};
+		let by_flag = self.wait_abort();
 
 		let by_timeout = async {
 			let Some(deadline) = self.deadline.as_ref() else {
@@ -243,6 +238,19 @@ impl CancelToken {
 			reason = by_flag => reason,
 			reason = by_timeout => reason,
 		}
+	}
+
+	/// Waits for an explicit abort (the flag), never for the deadline.
+	pub async fn wait_abort(&self) -> AbortReason {
+		let Some(flag) = self.flag.as_ref() else {
+			return std::future::pending().await;
+		};
+		flag.wait().await
+	}
+
+	#[must_use]
+	pub const fn has_deadline(&self) -> bool {
+		self.deadline.is_some()
 	}
 
 	pub fn abort_token(&self) -> AbortToken {

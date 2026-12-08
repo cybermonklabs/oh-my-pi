@@ -11,6 +11,7 @@ import {
 	drainAbortedShells,
 	executeBash,
 	isPersistentShellCdCommand,
+	OUTPUT_DROPPED_NOTICE,
 	releaseShellSessions,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
@@ -603,6 +604,35 @@ describe("executeBash", () => {
 		expect((await run("echo next", { sessionKey: "hung-native-abort" })).output.trim()).toBe("next");
 		expect(runCalls).toBe(2);
 	});
+
+	it.each([false, true])(
+		"heads dropped output with a notice and keeps its exit code (bridge incomplete: %s)",
+		async outputIncomplete => {
+			// The shell's run_deadline tests cover the stalled drain; this tests its native result.
+			vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+				onChunk?.(null, "first\n");
+				return Promise.resolve(
+					nativeResult({
+						exitCode: 0,
+						cancelled: false,
+						outputDropped: true,
+						outputIncomplete,
+					}),
+				);
+			});
+
+			const result = await executeBash("printf 'first\\nsecond\\n'", {
+				cwd: tempDir,
+				timeout: 5000,
+				sessionKey: "output-dropped",
+			});
+
+			expect(result).toMatchObject({ exitCode: 0, cancelled: false, outputIncomplete: true });
+			expect(result.timedOut).toBeUndefined();
+			expect(result.output.split("\n")[0]).toBe(`[${OUTPUT_DROPPED_NOTICE}]`);
+			expect(result.output).toContain("first");
+		},
+	);
 
 	itUnix("restores persistent sessions after native abort cleanup settles", async () => {
 		const settled = Promise.withResolvers<ShellRunResult>();

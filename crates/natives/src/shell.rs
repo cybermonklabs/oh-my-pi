@@ -724,10 +724,15 @@ pub struct ShellRunResult {
 	/// with it off.
 	pub errexit:           bool,
 	/// The output callback stopped receiving output before the command's
-	/// output ended: a forward stalled past the per-chunk deadline or the
-	/// callback failed, and later output was discarded so the child could not
-	/// wedge. The exit status is still the command's own.
+	/// output ended: a reader's finite shutdown discarded output, a forward
+	/// stalled past the per-chunk deadline, or the callback failed. The exit
+	/// status is still the command's own.
 	pub output_incomplete: bool,
+	/// True when output the command wrote was dropped: the command ended
+	/// within its timeout, but past the timeout the output consumer took
+	/// nothing for 2 s (5 s on Windows), so the shell stopped delivering it.
+	/// The exit code is still the command's. Absent otherwise.
+	pub output_dropped:    Option<bool>,
 }
 
 impl From<CoreShellRunResult> for ShellRunResult {
@@ -741,7 +746,8 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			working_dir:       value.working_dir,
 			moved_cwd:         value.moved_cwd,
 			errexit:           value.errexit,
-			output_incomplete: false,
+			output_incomplete: value.output_incomplete,
+			output_dropped:    value.output_dropped.then_some(true),
 		}
 	}
 }
@@ -1117,7 +1123,7 @@ async fn await_drain(
 		handle.await.unwrap_or(false)
 	};
 	if let Ok(result) = result {
-		result.output_incomplete = !complete;
+		result.output_incomplete |= !complete;
 	}
 }
 
@@ -1284,6 +1290,16 @@ mod tests {
 		assert!(result.output_incomplete, "a dropped tail must mark the run incomplete");
 	}
 
+	#[tokio::test]
+	async fn await_drain_keeps_a_reader_shutdown_loss_after_the_pump_finishes() {
+		let handle = napi::tokio::spawn(async { true });
+		let mut native = run_result(Some(0), false);
+		native.output_incomplete = true;
+		let mut result = Ok(native);
+		await_drain(Some(handle), &mut result).await;
+		assert!(result.expect("run result").output_incomplete);
+	}
+
 	fn run_result(exit_code: Option<i32>, timed_out: bool) -> ShellRunResult {
 		ShellRunResult {
 			exit_code,
@@ -1295,6 +1311,7 @@ mod tests {
 			moved_cwd: false,
 			errexit: false,
 			output_incomplete: false,
+			output_dropped: None,
 		}
 	}
 

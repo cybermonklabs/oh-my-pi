@@ -176,6 +176,15 @@ export interface BashPtyOptions {
 	onStdin?: (write: (data: string) => void) => void;
 }
 
+/**
+ * Heads the output when the embedded shell dropped part of it: the command
+ * finished before its timeout, but past the timeout nothing took its output
+ * for 2 s (5 s on Windows), so the shell stopped delivering it
+ * (`ShellRunResult.outputDropped`). The exit code is still the command's.
+ */
+export const OUTPUT_DROPPED_NOTICE =
+	"Output incomplete: the command finished before its timeout, but delivery of its output stalled after the timeout and the rest was dropped";
+
 /** A command's captured output (the sink's summary, column-cap and middle-elision fields included) and how it ended. */
 export interface BashResult extends OutputSummary {
 	exitCode: number | undefined;
@@ -1200,9 +1209,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// Normal completion. A tail the native bridge discarded is surfaced, never passed off as the whole output.
-		// The minimizer's rewrite comes from the native capture, so it is whole even when the stream was not.
-		const outputIncomplete = winner.result.outputIncomplete && !minimizedMeta;
+		// A complete native capture can repair bridge loss, but never a reader's
+		// past-deadline drop. Both losses keep the command's own exit status.
+		const outputIncomplete = winner.result.outputDropped || (winner.result.outputIncomplete && !minimizedMeta);
+		const outputNotice = winner.result.outputDropped
+			? OUTPUT_DROPPED_NOTICE
+			: outputIncomplete
+				? formatOutputIncompleteNotice(winner.result.exitCode)
+				: undefined;
 		return {
 			exitCode: winner.result.exitCode,
 			cancelled: false,
@@ -1214,7 +1228,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(outputIncomplete ? { outputIncomplete: true } : {}),
 			...settleTrace(),
 			...(await settleFork()),
-			...(await dump(outputIncomplete ? formatOutputIncompleteNotice(winner.result.exitCode) : undefined)),
+			...(await dump(outputNotice)),
 		};
 	} catch (err) {
 		resetSession = true;
