@@ -19,7 +19,12 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "./agent-registry";
-import { noteSuppressedTranscript, type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import {
+	findAttachedJournalRef,
+	noteSuppressedTranscript,
+	type PersistedScanOptions,
+	sessionFileBelongsToRoot,
+} from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
 
 /** Maximum prefix entries inspected for task metadata. */
@@ -567,21 +572,23 @@ async function registerPersistedSubagentsFromDir(
 		if (liveness === "free") return false;
 		if (isAdvisorTranscriptName(entryName)) return true;
 		const id = entryName.slice(0, -".jsonl".length);
-		let live: AgentRef | undefined;
-		if (liveness === "here") {
-			for (const ref of registry.list()) {
-				if (!ref.session || !ref.sessionFile || !isSameJournalFile(ref.sessionFile, sessionFile)) continue;
-				live = ref;
-				break;
-			}
-		}
+		const live = findAttachedJournalRef(registry, sessionFile, liveness);
 		if (live?.sessionFile) {
+			noteSuppressedTranscript(id, sessionFile, "free");
+			suppressed?.delete(id);
 			if (live.id === id && live.sessionFile === sessionFile) {
 				await recordExistingTranscript(live, sessionFile);
 			} else {
 				if (live.id !== id) {
 					const phantom = registry.get(id);
-					if (phantom && !phantom.session && phantom.sessionFile === sessionFile) registry.unregister(id, phantom);
+					if (
+						phantom &&
+						!phantom.session &&
+						phantom.sessionFile &&
+						isSameJournalFile(phantom.sessionFile, sessionFile)
+					) {
+						registry.unregister(id, phantom);
+					}
 					registry.bindLiveName(id, live.id, live.sessionFile);
 				}
 				owned?.set(id, live.sessionFile);
@@ -595,7 +602,13 @@ async function registerPersistedSubagentsFromDir(
 			// Preserve fork/rewind copy reporting without offering the copy as
 			// another agent. Only matching header ids prove it is this ref's copy.
 			const existing = registry.get(id);
-			if (onCopiedRef && existing?.kind === "sub" && existing.sessionFile && existing.status !== "parked") {
+			if (
+				onCopiedRef &&
+				existing?.kind === "sub" &&
+				existing.sessionFile &&
+				!isSameJournalFile(existing.sessionFile, sessionFile) &&
+				existing.status !== "parked"
+			) {
 				const [sourceId, copiedId] = await Promise.all([
 					readSessionHeaderId(existing.sessionFile),
 					readSessionHeaderId(sessionFile),
@@ -703,7 +716,7 @@ async function registerPersistedSubagentsFromDir(
 			if (
 				existing.kind === "sub" &&
 				existing.sessionFile !== null &&
-				existing.sessionFile !== sessionFile &&
+				!isSameJournalFile(existing.sessionFile, sessionFile) &&
 				existing.status !== "parked"
 			) {
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([

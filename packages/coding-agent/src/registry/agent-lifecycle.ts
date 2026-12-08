@@ -37,7 +37,12 @@ import {
 	type RegistryEvent,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
-import { type LiveJournalHolder, liveJournalRefusal, suppressedTranscriptNote } from "./persisted-agents";
+import {
+	findAttachedJournalRef,
+	type LiveJournalHolder,
+	liveJournalRefusal,
+	suppressedTranscriptNote,
+} from "./persisted-agents";
 
 export type AgentReviver = (expected: AgentRef) => Promise<AgentSessionHandle>;
 
@@ -596,16 +601,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * instead of forking the agent.
 	 */
 	#liveJournalTarget(id: string, sessionFile: string, holder: LiveJournalHolder): LiveAgentTarget {
-		if (holder === "here") {
-			for (const live of this.#registry.list()) {
-				if (live.id === id || !live.session || !live.sessionFile) continue;
-				if (!isSameJournalFile(live.sessionFile, sessionFile)) continue;
-				const stale = this.#registry.get(id);
-				if (stale && !stale.session && stale.sessionFile === sessionFile) this.#registry.unregister(id, stale);
-				this.#registry.bindLiveName(id, live.id, live.sessionFile);
-				logger.debug("Resolved a live session's transcript to the agent running it", { id, agentId: live.id });
-				return { session: live.session, agentId: live.id, revived: false };
+		const live = findAttachedJournalRef(this.#registry, sessionFile, holder);
+		if (live?.session && live.sessionFile && live.id !== id) {
+			const stale = this.#registry.get(id);
+			if (stale && !stale.session && stale.sessionFile && isSameJournalFile(stale.sessionFile, sessionFile)) {
+				this.#registry.unregister(id, stale);
 			}
+			this.#registry.bindLiveName(id, live.id, live.sessionFile);
+			logger.debug("Resolved a live session's transcript to the agent running it", { id, agentId: live.id });
+			return { session: live.session, agentId: live.id, revived: false };
 		}
 		throw new Error(liveJournalRefusal(id, sessionFile, holder));
 	}

@@ -31,7 +31,12 @@ import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
 import { registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
-import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
+import {
+	holdRemoteSession,
+	isRegisteredLocalSession,
+	onLocalSessionRegistered,
+	releaseRemoteSession,
+} from "../session-directory";
 import {
 	readSessionFields,
 	SessionBridgeClient,
@@ -255,6 +260,10 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		claimQueued: (bridge, key, ids) => bridge.session(key)?.claimQueued(ids) ?? [],
 		entries: (bridge, key, delta) => bridge.session(key)?.applyEntries(delta),
 		closed: (bridge, key) => bridge.closed(key),
+		isOpen: (_bridge, session) =>
+			isRegisteredLocalSession(session)
+				? !session.isDisposed
+				: session instanceof RemoteAgentSession && !session.closed,
 		read: (_bridge, session, fields) => readSessionFields(session, fields),
 		readMessages: (_bridge, session) => toWireData(session.messages),
 		hasQueuedIrcFrom: (_bridge, session, from) => session.hasQueuedIrcFrom(from),

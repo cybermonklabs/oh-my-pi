@@ -1,10 +1,50 @@
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { type SessionJournalLiveness, sessionJournalLiveness } from "../session/session-storage";
+import { readSessionHeaderIdSync } from "../session/session-header-id";
+import { isSameJournalFile, type SessionJournalLiveness, sessionJournalLiveness } from "../session/session-storage";
+import { RpcClosedError } from "../thread/rpc";
+import { findRemoteSession } from "../thread/session-directory";
 import { type AgentRef, type AgentRegistryApi, MAIN_AGENT_ID } from "./agent-registry";
 
 /** Where the live agent loop that holds a transcript's journal runs. */
 export type LiveJournalHolder = Exclude<SessionJournalLiveness, "free">;
+
+/**
+ * The attached agent that actually runs this journal. A worker's lease is not
+ * in main's module-local lease map: its open canonical mirror, stable session
+ * id and current journal path prove reachability even when the OS probe says
+ * `elsewhere`. Canonical tombstones and same-id copies prove no reachability.
+ */
+export function findAttachedJournalRef(
+	registry: AgentRegistryApi,
+	sessionFile: string,
+	holder: LiveJournalHolder,
+): AgentRef | undefined {
+	if (holder === "copy") return undefined;
+	for (const ref of registry.list()) {
+		const session = ref.session;
+		if (!session || !ref.sessionFile || !isSameJournalFile(ref.sessionFile, sessionFile)) continue;
+		// The local writer probe already identifies this very journal.
+		if (holder === "here") {
+			if ("closed" in session && session.closed !== false) continue;
+			return ref;
+		}
+		if (findRemoteSession(session.instanceKey) !== session || !("closed" in session)) continue;
+		try {
+			if (session.closed !== false) continue;
+			const manager = session.sessionManager;
+			const writerFile = manager.getSessionFile();
+			if (!writerFile || !isSameJournalFile(writerFile, sessionFile)) continue;
+			const sessionId = readSessionHeaderIdSync(sessionFile);
+			// Peer metadata reads cross main: its mirror may close between them.
+			if (sessionId !== undefined && manager.getSessionId() === sessionId && session.closed === false) return ref;
+		} catch (error) {
+			if (error instanceof RpcClosedError) continue;
+			throw error;
+		}
+	}
+	return undefined;
+}
 
 /**
  * Why a transcript whose journal a live session holds is not revivable here,
