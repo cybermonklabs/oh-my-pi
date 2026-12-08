@@ -334,24 +334,77 @@ describe("custom tool host package imports", () => {
 		expect(result.tools[0]?.tool.description).toBe("logger is function");
 	});
 
-	it("evaluates a tool's modules once and shares them between tools and loads", async () => {
+	it("reuses one entry's modules across sessions while invoking its factory for each session", async () => {
 		const counterKey = `__ompToolHelperEvaluations_${crypto.randomUUID().replaceAll("-", "")}`;
+		const factoryKey = `${counterKey}_factories`;
 		await writeTool(
 			"shared.ts",
 			[`globalThis.${counterKey} = (globalThis.${counterKey} ?? 0) + 1;`, "export const token = {};"].join("\n"),
 		);
-		const first = await writeTool("first.ts", esmTool("first_tool", '"first"', ['import "./shared.ts";']));
-		const second = await writeTool("second.ts", esmTool("second_tool", '"second"', ['import "./shared.ts";']));
+		const first = await writeTool(
+			"first.ts",
+			esmTool("first_tool", `String((globalThis.${factoryKey} ??= []).push({ api, token }))`, [
+				'import { token } from "./shared.ts";',
+			]),
+		);
+		const paths = [{ path: first }];
+
+		try {
+			const sessionA = await loadCustomTools(paths, requireTempRoot(), []);
+			const sessionB = await loadCustomTools(paths, requireTempRoot(), []);
+
+			expect(sessionA.errors).toEqual([]);
+			expect(sessionB.errors).toEqual([]);
+			expect(sessionB.tools.map(tool => tool.tool.name)).toEqual(["first_tool"]);
+			expect(Reflect.get(globalThis, counterKey)).toBe(1);
+			const factories = Reflect.get(globalThis, factoryKey) as { api: object; token: object }[];
+			expect(factories).toHaveLength(2);
+			expect(factories[1].token).toBe(factories[0].token);
+			expect(factories[1].api).not.toBe(factories[0].api);
+			// Each session still calls the factory with its own API and gets its own tool object.
+			expect(sessionB.tools[0]?.tool).not.toBe(sessionA.tools[0]?.tool);
+		} finally {
+			Reflect.deleteProperty(globalThis, counterKey);
+			Reflect.deleteProperty(globalThis, factoryKey);
+		}
+	});
+
+	it("isolates two entries' module records while reusing each entry across sessions", async () => {
+		const counterKey = `__ompToolHelperEvaluations_${crypto.randomUUID().replaceAll("-", "")}`;
+		const factoryKey = `${counterKey}_factories`;
+		await writeTool(
+			"shared.ts",
+			[`globalThis.${counterKey} = (globalThis.${counterKey} ?? 0) + 1;`, "export const token = {};"].join("\n"),
+		);
+		const imports = ['import { token } from "./shared.ts";'];
+		const description = `String((globalThis.${factoryKey} ??= []).push({ api, token }))`;
+		const first = await writeTool("first.ts", esmTool("first_tool", description, imports));
+		const second = await writeTool("second.ts", esmTool("second_tool", description, imports));
 		const paths = [{ path: first }, { path: second }];
 
-		const sessionA = await loadCustomTools(paths, requireTempRoot(), []);
-		const sessionB = await loadCustomTools(paths, requireTempRoot(), []);
+		try {
+			const sessionA = await loadCustomTools(paths, requireTempRoot(), []);
+			expect(Reflect.get(globalThis, counterKey)).toBe(2);
+			const sessionB = await loadCustomTools(paths, requireTempRoot(), []);
 
-		expect(sessionA.errors).toEqual([]);
-		expect(sessionB.tools.map(tool => tool.tool.name)).toEqual(["first_tool", "second_tool"]);
-		expect(Reflect.get(globalThis, counterKey)).toBe(1);
-		// Each load still calls the factory, so sessions get their own tool objects.
-		expect(sessionB.tools[0]?.tool).not.toBe(sessionA.tools[0]?.tool);
+			expect(sessionA.errors).toEqual([]);
+			expect(sessionB.errors).toEqual([]);
+			expect(sessionB.tools.map(tool => tool.tool.name)).toEqual(["first_tool", "second_tool"]);
+			expect(Reflect.get(globalThis, counterKey)).toBe(2);
+			const factories = Reflect.get(globalThis, factoryKey) as { api: object; token: object }[];
+			expect(factories).toHaveLength(4);
+			expect(factories[0].token).not.toBe(factories[1].token);
+			expect(factories[2].token).toBe(factories[0].token);
+			expect(factories[3].token).toBe(factories[1].token);
+			expect(factories[1].api).toBe(factories[0].api);
+			expect(factories[3].api).toBe(factories[2].api);
+			expect(factories[2].api).not.toBe(factories[0].api);
+			expect(sessionB.tools[0]?.tool).not.toBe(sessionA.tools[0]?.tool);
+			expect(sessionB.tools[1]?.tool).not.toBe(sessionA.tools[1]?.tool);
+		} finally {
+			Reflect.deleteProperty(globalThis, counterKey);
+			Reflect.deleteProperty(globalThis, factoryKey);
+		}
 	});
 
 	it("loads a CommonJS tool whose transpiled default export is the factory", async () => {

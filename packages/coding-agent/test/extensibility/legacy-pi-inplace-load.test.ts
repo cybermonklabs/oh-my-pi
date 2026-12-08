@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -395,7 +396,7 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(second.depValue).toBe("dep-v2");
 	});
 
-	it("keeps transitive bare dependency importer paths query-free", async () => {
+	it("resolves transitive package imports from the same native base as the plain source path", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "transitive-bare-dep-ext", version: "1.0.0", type: "module" }),
 			"node_modules/directdep/package.json": JSON.stringify({
@@ -404,23 +405,54 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 				type: "module",
 				exports: "./index.js",
 			}),
-			"node_modules/directdep/index.js": 'export { nestedUrl } from "nesteddep";\n',
+			"node_modules/directdep/index.js": 'export { nestedUrl, resolved, values, siblingUrl } from "nesteddep";\n',
 			"node_modules/nesteddep/package.json": JSON.stringify({
 				name: "nesteddep",
 				version: "1.0.0",
 				type: "module",
+				exports: { ".": "./index.js", "./value": "./value.js" },
+				imports: { "#value": "./value.js" },
+			}),
+			"node_modules/nesteddep/index.js": [
+				'import { value as bareValue } from "leafdep";',
+				'import { value as mappedValue } from "#value";',
+				'import { value as selfValue } from "nesteddep/value";',
+				'import { value as relativeValue } from "./value.js";',
+				"export const nestedUrl = import.meta.url;",
+				'export const resolved = ["leafdep", "#value", "nesteddep/value", "./value.js"].map(specifier => import.meta.resolve(specifier));',
+				"export const values = [bareValue, mappedValue, selfValue, relativeValue];",
+				'export const siblingUrl = new URL("./value.js", import.meta.url).href;',
+			].join("\n"),
+			"node_modules/nesteddep/value.js": "export const value = 23;\n",
+			"node_modules/leafdep/package.json": JSON.stringify({
+				name: "leafdep",
+				version: "1.0.0",
+				type: "module",
 				exports: "./index.js",
 			}),
-			"node_modules/nesteddep/index.js": "export const nestedUrl = import.meta.url;\n",
-			"index.ts": 'export { nestedUrl } from "directdep";\nexport default function (pi) { void pi; }\n',
+			"node_modules/leafdep/index.js": "export const value = 17;\n",
+			"index.ts": [
+				'export { nestedUrl, resolved, values, siblingUrl } from "directdep";',
+				"export default function (pi) { void pi; }",
+			].join("\n"),
 		});
 
-		const mod = (await loadLegacyPiModule(path.join(dir, "index.ts"))) as { nestedUrl: string };
-		const expectedNestedUrl = url.pathToFileURL(
-			await fs.realpath(path.join(dir, "node_modules/nesteddep/index.js")),
-		).href;
+		const mod = (await loadLegacyPiModule(path.join(dir, "index.ts"))) as {
+			nestedUrl: string;
+			resolved: string[];
+			values: number[];
+			siblingUrl: string;
+		};
+		const nestedPath = await fs.realpath(path.join(dir, "node_modules/nesteddep/index.js"));
+		const fromPlainPath = createRequire(url.pathToFileURL(nestedPath));
+		const specifiers = ["leafdep", "#value", "nesteddep/value", "./value.js"];
 
-		expect(mod.nestedUrl).toBe(expectedNestedUrl);
+		expect(url.fileURLToPath(mod.nestedUrl)).toBe(nestedPath);
+		expect(mod.resolved).toEqual(
+			specifiers.map(specifier => url.pathToFileURL(fromPlainPath.resolve(specifier)).href),
+		);
+		expect(mod.values).toEqual([17, 23, 23, 23]);
+		expect(mod.siblingUrl).toBe(url.pathToFileURL(fromPlainPath.resolve("./value.js")).href);
 	});
 
 	it("preserves named re-exports from relative ESM children in a no-type dual package", async () => {
