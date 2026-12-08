@@ -442,7 +442,17 @@ describe("tool_call deadlineMs", () => {
 			expect(
 				messages.filter(message => message.role === "toolResult" && message.toolCallId === "call-parent"),
 			).toHaveLength(1);
-			expect(mock.calls).toHaveLength(outcome === "is canceled" ? 1 : 2);
+			expect(mock.calls).toHaveLength(2);
+			if (outcome === "is canceled") {
+				// The loop opens a final stream with the aborted signal to emit its abort boundary.
+				expect(mock.calls[1].options?.signal?.aborted).toBe(true);
+				expect(messages.at(-1)).toMatchObject({
+					role: "assistant",
+					content: [],
+					stopReason: "aborted",
+					errorMessage: "cancel nested queue wait",
+				});
+			}
 		},
 	);
 
