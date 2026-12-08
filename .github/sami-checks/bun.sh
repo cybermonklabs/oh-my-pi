@@ -6,9 +6,12 @@
 #                 gate kit's place_addon checks.
 # bun.sh chrome   the Chrome for Testing build the tree's puppeteer-core pins (chrome.ts), as
 #                 PUPPETEER_EXECUTABLE_PATH for the later steps. ts-small keeps this pinned build,
-#                 so ts.sh webmcp-probe compares it with the runner's own google-chrome. The 9
-#                 browser-webmcp.test.ts tests passed on the runner's Google Chrome 158.0.8127.88
-#                 (run 48071725100).
+#                 so ts.sh webmcp-probe compares it with the runner's own google-chrome.
+#                 In run 48071725100, tool head 0a906971c3d153ef811398666b11d576e2214352,
+#                 ts-ca shard 6 passed the 9 browser-webmcp.test.ts tests on the runner's
+#                 Google Chrome 158.0.8127.88. ts-small and its probe did not run there.
+#                 The broader browser reading is FAIL. These passes are not runtime proof
+#                 for this documentation member and do not mean the runner-Chrome repair is accepted.
 set -euo pipefail
 case "${1:-install}" in
 install)
