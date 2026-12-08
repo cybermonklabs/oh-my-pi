@@ -269,42 +269,45 @@ describe("task spawn routing", () => {
 	});
 
 	it.each([
-		["enabled messaging and a live transcript", true, undefined, false],
-		["task.peerMessaging off", false, undefined, false],
-		["reader enableIrc=false while peer messaging is on", true, false, false],
-		["a stale parked transcript", true, undefined, true],
-	] as const)("reports a budget intervention with %s", async (_label, peerMessaging, enableIrc, staleTranscript) => {
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			const id = options.id!;
-			registerAgent(
-				id,
-				{ isStreaming: false },
-				staleTranscript
-					? { status: "parked", session: null, sessionFile: `${options.artifactsDir}/missing-transcript.jsonl` }
-					: { status: "idle" },
+		["enabled messaging and a live transcript", true, undefined, false, true, true],
+		["task.peerMessaging off", false, undefined, false, false, true],
+		["reader enableIrc=false while peer messaging is on", true, false, false, false, true],
+		["a stale parked transcript", true, undefined, true, false, false],
+	] as const)(
+		"reports a budget intervention with %s",
+		async (_label, peerMessaging, enableIrc, staleTranscript, offered, historyLink) => {
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const id = options.id!;
+				registerAgent(
+					id,
+					{ isStreaming: false },
+					staleTranscript
+						? { status: "parked", session: null, sessionFile: `${options.artifactsDir}/missing-transcript.jsonl` }
+						: { status: "idle" },
+				);
+				return makeResult(id, { budgetCrossed: true, softRequestBudget: 4, requests: 5 });
+			});
+			const { settle } = await setup(
+				{ "task.maxRecursionDepth": 2, "task.peerMessaging": peerMessaging },
+				{ taskDepth: 1, enableIrc },
 			);
-			return makeResult(id, { budgetCrossed: true, softRequestBudget: 4, requests: 5 });
-		});
-		const { settle } = await setup(
-			{ "task.maxRecursionDepth": 2, "task.peerMessaging": peerMessaging },
-			{ taskDepth: 1, enableIrc },
-		);
-		const job = await settle("BudgetScout");
-		const delivered = job.resultText ?? "";
-		const [summary, hint = ""] = delivered.split("</task-result>");
-		const command = "write agent://BudgetScout";
+			const job = await settle("BudgetScout");
+			const delivered = job.resultText ?? "";
+			const [summary, hint = ""] = delivered.split("</task-result>");
+			const command = "write agent://BudgetScout";
 
-		expect(job.status).toBe("completed");
-		expect(summary).toContain('<budget-notice requests="5" budget="4">');
-		if (peerMessaging && enableIrc !== false && !staleTranscript) {
-			expect(summary).toContain(command);
-			expect(hint).toContain(command);
-		} else {
-			expect(delivered).not.toContain(command);
-		}
-		if (staleTranscript) expect(delivered).not.toContain("history://BudgetScout");
-		else expect(hint).toContain("5/4 requests");
-	});
+			expect(job.status).toBe("completed");
+			expect(summary).toContain('<budget-notice requests="5" budget="4">');
+			if (offered) {
+				expect(summary).toContain(command);
+				expect(hint).toContain(command);
+			} else {
+				expect(delivered).not.toContain(command);
+			}
+			if (!historyLink) expect(delivered).not.toContain("history://BudgetScout");
+			else expect(hint).toContain("5/4 requests");
+		},
+	);
 
 	it.each([
 		[
@@ -312,15 +315,23 @@ describe("task spawn routing", () => {
 			{ budgetCrossed: true, softRequestBudget: 4, requests: 5 },
 			'<budget-notice requests="5" budget="4">',
 			undefined,
+			true,
 		],
-		["an abort", { aborted: true, exitCode: 1, abortReason: "Cancelled by caller" }, "<abort-reason>", undefined],
+		[
+			"an abort",
+			{ aborted: true, exitCode: 1, abortReason: "Cancelled by caller" },
+			"<abort-reason>",
+			undefined,
+			true,
+		],
 		[
 			"an abort to a reader with enableIrc=false",
 			{ aborted: true, exitCode: 1, abortReason: "Cancelled by caller" },
 			"<abort-reason>",
 			false,
+			false,
 		],
-	] as const)("gates the inline continuation offer after %s", async (_label, settled, element, enableIrc) => {
+	] as const)("gates the inline continuation offer after %s", async (_label, settled, element, enableIrc, offered) => {
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 			registerAgent(options.id!, { isStreaming: false }, { status: "idle" });
 			return makeResult(options.id!, settled);
@@ -331,7 +342,7 @@ describe("task spawn routing", () => {
 
 		expect(result.details?.async).toBeUndefined();
 		expect(text).toContain(element);
-		expect(text.includes("write agent://InlineScout")).toBe(enableIrc !== false);
+		expect(text.includes("write agent://InlineScout")).toBe(offered);
 	});
 
 	it.each([
