@@ -47,6 +47,7 @@ export interface MCPResourceDisplay {
 export interface MCPConnectionDisplay {
 	name: string;
 	config: MCPServerConfigDisplay;
+	transport?: { cacheOnly?: boolean };
 	serverInfo?: MCPImplementationDisplay;
 	instructions?: string;
 	tools?: Array<{
@@ -73,6 +74,8 @@ export interface MCPRuntimeCatalogItem {
 
 export interface MCPRuntimeSnapshot {
 	health: MCPConnectionHealth;
+	/** Cached tools are available, but this session has not activated the server. */
+	dormant?: boolean;
 	transport: "stdio" | "sse" | "http";
 	title?: string;
 	description?: string;
@@ -215,6 +218,7 @@ export function snapshotMcpRuntime(
 	return {
 		...base,
 		health,
+		dormant: connection?.transport?.cacheOnly === true,
 		...identity,
 		instructions: sanitizeDisplayField(connection?.instructions),
 		tools,

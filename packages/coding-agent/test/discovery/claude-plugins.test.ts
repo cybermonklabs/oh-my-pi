@@ -221,4 +221,21 @@ describe("listClaudePluginRoots", () => {
 		expect(find("mixed:good")).toBeDefined();
 		expect(find("mixed:bad")).toBeUndefined();
 	});
+
+	test.each([
+		{ lazy: true, expected: true },
+		{ lazy: "false", expected: false },
+		{ lazy: "$" + "{MCP_PLUGIN_LAZY_UNSET:-true}", expected: true },
+	])("parses marketplace MCP lazy policy before runtime discovery: $lazy", async ({ lazy, expected }) => {
+		const pluginPath = path.join(ctx.home, "plugins", "lazyplugin");
+		await Bun.write(
+			path.join(pluginPath, ".mcp.json"),
+			JSON.stringify({
+				lazysrv: { command: "npx", lazy },
+			}),
+		);
+		await writeRegistry(ctx.home, { "lazyplugin@market": pluginPath });
+		const result = await loadCapability<MCPServer>("mcps", { cwd: ctx.home, providers: ["claude-plugins"] });
+		expect(result.items.find(server => server.name === "lazyplugin:lazysrv")?.lazy).toBe(expected);
+	});
 });

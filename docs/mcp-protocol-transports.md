@@ -33,6 +33,10 @@ Declared in `src/mcp/host/contract.ts`; the host strips `omp/*` `_meta` keys bef
 | Extension | Direction | Meaning |
 | --- | --- | --- |
 | `_meta["omp/cache"] = "stale-ok"` | request | answer from the store even past its TTL without starting the server; the host revalidates and notifies on change |
+| `_meta["omp/cache"] = "cache-only"` | request | answer only from the store, even past its TTL, never starting or revalidating the server; a miss is a host error with `code: "cache_miss"`. A dormant `lazy` server's link sends it; the host also reads results stored under the server's other `requestIdFormat` values |
+| `cacheOnly: true` in the `resolve` spec | session → host | return stored era metadata or a typed `{ seed: tools }` snapshot without an era or capabilities; never probe (`cache_miss` when neither is available) |
+| `catalogKey` / `catalogSeed` in the `resolve` spec | session → host | `catalogKey` is a hash scoped to the unresolved configuration, helper cwd and account/profile context. It selects an existing host catalog, not a live identity. A verified old `catalogSeed` imports tools only into the same result store; it cannot establish discovery or an era |
+| `unresolvedCredentials: true` in the `resolve` spec | session → host | command references are not credential values: a dormant lookup may use its configuration-scoped tool seed, but cannot treat those references as a native endpoint identity |
 | `_meta["omp/cache"] = "no-store"` | request | ask the server itself and leave the store untouched (connection tests, auth probes) |
 | `_meta["omp/stale"] = true` | result | the served entry was past its TTL |
 | `omp/status` | host → session | era, state (`idle`, `starting`, `running`, `failed`), pid, attached sessions, last exit |

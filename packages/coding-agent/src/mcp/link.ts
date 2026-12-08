@@ -15,15 +15,18 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_CACHE_ONLY,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
 	type McpAttachment,
 	type McpEra,
 	type McpHostAccess,
+	type McpResolveResult,
 	type McpServerSpec,
 	type McpUpstreamStatus,
 	mcpIdentity,
+	OmpMeta,
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
 import { MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPErrorCode, subscriptionIdOf, withRequestMeta } from "./protocol";
@@ -32,6 +35,7 @@ import {
 	type JsonRpcError,
 	MCPNotificationMethods,
 	type MCPRequestOptions,
+	type MCPToolDefinition,
 	type MCPRoot,
 	type MCPTransport,
 } from "./types";
@@ -62,6 +66,8 @@ export interface HostLinkOptions {
 	timeout?: number;
 	/** Where the units live; the process-wide host by default. */
 	access?: McpHostAccess;
+	/** Discovery and lists must not start or revalidate the upstream. */
+	cacheOnly?: boolean;
 }
 
 /** What a new attachment means for the link's owner. */
@@ -72,6 +78,8 @@ export interface HostLinkReattach {
 	 * one applies. False when the same unit was attached again.
 	 */
 	identityChanged: boolean;
+	/** The first attachment replaced tool-only availability with real discovery. */
+	seeded?: boolean;
 }
 
 interface PendingRequest {
@@ -109,6 +117,8 @@ function abortReason(signal: AbortSignal): Error {
 
 /** {@link MCPTransport} over a tunnel to the MCP host unit of one server. */
 export class HostLink implements MCPTransport {
+	/** Remains dormant until a request other than a cache-only catalog read or list subscription. */
+	cacheOnly: boolean;
 	readonly #name: string;
 	readonly #instance: string;
 	readonly #roots: () => MCPRoot[];
@@ -143,7 +153,16 @@ export class HostLink implements MCPTransport {
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
+	/** Credential resolution shared by requests making the dormant link live. */
+	#activating: Promise<void> | undefined;
+	#catalogSeed: MCPToolDefinition[] | undefined;
+	/** First-use calls wait for real discovery; the discovery requests themselves must not wait on it. */
+	#activationCatalog: Promise<void> | undefined;
 
+	/** Resolve live credentials before the first request that ends the link's dormancy is sent. */
+	onActivate?: () => void | Promise<void>;
+	/** Import an old catalog only after the host has no matching stored answer. */
+	onCatalogMiss?: () => MCPToolDefinition[] | undefined;
 	/** The link lost its attachment and could not take a new one. */
 	onClose?: () => void;
 	onError?: (error: Error) => void;
@@ -172,6 +191,34 @@ export class HostLink implements MCPTransport {
 		this.#idleMs = options.idleMs;
 		this.#timeout = options.timeout;
 		this.#injectedAccess = options.access;
+		this.cacheOnly = options.cacheOnly ?? false;
+	}
+
+	/** Tool-only availability, without an attachment, era, capabilities or instructions. */
+	get catalogSeed(): MCPToolDefinition[] | undefined {
+		return this.#catalogSeed;
+	}
+
+	/** Import verified legacy tools into the host store without claiming a protocol attachment. */
+	async importCatalog(signal?: AbortSignal): Promise<MCPToolDefinition[] | undefined> {
+		signal?.throwIfAborted();
+		if (!this.cacheOnly) return undefined;
+		const seed = this.onCatalogMiss?.();
+		if (seed === undefined) return undefined;
+		const generation = this.#generation;
+		const access = this.#access ?? this.#injectedAccess ?? (await mcpHostAccess());
+		const result = await access.resolve({ ...this.#spec, cacheOnly: true, catalogSeed: seed }, signal);
+		this.#assertCurrent(generation);
+		signal?.throwIfAborted();
+		if (result.seed === undefined) return undefined;
+		const attached = this.#attached;
+		this.#attached = undefined;
+		this.#everAttached = false;
+		this.#catalogSeed = result.seed;
+		this.#failPending(this.#closedError("MCP catalog replaced by tool-only availability"));
+		attached?.host.tunnel.close();
+		attached?.host.release();
+		return result.seed;
 	}
 
 	get connected(): boolean {
@@ -216,7 +263,22 @@ export class HostLink implements MCPTransport {
 		params?: Record<string, unknown>,
 		options?: MCPRequestOptions,
 	): Promise<T> {
+		if (options?.signal?.aborted) throw abortReason(options.signal);
 		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
+		const meta = params?._meta;
+		if (this.cacheOnly && method !== LISTEN_METHOD && !(isRecord(meta) && meta[OmpMeta.cache] === MCP_CACHE_ONLY)) {
+			this.cacheOnly = false;
+			const activating = Promise.resolve()
+				.then(() => this.onActivate?.())
+				.catch(error => {
+					this.cacheOnly = true;
+					throw error;
+				})
+				.finally(() => {
+					if (this.#activating === activating) this.#activating = undefined;
+				});
+			this.#activating = activating;
+		}
 		const ran = { generation: this.#generation };
 		try {
 			return await this.#exchange<T>(method, params, options, deadline, ran);
@@ -371,8 +433,17 @@ export class HostLink implements MCPTransport {
 			this.#access = access;
 			this.#offReconnect = access.onReconnect(() => this.#hostReplaced());
 		}
-		const era = resolvedEra ?? (await this.#resolveEra(access, generation, signal, mayRefresh));
+		const resolved: McpResolveResult =
+			resolvedEra === undefined
+				? await this.#resolveEra(access, generation, signal, mayRefresh)
+				: { era: resolvedEra };
 		this.#assertCurrent(generation);
+		if (resolved.seed !== undefined) {
+			if (!this.cacheOnly) throw new Error("MCP host returned a tool-only catalog for a live connection");
+			this.#catalogSeed = resolved.seed;
+			return;
+		}
+		const era = resolved.era;
 		const spec = this.#spec;
 		const host = await access.attach(
 			{ spec, era, name: this.#name, instance: this.#instance, idleMs: this.#idleMs },
@@ -401,16 +472,16 @@ export class HostLink implements MCPTransport {
 		generation: number,
 		signal: AbortSignal | undefined,
 		mayRefresh: boolean,
-	): Promise<McpEra> {
+	): Promise<McpResolveResult> {
 		const spec = this.#spec;
 		try {
-			return (await access.resolve(spec, signal)).era;
+			return await access.resolve(this.cacheOnly ? { ...spec, cacheOnly: true } : spec, signal);
 		} catch (error) {
 			if (!mayRefresh || !isUnauthorized(error)) throw error;
 			const refreshed = await this.#refreshedSpec(generation, spec);
 			if (!refreshed) throw error;
 			this.#spec = refreshed;
-			return (await access.resolve(refreshed, signal)).era;
+			return access.resolve(refreshed, signal);
 		}
 	}
 
@@ -461,12 +532,33 @@ export class HostLink implements MCPTransport {
 			this.#retaking = undefined;
 			// Compared after the attach: its era probe may have refreshed the credentials too.
 			const identityChanged = mcpIdentity(this.#spec) !== mcpIdentity(replaced);
+			const seeded = this.#catalogSeed !== undefined;
 			let reloaded: Promise<void> = Promise.resolve();
 			try {
-				reloaded = Promise.resolve(this.onReattach?.({ identityChanged }));
+				reloaded = Promise.resolve(
+					this.onReattach?.(seeded ? { identityChanged, seeded: true } : { identityChanged }),
+				);
 			} catch (error) {
 				logger.debug("MCP re-attach handler failed", { path: `mcp:${this.#name}`, error });
+				reloaded = Promise.reject(error);
 			}
+			if (seeded || this.#activationCatalog) {
+				this.#activationCatalog = reloaded;
+				void reloaded.then(
+					() => {
+						if (this.#activationCatalog !== reloaded) return;
+						this.#activationCatalog = undefined;
+						this.#catalogSeed = undefined;
+					},
+					() => {
+						if (this.#activationCatalog !== reloaded) return;
+						this.#activationCatalog = undefined;
+						this.cacheOnly = true;
+					},
+				);
+			}
+			// An ordinary re-attach does not await the owner's reload.
+			void reloaded.catch(() => {});
 			if (!recovery) return;
 			this.#recovering = generation;
 			const recovered = (): void => {
@@ -699,8 +791,17 @@ export class HostLink implements MCPTransport {
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
+		if (this.#activating) await this.#awaitShared(this.#activating, signal, deadline.timeoutMs, startedAt);
 		// A newer attachment may start being taken while this one is awaited.
 		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		if (
+			this.#activationCatalog &&
+			method !== "server/discover" &&
+			method !== "tools/list" &&
+			method !== LISTEN_METHOD
+		) {
+			await this.#awaitShared(this.#activationCatalog, signal, deadline.timeoutMs, startedAt);
+		}
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);

@@ -31,11 +31,13 @@ import {
 	requestMeta,
 	resultTypeOf,
 } from "../protocol";
-import type { JsonRpcError } from "../types";
+import type { JsonRpcError, MCPToolDefinition } from "../types";
 import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_CACHE_ONLY,
+	MCP_CACHE_MISS,
 	MCP_NO_STORE,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
@@ -320,6 +322,28 @@ function upstreamMeta(meta: Record<string, unknown>): Record<string, unknown> {
 	return result;
 }
 
+/**
+ * `spec` under each other outgoing request-id encoding. It reaches the same server, whose
+ * results the store keeps under another key; only cache-only reads of a dormant lazy server look there.
+ */
+function otherRequestIdEncodings(spec: McpServerSpec): McpServerSpec[] {
+	return ([undefined, "number", "string"] as const)
+		.filter(requestIdFormat => requestIdFormat !== spec.requestIdFormat)
+		.map(requestIdFormat => ({ ...spec, requestIdFormat }));
+}
+
+/** The failure of a cache-only read the store cannot answer. */
+function cacheMiss(transport: MCPTransportKind, stage: "connect" | "receive", message: string): MCPTransportError {
+	return new MCPTransportError({
+		transport,
+		stage,
+		failure: "unknown",
+		code: MCP_CACHE_MISS,
+		message,
+		retryable: false,
+	});
+}
+
 interface Probe {
 	promise: Promise<McpEra>;
 	controller: AbortController;
@@ -345,6 +369,13 @@ export class McpEraResolver {
 		this.#deps = { spawn, roots: () => [] };
 	}
 
+	/** Tool-only availability never implies an era or any server capabilities. */
+	catalog(spec: McpServerSpec): MCPToolDefinition[] | undefined {
+		if (!spec.cacheOnly || !spec.catalogKey) return undefined;
+		if (spec.catalogSeed !== undefined) this.#store.seedCatalog(spec.catalogKey, spec.catalogSeed);
+		return this.#store.catalogTools(spec.catalogKey);
+	}
+
 	/**
 	 * The era of the server `spec` describes. A handshake-era verdict older
 	 * than `MCP_ERA_RECHECK_MS` is probed again, so an upgraded server starts
@@ -358,8 +389,29 @@ export class McpEraResolver {
 	async resolve(spec: McpServerSpec, signal?: AbortSignal): Promise<McpEra> {
 		signal?.throwIfAborted();
 		if (this.#disposed) throw new Error("MCP era resolver is disposed");
+		if (spec.cacheOnly && spec.unresolvedCredentials) {
+			throw cacheMiss(
+				spec.transport === "stdio" ? "stdio" : "http",
+				"connect",
+				"MCP credential identity is unresolved",
+			);
+		}
 		const record = this.#store.era(mcpPublicIdentity(spec));
+		if (spec.cacheOnly) {
+			const stored =
+				record ??
+				otherRequestIdEncodings(spec)
+					.map(other => this.#store.era(mcpPublicIdentity(other)))
+					.find(entry => entry !== undefined);
+			if (stored) return stored.era;
+			throw cacheMiss(
+				spec.transport === "stdio" ? "stdio" : "http",
+				"connect",
+				"MCP server has no cached protocol era",
+			);
+		}
 		if (record && (record.era === "modern" || Date.now() - record.probedAt < MCP_ERA_RECHECK_MS)) {
+			if (spec.catalogKey) this.#store.setCatalog(spec.catalogKey, mcpIdentity(spec), mcpPublicIdentity(spec));
 			return record.era;
 		}
 		const key = mcpIdentity(spec);
@@ -380,7 +432,9 @@ export class McpEraResolver {
 		}
 		probe.waiters++;
 		try {
-			return signal ? await untilAborted(probe.promise, signal) : await probe.promise;
+			const era = signal ? await untilAborted(probe.promise, signal) : await probe.promise;
+			if (spec.catalogKey) this.#store.setCatalog(spec.catalogKey, mcpIdentity(spec), mcpPublicIdentity(spec));
+			return era;
 		} finally {
 			// A settled probe has left the map already; one still in it is in flight.
 			if (--probe.waiters === 0 && this.#probes.get(key) === probe) {
@@ -474,6 +528,8 @@ export class McpEndpoint implements ModuleUnit {
 	readonly #changed: (unitId: string) => void;
 	readonly #identity: string;
 	readonly #publicIdentity: string;
+	/** Store keys of {@link otherRequestIdEncodings}, computed on the first cache-only miss. */
+	#otherIdentities: string[] | undefined;
 	readonly #transport: MCPTransportKind;
 	readonly #exit = Promise.withResolvers<{ exitCode?: number; reason?: string }>();
 
@@ -765,6 +821,11 @@ export class McpEndpoint implements ModuleUnit {
 		}
 		const key = cacheParamsKey(params);
 		const entry = this.#stored(method, key);
+		if (hint === MCP_CACHE_ONLY) {
+			const cached = entry ?? this.#storedUnderOtherEncodings(method, key);
+			if (cached) return cached.result;
+			throw cacheMiss(this.#transport, "receive", `MCP server has no cached ${method} result`);
+		}
 		if (entry && isFresh(entry)) return entry.result;
 		if (entry && hint === MCP_STALE_OK) {
 			const meta = isRecord(params._meta) ? params._meta : requestMeta();
@@ -970,6 +1031,26 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	/**
+	 * The newest result stored for this server under another request-id encoding: a lazy
+	 * server whose `requestIdFormat` changed keeps the catalog it had while it stays dormant.
+	 */
+	#storedUnderOtherEncodings(method: string, key: string): McpCacheEntry | undefined {
+		this.#otherIdentities ??= [
+			...new Set(otherRequestIdEncodings(this.#spec).flatMap(spec => [mcpIdentity(spec), mcpPublicIdentity(spec)])),
+		].filter(identity => identity !== this.#identity && identity !== this.#publicIdentity);
+		let newest: McpCacheEntry | undefined;
+		try {
+			for (const identity of this.#otherIdentities) {
+				const entry = this.#store.get(identity, method, key);
+				if (entry && (!newest || entry.receivedAt > newest.receivedAt)) newest = entry;
+			}
+		} catch (error) {
+			logger.debug("MCP store read failed", { server: this.#name, method, error: String(error) });
+		}
+		return newest;
+	}
+
+	/**
 	 * Forget what the store holds for `methods` under both identities. Fetches
 	 * of them still in flight are superseded: they leave the lookup at once, so
 	 * the next request fetches anew, and their results are not stored. `key`
@@ -1010,6 +1091,9 @@ export class McpEndpoint implements ModuleUnit {
 		const identity = result.cacheScope === "public" ? this.#publicIdentity : this.#identity;
 		try {
 			this.#store.put(identity, method, key, result, ttlMs);
+			if (method === TOOLS_LIST_METHOD && this.#spec.catalogKey) {
+				this.#store.setCatalog(this.#spec.catalogKey, this.#identity, this.#publicIdentity);
+			}
 		} catch (error) {
 			logger.debug("MCP store write failed", { server: this.#name, method, error: String(error) });
 		}

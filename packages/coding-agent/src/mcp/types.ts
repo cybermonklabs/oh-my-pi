@@ -75,6 +75,12 @@ export type MCPRequestIdFormat = "string" | "number";
 interface MCPServerConfigBase {
 	/** Whether this server is enabled (default: true) */
 	enabled?: boolean;
+	/**
+	 * Connect on first use instead of at startup (default: false). Startup
+	 * registers the tool definitions cached from the last successful connect;
+	 * the first tool invocation (or `/mcp reconnect`) connects for real.
+	 */
+	lazy?: boolean;
 	/** MCP request timeout in milliseconds (default: 30000, 0 to disable) */
 	timeout?: number;
 	/**
@@ -334,6 +340,8 @@ export interface MCPInputRequestOptions extends MCPRequestOptions {
 
 /** Transport interface - abstracts stdio/http */
 export interface MCPTransport {
+	/** Host-link catalogs may only read the store until an explicit request activates the server. */
+	cacheOnly?: boolean;
 	/** Send a request and wait for response */
 	request<T = unknown>(method: string, params?: Record<string, unknown>, options?: MCPRequestOptions): Promise<T>;
 
@@ -387,6 +395,8 @@ export interface MCPServerConnection {
 	serverInfo: MCPImplementation;
 	/** Server capabilities */
 	capabilities: MCPServerCapabilities;
+	/** A tool-only seed makes no claim about server capabilities or protocol discovery. */
+	catalogState?: "seed" | "discovered";
 	/** Cached tools (populated on demand) */
 	tools?: MCPToolDefinition[];
 	/** Source metadata (for display) */

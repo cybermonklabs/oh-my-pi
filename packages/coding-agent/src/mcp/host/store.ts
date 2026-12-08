@@ -12,11 +12,12 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { MCP_CLIENT_CAPABILITIES, MCPMeta } from "../protocol";
 import type { McpEra } from "./contract";
+import type { MCPServerConfig, MCPToolDefinition } from "../types";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const DB_FILE = "cache.db";
 /** Entries unread for this long are dropped: no session configures the server any more. */
 const UNUSED_ENTRY_MS = 30 * 24 * 60 * 60 * 1_000;
@@ -84,6 +85,74 @@ export function cacheParamsKey(params: Record<string, unknown> | undefined): str
 	return declared === DEFAULT_CAPABILITIES_KEY ? key : `${key}\n${declared}`;
 }
 
+function toolDefinitions(value: unknown): value is MCPToolDefinition[] {
+	return (
+		Array.isArray(value) &&
+		value.every(
+			tool =>
+				isRecord(tool) &&
+				typeof tool.name === "string" &&
+				isRecord(tool.inputSchema) &&
+				tool.inputSchema.type === "object",
+		)
+	);
+}
+
+/** The version-1 agent.db formats hashed unresolved configs under these policy exclusions. */
+function matchesLegacyHash(config: MCPServerConfig, expected: string): boolean {
+	const policy = ["lazy", "enabled", "timeout", "requestIdFormat", "instructions"] as const;
+	const identity: Record<string, unknown> = { ...config };
+	for (const key of policy) delete identity[key];
+	const matches = (value: Record<string, unknown>) => Bun.SHA256.hash(stableStringifyJson(value), "hex") === expected;
+	if (matches(identity)) return true;
+	for (const excluded of [["lazy", "enabled", "timeout"], ["lazy", "enabled"], ["lazy"], []]) {
+		let variants: Record<string, unknown>[] = [identity];
+		for (const key of ["lazy", "enabled", ...(excluded.length === 0 ? ["instructions"] : [])]) {
+			if (!excluded.includes(key)) {
+				variants = variants.flatMap(value => [value, { ...value, [key]: true }, { ...value, [key]: false }]);
+			}
+		}
+		const timeouts = excluded.includes("timeout") ? [undefined] : new Set([undefined, 0, 30_000, config.timeout]);
+		for (const timeout of timeouts) {
+			for (const requestIdFormat of [undefined, "number", "string"]) {
+				for (const variant of variants) {
+					const candidate = { ...variant };
+					if (timeout !== undefined) candidate.timeout = timeout;
+					if (requestIdFormat !== undefined) candidate.requestIdFormat = requestIdFormat;
+					if (matches(candidate)) return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * Read only the old cache row, never credentials or sessions. This is an
+ * importer, not a cache writer: the host owns the imported tools from here.
+ */
+export function readLegacyMcpTools(name: string, config: MCPServerConfig): MCPToolDefinition[] | undefined {
+	try {
+		using db = new Database(getAgentDbPath(), { readonly: true });
+		const row = db
+			.query<{ value: string }, [string, number]>("SELECT value FROM cache WHERE key = ? AND expires_at > ?")
+			.get(`mcp_tools:${name}`, Math.floor(Date.now() / 1000));
+		if (!row) return undefined;
+		const payload: unknown = JSON.parse(row.value);
+		if (
+			!isRecord(payload) ||
+			payload.version !== 1 ||
+			typeof payload.configHash !== "string" ||
+			!toolDefinitions(payload.tools) ||
+			!matchesLegacyHash(config, payload.configHash)
+		)
+			return undefined;
+		return payload.tools;
+	} catch {
+		return undefined;
+	}
+}
+
 function migrate(db: Database): void {
 	const version = db.query<{ user_version: number }, []>("PRAGMA user_version");
 	if ((version.get()?.user_version ?? 0) >= SCHEMA_VERSION) return;
@@ -105,6 +174,11 @@ function migrate(db: Database): void {
 			ttl_ms INTEGER NOT NULL,
 			used_at INTEGER NOT NULL,
 			PRIMARY KEY (key, method, params)
+		)`);
+		db.run(`CREATE TABLE IF NOT EXISTS catalogs (
+			key TEXT PRIMARY KEY,
+			identity TEXT NOT NULL,
+			public_identity TEXT NOT NULL
 		)`);
 		if (current === 1) db.run("DELETE FROM eras");
 		db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -186,6 +260,9 @@ export class McpStore {
 		if (!this.#opened) {
 			this.#opened = openStoreDatabase(this.#file);
 			this.#opened.run("DELETE FROM results WHERE used_at < ?", [Date.now() - UNUSED_ENTRY_MS]);
+			this.#opened.run(
+				"DELETE FROM catalogs WHERE NOT EXISTS (SELECT 1 FROM results WHERE results.key IN (catalogs.identity, catalogs.public_identity))",
+			);
 		}
 		return this.#opened;
 	}
@@ -203,6 +280,53 @@ export class McpStore {
 	/** Forget a verdict only if it still matches the rejected era. */
 	clearEra(key: string, era: McpEra): void {
 		this.#db.run("DELETE FROM eras WHERE key = ? AND era = ?", [key, era]);
+	}
+
+	/** Bind an unresolved configuration to its last observed, credential-scoped host identity. */
+	setCatalog(key: string, identity: string, publicIdentity: string): void {
+		this.#db.run(
+			"INSERT INTO catalogs (key, identity, public_identity) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET identity = excluded.identity, public_identity = excluded.public_identity WHERE (identity != excluded.identity OR public_identity != excluded.public_identity) AND EXISTS (SELECT 1 FROM results WHERE key IN (excluded.identity, excluded.public_identity) AND method = 'tools/list' AND params = '{}')",
+			[key, identity, publicIdentity],
+		);
+	}
+
+	/**
+	 * A complete tools snapshot, not an era or discover result. Native results
+	 * stay under their credential identity; imported tools use `key` itself.
+	 */
+	catalogTools(key: string): MCPToolDefinition[] | undefined {
+		const reference = this.#db
+			.query<{ identity: string; public_identity: string }, [string]>(
+				"SELECT identity, public_identity FROM catalogs WHERE key = ?",
+			)
+			.get(key);
+		const identities = reference ? [...new Set([reference.identity, reference.public_identity])] : [key];
+		const tools: MCPToolDefinition[] = [];
+		const cursors = new Set<string>();
+		let cursor: string | undefined;
+		do {
+			const params = cacheParamsKey(cursor === undefined ? undefined : { cursor });
+			let newest: McpCacheEntry | undefined;
+			for (const identity of identities) {
+				const entry = this.get(identity, "tools/list", params);
+				if (entry && (!newest || entry.receivedAt > newest.receivedAt)) newest = entry;
+			}
+			if (!newest || !toolDefinitions(newest.result.tools)) return undefined;
+			tools.push(...newest.result.tools);
+			cursor = typeof newest.result.nextCursor === "string" ? newest.result.nextCursor : undefined;
+			if (cursor !== undefined) {
+				if (cursors.has(cursor)) return undefined;
+				cursors.add(cursor);
+			}
+		} while (cursor !== undefined);
+		return tools;
+	}
+
+	/** Import tool availability only: never write an era, capabilities, instructions or discovery. */
+	seedCatalog(key: string, tools: unknown): void {
+		if (!toolDefinitions(tools)) return;
+		this.#db.run("DELETE FROM catalogs WHERE key = ?", [key]);
+		this.put(key, "tools/list", cacheParamsKey(undefined), { tools }, 0);
 	}
 
 	/** The stored result of `method` with `params` (a {@link cacheParamsKey}), fresh or not. */

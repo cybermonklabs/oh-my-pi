@@ -239,6 +239,9 @@ const MCP_HINTS: Record<Exclude<MCPConnectionHealth, "connected">, string> = {
 };
 
 function mcpListHint(snapshot: MCPRuntimeSnapshot): string {
+	if (snapshot.dormant && snapshot.tools.length > 0) {
+		return `${plural(snapshot.tools.length, "tool")} · connects on first use`;
+	}
 	if (snapshot.health !== "connected") return MCP_HINTS[snapshot.health];
 	const parts = [plural(snapshot.tools.length, "tool")];
 	if (snapshot.resources.length > 0) parts.push(plural(snapshot.resources.length, "resource"));
