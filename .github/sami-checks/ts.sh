@@ -15,7 +15,8 @@ mode=$1
 tool=$GITHUB_WORKSPACE/tool/.github/sami-checks
 bun=$(command -v bun)
 mkdir -p "$SC/res/logs"
-# The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
+# A nonempty PUPPETEER_EXECUTABLE_PATH goes through bunrun's env -i: the browser tests launch the
+# Chrome the workflow chose, the runner's own google-chrome or the pinned build (bun.sh chrome).
 chrome_env=()
 [ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH")
 # The per-test timeout the tree's own runner gives `bun test`: scripts/ci-test-ts.ts (testTimeoutMs,

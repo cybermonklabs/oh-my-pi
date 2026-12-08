@@ -5,10 +5,10 @@
 #                 (packages/natives/native and bun's own directory: loader-state.js), as the
 #                 gate kit's place_addon checks.
 # bun.sh chrome   the Chrome for Testing build the tree's puppeteer-core pins (chrome.ts), as
-#                 PUPPETEER_EXECUTABLE_PATH for the later steps: the browser tests run against the
-#                 Chrome the tree targets. The runner's own google-chrome launches with the tree's
-#                 --enable-features=WebMCPTesting,DevToolsWebMCPSupport and still gives pages no
-#                 WebMCP (9 browser-webmcp tests failed on it in runs 45231893264 and 45245119907).
+#                 PUPPETEER_EXECUTABLE_PATH for the later steps. ts-small keeps this pinned build,
+#                 so ts.sh webmcp-probe compares it with the runner's own google-chrome. The 9
+#                 browser-webmcp.test.ts tests passed on the runner's Google Chrome 158.0.8127.88
+#                 (run 48071725100).
 set -euo pipefail
 case "${1:-install}" in
 install)
