@@ -24,7 +24,7 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { isRecord, isStringList, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { isRecord, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const tempRoots: string[] = [];
 
@@ -85,7 +85,7 @@ function esmFileUnderTest(fixtureId: string, version = "v1"): string {
 function evaluations(fixtureId: string): string[] {
 	const log: unknown = Reflect.get(globalThis, Symbol.for(EVALUATION_LOG));
 	const entries = isRecord(log) ? log[fixtureId] : undefined;
-	return isStringList(entries) ? [...entries] : [];
+	return Array.isArray(entries) && entries.every(item => typeof item === "string") ? [...entries] : [];
 }
 
 /** Run `load`; return its result and the evaluations of `fixtureId` that the log gained meanwhile. */
