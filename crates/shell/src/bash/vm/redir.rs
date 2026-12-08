@@ -122,7 +122,17 @@ pub fn apply(
 		};
 		let before = io(vp).saved.len();
 		if zsh {
-			zsh_install(k, vp, cx, r, &target, line, multios)?;
+			match zsh_install(k, vp, cx, r, &target, line, multios) {
+				// The open may need the reader of `$!` to open the other end.
+				// Keep the job's virtual pid before parking on that rendezvous.
+				Err(Halt::Flow(Flow::Block(key @ WaitKey::Fs { op: FsOp::Open, .. })))
+					if !k.bangs.is_empty() =>
+				{
+					k.settle_bang(vp.vpid, None);
+					return Err(Halt::Flow(Flow::Block(key)));
+				},
+				res => res?,
+			}
 		} else if k
 			.deferrals
 			.iter()
@@ -261,20 +271,48 @@ const fn default_fd(op: RedirKind) -> i32 {
 	}
 }
 
-/// Source text of word `w` (for `ambiguous redirect`).
+/// The text bash stores for word `w`, which `ambiguous redirect` names:
+/// command substitutions re-printed by the parser, `$'…'` decoded in
+/// single quotes and `$"…"` as `"…"`. Reparse only on this error path;
+/// zsh words and words absent from the syntax keep their source text.
 fn word_text(unit: &Unit, w: u32) -> BString {
 	let node = unit.words[w as usize].node;
-	unit
-		.nodes
-		.get(node as usize)
-		.map_or_else(BString::default, |n| {
-			BString::from(
-				unit
-					.source
-					.get(n.lo as usize..n.hi as usize)
-					.unwrap_or_default(),
-			)
-		})
+	let Some(info) = unit.nodes.get(node as usize) else {
+		return BString::default();
+	};
+	let source = || {
+		BString::from(
+			unit
+				.source
+				.get(info.lo as usize..info.hi as usize)
+				.unwrap_or_default(),
+		)
+	};
+	if unit.mode.dialect() != Dialect::Bash {
+		return source();
+	}
+	let syntax = match unit.trace_syntax.get() {
+		Some(s) => Arc::clone(s),
+		None => match crate::bash::trace::syntax::UnitSyntax::restore(unit) {
+			Some(s) => Arc::new(s),
+			None => return source(),
+		},
+	};
+	let tree = &syntax.tree.tree;
+	// Deferred function bodies keep a source offset; re-parsed units do not.
+	let at = tree.nodes.iter().position(|n| {
+		n.kind == crate::bash::syntax::tree::K::Word
+			&& n.id == node
+			&& ((n.lo, n.hi) == (info.lo, info.hi)
+				|| (n.lo.checked_sub(syntax.offset), n.hi.checked_sub(syntax.offset))
+					== (Some(info.lo), Some(info.hi)))
+	});
+	let Some(at) = at else {
+		return source();
+	};
+	let mut out = Vec::new();
+	crate::bash::syntax::word_text(crate::bash::syntax::Word::at(tree, at as u32), &mut out);
+	BString::from(out)
 }
 
 /// The expanded target (a path, an fd number, or document bytes).

@@ -144,3 +144,58 @@ rust_test(
     proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
 )
+
+rust_test(
+    name = "background_job_bang_test",
+    srcs = ["tests/background_job_bang.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/background_job_bang.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "break_in_a_pipeline_element_test",
+    srcs = ["tests/break_in_a_pipeline_element.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/break_in_a_pipeline_element.rs",
+    data = [":obash"] + glob(["tests/fixtures/break_in_a_pipeline_element/**"]),
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "debug_trap_runs_in_the_shell_test",
+    srcs = ["tests/debug_trap_runs_in_the_shell.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/debug_trap_runs_in_the_shell.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "file_substitution_test",
+    srcs = ["tests/file_substitution.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/file_substitution.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "job_states_after_exits_test",
+    srcs = ["tests/job_states_after_exits.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/job_states_after_exits.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
