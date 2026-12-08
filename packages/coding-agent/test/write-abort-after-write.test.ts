@@ -272,29 +272,27 @@ describe("the write tool and an abort around a conflict:// write", () => {
 		const filePath = path.join(tmpDir, "foo.ts");
 		await Bun.write(filePath, TWO_WAY);
 		const controller = new AbortController();
-		const session = createSession({
-			getPlanModeState: () => {
-				controller.abort();
-				return undefined;
-			},
-		});
+		const session = createSession();
 		const { read, write } = await conflictTools(session);
 		await read.execute("read-foo", { path: "foo.ts" });
 		const handler = watchHandlerRuns();
-		const progressed = Promise.withResolvers<void>();
+		// Tool construction also checks plan mode; arm the abort only for this write's guard.
+		const planChecked = mock(() => {
+			controller.abort();
+			return undefined;
+		});
+		session.getPlanModeState = planChecked;
+		expect(controller.signal.aborted).toBe(false);
 
 		const settled = await settle(
-			write.execute(
-				"aborted-conflict-plan",
-				{ path: "conflict://1", content: "newApi(x);\n" },
-				controller.signal,
-				() => progressed.resolve(),
-			),
+			write.execute("aborted-conflict-plan", { path: "conflict://1", content: "newApi(x);\n" }, controller.signal),
 		);
-		// The progress update comes right before the handler would be called, in the same turn.
-		await progressed.promise;
+		// Drain the body past its awaited guard before checking that no handler started.
+		await drain();
 		await handler.settled();
 
+		expect(planChecked).toHaveBeenCalledTimes(1);
+		expect(controller.signal.aborted).toBe(true);
 		expect(handler.runs()).toBe(0);
 		expect(settled).toBeInstanceOf(Error);
 		expect(await Bun.file(filePath).text()).toBe(TWO_WAY);
