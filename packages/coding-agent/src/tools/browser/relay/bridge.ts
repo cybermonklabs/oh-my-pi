@@ -820,8 +820,8 @@ export class RelayBridge {
 			seen.add(snap.tabId);
 			this.#onTabUpsert(snap, instanceId, { silent: true });
 		}
-		// The tabs the list omits are closed: they keep their sessions until the events sent before the hello reach
-		// them, and their own detach is the close's, nothing to adopt again.
+		// Keep omitted tabs' sessions until the events sent before the hello reach them. Omission retires current state,
+		// but only an explicit tabRemoved frame prevents a later live report from restoring the tab.
 		const omitted: string[] = [];
 		for (const [key, tab] of this.#tabs) {
 			if (tab.instanceId !== instanceId || seen.has(tab.tabId)) continue;
@@ -841,7 +841,7 @@ export class RelayBridge {
 		}
 		// Then the events sent before the hello, while every session and child they were sent to is still there.
 		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot);
-		// Only then retire what the hello shows gone, from the tabs as the replay left them.
+		// Only then retire state absent from the hello, from the tabs as the replay left them.
 		for (const { tab, wasAttached } of listed) {
 			// The replay may have removed the tab.
 			if (this.#tabs.get(tab.tabKey) !== tab) continue;
@@ -876,12 +876,7 @@ export class RelayBridge {
 				});
 			}
 		}
-		for (const key of omitted) {
-			const tab = this.#tabs.get(key);
-			if (!tab) continue;
-			inst.removedTabIds.add(tab.tabId);
-			this.#onTabRemoved(key);
-		}
+		for (const key of omitted) this.#onTabRemoved(key);
 		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
 		// the id now names another page.
 		for (const [key, url] of this.#closeOnHello) {
