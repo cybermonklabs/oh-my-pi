@@ -1866,11 +1866,13 @@ export async function findSessionFiles(
  * Get recent sessions for display in the welcome screen.
  *
  * Lists files by mtime and reads them newest first only until `limit` non-empty sessions are listed. A file whose
- * name's session id has a title in history.db costs one read of its first {@link SESSION_LIST_PREFIX_BYTES} stored
- * bytes ({@link adoptedListHeader}): it is listed only when its load adopts a header, and under that header's
- * title, so an indexed title never lists a rejected file or overrides the current one. A file without an index row,
- * or whose adopted header has no title, takes the listing scan (cached for unchanged files) for its first prompt
- * and the empty-session filter; that scan backfills the current title into history.db.
+ * name's session id has a title in history.db reads its first {@link SESSION_LIST_PREFIX_BYTES} bytes for header
+ * adoption ({@link adoptedListHeader}); on file storage those are display bytes, not necessarily the stored bytes.
+ * An ordinary eligible header needs only that one 4 KiB read; a header that does not end within it, or a streamed
+ * blank first line, can need further reads. The file is listed only when its load adopts a header, and under that
+ * header's title, so an indexed title never lists a rejected file or overrides the current one. A file without an
+ * index row, or whose adopted header has no title, takes the listing scan (cached for unchanged files) for its first
+ * prompt and the empty-session filter; that scan backfills the current title into history.db.
  */
 export async function getRecentSessions(
 	sessionDir: string,
