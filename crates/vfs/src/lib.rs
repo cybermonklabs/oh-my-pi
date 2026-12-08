@@ -64,7 +64,7 @@ pub use error::{
 	not_a_directory, permission_denied, read_only_filesystem, unsupported,
 };
 #[cfg(unix)]
-pub use fifo::FifoOpen;
+pub use fifo::{FifoOpen, TruncateRegular};
 #[cfg(windows)]
 pub use file::wait_pipe_readable;
 pub use file::{File, FileHandle, POLL_SLICE};
