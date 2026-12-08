@@ -775,13 +775,13 @@ The corresponding `get_state` result reports the same computed state:
 
 `set_ask_dialog` opts the host in to the `ask` extension UI request for extension `ui.askDialog` calls (see [Extension UI Sub-Protocol](#extension-ui-sub-protocol)). It is off by default; until enabled, those calls use `select` and `editor`. This setting does not affect the `ask` tool, which always sends a whole `form`. Builds without the command answer with a failed `response`, so hosts should keep handling extension dialogs through `select` and `editor` when enabling fails.
 
-The `ask` tool reads the setting when it asks, so a `set_ask_dialog` applies to
-every ask that starts after it, including one in a turn already running. The
-frame is ordered with every other command rather than answered out of band, so
-a command queued ahead of it — one still waiting for startup included — delays
-when it takes effect. Send it before the prompt it applies to: a frame still
-queued when that turn reaches its ask leaves that ask with the `select`
-fallback.
+The RPC UI context checks the setting when extension `ui.askDialog` is
+accessed, so a handled `set_ask_dialog` can affect dialogs in a turn already
+running. The frame uses the ordinary serialized command queue rather than
+being answered out of band, so a command queued ahead of it — one still
+waiting for startup included — delays when it takes effect. Send it before
+the prompt whose extensions need it: while enabling is still queued,
+extensions without `ui.askDialog` continue to use `select` and `editor`.
 
 ```json
 { "id": "req_ask", "type": "set_ask_dialog", "enabled": true }
