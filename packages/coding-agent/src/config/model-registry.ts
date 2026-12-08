@@ -3500,17 +3500,23 @@ export class ModelRegistry {
 			builtInDiscovery,
 		);
 		if (touchedProviders.size === 0) return undefined;
+		const loading = logger.time("modelRegistry:loadCachedStandardModels", () =>
+			runSlicedWork(this.#loadCachedStandardModelsWork(touchedProviders)),
+		);
+		if (loading) {
+			return loading.then(() =>
+				runSlicedWork(this.#runtimeDiscoveryMergeWork(discovered, touchedProviders, references)),
+			);
+		}
 		return runSlicedWork(this.#runtimeDiscoveryMergeWork(discovered, touchedProviders, references));
 	}
 
-	/** The work of {@link #prepareRuntimeDiscoveryLanding}; it may pause at every `yield`. */
+	/** The merge work after cache loading; it may pause at every `yield`. */
 	*#runtimeDiscoveryMergeWork(
 		discovered: readonly Model<Api>[],
 		touchedProviders: ReadonlySet<string>,
 		references: PreparedDiscoveryReferences,
 	): Generator<void, void, undefined> {
-		yield* this.#loadCachedStandardModelsWork(touchedProviders);
-		yield;
 		const now = Date.now();
 		for (const provider of getBundledProviders()) {
 			if (!touchedProviders.has(provider)) continue;
