@@ -1288,19 +1288,24 @@ mod tests {
 				let (release, gate) = flume::bounded::<()>(1);
 				let (observed_tx, observed) = flume::bounded(1);
 				let handle = napi::tokio::spawn(async move {
-					let mut received = String::new();
-					let mut first = true;
+					let received = Arc::new(parking_lot::Mutex::new(String::new()));
+					let forwarded = Arc::clone(&received);
+					let mut first = Some((entered_tx, gate));
 					let complete =
-						pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, async |payload: String| {
-							if first {
-								first = false;
-								entered_tx.try_send(()).expect("signal first forward");
-								gate.recv_async().await.expect("release first forward");
+						pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, move |payload: String| {
+							let first = first.take();
+							let forwarded = Arc::clone(&forwarded);
+							async move {
+								if let Some((entered_tx, gate)) = first {
+									entered_tx.try_send(()).expect("signal first forward");
+									gate.recv_async().await.expect("release first forward");
+								}
+								forwarded.lock().push_str(&payload);
+								true
 							}
-							received.push_str(&payload);
-							true
 						})
 						.await;
+					let received = std::mem::take(&mut *received.lock());
 					observed_tx
 						.try_send((complete, received))
 						.expect("record pump completion");
