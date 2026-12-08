@@ -1368,7 +1368,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					agentId: spawn.agentId,
 					run: spawn.run,
 					progress: spawn.progress,
-					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
 				});
@@ -1566,6 +1565,25 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		this.#unwatchRemovedAgents = undefined;
 	}
 
+	/** The same observed eligibility drives the envelope and the background follow-up hint. */
+	async #buildFollowUpContext(agentId: string, isolated: boolean, result?: SingleResult) {
+		// Isolated results never advertise continuation. A stale sessionFile
+		// alone cannot promise a transcript or a continuation that can replay it.
+		const transcriptAvailable = await hasResolvableTranscript(agentId);
+		const ref = AgentRegistry.global().get(agentId);
+		return {
+			agentId,
+			aborted: result?.aborted === true,
+			isolated,
+			ircEnabled: this.session.enableIrc !== false && isSessionIrcEnabled(this.session),
+			resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
+			transcriptAvailable,
+			budgetCrossed: result?.budgetCrossed === true,
+			budgetRequests: result?.requests,
+			budgetLimit: result?.softRequestBudget,
+		};
+	}
+
 	/**
 	 * Register one background job that runs a single spawn to completion and
 	 * delivers its yield text. The job body mirrors the sync path; `buildDetails`
@@ -1580,40 +1598,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
 		progress: AgentProgress;
-		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 	}): string {
-		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
+		const { manager, toolCallId, spawnParams, agentId, run, progress, buildDetails, onUpdate } = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
-		const buildFollowUpHint = async (
-			aborted: boolean,
-			budget?: { requests: number; limit: number },
-		): Promise<string> => {
-			// Isolated runs are parked without a reviver once the run ends
-			// (`finalizeSubagentLifecycle`), so "message it" would point the
-			// caller at a follow-up path that no longer exists. The template says
-			// nothing about the worktree itself: the runner keeps it when captured
-			// changes could not be written, and names that path in the result.
-			const isolated = spawnParams.isolated === true;
-			// A failed or killed run may never have written the transcript a revival
-			// reads, so a resumable-looking ref alone does not make it messageable.
-			const transcriptAvailable = await hasResolvableTranscript(agentId);
-			const ref = AgentRegistry.global().get(agentId);
-			return `\n\n${prompt.render(taskFollowUpTemplate, {
-				agentId,
-				aborted,
-				isolated,
-				ircEnabled,
-				resumable: !isolated && transcriptAvailable && (Boolean(ref?.session) || isResumable(ref)),
-				transcriptAvailable,
-				budgetCrossed: budget !== undefined,
-				budgetRequests: budget?.requests,
-				budgetLimit: budget?.limit,
-			})}`;
-		};
 		const jobId = manager.register(
 			"task",
 			agentId,
@@ -1746,12 +1737,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						? `Background task ${agentId} failed.`
 						: `Background task ${agentId} complete.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
-					const deliveryText = `${finalText}${await buildFollowUpHint(
-						singleResult?.aborted === true,
-						singleResult?.budgetCrossed
-							? { requests: singleResult.requests, limit: singleResult.softRequestBudget ?? 0 }
-							: undefined,
-					)}`;
+					const deliveryText = result.isError
+						? `${finalText}\n\n${prompt.render(
+								taskFollowUpTemplate,
+								await this.#buildFollowUpContext(agentId, spawnParams.isolated === true, singleResult),
+							)}`
+						: finalText;
 					const structured = singleResult?.structuredOutput;
 					if (resultFailed) {
 						// Mark the job itself failed; the failed agent stays interrogable.
@@ -1767,7 +1758,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					const statusText = `Background task ${agentId} failed.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
 					const message = error instanceof Error ? error.message : String(error);
-					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false) : "";
+					const hint = AgentRegistry.global().get(agentId)
+						? `\n\n${prompt.render(
+								taskFollowUpTemplate,
+								await this.#buildFollowUpContext(agentId, spawnParams.isolated === true),
+							)}`
+						: "";
 					throw new TaskJobError(`${message}${hint}`);
 				}
 			},
@@ -2015,11 +2011,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					});
 				},
 			});
-			return this.#buildResultPayload(
+			return await this.#buildResultPayload(
 				execution.result,
 				execution.policy.discovery.projectAgentsDir,
 				Date.now() - startTime,
 				execution.mergeSummary,
+				detached,
 			);
 		} catch (error) {
 			const message = error instanceof StructuredSubagentError ? error.message : String(error);
@@ -2050,15 +2047,25 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	}
 
 	/** Build the tool result (summary text + details) for a settled run. */
-	#buildResultPayload(
+	async #buildResultPayload(
 		result: SingleResult,
 		projectAgentsDir: string | null,
 		totalDurationMs: number,
 		mergeSummary: string,
-	): AgentToolResult<TaskToolDetails> {
-		const summary = formatTaskResultSummary(result, { totalDurationMs, mergeSummary });
+		detached: boolean,
+	): Promise<AgentToolResult<TaskToolDetails>> {
+		const followUp =
+			detached || result.aborted || result.budgetCrossed
+				? await this.#buildFollowUpContext(result.id, result.isolated === true, result)
+				: undefined;
+		const summary = formatTaskResultSummary(result, {
+			totalDurationMs,
+			mergeSummary,
+			resumeAvailable: followUp !== undefined && followUp.ircEnabled && followUp.resumable,
+		});
+		const text = followUp && detached ? `${summary}\n\n${prompt.render(taskFollowUpTemplate, followUp)}` : summary;
 		return {
-			content: [{ type: "text", text: summary }],
+			content: [{ type: "text", text }],
 			details: {
 				projectAgentsDir,
 				results: [result],

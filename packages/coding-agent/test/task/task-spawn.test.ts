@@ -269,7 +269,48 @@ describe("task spawn routing", () => {
 	});
 
 	it.each([
-		["tells the parent an isolated agent cannot be messaged instead of calling it idle", {}, false],
+		["enabled messaging and a live transcript", true, false],
+		["disabled reader messaging", false, false],
+		["a stale parked transcript", true, true],
+	] as const)("reports a budget intervention with %s", async (_label, ircEnabled, missingTranscript) => {
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const id = options.id!;
+			registerAgent(
+				id,
+				{ isStreaming: false },
+				missingTranscript
+					? { status: "parked", session: null, sessionFile: `${options.artifactsDir}/missing-transcript.jsonl` }
+					: { status: "idle" },
+			);
+			return makeResult(id, { budgetCrossed: true, softRequestBudget: 4, requests: 5 });
+		});
+		const { settle } = await setup(
+			{ "task.maxRecursionDepth": 2, "task.peerMessaging": ircEnabled },
+			{ taskDepth: 1 },
+		);
+		const job = await settle("BudgetScout");
+		const delivered = job.resultText ?? "";
+		const [summary, hint = ""] = delivered.split("</task-result>");
+		const command = "write agent://BudgetScout";
+
+		expect(job.status).toBe("completed");
+		expect(summary).toContain('<budget-notice requests="5" budget="4">');
+		if (ircEnabled && !missingTranscript) {
+			expect(summary).toContain(command);
+			expect(hint).toContain(command);
+		} else {
+			expect(delivered).not.toContain(command);
+		}
+		if (missingTranscript) expect(delivered).not.toContain("history://BudgetScout");
+		else expect(hint).toContain("5/4 requests");
+	});
+
+	it.each([
+		[
+			"tells the parent an isolated agent cannot be messaged instead of calling it idle",
+			{ budgetCrossed: true, softRequestBudget: 4, requests: 5 },
+			false,
+		],
 		// The runner keeps the workspace when captured changes could not be written; the hint must
 		// not contradict that recovery path, and a run needing manual recovery is not "completed".
 		[
@@ -295,6 +336,7 @@ describe("task spawn routing", () => {
 		expect(delivered).toContain("history://Sandboxed");
 		for (const stale of ["is now idle", "message it via", "removed"]) expect(delivered).not.toContain(stale);
 		expect(job.status).toBe(retained ? "failed" : "completed");
+		if (!retained) expect(delivered).toContain('<budget-notice requests="5" budget="4">');
 		if (retained) expect(delivered).toContain("Isolation workspace retained at /wt/sandboxed/m");
 	});
 

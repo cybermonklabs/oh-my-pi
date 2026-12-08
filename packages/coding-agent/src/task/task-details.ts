@@ -341,13 +341,13 @@ export interface SingleResult {
 	aborted?: boolean;
 	abortReason?: string;
 	/**
-	 * True when this run crossed its soft request budget — a wrap-up notice
-	 * was delivered, a budget stop was requested, or the run was force-stopped
-	 * — regardless of the run's final status. A "completed" result with this
-	 * set means the child cooperated and yielded before the hard stop.
+	 * True when the soft request budget intervened: a wrap-up steer was
+	 * attempted or a budget stop was requested, regardless of final status.
+	 * With notices disabled, crossing the soft threshold alone does not set it.
+	 * A completed result may follow either a cooperative or a forced final yield.
 	 */
 	budgetCrossed?: boolean;
-	/** The soft request budget in effect for this run. Present only when {@link budgetCrossed} is true. */
+	/** The run's soft budget. Producers set a value exactly when {@link budgetCrossed} is true; otherwise both are undefined. */
 	softRequestBudget?: number;
 	/** Aggregated usage from the subprocess, accumulated incrementally from message_end events. */
 	usage?: Usage;

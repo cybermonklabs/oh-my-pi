@@ -51,7 +51,12 @@ function previewHead(output: string): string {
 /** Render the `<task-result>` envelope for a settled run. */
 export function formatTaskResultSummary(
 	result: SingleResult,
-	options: { totalDurationMs: number; mergeSummary?: string },
+	options: {
+		totalDurationMs: number;
+		mergeSummary?: string;
+		/** Caller-verified messaging and transcript eligibility; unknown never enables a budget continuation offer. */
+		resumeAvailable?: boolean;
+	},
 ): string {
 	const status = result.aborted
 		? "cancelled"
@@ -67,15 +72,13 @@ export function formatTaskResultSummary(
 	// <abort-reason>; an empty output already previews the error itself.
 	const error = result.exitCode !== 0 && !result.aborted && result.output.trim().length > 0 ? result.error : undefined;
 	const outputCharCount = result.outputMeta?.charCount ?? output.length;
-	// A stopped-but-adopted agent (soft-budget stop, or any other recoverable
-	// abort) stays messageable; tell the parent so it can resume via irc
-	// instead of redoing the work. The same "still live, not isolated" check
-	// also applies to a run that crossed budget but cooperated and completed
-	// normally — it is still the same resumable, kept-alive agent.
-	// Isolated runs are parked without a reviver (their worktree is gone), so
-	// they must not read as resumable.
-	const resumable = !result.isolated && isResumable(AgentRegistry.global().get(result.id));
 	const budgetCrossed = result.budgetCrossed === true;
+	// Keep legacy abort guidance when no caller context is available. A new
+	// budget continuation offer requires verified messaging and transcript access.
+	const resumable =
+		(result.aborted === true || budgetCrossed) &&
+		!result.isolated &&
+		(options.resumeAvailable ?? (result.aborted === true && isResumable(AgentRegistry.global().get(result.id))));
 	const render = (truncated: boolean): string =>
 		prompt.render(taskSummaryTemplate, {
 			agentName: result.agent,

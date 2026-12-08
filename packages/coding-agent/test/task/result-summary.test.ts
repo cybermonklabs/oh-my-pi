@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { formatTaskResultSummary, INLINE_OUTPUT_CHARS } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import { taskResult } from "../helpers/Ucodingagen10";
@@ -18,6 +19,9 @@ function previewBody(summary: string) {
 const timing = { totalDurationMs: 5 };
 
 describe("formatTaskResultSummary", () => {
+	beforeEach(() => AgentRegistry.resetGlobalForTests());
+	afterEach(() => AgentRegistry.resetGlobalForTests());
+
 	it("previews a pretty-printed structured yield past its opening brace", () => {
 		// A schema-bearing subagent's artifact is `JSON.stringify(data, null, 2)`:
 		// the first line is `{` and the second is one multi-KB string. Cutting the
@@ -119,10 +123,7 @@ describe("formatTaskResultSummary", () => {
 	});
 
 	it("names a budget crossing on a completed (non-aborted) result, without a resume offer when the agent isn't a live kept-alive ref", () => {
-		// A child that cooperates with the budget notice and yields normally
-		// before the force-stop settles as an ordinary "completed" result
-		// (aborted: false). Without this, the parent has no signal that budget
-		// was crossed at all (dispatch://INFRA-28).
+		// A child that cooperates settles as an ordinary completed result.
 		// `taskResult` counts one request; this run made two before it yielded.
 		const result = {
 			...settledResult("final report"),

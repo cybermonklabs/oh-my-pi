@@ -1559,8 +1559,8 @@ interface SubagentRunMonitor {
 	budgetStopRequested(): boolean;
 	/** Resolves when the budget-stop session abort has settled (immediately when no stop fired). */
 	waitForBudgetStop(): Promise<void>;
-	/** True once the wrap-up steering notice has been delivered to the child at the 1x budget crossing, regardless of what happens afterward. */
-	budgetNoticeDelivered(): boolean;
+	/** True once a budget wrap-up steer was attempted or a budget stop was requested. */
+	budgetIntervened(): boolean;
 	/** The soft assistant-request budget in effect for this run; 0 when the guard is disabled. */
 	readonly softRequestBudget: number;
 	/**
@@ -2873,7 +2873,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			budgetLimitExceeded ||
 			budgetStopRequested,
 		budgetStopRequested: () => budgetStopRequested,
-		budgetNoticeDelivered: () => budgetSteerSent,
+		budgetIntervened: () => budgetSteerSent || budgetStopRequested,
 		softRequestBudget,
 		waitForBudgetStop: () => budgetStopAbortPromise ?? Promise.resolve(),
 		yieldInvalidatedByAsync: () => yieldInvalidatedByAsync,
@@ -3741,12 +3741,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
 	}
 
-	// A run that crossed its soft request budget — the wrap-up notice was
-	// delivered, or the run was force-stopped into a forced final yield — may
-	// still finish as a normal "completed" result when the child cooperates.
-	// Surface that regardless of final status, so the parent isn't left
-	// thinking a budget-driven wrap-up was an ordinary completion.
-	const budgetCrossed = monitor.budgetNoticeDelivered() || monitor.budgetStopRequested();
+	// A budget intervention can still settle as a normal completion.
+	const budgetCrossed = monitor.budgetIntervened();
 
 	return {
 		index,
