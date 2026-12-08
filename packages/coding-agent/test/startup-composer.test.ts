@@ -613,9 +613,11 @@ describe("startup prepaint frame", () => {
 
 		applyStartupComposerPreferences({ ...config, quiet: true, composerShape: "box", theme: {} });
 		await term.waitFor(rows => !rows.some(row => row.includes("v9.9.9")));
+		expect(screen()).not.toContain("v9.9.9");
 
 		term.type("still editable");
 		await term.waitFor(rows => rows.some(row => row.includes("still editable")));
+		expect(screen()).toContain("still editable");
 	});
 
 	it("starts a fullscreen session on the alternate screen without erasing the shell's scrollback", async () => {
