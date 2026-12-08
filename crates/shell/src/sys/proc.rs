@@ -309,7 +309,10 @@ pub fn signal_each<'a>(
 			Ok(true) => {
 				sent += 1;
 				if p.state == ProcState::Stopped {
-					complete = complete.and(sys::signal_pinned(p, libc::SIGCONT).map(|_| ()));
+					let res = sys::signal_pinned(p, libc::SIGCONT).map(|_| ());
+					if complete.is_ok() {
+						complete = res;
+					}
 				}
 			},
 			Ok(false) => {},
