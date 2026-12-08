@@ -8,8 +8,8 @@
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 - Fixed embedded-shell `xargs` and `find -exec ... {} +` failing with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, whose gVisor can say `ENAMETOOLONG` instead; or, for `find`, exported shell variables its count leaves out): like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error (`xargs` status 1, with GNU's `can't call exec() due to argument size restrictions`; `find` status 1)
 - Fixed the embedded shell's `cmd > fifo &` with a reader of the FIFO under gVisor (GKE Sandbox) before google/gvisor@d6786915: the shell first tried a non-blocking open for writing, and gVisor counted that failed open (`ENXIO`, no reader yet) as a writer for a moment, so a reader opening the FIFO then returned with no writer and read end of file while the real writer waited for a reader for ever. A FIFO opened one way that exists when the open starts now goes to the helper thread at once, before any non-blocking open
-- Embedded-shell `env` preserves invalid filename bytes in failure diagnostics; `env` and `find` use C-locale quotes when any locale category cannot load.
-- Process-tree cleanup reports unreadable signalable processes and pinned-signal failures, while leftover cleanup still signals processes from partial scans.
+- Embedded-shell `env`, `timeout`, and `nohup` preserve invalid filename bytes in failure diagnostics; `env` and `find` use C-locale quotes when any locale category cannot load.
+- Process-tree cleanup reports unreadable signalable processes and pinned-signal failures. Hard family kills and leftover cleanup still signal readable processes from partial scans; hangup-spared family kills refuse incomplete scans.
 - FIFO opens report metadata errors instead of treating failed probes as regular files.
 
 ## [19.4.8] - 2026-12-07

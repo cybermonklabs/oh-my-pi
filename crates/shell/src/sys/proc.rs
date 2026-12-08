@@ -18,8 +18,9 @@ use crate::bash::{Platform, Signal};
 /// Makes this thread's reads of `/proc/<pid>/stat` fail with `errno`, for
 /// `pid` (`None`: every pid), until the guard is dropped: `/proc` absent, or
 /// one process's read refused, simulated.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
 	struct Restore;
 	impl Drop for Restore {
 		fn drop(&mut self) {
@@ -417,7 +418,7 @@ mod sys {
 		read(pid).ok()
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	thread_local! {
 		/// Reads of `/proc/<pid>/stat` on this thread fail with the paired
 		/// `errno`, for that pid (`None`: every pid): `/proc` absent, or one
@@ -429,7 +430,7 @@ mod sys {
 	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
 	/// parse.
 	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
-		#[cfg(test)]
+		#[cfg(any(test, feature = "test-support"))]
 		if let Some(errno) = FAIL_READS.with_borrow(|fails| {
 			fails
 				.iter()

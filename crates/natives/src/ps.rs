@@ -411,6 +411,12 @@ pub fn process_output_files(pid: i32) -> ProcessOutputFiles {
 /// member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
 /// members ignoring SIGHUP and everything descended (ppid chain) from them
 /// are left alone. Windows kills each pid's tree.
+///
+/// Without `spareHangupIgnoring`, an incomplete snapshot still signals
+/// every readable, identity-verified member, then throws a partial-walk error.
+/// A signal failure is reported instead of that partial-walk error. With
+/// `spareHangupIgnoring`, an incomplete snapshot throws before any signal,
+/// since an unread ancestor could protect a readable member.
 #[napi]
 pub fn kill_process_family(
 	pids: Vec<i32>,
@@ -496,7 +502,11 @@ mod scan {
 	}
 
 	pub fn kill_family(pids: &[i32], spare_hangup_ignoring: bool) -> io::Result<u32> {
-		let table = proc::list()?;
+		let (table, complete) = if spare_hangup_ignoring {
+			(proc::list()?, Ok(()))
+		} else {
+			proc::scan()
+		};
 		let roots: Vec<ProcInfo> = table
 			.iter()
 			.filter(|p| pids.contains(&p.pid))
@@ -507,8 +517,19 @@ mod scan {
 			let spared = hangup_spared(&members);
 			members.retain(|p| !spared.contains(&p.pid));
 		}
-		let (sent, complete) = proc::signal_each(&members, libc::SIGKILL);
-		complete?;
+		let (sent, signalled) = proc::signal_each(&members, libc::SIGKILL);
+		// A genuine signal failure must not look like a successful partial
+		// walk to consumers that tolerate one after their pinned root exits.
+		signalled?;
+		complete.map_err(|error| {
+			io::Error::new(
+				error.kind(),
+				format!(
+					"{error}: signalled {sent} processes of the family, but one the walk could not \
+					 read may not have been"
+				),
+			)
+		})?;
 		Ok(u32::try_from(sent).unwrap_or(u32::MAX))
 	}
 
@@ -820,6 +841,41 @@ mod tests {
 		assert!(process_info(Vec::new()).unwrap().is_empty());
 	}
 
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn family_kill_signals_readable_members_after_an_unrelated_scan_failure() {
+		let mut tagged = Tagged::new();
+		let root = tagged.shell(r#""$BIN" "$TEST" readable --exact --ignored & wait"#);
+		let unrelated = tagged.sleeper("unrelated", libc::SIG_DFL, Stdio::null());
+		let found = tagged.wait_for(&["readable", "unrelated"]);
+		let member = by_role(&found, "readable").unwrap().pid;
+		assert_eq!(by_role(&found, "readable").unwrap().ppid, root);
+		let failure = proc::fail_reads(vec![(Some(unrelated), libc::EACCES)]);
+		let error = kill_process_family(vec![root], None).unwrap_err();
+		drop(failure);
+		let message = error.to_string();
+		assert!(message.contains("Permission denied"), "{message}");
+		assert!(message.contains("signalled 2 processes of the family"), "{message}");
+		assert!(message.contains("but one the walk could not read may not have been"), "{message}");
+		assert!(gone(root) && gone(member), "the readable root and its child survived");
+		assert!(!gone_now(unrelated), "an unrelated process was killed");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn family_kill_does_not_signal_a_root_the_scan_cannot_read() {
+		let mut tagged = Tagged::new();
+		let root = tagged.sleeper("unreadable", libc::SIG_DFL, Stdio::null());
+		tagged.wait_for(&["unreadable"]);
+		let failure = proc::fail_reads(vec![(Some(root), libc::ENOENT)]);
+		let error = kill_process_family(vec![root], None).unwrap_err();
+		drop(failure);
+		let message = error.to_string();
+		assert!(message.contains("signalled 0 processes of the family"), "{message}");
+		assert!(message.contains("but one the walk could not read may not have been"), "{message}");
+		assert!(!gone_now(root), "an unreadable root was killed by bare pid");
+	}
+
 	#[test]
 	fn family_kill_spares_hangup_ignoring_members_and_their_descendants() {
 		// `child` restores SIGHUP's default: spared only as a descendant of
@@ -842,6 +898,20 @@ wait"#,
 		assert_eq!(spared_child.ppid, spared_parent.pid);
 		assert_eq!((spared_parent.ppid, plain.ppid), (root, root));
 		let (spared_child, spared_parent, plain) = (spared_child.pid, spared_parent.pid, plain.pid);
+		#[cfg(target_os = "linux")]
+		{
+			let failure = proc::fail_reads(vec![(Some(spared_parent), libc::EACCES)]);
+			let options = KillProcessFamilyOptions { spare_hangup_ignoring: Some(true) };
+			let error = kill_process_family(vec![root], Some(options)).unwrap_err();
+			drop(failure);
+			assert!(!error.to_string().contains("signalled"), "{error}");
+			assert!(
+				[root, plain, spared_parent, spared_child]
+					.into_iter()
+					.all(|pid| !gone_now(pid)),
+				"an incomplete scan could hide a hangup-ignoring ancestor; nothing may be killed"
+			);
+		}
 		let options = KillProcessFamilyOptions { spare_hangup_ignoring: Some(true) };
 		assert_eq!(
 			kill_process_family(vec![root], Some(options)).unwrap(),

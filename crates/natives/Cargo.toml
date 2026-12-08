@@ -83,6 +83,7 @@ zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 libm.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+omp-shell = { workspace = true, features = ["test-support"] }
 # Peer-to-peer connections stand in for applications in the AT-SPI tests.
 zbus = { version = "5.19", default-features = false, features = ["p2p"] }
 
