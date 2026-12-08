@@ -38,7 +38,7 @@ use tokio::{
 
 use crate::grep::{
 	MAX_LINE_BYTES, RecordFormat, SEARCH_HEAP_LIMIT, bound_terminator, check_run,
-	describe_search_error, exit_status, for_each_nonempty_match,
+	describe_search_error, exit_status, for_each_nonempty_match, line_text,
 };
 use crate::host::{AsyncUtility, Host, StdoutFile, StreamWriter, forward_slash_display};
 use crate::root_guard;
@@ -809,24 +809,6 @@ fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
 		.position(|b| !b.is_ascii_whitespace() || *b == b'\n' || *b == b'\r')
 		.unwrap_or(bytes.len());
 	&bytes[start..]
-}
-
-/// The part of a matched `line` that `-o`, `--count-matches`, `--column`,
-/// `--vimgrep` and `--replace` search: the line without the terminator
-/// `searcher` ended it with, as ripgrep's printer searches it, so that `$`
-/// matches at the end of a NUL-terminated record and an empty match is not
-/// found after the terminator. A multi-line search keeps the whole span,
-/// since a match in it may end with a line terminator.
-fn line_text<'a, M: Matcher>(searcher: &Searcher, matcher: &M, line: &'a [u8]) -> &'a [u8] {
-	let terminator = searcher.line_terminator();
-	if searcher.multi_line_with_matcher(matcher) || !terminator.is_suffix(line) {
-		return line;
-	}
-	let mut end = line.len() - 1;
-	if terminator.is_crlf() && end > 0 && line[end - 1] == b'\r' {
-		end -= 1;
-	}
-	&line[..end]
 }
 
 fn parse_path_separator(spec: Option<&str>) -> Result<Option<u8>, String> {
@@ -2745,9 +2727,8 @@ mod tests {
 	}
 
 	/// On newline-terminated lines, `--count-matches`, `--column`, `--vimgrep`
-	/// and `--replace` still find a match at the end of each line now that they
-	/// search the line without its newline. Expectations are ripgrep 15.2.0's
-	/// bytes.
+	/// and `--replace` find a match at the end of each line. Expectations are
+	/// the output of ripgrep 13.0.0, 14.1.1 and 15.2.0.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_match_at_the_end_of_a_line_is_counted_located_and_replaced() {
 		for (args, want) in [
@@ -2770,7 +2751,7 @@ mod tests {
 	/// `--replace` and `--vimgrep` search a line without its newline, so an
 	/// empty match is not also found after the newline. It was, so `--replace`
 	/// printed an extra line and `--vimgrep` a match past the end of each line.
-	/// Expectations are ripgrep 15.2.0's bytes.
+	/// Expectations are the output of ripgrep 13.0.0, 14.1.1 and 15.2.0.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn an_empty_match_is_not_found_after_the_line_terminator() {
 		for (args, want) in [
