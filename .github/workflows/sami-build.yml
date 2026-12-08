@@ -35,7 +35,7 @@ jobs:
           # notes must not carry quotes, backquotes, dollars or backslashes.
           {
             echo "notes<<CARRY_NOTES_EOF"
-            tr -d '"`$\\' <"$RUNNER_TEMP/carry-notes.md"
+            tr -d '\\"`$' <"$RUNNER_TEMP/carry-notes.md"
             echo "CARRY_NOTES_EOF"
           } >>"$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/carry-notes.md" >>"$GITHUB_STEP_SUMMARY"
