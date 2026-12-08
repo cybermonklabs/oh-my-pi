@@ -1496,7 +1496,11 @@ describe("v18 host selection", () => {
 								`HS${n}: earlier start wins after successful publication`,
 							).toBe(ac.obj);
 							if (xc) expect(ac.obj).not.toBe(xc.obj);
-							expect(rank(String(a.key))).toBeLessThan(Number(rank(String(x.key))));
+							const rankOfA = rank(String(a.key));
+							const rankOfX = rank(String(x.key));
+							expect(String(rankOfA), `HS${n}: A's start rank`).toMatch(/^\d+$/);
+							expect(String(rankOfX), `HS${n}: X's start rank`).toMatch(/^\d+$/);
+							expect(Number(rankOfA), `HS${n}: A started first`).toBeLessThan(Number(rankOfX));
 							expect(events(id, "C").filter(e => rank(e.key) === rank(String(a.key)))).toHaveLength(1);
 						}
 					}
@@ -1964,8 +1968,8 @@ describe("v18 native parity", () => {
 				const id = `NP3.cycle.${mode}.${native}`;
 				const root = await writePackage({
 					"package.json": pkg(id),
-					"a.cjs": `${event(id, "A", "cjs", "v1", "start")}exports.name="a";exports.loading=module.loaded;const b=require("./b.cjs");exports.partial=b.partial;exports.loadedDuring=b.loadedDuring;${event(id, "A", "cjs")}`,
-					"b.cjs": `${event(id, "B", "cjs", "v1", "start")}const a=require("./a.cjs");module.exports={partial:a.name,loadedDuring:a.loading};${event(id, "B", "cjs")}`,
+					"a.cjs": `${event(id, "A", "cjs", "v1", "start")}exports.name="a";exports.loading=module.loaded;const b=require("./b.cjs");exports.partial=b.partial;exports.bLoaded=b.ownLoaded;exports.loadedDuring=b.loadedDuring;${event(id, "A", "cjs")}`,
+					"b.cjs": `${event(id, "B", "cjs", "v1", "start")}const own=module.loaded;const a=require("./a.cjs");module.exports={partial:a.name,loadedDuring:a.loading,ownLoaded:own};${event(id, "B", "cjs")}`,
 					"e.ts":
 						'import a from "./a.cjs";export {a};export * from "./a.cjs";export const read=()=>require("./a.cjs");',
 					"e.cjs": 'const a=require("./a.cjs");module.exports={a,read:()=>require("./a.cjs")};',
@@ -1985,7 +1989,7 @@ describe("v18 native parity", () => {
 					expect(events(id, file)).toHaveLength(1);
 				}
 				return {
-					loaded: { a: first.loading, b: first.loadedDuring },
+					loaded: { a: first.loading, b: first.bLoaded },
 					observables: {
 						names: Object.keys(mod).sort(),
 						exportNames: Object.keys(first).sort(),
