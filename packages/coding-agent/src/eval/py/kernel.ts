@@ -31,6 +31,7 @@ import {
 	enumeratePythonRuntimes,
 	envPassthroughKey,
 	type PythonRuntime,
+	rebasePythonRuntime,
 	resolveExplicitPythonRuntime,
 	resolvePythonRuntime,
 	settingsPythonEnv,
@@ -93,7 +94,7 @@ export interface PythonKernelAvailability {
 	ok: boolean;
 	pythonPath?: string;
 	reason?: string;
-	/** The probed-working runtime, when one was found. */
+	/** The probed-working runtime; start rebuilds its probe-time environment from the current shell config. */
 	runtime?: PythonRuntime;
 	/** Cancellation or an exhausted probe budget does not establish runtime unavailability. */
 	transient?: boolean;
@@ -108,8 +109,8 @@ export interface PythonPreludeSource {
 // Retain definitive results for synchronous capability advertisement. Execution
 // reuses only successes: failed probes are retried on an explicit invocation, so
 // installing Python mid-session remains discoverable without restarting.
-// Cache keys include the current filtered environment, so a shell-config refresh
-// causes a fresh probe before starting a kernel with different values.
+// Cache keys include the filtered environment. A start also rebuilds the selected
+// runtime's environment after probing, so refreshes during the probe take effect.
 const availabilityCache = new Map<string, PythonKernelAvailability>();
 
 function availabilityKey(cwd: string, interpreter: string | undefined, settings: Settings): string {
@@ -405,13 +406,13 @@ export class PythonKernel extends BaseKernel {
 			throw new Error(availability.reason ?? "Python kernel unavailable");
 		}
 
-		let runtime = availability.runtime;
-		if (!runtime) {
-			const baseEnv = settingsPythonEnv(settings);
-			runtime = options.interpreter
+		// A shell-config refresh can happen while availability is pending.
+		const baseEnv = settingsPythonEnv(settings);
+		const runtime = availability.runtime
+			? rebasePythonRuntime(availability.runtime, baseEnv)
+			: options.interpreter
 				? resolveExplicitPythonRuntime(options.interpreter, options.cwd, baseEnv)
 				: resolvePythonRuntime(options.cwd, baseEnv);
-		}
 		const spawnEnv: Record<string, string> = {};
 		for (const [key, value] of Object.entries(runtime.env)) {
 			if (typeof value === "string") spawnEnv[key] = value;

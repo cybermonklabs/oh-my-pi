@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as probe from "@oh-my-pi/pi-coding-agent/eval/probe";
 import { executePythonWithKernel } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -78,6 +79,20 @@ describe.skipIf(!PYTHON)("Python kernel environment from the shell config", () =
 		// A session switch: the extension exports the new id and the runner refreshes the shell config.
 		process.env.DISPATCH_SESSION_ID = "ses_second";
 		refreshShellConfigCache();
+
+		expect((await readKernelEnv()).DISPATCH_SESSION_ID).toBe("ses_second");
+	}, 30_000);
+
+	it("uses refreshed session values when the shell config changes during availability probing", async () => {
+		const probeCandidates = probe.probeCandidates;
+		vi.spyOn(probe, "probeCandidates").mockImplementationOnce(async (candidates, options) => {
+			const result = await probeCandidates(candidates, options);
+			expect(candidates[0].env.DISPATCH_SESSION_ID).toBe("ses_first");
+			// Refresh before the awaited probe returns, after it captured the old environment.
+			process.env.DISPATCH_SESSION_ID = "ses_second";
+			refreshShellConfigCache();
+			return result;
+		});
 
 		expect((await readKernelEnv()).DISPATCH_SESSION_ID).toBe("ses_second");
 	}, 30_000);

@@ -7,6 +7,7 @@ import {
 	enumeratePythonRuntimes,
 	envPassthroughKey,
 	filterEnv,
+	rebasePythonRuntime,
 	resolveExplicitPythonRuntime,
 	resolvePythonRuntime,
 	settingsPythonEnv,
@@ -67,6 +68,16 @@ describe("Python gateway environment filtering", () => {
 		expect(filtered.ENVOY_CONFIG_FILE).toBe("/run/envoy.json");
 		expect(filtered.OPENAI_API_KEY).toBeUndefined();
 		expect(filtered.UNRELATED_VALUE).toBeUndefined();
+	});
+});
+
+describe("eval.envPassthrough settings validation", () => {
+	it.each(["names", "prefixes"] as const)("rejects malformed %s before environment filtering", field => {
+		for (const value of [["KERNEL_SESSION_ID", 1], "KERNEL_SESSION_ID"]) {
+			expect(() => Settings.isolated({ [`eval.envPassthrough.${field}`]: value })).toThrow(
+				`Invalid eval.envPassthrough.${field}: expected a list of strings.`,
+			);
+		}
 	});
 });
 
@@ -175,6 +186,8 @@ describe("enumeratePythonRuntimes", () => {
 		shellConfig.mockReturnValue({ ...shell, env: { PATH: usrBin, KERNEL_SESSION_ID: "ses_new" } });
 		expect(envPassthroughKey(settings)).not.toBe(previousKey);
 		const [current] = enumeratePythonRuntimes(work, settingsPythonEnv(settings));
+		const rebased = rebasePythonRuntime(previous, settingsPythonEnv(settings));
+		expect(rebased).toEqual(current);
 
 		expect(previous.env.KERNEL_SESSION_ID).toBe("ses_old");
 		expect(current.pythonPath).toBe(managedPy);
