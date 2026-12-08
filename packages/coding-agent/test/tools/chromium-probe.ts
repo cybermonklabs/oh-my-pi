@@ -4,6 +4,15 @@ import * as path from "node:path";
 import { findFreeCdpPort, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { type ChildProcess, ptree } from "@oh-my-pi/pi-utils";
 import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import { browserDiagnosticLoad, createBrowserDiagnostic } from "@oh-my-pi/pi-coding-agent/tools/browser/diagnostic";
+
+const diagnostic = createBrowserDiagnostic(import.meta.url);
+let probeEpisode: string | null = null;
+
+/** Correlates a file's gate with the actual module/cache, without running or replacing the probe. */
+export function chromiumDiagnosticIdentity() {
+	return { stream: diagnostic.stream, probeEpisode, cached: probe !== undefined };
+}
 
 /**
  * Whether the Chromium puppeteer resolves can actually execute on this host.
@@ -12,9 +21,15 @@ import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browse
  * without starting Chrome, so Linux requires a live headless CDP endpoint.
  */
 async function chromiumCanLaunch(): Promise<boolean> {
+	const episode = diagnostic.episode("resolver");
+	diagnostic.record("resolver-start", episode, () => ({ probeEpisode, load: browserDiagnosticLoad() }));
 	try {
 		const executable = await ensureChromiumExecutable();
-		if (!executable) return false;
+		diagnostic.record("resolver-selected", episode, () => ({ probeEpisode, executable }));
+		if (!executable) {
+			diagnostic.record("resolver-terminal", episode, () => ({ value: false, reason: "no-executable" }));
+			return false;
+		}
 		// Only Linux runs the exec probe. Elsewhere the resolved candidate is a
 		// GUI application path, and running it is the hazard
 		// `isChromiumExecutable()` already refuses for the same reason (#8445): a
@@ -24,9 +39,16 @@ async function chromiumCanLaunch(): Promise<boolean> {
 		// PUPPETEER_EXECUTABLE_PATH — which `ensureChromiumExecutable()` hands
 		// back unvalidated — still skips the suites rather than failing them at
 		// launch.
-		if (process.platform !== "linux") return (await fs.stat(executable)).isFile();
-		return await chromiumCdpAvailable(executable);
-	} catch {
+		if (process.platform !== "linux") {
+			const value = (await fs.stat(executable)).isFile();
+			diagnostic.record("resolver-terminal", episode, () => ({ value, reason: "non-linux-stat" }));
+			return value;
+		}
+		const value = await chromiumCdpAvailable(executable);
+		diagnostic.record("resolver-terminal", episode, () => ({ value, reason: "cdp-propagated-result" }));
+		return value;
+	} catch (error) {
+		diagnostic.record("resolver-terminal", episode, () => ({ value: false, reason: "caught-error", error }));
 		return false;
 	}
 }
@@ -38,38 +60,107 @@ async function chromiumCanLaunch(): Promise<boolean> {
  * port answer `/json/version` with 200 and pass the probe falsely.
  */
 export async function chromiumCdpAvailable(executable: string, timeoutMs = 5000): Promise<boolean> {
-	const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-chromium-probe-"));
-	let child: ChildProcess | undefined;
+	const episode = diagnostic.episode("cdp");
+	let stage = "mkdtemp";
+	let provisional: boolean | undefined;
+	let rejected = false;
+	let propagatedError: unknown;
+	let spawnedAt: number | undefined;
+	let readinessEnteredAt: number | undefined;
+	diagnostic.record("probe-start", episode, () => ({ probeEpisode, executable, timeoutMs, load: browserDiagnosticLoad() }));
 	try {
-		const port = await findFreeCdpPort();
-		child = ptree.spawn(
-			[
-				executable,
-				"--headless=new",
-				"--no-sandbox",
-				"--no-first-run",
-				"--no-default-browser-check",
-				`--user-data-dir=${userDataDir}`,
-				`--remote-debugging-port=${port}`,
-				"about:blank",
-			],
-			{ stdin: "ignore", detached: true, subreaper: true },
-		);
-		const exitedEarly = new AbortController();
-		child.exited.then(
-			() => exitedEarly.abort(),
-			() => exitedEarly.abort(),
-		);
-		await waitForCdp(`http://127.0.0.1:${port}`, timeoutMs, exitedEarly.signal);
-		return true;
-	} catch {
-		return false;
-	} finally {
-		if (child) {
-			child.kill(undefined, -1);
-			await child.wait({ allowAbort: true, allowNonZero: true });
+		const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-chromium-probe-"));
+		let child: ChildProcess | undefined;
+		try {
+			stage = "port";
+			const port = await findFreeCdpPort();
+			stage = "spawn";
+			diagnostic.record("spawn-request", episode, () => ({ executable, port, userDataDir,
+				requestedCommand: [executable, "--headless=new", "--no-sandbox", "--no-first-run",
+					"--no-default-browser-check", `--user-data-dir=${userDataDir}`, `--remote-debugging-port=${port}`, "about:blank"],
+				stdin: "ignore", detached: true, subreaper: true }));
+			child = ptree.spawn(
+				[
+					executable,
+					"--headless=new",
+					"--no-sandbox",
+					"--no-first-run",
+					"--no-default-browser-check",
+					`--user-data-dir=${userDataDir}`,
+					`--remote-debugging-port=${port}`,
+					"about:blank",
+				],
+				{ stdin: "ignore", detached: true, subreaper: true },
+			);
+			// No diagnostic I/O until waitForCdp has settled: its deadline starts on entry.
+			spawnedAt = performance.now();
+			stage = "abort-setup";
+			const exitedEarly = new AbortController();
+			child.exited.then(
+				() => exitedEarly.abort(),
+				() => exitedEarly.abort(),
+			);
+			stage = "readiness";
+			readinessEnteredAt = performance.now();
+			await waitForCdp(`http://127.0.0.1:${port}`, timeoutMs, exitedEarly.signal);
+			const readinessSettledAt = performance.now();
+			provisional = true;
+			diagnostic.record("readiness-start", episode, () => ({ enteredAt: readinessEnteredAt, spawnedAt,
+				emittedAfterSettlement: true, timeoutMs, supervisorPid: child?.pid }));
+			diagnostic.record("readiness-terminal", episode, () => ({ value: true, spawnedAt, readinessEnteredAt,
+				settledAt: readinessSettledAt, supervisorPid: child?.pid, chromiumPid: null }));
+			return true;
+		} catch (error) {
+			const readinessSettledAt = performance.now();
+			provisional = false;
+			if (readinessEnteredAt !== undefined) diagnostic.record("readiness-start", episode, () => ({
+				enteredAt: readinessEnteredAt, spawnedAt, emittedAfterSettlement: true, timeoutMs, supervisorPid: child?.pid,
+			}));
+			diagnostic.record("readiness-or-preparation-terminal", episode, () => ({ stage, value: false, error,
+				spawnedAt, readinessEnteredAt, settledAt: readinessSettledAt, supervisorPid: child?.pid, chromiumPid: null }));
+			return false;
+		} finally {
+			if (child) {
+				diagnostic.record("pre-kill", episode, () => ({ supervisorPid: child.pid, chromiumPid: null,
+					exitCode: child.proc.exitCode, signalCode: child.proc.signalCode, killed: child.killed,
+					exitReason: child.exitReason, provisional }));
+				stage = "kill";
+				diagnostic.record("kill-start", episode);
+				try {
+					child.kill(undefined, -1);
+					diagnostic.record("kill-terminal", episode, () => ({ outcome: "returned" }));
+				} catch (error) {
+					diagnostic.record("kill-terminal", episode, () => ({ outcome: "threw", error }));
+					throw error;
+				}
+				stage = "wait";
+				diagnostic.record("wait-start", episode);
+				try {
+					const result = await child.wait({ allowAbort: true, allowNonZero: true });
+					diagnostic.record("wait-terminal", episode, () => ({ result, stderrCapture: "existing-last-32-KiB-tail",
+						exitCode: child.proc.exitCode, signalCode: child.proc.signalCode }));
+				} catch (error) {
+					diagnostic.record("wait-terminal", episode, () => ({ outcome: "rejected", error, removalReached: false }));
+					throw error;
+				}
+			}
+			stage = "rm";
+			diagnostic.record("removal-start", episode, () => ({ userDataDir, childPresent: child !== undefined }));
+			try {
+				await fs.rm(userDataDir, { recursive: true, force: true });
+				diagnostic.record("removal-terminal", episode, () => ({ outcome: "resolved" }));
+			} catch (error) {
+				diagnostic.record("removal-terminal", episode, () => ({ outcome: "rejected", error }));
+				throw error;
+			}
 		}
-		await fs.rm(userDataDir, { recursive: true, force: true });
+	} catch (error) {
+		rejected = true;
+		propagatedError = error;
+		throw error;
+	} finally {
+		diagnostic.record("probe-terminal", episode, () => ({ stage, provisional, rejected, propagatedError,
+			value: rejected ? null : provisional }));
 	}
 }
 
@@ -90,7 +181,16 @@ let probe: Promise<boolean> | undefined;
  * sequence. The probe runs once per process.
  */
 export function chromiumAvailable(): Promise<boolean> {
+	const episode = diagnostic.episode("availability");
+	const cached = probe !== undefined;
+	probeEpisode ??= diagnostic.episode("cache");
+	diagnostic.record("availability-start", episode, () => ({ ...chromiumDiagnosticIdentity(), cached,
+		load: browserDiagnosticLoad() }));
 	probe ??= chromiumCanLaunch();
+	void probe.then(
+		value => diagnostic.record("availability-terminal", episode, () => ({ probeEpisode, value, cached })),
+		error => diagnostic.record("availability-terminal", episode, () => ({ probeEpisode, rejected: true, error, cached })),
+	);
 	return probe;
 }
 
@@ -110,10 +210,17 @@ let visibleProbe: Promise<boolean> | undefined;
  * temporal-dead-zone reason.
  */
 export function visibleBrowserAvailable(): Promise<boolean> {
+	const episode = diagnostic.episode("visible-availability");
+	const cached = visibleProbe !== undefined;
+	diagnostic.record("visible-availability-start", episode, () => ({ cached, probeEpisode }));
 	visibleProbe ??= (async () => {
 		if (!(await chromiumAvailable())) return false;
 		if (process.platform !== "linux") return true;
 		return Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
 	})();
+	void visibleProbe.then(
+		value => diagnostic.record("visible-availability-terminal", episode, () => ({ value, cached, probeEpisode })),
+		error => diagnostic.record("visible-availability-terminal", episode, () => ({ rejected: true, error, cached, probeEpisode })),
+	);
 	return visibleProbe;
 }

@@ -8,7 +8,12 @@ import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-age
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import type { ObservationEntry } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
-import { chromiumAvailable } from "../tools/chromium-probe";
+import { browserDiagnosticLoad, createBrowserDiagnostic, registerBrowserDiagnosticMirror } from "@oh-my-pi/pi-coding-agent/tools/browser/diagnostic";
+import { chromiumAvailable, chromiumDiagnosticIdentity } from "../tools/chromium-probe";
+
+const disposeDiagnosticMirror = registerBrowserDiagnosticMirror(import.meta.url, chromiumDiagnosticIdentity);
+const diagnostic = createBrowserDiagnostic(import.meta.url);
+const gateEpisode = diagnostic.episode("gate");
 
 function field(value: unknown, name: string): unknown {
 	return value !== null && typeof value === "object" ? Reflect.get(value, name) : undefined;
@@ -107,7 +112,12 @@ const runJs = (session: ToolSession, code: string, sessionId = `browser-facade-$
 	executeJs(code, { cwd: process.cwd(), sessionId, session });
 
 afterAll(async () => {
-	await Promise.all([disposeAllVmContexts(), disposeAllKernelSessions()]);
+	try {
+		await Promise.all([disposeAllVmContexts(), disposeAllKernelSessions()]);
+	} finally {
+		diagnostic.record("file-terminal", gateEpisode);
+		disposeDiagnosticMirror();
+	}
 });
 
 describe("browser JavaScript facade", () => {
@@ -520,7 +530,15 @@ describe("browser facade in real Eval runtimes", () => {
 	});
 });
 
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+diagnostic.record("gate-start", gateEpisode, () => ({ probe: chromiumDiagnosticIdentity(), load: browserDiagnosticLoad() }));
+let CHROMIUM_AVAILABLE: boolean;
+try {
+	CHROMIUM_AVAILABLE = await chromiumAvailable();
+	diagnostic.record("gate-terminal", gateEpisode, () => ({ value: CHROMIUM_AVAILABLE, probe: chromiumDiagnosticIdentity() }));
+} catch (error) {
+	diagnostic.record("gate-terminal", gateEpisode, () => ({ rejected: true, error, probe: chromiumDiagnosticIdentity() }));
+	throw error;
+}
 
 describe("browser facade Chromium helper E2E", () => {
 	it.skipIf(!CHROMIUM_AVAILABLE)(

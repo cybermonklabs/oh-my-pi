@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { formatBytes, isRecord, postmortem, Snowflake, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
+import { browserDiagnosticId, createBrowserDiagnostic, DIAGNOSTIC_MESSAGE } from "./diagnostic";
 import type { HTMLElement } from "@oh-my-pi/pi-utils/dom";
 import type {
 	Browser,
@@ -1994,6 +1995,8 @@ const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
 
 export class WorkerCore {
+	readonly #diagnostic = createBrowserDiagnostic(import.meta.url);
+	readonly #diagnosticEpisode = this.#diagnostic.episode("worker");
 	#transport: Transport;
 	#browser?: Browser;
 	#page?: Page;
@@ -2098,6 +2101,7 @@ export class WorkerCore {
 	 */
 	readonly #onPageCrashed = (): void => {
 		if (this.#crashed) return;
+		this.#observe("worker-renderer-crashed");
 		this.#crashed = true;
 		if (!this.#started) {
 			const error = new RendererCrashedError("Browser tab's renderer crashed while the tab was starting");
@@ -2264,6 +2268,9 @@ export class WorkerCore {
 	}
 
 	async #init(payload: WorkerInitPayload): Promise<void> {
+		this.#observe("worker-start");
+		this.#observe("worker-init-start", () => ({ mode: payload.mode, browserWSEndpoint: payload.browserWSEndpoint,
+			browserPid: payload.browserPid, page: payload.mode === "attach" ? payload.page : null }));
 		try {
 			this.#mode = payload.mode;
 			this.#ownsPage = ownsPage(payload);
@@ -2278,9 +2285,11 @@ export class WorkerCore {
 			// Terminated while it connected: nothing will drop this connection later.
 			if (this.#stopped) {
 				void this.#browser.disconnect();
+				this.#observe("worker-init-terminal", () => ({ outcome: "stopped-after-connect" }));
 				return;
 			}
 
+			this.#observe("worker-connected");
 			// Realm setup is done: puppeteer loaded and browser connected. Sent before
 			// page acquisition so the supervisor's cold-start budget bounds only the
 			// realm setup; page creation runs under the ready wait.
@@ -2420,8 +2429,11 @@ export class WorkerCore {
 			this.#page.once("close", () => {
 				if (!this.#stopped) this.#transport.send({ type: "page-closed" });
 			});
+			this.#observe("worker-init-ready", () => ({ info }));
+			this.#observe("worker-init-terminal", () => ({ outcome: "ready-to-send" }));
 			this.#transport.send({ type: "ready", info });
 		} catch (error) {
+			this.#observe("worker-init-error", () => ({ error }));
 			// A page this attempt created would be orphaned (the supervisor retries
 			// with a fresh worker), so close it before reporting. An adopted target —
 			// a borrowed page, or an owned one a recycle retries — is never closed here.
@@ -2435,6 +2447,7 @@ export class WorkerCore {
 			if (payload.mode === "attach" && payload.page.kind === "create" && page && !page.isClosed()) {
 				await page.close().catch(() => undefined);
 			}
+			this.#observe("worker-init-terminal", () => ({ outcome: "init-failed-to-send", error }));
 			this.#transport.send({ type: "init-failed", error: errorPayload(error) });
 		}
 	}
@@ -4603,6 +4616,7 @@ export class WorkerCore {
 
 	async #close(keepPage: boolean): Promise<void> {
 		if (!this.#stop()) return;
+		this.#observe("worker-close-start", () => ({ keepPage }));
 		this.#clearElementCache();
 		const page = this.#page;
 		await this.#recording.close().catch(error => {
@@ -4623,6 +4637,7 @@ export class WorkerCore {
 		this.#emulation?.dispose();
 		if (this.#ownsPage && !keepPage && page && !page.isClosed()) await page.close().catch(() => undefined);
 		if (this.#browser?.connected) this.#browser.disconnect();
+		this.#observe("worker-terminal", () => ({ reason: "close", keepPage }));
 		this.#transport.send({ type: "closed" });
 		this.#transport.close();
 	}
@@ -4673,7 +4688,24 @@ export class WorkerCore {
 	}
 
 	#log(level: "debug" | "warn" | "error", msg: string, meta?: Record<string, unknown>): void {
-		this.#transport.send({ type: "log", level, msg, meta });
+		this.#transport.send({ type: "log", level, msg, meta: this.#diagnostic.context(
+			"typed-log", this.#diagnosticEpisode, () => this.#diagnosticState(), meta,
+		) });
+	}
+
+	#diagnosticState(): Record<string, unknown> {
+		return { worker: this.#diagnostic.stream, isolated: this.#isolated, browser: browserDiagnosticId(this.#browser),
+			connected: this.#browser?.connected, targetId: this.#targetId, started: this.#started,
+			stopped: this.#stopped, crashed: this.#crashed, runId: this.#active?.id };
+	}
+
+	/** Diagnostic records use the existing typed route, never a worker-local stderr sink. */
+	#observe(kind: string, observation?: () => Record<string, unknown>): void {
+		try {
+			this.#transport.send({ type: "log", level: "warn", msg: DIAGNOSTIC_MESSAGE,
+				meta: this.#diagnostic.context(kind, this.#diagnosticEpisode,
+					() => ({ ...this.#diagnosticState(), ...observation?.() })) });
+		} catch { /* A lost diagnostic cannot fail worker work. */ }
 	}
 
 	/**

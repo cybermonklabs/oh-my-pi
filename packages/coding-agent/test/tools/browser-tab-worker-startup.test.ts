@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, setDefaultTimeout, spyOn } from "bun:test";
 
 // Browser globals read inside page.evaluate callbacks; absent from bun-types.
 declare const devicePixelRatio: number;
@@ -8,6 +8,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	acquireBrowser,
 	type BrowserHandle,
+	diagnosticBrowserState,
 	holdBrowser,
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
@@ -24,33 +25,106 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import type { CDPSession } from "puppeteer-core";
-import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
+import {
+	browserDiagnosticId,
+	browserDiagnosticLoad,
+	createBrowserDiagnostic,
+	registerBrowserDiagnosticMirror,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/diagnostic";
+import { chromiumAvailable, chromiumDiagnosticIdentity, visibleBrowserAvailable } from "./chromium-probe";
 
 setDefaultTimeout(45_000);
 
-const CHROMIUM_AVAILABLE = await chromiumAvailable();
+const disposeDiagnosticMirror = registerBrowserDiagnosticMirror(import.meta.url, chromiumDiagnosticIdentity);
+const diagnostic = createBrowserDiagnostic(import.meta.url);
+const gateEpisode = diagnostic.episode("gate");
+diagnostic.record("gate-start", gateEpisode, () => ({ probe: chromiumDiagnosticIdentity(), load: browserDiagnosticLoad() }));
+let CHROMIUM_AVAILABLE: boolean;
+try {
+	CHROMIUM_AVAILABLE = await chromiumAvailable();
+	diagnostic.record("gate-terminal", gateEpisode, () => ({ value: CHROMIUM_AVAILABLE, probe: chromiumDiagnosticIdentity() }));
+} catch (error) {
+	diagnostic.record("gate-terminal", gateEpisode, () => ({ rejected: true, error, probe: chromiumDiagnosticIdentity() }));
+	throw error;
+}
 // Headful launches additionally need a display, and must never open a desktop window during ordinary runs:
 // the manual viewport smoke test runs only with OMP_TEST_VISIBLE_BROWSER=1.
-const VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" && (await visibleBrowserAvailable());
+const visibleGateEpisode = diagnostic.episode("visible-gate");
+diagnostic.record("gate-start", visibleGateEpisode, () => ({ enabled: process.env.OMP_TEST_VISIBLE_BROWSER === "1",
+	probe: chromiumDiagnosticIdentity() }));
+let VISIBLE_BROWSER_AVAILABLE: boolean;
+try {
+	VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" && (await visibleBrowserAvailable());
+	diagnostic.record("gate-terminal", visibleGateEpisode, () => ({ value: VISIBLE_BROWSER_AVAILABLE,
+		probeCalled: process.env.OMP_TEST_VISIBLE_BROWSER === "1", probe: chromiumDiagnosticIdentity() }));
+} catch (error) {
+	diagnostic.record("gate-terminal", visibleGateEpisode, () => ({ rejected: true, error, probe: chromiumDiagnosticIdentity() }));
+	throw error;
+}
 
 // One headless Chromium for the file: every test opens and closes its own tabs, and none changes the browser in a
 // way another test reads.
 let sharedHeadless: PuppeteerBrowserHandle | undefined;
+let currentDiagnosticCase: string | undefined;
 
 beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
-	const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
-	if (!("browser" in launched)) throw new Error("Expected a Puppeteer browser");
-	holdBrowser(launched);
-	sharedHeadless = launched;
+	const episode = diagnostic.episode("shared-browser");
+	diagnostic.record("shared-browser-start", episode, () => ({ value: CHROMIUM_AVAILABLE }));
+	try {
+		if (!CHROMIUM_AVAILABLE) return;
+		const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		if (!("browser" in launched)) throw new Error("Expected a Puppeteer browser");
+		holdBrowser(launched);
+		sharedHeadless = launched;
+	} catch (error) {
+		diagnostic.record("shared-browser-error", episode, () => ({ error }));
+		throw error;
+	} finally {
+		diagnostic.record("shared-browser-terminal", episode, sharedBrowserState);
+	}
 });
 
 afterAll(async () => {
-	if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
+	const episode = diagnostic.episode("shared-release");
+	diagnostic.record("shared-release-start", episode, sharedBrowserState);
+	try {
+		if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
+	} catch (error) {
+		diagnostic.record("shared-release-error", episode, () => ({ error }));
+		throw error;
+	} finally {
+		diagnostic.record("shared-release-terminal", episode, sharedBrowserState);
+		diagnostic.record("file-terminal", gateEpisode);
+		disposeDiagnosticMirror();
+	}
 });
 
+function sharedBrowserState(): Record<string, unknown> {
+	return { ...diagnosticBrowserState(sharedHeadless), caseEpisode: currentDiagnosticCase ?? null };
+}
+
+/** A completion hook is a boundary, not a second test verdict; the official log/JUnit owns the verdict. */
+function observeCase(name: string): void {
+	try {
+		const episode = diagnostic.episode("case");
+		currentDiagnosticCase = episode;
+		diagnostic.record("case-start", episode, () => ({ name, ...sharedBrowserState(), load: browserDiagnosticLoad() }));
+		onTestFinished(() => {
+			diagnostic.record("case-terminal", episode, () => ({ name, ...sharedBrowserState() }));
+			if (currentDiagnosticCase === episode) currentDiagnosticCase = undefined;
+		});
+	} catch { /* Observation must not change a scenario. */ }
+}
+
 function headless(): PuppeteerBrowserHandle {
-	if (!sharedHeadless?.browser.connected) throw new Error("Expected the shared headless browser");
+	const episode = diagnostic.episode("headless");
+	diagnostic.record("headless-entry", episode, sharedBrowserState);
+	if (!sharedHeadless?.browser.connected) {
+		const error = new Error("Expected the shared headless browser");
+		diagnostic.record("headless-error", episode, () => ({ ...sharedBrowserState(), error }));
+		throw error;
+	}
+	diagnostic.record("headless-return", episode, sharedBrowserState);
 	return sharedHeadless;
 }
 
@@ -70,11 +144,18 @@ async function withTab(
 ): Promise<void> {
 	const name = `tab-${crypto.randomUUID()}`;
 	const url = options.url ?? `data:text/html,<title>${name}</title>`;
+	const episode = diagnostic.episode("with-tab");
+	diagnostic.record("with-tab-start", episode, () => ({ name, url, ...sharedBrowserState() }));
 	try {
-		await acquireTab(name, headless(), { url, ownerSessionId: options.ownerSessionId, timeoutMs: 30_000 });
+		const opened = await acquireTab(name, headless(), { url, ownerSessionId: options.ownerSessionId, timeoutMs: 30_000 });
+		diagnostic.record("case-tab-open", episode, () => ({ name, tab: browserDiagnosticId(opened.tab), ...sharedBrowserState() }));
 		await body(name, url);
 	} finally {
-		await releaseTab(name, { kill: true });
+		try {
+			await releaseTab(name, { kill: true });
+		} finally {
+			diagnostic.record("with-tab-terminal", episode, () => ({ name, ...sharedBrowserState() }));
+		}
 	}
 }
 
@@ -90,6 +171,10 @@ async function failure(name: string, code: string): Promise<string> {
 function workerTab(name: string) {
 	const tab = getTab(name);
 	if (tab?.backend !== "worker") throw new Error("Expected a worker tab");
+	diagnostic.record("case-tab", currentDiagnosticCase ?? diagnostic.episode("case-tab"), () => ({
+		name, tab: browserDiagnosticId(tab), worker: browserDiagnosticId(tab.worker), path: tab.worker.mode,
+		targetId: tab.targetId, ...sharedBrowserState(),
+	}));
 	return tab;
 }
 
@@ -797,26 +882,43 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 		browser: PuppeteerBrowserHandle,
 		url: string,
 	): Promise<{ client: CDPSession; crashed: Promise<void> }> {
+		const episode = diagnostic.episode("crash-watch");
+		diagnostic.record("crash-watch-start", episode, () => ({ url, handle: browserDiagnosticId(browser), pid: browser.pid }));
 		const target = await browser.browser.waitForTarget(candidate => candidate.url() === url, { timeout: 5_000 });
 		const client = await target.createCDPSession();
 		const crashed = Promise.withResolvers<void>();
-		client.once("Inspector.targetCrashed", () => crashed.resolve());
+		client.once("Inspector.targetCrashed", () => {
+			diagnostic.record("crash-notification", episode, () => ({ url, handle: browserDiagnosticId(browser) }));
+			diagnostic.record("crash-watch-terminal", episode, () => ({ url, handle: browserDiagnosticId(browser), outcome: "notified" }));
+			crashed.resolve();
+		});
 		await client.send("Inspector.enable");
 		return { client, crashed: crashed.promise };
 	}
 
 	/** Kill the page's renderer; resolves once Chromium reports the crash. */
 	async function crashRenderer(url: string, browser = headless()): Promise<void> {
-		const { client, crashed } = await watchRenderer(browser, url);
-		// Page.crash never answers: the renderer it would answer from is gone.
-		void client.send("Page.crash").catch(() => undefined);
-		await crashed;
+		const episode = diagnostic.episode("crash-request");
+		diagnostic.record("crash-start", episode, () => ({ url, handle: browserDiagnosticId(browser) }));
+		try {
+			const { client, crashed } = await watchRenderer(browser, url);
+			// Page.crash never answers: the renderer it would answer from is gone.
+			diagnostic.record("crash-request", episode, () => ({ url, handle: browserDiagnosticId(browser) }));
+			void client.send("Page.crash").catch(() => undefined);
+			await crashed;
+		} catch (error) {
+			diagnostic.record("crash-error", episode, () => ({ error }));
+			throw error;
+		} finally {
+			diagnostic.record("crash-terminal", episode, () => ({ url, handle: browserDiagnosticId(browser) }));
+		}
 	}
 
 	const RELOADED = "its page reloaded";
 	const TITLE = "return await page.title();";
 
 	it("fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next and closed on release", async () => {
+		observeCase("fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next and closed on release");
 		await withTab({}, async (name, url) => {
 			const { targetId } = workerTab(name);
 			await crashRenderer(url);
@@ -831,6 +933,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("fails the call in flight when the renderer crashes under it", async () => {
+		observeCase("fails the call in flight when the renderer crashes under it");
 		await withTab({}, async (name, url) => {
 			const stalled = failure(name, "return await page.evaluate(() => new Promise(() => {}));");
 			await crashRenderer(url);
@@ -842,6 +945,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("keeps a crashed tab busy while the failing call reloads it", async () => {
+		observeCase("keeps a crashed tab busy while the failing call reloads it");
 		await withTab({}, async (name, url) => {
 			const tab = workerTab(name);
 			await crashRenderer(url);
@@ -867,6 +971,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("closes a tab whose page crashes again as it reloads", async () => {
+		observeCase("closes a tab whose page crashes again as it reloads");
 		await withTab({}, async (name, url) => {
 			const { client } = await watchRenderer(headless(), url);
 			// chrome://crash kills the renderer on every load, so reattaching cannot bring the page back. The call
@@ -879,6 +984,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("answers a run whose page crashes as its result is put together", async () => {
+		observeCase("answers a run whose page crashes as its result is put together");
 		await withTab({}, async name => {
 			// The run returns while its navigation is still under way; the crash lands while the worker reads the
 			// page's title for the result, or after the result went out, when the next call meets it.
@@ -889,6 +995,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("brings back a settle-frozen tab whose renderer crashed", async () => {
+		observeCase("brings back a settle-frozen tab whose renderer crashed");
 		const owner = `crashed-frozen-owner-${crypto.randomUUID()}`;
 		await withTab({ ownerSessionId: owner }, async (name, url) => {
 			expect(await freezeTabsForOwner(owner)).toBe(1);
@@ -899,6 +1006,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("reports the reload when an open navigates a tab whose renderer crashed", async () => {
+		observeCase("reports the reload when an open navigates a tab whose renderer crashed");
 		await withTab({}, async (name, url) => {
 			await crashRenderer(url);
 			const reopened = await acquireTab(name, headless(), { url, timeoutMs: 30_000 });
@@ -909,6 +1017,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("leaves a tab closed while its crashed page is being reattached closed", async () => {
+		observeCase("leaves a tab closed while its crashed page is being reattached closed");
 		const launched = headless();
 		const name = `crashed-closed-${crypto.randomUUID()}`;
 		const url = `data:text/html,<title>${name}</title>`;
@@ -945,6 +1054,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("leaves a tab reopened under the same name alone when the closed one's reattach fails", async () => {
+		observeCase("leaves a tab reopened under the same name alone when the closed one's reattach fails");
 		await withTab({}, async (name, url) => {
 			const tab = workerTab(name);
 			await crashRenderer(url);
@@ -970,6 +1080,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("reattaches to a page Puppeteer has not listed yet because its URL is still empty", async () => {
+		observeCase("reattaches to a page Puppeteer has not listed yet because its URL is still empty");
 		const loadGate = Promise.withResolvers<void>();
 		const server = Bun.serve({
 			port: 0,
@@ -1032,6 +1143,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 	it("closes the page by id when its worker reports closed without closing it", async () => {
+		observeCase("closes the page by id when its worker reports closed without closing it");
 		const name = `unconfirmed-close-${crypto.randomUUID()}`;
 		try {
 			await acquireTab(name, headless(), { timeoutMs: 30_000 });

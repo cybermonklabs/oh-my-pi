@@ -19,6 +19,9 @@ import {
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
+import { createBrowserDiagnostic } from "../tools/browser/diagnostic";
+
+const browserDiagnostic = createBrowserDiagnostic(import.meta.url);
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -568,7 +571,8 @@ export function listenWorkerErrors(
 
 /** Forward a worker's structured `log` message to the matching logger level. */
 export function logWorkerMessage(message: WorkerLogMessage): void {
-	if (message.level === "debug") logger.debug(message.msg, message.meta);
-	else if (message.level === "warn") logger.warn(message.msg, message.meta);
-	else logger.error(message.msg, message.meta);
+	const meta = browserDiagnostic.receive(message.meta);
+	if (message.level === "debug") logger.debug(message.msg, meta);
+	else if (message.level === "warn") logger.warn(message.msg, meta);
+	else logger.error(message.msg, meta);
 }

@@ -15,6 +15,8 @@ import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-cata
 import type { CDPSession, Target, Viewport } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
+import { browserDiagnosticId, browserDiagnosticLoad, createBrowserDiagnostic } from "./diagnostic";
+
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
@@ -43,6 +45,7 @@ import {
 	type BrowserHandle,
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
+	diagnosticBrowserState,
 	holdBrowser,
 	killParkedSpawnedApps,
 	type PuppeteerBrowserHandle,
@@ -78,6 +81,13 @@ import type * as Tern from "./tern/tern-tab";
 import { TernError } from "./tern/wire";
 import { newUploadStagingDir, removeUploadStaging, sweepUploadStaging } from "./upload-files";
 import { WebKitUnavailableError } from "./webkit/host";
+
+const diagnostic = createBrowserDiagnostic(import.meta.url);
+
+function diagnosticTab(tab: WorkerTabSession): Record<string, unknown> {
+	return { ...diagnosticBrowserState(tab.browser), tab: browserDiagnosticId(tab), name: tab.name,
+		state: tab.state, targetId: tab.targetId, worker: browserDiagnosticId(tab.worker), path: tab.worker.mode };
+}
 
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
@@ -1893,41 +1903,59 @@ async function recoverWorkerTab(
 		signal?: AbortSignal;
 	} = {},
 ): Promise<boolean> {
-	// The kills go by name: a tab closed meanwhile may have been reopened under it, and that one is not ours to kill.
-	const killTab = async (killReason: string): Promise<false> => {
-		if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(name, killReason);
-		return false;
-	};
+	const episode = diagnostic.episode("recovery");
+	let outcome: boolean | undefined;
+	diagnostic.record("recovery-start", episode, () => ({ ...diagnosticTab(tab), reason, timeoutMs,
+		recover: opts.recover, aborted: opts.signal?.aborted, load: browserDiagnosticLoad() }));
 	try {
-		if (tab.worker.mode === "inline") return await killTab(reason);
-		const reattached = await recycleTimedOutWorkerTab(tab, timeoutMs + GRACE_MS, {
-			recover: opts.recover,
-			signal: opts.signal,
-		});
-		if (reattached) tab.heldOut = undefined;
-		return reattached;
-	} catch (recycleError) {
-		const errors = [recycleError, recycleError instanceof Error ? recycleError.cause : undefined];
-		const message = recycleError instanceof Error ? recycleError.message : String(recycleError);
-		// Chrome keeps omp out over what the tab shows (its PDF viewer, another extension's page or frame): the tab is
-		// still there, and the user's. Keep it, with no worker, for the next call to re-adopt.
-		const withheld = errors.find(error => error instanceof TabWithheldError)?.page;
-		if (
-			tab.kindTag === "relay" &&
-			!opts.signal?.aborted &&
-			withheld &&
-			tabs.get(name) === tab &&
-			tab.state === "alive"
-		) {
-			logger.warn("Chrome refused to reattach a relay tab over what it shows; keeping it", {
-				error: message,
-				kind: withheld.kind,
+		// The kills go by name: a tab closed meanwhile may have been reopened under it, and that one is not ours to kill.
+		const killTab = async (killReason: string): Promise<false> => {
+			if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(name, killReason);
+			outcome = false;
+			diagnostic.record("recovery-killed-or-closed", episode, () => ({ ...diagnosticTab(tab), killReason }));
+			return false;
+		};
+		try {
+			if (tab.worker.mode === "inline") return await killTab(reason);
+			const reattached = await recycleTimedOutWorkerTab(tab, timeoutMs + GRACE_MS, {
+				recover: opts.recover,
+				signal: opts.signal,
 			});
-			tab.heldOut = withheld;
-			throw new TabHeldOutError(undefined, withheld);
+			if (reattached) tab.heldOut = undefined;
+			outcome = reattached;
+			diagnostic.record("recovery-return", episode, () => ({ ...diagnosticTab(tab), value: reattached }));
+			return reattached;
+		} catch (recycleError) {
+			diagnostic.record("recovery-caught-error", episode, () => ({ ...diagnosticTab(tab), error: recycleError }));
+			const errors = [recycleError, recycleError instanceof Error ? recycleError.cause : undefined];
+			const message = recycleError instanceof Error ? recycleError.message : String(recycleError);
+			// Chrome keeps omp out over what the tab shows (its PDF viewer, another extension's page or frame): the tab is
+			// still there, and the user's. Keep it, with no worker, for the next call to re-adopt.
+			const withheld = errors.find(error => error instanceof TabWithheldError)?.page;
+			if (
+				tab.kindTag === "relay" &&
+				!opts.signal?.aborted &&
+				withheld &&
+				tabs.get(name) === tab &&
+				tab.state === "alive"
+			) {
+				logger.warn("Chrome refused to reattach a relay tab over what it shows; keeping it", {
+					error: message,
+					kind: withheld.kind,
+				});
+				tab.heldOut = withheld;
+				throw new TabHeldOutError(undefined, withheld);
+			}
+			logger.warn("Failed to recycle browser tab worker; killing tab",
+				diagnostic.context("recycle-warning", episode, () => ({ ...diagnosticTab(tab), caughtError: recycleError }),
+					{ error: message }));
+			return await killTab(opts.failedReason ?? "Browser tab worker recovery failed; tab killed");
 		}
-		logger.warn("Failed to recycle browser tab worker; killing tab", { error: message });
-		return await killTab(opts.failedReason ?? "Browser tab worker recovery failed; tab killed");
+	} catch (error) {
+		diagnostic.record("recovery-error", episode, () => ({ ...diagnosticTab(tab), error }));
+		throw error;
+	} finally {
+		diagnostic.record("recovery-terminal", episode, () => ({ ...diagnosticTab(tab), outcome }));
 	}
 }
 
@@ -2735,7 +2763,7 @@ function lastUsedTargetOn(browser: PuppeteerBrowserHandle): string | undefined {
 	return last?.targetId;
 }
 
-function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
+function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound, worker: WorkerHandle): void {
 	if (msg.type === "result") {
 		noteHiddenFrames(tab, msg.hiddenFrames);
 		const pending = tab.pending.get(msg.id);
@@ -2765,7 +2793,10 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 		tab.nativeWindow = msg.window;
 		return;
 	}
-	if (msg.type === "log") logWorkerMessage(msg);
+	if (msg.type === "log") logWorkerMessage({
+		...msg,
+		meta: diagnostic.receive(msg.meta, () => ({ ...diagnosticTab(tab), receiverWorker: browserDiagnosticId(worker), phase: "attached" })),
+	});
 }
 
 async function dispatchToolCall(
@@ -2949,7 +2980,7 @@ function safeSend(tab: WorkerTabSession, msg: WorkerInbound): void {
 function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
 	worker.onMessage(msg => {
 		if (msg.type !== "page-closed") {
-			handleTabMessage(tab, msg);
+			handleTabMessage(tab, msg, worker);
 			return;
 		}
 		// The target list `listTabs` checks never shows a connection-scoped page, so its worker reports the close.
@@ -2958,12 +2989,17 @@ function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
 		if (!tab.connectionScoped) return;
 		void forceKillTab(tab.name, `Tab ${JSON.stringify(tab.name)}'s page closed outside omp`).catch(() => undefined);
 	});
+	const workerEpisode = diagnostic.episode("worker-lifecycle");
 	let lastError: Error | undefined;
 	worker.onError(error => {
+		diagnostic.record("worker-error-observed", workerEpisode, () => ({ ...diagnosticTab(tab),
+			receiverWorker: browserDiagnosticId(worker), error }));
 		// A message that failed to deserialize leaves the worker running, so it is no exit's cause.
 		if (!(error instanceof WorkerMessageError)) lastError = error;
 	});
 	worker.onExit(exitCode => {
+		diagnostic.record("worker-exit-observed", workerEpisode, () => ({ ...diagnosticTab(tab),
+			receiverWorker: browserDiagnosticId(worker), exitCode, error: lastError }));
 		(worker as ExitTrackedWorker)[kWorkerExited] = true;
 		// A release or recycle owns a worker it replaced or is tearing down.
 		if (tabs.get(tab.name) !== tab || tab.worker !== worker || tab.state !== "alive" || releaseInflight.has(tab))
@@ -3029,81 +3065,113 @@ async function recycleTimedOutWorkerTab(
 	// Same deadline carry-over as acquireTabImpl: the inline-fallback retry
 	// must not restart the recycle's init budget.
 	const startedAt = performance.now();
-	const oldWorker = tab.worker;
-	await oldWorker.terminate().catch(() => undefined);
-	const browserWSEndpoint = tab.browser.wsEndpoint;
-	// A connection-scoped page closed with the old worker's connection, and no other connection can adopt it: the
-	// new worker opens a new page and loads the old one's URL, within half the budget so its report still lands.
-	const lastUrl = tab.info.url;
-	if (tab.connectionScoped) tab.recreatedFrom = lastUrl;
-	const reload =
-		lastUrl && lastUrl !== "about:blank" ? { url: lastUrl, timeoutMs: Math.floor(timeoutMs / 2) } : undefined;
-	const payload: WorkerInitPayload = {
-		mode: "attach",
-		browserWSEndpoint: tab.connectionScoped
-			? browserWSEndpoint
-			: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId),
-		safeDir: getPuppeteerDir(),
-		uploadDir: tab.uploadDir,
-		page: tab.connectionScoped
-			? { kind: "create", reload }
-			: { kind: tab.ownsPage ? "owned" : "borrowed", targetId: tab.targetId },
-		dialogs: tab.dialogPolicy,
-		allowedDomains: tab.allowedDomains,
-		// The override's CDP session died with the old worker.
-		insecure: tab.insecure,
-		// A re-created page gets the open's size, document-start scripts, downloads folder and user agent back.
-		...(tab.connectionScoped ? tab.openOptions : undefined),
-		// Unblock a wedged page (open JS dialog, hung navigation) before adopting it —
-		// otherwise init stalls, times out, and the tab gets force-killed.
-		recover: opts.recover ?? true,
-		userDriven: tab.kindTag === "connected" || tab.kindTag === "relay",
-		relay: tab.kindTag === "relay",
-		frontTab: frontTabSource(tab.browser.kind),
-		openedInFront: tab.kindTag === "headless",
-		browserPid: tab.browser.pid,
-	};
-	// A release can land while the new worker starts: it tore down the worker it saw, so a
-	// replacement published after it would drive a closed tab.
-	const publish = async (replacement: WorkerHandle, info: ReadyInfo): Promise<boolean> => {
-		if (tab.state === "dead" || tabs.get(tab.name) !== tab) {
-			await replacement.terminate().catch(() => undefined);
-			return false;
-		}
-		tab.worker = replacement;
-		tab.info = info;
-		// A re-created connection-scoped page is a new target.
-		tab.targetId = info.targetId;
-		noteHiddenFrames(tab, info.hiddenFrames);
-		tab.state = "alive";
-		attachTabWorker(tab, replacement);
-		return true;
-	};
-	let worker = await spawnTabWorker();
+	const episode = diagnostic.episode("recycle");
+	function diagnosticWorker(target: WorkerHandle) {
+		return { worker: browserDiagnosticId(target), path: target.mode };
+	}
+	function terminateWorker(target: WorkerHandle): Promise<void> {
+		return target.terminate().catch(error =>
+			diagnostic.record("worker-termination-error", episode, () => ({ ...diagnosticWorker(target), error })),
+		);
+	}
+	let outcome: boolean | undefined;
+	diagnostic.record("recycle-start", episode, () => ({ ...diagnosticTab(tab), timeoutMs,
+		recover: opts.recover, load: browserDiagnosticLoad() }));
 	try {
-		return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
-	} catch (error) {
-		await worker.terminate().catch(() => undefined);
-		if (opts.signal?.aborted) throw error;
-		// The page crashed again as this attach brought it back; a second attach would only revive it once more.
-		if (error instanceof RendererCrashedError) throw error;
-		// The recycle's budget is exhausted: the run caller already timed out, so a
-		// retried init can't beat its deadline — fail fast and let the caller
-		// force-kill the tab instead of spending the phase floors' excess.
-		if (initBudgetExhausted(timeoutMs, startedAt)) {
-			throw error;
-		}
-		worker = await spawnInlineWorker();
+		const oldWorker = tab.worker;
+		diagnostic.record("worker-termination-start", episode, () => diagnosticWorker(oldWorker));
+		await terminateWorker(oldWorker);
+		diagnostic.record("worker-termination-terminal", episode, () => ({ worker: browserDiagnosticId(oldWorker) }));
+		const browserWSEndpoint = tab.browser.wsEndpoint;
+		// A connection-scoped page closed with the old worker's connection, and no other connection can adopt it: the
+		// new worker opens a new page and loads the old one's URL, within half the budget so its report still lands.
+		const lastUrl = tab.info.url;
+		if (tab.connectionScoped) tab.recreatedFrom = lastUrl;
+		const reload =
+			lastUrl && lastUrl !== "about:blank" ? { url: lastUrl, timeoutMs: Math.floor(timeoutMs / 2) } : undefined;
+		const payload: WorkerInitPayload = {
+			mode: "attach",
+			browserWSEndpoint: tab.connectionScoped
+				? browserWSEndpoint
+				: adoptEndpoint(browserWSEndpoint, tab.browser, tab.targetId),
+			safeDir: getPuppeteerDir(),
+			uploadDir: tab.uploadDir,
+			page: tab.connectionScoped
+				? { kind: "create", reload }
+				: { kind: tab.ownsPage ? "owned" : "borrowed", targetId: tab.targetId },
+			dialogs: tab.dialogPolicy,
+			allowedDomains: tab.allowedDomains,
+			// The override's CDP session died with the old worker.
+			insecure: tab.insecure,
+			// A re-created page gets the open's size, document-start scripts, downloads folder and user agent back.
+			...(tab.connectionScoped ? tab.openOptions : undefined),
+			// Unblock a wedged page (open JS dialog, hung navigation) before adopting it —
+			// otherwise init stalls, times out, and the tab gets force-killed.
+			recover: opts.recover ?? true,
+			userDriven: tab.kindTag === "connected" || tab.kindTag === "relay",
+			relay: tab.kindTag === "relay",
+			frontTab: frontTabSource(tab.browser.kind),
+			openedInFront: tab.kindTag === "headless",
+			browserPid: tab.browser.pid,
+		};
+		// A release can land while the new worker starts: it tore down the worker it saw, so a
+		// replacement published after it would drive a closed tab.
+		const publish = async (replacement: WorkerHandle, info: ReadyInfo): Promise<boolean> => {
+			if (tab.state === "dead" || tabs.get(tab.name) !== tab) {
+				await terminateWorker(replacement);
+				outcome = false;
+				diagnostic.record("recycle-discarded", episode, () => ({ ...diagnosticTab(tab),
+					replacement: browserDiagnosticId(replacement), path: replacement.mode }));
+				return false;
+			}
+			tab.worker = replacement;
+			tab.info = info;
+			// A re-created connection-scoped page is a new target.
+			tab.targetId = info.targetId;
+			noteHiddenFrames(tab, info.hiddenFrames);
+			tab.state = "alive";
+			attachTabWorker(tab, replacement);
+			outcome = true;
+			diagnostic.record("recycle-published", episode, () => ({ ...diagnosticTab(tab), info }));
+			return true;
+		};
+		diagnostic.record("recycle-worker-start", episode, () => ({ ...diagnosticTab(tab), path: "worker" }));
+		let worker = await spawnTabWorker();
+		diagnostic.record("recycle-worker-created", episode, () => diagnosticWorker(worker));
 		try {
 			return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
-		} catch (inlineError) {
-			await worker.terminate().catch(() => undefined);
-			const finalError = new ToolError(
-				`Failed to recycle timed-out browser tab worker (inline fallback also failed): ${inlineError instanceof Error ? inlineError.message : String(inlineError)}`,
-			);
-			Object.defineProperty(finalError, "cause", { value: error, configurable: true });
-			throw finalError;
+		} catch (error) {
+			diagnostic.record("recycle-worker-error", episode, () => ({ ...diagnosticWorker(worker), error }));
+			await terminateWorker(worker);
+			if (opts.signal?.aborted) throw error;
+			// The page crashed again as this attach brought it back; a second attach would only revive it once more.
+			if (error instanceof RendererCrashedError) throw error;
+			// The recycle's budget is exhausted: the run caller already timed out, so a
+			// retried init can't beat its deadline — fail fast and let the caller
+			// force-kill the tab instead of spending the phase floors' excess.
+			if (initBudgetExhausted(timeoutMs, startedAt)) {
+				throw error;
+			}
+			diagnostic.record("recycle-inline-start", episode, () => ({ ...diagnosticTab(tab) }));
+			worker = await spawnInlineWorker();
+			diagnostic.record("recycle-inline-created", episode, () => diagnosticWorker(worker));
+			try {
+				return await publish(worker, await initializeTabWorker(worker, payload, timeoutMs, startedAt, opts.signal));
+			} catch (inlineError) {
+				diagnostic.record("recycle-inline-error", episode, () => ({ ...diagnosticWorker(worker), error: inlineError }));
+				await terminateWorker(worker);
+				const finalError = new ToolError(
+					`Failed to recycle timed-out browser tab worker (inline fallback also failed): ${inlineError instanceof Error ? inlineError.message : String(inlineError)}`,
+				);
+				Object.defineProperty(finalError, "cause", { value: error, configurable: true });
+				throw finalError;
+			}
 		}
+	} catch (error) {
+		diagnostic.record("recycle-error", episode, () => ({ ...diagnosticTab(tab), error }));
+		throw error;
+	} finally {
+		diagnostic.record("recycle-terminal", episode, () => ({ ...diagnosticTab(tab), outcome }));
 	}
 }
 
@@ -3519,8 +3587,18 @@ async function spawnInlineWorker(): Promise<WorkerHandle> {
 		onError: () => () => {},
 		onExit: () => () => {},
 		async terminate() {
+			const episode = diagnostic.episode("inline-worker-terminate");
 			terminated = true;
-			core.terminate();
+			diagnostic.record("inline-worker-terminate-start", episode, () => ({
+				core: browserDiagnosticId(core), path: "inline", terminated,
+			}));
+			try {
+				core.terminate();
+			} finally {
+				diagnostic.record("inline-worker-terminate-terminal", episode, () => ({
+					core: browserDiagnosticId(core), path: "inline", terminated,
+				}));
+			}
 		},
 	};
 }
@@ -3552,6 +3630,7 @@ async function initializeTabWorker(
 	deadlineStart: number = performance.now(),
 	signal?: AbortSignal,
 ): Promise<ReadyInfo> {
+	const episode = diagnostic.episode("worker-init");
 	// Derive both phase budgets from the remaining caller budget so a
 	// retried attempt (inline fallback) cannot outlive the caller's timeout.
 	// The floors keep the budgets positive when the remaining time is tiny;
@@ -3574,17 +3653,25 @@ async function initializeTabWorker(
 			// post-creation CDP work: if this init is killed before ready,
 			// the supervisor closes exactly this target.
 			workerPageTargets.set(worker, msg.targetId);
+			diagnostic.record("worker-page-created-received", episode, () => ({ worker: browserDiagnosticId(worker), targetId: msg.targetId }));
 		} else if (msg.type === "setup") {
 			setupDone = true;
 			setup.resolve();
+			diagnostic.record("worker-setup-received", episode, () => ({ worker: browserDiagnosticId(worker) }));
 		} else if (msg.type === "ready") ready.resolve(msg.info);
 		else if (msg.type === "init-failed") failStartup(markReportedInitFailure(errorFromPayload(msg.error)));
-		else if (msg.type === "log") logWorkerMessage(msg);
+		else if (msg.type === "log") logWorkerMessage({ ...msg, meta: diagnostic.receive(msg.meta, () => ({
+			receiverWorker: browserDiagnosticId(worker), path: worker.mode, phase: "initializing",
+			browserWSEndpoint: payload.browserWSEndpoint, page: payload.mode === "attach" ? payload.page : null,
+		})) });
 	});
 	const unlistenError = worker.onError(error => {
 		failStartup(new ToolError(`Tab worker failed during startup: ${error.message}`));
+		diagnostic.record("worker-init-error-received", episode, () => ({ worker: browserDiagnosticId(worker), error }));
 	});
 	try {
+		diagnostic.record("worker-init-start", episode, () => ({ worker: browserDiagnosticId(worker), path: worker.mode,
+			browserWSEndpoint: payload.browserWSEndpoint, timeoutMs, setupBudgetMs, deadlineStart }));
 		worker.send({ type: "init", payload });
 		await raceWithTimeout(
 			untilAborted(signal, setup.promise),
@@ -3595,14 +3682,20 @@ async function initializeTabWorker(
 		// this point; the floor covers sub-3s budgets where the 2s setup
 		// floor alone exceeds it.
 		const readyBudgetMs = Math.max(READY_BUDGET_FLOOR_MS, timeoutMs - Math.round(performance.now() - deadlineStart));
-		return await raceWithTimeout(
+		const info = await raceWithTimeout(
 			untilAborted(signal, ready.promise),
 			readyBudgetMs,
 			"Timed out initializing browser tab worker",
 		);
+		diagnostic.record("worker-init-return", episode, () => ({ worker: browserDiagnosticId(worker), info }));
+		return info;
+	} catch (error) {
+		diagnostic.record("worker-init-error", episode, () => ({ worker: browserDiagnosticId(worker), error }));
+		throw error;
 	} finally {
 		unlisten();
 		unlistenError();
+		diagnostic.record("worker-init-terminal", episode, () => ({ worker: browserDiagnosticId(worker), listenersDisposed: true }));
 	}
 }
 /**

@@ -3,9 +3,25 @@ import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browse
 import { registerSemanticQueryHandlers } from "@oh-my-pi/pi-coding-agent/tools/browser/query-handlers";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
-import { chromiumAvailable } from "./chromium-probe";
+import { browserDiagnosticLoad, createBrowserDiagnostic, registerBrowserDiagnosticMirror } from "@oh-my-pi/pi-coding-agent/tools/browser/diagnostic";
+import { chromiumAvailable, chromiumDiagnosticIdentity } from "./chromium-probe";
 
-const available = await chromiumAvailable();
+const disposeDiagnosticMirror = registerBrowserDiagnosticMirror(import.meta.url, chromiumDiagnosticIdentity);
+const diagnostic = createBrowserDiagnostic(import.meta.url);
+const gateEpisode = diagnostic.episode("gate");
+diagnostic.record("gate-start", gateEpisode, () => ({ probe: chromiumDiagnosticIdentity(), load: browserDiagnosticLoad() }));
+let available: boolean;
+try {
+	available = await chromiumAvailable();
+	diagnostic.record("gate-terminal", gateEpisode, () => ({ probe: chromiumDiagnosticIdentity(), value: available }));
+} catch (error) {
+	diagnostic.record("gate-terminal", gateEpisode, () => ({ probe: chromiumDiagnosticIdentity(), rejected: true, error }));
+	throw error;
+}
+if (!available) {
+	diagnostic.record("file-terminal", gateEpisode);
+	disposeDiagnosticMirror();
+}
 
 interface TernKit {
 	count(selector: unknown): number;
@@ -67,7 +83,14 @@ describe.skipIf(!available)("browser implicit role selectors", () => {
 		registerSemanticQueryHandlers(puppeteer);
 		browser = await puppeteer.launch({ executablePath: await ensureChromiumExecutable(), headless: true });
 	});
-	afterAll(() => browser?.close());
+	afterAll(async () => {
+		try {
+			return await browser?.close();
+		} finally {
+			diagnostic.record("file-terminal", gateEpisode);
+			disposeDiagnosticMirror();
+		}
+	});
 
 	/** A fresh page holding `html` with the serialized Tern kit installed. */
 	async function load(html: string): Promise<Page> {

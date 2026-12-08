@@ -39,6 +39,22 @@ import { TernSocketClient } from "./tern/wire";
 import type { UnitLease } from "./unit-lease";
 import { WebKitHost } from "./webkit/host";
 import type { WebKitKind } from "./webkit/kind";
+import {
+	browserDiagnosticId,
+	createBrowserDiagnostic,
+	disposeBrowserDiagnosticListeners,
+	ownBrowserDiagnosticListener,
+} from "./diagnostic";
+
+const diagnostic = createBrowserDiagnostic(import.meta.url);
+
+export function diagnosticBrowserState(handle: BrowserHandle | undefined): Record<string, unknown> {
+	const puppeteer = handle && "browser" in handle ? handle : undefined;
+	return { handle: browserDiagnosticId(handle), key: handle?.key, kind: handle?.kind.kind, refCount: handle?.refCount,
+		registered: handle !== undefined && browsers.get(handle.key) === handle,
+		browserObject: browserDiagnosticId(puppeteer?.browser), connected: puppeteer?.browser.connected,
+		pid: puppeteer?.pid, wsEndpoint: puppeteer?.wsEndpoint, subprocessPid: puppeteer?.subprocess?.pid };
+}
 
 export type PuppeteerBrowserKind =
 	| {
@@ -329,7 +345,7 @@ function puppeteerHandle(
 	browser: Browser,
 	fields: Partial<PuppeteerBrowserHandle> = {},
 ): PuppeteerBrowserHandle {
-	return {
+	const handle: PuppeteerBrowserHandle = {
 		key: browserKey(kind),
 		kind,
 		browser,
@@ -338,6 +354,22 @@ function puppeteerHandle(
 		...fields,
 		wsEndpoint: fields.wsEndpoint ?? browser.wsEndpoint(),
 	};
+	const episode = diagnostic.episode("handle");
+	try {
+		const onDisconnected = (): void => {
+			diagnostic.record("handle-disconnected", episode, () => diagnosticBrowserState(handle));
+			disposeBrowserDiagnosticListeners(handle);
+		};
+		browser.once("disconnected", onDisconnected);
+		ownBrowserDiagnosticListener(handle, () => {
+			browser.off("disconnected", onDisconnected);
+			diagnostic.record("handle-listener-terminal", episode, () => ({ ...diagnosticBrowserState(handle), disposed: true }));
+		});
+		diagnostic.record("handle-start", episode, () => diagnosticBrowserState(handle));
+	} catch (error) {
+		diagnostic.record("handle-observer-error", episode, () => ({ ...diagnosticBrowserState(handle), error }));
+	}
+	return handle;
 }
 
 /** Why a relay that is not ready cannot be used. */
@@ -489,15 +521,28 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 }
 
 export function holdBrowser(handle: BrowserHandle): void {
+	const episode = diagnostic.episode("hold");
+	diagnostic.record("hold-start", episode, () => diagnosticBrowserState(handle));
 	handle.refCount++;
+	diagnostic.record("hold-terminal", episode, () => diagnosticBrowserState(handle));
 }
 
 export async function releaseBrowser(handle: BrowserHandle, opts: ReleaseBrowserOptions): Promise<void> {
-	handle.refCount = Math.max(0, handle.refCount - 1);
-	if (handle.refCount > 0) return;
-	// Only evict if the registry still points at THIS handle: `acquireBrowser` may have replaced a disconnected one.
-	if (browsers.get(handle.key) === handle) browsers.delete(handle.key);
-	await disposeBrowserHandle(handle, opts);
+	const episode = diagnostic.episode("release");
+	diagnostic.record("release-start", episode, () => ({ ...diagnosticBrowserState(handle), requested: opts }));
+	try {
+		handle.refCount = Math.max(0, handle.refCount - 1);
+		diagnostic.record("release-refcount", episode, () => diagnosticBrowserState(handle));
+		if (handle.refCount > 0) return;
+		// Only evict if the registry still points at THIS handle: `acquireBrowser` may have replaced a disconnected one.
+		if (browsers.get(handle.key) === handle) browsers.delete(handle.key);
+		await disposeBrowserHandle(handle, opts);
+	} catch (error) {
+		diagnostic.record("release-error", episode, () => ({ ...diagnosticBrowserState(handle), error }));
+		throw error;
+	} finally {
+		diagnostic.record("release-terminal", episode, () => diagnosticBrowserState(handle));
+	}
 }
 
 function disconnect(handle: PuppeteerBrowserHandle, which: string): void {
@@ -510,45 +555,55 @@ function disconnect(handle: PuppeteerBrowserHandle, which: string): void {
 }
 
 async function disposeBrowserHandle(handle: BrowserHandle, opts: ReleaseBrowserOptions): Promise<void> {
-	if ("client" in handle) return handle.client.close();
-	if ("tern" in handle) return handle.tern.close();
-	// The WebKit host is omp's own process whoever asked: it stops with its last tab, `kill` or not.
-	if ("webkit" in handle) return await handle.webkit.close();
-	const kind = handle.kind.kind;
-	if (kind === "headless" && handle.sharedDaemon) {
-		// The daemon owns the Chromium; drop only our CDP connection and lease (stopping the unit would tear down every
-		// other session's tabs). It dies after the project's last lease, when unreachable after a failed tab cleanup
-		// (`stopSharedBrowserIfUnreachable`), or on an explicit stop (`write proc://<name>/kill`).
-		disconnect(handle, "shared");
-		await handle.daemonLease?.release();
-		return;
-	}
-	if (kind === "headless") {
-		if (handle.browser.connected) {
-			await closeLaunchedBrowser({ browser: handle.browser, userDataDir: handle.userDataDir });
+	const episode = diagnostic.episode("dispose");
+	diagnostic.record("dispose-start", episode, () => ({ ...diagnosticBrowserState(handle), requested: opts }));
+	try {
+		if ("client" in handle) return handle.client.close();
+		if ("tern" in handle) return handle.tern.close();
+		// The WebKit host is omp's own process whoever asked: it stops with its last tab, `kill` or not.
+		if ("webkit" in handle) return await handle.webkit.close();
+		const kind = handle.kind.kind;
+		if (kind === "headless" && handle.sharedDaemon) {
+			// The daemon owns the Chromium; drop only our CDP connection and lease (stopping the unit would tear down every
+			// other session's tabs). It dies after the project's last lease, when unreachable after a failed tab cleanup
+			// (`stopSharedBrowserIfUnreachable`), or on an explicit stop (`write proc://<name>/kill`).
+			disconnect(handle, "shared");
+			await handle.daemonLease?.release();
+			return;
 		}
-		// OMP owns the profile directory (our explicit --user-data-dir disables puppeteer's cleanup); tolerant of the
-		// Windows lock-held window (issue #7058).
-		if (handle.userDataDir) await removeUserDataDir(handle.userDataDir);
-		return;
+		if (kind === "headless") {
+			if (handle.browser.connected) {
+				await closeLaunchedBrowser({ browser: handle.browser, userDataDir: handle.userDataDir });
+			}
+			// OMP owns the profile directory (our explicit --user-data-dir disables puppeteer's cleanup); tolerant of the
+			// Windows lock-held window (issue #7058).
+			if (handle.userDataDir) await removeUserDataDir(handle.userDataDir);
+			return;
+		}
+		// Connected and relay browsers belong to the user: drop our CDP link, never kill.
+		if (kind === "connected" || kind === "relay") {
+			disconnect(handle, "remote");
+			await handle.daemonLease?.release();
+			return;
+		}
+		disconnect(handle, "spawned");
+		// A discovered CDP PID is borrowed, not ours to kill on close or abort.
+		const { subprocess, cdpUrl } = handle;
+		if (!subprocess || hasExited(subprocess)) return;
+		if (opts.kill) {
+			await gracefulKillTreeOnce(subprocess.pid);
+			return;
+		}
+		// Left running for reattach, but still omp's: its session's end or process exit terminates it (issue #15953).
+		if (cdpUrl) parkSpawnedApp(handle.key, { subprocess, cdpUrl, ownerId: opts.ownerId });
+		else await gracefulKillTreeOnce(subprocess.pid);
+	} catch (error) {
+		diagnostic.record("dispose-error", episode, () => ({ ...diagnosticBrowserState(handle), error }));
+		throw error;
+	} finally {
+		diagnostic.record("dispose-terminal", episode, () => ({ ...diagnosticBrowserState(handle), boundary: "body-exit" }));
+		disposeBrowserDiagnosticListeners(handle);
 	}
-	// Connected and relay browsers belong to the user: drop our CDP link, never kill.
-	if (kind === "connected" || kind === "relay") {
-		disconnect(handle, "remote");
-		await handle.daemonLease?.release();
-		return;
-	}
-	disconnect(handle, "spawned");
-	// A discovered CDP PID is borrowed, not ours to kill on close or abort.
-	const { subprocess, cdpUrl } = handle;
-	if (!subprocess || hasExited(subprocess)) return;
-	if (opts.kill) {
-		await gracefulKillTreeOnce(subprocess.pid);
-		return;
-	}
-	// Left running for reattach, but still omp's: its session's end or process exit terminates it (issue #15953).
-	if (cdpUrl) parkSpawnedApp(handle.key, { subprocess, cdpUrl, ownerId: opts.ownerId });
-	else await gracefulKillTreeOnce(subprocess.pid);
 }
 
 /**

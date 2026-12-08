@@ -45,8 +45,17 @@ import stealthCodecsScript from "../puppeteer/12_stealth_codecs.txt" with { type
 import stealthWorkerScript from "../puppeteer/13_stealth_worker.txt" with { type: "text" };
 import { ToolError } from "../tool-errors";
 import { withDownload } from "../../downloads/activity";
+import {
+	browserDiagnosticId,
+	createBrowserDiagnostic,
+	disposeBrowserDiagnosticListeners,
+	ownBrowserDiagnosticListener,
+} from "./diagnostic";
+
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { findUserDataDirInArgs, gracefulKillTreeOnce, killTreeOnce, probeCdpResponse } from "./attach";
+
+const diagnostic = createBrowserDiagnostic(import.meta.url);
 
 export const DEFAULT_VIEWPORT = { width: 1365, height: 768, deviceScaleFactor: 1.25 };
 
@@ -802,75 +811,122 @@ export function buildHeadlessLaunchArgs(
 	return launchArgs;
 }
 
-export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promise<LaunchHeadlessResult> {
-	const vp = opts.viewport ?? DEFAULT_VIEWPORT;
-	const initialViewport = {
-		width: vp.width,
-		height: vp.height,
-		deviceScaleFactor: vp.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
-	};
-	const puppeteer = await loadPuppeteer();
-	const launchArgs = buildHeadlessLaunchArgs(initialViewport, {
-		headless: opts.headless,
-		insecure: opts.insecure,
-	});
-	for (const arg of opts.args ?? []) {
-		if (!launchArgs.includes(arg)) launchArgs.push(arg);
-	}
-	// Own the Chromium profile directory instead of letting puppeteer-core create
-	// (and delete) a temporary one. Passing `--user-data-dir` makes puppeteer
-	// treat the profile as non-temporary, so `ChromeLauncher.cleanUserDataDir`
-	// becomes a no-op and can no longer reject its eager process-exit hook with an
-	// unhandled EBUSY when Chromium still holds the profile lock on Windows
-	// (issue #7058). `removeUserDataDir` cleans it up on our terms instead.
-	let userDataDir: string | undefined;
-	let profileDir = findUserDataDirInArgs(launchArgs);
-	if (!profileDir) {
-		userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-chrome-profile-"));
-		profileDir = userDataDir;
-		launchArgs.push(`--user-data-dir=${userDataDir}`);
-	}
-	// Puppeteer picks the pipe transport from `--remote-debugging-pipe`. Chromium
-	// exits when the pipe closes, so it dies with this process even on SIGKILL;
-	// over a WebSocket it runs detached in its own process group and outlives
-	// it. The free port serves the WebSocket that tab workers attach through.
-	// A port the caller picked keeps the WebSocket launch, which fails when
-	// another process holds that port; over the pipe Chromium would run on
-	// without it, and the port would answer for the other process. Chromium
-	// reads the port only inline: after a bare switch the value is a URL to open.
-	if (!launchArgs.some(arg => arg.startsWith("--remote-debugging-port=") && Number(arg.split("=")[1]) > 0)) {
-		launchArgs.push("--remote-debugging-pipe", "--remote-debugging-port=0");
-	}
-	const pipe = launchArgs.includes("--remote-debugging-pipe");
-	const activePortFile = Bun.file(path.join(profileDir, "DevToolsActivePort"));
+/** Observe only the process Puppeteer exposes; a rejected launch may expose no actual PID or argv. */
+function observeLaunchedProcess(browser: Browser, episode: string): void {
 	try {
-		// A reused profile can hold the file of a browser that was killed.
-		const staleActivePort = pipe ? await readActivePort(activePortFile) : undefined;
-		if (userDataDir) await seedOwnedProfilePreferences(userDataDir);
-		const executablePath = await ensureChromiumExecutable();
-		if (!launchArgs.some(arg => arg.startsWith("--user-agent="))) {
-			launchArgs.push(...(await userAgentArgs(executablePath)));
-		}
-		const browser = await puppeteer.launch({
-			headless: opts.headless,
-			defaultViewport: opts.headless ? initialViewport : null,
-			executablePath,
-			args: launchArgs,
-			ignoreDefaultArgs: [
-				...new Set([...stealthIgnoreDefaultArgs(executablePath), ...(opts.ignoreDefaultArgs ?? [])]),
-			],
-			protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
+		const child = browser.process();
+		diagnostic.record("launch-process", episode, () => ({ browser: browserDiagnosticId(browser),
+			process: browserDiagnosticId(child ?? undefined), pid: child?.pid ?? null, actualArgv: child?.spawnargs ?? null,
+			exitCode: child?.exitCode ?? null, signalCode: child?.signalCode ?? null }));
+		if (!child) return;
+		const onExit = (code: number | null, signal: string | null): void => {
+			diagnostic.record("process-exit", episode, () => ({ pid: child.pid, code, signal }));
+			disposeBrowserDiagnosticListeners(child);
+		};
+		// The exposed ChildProcess owns this passive listener until its observed exit, not CDP disconnect.
+		ownBrowserDiagnosticListener(child, () => {
+			child.off("exit", onExit);
+			diagnostic.record("process-listener-terminal", episode, () => ({ pid: child.pid, disposed: true,
+				exitCode: child.exitCode, signalCode: child.signalCode }));
 		});
+		if (child.exitCode !== null || child.signalCode !== null) {
+			diagnostic.record("process-already-exited", episode, () => ({ pid: child.pid,
+				exitCode: child.exitCode, signalCode: child.signalCode }));
+			disposeBrowserDiagnosticListeners(child);
+			return;
+		}
+		child.once("exit", onExit);
+		diagnostic.record("process-listener-start", episode, () => ({ pid: child.pid, owner: browserDiagnosticId(child) }));
+	} catch (error) {
+		diagnostic.record("process-observer-error", episode, () => ({ error }));
+	}
+}
+
+export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promise<LaunchHeadlessResult> {
+	const episode = diagnostic.episode("launch");
+	diagnostic.record("launch-start", episode, () => ({ requested: opts }));
+	try {
+		const vp = opts.viewport ?? DEFAULT_VIEWPORT;
+		const initialViewport = {
+			width: vp.width,
+			height: vp.height,
+			deviceScaleFactor: vp.deviceScaleFactor ?? DEFAULT_VIEWPORT.deviceScaleFactor,
+		};
+		const puppeteer = await loadPuppeteer();
+		const launchArgs = buildHeadlessLaunchArgs(initialViewport, {
+			headless: opts.headless,
+			insecure: opts.insecure,
+		});
+		for (const arg of opts.args ?? []) {
+			if (!launchArgs.includes(arg)) launchArgs.push(arg);
+		}
+		// Own the Chromium profile directory instead of letting puppeteer-core create
+		// (and delete) a temporary one. Passing `--user-data-dir` makes puppeteer
+		// treat the profile as non-temporary, so `ChromeLauncher.cleanUserDataDir`
+		// becomes a no-op and can no longer reject its eager process-exit hook with an
+		// unhandled EBUSY when Chromium still holds the profile lock on Windows
+		// (issue #7058). `removeUserDataDir` cleans it up on our terms instead.
+		let userDataDir: string | undefined;
+		let profileDir = findUserDataDirInArgs(launchArgs);
+		if (!profileDir) {
+			userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-chrome-profile-"));
+			profileDir = userDataDir;
+			launchArgs.push(`--user-data-dir=${userDataDir}`);
+		}
+		// Puppeteer picks the pipe transport from `--remote-debugging-pipe`. Chromium
+		// exits when the pipe closes, so it dies with this process even on SIGKILL;
+		// over a WebSocket it runs detached in its own process group and outlives
+		// it. The free port serves the WebSocket that tab workers attach through.
+		// A port the caller picked keeps the WebSocket launch, which fails when
+		// another process holds that port; over the pipe Chromium would run on
+		// without it, and the port would answer for the other process. Chromium
+		// reads the port only inline: after a bare switch the value is a URL to open.
+		if (!launchArgs.some(arg => arg.startsWith("--remote-debugging-port=") && Number(arg.split("=")[1]) > 0)) {
+			launchArgs.push("--remote-debugging-pipe", "--remote-debugging-port=0");
+		}
+		const pipe = launchArgs.includes("--remote-debugging-pipe");
+		const activePortFile = Bun.file(path.join(profileDir, "DevToolsActivePort"));
 		try {
-			const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
-			return { browser, wsEndpoint, userDataDir };
+			// A reused profile can hold the file of a browser that was killed.
+			const staleActivePort = pipe ? await readActivePort(activePortFile) : undefined;
+			if (userDataDir) await seedOwnedProfilePreferences(userDataDir);
+			const executablePath = await ensureChromiumExecutable();
+			diagnostic.record("launch-selected", episode, () => ({ executablePath }));
+			if (!launchArgs.some(arg => arg.startsWith("--user-agent="))) {
+				launchArgs.push(...(await userAgentArgs(executablePath)));
+			}
+			const launchOptions = {
+				headless: opts.headless,
+				defaultViewport: opts.headless ? initialViewport : null,
+				executablePath,
+				args: launchArgs,
+				ignoreDefaultArgs: [
+					...new Set([...stealthIgnoreDefaultArgs(executablePath), ...(opts.ignoreDefaultArgs ?? [])]),
+				],
+				protocolTimeout: BROWSER_PROTOCOL_TIMEOUT_MS,
+			};
+			diagnostic.record("launch-request", episode, () => ({ executablePath, requested: launchOptions, actualArgv: null }));
+			const browser = await puppeteer.launch(launchOptions);
+			observeLaunchedProcess(browser, episode);
+			try {
+				const wsEndpoint = pipe ? await activePortEndpoint(activePortFile, staleActivePort) : browser.wsEndpoint();
+				diagnostic.record("launch-return", episode, () => ({ browser: browserDiagnosticId(browser), wsEndpoint, userDataDir }));
+				return { browser, wsEndpoint, userDataDir };
+			} catch (error) {
+				diagnostic.record("launch-endpoint-error", episode, () => ({ error }));
+				await closeLaunchedBrowser({ browser, userDataDir });
+				throw error;
+			}
 		} catch (error) {
-			await closeLaunchedBrowser({ browser, userDataDir });
+			diagnostic.record("launch-caught-error", episode, () => ({ error, userDataDir }));
+			if (userDataDir) await removeUserDataDir(userDataDir);
 			throw error;
 		}
 	} catch (error) {
-		if (userDataDir) await removeUserDataDir(userDataDir);
+		diagnostic.record("launch-error", episode, () => ({ error }));
 		throw error;
+	} finally {
+		diagnostic.record("launch-terminal", episode);
 	}
 }
 
