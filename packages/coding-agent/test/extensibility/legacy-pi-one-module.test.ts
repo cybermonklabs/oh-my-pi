@@ -10103,4 +10103,374 @@ describe("one legacy extension load evaluates each source file once", () => {
 			}
 		});
 	});
+
+	describe("native asset modes of source-looking files", () => {
+		// Native Bun 1.4.5 supports these static and literal dynamic text forms.
+		// Its attributed re-export fails natively with
+		// "SyntaxError: export default cannot be used with export *", so it is not a success case.
+		// UNEXECUTED source prediction: graph discovery ignores text mode and
+		// the source hook serves executable JS. The static load is expected to
+		// fail on the missing default export. The dynamic load is expected to
+		// return no default, failing its exact-source assertion.
+		// Native syntax or fixture setup errors are not intended regressions.
+		const forms = {
+			static: ['import raw from "./asset.js" with { type: "text" };', "export { raw };"],
+			// A static import cannot exercise import()'s literal options argument.
+			dynamic: [
+				'const { default: raw } = await import("./asset.js", { with: { type: "text" } });',
+				"export { raw };",
+			],
+		};
+		for (const [form, lines] of Object.entries(forms)) {
+			it(`returns an export-less JS asset's exact text without executing it through ${form} text mode (I133.${form})`, async () => {
+				const fixtureId = `I133.${form}`;
+				const source = [
+					"// Preserve the indentation and final newline as asset bytes.",
+					`\t${recordEvaluation(fixtureId)}`,
+					'void "JS source with no exports";',
+					"",
+				].join("\n");
+				const dir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`text-only-${form}`),
+						"asset.js": source,
+						"index.ts": [...lines, ENTRY_DEFAULT_EXPORT].join("\n"),
+					}),
+				);
+				const { result: mod, added } = await counting(fixtureId, () => loadRecord(path.join(dir, "index.ts")));
+
+				expect(mod.raw, `${form} text mode must return the exact export-less JS source`).toBe(source);
+				expect(added, `${form} text mode must not execute the asset's top-level side effect`).toEqual([]);
+			});
+		}
+
+		// UNEXECUTED source prediction: the first mixed load gives raw the code
+		// default, so expectMixed's exact-source assertion is the first expected
+		// failure. The later data-only load tests an already-installed source hook;
+		// the edited reload must refresh code and raw bytes without merging them.
+		it("keeps one code token across relative, absolute, file URL and owned require reaches while text stays raw through a later data-only load and an edited reload (I134)", async () => {
+			const fixtureId = "I134";
+			const [original, edited] = ["v1", "v2"].map(version =>
+				[
+					'import "./dependency.js";',
+					esmFileUnderTest(fixtureId, version),
+					`export default ${JSON.stringify(`code-default-${version}`)};`,
+					"",
+				].join("\n"),
+			);
+			assert(typeof original === "string" && typeof edited === "string");
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("mixed-code-and-text"),
+					"shared.js": original,
+					"dependency.js": "export {};",
+					"text-only.ts": [
+						'import raw from "./shared.js" with { type: "text" };',
+						"export { raw };",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+				}),
+			);
+			const target = path.join(dir, "shared.js");
+			const entry = path.join(dir, "index.ts");
+			await Bun.write(
+				entry,
+				[
+					'import codeDefault, { obj, version } from "./shared.js";',
+					`import { obj as absoluteObject, version as absoluteVersion } from ${JSON.stringify(target)};`,
+					`import { obj as fileUrlObject, version as fileUrlVersion } from ${JSON.stringify(url.pathToFileURL(target).href)};`,
+					'import raw from "./shared.js" with { type: "text" };',
+					"export const direct = obj;",
+					"export const directVersion = version;",
+					"export { absoluteObject, absoluteVersion, fileUrlObject, fileUrlVersion, codeDefault, raw };",
+					'export function requireTarget() { return require("./shared.js"); }',
+					ENTRY_DEFAULT_EXPORT,
+				].join("\n"),
+			);
+
+			function expectMixed(
+				mod: Record<string, unknown>,
+				added: readonly string[],
+				source: string,
+				version: string,
+			): void {
+				expect(mod.raw, "Text mode must return original source, including its unrewritten relative import").toBe(
+					source,
+				);
+				expectOneModule(added, mod.direct, mod.viaRequire, {
+					file: "shared.js",
+					tagged: "the relative code import",
+					other: "the load-owned require called after the load returned",
+				});
+				expect(mod.absoluteObject, "The absolute code import must share the relative import's token").toBe(
+					mod.direct,
+				);
+				expect(mod.fileUrlObject, "The file URL code import must share the relative import's token").toBe(
+					mod.direct,
+				);
+				for (const key of ["directVersion", "absoluteVersion", "fileUrlVersion", "viaRequireVersion"]) {
+					expect(mod[key], `${key} must expose the current code version`).toBe(version);
+				}
+				expect(mod.codeDefault, "The ordinary import must retain its code default, not asset bytes").toBe(
+					`code-default-${version}`,
+				);
+			}
+
+			const first = await counting(fixtureId, () => loadAndRequireTarget(entry));
+			expectMixed(first.result, first.added, original, "v1");
+
+			const dataOnly = await counting(fixtureId, () => loadUntaggedRecord(path.join(dir, "text-only.ts")));
+			expect(
+				dataOnly.result.raw,
+				"A later data-only extension must get raw bytes despite the existing source hook",
+			).toBe(original);
+			expect(dataOnly.added, "The later data-only load must not execute shared.js").toEqual([]);
+			const retained = await counting(fixtureId, async () => requireTargetAfterLoad(first.result));
+			expect(retained.result.obj, "A data-only load must not replace the earlier load's code token").toBe(
+				first.result.direct,
+			);
+			expect(retained.added, "The earlier load's owned require must not execute shared.js again").toEqual([]);
+
+			await editFile(target, edited);
+			const second = await counting(fixtureId, () => loadAndRequireTarget(entry));
+			expectMixed(second.result, second.added, edited, "v2");
+			expect(second.result.direct, "The edited reload must allocate its own code token").not.toBe(
+				first.result.direct,
+			);
+			expect(evaluations(fixtureId), "Only the original and edited code loads may execute shared.js").toHaveLength(
+				2,
+			);
+		});
+
+		// UNEXECUTED source prediction: the source hook ignores file mode and
+		// returns the code default instead of a filename. The exact-filename
+		// assertion is the intended first failure, not a parse or setup error.
+		it("returns the resolved absolute filename for a JS file-mode import alongside its code import without another evaluation (I135)", async () => {
+			const fixtureId = "I135";
+			const source = [esmFileUnderTest(fixtureId), 'export default "code-default";', ""].join("\n");
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("mixed-code-and-file"),
+					"asset.js": source,
+					"index.ts": [
+						'import codeDefault, { obj } from "./asset.js";',
+						'import filename from "./asset.js" with { type: "file" };',
+						"export { codeDefault, obj, filename };",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+				}),
+			);
+			const { result: mod, added } = await counting(fixtureId, () => loadRecord(path.join(dir, "index.ts")));
+
+			expect(
+				mod.filename,
+				"File mode must return the resolved absolute filename, not source text or a code export",
+			).toBe(path.join(dir, "asset.js"));
+			expect(mod.codeDefault, "The normal code import must retain the JS default export").toBe("code-default");
+			expect(added, "The code import must evaluate asset.js once; file mode must add no evaluation").toHaveLength(1);
+		});
+
+		// Native text mode returns raw source; empty runtime import() attributes
+		// keep normal code mode. Compare option and attribute access traces to
+		// native import() rather than pinning their order.
+		// UNEXECUTED source prediction: A's import() keeps its identifier options,
+		// so its getter reads match native ones, but the source hook ignores text
+		// mode and serves code. The intended first failure is A's exact-source
+		// assertion. The code and invalid-attribute outcomes remain unobserved.
+		it("dispatches runtime import() options with native getter reads: text stays raw and empty attributes keep the owner's code token while a tagged load waits (I136)", async () => {
+			const fixtureId = "I136";
+			const taggedId = `${fixtureId}.tagged`;
+			const source = `${esmFileUnderTest(fixtureId)}\n`;
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("runtime-import-options"),
+					"shared.js": source,
+					"owner.ts": [
+						'import { obj } from "./shared.js";',
+						"export const direct = obj;",
+						'export function importShared(options) { return import("./shared.js", options); }',
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+					"tagged.ts": heldEntryImporting(taggedId, "./shared.js"),
+				}),
+			);
+			// No extension graph reaches this package, so its same bytes keep native Bun's behaviour.
+			const nativeDir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("runtime-import-options-native"),
+					"shared.js": source,
+				}),
+			);
+			const nativeTarget = path.join(nativeDir, "shared.js");
+			// Generated host code passes runtime options to Bun's import() with no load's rewrite.
+			const nativeImport = new Function("specifier", "options", "return import(specifier, options);") as (
+				specifier: string,
+				options: object,
+			) => Promise<unknown>;
+
+			/** Fresh import() options whose `with` object and attributes log each read into `reads`. */
+			function recordingOptions(attributes: Record<string, unknown>, reads: string[]): object {
+				const logged = <T extends object>(name: string, target: T): T =>
+					new Proxy(target, {
+						get(object, key, receiver) {
+							reads.push(`${name}.get:${String(key)}`);
+							return Reflect.get(object, key, receiver);
+						},
+						has(object, key) {
+							reads.push(`${name}.has:${String(key)}`);
+							return Reflect.has(object, key);
+						},
+						ownKeys(object) {
+							reads.push(`${name}.ownKeys`);
+							return Reflect.ownKeys(object);
+						},
+						getOwnPropertyDescriptor(object, key) {
+							reads.push(`${name}.descriptor:${String(key)}`);
+							return Reflect.getOwnPropertyDescriptor(object, key);
+						},
+					});
+				return logged("options", { with: logged("attributes", { ...attributes }) });
+			}
+
+			/** How an import() settled, as native parity compares it: its export names, or the class of what it threw. */
+			function settlement({ mod, error }: ReachOutcome): string {
+				if (mod) return `linked, exporting ${Object.keys(mod).sort().join(", ")}`;
+				return `threw ${error instanceof Error ? error.constructor.name : typeof error}`;
+			}
+
+			const { result: owner, added: byOwner } = await counting(fixtureId, () =>
+				loadRecord(path.join(dir, "owner.ts")),
+			);
+			const importShared = owner.importShared;
+			assert(typeof importShared === "function", "owner.ts exports no importShared");
+			const { result: nativeCode, added: byNativeCode } = await counting(fixtureId, () => hostImport(nativeTarget));
+
+			/** A's runtime-options import() and the native counterpart's, each with fresh logged options and its own evaluations. */
+			// An arrow keeps importShared's function narrowing; a hoisted function declaration would not.
+			const reachBoth = async (attributes: Record<string, unknown>) => {
+				const ownerReads: string[] = [];
+				const nativeReads: string[] = [];
+				const owned = await counting(fixtureId, () =>
+					reachOutcome(async () => {
+						const got: unknown = await importShared(recordingOptions(attributes, ownerReads));
+						assert(isRecord(got), "owner.ts's import() got no module");
+						return got;
+					}),
+				);
+				const native = await counting(fixtureId, () =>
+					reachOutcome(async () => {
+						const got = await nativeImport(nativeTarget, recordingOptions(attributes, nativeReads));
+						assert(isRecord(got), "host code's import() got no module");
+						return got;
+					}),
+				);
+				return { owned, native, ownerReads, nativeReads };
+			};
+
+			const held = await counting(fixtureId, () => holdLoad(taggedId, path.join(dir, "tagged.ts")));
+			try {
+				const named = {
+					"A's code token": owner.direct,
+					"T's tagged token": held.result.pending.direct,
+					"the native counterpart's token": nativeCode.obj,
+				};
+				expect(byOwner, "A must evaluate its code import of shared.js once").toHaveLength(1);
+				expect(byNativeCode, "The native counterpart's code import must evaluate it once").toHaveLength(1);
+				expect(held.added, "T must evaluate its own tagged shared.js once before holding").toHaveLength(1);
+				expect(held.result.pending.direct, "T must hold a code token apart from A's").not.toBe(owner.direct);
+
+				const text = await reachBoth({ type: "text", extra: "kept" });
+				expect(text.native.result.mod?.default, "Native text mode must return the counterpart's exact bytes").toBe(
+					source,
+				);
+				expect(text.native.added, "Native text mode must not execute the counterpart").toEqual([]);
+				expect(
+					text.owned.result.mod?.default,
+					`A's runtime text mode must return shared.js's exact raw source; it ${settlement(text.owned.result)}`,
+				).toBe(source);
+				expect(text.owned.added, "A's runtime text mode must not execute shared.js").toEqual([]);
+				expect(text.ownerReads, "A's runtime text options must be read as native import() reads them").toEqual(
+					text.nativeReads,
+				);
+
+				const code = await reachBoth({});
+				expect(code.native.result.error, "Native import() must accept an empty attributes object").toBeUndefined();
+				expect(
+					code.owned.result.mod?.obj,
+					`Empty attributes must keep A's own code token; it got ${observedObject(code.owned.result.mod?.obj, named)} and ${settlement(code.owned.result)}`,
+				).toBe(owner.direct);
+				expect(code.owned.added, "Empty attributes must not evaluate shared.js into a new record").toEqual([]);
+				expect(code.ownerReads, "A's runtime code options must be read as native import() reads them").toEqual(
+					code.nativeReads,
+				);
+
+				const invalid = await reachBoth({ type: 42, extra: "kept" });
+				expect(
+					settlement(invalid.owned.result),
+					"A's import() with a non-string attribute value must settle as native import() does",
+				).toBe(settlement(invalid.native.result));
+				expect(invalid.owned.added, "A's invalid attribute value must not evaluate shared.js").toEqual([]);
+				expect(invalid.ownerReads, "A's invalid options must be read as native import() reads them").toEqual(
+					invalid.nativeReads,
+				);
+			} finally {
+				held.result.release();
+				await held.result.settled;
+			}
+		});
+
+		// Static and literal dynamic json modes name their mode in the source; the
+		// runtime form's mode is known only when import() reads its options object.
+		// UNEXECUTED source prediction: graph discovery ignores the json type, or
+		// for the runtime form cannot know it, so Babel parses data.js as code.
+		// Each load is expected to reject before its answer assertion. That
+		// rejection is the decoder bug, not a bad fixture:
+		// the unhooked native counterpart first proves the bytes are valid JSON.
+		const jsonForms = {
+			static: ['import data from "./data.js" with { type: "json" };'],
+			// A static import cannot exercise import()'s literal options argument.
+			dynamic: ['const { default: data } = await import("./data.js", { with: { type: "json" } });'],
+			// Discovery cannot read this mode; it must keep code candidates without parsing data.js first.
+			runtime: [
+				'const options = { with: { type: "json" } };',
+				'const { default: data } = await import("./data.js", options);',
+			],
+		};
+		for (const [form, lines] of Object.entries(jsonForms)) {
+			it(`returns JSON from a JS-suffixed file through ${form} json mode while code discovery still tags its sibling (I137.${form})`, async () => {
+				const fixtureId = `I137.${form}`;
+				const data = '{ "answer": 42 }\n';
+				const dataLines = [...lines, "export const answer = data.answer;"];
+				const nativeDir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`json-js-native-${form}`),
+						"data.js": data,
+						"native.ts": dataLines.join("\n"),
+					}),
+				);
+				const dir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`json-js-${form}`),
+						"data.js": data,
+						"b.ts": esmFileUnderTest(fixtureId),
+						"index.ts": [
+							'import { obj } from "./b.ts";',
+							...dataLines,
+							"export const direct = obj;",
+							ENTRY_DEFAULT_EXPORT,
+						].join("\n"),
+					}),
+				);
+				const native = await hostImport(path.join(nativeDir, "native.ts"));
+				expect(native.answer, "Native json mode must parse the JS-suffixed counterpart's bytes").toBe(42);
+
+				const { result: mod, added } = await counting(fixtureId, () => loadRecord(path.join(dir, "index.ts")));
+				expect(mod.answer, `${form} json mode must parse data.js, not compile it as code`).toBe(42);
+				expect(
+					added.map(moduleUrl => loadTag(moduleUrl) !== null),
+					`Code discovery beside the json import must evaluate b.ts once under the load's tag: ${JSON.stringify(added)}`,
+				).toEqual([true]);
+			});
+		}
+	});
 });
