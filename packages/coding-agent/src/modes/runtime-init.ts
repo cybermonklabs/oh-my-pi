@@ -76,7 +76,10 @@ export interface ExtensionAgentActionsScope {
 	 * only; never touches process-global lifecycle state.
 	 */
 	reviverFactory?: PersistedSubagentReviverFactory;
-	/** TTL applied to call-scoped cold revivals; defaults to 0 (automatic parking disabled). */
+	/**
+	 * TTL applied to call-scoped cold revivals, fixed per session by a host without a global factory
+	 * (ACP). Omitted, a revival keeps the global path's TTL: the prior adoption's, else the live one.
+	 */
 	idleTtlMs?: number;
 }
 

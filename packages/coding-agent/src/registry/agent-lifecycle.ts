@@ -86,7 +86,12 @@ export interface PersistedReviveRefusal {
  */
 export interface ColdReviveOptions {
 	reviverFactory: PersistedSubagentReviverFactory;
-	/** TTL of the cold-revived adoption; defaults to 0 (automatic parking disabled). */
+	/**
+	 * TTL of the cold-revived adoption, fixed by a host that scopes it per session (ACP).
+	 * Omitted, the adoption takes the TTL a revive through the global factory would: the
+	 * prior adoption's, else the resolver installed with that factory, read per revive
+	 * (0, automatic parking disabled, when none is installed).
+	 */
 	idleTtlMs?: number;
 }
 
@@ -664,7 +669,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (revive) {
 				adoption = {
 					ref,
-					idleTtlMs: coldRevive ? (coldRevive.idleTtlMs ?? 0) : (prior?.idleTtlMs ?? this.#persistedReviveTtlMs()),
+					idleTtlMs: coldRevive?.idleTtlMs ?? prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
 					revive,
 					onRelease: prior?.onRelease,
 				};
