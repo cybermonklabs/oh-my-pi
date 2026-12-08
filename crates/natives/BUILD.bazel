@@ -216,8 +216,14 @@ _NATIVES_WORKSPACE_DEPS = [
 rust_shared_library(
     name = "pi_natives",
     lint_config = "//bazel/lints:workspace_lints",
+    srcs = _NATIVES_SOURCES["srcs"],
+    aliases = _NATIVES_SOURCES["aliases"],
+    compile_data = _NATIVES_SOURCES["compile_data"],
     crate_features = [],
+    edition = _NATIVES_SOURCES["edition"],
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env = _NATIVES_SOURCES["rustc_env"],
+    rustc_env_files = _NATIVES_SOURCES["rustc_env_files"],
     rustc_flags = select({
         "@platforms//cpu:x86_64": _X64_RUSTC_FLAGS,
         "//conditions:default": [],
@@ -259,8 +265,8 @@ rust_shared_library(
         "//bazel/triples:aarch64-pc-windows-msvc": ["-Ctarget-feature=+crt-static"],
         "//conditions:default": [],
     }),
+    version = _NATIVES_SOURCES["version"],
     deps = all_crate_deps(normal = True) + _NATIVES_WORKSPACE_DEPS + ["//crates/shell"],
-    **_NATIVES_SOURCES
 )
 
 rust_test(
@@ -276,13 +282,19 @@ rust_test(
 
 rust_test(
     name = "pi_natives_test",
+    srcs = _NATIVES_SOURCES["srcs"],
+    aliases = _NATIVES_SOURCES["aliases"],
+    compile_data = _NATIVES_SOURCES["compile_data"],
     crate_name = "pi_natives",
+    edition = _NATIVES_SOURCES["edition"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env = _NATIVES_SOURCES["rustc_env"],
+    rustc_env_files = _NATIVES_SOURCES["rustc_env_files"],
+    version = _NATIVES_SOURCES["version"],
     deps = all_crate_deps(normal = True, normal_dev = True) + _NATIVES_WORKSPACE_DEPS + select({
         "@platforms//os:linux": ["//crates/shell:shell_test_support"],
         # xkeysym is a dev-dependency everywhere, but cargo-bazel folds it into
         # the Linux normal deps. Add it only where the merged deps omit it.
         "//conditions:default": ["//crates/shell", "@crates//:xkeysym"],
     }),
-    **_NATIVES_SOURCES
 )
