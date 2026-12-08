@@ -9,6 +9,7 @@
 ### Fixed
 
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- `getNativesDir()` and `getNativeGrammarsDir()` now share the addon's process-stable, profile-independent resolver while retaining native, download, config-root and config-directory overrides.
 
 ## [19.4.8] - 2026-12-07
 

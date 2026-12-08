@@ -22,7 +22,7 @@ import {
 	toError,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
-import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import { daemonEnvFromParent, resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -211,7 +211,12 @@ function dial(): Promise<IpcConnection> {
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const cwd = spawn.cwd ?? daemonDir();
-	const env = workerEnvFromParent();
+	// These identify the endpoint the client already selected, even when a
+	// project dotenv supplied the directory inputs removed from the base env.
+	const env = daemonEnvFromParent({
+		[DAEMON_DIR_ENV]: path.resolve(daemonDir()),
+		[DAEMON_TCP_ENV]: process.env[DAEMON_TCP_ENV] ?? "",
+	});
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });

@@ -6,7 +6,9 @@
  */
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
+import { NATIVES_DIR_HANDOFF_ENV_KEY, nativesDirHandoff } from "@oh-my-pi/pi-natives/natives-dir";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import { commandEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { processStartTime } from "./children";
 import { liveHandover } from "./launch";
@@ -455,11 +457,10 @@ class Daemon {
 		await this.#closeTransport();
 		const [command, ...rest] = hello.client.exe;
 		const application = Bun.which(command) ?? command;
-		const env: Record<string, string> = {};
-		for (const name in process.env) {
-			const value = process.env[name];
-			if (value !== undefined) env[name] = value;
-		}
+		const env = commandEnvFromParent();
+		// execReplace keeps this pid and parent, unlike a newly spawned omp child.
+		// Reissue the consumed handoff so the successor keeps the frozen directory.
+		env[NATIVES_DIR_HANDOFF_ENV_KEY] = nativesDirHandoff(env, { parent: process.ppid });
 		env[DAEMON_RESUME_ENV] = "1";
 		// Output read from here on would have no log to land in: leave it in the pipes for the successor.
 		await this.#units.pauseOutput();
@@ -472,7 +473,17 @@ class Daemon {
 			// Closed explicitly so no store fd crosses the exec, whatever its close-on-exec flag.
 			this.#store.close();
 			this.#lock.release();
-			execReplace(application, [command, ...rest, DAEMON_WORKER_ARG], env, keepFds);
+			execReplace(
+				application,
+				[
+					command,
+					...(rest.length > 0 && !rest.includes("--no-env-file") ? ["--no-env-file"] : []),
+					...rest,
+					DAEMON_WORKER_ARG,
+				],
+				env,
+				keepFds,
+			);
 		} catch (error) {
 			logger.error("Daemon re-exec failed; resuming service", { application, error: errorMessage(error) });
 			// Idempotent; still held when the store failed to close.

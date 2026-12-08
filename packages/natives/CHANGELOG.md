@@ -5,6 +5,10 @@
 ### Fixed
 
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- Native addons and downloaded grammars now share one profile-independent directory, fixed before omp applies dotenv and inherited privately by omp workers.
+- Embedded addons verify SHA-256 and publish durably into their build's private cache; cleanup retains recently used and in-use builds for safe concurrent starts.
+- Windows native packages record addon size and SHA-256 and stage each build into its own digest-named directory, without locking the package-manager copy.
+- Workspace addons now report when their recorded Rust sources differ from the checkout, including edits during a build and generated build-script inputs.
 
 ## [19.4.8] - 2026-12-07
 

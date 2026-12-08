@@ -5,7 +5,7 @@
  * @typedef {Object} EmbeddedAddonFile
  * @property {string} filename
  * @property {number} size Decompressed `.node` size in bytes.
- * @property {string} hash Build-time xxHash64 (hex) of the decompressed addon.
+ * @property {string} sha256 SHA-256 of the decompressed `.node`, hex.
  * @property {string} zstdPath Embedded zstd frame holding the addon bytes.
  */
 
@@ -13,7 +13,7 @@
  * @typedef {Object} EmbeddedAddon
  * @property {string} platformTag
  * @property {string} version
- * @property {EmbeddedAddonFile} file
+ * @property {EmbeddedAddonFile} file The one addon this binary embeds.
  */
 
 /** @type {EmbeddedAddon|null} */

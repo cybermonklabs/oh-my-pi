@@ -5,6 +5,7 @@
  */
 import { FdStream, Process, reapChild, spawnRaw } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { managedChildEnv } from "../subprocess/worker-client";
 import type { ChildExit, ChildSpawn, ManagedChild, ManagedChildState } from "./module";
 
 /** How long a reaped child's pipes get to deliver output written right before its exit. */
@@ -170,9 +171,14 @@ class RawManagedChild implements ManagedChild {
 	}
 }
 
-/** Spawn `spec` in its own process group with three raw pipes. The env is used exactly as given. */
+/** Spawn spec in its own process group, readdressing only an omp child's private handoff. */
 export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
-	const raw = spawnRaw({ application: spec.application, args: spec.args, env: spec.env, cwd: spec.cwd });
+	const raw = spawnRaw({
+		application: spec.application,
+		args: spec.args,
+		env: managedChildEnv(spec.env),
+		cwd: spec.cwd,
+	});
 	return new RawManagedChild({
 		pid: raw.pid,
 		startedAt: processStartTime(raw.pid) ?? Date.now(),

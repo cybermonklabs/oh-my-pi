@@ -15,7 +15,7 @@ import { $ } from "bun";
 import { DisasmUnavailableError } from "../disasm/backend";
 import { type DownloadTracker, trackDownload, withDownload } from "../downloads/activity";
 import { ensureManagedVenv } from "../eval/py/venv";
-import { workerEnvFromParent } from "../subprocess/worker-client";
+import { commandEnvFromParent } from "../subprocess/worker-client";
 import { downloadFile } from "../downloads/file";
 import { ghidraHostSupported, ghidraNativesPlatform } from "./platform";
 
@@ -142,7 +142,7 @@ async function ensureManagedNatives(installDir: string, javaHome: string, root: 
 	try {
 		const result = await $`${path.join(installDir, "support", "gradle", "gradlew")} --no-daemon buildNatives`
 			.cwd(path.join(installDir, "support", "gradle"))
-			.env(workerEnvFromParent({ JAVA_HOME: javaHome, GRADLE_USER_HOME: path.join(root, "gradle") }))
+			.env(commandEnvFromParent({ JAVA_HOME: javaHome, GRADLE_USER_HOME: path.join(root, "gradle") }))
 			.quiet()
 			.nothrow();
 		exitCode = result.exitCode;
