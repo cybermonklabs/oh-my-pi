@@ -40,8 +40,9 @@
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
 //!
 //! An external refused at `exec` because its line is too long (`E2BIG`, or
-//! `ENAMETOOLONG` past `_POSIX_ARG_MAX` with paths that fit) normally keeps the
-//! shell's diagnostic and status 126. On Unix, a generated program `exec`
+//! `ENAMETOOLONG` past `_POSIX_ARG_MAX` with paths that fit, or `ENOMEM` past
+//! gVisor's 2 MiB of argument strings) normally keeps the shell's diagnostic
+//! and status 126. On Unix, a generated program `exec`
 //! instead returns the error without printing when
 //! [`ShellCommand::too_long_as_error`] asks for it, so xargs and find can split
 //! the line. The wrappers `env`, `ifne`, `nohup` and `timeout` forward that
