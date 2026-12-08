@@ -51,9 +51,9 @@ async function startSleep(table: UnitTable, cwd: string, detached: boolean): Pro
 		scope: GLOBAL_SCOPE,
 		key: KEY,
 		proc: {
-			application: "sleep",
-			args: ["600"],
-			env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+			application: process.execPath,
+			args: ["-e", "setInterval(() => {}, 60_000);"],
+			env: {},
 			cwd,
 			pty: false,
 		},
@@ -111,7 +111,7 @@ function interceptSaves(store: DaemonStore) {
 	return { state, restore: () => spy.mockRestore() };
 }
 
-describe.skipIf(process.platform === "win32")("daemon unit persistence retry and backoff", () => {
+describe("daemon unit persistence retry and backoff", () => {
 	it("backs off a write that keeps failing, warns once, and writes once the store takes writes", async () => {
 		const harness = await IsolatedDaemon.create();
 		const projectDir = path.join(harness.dir, "project");
@@ -261,3 +261,72 @@ describe.skipIf(process.platform === "win32")("daemon unit persistence retry and
 		}, 30_000);
 	}
 });
+
+for (const kind of ["exit", "ready", "logs"] as const) {
+	it(`retries a pinned pipe unit's failed write during a pending ${kind} wait without another request`, async () => {
+		const harness = await IsolatedDaemon.create();
+		const store = DaemonStore.open(daemonDbPath());
+		const table = await startTable(store);
+		const saves = interceptSaves(store);
+		const { warned, restore: restoreWarnings } = countWarnings();
+		const controller = new AbortController();
+		let waiting: Promise<unknown> | undefined;
+		try {
+			const opened = await table.open(makeConnection(), {
+				kind: "proc",
+				scope: GLOBAL_SCOPE,
+				key: KEY,
+				proc: {
+					application: process.execPath,
+					args: ["-e", "setInterval(() => {}, 60_000);"],
+					env: {},
+					cwd: harness.dir,
+					pty: false,
+					ready: { log: "never printed", timeoutMs: 60_000 },
+				},
+				policy: { hold: "persist", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
+				lease: false,
+				awaitReady: false,
+			});
+			const pid = opened.unit.pids[0];
+			if (pid === undefined) throw new Error("no pipe unit started");
+			harness.track(pid);
+			expect(store.loadUnits().find(unit => unit.key === KEY)?.pidStartMark).toBeTruthy();
+			saves.state.failing = true;
+			await table.mode({ op: "mode", unit: KEY, mode: "persist" });
+			expect(warned.failed).toBe(1);
+			waiting =
+				kind === "logs"
+					? table.logs(
+							{ op: "logs", unit: KEY, lines: 10, head: false, follow: true, timeoutMs: 60_000 },
+							controller.signal,
+						)
+					: table.wait({ op: "wait", unit: KEY, for: kind, timeoutMs: 60_000 }, controller.signal);
+			let finished = false;
+			void waiting.then(
+				() => {
+					finished = true;
+				},
+				() => {
+					finished = true;
+				},
+			);
+			const failedWrites = saves.state.calls;
+			saves.state.failing = false;
+			while (warned.again === 0) await Bun.sleep(20);
+			expect(saves.state.calls).toBeGreaterThan(failedWrites);
+			expect(warned).toEqual({ failed: 1, again: 1 });
+			expect(finished).toBe(false);
+			controller.abort();
+			await expect(waiting).rejects.toThrow(/cancel/i);
+		} finally {
+			controller.abort();
+			await waiting?.catch(() => undefined);
+			saves.restore();
+			restoreWarnings();
+			await table.shutdown();
+			store.close();
+			await harness.dispose();
+		}
+	}, 30_000);
+}

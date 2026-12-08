@@ -126,6 +126,9 @@ async fn a_run_ends_when_its_consumer_stops_reading() {
 		.expect("the run waited for a consumer that stopped reading")
 		.expect("execute should succeed");
 	assert_eq!(result.exit_code, Some(0));
+	assert!(!result.cancelled);
+	assert!(!result.timed_out);
+	assert!(result.output_incomplete, "aborting the parked reader must report missing output");
 }
 
 /// The same for `execute_shell_streams`, whose byte reader must park on its
@@ -149,11 +152,14 @@ fn a_streams_run_ends_when_its_consumer_stops_reading() {
 			ShellExecuteOptions { command: "echo parked".to_string(), ..Default::default() };
 		let streams = StreamSinks { stdout: Some(tx), stderr: None };
 		let run = execute_shell_streams(options, streams, CancelToken::default());
-		let _ = done_tx.send(runtime.block_on(run).map(|result| result.exit_code));
+		let _ = done_tx.send(runtime.block_on(run));
 	});
-	let exit_code = done
+	let result = done
 		.recv_timeout(Duration::from_secs(30))
 		.expect("the run waited for a consumer that stopped reading")
 		.expect("execute should succeed");
-	assert_eq!(exit_code, Some(0));
+	assert_eq!(result.exit_code, Some(0));
+	assert!(!result.cancelled);
+	assert!(!result.timed_out);
+	assert!(result.output_incomplete, "aborting the parked byte reader must report missing output");
 }

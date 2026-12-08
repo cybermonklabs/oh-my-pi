@@ -1182,25 +1182,6 @@ async fn wait_until_running(pid: i32, program: &str) -> ProcInfo {
 	}
 }
 
-/// Waits until `pid` runs `program`, the program its `sh` execs, and pins
-/// it. Only then may a test stop it: gVisor's `execve` discards the stop
-/// signals still pending when it replaces the image (Linux keeps them, and
-/// the program stops on its way out of `execve`), so a job stopped during
-/// its exec would run on and never stop.
-#[cfg(unix)]
-async fn wait_until_running(pid: i32, program: &str) -> ProcInfo {
-	time::timeout(Duration::from_secs(20), async {
-		loop {
-			if let Some(process) = proc::info(pid).filter(|process| process.name == program) {
-				return process;
-			}
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.unwrap_or_else(|_| panic!("process {pid} did not run {program}"))
-}
-
 /// The pid a test script wrote to `pidfile` (`echo $$ > pidfile`).
 #[cfg(unix)]
 async fn wait_for_pidfile(pidfile: &std::path::Path) -> i32 {

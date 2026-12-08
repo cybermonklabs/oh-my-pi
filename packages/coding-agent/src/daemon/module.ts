@@ -44,6 +44,8 @@ export interface ChildExit {
  */
 export interface ManagedChild {
 	readonly pid: number;
+	/** False once reaped or unreaped-child ownership is lost; output may still be draining. */
+	readonly running: boolean;
 	/** False once more than 1 MiB is unwritten. */
 	write(data: string | Uint8Array): boolean;
 	drained(): Promise<void>;

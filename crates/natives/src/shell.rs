@@ -725,9 +725,9 @@ pub struct ShellRunResult {
 	/// with it off.
 	pub errexit:           bool,
 	/// The output callback stopped receiving output before the command's
-	/// output ended: a forward stalled past the per-chunk deadline or the
-	/// callback failed, and later output was discarded so the child could not
-	/// wedge. The exit status is still the command's own.
+	/// output ended: a reader exceeded its shutdown deadline, a forward
+	/// stalled past the per-chunk deadline, or the callback failed. Later
+	/// output may be missing. The exit status is still the command's own.
 	pub output_incomplete: bool,
 }
 
@@ -742,7 +742,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			working_dir:       value.working_dir,
 			moved_cwd:         value.moved_cwd,
 			errexit:           value.errexit,
-			output_incomplete: false,
+			output_incomplete: value.output_incomplete,
 		}
 	}
 }
@@ -1095,8 +1095,8 @@ const INTERRUPTED_DRAIN_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// pipe reader can otherwise keep a sender alive forever; aborting the pump
 /// drops its `flume::Receiver`, disconnecting that reader.
 ///
-/// Marks `result` `output_incomplete` when the pump stopped before the output
-/// ended, so a run whose tail was discarded never reads as lossless.
+/// Also marks `result` `output_incomplete` when the pump stopped before the
+/// output ended, preserving any incompleteness already reported by the reader.
 async fn await_drain(
 	handle: Option<napi::tokio::task::JoinHandle<bool>>,
 	result: &mut Result<ShellRunResult>,
@@ -1118,7 +1118,7 @@ async fn await_drain(
 		handle.await.unwrap_or(false)
 	};
 	if let Ok(result) = result {
-		result.output_incomplete = !complete;
+		result.output_incomplete |= !complete;
 	}
 }
 
@@ -1258,6 +1258,104 @@ mod tests {
 			!result.expect("run result").output_incomplete,
 			"a fully drained run must not be marked incomplete"
 		);
+	}
+
+	/// A healthy pump cannot recover bytes left unread when core's bounded
+	/// shutdown aborts a backpressured reader. Both shell entrypoints must keep
+	/// that loss flag even when every accepted bridge chunk is forwarded.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn await_drain_preserves_core_incompleteness_after_a_clean_pump_drain() {
+		use std::os::fd::AsRawFd as _;
+
+		// As in core's output_drain::pipe_capacity, measure a real pipe rather
+		// than assuming a kernel default. Core uses the same std::io::pipe.
+		let capacity = {
+			let (reader, _writer) = std::io::pipe().expect("capacity probe");
+			// SAFETY: F_GETPIPE_SZ only queries the pipe, kept open by reader.
+			let size = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
+			usize::try_from(size).expect("F_GETPIPE_SZ")
+		};
+		// A pipeful of newlines makes the reader's first decoded chunk
+		// nonempty. The last one-byte sentinel cannot fit until that read
+		// frees space, then remains unread while the first send is parked.
+		let command = format!("printf '%s' '{}'; printf S", "\n".repeat(capacity));
+
+		for persistent in [false, true] {
+			time::timeout(FORWARD_STALL_TIMEOUT / 2, async {
+				let (tx, rx) = flume::bounded::<String>(BRIDGE_QUEUE_CHUNKS);
+				let (entered_tx, entered) = flume::bounded::<()>(1);
+				let (release, gate) = flume::bounded::<()>(1);
+				let (observed_tx, observed) = flume::bounded(1);
+				let handle = napi::tokio::spawn(async move {
+					let mut received = String::new();
+					let mut first = true;
+					let complete =
+						pump_chunks(rx, FORWARD_STALL_TIMEOUT, None, async |payload: String| {
+							if first {
+								first = false;
+								entered_tx.try_send(()).expect("signal first forward");
+								gate.recv_async().await.expect("release first forward");
+							}
+							received.push_str(&payload);
+							true
+						})
+						.await;
+					observed_tx
+						.try_send((complete, received))
+						.expect("record pump completion");
+					complete
+				});
+				let mut accepted = "primed\n".to_string();
+				tx.send(accepted.clone()).expect("prime the pump");
+				entered.recv_async().await.expect("first forward entered");
+				for i in 0..BRIDGE_QUEUE_CHUNKS {
+					let chunk = format!("accepted-{i}\n");
+					accepted.push_str(&chunk);
+					tx.try_send(chunk).expect("fill the held bridge queue");
+				}
+				assert_eq!(tx.len(), BRIDGE_QUEUE_CHUNKS);
+
+				let core = if persistent {
+					CoreShell::new(None)
+						.run(
+							CoreShellRunOptions { command: command.clone(), ..Default::default() },
+							Some(tx),
+							CancelToken::default(),
+						)
+						.await
+				} else {
+					super::core_execute_shell(
+						super::CoreShellExecuteOptions { command: command.clone(), ..Default::default() },
+						Some(tx),
+						CancelToken::default(),
+					)
+					.await
+				}
+				.expect("real core run must finish while the forward is held");
+				let mut result = Ok(ShellRunResult::from(core));
+				release
+					.try_send(())
+					.expect("release before the forward stalls");
+				await_drain(Some(handle), &mut result).await;
+
+				let (complete, received) = observed
+					.recv_async()
+					.await
+					.expect("pump completion and forwarded output");
+				assert!(complete, "the pump must drain every accepted chunk cleanly");
+				assert!(received.starts_with(&accepted), "accepted output was lost or reordered");
+				assert!(!received.contains('S'), "the fixture must leave the written sentinel unread");
+				let result = result.expect("native run result");
+				assert_eq!(result.exit_code, Some(0));
+				assert!(!result.cancelled);
+				assert!(!result.timed_out);
+				assert!(result.minimized.is_none());
+				assert!(result.output_incomplete, "a clean pump must not hide core reader loss");
+			})
+			.await
+			.expect("core shutdown and bridge drain must finish before the forward stall deadline");
+		}
 	}
 
 	/// Regression for #18250: when the pump stops forwarding before the output

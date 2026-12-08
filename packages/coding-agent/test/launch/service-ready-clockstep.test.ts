@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { daemonClient } from "../../src/daemon/client";
-import type { DaemonClient, DaemonOp } from "../../src/daemon/protocol";
+import type { DaemonClient, DaemonOp, OpenResult } from "../../src/daemon/protocol";
 import { startService, stopService } from "../../src/launch/services";
 import type { ToolSession } from "../../src/tools";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
@@ -41,7 +41,61 @@ async function withDaemon(body: (session: ToolSession, client: DaemonClient) => 
 	}
 }
 
-describe.skipIf(process.platform === "win32")("service ready wait on the monotonic clock", () => {
+/**
+ * Replacing a suspended Unix service consumes the real 2 s stop grace. A nonzero
+ * delay instead holds the replacement's real open request before launch, giving
+ * every platform the same request-versus-launch timing control without SIGSTOP.
+ */
+async function replaceTakes(
+	session: ToolSession,
+	client: DaemonClient,
+	released: boolean,
+	delayBeforeLaunchMs = 0,
+): Promise<number> {
+	const realRequest = client.request.bind(client);
+	let opens = 0;
+	const requestSpy =
+		released || delayBeforeLaunchMs > 0
+			? spyOn(client, "request").mockImplementation((async (operation: DaemonOp, signal?: AbortSignal) => {
+					if (operation.op === "open" && ++opens > 1 && delayBeforeLaunchMs > 0)
+						await Bun.sleep(delayBeforeLaunchMs);
+					const result = await realRequest(operation, signal);
+					if (released && operation.op === "open") delete (result as OpenResult).launchedMsAgo;
+					return result;
+				}) as typeof client.request)
+			: undefined;
+	try {
+		const neverInterrupted = new AbortController();
+		const replaced = await startService(
+			session,
+			{ name: NAME, command: "echo armed; sleep 600", pty: false, ready: { log: "armed", timeout: 60 } },
+			undefined,
+			neverInterrupted.signal,
+		);
+		expect(replaced.readyTimedOut).toBe(false);
+		if (delayBeforeLaunchMs === 0) {
+			const pid = replaced.daemon.pids[0];
+			if (pid === undefined) throw new Error("the replaced service has no pid");
+			expect(Process.fromPid(pid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
+		}
+		const requested = performance.now();
+		const outcome = await startService(
+			session,
+			{ name: NAME, command: "sleep 600", pty: false, ready: { log: "never printed", timeout: 3 } },
+			undefined,
+			neverInterrupted.signal,
+		);
+		expect({ readyTimedOut: outcome.readyTimedOut, interrupted: outcome.readyInterrupted }).toEqual({
+			readyTimedOut: true,
+			interrupted: false,
+		});
+		return performance.now() - requested;
+	} finally {
+		requestSpy?.mockRestore();
+	}
+}
+
+describe("service ready wait on the monotonic clock", () => {
 	it("times a service's ready wait on the monotonic clock: a backward step of the wall clock does not hold it", async () => {
 		await withDaemon(async (session, client) => {
 			const realNow = Date.now.bind(Date);
@@ -82,37 +136,23 @@ describe.skipIf(process.platform === "win32")("service ready wait on the monoton
 		});
 	}, 30_000);
 
-	it("counts a service's ready wait from its launch: the stop of the service it replaces does not use it up", async () => {
-		await withDaemon(async session => {
-			const neverInterrupted = new AbortController();
-			// Replacing a service takes the daemon's 2 s stop grace before the KILL, all before the new service's launch.
-			// Once ready, the replaced service is stopped (`SIGSTOP`): its process shell cannot run the `SIGTERM` handler
-			// that cancels its command, so the daemon's TERM stays pending through the grace.
-			const replaced = await startService(
-				session,
-				{ name: NAME, command: "echo armed; sleep 600", pty: false, ready: { log: "armed", timeout: 60 } },
-				undefined,
-				neverInterrupted.signal,
-			);
-			expect(replaced.readyTimedOut).toBe(false);
-			const replacedPid = replaced.daemon.pids[0];
-			if (replacedPid === undefined) throw new Error("the replaced service has no pid");
-			expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
-			const requested = performance.now();
-			const outcome = await startService(
-				session,
-				{ name: NAME, command: "sleep 600", pty: false, ready: { log: "never printed", timeout: 3 } },
-				undefined,
-				neverInterrupted.signal,
-			);
-			const took = performance.now() - requested;
-			expect({ readyTimedOut: outcome.readyTimedOut, interrupted: outcome.readyInterrupted }).toEqual({
-				readyTimedOut: true,
-				interrupted: false,
+	// Windows has no SIGSTOP; Process::kill terminates it whatever the signal.
+	// Portable delayed-open controls below cover the same launch-relative deadline there.
+	it.skipIf(process.platform === "win32")(
+		"counts a service's ready wait from its launch: the stop of the service it replaces does not use it up",
+		async () => {
+			await withDaemon(async (session, client) => {
+				expect(await replaceTakes(session, client, false)).toBeGreaterThanOrEqual(2_000 + 3_000 - 50);
 			});
-			// At least the 2 s stop and then the whole 3 s wait; a wait counted from the request ends about 1 s after
-			// the launch, 3 s after the request. 50 ms is the timers' own slack.
-			expect(took).toBeGreaterThanOrEqual(2_000 + 3_000 - 50);
-		});
-	}, 30_000);
+		},
+		30_000,
+	);
+
+	for (const released of [false, true]) {
+		it(`counts readiness from launch after a delayed replacement request (${released ? "legacy" : "current"} reply)`, async () => {
+			await withDaemon(async (session, client) => {
+				expect(await replaceTakes(session, client, released, 2_000)).toBeGreaterThanOrEqual(2_000 + 3_000 - 50);
+			});
+		}, 30_000);
+	}
 });

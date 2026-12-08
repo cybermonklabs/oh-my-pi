@@ -9,7 +9,7 @@ use std::{
 	os::unix::ffi::OsStrExt as _,
 	path::Path,
 	sync::Arc,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use async_trait::async_trait;

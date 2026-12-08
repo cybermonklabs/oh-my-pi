@@ -7,7 +7,7 @@ use std::{
 	sync::Arc,
 	task::{Context, Poll, Wake, Waker},
 	thread,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use bstr::{BString, ByteSlice};

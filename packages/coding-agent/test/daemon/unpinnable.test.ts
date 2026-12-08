@@ -168,7 +168,7 @@ function persistedMark(dbPath: string): string | null {
 	return readStoredUnits(dbPath).find(unit => unit.key === KEY)?.pidStartMark ?? null;
 }
 
-describe.skipIf(process.platform === "win32")("daemon unit table with a detached unit it cannot pin", () => {
+describe("daemon unit table with a detached unit it cannot pin", () => {
 	it("recovers a detached unit that cannot be pinned but still runs", async () => {
 		await withRecoveredDetachedUnit("recovery", expectRunningUntilKilled);
 	}, 20_000);
@@ -210,6 +210,7 @@ async function withMarklessUnit(
 		pid: number,
 		mark: string | null | undefined,
 		dbPath: string,
+		failing: { now: boolean; onFailure?: () => void },
 	) => Promise<void>,
 ): Promise<void> {
 	const isolated = await IsolatedDaemon.create();
@@ -217,10 +218,14 @@ async function withMarklessUnit(
 	await fs.mkdir(projectDir);
 	const dbPath = daemonDbPath();
 	const realFromPid = Process.fromPid.bind(Process);
-	const failing = { now: true };
-	const spy = spyOn(Process, "fromPid").mockImplementation(candidate =>
-		failing.now && candidate !== process.pid ? null : realFromPid(candidate),
-	);
+	const failing: { now: boolean; onFailure?: () => void } = { now: true };
+	const spy = spyOn(Process, "fromPid").mockImplementation(candidate => {
+		if (failing.now && candidate !== process.pid) {
+			failing.onFailure?.();
+			return null;
+		}
+		return realFromPid(candidate);
+	});
 	const store = DaemonStore.open(dbPath);
 	const table = await startTable(store);
 	try {
@@ -229,9 +234,9 @@ async function withMarklessUnit(
 			scope: GLOBAL_SCOPE,
 			key: KEY,
 			proc: {
-				application: "sleep",
-				args: ["600"],
-				env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+				application: process.execPath,
+				args: ["-e", "setInterval(() => {}, 60_000);"],
+				env: {},
 				cwd: projectDir,
 				pty: false,
 			},
@@ -246,7 +251,7 @@ async function withMarklessUnit(
 		isolated.track(pid);
 		expect(persistedMark(dbPath)).toBeNull();
 		failing.now = false;
-		await body(table, store, pid, realFromPid(pid)?.startMark, dbPath);
+		await body(table, store, pid, realFromPid(pid)?.startMark, dbPath, failing);
 		const stopped = await table.stop({ op: "stop", unit: REF, timeoutMs: 2_000 });
 		expect(["exited", "failed"]).toContain(stopped.unit.state);
 		await untilNotRunning(pid);
@@ -258,40 +263,37 @@ async function withMarklessUnit(
 	}
 }
 
-describe.skipIf(process.platform === "win32")(
-	"daemon unit table with a unit whose mark could not be read at spawn",
-	() => {
-		for (const detached of [true, false]) {
-			const kind = detached ? "detached" : "pipe";
-			it(`reads the mark of its own ${kind} unit at a later refresh`, async () => {
-				await withMarklessUnit(detached, async (table, _store, _pid, mark, dbPath) => {
+describe("daemon unit table with a unit whose mark could not be read at spawn", () => {
+	for (const detached of [true, false]) {
+		const kind = detached ? "detached" : "pipe";
+		it(`reads the mark of its own ${kind} unit at a later refresh`, async () => {
+			await withMarklessUnit(detached, async (table, _store, _pid, mark, dbPath) => {
+				await snapshotOf(table);
+				expect(persistedMark(dbPath)).toBe(mark ?? "no mark");
+			});
+		}, 20_000);
+
+		it(`writes the mark of its own ${kind} unit again after a write that failed`, async () => {
+			await withMarklessUnit(detached, async (table, store, _pid, mark, dbPath) => {
+				const realSave = store.saveUnit.bind(store);
+				let refuse = true;
+				const saveSpy = spyOn(store, "saveUnit").mockImplementation((unit: StoredUnit) => {
+					if (refuse && unit.key === KEY) throw new Error("EROFS: read-only file system");
+					return realSave(unit);
+				});
+				try {
+					await snapshotOf(table);
+					expect(persistedMark(dbPath)).toBeNull();
+					refuse = false;
 					await snapshotOf(table);
 					expect(persistedMark(dbPath)).toBe(mark ?? "no mark");
-				});
-			}, 20_000);
-
-			it(`writes the mark of its own ${kind} unit again after a write that failed`, async () => {
-				await withMarklessUnit(detached, async (table, store, _pid, mark, dbPath) => {
-					const realSave = store.saveUnit.bind(store);
-					let refuse = true;
-					const saveSpy = spyOn(store, "saveUnit").mockImplementation((unit: StoredUnit) => {
-						if (refuse && unit.key === KEY) throw new Error("EROFS: read-only file system");
-						return realSave(unit);
-					});
-					try {
-						await snapshotOf(table);
-						expect(persistedMark(dbPath)).toBeNull();
-						refuse = false;
-						await snapshotOf(table);
-						expect(persistedMark(dbPath)).toBe(mark ?? "no mark");
-					} finally {
-						saveSpy.mockRestore();
-					}
-				});
-			}, 20_000);
-		}
-	},
-);
+				} finally {
+					saveSpy.mockRestore();
+				}
+			});
+		}, 20_000);
+	}
+});
 
 async function withRecoveredOrphan(
 	recordedStart: (orphanMark: string) => string | undefined,
@@ -303,7 +305,10 @@ async function withRecoveredOrphan(
 	await fs.mkdir(projectDir);
 	const dbPath = daemonDbPath();
 	const now = Date.now();
-	const orphan = Bun.spawn(["sleep", "600"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+	const orphan = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000);"], {
+		detached: true,
+		stdio: ["ignore", "ignore", "ignore"],
+	});
 	isolated.track(orphan.pid);
 	const orphanMark = Process.fromPid(orphan.pid)?.startMark;
 	if (orphanMark == null) throw new Error("the orphan cannot be pinned");
@@ -318,8 +323,8 @@ async function withRecoveredOrphan(
 			label: KEY,
 			policy,
 			proc: {
-				application: "sleep",
-				args: ["600"],
+				application: process.execPath,
+				args: ["-e", "setInterval(() => {}, 60_000);"],
 				env: {},
 				cwd: projectDir,
 				pty: false,
@@ -371,7 +376,7 @@ const REAPED: { state: UnitSnapshot["state"]; pid: number | undefined; exitReaso
 	exitReason: "daemon exited",
 };
 
-describe.skipIf(process.platform === "win32")("daemon unit table with a non-detached orphan it cannot pin", () => {
+describe("daemon unit table with a non-detached orphan it cannot pin", () => {
 	it("keeps the record, kills nothing by pid, and kills the orphan through the pin once it pins", async () => {
 		await withRecoveredOrphan(
 			own => own,
@@ -383,7 +388,8 @@ describe.skipIf(process.platform === "win32")("daemon unit table with a non-deta
 				const reaped = await waitForExit(harness.table);
 				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 				await orphan.exited;
-				expect(orphan.signalCode).toBe("SIGTERM");
+				if (process.platform === "win32") expect(signalReaches(orphan.pid)).toBe(false);
+				else expect(orphan.signalCode).toBe("SIGTERM");
 			},
 		);
 	}, 20_000);
@@ -434,3 +440,28 @@ describe.skipIf(process.platform === "win32")("daemon unit table with a non-deta
 		]);
 	}, 20_000);
 });
+
+it("recovers its own pipe child's missing mark while an exit wait is pending without another request", async () => {
+	await withMarklessUnit(false, async (table, _store, _pid, mark, dbPath, failing) => {
+		const attempted = Promise.withResolvers<void>();
+		failing.now = true;
+		failing.onFailure = attempted.resolve;
+		const controller = new AbortController();
+		const waiting = table.wait({ op: "wait", unit: REF, for: "exit", timeoutMs: 60_000 }, controller.signal);
+		void waiting.catch(() => undefined);
+		try {
+			await attempted.promise;
+			failing.onFailure = undefined;
+			failing.now = false;
+			while (persistedMark(dbPath) === null) await Bun.sleep(20);
+			expect(mark).not.toBeNull();
+			expect(mark).not.toBeUndefined();
+			expect(persistedMark(dbPath)).toBe(mark);
+		} finally {
+			failing.now = false;
+			failing.onFailure = undefined;
+			controller.abort();
+			await expect(waiting).rejects.toThrow(/cancel/i);
+		}
+	});
+}, 20_000);

@@ -17,6 +17,7 @@ import {
 	isEexist,
 	isEnoent,
 	isPidAlive,
+	isRecord,
 	logger,
 	postmortem,
 	toError,
@@ -111,6 +112,43 @@ interface PendingRequest {
 	reject: (error: Error) => void;
 	timer: NodeJS.Timeout;
 	removeAbort?: () => void;
+}
+
+/** Validate the optional kernel identity carried by a unit snapshot. */
+function validateUnitProcessStart(unit: unknown): void {
+	if (!isRecord(unit)) return;
+	const mark = unit.processStart;
+	if (mark !== undefined && (typeof mark !== "string" || mark.length === 0)) {
+		throw new Error("unit.processStart must be a non-empty string");
+	}
+}
+
+/** Validate process identity and launch timing without interpreting module-owned payloads. */
+function validateDaemonResultProcessFields(op: DaemonOp["op"], result: unknown): void {
+	if (!isRecord(result)) return;
+	const age = result.launchedMsAgo;
+	if (op === "open" && age !== undefined && (typeof age !== "number" || !Number.isFinite(age))) {
+		throw new Error("result.launchedMsAgo must be a finite number");
+	}
+	switch (op) {
+		case "list":
+			if (Array.isArray(result.units)) {
+				for (const unit of result.units) validateUnitProcessStart(unit);
+			}
+			return;
+		case "open":
+		case "describe":
+		case "stop":
+		case "detach":
+		case "restart":
+		case "mode":
+		case "logs":
+		case "wait":
+		case "send":
+		case "attach":
+		case "register":
+			validateUnitProcessStart(result.unit);
+	}
 }
 
 /**
@@ -603,6 +641,12 @@ class DaemonConnection implements DaemonClient {
 					settle(new DaemonRejectedError(response.error));
 					return;
 				}
+				try {
+					validateDaemonResultProcessFields("attach", response.result);
+				} catch (error) {
+					settle(toError(error));
+					return;
+				}
 				const opened = new Tunnel((response.result as DaemonResult<"attach">).unit, conn);
 				tunnel = opened;
 				// Synchronously, inside the line callback: every later byte belongs to the unit.
@@ -1008,12 +1052,30 @@ class DaemonConnection implements DaemonClient {
 			return;
 		}
 		if ("ev" in message) {
+			try {
+				switch (message.ev) {
+					case "unit":
+					case "completed":
+					case "notify":
+						validateUnitProcessStart(message.unit);
+				}
+			} catch (error) {
+				logger.warn("Ignoring invalid daemon event", { error: toError(error).message });
+				return;
+			}
 			this.#onEvent(message);
 			return;
 		}
 		const pending = this.#pending.get(message.id);
 		if (!pending) {
 			if (!this.#abandonedOpens.delete(message.id)) return;
+			if (message.ok) {
+				try {
+					validateDaemonResultProcessFields("open", message.result);
+				} catch (error) {
+					logger.warn("Invalid abandoned daemon open result", { error: toError(error).message });
+				}
+			}
 			// The caller gave up, but the daemon granted the lease: give it back or it lives as long as this connection.
 			const lease = message.ok ? (message.result as OpenResult).lease : undefined;
 			if (lease !== undefined) {
@@ -1027,8 +1089,14 @@ class DaemonConnection implements DaemonClient {
 		this.#updateRef();
 		clearTimeout(pending.timer);
 		pending.removeAbort?.();
-		if (message.ok) pending.resolve(message.result);
-		else pending.reject(new DaemonRejectedError(message.error));
+		if (message.ok) {
+			try {
+				validateDaemonResultProcessFields(pending.op, message.result);
+				pending.resolve(message.result);
+			} catch (error) {
+				pending.reject(toError(error));
+			}
+		} else pending.reject(new DaemonRejectedError(message.error));
 	}
 
 	#onEvent(event: DaemonEvent): void {

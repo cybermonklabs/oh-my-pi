@@ -109,6 +109,7 @@ class RawManagedChild implements ManagedChild {
 	readonly #stdout = new OutputChannel();
 	readonly #stderr = new OutputChannel();
 	#done = false;
+	#running = true;
 	#inputClosed = false;
 
 	constructor(state: ManagedChildState) {
@@ -137,8 +138,11 @@ class RawManagedChild implements ManagedChild {
 			let exit: ChildExit;
 			try {
 				const result = await reapChild(pid);
+				this.#running = false;
 				exit = { exitCode: result.exitCode ?? undefined, signal: result.signal ?? undefined };
 			} catch (error) {
+				// A failed wait cannot prove that this is still our unreaped child.
+				this.#running = false;
 				logger.debug("reapChild failed; polling the process instead", {
 					pid,
 					error: error instanceof Error ? error.message : String(error),
@@ -165,6 +169,10 @@ class RawManagedChild implements ManagedChild {
 			stderr.close();
 			return exit;
 		})();
+	}
+
+	get running(): boolean {
+		return this.#running;
 	}
 
 	write(data: string | Uint8Array): boolean {

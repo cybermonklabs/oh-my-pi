@@ -7,7 +7,7 @@ use std::{
 	io::{Read as _, Seek as _},
 	os::unix::{ffi::OsStrExt as _, process::ExitStatusExt as _},
 	path::Path,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use bstr::BString;
@@ -61,9 +61,10 @@ fn fire_timeouts(gate: &Path) {
 }
 
 struct Ran {
-	status: i32,
-	stdout: String,
-	stderr: String,
+	status:  i32,
+	stdout:  String,
+	stderr:  String,
+	elapsed: Duration,
 }
 
 fn read_back(mut file: std::fs::File) -> String {
@@ -80,11 +81,17 @@ async fn run_with(s: &mut Session, command: &str, cancel: CancellationToken) -> 
 		stdout: Some(out.try_clone().unwrap()),
 		stderr: Some(err.try_clone().unwrap()),
 	};
+	let started = Instant::now();
 	let outcome = s
 		.run_with(RunOptions::new(command), stdio, cancel)
 		.await
 		.unwrap();
-	Ran { status: outcome.status, stdout: read_back(out), stderr: read_back(err) }
+	Ran {
+		status:  outcome.status,
+		stdout:  read_back(out),
+		stderr:  read_back(err),
+		elapsed: started.elapsed(),
+	}
 }
 
 async fn run(s: &mut Session, command: &str) -> Ran {

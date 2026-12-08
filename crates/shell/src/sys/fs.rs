@@ -1574,17 +1574,6 @@ mod tests {
 			}
 		}
 
-		/// The file a write-only open of a FIFO whose reader's open is in
-		/// flight gives, now or once it completes. The reader counts once its
-		/// helper thread is inside `open(2)`; whether it got there first is up
-		/// to the scheduler, and either way the open does not wait.
-		fn opened(p: FsPoll<Box<dyn File>>) -> Box<dyn File> {
-			match p {
-				FsPoll::Ready(r) => r.unwrap(),
-				FsPoll::Pending(mut p) => finish(&mut p),
-			}
-		}
-
 		#[test]
 		fn reading_a_fifo_is_pending_until_a_writer_opens() {
 			let path = fifo();
@@ -1671,9 +1660,10 @@ mod tests {
 		#[test]
 		fn both_ends_of_a_fifo_on_one_thread_never_block() {
 			let path = fifo();
+			let mut w = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
 			let mut r = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
-			let mut writer = opened(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
 			let mut reader = finish(&mut r);
+			let mut writer = finish(&mut w);
 			assert_eq!(reader.kind(), FileKind::Pipe);
 			let flag = Arc::new(Flag::default());
 			let waker = Waker::from(Arc::clone(&flag));

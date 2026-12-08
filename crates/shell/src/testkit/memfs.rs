@@ -946,7 +946,7 @@ mod tests {
 	}
 
 	#[test]
-	fn an_answer_is_pending_on_its_first_poll_though_its_timer_fired() {
+	fn the_first_pending_poll_registers_its_timer_waker() {
 		struct Count(AtomicU64);
 
 		impl Wake for Count {
@@ -955,17 +955,17 @@ mod tests {
 			}
 		}
 
-		let mut p = Delayed::start(Ok(()), 0);
-		// The timer thread is gone: it marked the answer ready, with no waker
-		// to take.
-		while Arc::strong_count(&p.waker) > 1 {
-			thread::yield_now();
-		}
-		std::sync::atomic::fence(Ordering::Acquire);
+		let mut p = Delayed::new(Ok(()), 0);
 		let wakes = Arc::new(Count(AtomicU64::new(0)));
 		let waker = Waker::from(Arc::clone(&wakes));
 		let mut cx = Context::from_waker(&waker);
 		assert!(p.poll(&mut cx).is_pending());
+		// The first poll starts the timer with this waker already registered.
+		// Wait for its thread to finish before checking the wake and the answer.
+		while Arc::strong_count(&p.waker) > 1 {
+			thread::yield_now();
+		}
+		std::sync::atomic::fence(Ordering::Acquire);
 		assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
 		assert!(matches!(p.poll(&mut cx), Poll::Ready(Ok(()))));
 	}

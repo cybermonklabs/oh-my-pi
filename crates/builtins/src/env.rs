@@ -1529,7 +1529,7 @@ mod tests {
 		] {
 			let case = format!("errno {errno}, asked {asked}, {option}, {} bytes", arg.len());
 			let mut error = tempfile::tempfile().unwrap();
-			let argv = ["env", option, "prog", arg].map(String::from).to_vec();
+			let argv = ["env", option, "prog", arg].map(OsString::from).to_vec();
 			let mut invocation = Invocation::new(argv, std::env::temp_dir(), omp_vfs::Fs::native());
 			invocation.stdio = [Fd::Closed, Fd::Closed, Fd::File(error.try_clone().unwrap())];
 			let (runner, seen) = crate::host::Refusing::new(1, 0, errno);

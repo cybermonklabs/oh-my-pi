@@ -67,7 +67,15 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 /// any category the environment names fails to load: the process then stays
 /// in the C locale whatever `LC_CTYPE` names.
 pub(crate) fn locale_is_utf8(host: &Host) -> bool {
-	ctype_is_utf8_in(|key| host.var(key))
+	if !ctype_is_utf8(host) {
+		return false;
+	}
+	// A shell-only LOCPATH may contain locales the process cannot probe.
+	#[cfg(unix)]
+	if !newlocale_searches_shells_locpath(&|key| host.var(key)) {
+		return true;
+	}
+	named_categories_load(&|key| host.var(key))
 }
 
 /// The categories `setlocale(LC_ALL, "")` loads, with their `newlocale` masks.
@@ -93,16 +101,10 @@ const LOCALE_CATEGORIES: &[(&str, libc::c_int)] = &[
 	("LC_IDENTIFICATION", libc::LC_IDENTIFICATION_MASK),
 ];
 
-/// Whether every locale the shell names for a category loads. Categories
-/// naming one locale share one `newlocale` call. `newlocale` searches the
-/// process's `LOCPATH`, not the shell's; where the two differ, only
-/// `LC_CTYPE` (already checked by [`ctype_is_utf8`]) is trusted, so a locale
-/// only the shell's `LOCPATH` holds is not taken for a missing one.
+/// Whether every named category loads through the process's `LOCPATH`.
+/// Categories naming one locale share one `newlocale` call.
 #[cfg(unix)]
 fn named_categories_load<'v>(var: &impl Fn(&str) -> Option<&'v str>) -> bool {
-	if !newlocale_searches_shells_locpath(var) {
-		return true;
-	}
 	let mut groups: [(&str, libc::c_int); LOCALE_CATEGORIES.len()] = [("", 0); LOCALE_CATEGORIES.len()];
 	let mut used = 0;
 	for &(category, mask) in LOCALE_CATEGORIES {
@@ -140,15 +142,14 @@ fn named_categories_load<'v>(_: &impl Fn(&str) -> Option<&'v str>) -> bool {
 
 /// Whether a GNU utility's environment selects a loadable UTF-8 locale.
 /// Like `setlocale(LC_ALL, "")`, a category that cannot load leaves C.
-/// Uses the same grouped locale and `LOCPATH` rules as [`locale_is_utf8`].
+/// Loads every named category through the process's own `LOCPATH`, even
+/// when `var` supplies a different path. Host-based [`locale_is_utf8`] keeps
+/// the shell-LOCPATH policy; this hostless probe never mutates the process
+/// environment to search another path.
 pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 	let Some(name) = locale_in(&var, "LC_CTYPE") else {
 		return false;
 	};
-	#[cfg(unix)]
-	if !locale_loadable(name, libc::LC_CTYPE_MASK) {
-		return false;
-	}
 	codeset_is_utf8(name) && named_categories_load(&var)
 }
 
@@ -503,6 +504,34 @@ mod tests {
 		for (env, utf8) in cases {
 			let var = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
 			assert_eq!(ctype_is_utf8_in(var), utf8, "{env:?}");
+		}
+	}
+
+	/// Hostless diagnostics validate every category through the process's
+	/// LOCPATH; only Host-based utilities may trust a shell-only path.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[test]
+	fn hostless_category_validation_does_not_skip_a_different_locpath() {
+		const MISSING: &str = "xx_YY.UTF-8";
+		assert!(super::locale_loadable("C.UTF-8", libc::LC_ALL_MASK));
+		let dir = tempfile::tempdir().unwrap();
+		let locpath = dir.path().to_str().unwrap();
+		assert_ne!(std::env::var_os("LOCPATH").as_deref(), Some(dir.path().as_os_str()));
+		for &(category, mask) in super::LOCALE_CATEGORIES {
+			if category == "LC_CTYPE" {
+				continue;
+			}
+			assert!(!super::locale_loadable(MISSING, mask), "{category}");
+			let env = [("LC_CTYPE", "C.UTF-8"), (category, MISSING), ("LOCPATH", locpath)];
+			let var = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
+			assert!(!ctype_is_utf8_in(var), "{category}");
+			assert!(ctype_is_utf8_in(|key| if key == "LC_ALL" { Some("C.UTF-8") } else { var(key) }));
+
+			let (mut host, _) = crate::host::Host::for_test("probe", "", "/");
+			for (key, value) in env {
+				host.set_test_var(key, value);
+			}
+			assert!(super::locale_is_utf8(&host), "shell-only LOCPATH: {category}");
 		}
 	}
 }

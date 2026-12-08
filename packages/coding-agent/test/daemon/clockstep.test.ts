@@ -65,9 +65,9 @@ async function startSleep(table: UnitTable, conn: UnitConnection, cwd: string, d
 		scope: GLOBAL_SCOPE,
 		key: KEY,
 		proc: {
-			application: "sleep",
-			args: ["600"],
-			env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+			application: process.execPath,
+			args: ["-e", "setInterval(() => {}, 60_000);"],
+			env: {},
 			cwd,
 			pty: false,
 		},
@@ -82,7 +82,7 @@ async function startSleep(table: UnitTable, conn: UnitConnection, cwd: string, d
 	return pid;
 }
 
-describe.skipIf(process.platform === "win32")("daemon unit table after a forward step of the wall clock", () => {
+describe("daemon unit table after a forward step of the wall clock", () => {
 	for (const detached of [true, false]) {
 		it(`lists and stops a ${detached ? "detached" : "pipe"} unit started before the step`, async () => {
 			const harness = await IsolatedDaemon.create();
@@ -105,12 +105,14 @@ describe.skipIf(process.platform === "win32")("daemon unit table after a forward
 						timeoutMs: 1_000,
 					});
 					await ended(pid);
-					expect({ before, after, aliveAfterList, stopped: stopped.unit.state }).toEqual({
+					expect({ before, after, aliveAfterList }).toEqual({
 						before: "running",
 						after: "running",
 						aliveAfterList: true,
-						stopped: "exited",
 					});
+					// Windows reports TerminateProcess's exit code, not a Unix signal exit.
+					if (process.platform === "win32") expect(["exited", "failed"]).toContain(stopped.unit.state);
+					else expect(stopped.unit.state).toBe("exited");
 				} finally {
 					stepped.undo();
 				}
@@ -158,126 +160,123 @@ describe.skipIf(process.platform === "win32")("daemon unit table after a forward
 	}, 30_000);
 });
 
-describe.skipIf(process.platform === "win32")(
-	"daemon unit table and client after a backward step of the wall clock",
-	() => {
-		it("times a wait on the monotonic clock: the step does not hold it past its timeout", async () => {
-			const harness = await IsolatedDaemon.create();
-			const projectDir = path.join(harness.dir, "project");
-			await fs.mkdir(projectDir);
-			const { store, table } = await startTable();
-			let stepped: { undo(): void } | undefined;
+describe("daemon unit table and client after a backward step of the wall clock", () => {
+	it("times a wait on the monotonic clock: the step does not hold it past its timeout", async () => {
+		const harness = await IsolatedDaemon.create();
+		const projectDir = path.join(harness.dir, "project");
+		await fs.mkdir(projectDir);
+		const { store, table } = await startTable();
+		let stepped: { undo(): void } | undefined;
+		try {
+			const pid = await startSleep(table, makeConnection(), projectDir, false);
+			harness.track(pid);
+			const waiting = table.wait({
+				op: "wait",
+				unit: { kind: "proc", scope: GLOBAL_SCOPE, key: KEY },
+				for: "exit",
+				timeoutMs: 1_000,
+			});
+			await Bun.sleep(200);
+			stepped = stepTheWallClock(-60_000);
+			const held = Bun.sleep(15_000).then(() => "held" as const);
+			const waited = await Promise.race([waiting, held]);
+			if (waited === "held") throw new Error("the wait did not end");
+			expect({ matched: waited.matched, state: waited.unit.state }).toEqual({
+				matched: false,
+				state: "running",
+			});
+		} finally {
+			stepped?.undo();
+			await table.shutdown();
+			store.close();
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("times a unit's uptime on the monotonic clock: a quick crash after the step is corrected is a crash", async () => {
+		const BACKOFF_BASE_MS = 100;
+		const harness = await IsolatedDaemon.create();
+		const projectDir = path.join(harness.dir, "project");
+		await fs.mkdir(projectDir);
+		const { store, table } = await startTable({ restartBackoffBaseMs: BACKOFF_BASE_MS });
+		const conn = makeConnection();
+		try {
+			const stepped = stepTheWallClock(-60_000);
 			try {
-				const pid = await startSleep(table, makeConnection(), projectDir, false);
-				harness.track(pid);
-				const waiting = table.wait({
-					op: "wait",
+				await table.open(conn, {
+					kind: "proc",
+					scope: GLOBAL_SCOPE,
+					key: KEY,
+					proc: {
+						application: process.execPath,
+						args: ["-e", "process.stdin.once('data', () => process.exit(1)); setInterval(() => {}, 60_000);"],
+						env: {},
+						cwd: projectDir,
+						pty: false,
+					},
+					policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "on-failure", survive: "exec" },
+					lease: true,
+					awaitReady: false,
+				});
+			} finally {
+				stepped.undo();
+			}
+			await table.send({
+				op: "send",
+				unit: { kind: "proc", scope: GLOBAL_SCOPE, key: KEY },
+				data: "exit\n",
+			});
+			let restart: RegExpMatchArray | null = null;
+			while (restart === null) {
+				const logs = await table.logs({
+					op: "logs",
 					unit: { kind: "proc", scope: GLOBAL_SCOPE, key: KEY },
-					for: "exit",
+					lines: 50,
+					head: false,
+					follow: false,
 					timeoutMs: 1_000,
 				});
-				await Bun.sleep(200);
-				stepped = stepTheWallClock(-60_000);
-				const held = Bun.sleep(15_000).then(() => "held" as const);
-				const waited = await Promise.race([waiting, held]);
-				if (waited === "held") throw new Error("the wait did not end");
-				expect({ matched: waited.matched, state: waited.unit.state }).toEqual({
-					matched: false,
-					state: "running",
-				});
-			} finally {
-				stepped?.undo();
-				await table.shutdown();
-				store.close();
-				await harness.dispose();
+				restart = logs.text.match(/restarting in (\d+)ms/);
+				if (restart === null) await Bun.sleep(20);
 			}
-		}, 30_000);
-
-		it("times a unit's uptime on the monotonic clock: a quick crash after the step is corrected is a crash", async () => {
-			const BACKOFF_BASE_MS = 100;
-			const harness = await IsolatedDaemon.create();
-			const projectDir = path.join(harness.dir, "project");
-			await fs.mkdir(projectDir);
-			const { store, table } = await startTable({ restartBackoffBaseMs: BACKOFF_BASE_MS });
-			const conn = makeConnection();
-			try {
-				const stepped = stepTheWallClock(-60_000);
-				try {
-					await table.open(conn, {
-						kind: "proc",
-						scope: GLOBAL_SCOPE,
-						key: KEY,
-						proc: {
-							application: process.execPath,
-							args: ["-e", "process.stdin.once('data', () => process.exit(1)); setInterval(() => {}, 60_000);"],
-							env: {},
-							cwd: projectDir,
-							pty: false,
-						},
-						policy: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "on-failure", survive: "exec" },
-						lease: true,
-						awaitReady: false,
-					});
-				} finally {
-					stepped.undo();
-				}
-				await table.send({
-					op: "send",
+			expect(Number(restart[1])).toBe(BACKOFF_BASE_MS * 2);
+		} finally {
+			await table
+				.stop({
+					op: "stop",
 					unit: { kind: "proc", scope: GLOBAL_SCOPE, key: KEY },
-					data: "exit\n",
-				});
-				let restart: RegExpMatchArray | null = null;
-				while (restart === null) {
-					const logs = await table.logs({
-						op: "logs",
-						unit: { kind: "proc", scope: GLOBAL_SCOPE, key: KEY },
-						lines: 50,
-						head: false,
-						follow: false,
-						timeoutMs: 1_000,
-					});
-					restart = logs.text.match(/restarting in (\d+)ms/);
-					if (restart === null) await Bun.sleep(20);
-				}
-				expect(Number(restart[1])).toBe(BACKOFF_BASE_MS * 2);
-			} finally {
-				await table
-					.stop({
-						op: "stop",
-						unit: { kind: "proc", scope: GLOBAL_SCOPE, key: KEY },
-						timeoutMs: 1_000,
-					})
-					.catch(() => undefined);
-				await table.shutdown();
-				store.close();
-				await harness.dispose();
-			}
-		}, 30_000);
+					timeoutMs: 1_000,
+				})
+				.catch(() => undefined);
+			await table.shutdown();
+			store.close();
+			await harness.dispose();
+		}
+	}, 30_000);
 
-		it("times the client's wait for the daemon it started on the monotonic clock: the step does not hold it", async () => {
-			const harness = await IsolatedDaemon.create();
-			const realSpawn = Bun.spawn;
-			let stepped: { undo(): void } | undefined;
-			const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
-				if (!stepped) {
-					setTimeout(() => {
-						stepped = stepTheWallClock(-60_000);
-					}, 200);
-				}
-				return realSpawn(["true"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-			}) as unknown as typeof Bun.spawn);
-			try {
-				const failed = daemonClient().then(
-					() => "connected",
-					(error: Error) => error.message,
-				);
-				const held = Bun.sleep(25_000).then(() => "held");
-				expect(await Promise.race([failed, held])).toStartWith("The omp daemon did not answer at");
-			} finally {
-				spawnSpy.mockRestore();
-				stepped?.undo();
-				await harness.dispose();
+	it("times the client's wait for the daemon it started on the monotonic clock: the step does not hold it", async () => {
+		const harness = await IsolatedDaemon.create();
+		const realSpawn = Bun.spawn;
+		let stepped: { undo(): void } | undefined;
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+			if (!stepped) {
+				setTimeout(() => {
+					stepped = stepTheWallClock(-60_000);
+				}, 200);
 			}
-		}, 40_000);
-	},
-);
+			return realSpawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		}) as unknown as typeof Bun.spawn);
+		try {
+			const failed = daemonClient().then(
+				() => "connected",
+				(error: Error) => error.message,
+			);
+			const held = Bun.sleep(25_000).then(() => "held");
+			expect(await Promise.race([failed, held])).toStartWith("The omp daemon did not answer at");
+		} finally {
+			spawnSpy.mockRestore();
+			stepped?.undo();
+			await harness.dispose();
+		}
+	}, 40_000);
+});

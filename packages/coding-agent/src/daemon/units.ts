@@ -62,7 +62,7 @@ const RESTART_BACKOFF_BASE_MS = 1_000;
 const RESTART_STABLE_MS = 30_000;
 /** Terminal `proc` units kept per scope for `logs`/`describe`; older history is deleted. */
 const MAX_TERMINAL_UNITS_PER_SCOPE = 10;
-/** How often a detached unit's log and liveness are polled. */
+/** Refresh cadence for detached units, deferred stops and outstanding wait maintenance. */
 const DETACHED_POLL_MS = 250;
 /** The longest wait of a polling refresh between two tries of a unit record's write that keeps failing. */
 const PERSIST_RETRY_MAX_MS = 5_000;
@@ -1280,7 +1280,7 @@ export class UnitTable {
 				}
 			}
 			if (runtime && !isTerminal(entry.snapshot.state) && entry.snapshot.policy.survive === "detached") {
-				this.#monitorDetached(entry, runtime.launch);
+				this.#monitorProc(entry, runtime.launch);
 			}
 			if (runtime?.child) runtime.child.resumeOutput();
 			else if (typeof runtime?.pty?.resumeOutput === "function") runtime.pty.resumeOutput();
@@ -1718,7 +1718,7 @@ export class UnitTable {
 			monitoring: false,
 		};
 		this.#insert(entry);
-		this.#monitorDetached(entry, entry.procRuntime.launch);
+		this.#monitorProc(entry, entry.procRuntime.launch);
 		this.#evaluateIdle(entry);
 		return entry;
 	}
@@ -2089,27 +2089,37 @@ export class UnitTable {
 		} finally {
 			await output.close();
 		}
-		this.#monitorDetached(entry, launch);
+		this.#monitorProc(entry, launch);
 	}
 
-	/** Poll a detached unit's log and liveness while it runs; nothing else sees its output land. */
-	#monitorDetached(entry: UnitEntry, launch: number): void {
+	/** Only detached/deferred-stop units and waits with unfinished record maintenance need polling. */
+	#needsProcRefresh(entry: UnitEntry): boolean {
+		if (entry.removedByDetach || isSettled(entry.snapshot.state)) return false;
+		if (entry.snapshot.policy.survive === "detached" || entry.pendingKills.length > 0) return true;
+		return (
+			entry.waiters.size > 0 &&
+			(entry.persistDirty || (entry.pidStartMark === undefined && entry.procRuntime?.child?.running === true))
+		);
+	}
+
+	/** Share one refresh monitor per launch; output and state still settle through their events. */
+	#monitorProc(entry: UnitEntry, launch: number): void {
 		const runtime = entry.procRuntime!;
-		if (runtime.monitoring) return;
+		if (this.#shuttingDown || runtime.monitoring || !this.#needsProcRefresh(entry)) return;
 		runtime.monitoring = true;
 		void (async () => {
 			try {
-				while (!this.#shuttingDown && launch === runtime.launch && !isSettled(entry.snapshot.state)) {
+				while (!this.#shuttingDown && launch === runtime.launch && this.#needsProcRefresh(entry)) {
 					await Bun.sleep(DETACHED_POLL_MS);
-					if (this.#shuttingDown || launch !== runtime.launch) return;
+					if (this.#shuttingDown || launch !== runtime.launch || !this.#needsProcRefresh(entry)) return;
 					await this.#refreshEntry(entry, "poll");
 				}
 			} finally {
 				runtime.monitoring = false;
+				// A quick restart can replace this launch before its sleeping monitor wakes.
+				if (launch !== runtime.launch) this.#monitorProc(entry, runtime.launch);
 			}
-		})().catch(error =>
-			logger.warn("Failed to monitor detached unit", { id: entry.snapshot.id, error: errorMessage(error) }),
-		);
+		})().catch(error => logger.warn("Failed to refresh unit", { id: entry.snapshot.id, error: errorMessage(error) }));
 	}
 
 	#onOutput(entry: UnitEntry, launch: number, raw: string): void {
@@ -2301,8 +2311,7 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (entry.pidStartMark !== undefined || pid === undefined || !runtime) return false;
 		const ownsLiveChild =
-			(runtime.child !== undefined && runtime.child.pid === pid) ||
-			runtime.pty !== undefined ||
+			(runtime.child?.pid === pid && runtime.child.running) ||
 			(runtime.detached !== undefined &&
 				!runtime.detached.exited &&
 				runtime.detached.pid === pid &&
@@ -2587,7 +2596,7 @@ export class UnitTable {
 				gracefulMs: timeoutMs,
 				timeoutMs: timeoutMs + 1_000,
 			});
-			this.#monitorDetached(entry, runtime.launch);
+			this.#monitorProc(entry, runtime.launch);
 		}
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
 		if (!settled && runtime.pty) runtime.pty.kill();
@@ -2737,7 +2746,7 @@ export class UnitTable {
 			if (proc?.ready?.port !== undefined && entry.snapshot.state !== "ready") {
 				void this.#pollPort(entry, runtime.launch, proc.ready);
 			}
-			this.#monitorDetached(entry, runtime.launch);
+			this.#monitorProc(entry, runtime.launch);
 			this.#persist(entry);
 			return;
 		}
@@ -2772,7 +2781,7 @@ export class UnitTable {
 				timeoutMs: 2_000,
 				reap: { completion: recoverableExit },
 			});
-			this.#monitorDetached(entry, runtime.launch);
+			this.#monitorProc(entry, runtime.launch);
 			this.#persist(entry);
 			return;
 		}
@@ -2930,9 +2939,14 @@ export class UnitTable {
 	}
 
 	/** Resolve on a match, timeout, cancellation, or detach (false). */
-	#waitFor(entry: UnitEntry, condition: () => boolean, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
-		if (entry.removedByDetach) return Promise.resolve(false);
-		if (condition()) return Promise.resolve(true);
+	async #waitFor(
+		entry: UnitEntry,
+		condition: () => boolean,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		if (entry.removedByDetach) return false;
+		if (condition()) return true;
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		let done = false;
 		const finish = (): void => {
@@ -2950,12 +2964,18 @@ export class UnitTable {
 		const timer = setTimeout(finish, Math.max(0, timeoutMs));
 		if (signal?.aborted) finish();
 		else signal?.addEventListener("abort", finish, { once: true });
-		return promise;
+		if (entry.procRuntime) this.#monitorProc(entry, entry.procRuntime.launch);
+		const matched = await promise;
+		if (signal?.aborted || entry.removedByDetach) return matched;
+		// The old wait refreshed once more at its deadline, including failed writes and missing marks.
+		await this.#refreshEntry(entry, "poll");
+		return !entry.removedByDetach && condition();
 	}
 
 	#wake(entry: UnitEntry): void {
 		// A satisfied waiter removes only itself; Set iteration tolerates that.
 		for (const waiter of entry.waiters) waiter();
+		if (entry.procRuntime && entry.waiters.size > 0) this.#monitorProc(entry, entry.procRuntime.launch);
 	}
 
 	/** A state transition: persist, publish to the board, wake waiters. */
@@ -3015,6 +3035,7 @@ export class UnitTable {
 			// warned once too, above.
 			const failures = (entry.persistFailure?.failures ?? 0) + 1;
 			entry.persistFailure = { failures, retryAt: performance.now() + persistRetryDelay(failures) };
+			if (entry.procRuntime && entry.waiters.size > 0) this.#monitorProc(entry, entry.procRuntime.launch);
 			if (failures > 1) return;
 			logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
 		}

@@ -1296,13 +1296,7 @@ async fn run_held(shell: &Arc<Shell>, command: &str, gate: &Path) -> JoinHandle<
 		);
 		async move { run_ok(&shell, &command).await }
 	});
-	time::timeout(Duration::from_secs(5), async {
-		while !started.exists() {
-			time::sleep(Duration::from_millis(10)).await;
-		}
-	})
-	.await
-	.expect("held command never started");
+	exists(&started).await;
 	owner
 }
 
@@ -1310,10 +1304,7 @@ async fn run_held(shell: &Arc<Shell>, command: &str, gate: &Path) -> JoinHandle<
 #[cfg(unix)]
 async fn release_held(owner: JoinHandle<String>, gate: &Path) {
 	fs::write(gate, "").expect("open gate");
-	time::timeout(Duration::from_secs(5), owner)
-		.await
-		.expect("held command finishes")
-		.expect("held command task");
+	owner.await.expect("held command task");
 }
 
 /// A fork taken while a command runs starts from the state that command
