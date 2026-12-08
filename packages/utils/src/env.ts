@@ -181,7 +181,7 @@ export function setLaunchNativesDir(env: Record<string, string | undefined>): vo
  * directory is fixed before `.env` files are read, so such a value could only mislead the
  * programs omp starts, and a handoff from a `.env` file would replace the empty one commands
  * get. (Bun's own loading, in a non-compiled omp, runs before this module, and the workers and
- * the broker omp starts run with it off.)
+ * shared daemon omp starts run with it off.)
  */
 function isNativesDirEnvName(name: string): boolean {
 	const upper = process.platform === "win32" ? name.toUpperCase() : name;
@@ -214,7 +214,7 @@ function filterChildShellEnvInternal(
 	// Before the dotenv merge below, which still removes a value the project's `.env` set.
 	if (env === Bun.env || env === process.env) setLaunchNativesDir(result);
 	// omp's own handoff to a child that is omp; a command is no such child. In a process started
-	// with one (a worker, the broker, a daemon), empty, not absent: the native shell starts from
+	// with one (a worker or the shared daemon), empty, not absent: the native shell starts from
 	// the process's own C environment, where it remains, and this value replaces it there (an
 	// empty handoff is none). Elsewhere a command gets none, as before handoffs existed.
 	if (startedWithNativesDirHandoff()) result[NATIVES_DIR_HANDOFF_ENV_KEY] = "";
