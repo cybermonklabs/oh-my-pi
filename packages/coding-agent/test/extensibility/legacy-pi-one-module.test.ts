@@ -3067,7 +3067,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 		it("loads the JSON, createRequire and node: imports of a dependency file that relatively imports a file the entry imports", async () => {
 			const dir = await writePackage({
-				"package.json": rootPackageJson("third-party-file-imports"),
+				"package.json": rootPackageJson("package-dependency-file-imports"),
 				"node_modules/pkg-d/package.json": packageJson("pkg-d", { "./a": "./a.ts", "./d": "./d.ts" }),
 				"node_modules/pkg-d/a.ts": "export const obj = {};",
 				"node_modules/pkg-d/data.json": JSON.stringify({ value: "json-ok" }),
