@@ -13,8 +13,8 @@
  * - the metadata index keeps `existsSync`/`statSync`/`listFilesSync`
  *   coherent with `writeText`/`writer.append`;
  * - `drain()` waits for fire-and-forget background writes;
- * - `deleteSessionWithArtifacts` removes both the JSONL key and any sidecar
- *   keys under the artifacts prefix;
+ * - `deleteSessionWithArtifacts` removes the JSONL key and captured sidecars;
+ *   a done path index also discovers sidecars written after the refresh;
  * - `refresh()` re-loads the keyspace, so a peer process's writes become
  *   visible after an explicit re-scan;
  * - a full rewrite streams in parts to a staging key of its own and swaps it
@@ -764,26 +764,32 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await hasField(client, `${prefix}meta`, "/sessions/p/b.jsonl")).toBe(true);
 	}, 30_000);
 
-	it("deleteSessionWithArtifacts removes a child key another client set after the refresh", async () => {
-		await using cleanup = new AsyncDisposableStack();
-		const { client, prefix } = open(cleanup);
-		const storage = await createLoaded({ client, prefix });
-		await storage.writeText("/sessions/p/s1.jsonl", "session\n");
-		const refresh = storage.refresh.bind(storage);
-		let injected = false;
-		storage.refresh = async () => {
-			await refresh();
-			// Another process commits a subagent transcript once this view is loaded.
-			await client.set(`${prefix}file:/sessions/p/s1/Late.jsonl`, "late\n");
-			injected = true;
-		};
+	for (const enabled of [false, true]) {
+		it(`deleteSessionWithArtifacts ${enabled ? "removes" : "preserves"} a child written after refresh with a ${enabled ? "done" : "disabled"} path index`, async () => {
+			await using cleanup = new AsyncDisposableStack();
+			const { client, prefix, connect } = open(cleanup);
+			if (enabled) await RedisSessionStorage.enablePathIndex({ client, prefix });
+			const storage = await createLoaded({ client, prefix });
+			const other = await createLoaded({ client: connect(), prefix });
+			await storage.writeText("/sessions/p/s1.jsonl", "session\n");
+			await other.writeText("/sessions/p/s1/Captured.jsonl", "captured\n");
+			const refresh = storage.refresh.bind(storage);
+			let injected = false;
+			storage.refresh = async () => {
+				await refresh();
+				// Another process commits a subagent transcript once this view is loaded.
+				await other.writeText("/sessions/p/s1/Late.jsonl", "late\n");
+				injected = true;
+			};
 
-		await storage.deleteSessionWithArtifacts("/sessions/p/s1.jsonl");
+			await storage.deleteSessionWithArtifacts("/sessions/p/s1.jsonl");
 
-		expect(injected).toBe(true);
-		expect(await client.exists(`${prefix}file:/sessions/p/s1.jsonl`)).toBe(false);
-		expect(await client.exists(`${prefix}file:/sessions/p/s1/Late.jsonl`)).toBe(false);
-	}, 30_000);
+			expect(injected).toBe(true);
+			expect(await client.exists(`${prefix}file:/sessions/p/s1.jsonl`)).toBe(false);
+			expect(await client.exists(`${prefix}file:/sessions/p/s1/Captured.jsonl`)).toBe(false);
+			expect(await client.get(`${prefix}file:/sessions/p/s1/Late.jsonl`)).toBe(enabled ? null : "late\n");
+		}, 30_000);
+	}
 
 	// If this regresses, a head read of a long Redis session fetches its whole value, or reads its windows without
 	// the title metadata the store holds, showing the title its stored head carries. The red control for a title
@@ -1003,9 +1009,10 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		}
 	}
 
-	it("deleting a session removes every key and its metadata under the directory in its one deleting script, after at most one read-only discovery and 5 repeats", async () => {
+	it("deleting an indexed session removes every key and its metadata under the directory in its one deleting script, after one read-only discovery", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix, connect } = open(cleanup);
+		await RedisSessionStorage.enablePathIndex({ client, prefix });
 		const storage = await createLoaded({ client, prefix });
 		const other = await createLoaded({ client: connect(), prefix });
 		await storage.writeText("/s/p.jsonl", "parent\n");
@@ -1023,15 +1030,14 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 
 		await storage.deleteSessionWithArtifacts("/s/p.jsonl");
 
-		// Before its one deleting script, a directory delete may send one read-only discovery call and up to 5 repeats.
-		expect(calls.length).toBeGreaterThanOrEqual(1);
-		expect(calls.length).toBeLessThanOrEqual(6);
+		// The stale view needs one read-only discovery before the single deleting script.
 		expect(calls.every(call => call.command === "EVAL")).toBe(true);
 		const deleting = calls.filter(call => Array.isArray(call.reply) && Number(call.reply[0]) === 1);
 		const discovery = calls.filter(
 			call => Array.isArray(call.reply) && Number(call.reply[0]) === 0 && Array.isArray(call.reply[1]),
 		);
 		expect(deleting).toHaveLength(1);
+		expect(discovery).toHaveLength(1);
 		expect(discovery.length + deleting.length).toBe(calls.length);
 		expect(await client.exists(`${prefix}file:/s/p.jsonl`)).toBe(false);
 		expect(await client.exists(`${prefix}file:/s/p/Late*[x].jsonl`)).toBe(false);

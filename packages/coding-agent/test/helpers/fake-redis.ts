@@ -627,18 +627,14 @@ export function createFakeRedis(): FakeRedis {
 			}
 			return rows;
 		},
-		"-- OMP_REMOVE": (keys, [prefix, low, high, pattern, declaredCount, ...given]) => {
+		"-- OMP_REMOVE": (keys, [prefix, low, high, declaredCount, ...given]) => {
 			const [metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey, markKey] = keys;
 			const wide = keys.length === Number(declaredCount) + 8;
 			const index = wide && markAt(markKey) !== undefined;
 			const seen = new Set(given);
 			const paths = [...seen];
-			if (pattern) {
-				const found =
-					wide && done(markKey)
-						? lexPaths(pathsKey, low, high)
-						: keysMatching(pattern).map(key => key.slice(prefix.length));
-				for (const path of found) {
+			if (low !== "" && wide && done(markKey)) {
+				for (const path of lexPaths(pathsKey, low, high)) {
 					if (!seen.has(path)) {
 						seen.add(path);
 						paths.push(path);
@@ -668,7 +664,7 @@ export function createFakeRedis(): FakeRedis {
 						...(index ? ([["zrem", () => dropPath(pathsKey, path)]] as FakeWrite[]) : []),
 					]),
 				],
-				!index && pattern === "" ? undefined : 1,
+				!index && low === "" ? undefined : 1,
 			);
 			return [1, paths.length, Number(index)];
 		},

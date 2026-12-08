@@ -164,8 +164,11 @@ for (const expiringDestination of [false, true]) {
 }
 
 for (const enabled of [false, true]) {
+	const label = enabled
+		? "done directory delete declares a concurrent child before any mutation"
+		: "disabled directory delete preserves a child created after capture";
 	it.skipIf(!endpoint)(
-		`a ${enabled ? "done" : "disabled"} directory delete declares a concurrent child before any mutation, with original-first-key DEL grants`,
+		`a ${label}, with original-first-key DEL grants`,
 		async () => {
 			const admin = new RedisClient(endpoint!);
 			const prefix = `omp-test:delete-complete:${crypto.randomUUID()}:`;
@@ -197,17 +200,14 @@ for (const enabled of [false, true]) {
 								if (command !== "EVAL" || !args[0].startsWith("-- OMP_REMOVE\n"))
 									return target.send(command, args);
 								const declared = args.slice(2, 2 + Number(args[1]));
-								if (attempts.length === 0) {
-									await other.writeText(late, header(3));
-									const before = await snapshot(admin, prefix);
-									const reply = await target.send(command, args);
+								if (attempts.length === 0) await other.writeText(late, header(3));
+								const before = enabled && attempts.length === 0 ? await snapshot(admin, prefix) : undefined;
+								const reply = await target.send(command, args);
+								if (before !== undefined) {
 									expect(await snapshot(admin, prefix)).toEqual(before);
 									expect(declared).not.toContain(`${prefix}file:${late}`);
 									expect((reply as unknown[])[0]).toBe(0);
-									attempts.push({ declared, reply });
-									return reply;
 								}
-								const reply = await target.send(command, args);
 								attempts.push({ declared, reply });
 								return reply;
 							};
@@ -217,18 +217,24 @@ for (const enabled of [false, true]) {
 				}) as RedisSessionStorageClient;
 				const storage = await RedisSessionStorage.create({ client: proxy, prefix });
 				await storage.deleteSessionWithArtifacts(path);
-				expect(attempts).toHaveLength(2);
-				expect(attempts[1].declared).toContain(`${prefix}file:${late}`);
-				expect(await admin.send("KEYS", [`${prefix}file:*`])).toEqual([`${prefix}file:${neighbor}`]);
-				expect(await admin.get(`${prefix}file:${neighbor}`)).toBe(header(2));
 				if (enabled) {
+					expect(attempts).toHaveLength(2);
+					expect(attempts[1].declared).toContain(`${prefix}file:${late}`);
+					expect(await admin.send("KEYS", [`${prefix}file:*`])).toEqual([`${prefix}file:${neighbor}`]);
 					expect(await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])).toEqual([neighbor]);
 					expect(await admin.hgetall(`${prefix}sizes`)).toEqual({
 						[neighbor]: String(Buffer.byteLength(header(2))),
 					});
 					expect(await admin.hgetall(`${prefix}ids`)).toEqual({ [neighbor]: id(2) });
 					expect(await admin.send("ZRANGE", [`${prefix}id:`, "0", "-1"])).toEqual([id(2)]);
+				} else {
+					expect(attempts).toHaveLength(1);
+					expect(attempts[0].declared).not.toContain(`${prefix}file:${late}`);
+					const remaining = (await admin.send("KEYS", [`${prefix}file:*`])) as string[];
+					expect(remaining.sort()).toEqual([`${prefix}file:${neighbor}`, `${prefix}file:${late}`].sort());
+					expect(await admin.get(`${prefix}file:${late}`)).toBe(header(3));
 				}
+				expect(await admin.get(`${prefix}file:${neighbor}`)).toBe(header(2));
 				console.log("REDIS_DELETE_COMPLETENESS", JSON.stringify({ enabled, attempts }));
 			} finally {
 				await limited.close();

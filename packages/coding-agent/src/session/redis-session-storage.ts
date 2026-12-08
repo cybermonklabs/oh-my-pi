@@ -1090,20 +1090,23 @@ end, not INDEXED)
 return {1, INDEXED and 1 or 0}`;
 
 /**
- * How many times a directory delete repeats its read-only discovery (REMOVE_SCRIPT's `{0, paths, mark}`) while the
- * directory keeps changing: a directory that changed before each of 1 + REMOVE_REPEATS scripts in a row fails the
- * delete with an error that names it, and nothing is written (see `remove`).
+ * How many times a done-index directory delete repeats its read-only discovery (REMOVE_SCRIPT's `{0, paths, mark}`)
+ * while the directory keeps changing: a directory that changed before each of 1 + REMOVE_REPEATS scripts in a row
+ * fails the delete with an error that names it, and nothing is written (see `remove`).
  */
 const REMOVE_REPEATS = 5;
 
-// The delete declares every file key before mutating it. A directory is
-// collected again inside the script; a child absent from KEYS returns a
-// read-only retry with that complete path list. Thus the command that
-// deletes has a complete declared-key ACL check, including concurrent children.
+// The delete declares every file key before mutating it. Only a done index
+// collects the directory again inside the script; a child absent from KEYS
+// returns a read-only retry with that complete path list. Without a done
+// index, only the explicit paths are deleted, as in the base. Every deleted
+// file key passes the command's declared-key ACL check.
 // KEYS are the three base hashes, the five derived keys for a wide call, then
-// the declared file keys. ARGV[5] counts those declarations; ARGV[6..] are
-// explicit paths. DEL uses bounded chunks with the same original first key,
-// preserving Redis 6 first-argument grants without read or undo grants.
+// the declared file keys. ARGV[1] is the file-key prefix, ARGV[2..3] are
+// directory bounds (empty for no directory), ARGV[4] counts the declarations,
+// and ARGV[5..] are explicit paths. DEL uses bounded chunks with the same
+// original first key, preserving Redis 6 first-argument grants without read
+// or undo grants.
 // Returns {1, the number of paths it deleted, the mark}, or the read-only
 // retry as {0, paths, the mark} (see indexMode).
 // Only an unmarked non-directory unlink keeps the base's DEL-before-metadata
@@ -1112,14 +1115,14 @@ const REMOVE_REPEATS = 5;
 const REMOVE_SCRIPT = `-- OMP_REMOVE
 local INDEXED = false
 local INDEX_DONE = false
-local declared_count = tonumber(ARGV[5])
+local declared_count = tonumber(ARGV[4])
 local wide = #KEYS == declared_count + 8
 if wide then
 	local mark = redis.call("GET", KEYS[8])
 	INDEXED = mark ~= false
 	INDEX_DONE = INDEXED and string.sub(mark, 1, 5) == "done:"
 end
-local legacy = not INDEXED and ARGV[4] == ""
+local legacy = not INDEXED and ARGV[2] == ""
 ${idRows("KEYS[wide and 8 or 3]")}
 ${COMPLETE_WRITE}
 local prefix = ARGV[1]
@@ -1131,23 +1134,12 @@ local function add(path)
 		paths[#paths + 1] = path
 	end
 end
-for i = 6, #ARGV do
+for i = 5, #ARGV do
 	add(ARGV[i])
 end
-if ARGV[4] ~= "" then
-	if INDEX_DONE then
-		for _, path in ipairs(redis.call("ZRANGEBYLEX", KEYS[6], ARGV[2], ARGV[3])) do
-			add(path)
-		end
-	else
-		local cursor = "0"
-		repeat
-			local reply = redis.call("SCAN", cursor, "MATCH", ARGV[4], "COUNT", 1000)
-			cursor = reply[1]
-			for _, key in ipairs(reply[2]) do
-				add(string.sub(key, #prefix + 1))
-			end
-		until cursor == "0"
+if INDEX_DONE and ARGV[2] ~= "" then
+	for _, path in ipairs(redis.call("ZRANGEBYLEX", KEYS[6], ARGV[2], ARGV[3])) do
+		add(path)
 	end
 end
 local declared = {}
@@ -2250,32 +2242,30 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Delete `paths` and, with `dir`, every key under it, all in one script ({@link REMOVE_SCRIPT}) that declares
-	 * each file key it deletes. That script reads the directory again and, finding a key it was not given, writes
-	 * nothing and returns the paths it found: a read-only discovery, after which the delete sends the script again
-	 * declaring them, at most {@link REMOVE_REPEATS} times. A directory that changed before each of the first script
-	 * and those repeats fails the delete with an error that names it, having written nothing. A script Redis
-	 * refused before running it, for a user limited to the base's keys, is no discovery: its base-key variant runs
-	 * in its place while this client last saw no mark (see `#write`).
+	 * Delete `paths` and, with `dir` and a done index, every indexed key under it, all in one script
+	 * ({@link REMOVE_SCRIPT}) that declares each file key it deletes. Without a done index it deletes only `paths`.
+	 * A done-index script reads the directory again and, finding a key it was not given, writes nothing and
+	 * returns the paths it found: a read-only discovery, after which the delete sends the script again declaring
+	 * them, at most {@link REMOVE_REPEATS} times. A directory that changed before each of the first script and
+	 * those repeats fails with an error that names it, having written nothing. A script Redis refused before
+	 * running it, for a user limited to the base's keys, is no discovery: its base-key variant runs in its place
+	 * while this client last saw no mark (see `#write`).
 	 */
 	async remove(paths: string[], dir?: string): Promise<void> {
 		if (paths.length === 0 && dir === undefined) return;
 		const base = [this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
+		const filePrefix = this.#fileKey("");
+		const indexKeys = this.#indexKeys();
+		const bounds = dir === undefined ? ["", ""] : pathPrefixBounds(dir);
 		const declared = new Set(paths.map(path => this.#fileKey(path)));
 		let tryWide = true;
 		for (let discoveries = 1; ; discoveries++) {
 			const files = [...declared];
 			const { reply, refused } = await this.#write(
 				REMOVE_SCRIPT,
-				[...base, ...this.#indexKeys(), ...files],
+				[...base, ...indexKeys, ...files],
 				[...base, ...files],
-				[
-					this.#fileKey(""),
-					...(dir === undefined ? ["", ""] : pathPrefixBounds(dir)),
-					dir === undefined ? "" : keysStartingWith(this.#fileKey(dir)),
-					String(files.length),
-					...paths,
-				],
+				[filePrefix, ...bounds, String(files.length), ...paths],
 				tryWide,
 			);
 			if (!Array.isArray(reply) || Number(reply[0]) !== 0) return;

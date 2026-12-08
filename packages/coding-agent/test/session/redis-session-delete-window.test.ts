@@ -17,6 +17,7 @@ const URL = process.env.OMP_TEST_REDIS_URL;
 const PARENT = "/s/p.jsonl";
 const DIRECTORY = "/s/p/";
 const LATE = `${DIRECTORY}Late*[x].jsonl`;
+const CAPTURED = [PARENT, LATE].sort();
 const SIBLING = "/s/p-sibling.jsonl";
 const OUTSIDE = "/s/outside.jsonl";
 const CREATED = `${DIRECTORY}Created.jsonl`;
@@ -30,17 +31,33 @@ async function scanCalls(admin: RedisClient): Promise<number> {
 	return (await redisCommandStats(admin)).scan ?? 0;
 }
 
+interface CommandCall {
+	command: string;
+	args: unknown[];
+}
+
 interface RemoveCall {
 	keys: string[];
+	paths: string[];
+	before: StoredKey[];
+	scans: number;
 	reply?: unknown;
 	error?: string;
 	discovery: boolean;
 	unchanged: boolean;
 }
 
+interface CapturedDeleteWorld {
+	admin: RedisClient;
+	prefix: string;
+	storage: RedisSessionStorage;
+	calls: RemoveCall[];
+	trace: CommandCall[];
+}
+
 /**
- * Real stores, real operator state and an intentionally stale deleting view.
- * The hook holds an actual read-only discovery reply, never an invented response or a refused permission probe.
+ * Real stores and real operator state. Disabled/filling cases keep the public scoped refresh.
+ * Enabled discovery cases hold an actual read-only reply from an intentionally stale deleting view.
  */
 async function world(mode: Mode, narrow: boolean, incoming = false) {
 	const admin = new RedisClient(URL!);
@@ -63,20 +80,34 @@ async function world(mode: Mode, narrow: boolean, incoming = false) {
 			cleanup.defer(() => deleterClient.close());
 		}
 		const calls: RemoveCall[] = [];
-		const gate: { afterDiscovery?: (paths: string[]) => Promise<void> } = {};
+		const trace: CommandCall[] = [];
+		const gate: {
+			beforeRemove?: (paths: string[]) => Promise<void>;
+			afterDiscovery?: (paths: string[]) => Promise<void>;
+		} = {};
 		const observed = new Proxy(deleterClient, {
 			get(target, property) {
 				if (property === "send")
 					return async (command: string, args: string[]) => {
+						trace.push({
+							command: command === "EVAL" ? args[0].split("\n")[0].slice(3) : command.toLowerCase(),
+							args: command === "EVAL" ? args.slice(1) : args,
+						});
 						if (command !== "EVAL" || !args[0].startsWith("-- OMP_REMOVE\n")) return target.send(command, args);
+						const paths = args.slice(2 + Number(args[1]) + 4);
+						await gate.beforeRemove?.(paths);
 						const before = await keyState(admin, prefix);
 						const call: RemoveCall = {
 							keys: args.slice(2, 2 + Number(args[1])),
+							paths,
+							before,
+							scans: 0,
 							discovery: false,
 							unchanged: false,
 						};
 						calls.push(call);
 						let reply: unknown;
+						const beforeScans = await scanCalls(admin);
 						try {
 							reply = await target.send(command, args);
 							call.reply = reply;
@@ -85,6 +116,8 @@ async function world(mode: Mode, narrow: boolean, incoming = false) {
 							expect(await keyState(admin, prefix)).toEqual(before);
 							call.unchanged = true;
 							throw error;
+						} finally {
+							call.scans = (await scanCalls(admin)) - beforeScans;
 						}
 						const after = await keyState(admin, prefix);
 						call.unchanged = JSON.stringify(after) === JSON.stringify(before);
@@ -96,7 +129,11 @@ async function world(mode: Mode, narrow: boolean, incoming = false) {
 						return reply;
 					};
 				const value = Reflect.get(target, property, target);
-				return typeof value === "function" ? value.bind(target) : value;
+				if (typeof value !== "function") return value;
+				return (...args: unknown[]) => {
+					trace.push({ command: String(property).toLowerCase(), args });
+					return value.apply(target, args);
+				};
 			},
 		}) as RedisSessionStorageClient;
 		const storage = await RedisSessionStorage.create({ client: observed, prefix });
@@ -109,7 +146,8 @@ async function world(mode: Mode, narrow: boolean, incoming = false) {
 		if (incoming) await peer.writeText(OUTSIDE, "outside € 😀\n");
 		await storage.drain();
 		await peer.drain();
-		storage.refresh = async () => {};
+		// Only the enabled discovery/race cases deliberately bypass refresh to keep their stale view.
+		if (mode === "enabled") storage.refresh = async () => {};
 		const release = Promise.withResolvers<void>();
 		let filling: Promise<void> | undefined;
 		cleanup.defer(async () => {
@@ -154,6 +192,7 @@ async function world(mode: Mode, narrow: boolean, incoming = false) {
 			peer,
 			calls,
 			gate,
+			trace,
 			neighbor,
 			close: () => cleanup.disposeAsync(),
 		};
@@ -181,12 +220,7 @@ async function writerOperation(peer: RedisSessionStorage, race: Race): Promise<v
  * The writer-before-delete outcome: successful operations leave only the neighbor, with exactly its base metadata.
  * Expected state is specified independently of the implementation under test.
  */
-async function deleted(
-	admin: RedisClient,
-	prefix: string,
-	indexed: boolean,
-	neighbor: (string | null)[],
-): Promise<void> {
+async function deleted(admin: RedisClient, prefix: string, neighbor: (string | null)[]): Promise<void> {
 	const keys = ((await admin.send("KEYS", [`${prefix}file:*`])) as string[]).sort();
 	expect(keys).toEqual([`${prefix}file:${SIBLING}`]);
 	expect(await admin.get(keys[0])).toBe("sibling\n");
@@ -200,19 +234,169 @@ async function deleted(
 		const rows = await admin.hgetall(`${prefix}${hash}`);
 		for (const file of [PARENT, LATE, CREATED, RENAMED, INCOMING]) expect(rows[file]).toBeUndefined();
 	}
-	if (indexed) {
-		expect(await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])).toEqual([SIBLING]);
-		expect(await admin.hgetall(`${prefix}sizes`)).toEqual({ [SIBLING]: String(Buffer.byteLength("sibling\n")) });
+	expect(await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])).toEqual([SIBLING]);
+	expect(await admin.hgetall(`${prefix}sizes`)).toEqual({ [SIBLING]: String(Buffer.byteLength("sibling\n")) });
+}
+
+/** Remove the two captured files and their path-keyed rows; keep every other fixture byte and row. */
+function withoutCapturedPaths(state: StoredKey[], prefix: string): StoredKey[] {
+	const removed = new Set(CAPTURED);
+	return state.flatMap(key => {
+		if (key.key.startsWith(`${prefix}file:`) && removed.has(key.key.slice(`${prefix}file:`.length))) return [];
+		let value: unknown[];
+		if (key.type === "hash") {
+			value = (key.value as [string, string][]).filter(([path]) => !removed.has(path));
+		} else if (key.key === `${prefix}paths`) {
+			const rows = key.value as unknown[];
+			if (Array.isArray(rows[0])) {
+				value = (rows as [string, unknown][]).filter(([path]) => !removed.has(path));
+			} else {
+				value = [];
+				for (let i = 0; i < rows.length; i += 2) {
+					if (!removed.has(rows[i] as string)) value.push(rows[i], rows[i + 1]);
+				}
+			}
+		} else return [key];
+		return value.length === 0 ? [] : [{ ...key, value }];
+	});
+}
+
+function expectCapturedCalls(calls: RemoveCall[], prefix: string, narrow: boolean): void {
+	expect(calls.filter(call => call.error)).toHaveLength(narrow ? 1 : 0);
+	expect(calls.filter(call => !call.error)).toHaveLength(1);
+	for (const call of calls) {
+		expect(call.scans).toBe(0);
+		expect(call.discovery).toBe(false);
+		expect([...call.paths].sort()).toEqual(CAPTURED);
+		expect(call.keys.filter(key => key.startsWith(`${prefix}file:`)).sort()).toEqual(
+			CAPTURED.map(path => `${prefix}file:${path}`),
+		);
+		if (call.error) {
+			expect(call.error).toMatch(/^NOPERM /);
+			expect(call.unchanged).toBe(true);
+		}
 	}
+}
+
+async function runCapturedDelete(w: CapturedDeleteWorld, narrow: boolean) {
+	w.trace.length = 0;
+	const before = await scanCalls(w.admin);
+	const result = await w.storage.deleteSessionWithArtifacts(PARENT).then(
+		() => ({ status: "success" as const }),
+		(error: unknown) => ({ status: "error" as const, message: (error as Error).message }),
+	);
+	const scans = (await scanCalls(w.admin)) - before;
+	const clientScans = w.trace.filter(call => call.command === "scan").length;
+	const after = await keyState(w.admin, w.prefix);
+	expect(result).toEqual({ status: "success" });
+	expectCapturedCalls(w.calls, w.prefix, narrow);
+	expect(clientScans).toBeGreaterThan(0);
+	expect(scans).toBe(clientScans);
+	const beforeRemove = w.calls[0].before;
+	expect(after).toEqual(withoutCapturedPaths(beforeRemove, w.prefix));
+	return { result, scans, clientScans, beforeRemove, after };
 }
 
 for (const [mode, narrow] of [
 	["disabled", false],
 	["filling", false],
-	["enabled", false],
 	["disabled", true],
 ] as const) {
 	const label = `${mode}, ${narrow ? "base-key-only deleter" : "full grants"}`;
+	// Without a done index the delete removes captured paths only.
+	for (const race of ["stable", ...RACES] as const) {
+		it.skipIf(!URL)(
+			`directory delete ${label}: ${race} captured paths keep REMOVE free of SCAN while the public refresh scans`,
+			async () => {
+				const w = await world(mode, narrow, race === "rename-into-directory");
+				try {
+					let captured = false;
+					let writerSucceeded = false;
+					w.gate.beforeRemove = async paths => {
+						if (captured) return;
+						captured = true;
+						expect([...paths].sort()).toEqual(CAPTURED);
+						if (race !== "stable") {
+							await writerOperation(w.peer, race);
+							writerSucceeded = true;
+						}
+					};
+					const { scans, clientScans, beforeRemove, after } = await runCapturedDelete(w, narrow);
+					console.log(
+						"REDIS_DELETE_CAPTURED",
+						JSON.stringify({
+							mode,
+							narrow,
+							race,
+							writerSucceeded,
+							calls: w.calls,
+							trace: w.trace,
+							scans,
+							clientScans,
+							beforeRemove,
+							after,
+						}),
+					);
+					expect(captured).toBe(true);
+					expect(writerSucceeded).toBe(race !== "stable");
+				} finally {
+					await w.close();
+				}
+			},
+			60_000,
+		);
+	}
+	const changes = 6;
+	it.skipIf(!URL)(
+		`directory delete ${label}: ${changes} additions after capture survive without discovery or a retry-bound error`,
+		async () => {
+			const w = await world(mode, narrow);
+			try {
+				let writes = 0;
+				w.gate.beforeRemove = async paths => {
+					if (writes > 0) return;
+					expect([...paths].sort()).toEqual(CAPTURED);
+					for (; writes < changes; writes++) {
+						await w.peer.writeText(`${DIRECTORY}change-${writes + 1}.jsonl`, `writer ${writes + 1} €\n`);
+						await w.peer.drain();
+					}
+				};
+				const {
+					result,
+					scans,
+					clientScans,
+					beforeRemove: latestWriter,
+					after,
+				} = await runCapturedDelete(w, narrow);
+				console.log(
+					"REDIS_DELETE_CAPTURED_BOUND",
+					JSON.stringify({
+						mode,
+						narrow,
+						changes,
+						writes,
+						result,
+						calls: w.calls,
+						trace: w.trace,
+						scans,
+						clientScans,
+						latestWriter,
+						after,
+					}),
+				);
+				expect(writes).toBe(changes);
+			} finally {
+				await w.close();
+			}
+		},
+		60_000,
+	);
+}
+
+{
+	const mode = "enabled";
+	const narrow = false;
+	const label = "enabled, full grants";
 	for (const race of ["stable", ...RACES] as const) {
 		it.skipIf(!URL)(
 			`directory delete ${label}: ${race} between discovery and deletion has the base writer-before-delete outcome`,
@@ -236,12 +420,11 @@ for (const [mode, narrow] of [
 					);
 					if (race !== "stable") expect(writerSucceeded).toBe(true);
 					expect(w.calls.filter(call => call.discovery).length).toBeGreaterThanOrEqual(1);
-					expect(w.calls.filter(call => call.error).length).toBe(narrow ? 1 : 0);
-					for (const call of w.calls.filter(call => call.error)) expect(call.error).toMatch(/^NOPERM /);
+					expect(w.calls.filter(call => call.error)).toHaveLength(0);
 					expect(w.calls.filter(call => !call.error && !call.discovery)).toHaveLength(1);
 					expect(w.calls.filter(call => !call.error).length).toBeLessThanOrEqual(6);
-					if (mode === "enabled") expect(scans).toBe(0);
-					await deleted(w.admin, w.prefix, mode === "enabled", w.neighbor);
+					expect(scans).toBe(0);
+					await deleted(w.admin, w.prefix, w.neighbor);
 				} finally {
 					await w.close();
 				}
@@ -256,11 +439,9 @@ for (const [mode, narrow] of [
 				const w = await world(mode, narrow);
 				try {
 					let writes = 0;
-					let latestWriter: StoredKey[] = [];
 					const change = async () => {
 						await w.peer.writeText(`${DIRECTORY}change-${++writes}.jsonl`, `writer ${writes} €\n`);
 						await w.peer.drain();
-						latestWriter = await keyState(w.admin, w.prefix);
 					};
 					await change();
 					w.gate.afterDiscovery = async () => {
@@ -271,6 +452,7 @@ for (const [mode, narrow] of [
 						() => ({ status: "success" as const }),
 						(error: unknown) => ({ status: "error" as const, message: (error as Error).message }),
 					);
+					const latestWriter = w.calls[w.calls.length - 1].before;
 					const after = await keyState(w.admin, w.prefix);
 					const scans = (await scanCalls(w.admin)) - before;
 					console.log(
@@ -290,12 +472,12 @@ for (const [mode, narrow] of [
 					} else {
 						expect(result).toEqual({ status: "success" });
 						expect(w.calls.filter(call => call.discovery)).toHaveLength(5);
-						await deleted(w.admin, w.prefix, mode === "enabled", w.neighbor);
+						await deleted(w.admin, w.prefix, w.neighbor);
 					}
 					expect(writes).toBe(changes);
 					expect(w.calls.filter(call => !call.error)).toHaveLength(6);
-					expect(w.calls.filter(call => call.error)).toHaveLength(narrow ? 1 : 0);
-					if (mode === "enabled") expect(scans).toBe(0);
+					expect(w.calls.filter(call => call.error)).toHaveLength(0);
+					expect(scans).toBe(0);
 				} finally {
 					await w.close();
 				}
