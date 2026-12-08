@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Live browser tabs omitted by a stale reconnect snapshot reappear after a later tab update or fresh snapshot
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
