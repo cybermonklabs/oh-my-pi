@@ -197,8 +197,8 @@ impl OutputDecoder {
 				};
 				let released = mem::take(&mut self.released);
 				let (head, end) = match completed {
-					// Its rest came: a whole UTF-8 character.
-					Ok(text) => (text.as_bytes(), text.len()),
+					// Completion can include later characters: drop only the first.
+					Ok(text) => (text.as_bytes(), text.chars().next().map_or(0, char::len_utf8)),
 					Err(malformed) => {
 						let next = malformed.get(released).or_else(|| rest.first()).copied();
 						let end = self
@@ -873,6 +873,43 @@ mod tests {
 		assert_eq!(decoder.push(&[0xa5]), "");
 		assert_eq!(decoder.push("本\n".as_bytes()), "本\n");
 		assert_eq!(decoder.finish(), "");
+	}
+
+	/// The newline after a released UTF-8 character still reaches the consumer,
+	/// even when xutf returns both characters in the completed text.
+	#[test]
+	fn release_preserves_a_newline_after_a_completed_character() {
+		let mut decoder = OutputDecoder::utf8();
+		assert_eq!(decoder.push(b"ab\xc3"), "ab");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(b"\xa9\n"), "\n");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// A complete multibyte character can share xutf's four-byte buffer with
+	/// the released character; it and the input beyond that buffer must survive.
+	#[test]
+	fn release_preserves_multibyte_text_in_the_completion_buffer() {
+		let mut decoder = OutputDecoder::utf8();
+		assert_eq!(decoder.push(b"\xc3"), "");
+		assert_eq!(decoder.release(), "\u{FFFD}");
+		assert_eq!(decoder.push(b"\xa9\xc2\xa2\n"), "¢\n");
+		assert_eq!(decoder.finish(), "");
+	}
+
+	/// Text after the released character survives when xutf stops its completed
+	/// text before a malformed sequence or a new character cut off by the read.
+	#[test]
+	fn release_preserves_text_before_a_malformed_or_incomplete_tail() {
+		let cases: [(&[u8], &str); 2] = [(b"\xa9x\xff\xe4", "x\u{FFFD}"), (b"\xa9x\xe4", "x")];
+		for (rest, expected) in cases {
+			let mut decoder = OutputDecoder::utf8();
+			assert_eq!(decoder.push(b"\xc3"), "");
+			assert_eq!(decoder.release(), "\u{FFFD}");
+			assert_eq!(decoder.push(rest), expected, "{rest:02x?}");
+			assert_eq!(decoder.push(b"\xb8\xad\n"), "中\n");
+			assert_eq!(decoder.finish(), "");
+		}
 	}
 
 	/// Only continuation bytes are dropped after a release, at most as many as
