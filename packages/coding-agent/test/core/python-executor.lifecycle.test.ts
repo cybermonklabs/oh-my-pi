@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	disposeAllKernelSessions,
 	disposeKernelSessionsByOwner,
@@ -65,6 +66,11 @@ const named = (name: "AbortError" | "TimeoutError", message: string): Error =>
 async function flushMicrotasks(): Promise<void> {
 	for (let i = 0; i < 6; i++) await Promise.resolve();
 }
+
+beforeEach(() => {
+	// Kernel lifecycle tests do not need first-run agent.db migrations or config discovery.
+	vi.spyOn(Settings, "init").mockResolvedValue(Settings.isolated());
+});
 
 afterEach(async () => {
 	vi.restoreAllMocks();
