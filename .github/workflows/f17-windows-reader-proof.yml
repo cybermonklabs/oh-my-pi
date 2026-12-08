@@ -1,0 +1,228 @@
+# One-off proof workflow. Add it as the new file .github/workflows/f17-windows-reader-proof.yml,
+# only in a workflow-only commit directly atop the candidate, pushed only to the verification branch.
+name: F17 Windows reader proof
+run-name: F17 Windows output readers at 958377ec66c2
+
+on:
+   push:
+      branches: [verify/infra-8499-f17-windows-reader-proof]
+
+permissions:
+   contents: read
+
+env:
+   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+   SOURCE_SHA: 958377ec66c24850baff753bb4464fbb4cd2598d
+   SOURCE_TREE: 4893feb9c690ebcc4845a26d4acebee8b19c3801
+   # flake.lock's nixpkgs pin supplies this checkout's cargo-nextest version.
+   NEXTEST_VERSION: "0.9.149"
+   CARGO_TERM_COLOR: never
+   RUST_BACKTRACE: "1"
+
+jobs:
+   windows_reader_proof:
+      name: Windows reader completeness (F17, x64 MSVC)
+      runs-on: windows-2025
+      timeout-minutes: 170
+      defaults:
+         run:
+            shell: bash
+      steps:
+         - name: Prepare log directory
+           timeout-minutes: 2
+           run: |
+              logs="$(cygpath -m "$RUNNER_TEMP")/windows-reader-proof"
+              mkdir -p "$logs"
+              echo "PROOF_LOGS=$logs" >> "$GITHUB_ENV"
+              git config --global core.longpaths true
+              {
+                echo "event=$GITHUB_EVENT_NAME"
+                echo "ref=$GITHUB_REF"
+              } | tee "$logs/trigger.txt"
+              test "$GITHUB_EVENT_NAME" = push
+              test "$GITHUB_REF" = refs/heads/verify/infra-8499-f17-windows-reader-proof
+
+         - name: Check out the exact candidate, not the workflow ref
+           id: source
+           timeout-minutes: 5
+           uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+           with:
+              repository: cybermonklabs/oh-my-pi
+              ref: 958377ec66c24850baff753bb4464fbb4cd2598d
+              persist-credentials: false
+
+         - name: Record and verify source identity
+           timeout-minutes: 2
+           env:
+              WORKFLOW_REF: ${{ github.workflow_ref }}
+              WORKFLOW_SHA: ${{ github.workflow_sha }}
+           run: |
+              actual=$(git rev-parse HEAD)
+              tree=$(git rev-parse 'HEAD^{tree}')
+              status=$(git status --porcelain=v1 --untracked-files=all)
+              {
+                echo "workflow_ref=$WORKFLOW_REF"
+                echo "workflow_sha=$WORKFLOW_SHA"
+                echo "source_repository=cybermonklabs/oh-my-pi"
+                echo "source_sha=$actual"
+                echo "source_tree=$tree"
+                echo "source_status_begin"
+                printf '%s' "$status"
+                echo
+                echo "source_status_end"
+                git log -1 --format='%H %s'
+              } | tee "$PROOF_LOGS/source.txt"
+              test "$actual" = "$SOURCE_SHA"
+              test "$tree" = "$SOURCE_TREE"
+              test -z "$status"
+              test "$WORKFLOW_SHA" != "$SOURCE_SHA"
+              test "$WORKFLOW_REF" = cybermonklabs/oh-my-pi/.github/workflows/f17-windows-reader-proof.yml@refs/heads/verify/infra-8499-f17-windows-reader-proof
+
+         - name: Record native Windows runner
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              "runner_os=$env:RUNNER_OS runner_arch=$env:RUNNER_ARCH image=$env:ImageOS/$env:ImageVersion" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/runner.txt"
+              Get-CimInstance Win32_OperatingSystem |
+                Select-Object Caption, Version, BuildNumber, OSArchitecture |
+                Format-List | Out-String |
+                Tee-Object -FilePath "$env:PROOF_LOGS/runner.txt" -Append
+              if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+                throw 'This proof requires a native Windows x64 runner'
+              }
+
+         - name: Expose installed x64 MSVC and native build tools
+           timeout-minutes: 3
+           shell: pwsh
+           run: |
+              $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+              $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not $installation) { throw 'An installed x64 MSVC toolchain is required' }
+              $devcmd = Join-Path $installation 'Common7/Tools/VsDevCmd.bat'
+              $environment = & $env:ComSpec /d /s /c "call `"$devcmd`" -no_logo -arch=x64 -host_arch=x64 && set"
+              $devcmdExit = $LASTEXITCODE
+              # The captured environment stays in memory: record only the exit code, export only the allowlist below.
+              "vsdevcmd=$devcmd exit=$devcmdExit" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt"
+              if ($devcmdExit -ne 0) { exit $devcmdExit }
+              foreach ($line in $environment) {
+                if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|VCToolsVersion|VCINSTALLDIR|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion|VSCMD_ARG_HOST_ARCH|VSCMD_ARG_TGT_ARCH)=(.*)$') {
+                  [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+                  "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+                }
+              }
+              if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or $env:VSCMD_ARG_HOST_ARCH -ne 'x64') {
+                throw 'The developer environment must use native x64 MSVC tools'
+              }
+              "msvc=$env:VCToolsVersion sdk=$env:WindowsSDKVersion" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              Get-Command cl.exe, link.exe, cmake.exe, ninja.exe -ErrorAction Stop |
+                Select-Object Name, Source | Format-List | Out-String |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              & cmake.exe --version 2>&1 | Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & ninja.exe --version 2>&1 | Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+         - name: Install the checkout's Rust toolchain channel
+           timeout-minutes: 15
+           run: |
+              channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+              test -n "$channel"
+              test "$channel" = nightly-2026-11-08
+              rustup toolchain install "$channel" --profile minimal --no-self-update 2>&1 | tee "$PROOF_LOGS/rustup-install.log"
+              echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+         - name: Install the fork's pinned nextest
+           timeout-minutes: 10
+           uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+           with:
+              tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+              checksum: "true"
+
+         - name: Record actual toolchain and build environment
+           timeout-minutes: 3
+           run: |
+              {
+                rustup show active-toolchain || exit "$?"
+                rustc -vV || exit "$?"
+                cargo -vV || exit "$?"
+                cargo nextest --version || exit "$?"
+                cat rust-toolchain.toml .cargo/config.toml .config/nextest.toml
+              } 2>&1 | tee "$PROOF_LOGS/toolchain.txt"
+              rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
+              case "$(cargo nextest --version)" in
+                "cargo-nextest $NEXTEST_VERSION" | "cargo-nextest $NEXTEST_VERSION "*) ;;
+                *) echo '::error::Unexpected nextest version'; exit 1 ;;
+              esac
+
+         - name: Build omp-shell and run only the four reader tests
+           timeout-minutes: 120
+           run: |
+              # Cargo reads this checkout's .cargo/config.toml and normal dev/test profiles.
+              # Keep the complete build/test output and the native command's exit status.
+              set +e
+              cargo nextest run --locked -p omp-shell --lib --no-tests=fail --retries=0 --status-level=pass --final-status-level=fail -E 'test(shell::tests::output_completeness::)' 2>&1 | tee "$PROOF_LOGS/nextest.log"
+              statuses=("${PIPESTATUS[@]}")
+              set -e
+              printf 'nextest_exit=%s\nlog_exit=%s\n' "${statuses[0]}" "${statuses[1]}" | tee "$PROOF_LOGS/result.txt"
+              test "${statuses[1]}" -eq 0
+              exit "${statuses[0]}"
+
+         - name: Require all four named tests to pass without skips
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              $expected = @(
+                'shell::tests::output_completeness::readers_report_complete_output_at_eof'
+                'shell::tests::output_completeness::a_cancelled_byte_reader_reports_incomplete_before_eof'
+                'shell::tests::output_completeness::a_cancelled_streaming_reader_reports_incomplete_before_eof'
+                'shell::tests::output_completeness::a_cancelled_buffered_reader_reports_incomplete_before_eof'
+              )
+              $passed = @(foreach ($line in Get-Content -LiteralPath "$env:PROOF_LOGS/nextest.log") {
+                if ($line -match '^\s*SKIP\s+.*shell::tests::output_completeness::') {
+                  throw 'A selected reader test was skipped'
+                }
+                if ($line -match '^\s*PASS\s+\[[^\]]+\]\s+\(\d+/4\)\s+\S+\s+(\S+)\s*$') {
+                  $Matches[1]
+                }
+              })
+              $passed | Tee-Object -FilePath "$env:PROOF_LOGS/passed-tests.txt"
+              $difference = @(Compare-Object ($expected | Sort-Object) ($passed | Sort-Object) -CaseSensitive)
+              if ($passed.Count -ne 4 -or $difference.Count -ne 0) {
+                throw 'Require exactly one PASS for each of the four selected tests; missing, skipped, duplicate or extra tests are not proof'
+              }
+              'expected=4 passed=4 missing=0 duplicates=0 selected_skipped=0' |
+                Tee-Object -FilePath "$env:PROOF_LOGS/test-evidence.txt"
+
+         - name: Assert source HEAD tree and clean status remain unchanged
+           if: always() && steps.source.outcome == 'success'
+           timeout-minutes: 2
+           run: |
+              actual=$(git rev-parse HEAD)
+              tree=$(git rev-parse 'HEAD^{tree}')
+              status=$(git status --porcelain=v1 --untracked-files=all)
+              {
+                echo "source_sha=$actual"
+                echo "source_tree=$tree"
+                echo "source_status_begin"
+                printf '%s' "$status"
+                echo
+                echo "source_status_end"
+                git diff --exit-code HEAD -- || exit "$?"
+              } 2>&1 | tee "$PROOF_LOGS/final-source.txt"
+              test "$actual" = "$SOURCE_SHA"
+              test "$tree" = "$SOURCE_TREE"
+              test -z "$status"
+
+         - name: Retain complete proof logs
+           if: always()
+           timeout-minutes: 5
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: windows-reader-proof-${{ github.run_id }}-${{ github.run_attempt }}
+              path: ${{ runner.temp }}/windows-reader-proof/
+              if-no-files-found: error
+              retention-days: 14
