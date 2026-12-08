@@ -26,6 +26,10 @@ The agent/root locations respect profiles, `PI_CONFIG_DIR`, and—only for the d
 
 Additional rule inside each `.env` file: every `OMP_*` key is mirrored to its `PI_*` alias, and that mirrored value replaces a same-file `PI_*` value. This mirroring applies to parsed dotenv files, not arbitrary variables inherited from the parent process.
 
+`OMP_CONFIG_ROOT` replaces the home-relative config root with an absolute path on every OS. It takes precedence over `PI_CONFIG_DIR`; named profiles live under its `profiles/<name>` directory. `OMP_DOWNLOAD_ROOT` names a separate root for version-fixed downloads: managed Chromium, native addons and grammars, FastEmbed models and runtime, and tiny models and their runtimes. Both accept a leading `~` and ignore relative or empty values. `PI_NATIVES_DIR` still outranks the download root, and an explicit agent directory keeps its own tiny-model cache.
+
+Repository test processes preload `scripts/test-preload.ts`. They scrub machine-dependent environment names, use temporary omp config and agent directories, and read isolated Git and jj configuration. Home and config-root dotenv files are not loaded in a test runtime; explicit agent and project dotenv fixtures still load. `scripts/test-env.ts` documents the preserved toolchain variables and shared version-fixed downloads. Tests that model another home must supply it explicitly and clear `OMP_CONFIG_ROOT` and `OMP_DOWNLOAD_ROOT` when they want that home's default layout. The CI TypeScript runner and Rust test runner use the same child-environment helper.
+
 Variables declared on a setting definition (see [settings precedence](./settings.md#precedence)) outrank every settings file but yield to a runtime override such as a CLI flag. They are parsed by the setting's type unless noted otherwise. Boolean ones (`PI_PY`, `PI_JS`, `PI_INTENT_TRACING`, `PI_AUTO_QA`, `HINDSIGHT_AUTO_RECALL`, …) follow `parseFlag`: an empty value is ignored, so the setting applies; `1`, `y`, `true`, `yes`, and `on` (all-lowercase or all-uppercase) mean true; any other non-empty value means false.
 
 ---

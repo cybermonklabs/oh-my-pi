@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -19,6 +19,7 @@ import {
 	requestMeta,
 } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { postmortem, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { nextTask } from "../../../ai/test/helpers";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { httpSpec, realDeps } from "./upstream-support";
 
@@ -40,9 +41,11 @@ const peers: McpPeer[] = [];
 const upstreams: HttpUpstream[] = [];
 
 afterEach(async () => {
+	vi.useRealTimers();
 	for (const peer of peers.splice(0)) await peer.close("test over");
 	for (const upstream of upstreams.splice(0)) await upstream.close();
 	for (const server of servers.splice(0)) await server.stop(true);
+	vi.restoreAllMocks();
 });
 
 /** An MCP endpoint whose every request is recorded and answered by `respond`. */
@@ -163,6 +166,50 @@ async function legacyUpstream(url: string, overrides: Partial<McpRemoteSpec> = {
 	upstreams.push(upstream);
 	await upstream.connect();
 	return upstream;
+}
+
+interface ObservedFetch {
+	signal: AbortSignal | undefined;
+	headers: Promise<void>;
+	bodyRead: Promise<void>;
+}
+
+/** Forward real HTTP unchanged, exposing the phases in which a test cancels or advances its clock. */
+function observeFetches(): (index: number) => Promise<ObservedFetch> {
+	const realFetch = globalThis.fetch;
+	const started: PromiseWithResolvers<ObservedFetch>[] = [];
+	const slot = (index: number) => {
+		started[index] ??= Promise.withResolvers<ObservedFetch>();
+		return started[index];
+	};
+	let count = 0;
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		Object.assign(
+			async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+				const headers = Promise.withResolvers<void>();
+				const bodyRead = Promise.withResolvers<void>();
+				slot(count++).resolve({
+					signal: init?.signal ?? undefined,
+					headers: headers.promise,
+					bodyRead: bodyRead.promise,
+				});
+				const response = await realFetch(input, init);
+				for (const reader of ["json", "text"] as const) {
+					const read = response[reader].bind(response);
+					Object.defineProperty(response, reader, {
+						value: () => {
+							bodyRead.resolve();
+							return read();
+						},
+					});
+				}
+				headers.resolve();
+				return response;
+			},
+			{ preconnect: realFetch.preconnect },
+		),
+	);
+	return index => slot(index).promise;
 }
 
 describe("Mcp header value encoding", () => {
@@ -1055,15 +1102,17 @@ describe("handshake-era Streamable HTTP waits", () => {
 			});
 			const upstream = await legacyUpstream(url, { timeoutMs: 0 });
 			const caller = new AbortController();
+			const fetched = observeFetches();
 			const reason = new Error("caller gave up");
 			const outcome = rejectionOf(upstream.request("tools/call", undefined, { signal: caller.signal }));
 			await received.promise;
-			// Real sockets: one turn of the event loop lets the response head reach the client.
-			await Bun.sleep(10);
+			const post = await fetched(0);
+			if (wait.includes("JSON")) await post.bodyRead;
+			else if (wait.includes("SSE")) await post.headers;
 
 			caller.abort(reason);
 
-			expect(await withTimeout(outcome, SETTLE_MS, "the wait outlived its caller")).toBe(reason);
+			expect(await outcome).toBe(reason);
 		});
 
 		it(`ends a wait ${wait} as an expected cleanup when the upstream closes`, async () => {
@@ -1073,11 +1122,14 @@ describe("handshake-era Streamable HTTP waits", () => {
 				return WAITS[wait]();
 			});
 			const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+			const fetched = observeFetches();
 			const outcome = rejectionOf(upstream.request("tools/call"));
 			await received.promise;
-			await Bun.sleep(10);
+			const post = await fetched(0);
+			if (wait.includes("JSON")) await post.bodyRead;
+			else if (wait.includes("SSE")) await post.headers;
 
-			await withTimeout(upstream.close(), SETTLE_MS, "close() waited for the stalled request");
+			await upstream.close();
 
 			const error = await outcome;
 			expect(error).toMatchObject({ name: "AbortError" });
@@ -1091,7 +1143,7 @@ describe("handshake-era Streamable HTTP waits", () => {
 			received.resolve();
 			return stalled("", SSE);
 		});
-		const upstream = await legacyUpstream(url);
+		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
 		const caller = new AbortController();
 		const tracker = trackUnhandled();
 		try {
@@ -1099,7 +1151,7 @@ describe("handshake-era Streamable HTTP waits", () => {
 			await received.promise;
 			caller.abort();
 			// One macrotask for a rejection nobody observed to be reported.
-			await Bun.sleep(0);
+			await nextTask();
 
 			expect(tracker.capture()).toEqual([]);
 		} finally {
@@ -1110,12 +1162,14 @@ describe("handshake-era Streamable HTTP waits", () => {
 	it("bounds a notification by the spec's timeout, the error body included", async () => {
 		const { url } = serve(() => stalled("partial failure body", { status: 500 }));
 		const upstream = await legacyUpstream(url, { timeoutMs: 50 });
-
-		const error = await withTimeout(
-			rejectionOf(upstream.notify("notifications/initialized")),
-			SETTLE_MS,
-			"the notification outlived its bound",
-		);
+		const fetched = observeFetches();
+		vi.useFakeTimers();
+		const notification = rejectionOf(upstream.notify("notifications/initialized"));
+		const post = await fetched(0);
+		await post.bodyRead;
+		vi.advanceTimersByTime(50);
+		expect(post.signal?.aborted).toBe(true);
+		const error = await notification;
 
 		expect(error).toMatchObject({ transport: "http", failure: "timeout", message: "Notify timeout after 50ms" });
 	});
@@ -1154,9 +1208,7 @@ describe("handshake-era Streamable HTTP waits", () => {
 		caller.abort();
 		more.resolve();
 
-		expect(await withTimeout(delivered.promise, SETTLE_MS, "the stream was dropped with its caller")).toBe(
-			"notifications/message",
-		);
+		expect(await delivered.promise).toBe("notifications/message");
 	});
 
 	it("keeps reading a notification's response stream past the bound that covered sending it", async () => {
@@ -1165,15 +1217,13 @@ describe("handshake-era Streamable HTTP waits", () => {
 		const upstream = await legacyUpstream(url, { timeoutMs: 50 });
 		const delivered = Promise.withResolvers<string>();
 		upstream.onNotification = method => delivered.resolve(method);
+		vi.useFakeTimers();
 
 		await upstream.notify("notifications/initialized");
-		// The bound is a real timer on a real socket; let it pass before the server speaks again.
-		await Bun.sleep(120);
+		vi.advanceTimersByTime(100);
 		more.resolve();
 
-		expect(await withTimeout(delivered.promise, SETTLE_MS, "the stream ended with the send bound")).toBe(
-			"notifications/message",
-		);
+		expect(await delivered.promise).toBe("notifications/message");
 	});
 });
 
@@ -1236,14 +1286,17 @@ describe("handshake-era Streamable HTTP resumption", () => {
 		});
 		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
 		const caller = new AbortController();
+		const fetched = observeFetches();
 		const reason = new Error("caller gave up");
 		const outcome = rejectionOf(upstream.request("tools/call", undefined, { signal: caller.signal }));
 		await resumed.promise;
-		await Bun.sleep(10);
+		await (
+			await fetched(1)
+		).bodyRead;
 
 		caller.abort(reason);
 
-		expect(await withTimeout(outcome, SETTLE_MS, "the resume outlived its caller")).toBe(reason);
+		expect(await outcome).toBe(reason);
 		expect(methodsOf(seen)).toEqual(["POST", "GET"]);
 	});
 

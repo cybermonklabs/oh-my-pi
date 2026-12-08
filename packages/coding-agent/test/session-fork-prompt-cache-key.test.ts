@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -36,15 +37,18 @@ async function forkFixture(tempDir: TempDir) {
 	return { cwd, manager };
 }
 
+/** Prompt-cache affinity does not depend on disk durability; keep both SDK stores in memory. */
 async function withSession(
 	tempDir: TempDir,
 	options: CreateAgentSessionOptions,
 	check: (session: AgentSession) => void,
 ): Promise<void> {
-	const authStorage = await AuthStorage.create(tempDir.join("sdk-auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
+	using _cache = retainModelCacheConnection(":memory:");
 	authStorage.keys.setRuntime("openai", "test-key");
 	const cwd = options.cwd ?? tempDir.path();
 	const isFork = options.sessionManager?.getHeader()?.parentSession !== undefined;
+	const settings = Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" });
 	let session: AgentSession | undefined;
 	try {
 		({ session } = await createAgentSession({
@@ -52,8 +56,12 @@ async function withSession(
 			cwd,
 			agentDir: tempDir.path(),
 			authStorage,
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+				settings,
+				cacheDbPath: ":memory:",
+			}),
 			model: isFork ? options.model : (options.model ?? OPENAI_TEST_MODEL),
-			settings: Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" }),
+			settings,
 			disableExtensionDiscovery: true,
 			skills: [],
 			contextFiles: [],
@@ -118,15 +126,17 @@ describe("provider prompt-cache key session affinity", () => {
 	it("does not pre-pin parent prompt-cache affinity when a scoped model selects the startup route", async () => {
 		using tempDir = TempDir.createSync("@omp-prompt-cache-scoped-model-");
 		const { cwd, manager } = await forkFixture(tempDir);
-		const authStorage = await AuthStorage.create(tempDir.join("scoped-auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
+		using _cache = retainModelCacheConnection(":memory:");
+		const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
 		authStorage.keys.setRuntime(OPENAI_TEST_MODEL.provider, "test-key");
 		try {
 			const options = await buildSessionOptions(
 				parseArgs(["--cwd", cwd, "--models", `${OPENAI_TEST_MODEL.provider}/${OPENAI_TEST_MODEL.id}`]),
 				[{ model: OPENAI_TEST_MODEL, explicitThinkingLevel: false }],
 				manager,
-				new ModelRegistry(authStorage, tempDir.join("models.yml")),
-				Settings.isolated({ "marketplace.autoUpdate": "off" }),
+				new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings, cacheDbPath: ":memory:" }),
+				settings,
 			);
 			expect(options.model).toBe(OPENAI_TEST_MODEL);
 			expect(options.providerPromptCacheKey).toBeUndefined();

@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { getConfigRootOverride } from "@oh-my-pi/pi-utils/dirs";
 import { type Env, envFloat, envInt, envOptionalString, envString } from "./util/env";
 
 export type { Env };
@@ -7,6 +8,22 @@ export { envFloat, envInt, envOptionalString, envString };
 
 export const DEFAULT_DATA_DIR = join(homedir(), ".hermes", "mnemopi", "data");
 export const DEFAULT_DB_FILENAME = "mnemopi.db";
+
+/**
+ * `<OMP_CONFIG_ROOT>/mnemopi` while omp's config root is relocated, else undefined.
+ * Mnemopi's data then lives under that root instead of the home directory;
+ * version-fixed model downloads remain shared.
+ */
+export function relocatedStateRoot(env: Env = process.env): string | undefined {
+	const configRoot = getConfigRootOverride(env);
+	return configRoot === undefined ? undefined : join(configRoot, "mnemopi");
+}
+
+/** `<relocated state root>/<subdir>` while omp's config root is relocated, else `fallback`. */
+export function stateDir(subdir: string, fallback: string, env: Env = process.env): string {
+	const relocated = relocatedStateRoot(env);
+	return relocated === undefined ? fallback : join(relocated, subdir);
+}
 
 export const VERACITY_WEIGHT_DEFAULTS = {
 	stated: 1.0,
@@ -17,7 +34,7 @@ export const VERACITY_WEIGHT_DEFAULTS = {
 } as const;
 
 export function dataDir(env: Env = process.env): string {
-	return envOptionalString("MNEMOPI_DATA_DIR", env) ?? DEFAULT_DATA_DIR;
+	return envOptionalString("MNEMOPI_DATA_DIR", env) ?? stateDir("data", DEFAULT_DATA_DIR, env);
 }
 
 export function dbPath(env: Env = process.env): string {

@@ -60,7 +60,13 @@ async function runConfigSet(tempDir: TempDir, settingsInit: SettingsInitMode): P
 	}
 	const proc = Bun.spawn(
 		[process.execPath, ...preloadArgs, cliEntry, "config", "set", "collab.autoStart", "control"],
-		{ cwd: tempDir.path(), env: isolatedCliEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+		{
+			cwd: tempDir.path(),
+			env: isolatedCliEnv(home, "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT"),
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		},
 	);
 	const [exitCode, stdout, stderr] = await Promise.all([
 		proc.exited,

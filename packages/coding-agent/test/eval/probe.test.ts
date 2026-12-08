@@ -1,13 +1,8 @@
-// Integration test: runBoundedProbe spawns and kills a real subprocess, so the
-// timeout/abort teardown is inherently wall-clock bound. Fake timers cannot
-// advance a child process's execution or resolve its `exited` promise, so the
-// real-timer exception in ts-no-test-timers applies here.
-import { describe, expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+// Subprocess teardown runs on real clocks; only the descendant timeout is frozen until startup.
+import { describe, expect, test, vi } from "bun:test";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { probeCandidates, runBoundedProbe } from "../../src/eval/probe";
+import { dialAndHold, livenessListener } from "../helpers/liveness-listener";
 
 // A cross-platform "hangs forever" command: re-invoke the running Bun to sleep.
 const bun = process.execPath;
@@ -39,27 +34,22 @@ describe("runBoundedProbe", () => {
 	});
 
 	test("kills descendants spawned by an interpreter shim", async () => {
-		const pidFile = join(tmpdir(), `omp-probe-grandchild-${process.pid}-${Date.now()}.pid`);
-		let grandchild: Process | null = null;
+		using liveness = livenessListener();
 		const wrapper = [
 			bun,
 			"-e",
-			`const child=Bun.spawn([process.execPath,"-e","await Bun.sleep(60_000)"],{stdin:"ignore",stdout:"ignore",stderr:"ignore"});await Bun.write(${JSON.stringify(pidFile)},String(child.pid));await child.exited`,
+			`const child=Bun.spawn([process.execPath,"-e",${JSON.stringify(dialAndHold(liveness.port))}],{stdin:"ignore",stdout:"ignore",stderr:"ignore"});await child.exited`,
 		];
+		vi.useFakeTimers();
 		try {
-			expect(await runBoundedProbe(wrapper, opts({ timeoutMs: 1_000 }))).toEqual({
-				exitCode: null,
-				timedOut: true,
-				aborted: false,
-			});
-			const grandchildPid = Number(await Bun.file(pidFile).text());
-			expect(grandchildPid).toBeGreaterThan(0);
-			grandchild = Process.fromPid(grandchildPid);
-			await expectExited(grandchild);
+			const probe = runBoundedProbe(wrapper, opts({ timeoutMs: 1_000 }));
+			await liveness.started;
+			vi.advanceTimersByTime(1_000);
+			expect(await probe).toEqual({ exitCode: null, timedOut: true, aborted: false });
 		} finally {
-			if (grandchild?.status() === ProcessStatus.Running) grandchild.killTree();
-			await rm(pidFile, { force: true });
+			vi.useRealTimers();
 		}
+		await liveness.exited;
 	});
 
 	test.skipIf(process.platform === "win32")("kills a probe group after its leader exits", async () => {

@@ -299,6 +299,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		const detail = { type: "google.rpc.ErrorInfo", [field]: text };
 		const { result } = await run(afterTurn(connectEnd("invalid_argument", "Error", [detail])));
 		expect(result.stopReason).toBe("error");
+		expect(result.errorClassificationMessage).toBe("Connect error invalid_argument: Error");
+		expect(result.errorMessage).toContain("google.rpc.ErrorInfo");
 		expect(result.errorMessage).toContain(text);
 		expect(AIError.is(result.errorId, AIError.Flag.UsageLimit)).toBe(false);
 	});
@@ -315,6 +317,7 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		};
 		const { result } = await run(afterTurn(connectEnd("unavailable", "Error", [detail])));
 		expect(result.stopReason).toBe("error");
+		expect(result.errorClassificationMessage).toBe("Connect error unavailable: Error");
 		expect(result.errorMessage).toContain("Unable to reach the model provider");
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(isRetryable);
 	});

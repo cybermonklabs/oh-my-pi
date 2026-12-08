@@ -17,7 +17,7 @@ import {
 	TypingInterruptedError,
 	withLiveElement,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/interactions";
-import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { acquireBrowser, holdBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { normalizeSelectOptions } from "@oh-my-pi/pi-coding-agent/tools/browser/select-options";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
@@ -25,6 +25,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumAvailable } from "./chromium-probe";
 import type { ElementHandle, Page } from "puppeteer-core";
+import { holdHeadlessBrowserForFile } from "./held-browser";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 // The platform's editing modifier; on macOS its shortcuts only edit when the key-down names the command.
@@ -93,6 +94,7 @@ const runInTab = <T = unknown>(page: string | { url: string }, code: string, tim
 async function withPage(body: (page: Page) => Promise<void>): Promise<void> {
 	const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 	if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
+	holdBrowser(browserHandle);
 	const page = await browserHandle.browser.newPage();
 	try {
 		await body(page);
@@ -117,6 +119,7 @@ beforeAll(async () => {
 	uploadPath = path.join(tempDir, "drop-fixture.txt");
 	await Bun.write(uploadPath, "drop contents");
 });
+holdHeadlessBrowserForFile(CHROMIUM_AVAILABLE, () => tempDir);
 
 afterAll(async () => {
 	await releaseAllTabs({ kill: true });

@@ -6,6 +6,11 @@
 //! user/system config for identity and diff settings. Reftable repositories
 //! must never be opened here — callers route those through [`super::cli`].
 
+use std::{
+	ffi::{OsStr, OsString},
+	path::PathBuf,
+};
+
 use gix::{
 	open::{Options, Permissions, permissions},
 	sec::{Permission, Trust},
@@ -30,7 +35,7 @@ impl GitRepo {
 		if let Some(repo) = self.gix.get() {
 			return Ok(repo.to_thread_local());
 		}
-		let opened = open_discovered(self, open_options())?;
+		let opened = open_discovered(self, open_options()?)?;
 		// A concurrent open may have won the race; either handle is equivalent.
 		let repo = self.gix.get_or_init(move || opened);
 		Ok(repo.to_thread_local())
@@ -42,7 +47,7 @@ impl GitRepo {
 	/// must observe out-of-band mutations (config writes, remote edits) pay
 	/// for a fresh open instead.
 	pub(crate) fn gix_fresh(&self) -> Result<gix::Repository> {
-		self.open_fresh(open_options())
+		self.open_fresh(open_options()?)
 	}
 
 	/// Freshly opened handle for the commit path, with the `GIT_*` config that
@@ -164,8 +169,14 @@ pub(crate) fn status_with_fresh_index<'repo>(
 /// - Trust: full. This is a local dev tool operating on the user's own
 ///   checkout; ownership quarantine would only reject repos the user already
 ///   chose to work in.
-fn open_options() -> Options {
-	open_options_with(Permission::Deny)
+fn open_options() -> Result<Options> {
+	Ok(ConfigScopes::from_env(
+		std::env::var_os("GIT_CONFIG_GLOBAL"),
+		std::env::var_os("GIT_CONFIG_NOSYSTEM"),
+	)?
+	.apply(open_options_with(Permission::Deny), || {
+		gix::config::Source::System.storage_location(&mut |_| None)
+	}))
 }
 
 /// [`open_options`] for the commit path (`commitCreate` and its hooks), with
@@ -218,5 +229,345 @@ pub(crate) fn load_index_at(
 		.map_err(|err| Error::backend("git read alternate index", err)),
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
 		Err(err) => Err(err.into()),
+	}
+}
+
+/// Apply git's global/system config overrides without admitting unrelated
+/// `GIT_*` location or pathspec overrides on ordinary read handles.
+#[derive(Debug, PartialEq, Eq)]
+struct ConfigScopes {
+	system:          bool,
+	/// Unset reads the home defaults; set-empty reads no global configuration.
+	global_override: Option<Option<PathBuf>>,
+}
+
+impl ConfigScopes {
+	fn from_env(global: Option<OsString>, nosystem: Option<OsString>) -> Result<Self> {
+		let nosystem = match nosystem {
+			Some(value) => git_env_bool("GIT_CONFIG_NOSYSTEM", &value)?,
+			None => false,
+		};
+		Ok(Self {
+			system:          !nosystem,
+			global_override: global.map(|path| (!path.is_empty()).then(|| PathBuf::from(path))),
+		})
+	}
+
+	fn apply(self, mut options: Options, system_file: impl FnOnce() -> Option<PathBuf>) -> Options {
+		let system_file = if self.system { system_file() } else { None };
+		let config = &mut options.permissions.config;
+		config.system = system_file.is_some();
+		if self.global_override.is_some() {
+			config.git = false;
+			config.user = false;
+		}
+		match (self.global_override.flatten(), system_file) {
+			// gix has no global-path setter. Its system slot follows installation
+			// config and precedes repository config, preserving git's scope order.
+			(Some(global_file), system_file) => {
+				config.system = true;
+				if let Some(system_file) = system_file {
+					config.git_binary = true;
+					options = options.git_installation_config_path(system_file);
+				}
+				options.system_config_path(global_file)
+			},
+			(None, Some(system_file)) => options.system_config_path(system_file),
+			(None, None) => options,
+		}
+	}
+}
+
+/// Git accepts case-insensitive booleans or a C int with an optional k/m/g
+/// suffix.
+fn git_env_bool(name: &str, value: &OsStr) -> Result<bool> {
+	let parsed = value
+		.to_str()
+		.and_then(|text| match text.to_ascii_lowercase().as_str() {
+			"true" | "yes" | "on" => Some(true),
+			"false" | "no" | "off" | "" => Some(false),
+			_ => git_parse_int(text).map(|number| number != 0),
+		});
+	parsed.ok_or_else(|| {
+		Error::backend(
+			"git open",
+			format!("bad boolean environment value '{}' for '{name}'", value.to_string_lossy()),
+		)
+	})
+}
+
+/// Match git_parse_int: strtoimax's whitespace/sign/radix, binary units, and
+/// int bounds.
+fn git_parse_int(value: &str) -> Option<i64> {
+	let unsigned = value.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+	let (negative, unsigned) = match unsigned.as_bytes().first() {
+		Some(b'-') => (true, &unsigned[1..]),
+		Some(b'+') => (false, &unsigned[1..]),
+		_ => (false, unsigned),
+	};
+	let bytes = unsigned.as_bytes();
+	let hex = bytes.len() > 2
+		&& bytes[0] == b'0'
+		&& matches!(bytes[1], b'x' | b'X')
+		&& bytes[2].is_ascii_hexdigit();
+	let (radix, digits) = if hex {
+		(16, &unsigned[2..])
+	} else if bytes.first() == Some(&b'0') {
+		(8, unsigned)
+	} else {
+		(10, unsigned)
+	};
+	let digits_len = digits
+		.bytes()
+		.take_while(|byte| char::from(*byte).is_digit(radix))
+		.count();
+	if digits_len == 0 {
+		return None;
+	}
+	let magnitude = i64::from_str_radix(&digits[..digits_len], radix).ok()?;
+	let number = if negative { -magnitude } else { magnitude };
+	let factor: i64 = match &digits[digits_len..] {
+		"" => 1,
+		"k" | "K" => 1 << 10,
+		"m" | "M" => 1 << 20,
+		"g" | "G" => 1 << 30,
+		_ => return None,
+	};
+	let max = i64::from(i32::MAX);
+	if (number < 0 && -max / factor > number) || (number > 0 && max / factor < number) {
+		return None;
+	}
+	Some(number * factor)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{collections::BTreeSet, ffi::OsString, fs, path::PathBuf, process::Command};
+
+	use super::{ConfigScopes, Permission, git_env_bool, open_options_with, permissions};
+
+	#[test]
+	fn config_scopes_read_the_variables_as_git_does() {
+		let scopes = |global: Option<&str>, nosystem: Option<&str>| {
+			ConfigScopes::from_env(global.map(OsString::from), nosystem.map(OsString::from)).unwrap()
+		};
+		assert_eq!(scopes(None, None), ConfigScopes { system: true, global_override: None });
+		assert_eq!(scopes(Some("/global"), None), ConfigScopes {
+			system:          true,
+			global_override: Some(Some("/global".into())),
+		});
+		assert_eq!(scopes(Some(""), None), ConfigScopes {
+			system:          true,
+			global_override: Some(None),
+		});
+		assert!(!scopes(None, Some("1")).system);
+		assert!(scopes(None, Some("0")).system);
+		let refused = ConfigScopes::from_env(None, Some("maybe".into())).unwrap_err();
+		assert!(matches!(refused, crate::Error::Backend { .. }), "{refused:?}");
+		assert_eq!(
+			refused.to_string(),
+			"git open: bad boolean environment value 'maybe' for 'GIT_CONFIG_NOSYSTEM'"
+		);
+	}
+
+	const NOSYSTEM_CASES: &[(&str, Option<bool>)] = &[
+		("true", Some(true)),
+		("YES", Some(true)),
+		("On", Some(true)),
+		("false", Some(false)),
+		("No", Some(false)),
+		("OFF", Some(false)),
+		("", Some(false)),
+		("1", Some(true)),
+		("0", Some(false)),
+		("2", Some(true)),
+		("-1", Some(true)),
+		("+1", Some(true)),
+		(" 1", Some(true)),
+		("0x10", Some(true)),
+		("0x0", Some(false)),
+		("010", Some(true)),
+		("1k", Some(true)),
+		("1G", Some(true)),
+		("0k", Some(false)),
+		("2147483647", Some(true)),
+		("-2147483647", Some(true)),
+		("maybe", None),
+		("1 ", None),
+		(" yes", None),
+		("0x", None),
+		("08", None),
+		("1x", None),
+		("2g", None),
+		("2147483648", None),
+		("-2147483648", None),
+		("99999999999999999999", None),
+	];
+
+	#[test]
+	fn git_env_bool_reads_each_class_as_git_does() {
+		for &(value, expected) in NOSYSTEM_CASES {
+			let parsed = git_env_bool("GIT_CONFIG_NOSYSTEM", value.as_ref());
+			match expected {
+				Some(expected) => {
+					assert_eq!(parsed.ok(), Some(expected), "GIT_CONFIG_NOSYSTEM={value:?}")
+				},
+				None => assert_eq!(
+					parsed.map_err(|error| error.to_string()),
+					Err(format!(
+						"git open: bad boolean environment value '{value}' for 'GIT_CONFIG_NOSYSTEM'"
+					)),
+					"GIT_CONFIG_NOSYSTEM={value:?}"
+				),
+			}
+		}
+	}
+
+	#[test]
+	fn git_env_bool_matches_the_git_binary() {
+		let temp = tempfile::tempdir().unwrap();
+		let system = temp.path().join("system-gitconfig");
+		fs::write(&system, "[probe]\n\tsystem = read\n").unwrap();
+		for &(value, expected) in NOSYSTEM_CASES {
+			let output = Command::new("git")
+				.args(["config", "--list"])
+				.current_dir(temp.path())
+				.env("GIT_CONFIG_GLOBAL", "/dev/null")
+				.env("GIT_CONFIG_SYSTEM", &system)
+				.env("GIT_CONFIG_NOSYSTEM", value)
+				.env_remove("GIT_CONFIG_COUNT")
+				.env_remove("GIT_CONFIG_PARAMETERS")
+				.output()
+				.unwrap();
+			let stdout = String::from_utf8_lossy(&output.stdout);
+			let git = if output.status.success() {
+				Some(!stdout.contains("probe.system=read"))
+			} else {
+				let stderr = String::from_utf8_lossy(&output.stderr);
+				assert!(
+					stderr.contains(&format!("bad boolean environment value '{value}'")),
+					"GIT_CONFIG_NOSYSTEM={value:?}: {stderr}"
+				);
+				None
+			};
+			assert_eq!(git, expected, "GIT_CONFIG_NOSYSTEM={value:?}");
+		}
+	}
+
+	#[test]
+	fn unset_global_keeps_every_scope_but_the_system_file_nosystem_skips() {
+		let read = |scopes: ConfigScopes| {
+			let system = scopes.system;
+			scopes
+				.apply(open_options_with(Permission::Deny), move || {
+					assert!(system, "the system file is not asked for under GIT_CONFIG_NOSYSTEM");
+					Some("/system-gitconfig".into())
+				})
+				.permissions
+				.config
+		};
+		assert_eq!(
+			read(ConfigScopes { system: true, global_override: None }),
+			permissions::Config::all()
+		);
+		assert_eq!(
+			read(ConfigScopes { system: false, global_override: None }),
+			permissions::Config { system: false, ..permissions::Config::all() }
+		);
+	}
+
+	fn read_scopes(
+		scopes: ConfigScopes,
+		global: Option<&str>,
+	) -> (Vec<Option<String>>, BTreeSet<PathBuf>) {
+		let temp = tempfile::tempdir().expect("tempdir");
+		let root = fs::canonicalize(temp.path()).expect("canonical tempdir");
+		let system = root.join("system-gitconfig");
+		fs::write(
+			&system,
+			"[user]\n\tname = System\n\temail = system@example.com\n[system]\n\tonly = yes\n",
+		)
+		.expect("write system file");
+		fs::write(
+			root.join("global-gitconfig"),
+			"[user]\n\tname = Global\n\temail = global@example.com\n",
+		)
+		.expect("write global file");
+		let repo = root.join("repo");
+		let init = Command::new("git")
+			.args(["init", "-q"])
+			.arg(&repo)
+			.env("GIT_CONFIG_GLOBAL", "/dev/null")
+			.env("GIT_CONFIG_NOSYSTEM", "1")
+			.output()
+			.expect("run git init");
+		assert!(init.status.success(), "git init: {}", String::from_utf8_lossy(&init.stderr));
+		let local = repo.join(".git/config");
+		let mut config = fs::read_to_string(&local).expect("read local config");
+		config.push_str("[user]\n\temail = local@example.com\n");
+		fs::write(&local, config).expect("write local config");
+
+		let scopes = match global {
+			Some(name) => ConfigScopes { global_override: Some(Some(root.join(name))), ..scopes },
+			None => scopes,
+		};
+		let repo = scopes
+			.apply(open_options_with(Permission::Deny), || Some(system.clone()))
+			.open(repo.join(".git"))
+			.expect("open")
+			.to_thread_local();
+		let snapshot = repo.config_snapshot();
+		let values = ["user.name", "user.email", "system.only"]
+			.map(|key| snapshot.string(key).map(|value| value.to_string()))
+			.to_vec();
+		let files = snapshot
+			.plumbing()
+			.sections()
+			.filter(|section| section.meta().source.kind() != gix::config::source::Kind::Override)
+			.filter_map(|section| section.meta().path.clone())
+			.map(|path| path.strip_prefix(&root).map(PathBuf::from).unwrap_or(path))
+			.collect();
+		(values, files)
+	}
+
+	fn files(names: &[&str]) -> BTreeSet<PathBuf> {
+		names.iter().map(PathBuf::from).collect()
+	}
+
+	#[test]
+	fn global_file_replaces_the_home_files_between_system_and_repository() {
+		let set = ConfigScopes { system: true, global_override: None };
+		let (values, read) = read_scopes(set, Some("global-gitconfig"));
+		assert_eq!(values, [
+			Some("Global".into()),
+			Some("local@example.com".into()),
+			Some("yes".into())
+		]);
+		assert_eq!(read, files(&["system-gitconfig", "global-gitconfig", "repo/.git/config"]));
+	}
+
+	#[test]
+	fn nosystem_skips_the_system_file_beside_a_global_file() {
+		let set = ConfigScopes { system: false, global_override: None };
+		let (values, read) = read_scopes(set, Some("global-gitconfig"));
+		assert_eq!(values, [Some("Global".into()), Some("local@example.com".into()), None]);
+		assert_eq!(read, files(&["global-gitconfig", "repo/.git/config"]));
+	}
+
+	#[test]
+	fn empty_global_reads_no_global_file() {
+		let (values, read) =
+			read_scopes(ConfigScopes { system: true, global_override: Some(None) }, None);
+		assert_eq!(values, [
+			Some("System".into()),
+			Some("local@example.com".into()),
+			Some("yes".into())
+		]);
+		assert_eq!(read, files(&["system-gitconfig", "repo/.git/config"]));
+
+		let (values, read) =
+			read_scopes(ConfigScopes { system: false, global_override: Some(None) }, None);
+		assert_eq!(values, [None, Some("local@example.com".into()), None]);
+		assert_eq!(read, files(&["repo/.git/config"]));
 	}
 }
