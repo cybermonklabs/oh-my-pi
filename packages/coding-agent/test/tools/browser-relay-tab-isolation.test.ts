@@ -619,6 +619,52 @@ interface RelayFixture extends RelayBrowser {
 	close(): Promise<void>;
 }
 
+/** Sends a test-only op to a fixture browser's service worker and waits for its answer. */
+function workerOp(browser: RelayBrowser, message: Record<string, unknown>): Promise<unknown> {
+	return browser.inExtension(`chrome.runtime.sendMessage(${JSON.stringify(message)})`);
+}
+
+/** Drives the startup ops, including the forced-mode variants, recording their real answers without changing a packet. */
+async function forcedStartupOp(browser: RelayBrowser, role: "first" | "second", message: Record<string, unknown>) {
+	const tag = { role, browserId: objectId(browser.browser), ...message };
+	record("forced-default.op.before", tag);
+	const answer = await workerOp(browser, message);
+	record("forced-default.op.after", { ...tag, answer });
+	return answer;
+}
+
+/** Releases any startup snapshot builders still held on `browser`, then drains the relay and records its delta journal. */
+async function releaseHeldStartupBuilders(
+	browser: RelayBrowser,
+	role: "first" | "second",
+	point: string,
+): Promise<void> {
+	await forcedStartupOp(browser, role, { op: "pass", gate: "snapshot", all: true });
+	await forcedStartupOp(browser, role, { op: "synced" });
+	await forcedStartupOp(browser, role, { op: "startupJournal", point });
+}
+
+/** Sends one stable native hello, leaving the other startup builders held at `snapshot`. */
+async function prepareForcedStartup(browser: RelayBrowser, role: "first" | "second"): Promise<void> {
+	await forcedStartupOp(browser, role, { op: "held", gate: "settings" });
+	await forcedStartupOp(browser, role, { op: "connectAgain" });
+	await forcedStartupOp(browser, role, { op: "pass", gate: "settings" });
+	await forcedStartupOp(browser, role, { op: "connectionsSettled" });
+	// Wait until every initial startup socket opens before one builder writes the instance id and triggers a redial.
+	await forcedStartupOp(browser, role, { op: "held", gate: "snapshot", allSockets: true });
+	// Only one builder initializes the real instance id. Its storage event may redial on the old extension.
+	await forcedStartupOp(browser, role, { op: "pass", gate: "snapshot", one: true });
+	await forcedStartupOp(browser, role, { op: "held", gate: "hello" });
+	await forcedStartupOp(browser, role, { op: "initializationChanged" });
+	await forcedStartupOp(browser, role, { op: "connectionsSettled" });
+	// Wait until every constructed socket has opened, including the native initialization redial.
+	// The old extension's post() uses its newest socket, so do not release the hello before that socket opens.
+	await forcedStartupOp(browser, role, { op: "held", gate: "snapshot", allSockets: true });
+	await forcedStartupOp(browser, role, { op: "pass", gate: "hello" });
+	await forcedStartupOp(browser, role, { op: "synced" });
+	await forcedStartupOp(browser, role, { op: "startupJournal", point: "stable-hello-duplicate-held" });
+}
+
 /**
  * Headless Chromium running the real relay extension, and any `extensions` beside it, against a relay on a free
  * port, plus a loopback site. A test-only message listener controls its service worker: a programmatic debugger
@@ -637,11 +683,14 @@ interface RelayFixture extends RelayBrowser {
  * With `holdStartupSettings`, the fixture returns before its handshake; `settings` holds all startup settings reads,
  * and `snapshot`/`hello` start armed. Startup ops invoke another connect caller, await connect calls and the actual
  * instance-id storage event, and report socket/hello counts without waiting on a clock.
+ * The opt-in `default-tab` mode holds every startup snapshot, permits one builder to initialize the real identity,
+ * then sends its hello only after every native startup socket has opened. The other builders remain at `snapshot`
+ * until the default-tab row releases them. Boolean callers, including the startup regression row, are unchanged.
  */
 async function launchRelayFixture(
 	log?: (message: string, data?: Record<string, unknown>) => void,
 	extensions: string[] = [],
-	holdStartupSettings = false,
+	holdStartupSettings: boolean | "default-tab" = false,
 ): Promise<RelayFixture> {
 	const fixtureId = ++fixtureSeq;
 	const observer = createBridgeObserver(fixtureId);
@@ -942,33 +991,51 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 	}
 });
 // Gates a row arms by name: the next pass through the hooked step waits until the row releases it.
+const testForcedDefaultStartup = ${holdStartupSettings === "default-tab"};
 const testGates = new Map();
 function testArm(name, repeat = false) {
-	testGates.set(name, {
+	const gate = {
 		passed: false,
 		repeat,
 		held: Promise.withResolvers(),
 		release: Promise.withResolvers(),
 		done: Promise.withResolvers(),
-	});
+	};
+	if (testForcedDefaultStartup && name === "snapshot") {
+		gate.visits = [];
+		gate.arrived = Promise.withResolvers();
+	}
+	testGates.set(name, gate);
+	if (testForcedDefaultStartup) testDiagnosticRecord("gate.armed", { gate: name, repeat });
 }
 async function testGate(name, step) {
 	const gate = testGates.get(name);
 	if (!gate || (gate.passed && !gate.repeat)) return await step();
 	gate.passed = true;
+	const visit = gate.visits ? { release: Promise.withResolvers(), done: Promise.withResolvers(), released: false } : null;
+	if (visit) {
+		gate.visits.push(visit);
+		gate.arrived.resolve();
+		gate.arrived = Promise.withResolvers();
+	}
+	const ordinal = gate.visits?.length;
+	if (testForcedDefaultStartup) testDiagnosticRecord("gate.held", { gate: name, ordinal });
 	gate.held.resolve();
-	await gate.release.promise;
+	await (visit ? Promise.race([gate.release.promise, visit.release.promise]) : gate.release.promise);
+	if (testForcedDefaultStartup) testDiagnosticRecord("gate.released", { gate: name, ordinal });
 	try {
 		return await step();
 	} finally {
 		gate.done.resolve();
+		visit?.done.resolve();
+		if (testForcedDefaultStartup) testDiagnosticRecord("gate.done", { gate: name, ordinal });
 	}
 }
 const testConnections = [];
 const testInitializationChanged = Promise.withResolvers();
-if (${holdStartupSettings}) {
+if (${Boolean(holdStartupSettings)}) {
 	testArm("settings", true);
-	testArm("snapshot");
+	testArm("snapshot", testForcedDefaultStartup);
 	testArm("hello");
 	const testStorageGet = chrome.storage.local.get.bind(chrome.storage.local);
 	chrome.storage.local.get = keys => {
@@ -1019,6 +1086,8 @@ const testSentWaiters = [];
 const TestWebSocket = WebSocket;
 const testDiagnosticSocketIds = new WeakMap();
 let testDiagnosticHellos = 0;
+let testJournalCursor = 0;
+let testClosedUnopenedSockets = 0;
 WebSocket = class extends TestWebSocket {
 	constructor(url) {
 		super(url);
@@ -1026,9 +1095,21 @@ WebSocket = class extends TestWebSocket {
 		testSocketCount++;
 		try {
 			const socketId = testSocketCount;
+			let opened = false;
 			testDiagnosticSocketIds.set(this, socketId);
 			testDiagnosticRecord("socket.constructed", { socketId });
-			this.addEventListener("close", event => testDiagnosticRecord("socket.closed", { socketId, code: event.code }));
+			if (testForcedDefaultStartup) this.addEventListener("open", () => { opened = true; });
+			this.addEventListener("close", event => {
+				testDiagnosticRecord("socket.closed", { socketId, code: event.code, opened });
+				if (testForcedDefaultStartup && !opened) {
+					testClosedUnopenedSockets++;
+					const snapshotGate = testGates.get("snapshot");
+					if (snapshotGate?.arrived) {
+						snapshotGate.arrived.resolve();
+						snapshotGate.arrived = Promise.withResolvers();
+					}
+				}
+			});
 		} catch { testDiagnosticRecord("observer.error", { observer: "socket.constructed" }); }
 	}
 	send(data) {
@@ -1073,8 +1154,21 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 		return true;
 	} else if (message.op === "connectionCounts") {
 		respond({ sockets: testSocketCount, hellos: testSent.filter(data => JSON.parse(data).t === "hello").length });
+	} else if (testForcedDefaultStartup && message.op === "startupJournal") {
+		const events = testDiagnosticEvents.slice(testJournalCursor);
+		testJournalCursor = testDiagnosticEvents.length;
+		respond({
+			identity: testDiagnosticIdentity, sockets: testSocketCount,
+			closedUnopenedSockets: testClosedUnopenedSockets, hellos: testDiagnosticHellos, events,
+		});
 	} else if (message.op === "held") {
-		testGates.get(message.gate).held.promise.then(() => respond({}));
+		const gate = testGates.get(message.gate);
+		if (testForcedDefaultStartup && message.allSockets) {
+			void (async () => {
+				while (gate.visits.length + testClosedUnopenedSockets < testSocketCount) await gate.arrived.promise;
+				respond({});
+			})();
+		} else gate.held.promise.then(() => respond({}));
 		return true;
 	} else if (message.op === "sent") {
 		if (testSent.some(data => data.includes(message.text))) respond({});
@@ -1090,8 +1184,18 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 		return true;
 	} else if (message.op === "pass") {
 		const gate = testGates.get(message.gate);
-		gate.release.resolve();
-		gate.done.promise.then(() => respond({}));
+		if (testForcedDefaultStartup && message.one) {
+			const visit = gate.visits.find(visit => !visit.released);
+			visit.released = true;
+			visit.release.resolve();
+			visit.done.promise.then(() => respond({}));
+		} else {
+			gate.release.resolve();
+			const done = testForcedDefaultStartup && message.all
+				? Promise.all(gate.visits.map(visit => visit.done.promise))
+				: gate.done.promise;
+			done.then(() => respond({}));
+		}
 		return true;
 	} else if (message.op === "injectHello") {
 		const socket = testSocket;
@@ -1119,6 +1223,8 @@ ${background.replace(defaultPort, `var DEFAULT_PORT = ${port};`)}`,
 		if (!holdStartupSettings) {
 			const outcome = await waitForRelayExtension(cdpUrl);
 			if (outcome !== "ready") throw new Error(`Relay fixture handshake failed: ${outcome}`);
+		} else if (holdStartupSettings === "default-tab") {
+			await prepareForcedStartup({ browser, inExtension }, "first");
 		}
 		return {
 			browser,
@@ -1242,16 +1348,20 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		boundary("target.entry");
 		const secondHello = Promise.withResolvers<void>();
 		let hellos = 0;
-		const fixture = await launchRelayFixture(message => {
-			observe(() =>
-				record("fixture.secondHello.counter", {
-					message,
-					hellosBeforeCallback: hellos,
-					resolvesOnThisCallback: message === "extension connected" && hellos === 1,
-				}),
-			);
-			if (message === "extension connected" && ++hellos === 2) secondHello.resolve();
-		});
+		const fixture = await launchRelayFixture(
+			message => {
+				observe(() =>
+					record("fixture.secondHello.counter", {
+						message,
+						hellosBeforeCallback: hellos,
+						resolvesOnThisCallback: message === "extension connected" && hellos === 1,
+					}),
+				);
+				if (message === "extension connected" && ++hellos === 2) secondHello.resolve();
+			},
+			[],
+			"default-tab",
+		);
 		// The first browser shows the first selected tab, which a new tab would otherwise follow.
 		const human = await fixture.browser.newPage();
 		await human.goto(`${fixture.origin}/human`);
@@ -1270,6 +1380,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			mark("borrow-human");
 			const inFirst = await acquireTab(names[0]!, relay, { target: "Human sentinel", timeoutMs: 15_000 });
 			record("borrow-human.result", { targetId: inFirst.tab.targetId });
+			await forcedStartupOp(fixture, "first", { op: "startupJournal", point: "borrow-human-complete" });
 			mark("launch-second-browser");
 			const other = await fixture.launchBrowser();
 			record("second-browser.returned", {
@@ -1277,11 +1388,26 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 				hellos,
 				gateAlreadyResolvedByCount: hellos >= 2,
 			});
+			await forcedStartupOp(other, "second", { op: "held", gate: "settings" });
+			// Release only real first-browser startup builders. Browser two still cannot read its relay settings.
+			await releaseHeldStartupBuilders(fixture, "first", "duplicate-adopted");
+			record("forced-default.earlyCounterRelease", {
+				firstBrowserId: objectId(fixture.browser),
+				secondBrowserId: objectId(other.browser),
+				hellos,
+				secondBrowserGate: "settings",
+			});
+			if (hellos < 2) throw new Error("forced schedule produced no duplicate startup hello");
 			// The relay announces a browser's tabs to connected clients only as they change after its hello.
 			await secondHello.promise;
 			record("secondHello.wait.complete", { hellos, browserId: objectId(other.browser) });
 			mark("second-page-ready");
 			await (await other.browser.newPage()).goto(`${fixture.origin}/first`);
+			await forcedStartupOp(other, "second", { op: "startupJournal", point: "first-tab-before-own-hello" });
+			snapshot("forced-default.first-tab-before-second-hello");
+			// Do not make the acquisition race a timeout: finish browser two's real hello before trying to borrow First.
+			await prepareForcedStartup(other, "second");
+			await releaseHeldStartupBuilders(other, "second", "second-browser-adopted");
 			mark("borrow-first");
 			const inSecond = await acquireTab(names[1]!, relay, { target: "First", timeoutMs: 15_000 });
 			record("borrow-first.result", { targetId: inSecond.tab.targetId });
@@ -1290,6 +1416,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const owned = await acquireTab(names[2]!, relay, { url: `${fixture.origin}/second`, timeoutMs: 15_000 });
 			record("create-default.result", { targetId: owned.tab.targetId });
 			expect(browserOf(owned.tab.targetId)).toBe(browserOf(inSecond.tab.targetId));
+			record("forced-default.behaviour.complete", { hellos });
 		} catch (error) {
 			failure("default-tab", error);
 			throw error;
@@ -1675,9 +1802,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
-	/** Sends a test-only op to the fixture's service worker and waits for its answer. */
-	const workerOp = (fixture: RelayFixture, message: Record<string, unknown>) =>
-		fixture.inExtension(`chrome.runtime.sendMessage(${JSON.stringify(message)})`);
 	/** Changes a relay setting, which makes the extension drop its socket and dial again. */
 	const redial = (fixture: RelayFixture, token: string) =>
 		fixture.inExtension(`chrome.storage.local.set({ token: ${JSON.stringify(token)} })`);
