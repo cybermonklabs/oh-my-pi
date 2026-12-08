@@ -1019,7 +1019,7 @@ impl Cx {
 			.await?
 			.expect("a listing without a device check is never skipped");
 		let frame = self.frame(listed, 0, inherited.as_ref(), None, saved);
-		self.root_dir = frame.dir.clone();
+		self.root_dir.clone_from(&frame.dir);
 		Ok(frame)
 	}
 
