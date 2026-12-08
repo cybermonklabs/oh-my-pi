@@ -527,6 +527,25 @@ fn descriptor_overlay_shares_the_pinned_file() {
 	assert!(path.exists());
 }
 
+/// A native walker must not bypass a descriptor mounted below its root.
+#[test]
+fn descriptor_overlays_disable_native_fast_paths_for_ancestors() {
+	let dir = TempDir::new("mount-scope");
+	let scope = dir.0.join("scope");
+	let path = scope.join("mounted");
+	let backing = std::fs::File::create(dir.0.join("backing")).unwrap();
+	let plain = Fs::native();
+	let mounted = plain.mount_file(&path, File::from(backing));
+
+	assert!(plain.is_native_local(&dir.0));
+	assert!(!mounted.is_native_local(&dir.0));
+	assert!(!mounted.is_native_local(&scope));
+	assert!(!mounted.is_native_local(&path));
+	assert!(mounted.is_native_local(scope.join("mount")));
+	assert!(mounted.is_native_local(dir.0.join("unrelated")));
+	assert!(!mounted.blocking().is_native_local(&scope));
+}
+
 /// A host file opened through a cancelled view fails its reads with the
 /// cancellation error, never `Interrupted` (which std read loops retry
 /// forever); so does a whole-file `read`. The same file through a view

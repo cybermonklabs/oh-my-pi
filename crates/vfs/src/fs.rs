@@ -856,9 +856,21 @@ impl Fs {
 
 	/// `path` and everything below it are plain host filesystem objects, so
 	/// host fast paths (fd traversal, native walkers, mmap) may bypass this
-	/// facade. Always `false` for URLs and descriptor overlays.
+	/// facade. Always `false` for URLs and for descriptor overlays or their
+	/// ancestors.
 	pub fn is_native_local(&self, path: impl AsRef<Path>) -> bool {
-		matches!(self.route(path.as_ref()), Ok(Route::Native))
+		let path = path.as_ref();
+		if self
+			.mounts
+			.as_ref()
+			.is_some_and(|mounts| mounts.iter().any(|mount| mount.path.starts_with(path)))
+		{
+			return false;
+		}
+		match &self.provider {
+			None => !is_virtual_path(path),
+			Some(provider) => provider.is_native_local(path),
+		}
 	}
 
 	/// A view whose provider operations, data operations on provider files
