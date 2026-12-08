@@ -85,7 +85,7 @@ Spills are ordinary `local://` files: writable, listed, and completed like any o
 
 Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`).
 
-The advisor transcript stem is reserved. Cleaning also prevents an ID from matching the pinned-HUD toggle sentinel. For an ID without a parent prefix, each fixed entry of the session folder is reserved (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
+The advisor transcript stem is reserved. For an ID without a parent prefix, each fixed entry of the session folder is reserved (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
 
 ## Persistence dataflow
 
