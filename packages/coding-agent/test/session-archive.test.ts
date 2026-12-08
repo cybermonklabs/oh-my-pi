@@ -584,7 +584,7 @@ test.each([false, true])(
 		await fs.mkdir(artifacts);
 		const stages: string[] = [];
 		let occupant: { dev: number; ino: number; uid: number; gid: number } | undefined;
-		// Exercise the authorized compatibility decision on every test host.
+		// Exercise the compatibility branch on every test host.
 		// The separate unsupported-filesystem fixture proves the real addon result on 9p.
 		const publishSpy = spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
 			stages.push(source);
@@ -616,8 +616,11 @@ test.each([false, true])(
 			const messages = warnings.mock.calls.filter(([message]) => message.includes("check-then-rename"));
 			expect(messages).toHaveLength(1);
 			expect(messages[0][0]).toContain("an empty directory arriving concurrently can be replaced");
-			expect(messages[0][1]).toEqual({ path: expect.any(String), filesystem: "testfs" });
-			expect([one, two]).toContain(messages[0][1]?.path);
+			const warnedFields: Array<Record<string, unknown> | undefined> = [
+				{ path: one, filesystem: "testfs" },
+				{ path: two, filesystem: "testfs" },
+			];
+			expect(warnedFields).toContainEqual(messages[0][1]);
 			for (const stage of stages) expect(await fs.lstat(stage).catch(() => undefined)).toBeUndefined();
 			const bucket = await fs.readdir(path.dirname(sessionFile));
 			expect(bucket.filter(name => name.startsWith(`${path.basename(sessionFile)}.restore-`))).toEqual([]);

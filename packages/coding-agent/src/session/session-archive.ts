@@ -378,11 +378,11 @@ async function recoverDirectoryStage(
 }
 
 /**
- * Prefer an atomic no-replace rename. Only Linux EINVAL/ENOSYS may use the
- * old member's check-then-rename path, authorized by the INFRA-8499 decision
- * dbe88229-bf02-4b95-9c13-c8223962db1d. It retains the old race: an empty
- * directory arriving after the check can be replaced. Stage/mode recovery
- * ordering is unchanged; no temporarily writable directory is published.
+ * Prefer an atomic no-replace rename. Only Linux EINVAL/ENOSYS fall back to a
+ * destination check followed by an ordinary rename, which keeps a residual
+ * race: an empty directory arriving after the check can be replaced. Stage and
+ * mode recovery ordering is unchanged; no temporarily writable directory is
+ * published.
  */
 async function publishDirectoryStage(stage: string, destination: string, context: RestoreContext): Promise<boolean> {
 	const result = await renameNoReplace(stage, destination);
@@ -411,7 +411,7 @@ async function publishDirectoryStage(stage: string, destination: string, context
  * has its archived modes, so no partial copy is mistaken for a finished live
  * entry by a retry. Directory publication refuses an arriving entry atomically
  * on supporting filesystems; {@link publishDirectoryStage} documents the
- * authorized compatibility race on unsupported ones.
+ * residual compatibility race on unsupported ones.
  *
  * An entry the live tree already holds is left alone: when a restore is
  * finishing an interrupted attempt the live side is the newer one. A live
