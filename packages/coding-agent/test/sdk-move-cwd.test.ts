@@ -10,13 +10,19 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { getProjectAgentDir, getProjectDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 
 describe("createAgentSession cwd after /move", () => {
 	let kit: LeanSessionKit;
 	let cwdA: string;
 	let cwdB: string;
 	let agentDir: string;
+	let ambientConfigFiles: string | undefined;
 	beforeEach(() => {
+		// `PI_CONFIG_FILES` overlays outrank a project's config.yml, so an overlay in the shell
+		// running the suite would replace the memory backend these cases configure per project.
+		ambientConfigFiles = process.env.PI_CONFIG_FILES;
+		delete process.env.PI_CONFIG_FILES;
 		kit = new LeanSessionKit("@pi-sdk-move-cwd-", { keys: ["openai"] });
 		[cwdA, cwdB, agentDir] = ["cwd-a", "cwd-b", "agent"].map(name => kit.dir.join(name));
 	});
@@ -25,6 +31,7 @@ describe("createAgentSession cwd after /move", () => {
 		// `Settings.loadIsolated` opened `<agentDir>/agent.db`; Windows cannot delete it while open.
 		AgentStorage.close();
 		await kit[Symbol.asyncDispose]();
+		restoreEnvValue("PI_CONFIG_FILES", ambientConfigFiles);
 	});
 
 	/** Writes each cwd's project config, then loads cwd-a's settings the way a real launch does. */

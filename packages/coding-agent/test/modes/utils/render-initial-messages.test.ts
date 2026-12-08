@@ -11,6 +11,7 @@ import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms/legacy";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -537,6 +538,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			getAssistantThinkingRenderers: () => undefined,
 			getAssistantTextRenderers: () => [],
 			getComposerShapes: () => [],
+			sends: new ExtensionSendQueue(),
 		};
 		const sessionManager = SessionManager.inMemory();
 		for (let index = 0; index < seedCount; index++) {
@@ -554,8 +556,10 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			initialChatRendered: false,
 			setToolUIContext: vi.fn(),
 			session: {
+				getAgentId: () => undefined,
 				messages,
 				extensionRunner: fakeRunner as unknown as ExtensionRunner,
+				discoverStartupSkillPaths: async () => {},
 				buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),
 				sendCustomMessage: async payload => {
 					const msg = normalizeCustomMessagePayload(payload);

@@ -312,7 +312,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 		manages: (lifecycle, registry) => lifecycle.manages(registry),
 		isParking: (lifecycle, id, expected) => lifecycle.isParking(id, expected),
 		park: (lifecycle, id) => lifecycle.park(id),
-		ensureLive: (lifecycle, id) => lifecycle.ensureLive(id),
+		ensureLive: (lifecycle, id, coldRevive) => lifecycle.ensureLive(id, coldRevive),
 		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
 	};
 }

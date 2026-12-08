@@ -14,6 +14,7 @@
 import {
 	type AgentTelemetry,
 	type AgentTelemetryConfig,
+	agentPauseGate,
 	recordJudgmentTelemetry,
 	resolveTelemetry,
 } from "@oh-my-pi/pi-agent-core";
@@ -58,7 +59,7 @@ import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { type FittedImage, fitImage } from "../utils/image-resize";
 import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import {
 	formatModelStringWithRouting,
@@ -822,19 +823,21 @@ export class ChainJudge implements Judge {
 		if (model.api === "local-inference") {
 			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
 		}
-		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
+		if (!(await probeModelApiKey(this.#deps.registry, model, this.#deps.sessionId, { signal }))) return undefined;
 		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
 		if (isJudgmentApi(model.api)) {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
 			const judge = createNativeJudge(model, { apiKey, headers });
 			const registry = this.#deps.registry;
 			return withCandidateSignal(
-				nativeJudge(
-					judge,
-					model,
-					this.#deps.cache,
-					attempt => this.#report(attempt),
-					route => servedCatalogModel(registry, model, route),
+				pauseHeld(
+					nativeJudge(
+						judge,
+						model,
+						this.#deps.cache,
+						attempt => this.#report(attempt),
+						route => servedCatalogModel(registry, model, route),
+					),
 				),
 				signal,
 			);
@@ -860,8 +863,35 @@ export class ChainJudge implements Judge {
 					startedAt: attempt.timestamp,
 				}),
 		});
-		return new TextJudge(backend);
+		return pauseHeld(new TextJudge(backend));
 	}
+}
+
+/**
+ * The candidate with every provider request it sends held at `/pause`.
+ * Judgments run beside the agent loop — turn recovery, prewalk, TTSR, auto
+ * thinking — and callers hand their options straight to the candidate
+ * (`withCandidate`), so the hold is bound to the candidate itself, on each
+ * call's own signal, after any hold the caller brought.
+ *
+ * Most callers bound a judgment with a deadline of their own (prewalk, auto
+ * thinking, the unexpected-stop check, chart picks) and arm it before calling.
+ * That deadline keeps running while a request is held, so a pause that
+ * outlasts it fails the judgment and the caller takes its no-judgment default:
+ * no prewalk, the default effort, no retry nudge, the guessed chart. These are
+ * best-effort classifiers, and each already treats a missed deadline that way.
+ */
+function pauseHeld(judge: Judge): Judge {
+	return {
+		label: judge.label,
+		...(judge.supportsImages === undefined ? {} : { supportsImages: judge.supportsImages }),
+		judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>> {
+			return judge.judge(request, {
+				...options,
+				beforeDispatch: agentPauseGate.dispatchHold(options?.signal, options?.beforeDispatch),
+			});
+		},
+	};
 }
 
 /** Keyword completions through the shared on-device tiny-model worker. */
@@ -1053,6 +1083,7 @@ function nativeJudge(
 							signal: options?.signal,
 							// Each request is priced at the model its own route reports, before a split judgment sums them.
 							priceUsage: (usage, route) => calculateCost((route && servedModel(route)) ?? model, usage),
+							beforeDispatch: options?.beforeDispatch,
 							onPartialUsage: usage => {
 								partial = usage;
 							},

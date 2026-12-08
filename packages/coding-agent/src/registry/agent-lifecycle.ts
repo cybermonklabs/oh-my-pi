@@ -80,6 +80,16 @@ export interface PersistedReviveRefusal {
 	readonly refused: string;
 }
 
+/**
+ * A reviver scoped to one {@link AgentLifecycleApi.ensureLive} call, for a host that
+ * cannot install one process-global {@link PersistedSubagentReviverFactory} (ACP).
+ */
+export interface ColdReviveOptions {
+	reviverFactory: PersistedSubagentReviverFactory;
+	/** TTL of the cold-revived adoption; defaults to 0 (automatic parking disabled). */
+	idleTtlMs?: number;
+}
+
 export interface AdoptOptions {
 	/** TTL before an idle agent is parked. <= 0 disables parking. */
 	idleTtlMs: number;
@@ -171,8 +181,8 @@ export interface AgentLifecycleApi {
 	isParking(id: string, expected?: AgentRefExpectation): boolean;
 	/** Dispose the live session of an adopted agent and mark it `parked`. */
 	park(id: string): Promise<void>;
-	/** Return the live session, reviving it if parked or killed. */
-	ensureLive(id: string): Promise<AgentSessionHandle>;
+	/** Return the live session, reviving it if parked or killed (with `coldRevive` over the global factory when given). */
+	ensureLive(id: string, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
 	/** Tear down every adopted agent. */
@@ -487,8 +497,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * - the ref was replaced, released, or killed while its park was in flight;
 	 * - the ref was replaced while its killed transcript was being reopened;
 	 * - its transcript cannot be revived (no reviver, no session contract, workspace gone).
+	 *
+	 * `coldRevive` takes precedence over the global persisted factory for this
+	 * call only, including reopening a killed ref. ACP supplies its session's
+	 * own auth/model/settings through it.
 	 */
-	async ensureLive(id: string): Promise<AgentSessionHandle> {
+	async ensureLive(id: string, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle> {
 		let ref = this.#registry.get(id);
 		if (!ref) {
 			throw new Error(
@@ -525,7 +539,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 
 		if (ref.status === "aborted") {
-			ref = await this.#reopen(id, ref);
+			ref = await this.#reopen(id, ref, coldRevive?.reviverFactory);
 			if (this.#registry.get(id) !== ref) throw new Error(`Agent "${id}" changed while reopening its transcript.`);
 		}
 		// A revive attaches its session before it finishes initializing it: join the revive rather
@@ -533,7 +547,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const inflight = this.#revivals.get(id);
 		if (inflight?.ref === ref) return inflight.promise;
 		if (ref.session) return ref.session;
-		const revival = this.#resolveAndRevive(id, ref);
+		const revival = this.#resolveAndRevive(id, ref, coldRevive);
 		const pending: RevivingAgent = { ref, promise: revival };
 		this.#revivals.set(id, pending);
 		try {
@@ -546,13 +560,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	/**
 	 * Turn a killed ref into a fresh `parked` generation on the same transcript
 	 * and drop its kill marker, so the cold-revive path can rebuild it. Probes the
-	 * persisted factory first: a transcript nothing can revive stays killed.
-	 * Concurrent calls for the same killed ref share one reopen.
+	 * call-scoped reviver, else the persisted factory, first: a transcript nothing
+	 * can revive stays killed. Concurrent calls for the same killed ref share one
+	 * reopen.
 	 */
-	async #reopen(id: string, killed: AgentRef): Promise<AgentRef> {
+	async #reopen(id: string, killed: AgentRef, reviverFactory?: PersistedSubagentReviverFactory): Promise<AgentRef> {
 		const inflight = this.#reopens.get(id);
 		if (inflight?.ref === killed) return inflight.promise;
-		const pending: ReopeningAgent = { ref: killed, promise: this.#reopenKilled(id, killed) };
+		const pending: ReopeningAgent = { ref: killed, promise: this.#reopenKilled(id, killed, reviverFactory) };
 		this.#reopens.set(id, pending);
 		try {
 			return await pending.promise;
@@ -561,10 +576,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 	}
 
-	async #reopenKilled(id: string, killed: AgentRef): Promise<AgentRef> {
+	async #reopenKilled(
+		id: string,
+		killed: AgentRef,
+		reviverFactory?: PersistedSubagentReviverFactory,
+	): Promise<AgentRef> {
 		const sessionFile = killed.sessionFile;
 		if (!sessionFile) throw new Error(`Agent "${id}" was killed and has no transcript to resume from.`);
-		const factory = this.#persistedReviverFactory;
+		const factory = reviverFactory ?? this.#persistedReviverFactory;
 		if (!factory) {
 			throw new Error(
 				`Agent "${id}" was killed and cannot be revived (no reviver registered). Read history://${id} for what it did.`,
@@ -606,7 +625,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * adopt it so the agent rejoins the normal idle↔parked lifecycle. Throws
 	 * when the agent is not revivable or no reviver can be produced.
 	 */
-	async #resolveAndRevive(id: string, ref: AgentRef): Promise<AgentSessionHandle> {
+	async #resolveAndRevive(id: string, ref: AgentRef, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle> {
 		let adoption = this.#adopted.get(id);
 		// A reviver-less adoption of this ref (its warm reviver's thread died) keeps
 		// its release hook through cold revival and restores it if that fails.
@@ -619,8 +638,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				`Agent "${id}" is parked and cannot be resumed: ${refused}. Its transcript remains readable at history://${id}.`,
 			);
 		}
-		if (!revive && ref.status === "parked" && ref.sessionFile && this.#persistedReviverFactory) {
-			const built = await this.#persistedReviverFactory(ref);
+		const persistedFactory = coldRevive?.reviverFactory ?? this.#persistedReviverFactory;
+		if (!revive && ref.status === "parked" && ref.sessionFile && persistedFactory) {
+			const built = await persistedFactory(ref);
 			// Teardown can complete during the factory await. A late cold revive must
 			// not cold-adopt (and later attach a live session + TTL) into a disposed
 			// manager — reject deterministically before creating any session.
@@ -644,7 +664,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (revive) {
 				adoption = {
 					ref,
-					idleTtlMs: prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
+					idleTtlMs: coldRevive ? (coldRevive.idleTtlMs ?? 0) : (prior?.idleTtlMs ?? this.#persistedReviveTtlMs()),
 					revive,
 					onRelease: prior?.onRelease,
 				};

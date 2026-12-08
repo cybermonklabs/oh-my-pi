@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import type * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type ApiKey,
 	type AssistantMessage,
@@ -24,7 +24,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
@@ -455,7 +455,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 			logger.debug("Phase1 skipped: no model available");
 			return;
 		}
-		const phase1ApiKey = await modelRegistry.getApiKey(phase1Model, session.sessionId);
+		const phase1ApiKey = await probeModelApiKey(modelRegistry, phase1Model, session.sessionId);
 		if (!phase1ApiKey) {
 			logger.debug("Phase1 skipped: no API key for phase1 model", {
 				provider: phase1Model.provider,
@@ -508,6 +508,7 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 				modelMaxTokens: computeModelTokenBudget(phase1Model, config),
 				config,
 				metadata: session.agent?.metadataForProvider(phase1Model.provider),
+				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
 
@@ -630,7 +631,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 			});
 			return;
 		}
-		const phase2ApiKey = await modelRegistry.getApiKey(phase2Model, session.sessionId);
+		const phase2ApiKey = await probeModelApiKey(modelRegistry, phase2Model, session.sessionId);
 		if (!phase2ApiKey) {
 			markPhase2FailureWithFallback(db, {
 				claim,
@@ -673,6 +674,7 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
 				sessionId: session.sessionId,
 				metadata: session.agent?.metadataForProvider(phase2Model.provider),
+				signal: options.signal,
 			});
 			if (!isMemoryStartupActive(options)) return;
 			await applyConsolidation(memoryRoot, consolidated);
@@ -956,6 +958,8 @@ async function runStage1Job(options: {
 	modelMaxTokens: number;
 	config: MemoryRuntimeConfig;
 	metadata?: Record<string, unknown>;
+	/** This startup's lifetime: ends a `/pause` hold when the session goes away. */
+	signal: AbortSignal;
 }): Promise<
 	| {
 			kind: "output";
@@ -1087,6 +1091,8 @@ async function runConsolidationModel(options: {
 	apiKey: ApiKey;
 	sessionId: string;
 	metadata?: Record<string, unknown>;
+	/** This startup's lifetime: ends a `/pause` hold when the session goes away. */
+	signal: AbortSignal;
 }): Promise<{
 	memoryMd: string;
 	memorySummary: string;
@@ -1261,6 +1267,7 @@ async function completeMemoryPrompt(
 		apiKey: ApiKey;
 		sessionId: string;
 		metadata?: Record<string, unknown>;
+		signal: AbortSignal;
 	},
 	request: { purpose: string; systemPrompt: string; input: string; maxTokens: number; effort: Effort },
 ): Promise<AssistantMessage> {
@@ -1279,6 +1286,8 @@ async function completeMemoryPrompt(
 				},
 				{
 					apiKey,
+					signal: options.signal,
+					beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 					sessionId: options.sessionId,
 					metadata: options.metadata,
 					maxTokens: request.maxTokens,
@@ -1292,6 +1301,7 @@ async function completeMemoryPrompt(
 		},
 		{
 			provider: model.provider,
+			signal: options.signal,
 			maxAttempts: model.api === "openai-completions" ? 1 : undefined,
 			onAttempt: message => journal?.(message, request.input),
 		},

@@ -1,5 +1,6 @@
 import { dirname } from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import type { DispatchHold } from "@oh-my-pi/pi-ai";
 import type {
 	MemoryFacadeStats,
 	MnemopiOptions,
@@ -214,6 +215,12 @@ export interface MnemopiSessionStateOptions {
 	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
 	/** Override how long automatic recall waits for each of its query embedding and relevance check. */
 	automaticRecallTimeoutMs?: number;
+	/**
+	 * Ends the requests this state's memories hold for `/pause`: the owning
+	 * session's disposal. Closing the memories ends them too. An alias shares
+	 * its parent's memories, and their lifetime with them.
+	 */
+	lifetime?: AbortSignal;
 }
 
 /**
@@ -281,6 +288,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	#recallGeneration = 0;
 	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
 	readonly #automaticRecallTimeoutMs: number;
+	/** Aborted as the memories this state owns close, so what they still hold for `/pause` fails instead of sending on resume. */
+	readonly #closing = new AbortController();
 
 	constructor(options: MnemopiSessionStateOptions) {
 		this.sessionId = options.sessionId;
@@ -292,11 +301,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		this.lastRetainedTurn = options.lastRetainedTurn ?? 0;
 		this.hasRecalledForFirstTurn = options.hasRecalledForFirstTurn ?? false;
 		const parent = options.aliasOf;
-		this.#scoped = parent
-			? parent instanceof MnemopiSessionState
-				? parent.#scoped
-				: undefined
-			: createScopedResources(options.config);
+		if (parent) {
+			this.#scoped = parent instanceof MnemopiSessionState ? parent.#scoped : undefined;
+		} else {
+			const lifetime = options.lifetime
+				? AbortSignal.any([this.#closing.signal, options.lifetime])
+				: this.#closing.signal;
+			this.#scoped = createScopedResources(options.config, agentPauseGate.dispatchHold(lifetime));
+		}
 	}
 
 	/** Retain-bank store; only on the thread that owns the banks. */
@@ -501,8 +513,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		});
 	}
 
-	collectScopedRecallResults(query: string): Promise<RecallResult[]> {
-		return this.#collectRecall(query);
+	collectScopedRecallResults(query: string, signal?: AbortSignal): Promise<RecallResult[]> {
+		return this.#collectRecall(query, undefined, signal);
 	}
 
 	/**
@@ -510,7 +522,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * recall rank by keyword alone instead of waiting for the query embedding (a parent on
 	 * another thread recalls without the deadline).
 	 */
-	async #collectRecall(query: string, embedDeadline?: AbortSignal): Promise<RecallResult[]> {
+	async #collectRecall(query: string, embedDeadline?: AbortSignal, signal?: AbortSignal): Promise<RecallResult[]> {
 		const parent = this.#remoteParent();
 		if (parent) return await parent.collectScopedRecallResults(query);
 		const scoped = this.#local();
@@ -533,6 +545,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 						includeFacts: true,
 						channelId: target.bank,
 						queryEmbedding,
+						signal,
 					});
 					targetSucceeded = true;
 					withLoopPhase("mnemopi.recall", () => {
@@ -631,7 +644,11 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		budget?: (block: string) => string,
 	): Promise<RecallBlock | undefined> {
 		const deadline = AbortSignal.timeout(this.#automaticRecallTimeoutMs);
-		const recalled = await this.#collectRecall(query, signal ? AbortSignal.any([signal, deadline]) : deadline);
+		const recalled = await this.#collectRecall(
+			query,
+			signal ? AbortSignal.any([signal, deadline]) : deadline,
+			signal,
+		);
 		if (signal?.aborted) return undefined;
 		const results: RecallCandidate[] | undefined = this.#relevanceFilterActive()
 			? await this.#filterAutomaticRecall(query, budget ? visibleCandidates(recalled, budget) : recalled, signal)
@@ -1137,6 +1154,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (this.aliasOf) return;
 		const scoped = this.#local();
 		const closeOwned = async (): Promise<void> => {
+			this.#closing.abort(new Error("Mnemopi memory closed"));
 			const results = await Promise.allSettled(scoped.owned.map(memory => memory.close()));
 			for (const result of results) {
 				if (result.status === "rejected") {
@@ -1187,7 +1205,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 
 // `per-project-tagged` is implemented by opening both the project bank and the
 // shared bank, then merging recall results while keeping writes project-local by default.
-function createScopedResources(config: MnemopiBackendConfig): MnemopiScopedResources {
+function createScopedResources(config: MnemopiBackendConfig, beforeDispatch: DispatchHold): MnemopiScopedResources {
 	// Recall feature flags are per memory instance (see `createMemory`) so concurrent
 	// sessions with different settings cannot clobber each other through process-wide
 	// defaults. MNEMOPI_POLYPHONIC_RECALL / MNEMOPI_ENHANCED_RECALL still override them.
@@ -1202,6 +1220,7 @@ function createScopedResources(config: MnemopiBackendConfig): MnemopiScopedResou
 				proactiveLinking: config.proactiveLinking,
 				polyphonicRecall: config.polyphonicRecall,
 				enhancedRecall: config.enhancedRecall,
+				beforeDispatch,
 			}),
 		};
 		memories.set(bank, scoped);
@@ -1271,7 +1290,7 @@ function uniqueBanks(banks: readonly string[]): readonly string[] {
 async function embedQueryUntil(memory: MnemopiBank, query: string, deadline: AbortSignal): Promise<number[] | null> {
 	if (deadline.aborted) return null;
 	try {
-		return await untilAborted(deadline, memory.embedQuery(query));
+		return await untilAborted(deadline, memory.embedQuery(query, deadline));
 	} catch (error) {
 		if (!deadline.aborted) throw error;
 		logger.warn("Mnemopi: automatic recall stopped waiting for the query embedding; recalling by keyword");

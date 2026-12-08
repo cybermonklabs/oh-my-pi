@@ -1,5 +1,8 @@
 <task-result id="{{id}}" agent="{{agentName}}" status="{{status}}"{% if model %} model="{{model}}"{% endif %}{% if fallback %} fallback="true"{% endif %} duration="{{duration}}">
 {% if truncated %}{% if meta %}<meta lines="{{meta.lineCount}}" size="{{meta.charSize}}" />{% endif %}{% endif %}
+{% if modelFallback %}
+<model served="{{modelFallback.served}}"{% if modelFallback.requested %} requested="{{modelFallback.requested}}"{% endif %} fallback="true"{% if modelFallback.reason %}>{{modelFallback.reason}}</model>{% else %} />{% endif %}
+{% endif %}
 {% if abortReason %}
 <abort-reason>{{abortReason}}{% if resumable %} — the agent is still live with its full context; message it via `write agent://{{id}}` to resume instead of redoing the work.{% endif %}</abort-reason>
 {% endif %}

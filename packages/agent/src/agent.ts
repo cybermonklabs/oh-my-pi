@@ -25,6 +25,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { runInModelCallScope } from "@oh-my-pi/pi-ai/model-call-guard";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -696,6 +697,12 @@ export class Agent {
 	 * owning session's `sessionId`), so in-process agents' records stay apart.
 	 */
 	logContext: Readonly<Record<string, unknown>> | undefined;
+
+	/**
+	 * The scope of every model call this agent's runs make (`runInModelCallScope` in pi-ai): the
+	 * process's model-call guards registered for it see those calls. The owning session sets it.
+	 */
+	modelCallScope: object | undefined;
 
 	/**
 	 * Static metadata forwarded to every API request when no resolver is installed
@@ -1888,14 +1895,14 @@ export class Agent {
 				const queuedSteering = await this.#dequeueAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
-					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
+					await this.#runLoop([], { dequeued: { queue: "steering", messages: queuedSteering } }, signal, true);
 					return;
 				}
 
 				const queuedFollowUp = await this.#dequeueAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
-					await this.#runLoop(queuedFollowUp, undefined, signal, true);
+					await this.#runLoop([], { dequeued: { queue: "followUp", messages: queuedFollowUp } }, signal, true);
 					return;
 				}
 
@@ -1922,26 +1929,33 @@ export class Agent {
 		}
 	}
 
-	/** Run `fn` with {@link logContext} on every record it logs. */
+	/** Run `fn` with {@link logContext} on every record it logs, in this agent's {@link modelCallScope}. */
 	#inLogContext<T>(fn: () => T): T {
-		return this.logContext ? logger.withContext(this.logContext, fn) : fn();
+		return runInModelCallScope(this.modelCallScope, () =>
+			this.logContext ? logger.withContext(this.logContext, fn) : fn(),
+		);
 	}
 
 	/**
 	 * Run the agent loop.
 	 * If messages are provided, starts a new conversation turn with those messages.
 	 * Otherwise, continues from existing context.
+	 *
+	 * `dequeued` is a batch a continuation already took from its queue. The loop receives it as the
+	 * opening turn's dequeued input rather than as prompts, because dequeued input stays the queue's
+	 * until a turn records it: a run that aborts first (e.g. while paused) leaves it for
+	 * {@link #restoreUndeliveredQueuedMessages} to requeue instead of recording it unanswered.
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { skipInitialSteeringPoll?: boolean },
+		options?: AgentPromptOptions & { dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[] } },
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
 		const model = this.#state.model;
 		if (!model) throw new Error("No model configured");
 
-		let skipInitialSteeringPoll = options?.skipInitialSteeringPoll === true;
+		let openingBatch = options?.dequeued;
 		if (!runStateClaimed) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			this.#runningPrompt = promise;
@@ -2174,11 +2188,13 @@ export class Agent {
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
 			getSteeringMessages: async signal => {
-				if (skipInitialSteeringPoll) {
-					skipInitialSteeringPoll = false;
-					return [];
-				}
-				return this.#dequeueAfterHooks("steering", signal ?? loopSignal);
+				const opening = openingBatch;
+				openingBatch = undefined;
+				// The loop's first poll takes the continuation's batch. A steering batch is this
+				// boundary's whole dequeue; a follow-up batch is joined by steering queued after it.
+				if (opening?.queue === "steering") return opening.messages;
+				const steering = await this.#dequeueAfterHooks("steering", signal ?? loopSignal);
+				return opening ? [...opening.messages, ...steering] : steering;
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
 			hasSteeringMessages: () =>

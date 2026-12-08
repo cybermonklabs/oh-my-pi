@@ -18,6 +18,7 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { $flag, fetchWithRetry, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
+import { guardedRequestUrl } from "../model-call-guard";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { resolveAwsBearerToken } from "../registry/aws";
 import type {
@@ -25,6 +26,7 @@ import type {
 	AssistantMessage,
 	CacheRetention,
 	Context,
+	FetchImpl,
 	Model,
 	RedactedThinkingContent,
 	StopReason,
@@ -50,9 +52,10 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
+import { fetchAuthorizedAtWire, withoutDispatchHold } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
-import { signRequest } from "./aws-sigv4";
+import { type AwsCredentials, signRequest } from "./aws-sigv4";
 import { isThinkingPrefixBindingError, logDroppedThinking, streamBedrockAnthropicCompaction } from "./anthropic";
 import type { AnthropicMessagesClientLike, AnthropicRequestOptions } from "./anthropic-client";
 import { supportsBedrockConverseCompaction } from "./anthropic-compaction";
@@ -202,9 +205,31 @@ function resolveBedrockRequestUrl(
 }
 
 /**
+ * Credentials to SigV4-sign a Bedrock request with. A credential lookup is the
+ * request's prerequisite, not inference traffic: it goes out unheld under its
+ * own timeouts, while the request it signs still holds at the wire.
+ */
+function resolveBedrockSigningCredentials(
+	options: BedrockOptions,
+	region: string,
+	signal: AbortSignal | undefined,
+): Promise<AwsCredentials> {
+	if ($flag("AWS_BEDROCK_SKIP_AUTH")) {
+		return Promise.resolve({ accessKeyId: "dummy-access-key", secretAccessKey: "dummy-secret-key" });
+	}
+	return resolveAwsCredentials({
+		profile: options.profile,
+		region,
+		signal,
+		fetch: options.fetch ? withoutDispatchHold(options.fetch) : undefined,
+	});
+}
+
+/**
  * Sign and send one Bedrock Runtime request. A non-OK InvokeModel response's
  * body is read under the same pre-response deadline, so a stalled error body
- * cannot hang the caller.
+ * cannot hang the caller. `heldWork` is the stream the caller returns, so the
+ * stream watchdog skips the time this request spends parked on a dispatch hold.
  */
 async function sendBedrockRequest(
 	model: Model<"bedrock-converse-stream">,
@@ -214,6 +239,7 @@ async function sendBedrockRequest(
 	input: unknown,
 	endpoint: BedrockRequestEndpoint,
 	signal: AbortSignal | undefined = options.signal,
+	heldWork?: AssistantMessageEventStream,
 ): Promise<{ response: Response; responseBody?: string }> {
 	const host = base.host;
 	const { urlPath, url } = resolveBedrockRequestUrl(model, base, endpoint);
@@ -267,33 +293,40 @@ async function sendBedrockRequest(
 	}
 	const body = new TextEncoder().encode(JSON.stringify(input));
 	const bearerToken = resolveBearerToken(options);
+	const wireFetch = options.fetch ?? (globalThis.fetch as FetchImpl);
+	let sendFetch: FetchImpl;
 	let requestHeaders: Record<string, string>;
 	if (bearerToken) {
 		requestHeaders = { ...headers, Authorization: `Bearer ${bearerToken}` };
+		sendFetch = wireFetch;
 	} else {
-		let credentials: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
-		if ($flag("AWS_BEDROCK_SKIP_AUTH")) {
-			credentials = { accessKeyId: "dummy-access-key", secretAccessKey: "dummy-secret-key" };
-		} else {
-			credentials = await resolveAwsCredentials({
-				profile: options.profile,
+		// Resolved once before the retry loop, so a profile with no usable
+		// credentials fails as itself instead of as five retried attempts.
+		await resolveBedrockSigningCredentials(options, region, signal);
+		// A SigV4 signature carries the time it was made, and AWS rejects one more
+		// than five minutes old. A dispatch hold that a human releases outlasts
+		// that, so the request is signed where it leaves: after the transport's
+		// holds open, on every attempt. Credentials are looked up again there,
+		// since temporary ones can expire during the same wait.
+		const authorize = async (wireInit: RequestInit): Promise<RequestInit> => {
+			const signed = await signRequest({
+				method: "POST",
+				host,
+				path: urlPath,
+				query,
+				body,
 				region,
-				signal,
-				fetch: options.fetch,
+				service: "bedrock",
+				credentials: await resolveBedrockSigningCredentials(options, region, signal),
+				headers,
 			});
-		}
-		const signed = await signRequest({
-			method: "POST",
-			host,
-			path: urlPath,
-			query,
-			body,
-			region,
-			service: "bedrock",
-			credentials,
-			headers,
-		});
-		requestHeaders = { ...headers, ...signed };
+			// `requestHeaders` below is a plain record and the transport keeps a
+			// plain record one, so the request it hands back is still one.
+			const sentHeaders = wireInit.headers as Record<string, string> | undefined;
+			return { ...wireInit, headers: { ...sentHeaders, ...signed } };
+		};
+		requestHeaders = headers;
+		sendFetch = (wireInput, wireInit) => fetchAuthorizedAtWire(wireFetch, wireInput, wireInit ?? {}, authorize);
 	}
 	// Bun's native fetch ceiling is disabled (`timeout: false`) so configurable
 	// watchdogs govern slow-prefill streams (issue #2422). Direct callers that
@@ -309,16 +342,17 @@ async function sendBedrockRequest(
 			: getStreamFirstEventTimeoutMs(
 					options.streamIdleTimeoutMs ?? getStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs),
 				));
-	const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs);
+	const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs, heldWork);
 	let response: Response;
 	let responseBody: string | undefined;
 	try {
-		response = await fetchWithRetry(url, {
+		// Each attempt (the first and every 408/429/5xx retry after its backoff) reads the model-call guards first.
+		response = await fetchWithRetry(guardedRequestUrl(model, url), {
 			method: "POST",
 			headers: requestHeaders,
 			body,
 			signal: watchdog.signal,
-			fetch: options.fetch,
+			fetch: sendFetch,
 			timeout: false,
 		});
 		if (!response.ok && endpoint === "invoke-with-response-stream")
@@ -984,7 +1018,16 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					url: resolveBedrockRequestUrl(model, base, "converse-stream").url,
 					body: commandInput,
 				};
-				({ response } = await sendBedrockRequest(model, options, region, base, commandInput, "converse-stream"));
+				({ response } = await sendBedrockRequest(
+					model,
+					options,
+					region,
+					base,
+					commandInput,
+					"converse-stream",
+					options.signal,
+					stream,
+				));
 				if (response.ok) break;
 				if (!bearerToken && (response.status === 401 || response.status === 403)) {
 					// Stale cached credentials (e.g. rotated session keys in ~/.aws/credentials) —

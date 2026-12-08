@@ -302,17 +302,18 @@ export interface ThinkingLevelChangeEntry extends SessionEntryBase {
 	configured?: string | null;
 }
 
-/** Why a retry fallback moved the session off a model. */
+/** Why startup or retry recovery selected a replacement model. */
 export interface ModelFallbackCause {
-	/** The model the session left, named as in `retry_fallback_applied.from` (`provider/modelId`, plus any `:thinking` level). */
+	/** The replaced model selector, including any configured routing or thinking suffix. */
 	from: string;
 	/**
 	 * - `request-error`: a request to `from` failed.
 	 * - `agent-loop`: the agent loop stopped the turn itself (e.g. an unmet soft tool requirement); no request failed.
 	 * - `usage-preflight`: usage health moved the request before it was sent.
 	 * - `missing-credential`: `from`'s provider had no usable credential.
+	 * - `model-unavailable`: startup could not use the requested model.
 	 */
-	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential";
+	trigger: "request-error" | "agent-loop" | "usage-preflight" | "missing-credential" | "model-unavailable";
 	/** The failed turn's error, or the usage or credential condition. */
 	reason?: string;
 }
@@ -323,7 +324,7 @@ export interface ModelChangeEntry extends SessionEntryBase {
 	model: string;
 	/** Role: "default", "smol", "slow", etc. Undefined treated as "default" */
 	role?: string;
-	/** True when this transition selected a retry-fallback model rather than the configured model. */
+	/** True when this transition selected a model other than the requested one: a retry-fallback model, or a model that replaced the requested one when the session started. */
 	resolvedModelIsFallback?: boolean;
 	/** Why the retry fallback that wrote this entry switched models. */
 	fallback?: ModelFallbackCause;

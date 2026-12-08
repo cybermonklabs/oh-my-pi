@@ -11,6 +11,7 @@ import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybind
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { InputOrigin } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
@@ -71,6 +72,7 @@ export function submitDraft(editor: Composer, text: string) {
 /** The options a stub `session.prompt` records. */
 export interface PromptOptionsLike {
 	richText?: readonly RichTextPart[];
+	origin?: InputOrigin;
 	streamingBehavior?: "steer" | "followUp";
 	images?: ImageContent[];
 }
@@ -100,7 +102,11 @@ function stubSession() {
 		promptTemplates: [] as unknown[],
 		prompt: vi.fn(async (_text: string, _options?: PromptOptionsLike): Promise<unknown> => undefined),
 		followUp: vi.fn(
-			async (_text: string, _images?: ImageContent[], _options?: Pick<PromptOptionsLike, "richText">) => {},
+			async (
+				_text: string,
+				_images?: ImageContent[],
+				_options?: Pick<PromptOptionsLike, "richText" | "origin">,
+			) => {},
 		),
 		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),

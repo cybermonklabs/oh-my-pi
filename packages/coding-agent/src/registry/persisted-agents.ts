@@ -5,6 +5,8 @@ import { type AgentRef, type AgentRegistryApi, MAIN_AGENT_ID } from "./agent-reg
 export interface PersistedScanOptions {
 	shouldContinue?: () => boolean;
 	hydrateHistory?: boolean;
+	/** Attribute direct children to this session id and qualify collisions instead of replacing another family's refs. */
+	rootParentId?: string;
 	/**
 	 * When supplied, every (id → sessionFile) pair this scan restores or
 	 * confirms as this root's parked ref is recorded here: the narrowest
@@ -278,7 +280,17 @@ export async function ensurePersistedRoster(
 	return root;
 }
 
-/** Register persisted subagent and advisor transcripts as parked registry refs. */
+/**
+ * Register persisted subagent and advisor transcripts as parked registry refs.
+ *
+ * `rootParentId` attributes freshly-discovered DIRECT children of `sessionFile`'s
+ * own directory to that id instead of the {@link MAIN_AGENT_ID} default. A
+ * caller scanning under its own session file (e.g. an ACP extension rescanning
+ * `parentSessionFile`) should pass its own agent id so the scan cannot
+ * misattribute another session's children to `MAIN_AGENT_ID` in a process with
+ * several concurrent top-level sessions. Nested grandchildren are unaffected —
+ * they already inherit their direct parent's id from the recursive scan.
+ */
 export async function registerPersistedSubagents(
 	registry: AgentRegistryApi,
 	sessionFile: string | null | undefined,

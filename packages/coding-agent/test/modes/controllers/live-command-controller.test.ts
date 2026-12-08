@@ -13,6 +13,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
+import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 
 /** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
 function createContext(settings: Record<string, unknown> = {}) {
@@ -250,6 +251,8 @@ describe("LiveSessionController with a caller-owned peer", () => {
 		const phases: string[] = [];
 		const session = new LiveSessionController({
 			session: {
+				// No refusal holds the session tree while this call starts.
+				cyberPolicyClosure: new CyberPolicyClosure(),
 				modelRegistry: { authStorage: {} },
 				settings: Settings.isolated(),
 				sessionId: "s1",

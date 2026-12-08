@@ -724,10 +724,11 @@ function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
 	const skills = (session.skills ?? []).map(skill =>
 		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
 	);
-	const autoloadSkills = agent.autoloadSkills?.length
-		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
-		: [];
-	return { skills, autoloadSkills };
+	// Names only: the executor resolves them against the child session's
+	// merged skill set after startup `resources_discover`, so child-discovered
+	// or child-replaced skills autoload correctly (executor.ts).
+	const autoloadSkillNames = agent.autoloadSkills ?? [];
+	return { skills, autoloadSkillNames };
 }
 
 function buildExecutorOptions(
@@ -737,13 +738,15 @@ function buildExecutorOptions(
 	id: string,
 ): ExecutorOptions {
 	const { session } = request;
-	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
+	const { skills, autoloadSkillNames } = resolveAutoloadSkills(session, policy.agent);
 	const localProtocolOptions = sessionLocalProtocolOptions(session);
 	const restrictToolNames = policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
 		cwd: session.cwd,
 		costGate: session.costGate,
+		cyberPolicyClosure: session.cyberPolicyClosure,
+		agentActionsScope: session.agentActionsScope,
 		additionalDirectories: session.additionalDirectories,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
@@ -819,7 +822,10 @@ function buildExecutorOptions(
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,
 		skills,
-		autoloadSkills,
+		// Parent snapshot forwarded for perf; unrestricted children merge their own discovery.
+		mergeDiscoveredSkillPaths: true,
+		inheritedHiddenSkillNames: session.hiddenSkillNames ? [...session.hiddenSkillNames] : undefined,
+		autoloadSkillNames,
 		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,
 		rules: session.rules,

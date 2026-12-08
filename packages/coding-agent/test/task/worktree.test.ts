@@ -26,10 +26,12 @@ const tempDirs: string[] = [];
 const isWindows = process.platform === "win32";
 const posixNonRoot = !isWindows && process.getuid?.() !== 0;
 
-// Identity (CI has none), verbatim line endings (Git for Windows autocrlf), and no auto
-// maintenance (its transient locks race the fs.cp fixture copies).
+// Identity (CI has none), verbatim line endings (Git for Windows autocrlf), no auto
+// maintenance (its transient locks race the fs.cp fixture copies), and no signing: a
+// developer's global `commit.gpgsign` would otherwise sign every fixture and product
+// commit, which fails without a key and is slow with one.
 const REPO_CONFIG =
-	"[core]\n\tautocrlf = false\n[user]\n\temail = test@example.com\n\tname = Test User\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n";
+	"[core]\n\tautocrlf = false\n[user]\n\temail = test@example.com\n\tname = Test User\n[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[commit]\n\tgpgsign = false\n";
 
 const GIT_ENV = {
 	...process.env,
@@ -303,7 +305,8 @@ describe("worktree isolation helpers", () => {
 					const baseline = await captureBaseline(repo);
 
 					const iso = path.join(await tmp("worktree-iso"), "repo");
-					await runGit(repo, ["clone", "-q", repo, iso]);
+					// A clone does not copy initRepo's local config, signing included.
+					await runGit(repo, ["clone", "-q", "-c", "commit.gpgsign=false", repo, iso]);
 					await writeFiles(iso, { "staged.txt": "user wip\n" });
 					// The WIP carries over the checkout onto the older parent.
 					await runGit(iso, ["checkout", "-q", "-b", "work", initialSha]);
@@ -530,7 +533,9 @@ describe("detachGitDir", () => {
 		const [clone, wt] = [`${origin}-shallow`, `${origin}-shallow-wt`];
 		tempDirs.push(clone, wt);
 		const noFsmonitor = ["-c", "core.fsmonitor=false"];
-		const cloneConfig = ["-c", "core.fileMode=false", "-c", "core.splitIndex=true", ...noFsmonitor];
+		// A clone does not copy initRepo's local config, signing included.
+		const noSigning = ["-c", "commit.gpgsign=false"];
+		const cloneConfig = ["-c", "core.fileMode=false", "-c", "core.splitIndex=true", ...noSigning, ...noFsmonitor];
 		await runGit(origin, [...noFsmonitor, "clone", "-q", "--depth", "1", ...cloneConfig, `file://${origin}`, clone]);
 		await runGit(clone, ["worktree", "add", "-q", wt, "-b", "feature/parent", "HEAD"]);
 		await runGit(wt, [...noFsmonitor, "update-index", "--split-index"]);
@@ -586,6 +591,8 @@ describe("detachGitDir", () => {
 					expect(admin.startsWith(rootReal + path.sep)).toBe(true);
 				}
 				await writeFiles(nested, { "leaf.txt": "isolated\n" });
+				// Submodule clones do not copy the superproject's local config, so signing is off here too.
+				for (const dir of [module, nested]) await runGit(dir, ["config", "commit.gpgsign", "false"]);
 				expect(await runGit(nested, ["diff", "--", "leaf.txt"])).toContain("+isolated");
 				await expectSourceUntouched();
 				await runGit(nested, ["commit", "-q", "-am", "isolated leaf"]);
@@ -621,6 +628,8 @@ describe("detachGitDir", () => {
 			await addSubmodule(root, leaf, "packages/added");
 			const added = path.join(root, "packages/added");
 			await writeFiles(added, { "leaf.txt": "isolated\n" });
+			// Submodule clones do not copy the superproject's local config, so signing is off here too.
+			await runGit(added, ["config", "commit.gpgsign", "false"]);
 			await runGit(added, ["commit", "-q", "-am", "isolated leaf"]);
 			const addedCommit = await runGit(added, ["rev-parse", "HEAD"]);
 			await runGit(root, ["add", "packages/added"]);

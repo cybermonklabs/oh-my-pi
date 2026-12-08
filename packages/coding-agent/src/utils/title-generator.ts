@@ -5,6 +5,8 @@ import { dlopen, FFIType, ptr } from "bun:ffi";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -193,6 +195,14 @@ function getTitleModels(registry: ModelRegistry, settings: Settings, currentMode
 }
 
 /**
+ * Hold a background title request until the pause gate opens.
+ */
+async function holdUntilResumed(signal: AbortSignal | undefined, sessionId: string | undefined): Promise<void> {
+	logger.debug("title-generator: held by the pause gate", { sessionId, reason: "paused" });
+	await agentPauseGate.waitUntilResumed(signal);
+}
+
+/**
  * Receives each title request that ran, with the user-turn text it was sent, for the caller's
  * usage ledger: every attempt a provider billed, and a local model's title, which bills nothing.
  * Must not throw: accounting never fails a title.
@@ -300,6 +310,9 @@ export async function generateSessionTitle(
 		);
 	}
 
+	// The local worker bills nothing, but `/pause` means nothing new starts.
+	if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
+	if (signal?.aborted) return null;
 	// A local role selection is an explicit no-billing boundary. If the worker
 	// fails (download missing, runtime crash, abort, or no output), leave the
 	// session untitled rather than advancing into a paid fallback candidate.
@@ -375,6 +388,10 @@ async function generateTitleOnlineWithModels(
 			model: modelName,
 		};
 		logger.debug("title-generator: start", modelContext);
+		// `agentLoop` polls the pause gate before every model call; a title
+		// request runs outside that loop, so poll it here too, per attempt: a
+		// fallback candidate must not call a provider either.
+		if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
 
 		if (signal?.aborted) {
 			logger.debug("title-generator: aborted before attempt", {
@@ -424,6 +441,11 @@ async function generateTitleOnlineWithModels(
 
 			const response = await retryTransientCompletion(
 				async () => {
+					// The provider boundary, re-tested per attempt: the credential
+					// resolution above and this wrapper's backoff both await, so a
+					// `/pause` entered after the check at the top of this loop would
+					// otherwise let the request — or its retry — start under the hold.
+					if (agentPauseGate.paused) await holdUntilResumed(signal, sessionId);
 					const message = await completeSimple(
 						model,
 						{
@@ -441,6 +463,11 @@ async function generateTitleOnlineWithModels(
 							// reject sampling params drop this via `supportsSamplingParams`.
 							temperature: 0,
 							metadata,
+							// Every request the completion layer puts on the wire —
+							// this one, a thinking-loop re-sample, an attempt with a
+							// rotated credential — holds here, immediately before the
+							// transport, where no credential or header await follows.
+							beforeDispatch: agentPauseGate.dispatchHold(signal),
 							signal,
 						},
 					);

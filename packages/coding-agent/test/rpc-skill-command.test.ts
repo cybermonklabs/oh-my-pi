@@ -75,7 +75,11 @@ describe("tryRunRpcSkillCommand", () => {
 		const [[message, options]] = calls;
 		expect(message).toMatchObject({ customType: SKILL_PROMPT_MESSAGE_TYPE, display: true, attribution: "user" });
 		for (const part of [BODY, `[Skill directory: ${dir}]`, "focus on risks"]) expect(message.content).toContain(part);
-		expect(options).toMatchObject({ streamingBehavior: expected, queueChipText: "/skill:reviewer focus on risks" });
+		expect(options).toMatchObject({
+			streamingBehavior: expected,
+			queueChipText: "/skill:reviewer focus on risks",
+			origin: "outside",
+		});
 	});
 
 	test("preserves attached images in skill prompt messages", async () => {

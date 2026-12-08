@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { errorMessage, prompt, withFileLock } from "@oh-my-pi/pi-utils";
@@ -252,6 +252,9 @@ async function consolidateLocked(
 						maxTokens,
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 						toolChoice: "required",
+						// The scheduler fires on a timer, outside any agent loop, so
+						// `/pause` holds the request here until the resume.
+						beforeDispatch: agentPauseGate.dispatchHold(),
 					},
 				);
 			},

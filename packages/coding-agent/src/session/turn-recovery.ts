@@ -30,7 +30,7 @@ import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-cat
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
@@ -55,6 +55,7 @@ import type {
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
+import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
 import {
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
@@ -318,6 +319,8 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
+	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
+	cyberPolicyClosure?(): CyberPolicyClosureApi;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -2092,6 +2095,56 @@ export class TurnRecovery {
 		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
 	}
 
+	/**
+	 * Whether a fallback entry is passed over: in cooldown, by its own string or by the key of
+	 * `model`, the model it resolves to, or a route a `cyber_policy` refusal closed until the next
+	 * prompt from a person (`cyber-policy-closure.ts`). A cooldown is keyed by the model that
+	 * failed, its `provider/id` and route (`noteRetryFallbackCooldown`), so any other spelling that
+	 * resolves to it (an alias such as `pi/<role>`, an id without the catalog revision suffix) is in
+	 * cooldown while that model is.
+	 */
+	isRetryFallbackEntrySuppressed(selector: RetryFallbackSelector, model: Model): boolean {
+		if (
+			this.#host.modelRegistry.isSelectorSuppressed(selector.raw) ||
+			this.#host.modelRegistry.isSelectorSuppressed(formatModelStringWithRouting(model))
+		) {
+			return true;
+		}
+		const closure = this.#host.cyberPolicyClosure?.();
+		return closure?.active === true && closure.isClosed(model);
+	}
+
+	/**
+	 * Records an OpenAI `cyber_policy` refusal (a failed assistant message or a thrown error). The
+	 * refusal judges the request's content, and every copy sent again to OpenAI adds a refusal to the
+	 * organization's record, so the call is not retried (the error is not retryable) and the session
+	 * tree's closure keeps every OpenAI route, and every route whose family the catalog cannot tell,
+	 * from every fallback search until the next prompt from a person. A model of a known other family
+	 * may still take the turn.
+	 */
+	recordCyberPolicyRefusal(failure: unknown): void {
+		// A call the hold itself held names the code too; only OpenAI's own refusal is recorded.
+		if (isRecordableCyberPolicyRefusal(failure)) this.#host.cyberPolicyClosure?.().record();
+	}
+
+	/**
+	 * Switches off a route the cyber-policy closure holds closed onto the first open, keyed fallback
+	 * candidate. Unpinned: the primary comes back once a person's prompt ends the closure.
+	 */
+	async applyCyberPolicyFallback(signal: AbortSignal): Promise<boolean> {
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		const currentModel = this.#host.model();
+		if (!currentModel || !this.#host.cyberPolicyClosure?.().isClosed(currentModel)) return false;
+		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
+		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
+		if (!fallback) return false;
+		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
+			apiKey: fallback.apiKey,
+			signal,
+			cause: { trigger: "request-error", reason: "OpenAI refused this turn's content (cyber_policy)" },
+		});
+	}
+
 	/** Records the cooldown that should suppress a failing selector. */
 	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void {
 		let cooldownMs = retryAfterMs;
@@ -2320,6 +2373,7 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
+				if (this.isRetryFallbackEntrySuppressed(candidate, candidateModel)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
@@ -2555,6 +2609,7 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
+				if (this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
@@ -2629,12 +2684,7 @@ export class TurnRecovery {
 				// A session restricted to an OAuth account pool throws for a provider
 				// none of its pooled accounts can serve; that candidate is unavailable,
 				// exactly like one without a credential.
-				let apiKey: string | undefined;
-				try {
-					apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-				} catch (error) {
-					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
-				}
+				const apiKey = await probeModelApiKey(this.#host.modelRegistry, candidate, this.#host.sessionId());
 				if (!apiKey) continue;
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
@@ -2813,6 +2863,7 @@ export class TurnRecovery {
 		const {
 			originalSelector: originalSelectorRaw,
 			originalThinkingLevel,
+			resolveOriginalThinkingLevel,
 			lastAppliedFallbackThinkingLevel,
 		} = this.#activeRetryFallback;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
@@ -2830,7 +2881,10 @@ export class TurnRecovery {
 		if (!currentModel) return false;
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		if (currentSelector === originalSelector.raw) {
-			if (!this.isRetryFallbackSelectorSuppressed(originalSelector)) {
+			if (
+				!this.isRetryFallbackSelectorSuppressed(originalSelector) &&
+				!this.#host.cyberPolicyClosure?.().isClosed(this.#host.model())
+			) {
 				this.clearActiveRetryFallback();
 			}
 			return false;
@@ -2845,13 +2899,23 @@ export class TurnRecovery {
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
+		if (this.isRetryFallbackEntrySuppressed(originalSelector, primaryModel)) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId());
+		// Startup can skip a primary that cannot honor the spawn's effort ceiling.
+		const ceiling = this.#host.thinkingLevelCeiling(primaryModel);
+		if (ceiling !== undefined && !modelSupportsEffortCeiling(primaryModel, ceiling)) return false;
+		const apiKey = await probeModelApiKey(this.#host.modelRegistry, primaryModel, this.#host.sessionId());
 		if (!apiKey) return false;
 
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
+		// A primary unknown at startup gets its level picked now, on the model,
+		// as session creation picks one for the model it starts on. The ceiling
+		// check above keeps a task effort mapping from finding nothing.
+		const primaryThinkingLevel = resolveOriginalThinkingLevel
+			? resolveOriginalThinkingLevel(primaryModel)
+			: originalThinkingLevel;
 		const thinkingToApply =
-			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
+			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? primaryThinkingLevel : currentThinkingLevel;
 		const primarySelector = formatModelStringWithRouting(primaryModel);
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		// Clear before the swap: `setModelWithProviderSessionReset` and

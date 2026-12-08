@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, Context, completeSimple, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -84,6 +86,8 @@ beforeEach(() => {
 	artifacts = TempDir.createSync("@vision-fallback-");
 });
 afterEach(async () => {
+	// The gate is process-global: a failed assertion inside a pause would strand every later test.
+	agentPauseGate.resume();
 	vi.restoreAllMocks();
 	await artifacts.remove();
 });
@@ -241,6 +245,63 @@ describe("describeAttachedImagesForTextModel", () => {
 		);
 		const paths = blocks.map(block => block.text.match(/path="(local:\/\/[^"]+)"/)![1]);
 		expect(paths[0]).toBe(paths[1]);
+	});
+
+	it("holds the paid description at the gate when a pause lands while the api key resolves", async () => {
+		// The caller holds before this helper runs, so a `/pause` entered while
+		// the key resolves or the image is written must stop the vision call.
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		const base = makeDeps([textModel, visionModel], stub.fn);
+		const deps: DescribeAttachedImagesDeps = {
+			...base,
+			modelRegistry: {
+				...base.modelRegistry,
+				getApiKey: async () => {
+					agentPauseGate.pause(); // the user pauses while this await runs
+					return "test-key";
+				},
+			} as DescribeAttachedImagesDeps["modelRegistry"],
+		};
+
+		const run = describeAttachedImagesForTextModel([TINY], deps);
+		// Real file I/O runs between the save and the call, so this waits on the saved file, then gives a
+		// call the gate should have stopped room to happen.
+		const deadline = Date.now() + 2_000;
+		while ((await fs.readdir(artifacts.join("local")).catch(() => [])).length === 0) {
+			if (Date.now() > deadline) throw new Error("the image was never saved");
+			await Bun.sleep(1);
+		}
+		await Bun.sleep(5);
+		expect(stub.calls).toHaveLength(0);
+
+		agentPauseGate.resume();
+		const blocks = await run;
+		expect(stub.calls).toHaveLength(1);
+		expect(blocks[0]!.text).toContain("red balloon");
+	});
+
+	it("holds a provider-made redispatch of the description at the gate", async () => {
+		// The retries `completeSimple` makes itself never re-enter this module,
+		// so the request carries a hook each of them goes through.
+		const stub = makeCompleteStub("A man holding a red balloon.");
+		await describeAttachedImagesForTextModel([TINY], makeDeps([textModel, visionModel], stub.fn));
+		const beforeDispatch = stub.calls[0]?.[2]?.beforeDispatch;
+		if (!beforeDispatch) throw new Error("the vision request carries no dispatch hold");
+
+		agentPauseGate.pause();
+		let released = false;
+		const held = Promise.resolve(beforeDispatch()).then(() => {
+			released = true;
+		});
+		// A macrotask turn: every continuation a released hold would run has run by then.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		expect(released).toBe(false);
+
+		agentPauseGate.resume();
+		await held;
+		expect(released).toBe(true);
 	});
 });
 

@@ -636,10 +636,29 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 			PARENT,
 			chainRegistry,
 		);
-		expect(chained).toMatchObject({ model: shared, thinkingLevel: Effort.High, authFallbackUsed: false });
+		expect(chained).toMatchObject({
+			model: shared,
+			thinkingLevel: Effort.High,
+			authFallbackUsed: false,
+			primaryAuthFailed: false,
+		});
 		const SHARED = "deepseek/shared-id";
 		const same = await resolveModelOverrideWithAuthFallback([SHARED], SHARED, registry({}, [shared]));
 		expect(same).toMatchObject({ model: shared, authFallbackUsed: false });
+	});
+
+	test("tries later authenticated model list entries without a parent model", async () => {
+		const result = await resolveModelOverrideWithAuthFallback(
+			[TASK, "deepseek/shared-id:high"],
+			undefined,
+			registry({ deepseek: KEY }, [task, shared, parent]),
+		);
+		expect(result).toMatchObject({
+			model: shared,
+			thinkingLevel: Effort.High,
+			authFallbackUsed: false,
+			primaryAuthFailed: false,
+		});
 	});
 
 	test("forwards sessionId to getApiKey for the primary and the fallback model", async () => {

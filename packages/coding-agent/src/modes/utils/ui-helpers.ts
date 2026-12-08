@@ -1183,7 +1183,10 @@ export class UiHelpers {
 		if (!forwarded && this.ctx.loopPrompt === text) this.ctx.pauseLoop();
 	}
 
-	/** Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues. */
+	/**
+	 * Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues.
+	 * Only typed input is queued here, so each delivery is input from outside the session.
+	 */
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
@@ -1206,6 +1209,7 @@ export class UiHelpers {
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
 				onPromptQueued: onQueued,
+				origin: "outside",
 			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
@@ -1217,17 +1221,22 @@ export class UiHelpers {
 				images: message.images,
 				richText: message.richText,
 				onPromptQueued: onQueued,
+				origin: "outside",
 			})
 		) {
 			return;
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				origin: "outside",
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, origin: "outside" as const };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
@@ -1417,6 +1426,8 @@ export class UiHelpers {
 							...built.options,
 							onPromptQueued: onFirstQueued,
 							onPromptAdmitted: onFirstAdmitted,
+							// Typed by a person while the session compacted: input from outside the session.
+							origin: "outside",
 						})
 						.then(sent => {
 							if (sent === false) onFirstDropped();
@@ -1435,6 +1446,8 @@ export class UiHelpers {
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,
+						// Typed by a person while the session compacted: input from outside the session.
+						origin: "outside",
 					})
 					.catch((error: unknown) => {
 						disposeFirstPrompt();

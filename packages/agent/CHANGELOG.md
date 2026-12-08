@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Steering and follow-ups drained for the next turn now return to their queue when the run is aborted before that turn starts, including while `/pause` holds it or model-call preparation is pending, instead of being recorded with no reply or adding an empty aborted turn ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- `AgentPauseGate.dispatchHold` re-parks when the gate closes again while the caller's own hold waits, carries a synchronous `isClosed` probe the transport reads in the same step as the send, and cancels through the whole composed wait with the caller's abort reason ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- The main loop's own dispatch hold carries that probe too, and fails an aborted request instead of resolving; the remote compaction requests send inside the same step as their hold check and arm their timeout at the wire, so a transport that holds one again does not spend it ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+- Remote compaction passes pi-ai's model-call checkpoint (`addModelCallGuard`): OpenAI's `/responses/compact` (V1), V2 streaming compaction (each retry after its backoff included) and a configured `compaction.remoteEndpoint` read the guards before they send, so a model a guard holds (an OpenAI route during a `cyber_policy` hold) sends nothing, and a refusal these requests meet reaches the guards. V2 compaction no longer retries a `cyber_policy` refusal, also when a gateway relays it as a 5xx.
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

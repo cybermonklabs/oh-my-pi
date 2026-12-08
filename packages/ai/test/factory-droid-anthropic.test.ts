@@ -443,7 +443,7 @@ describe("Factory Droid native thinking-history boundary", () => {
 		let expiryReads = 0;
 		const late = redemption("fct_late", { messages: [{ role: "user", content: "saved" }] });
 		Object.defineProperty(late, "expiresAt", {
-			get: () => (expiryReads++ === 0 ? Date.now() + 60_000 : Date.now() - 1),
+			get: () => (expiryReads++ === 0 ? Date.now() + 60_000 : 0),
 		});
 		const { captured } = await factoryTurn(
 			factoryModel("claude-sonnet-5-5", ["bedrock_anthropic"]),

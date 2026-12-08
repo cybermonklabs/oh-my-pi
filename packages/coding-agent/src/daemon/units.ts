@@ -533,8 +533,9 @@ export class UnitTable {
 	}
 
 	/** Initialize every module; a module whose init throws is logged and left serving without it. */
-	async #initModules(): Promise<void> {
+	async #initModules(signal?: AbortSignal): Promise<void> {
 		for (const module of this.#modules.values()) {
+			if (signal?.aborted) return;
 			try {
 				await module.init?.(this.#context(module));
 			} catch (error) {
@@ -544,8 +545,9 @@ export class UnitTable {
 	}
 
 	/** Initialize modules, then rebuild the table from the store. */
-	async start(): Promise<void> {
-		await this.#initModules();
+	async start(signal?: AbortSignal): Promise<void> {
+		await this.#initModules(signal);
+		if (signal?.aborted) return;
 		if (this.#resumed) {
 			this.#holdIdleUntil = Date.now() + this.#leaseGraceMs;
 			// The daemon's own idle exit is held too; look again once the grace ends.
@@ -554,6 +556,7 @@ export class UnitTable {
 		}
 		this.#store.setMeta(INHERITED_FDS_META, "[]");
 		for (const stored of this.#store.loadUnits()) {
+			if (signal?.aborted) break;
 			try {
 				await this.#restore(stored);
 			} catch (error) {
@@ -1207,37 +1210,47 @@ export class UnitTable {
 	/** Stop everything except units that outlive the daemon; used by `shutdown`, the Windows `upgrade`, and daemon exit. */
 	async shutdown(): Promise<void> {
 		this.#shuttingDown = true;
+		const errors: unknown[] = [];
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
 			if (this.#releaseForExit(entry)) continue;
 			const runtime = entry.procRuntime;
-			if (entry.moduleRuntime) {
-				if (isTerminal(entry.snapshot.state)) continue;
-				// `survive: "detached"` module units (their workers run in their own session) are re-adopted by the next daemon.
-				if (!(await this.#flushModule(entry, entry.snapshot.policy.survive === "detached"))) {
-					await this.#stopEntry(entry, 2_000, "daemon exited");
+			try {
+				if (entry.moduleRuntime) {
+					if (isTerminal(entry.snapshot.state)) continue;
+					// `survive: "detached"` module units (their workers run in their own session) are re-adopted by the next daemon.
+					if (!(await this.#flushModule(entry, entry.snapshot.policy.survive === "detached"))) {
+						await this.#stopEntry(entry, 2_000, "daemon exited");
+					}
+					continue;
 				}
-				continue;
-			}
-			const detached =
-				entry.snapshot.policy.survive === "detached" &&
-				!runtime?.stopRequested &&
-				!isTerminal(entry.snapshot.state);
-			if (detached) {
-				// Outlives this daemon; the next one re-adopts it. Retire this launch's callbacks.
-				if (runtime) {
-					runtime.launch++;
-					runtime.notify?.notifier.stop();
-					await runtime.log?.close();
+				const detached =
+					entry.snapshot.policy.survive === "detached" &&
+					!runtime?.stopRequested &&
+					!isTerminal(entry.snapshot.state);
+				if (detached) {
+					// Outlives this daemon; the next one re-adopts it. Retire this launch's callbacks.
+					if (runtime) {
+						runtime.launch++;
+						runtime.notify?.notifier.stop();
+					}
+					this.#persist(entry);
+					continue;
 				}
-				this.#persist(entry);
-				continue;
+				if (!isTerminal(entry.snapshot.state)) await this.#stopEntry(entry, 2_000, "daemon exited");
+			} catch (error) {
+				errors.push(error);
+			} finally {
+				clearTimeout(runtime?.restartTimer);
+				try {
+					await runtime?.log?.close();
+				} catch (error) {
+					errors.push(error);
+				}
 			}
-			if (!isTerminal(entry.snapshot.state)) await this.#stopEntry(entry, 2_000, "daemon exited");
-			clearTimeout(runtime?.restartTimer);
-			await runtime?.log?.close();
 		}
 		await this.#disposeModules();
+		if (errors.length > 0) throw new AggregateError(errors, "Daemon units shutdown failed");
 	}
 
 	/**

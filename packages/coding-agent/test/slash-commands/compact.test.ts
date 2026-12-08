@@ -8,6 +8,7 @@ const acp = () => {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
 	const backgroundTasks: Promise<void>[] = [];
 	const h = acpSlash({ compact, getContextUsage: () => undefined });
+	h.runtime.origin = "outside";
 	return { compact, backgroundTasks, ...h };
 };
 
@@ -26,7 +27,7 @@ describe("/compact dispatch (ACP)", () => {
 	] as const)("compacts %j with focus %p and options %p", async (input, focus, options) => {
 		const h = acp();
 		await h.run(input);
-		expect(h.compact.mock.calls).toEqual([[focus, options]]);
+		expect(h.compact.mock.calls).toEqual([[focus, { ...options, origin: "outside" }]]);
 	});
 
 	it("rejects focus text on snapcompact without compacting", async () => {
@@ -75,11 +76,13 @@ describe("/compact dispatch (TUI)", () => {
 	it.each([
 		["/compact soft fix the bug", "fix the bug", "soft"],
 		["/compact", undefined, undefined],
+		["/handoff focus on auth", "focus on auth", "handoff"],
+		["/handoff", undefined, "handoff"],
 	])("routes %j to handleCompactCommand and clears the editor", async (input, focus, mode) => {
 		const h = tui();
 		expect(await h.run(input)).toBe(true);
 		expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
-		expect(h.handleCompactCommand).toHaveBeenCalledWith(focus, mode);
+		expect(h.handleCompactCommand).toHaveBeenCalledWith(focus, mode, undefined, { origin: "outside" });
 	});
 
 	it("warns on snapcompact + focus text and does not compact", async () => {
