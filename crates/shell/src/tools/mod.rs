@@ -1060,7 +1060,6 @@ mod tests {
 		);
 	}
 
-
 	#[test]
 	fn tools_follow_the_session_environment() {
 		let env = |pairs: &[(&str, &str)]| -> Vec<(BString, BString)> {
