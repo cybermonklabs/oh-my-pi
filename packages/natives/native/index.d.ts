@@ -5045,7 +5045,7 @@ export interface ShellSpeechRequest {
   id?: number
   /** `speak`: the text. */
   text?: string
-  /** `speak`: the voice asked for, verbatim. */
+  /** `speak`: the voice asked for (`say -v`), verbatim. */
   voice?: string
   /** `speak`: the rate asked for, in words per minute (`say -r`). */
   rate?: number

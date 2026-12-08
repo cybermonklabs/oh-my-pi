@@ -239,12 +239,13 @@ describe("executeBash", () => {
 	it("marks a run whose output stream stopped early incomplete, keeping its exit status", async () => {
 		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(async (_options, onChunk) => {
 			onChunk?.(null, "first\n");
-			return nativeResult({ exitCode: 0, cancelled: false, outputIncomplete: true });
+			return nativeResult({ exitCode: 0, cancelled: false, outputDropped: false, outputIncomplete: true });
 		});
 		const result = await run("printf 'first\\n'; sleep 1; printf 'last\\n'");
 		expect(result.exitCode).toBe(0);
 		expect(result.outputIncomplete).toBe(true);
 		expect(result.output).toStartWith("[output incomplete:");
+		expect(result.output).not.toContain(OUTPUT_DROPPED_NOTICE);
 		expect(result.output).toContain("first");
 	});
 
@@ -606,7 +607,7 @@ describe("executeBash", () => {
 	});
 
 	it.each([false, true])(
-		"heads dropped output with a notice and keeps its exit code (bridge incomplete: %s)",
+		"uses only the dropped-output notice and keeps its exit code (bridge incomplete: %s)",
 		async outputIncomplete => {
 			// The shell's run_deadline tests cover the stalled drain; this tests its native result.
 			vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
@@ -627,9 +628,11 @@ describe("executeBash", () => {
 				sessionKey: "output-dropped",
 			});
 
-			expect(result).toMatchObject({ exitCode: 0, cancelled: false, outputIncomplete: true });
+			expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+			expect(result.outputIncomplete).toBeUndefined();
 			expect(result.timedOut).toBeUndefined();
 			expect(result.output.split("\n")[0]).toBe(`[${OUTPUT_DROPPED_NOTICE}]`);
+			expect(result.output).not.toContain("[output incomplete:");
 			expect(result.output).toContain("first");
 		},
 	);

@@ -1209,9 +1209,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			}
 		}
 
-		// A complete native capture can repair bridge loss, but never a reader's
-		// past-deadline drop. Both losses keep the command's own exit status.
-		const outputIncomplete = winner.result.outputDropped || (winner.result.outputIncomplete && !minimizedMeta);
+		// A complete native capture can repair bridge loss. A past-deadline
+		// drop uses its own notice, not the generic incomplete-output flag.
+		const outputIncomplete = !winner.result.outputDropped && winner.result.outputIncomplete && !minimizedMeta;
 		const outputNotice = winner.result.outputDropped
 			? OUTPUT_DROPPED_NOTICE
 			: outputIncomplete
