@@ -1329,7 +1329,7 @@ impl Cx {
 				&& self
 					.opts
 					.unignored_name
-					.is_some_and(|unignored| unignored.as_bytes() == parent.listing.name(&record));
+					.is_some_and(|unignored| unignored.as_bytes() == name);
 			if !exempt && ignorer.ignored(parent.ignore.as_deref(), &self.rel, is_dir, &mut self.ign) {
 				return self.finish(saved);
 			}
