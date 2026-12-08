@@ -14028,6 +14028,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		const newSessionOptions =
+			options?.sessionId === undefined
+				? undefined
+				: { ...options, additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings) };
+		// A lost explicit-id claim must fail while the old context, listeners and ownership are intact.
+		using newSessionClaim = newSessionOptions && this.sessionManager.reserveNewSessionId(newSessionOptions);
+
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
@@ -14054,10 +14061,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
-				await this.sessionManager.newSession({
-					...options,
-					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-				});
+				await this.sessionManager.newSession(
+					newSessionOptions ?? {
+						...options,
+						additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
+					},
+					newSessionClaim,
+				);
 				await this.#secrets.load([]);
 				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();

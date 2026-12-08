@@ -992,18 +992,24 @@ export type ReadonlySessionManager = Pick<
 >;
 
 /**
- * Opaque handle for an ownership claim detached during a transactional switch (see
+ * Opaque handle for ownership held during a transactional session change (see
  * {@link SessionManager.takeSessionClaim}, {@link SessionManager.commitSessionClaim},
- * and {@link SessionManager.restoreSessionClaim}).
+ * {@link SessionManager.restoreSessionClaim}, and {@link SessionManager.reserveNewSessionId}).
  */
 export interface SessionClaimHandle {
 	readonly sessionId: string;
 }
 
+/** An explicit new id held before a live session's teardown; {@link SessionManager.newSession} consumes it. */
+export interface NewSessionClaim extends SessionClaimHandle, Disposable {
+	readonly sessionFile: string;
+	readonly timestamp: string;
+}
+
 /**
  * This process's ownership claim on one session (file storage only). `release` is unset while
  * another live process holds the session, and once the claim was given up. `refs` counts
- * `#sessionClaim` plus every unsettled switch handle in `#switchClaims` that shares it, so a
+ * `#sessionClaim` plus every unsettled switch or new-session handle in `#switchClaims` that shares it, so a
  * nested switch leaving a reloaded session keeps the lease alive across the outer reload's commit.
  */
 interface OwnedSessionClaim {
@@ -1322,11 +1328,10 @@ export class SessionManager {
 	 */
 	#sessionClaim: OwnedSessionClaim | undefined;
 	/**
-	 * The outgoing sessions' claims that switches in flight hold, one handle per switch (see
-	 * {@link takeSessionClaim}), each until {@link commitSessionClaim} or {@link restoreSessionClaim}
-	 * settles it; a switch started while another runs holds a handle of its own, sharing the live
-	 * claim when it leaves a session an outer switch already detached. {@link close} gives them all
-	 * up, so a manager closed in the middle of a switch keeps no lease.
+	 * Claims held by transactional switches and explicit new-session reservations. A switch holds its
+	 * outgoing claim until {@link commitSessionClaim} or {@link restoreSessionClaim} settles it; a
+	 * new-session reservation holds the incoming claim until reset consumes it or its handle is disposed.
+	 * Nested switches may share one claim. {@link close} gives them all up, so a closed manager keeps no lease.
 	 */
 	readonly #switchClaims = new Map<SessionClaimHandle, OwnedSessionClaim>();
 	/**
@@ -2445,7 +2450,12 @@ export class SessionManager {
 		options?: NewSessionOptions,
 		forcedSessionFile?: string,
 		origin?: SessionBranchOrigin,
+		reservation?: NewSessionClaim,
 	): string | undefined {
+		const reservedClaim = reservation ? this.#switchClaims.get(reservation) : undefined;
+		if (reservation && (reservation.sessionId !== options?.sessionId || !reservedClaim?.release)) {
+			throw new Error("The new session's ownership claim is no longer held.");
+		}
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
@@ -2462,7 +2472,7 @@ export class SessionManager {
 		this.#titleUpdatedAt = "";
 		this.#hasTitleSlot = true;
 
-		const timestamp = nowIso();
+		const timestamp = reservation?.timestamp ?? nowIso();
 		this.#header = {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
@@ -2504,10 +2514,17 @@ export class SessionManager {
 		if (this.#persist) {
 			this.#sessionFile =
 				forcedSessionFile ??
+				reservation?.sessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
-			const claimed = this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
-			if (!claimed && options?.sessionId !== undefined) {
-				throw new SessionIdError(`Session id ${this.#sessionId} is already in use.`);
+			if (reservedClaim && reservation) {
+				this.#switchClaims.delete(reservation);
+				SessionManager.#releaseClaimRef(this.#sessionClaim);
+				this.#sessionClaim = reservedClaim;
+			} else {
+				const claimed = this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
+				if (!claimed && options?.sessionId !== undefined) {
+					throw new SessionIdError(`Session id ${this.#sessionId} is already in use.`);
+				}
 			}
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
@@ -3025,6 +3042,43 @@ export class SessionManager {
 	}
 
 	/**
+	 * Reserve a caller-chosen persistent id before a live agent disconnects or clears its context.
+	 * The outgoing session and its claim stay untouched. Pass the handle to {@link newSession}, or
+	 * dispose it when the transition does not commit. Uses the same ownership claims as session writes.
+	 */
+	reserveNewSessionId(options?: NewSessionOptions): NewSessionClaim | undefined {
+		const sessionId = options?.sessionId;
+		if (!this.#persist || sessionId === undefined || !this.#storage.claimSession) return undefined;
+		const sessionDir =
+			options?.sessionDir ??
+			(this.#fallbackRuntimeOnly ? computeDefaultSessionDir(this.#cwd, this.#storage) : this.#sessionDir);
+		const timestamp = nowIso();
+		const sessionFile = path.join(path.resolve(sessionDir), `${fileSafeTimestamp(timestamp)}_${sessionId}.jsonl`);
+		const workspace = normalizeSessionWorkspace({
+			cwd: this.#cwd,
+			directories: options?.additionalDirectories ?? [],
+		});
+		const release = this.#storage.claimSession(sessionId, sessionFile, {
+			draftCwd: this.#cwd,
+			draftDirectories: additionalWorkspaceDirectories(workspace),
+		});
+		if (release === null) throw new SessionIdError(`Session id ${sessionId} is already in use.`);
+		const handle: NewSessionClaim = {
+			sessionId,
+			sessionFile,
+			timestamp,
+			[Symbol.dispose]: () => {
+				const claim = this.#switchClaims.get(handle);
+				if (!claim) return;
+				this.#switchClaims.delete(handle);
+				SessionManager.#releaseClaimRef(claim);
+			},
+		};
+		this.#switchClaims.set(handle, { sessionId, release, refs: 1 });
+		return handle;
+	}
+
+	/**
 	 * Start a new session and persist its header before returning, except for a
 	 * `drop` (/delete) successor.
 	 *
@@ -3036,15 +3090,19 @@ export class SessionManager {
 	 * Materializing the successor there would only leave a zero-turn stub
 	 * behind when the user quits, so it keeps the ordinary lazy gate and writes
 	 * once it has content.
+	 * An explicit persistent id is reserved before draining or resetting the outgoing session.
+	 * A caller that must tear down a live agent first can supply a claim from {@link reserveNewSessionId}.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+	async newSession(options?: NewSessionOptions, reservation?: NewSessionClaim): Promise<string | undefined> {
+		using nextClaim =
+			reservation ?? (options?.sessionId === undefined ? undefined : this.reserveNewSessionId(options));
 		// An automatic fork that kept nothing went back to the start of the conversation it leaves.
 		const origin =
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#drainAndCloseWriter();
-		const sessionFile = this.#resetToNewSession(options, undefined, origin);
+		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}

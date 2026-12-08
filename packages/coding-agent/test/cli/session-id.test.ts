@@ -206,13 +206,14 @@ describe("omp --session-id", () => {
 		if (!crumb) throw new Error("the first launch recorded no terminal breadcrumb");
 		const before = fs.readFileSync(crumb, "utf8");
 
-		// --no-session starts a new session, so unlike open-or-create it refuses a stored id.
-		await storeSession(new FileSessionStorage(), dir.path(), SESSION_ID, dir.path(), EARLIER);
-		const refused = await launch(["--session-id", SESSION_ID, "--no-session", "-p", "hello"], dir.path(), {
+		// A named fork is persistent and create-only, so a missed collision could replace the breadcrumb.
+		const source = await storeSession(new FileSessionStorage(), dir.path(), SESSION_ID, dir.path(), EARLIER);
+		const refused = await launch(["--session-id", SESSION_ID, "--fork", source, "-p", "hello"], dir.path(), {
 			home: home.path(),
 			env: terminal,
 		});
 		expect(refused.exitCode, refused.stderr).toBe(1);
+		expect(refused.stderr).toContain(`Session id ${SESSION_ID} is already in use.`);
 		expect(fs.readFileSync(crumb, "utf8"), "the refused launch did not replace the terminal's record").toBe(before);
 	}, 30_000);
 
