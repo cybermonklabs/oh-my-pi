@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { Process } from "@oh-my-pi/pi-natives";
-import { type ChildProcess, spawn } from "@oh-my-pi/pi-utils/ptree";
+import { AbortError, type ChildProcess, spawn } from "@oh-my-pi/pi-utils/ptree";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -110,3 +110,86 @@ describe.skipIf(process.platform !== "linux")("ptree subreaper kill without a us
 		}
 	});
 });
+
+it.skipIf(process.platform === "win32")(
+	"escalates an owned group after its leader exits during the direct-signal fallback",
+	async () => {
+		const child = spawn(["sh", "-c", `trap 'exit 0' TERM; sh -c 'trap "" TERM; echo $$; exec sleep 600' & wait`], {
+			detached: true,
+		});
+		const reader = child.stdout.getReader();
+		const first = await reader.read();
+		reader.releaseLock();
+		const pid = Number(new TextDecoder().decode(first.value).trim());
+		const descendant = Process.fromPid(pid);
+		if (!descendant) throw new Error("the same-group descendant is missing");
+		const realFromPid = Process.fromPid.bind(Process);
+		const lookup = spyOn(Process, "fromPid").mockImplementation(pid => {
+			if (pid === child.pid) throw notAProcess();
+			return realFromPid(pid);
+		});
+		const waiting = child.wait({ allowAbort: true });
+		void waiting.catch(() => undefined);
+		try {
+			child.kill(new AbortError("cancelled", ""), 50);
+			await child.proc.exited;
+			expect(child.proc.exitCode).toBe(0); // The leader's TERM trap ran before escalation.
+			expect(await descendant.waitForExit({ timeoutMs: 5_000 })).toBe(true);
+			expect((await waiting).exitError).toBeInstanceOf(AbortError);
+		} finally {
+			lookup.mockRestore();
+			descendant.killTree(9);
+			child.proc.kill("SIGKILL");
+			await waiting.catch(() => undefined);
+		}
+	},
+	30_000,
+);
+
+it.skipIf(process.platform !== "win32")(
+	"reports unusable retained-handle cleanup when a dead Windows root leaves pipe readers open",
+	async () => {
+		const script = `
+			const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000)"], {
+				stdin: "ignore", stdout: "inherit", stderr: "inherit", detached: true, windowsHide: true,
+			});
+			console.log(child.pid);
+			await Bun.stdin.stream().getReader().read();
+			process.exit(0);
+		`;
+		const child = spawn([process.execPath, "-e", script], { stdin: "pipe" });
+		const reader = child.stdout.getReader();
+		const first = await reader.read();
+		reader.releaseLock();
+		const pid = Number(new TextDecoder().decode(first.value).trim());
+		const descendant = Process.fromPid(pid);
+		const failure = notAProcess();
+		child.stdin.write("exit\n");
+		await child.stdin.end();
+		await child.proc.exited;
+		const attempted = Promise.withResolvers<void>();
+		const kill = spyOn(Process.prototype, "killTree").mockImplementation(() => {
+			attempted.resolve();
+			throw failure;
+		});
+		const status = spyOn(Process.prototype, "status").mockImplementation(() => {
+			throw failure;
+		});
+		const waiting = child.wait();
+		void waiting.catch(() => undefined);
+		try {
+			child.kill(undefined, -1);
+			await attempted.promise;
+			kill.mockRestore();
+			status.mockRestore();
+			descendant?.killTree(9);
+			await expect(waiting).rejects.toBe(failure);
+		} finally {
+			kill.mockRestore();
+			status.mockRestore();
+			descendant?.killTree(9);
+			await waiting.catch(() => undefined);
+		}
+	},
+	30_000,
+);

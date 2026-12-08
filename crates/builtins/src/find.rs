@@ -6095,18 +6095,22 @@ mod tests {
 		let (_dir, root) = fixture();
 		fs::create_dir(root.join("one")).unwrap();
 		fs::write(root.join("one/1"), b"").unwrap();
-		for (locale, open, close) in [("C", "'", "'"), ("C.UTF-8", "‘", "’")] {
+		let utf8 = crate::locale::utf8_locale();
+		for (env, open, close) in [
+			(vec![("LC_ALL", "C")], "'", "'"),
+			(vec![("LC_ALL", utf8)], "‘", "’"),
+			(vec![("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")], "'", "'"),
+		] {
 			let (runner, _) = crate::host::Refusing::new(1, 0, libc::E2BIG);
 			let argv = ["find", "one", "-type", "f", "-exec", "true", "{}", "+"];
-			let env = [("LC_ALL", locale)];
 			let (code, _, err) =
 				crate::host::run_extra_with(&argv, "", &root, &env, |_, _, _, _| Box::new(runner)).await;
 			let said = format!("find: {open}true{close}: Argument list too long\n");
-			assert_eq!((code, err), (1, said), "LC_ALL={locale}");
+			assert_eq!((code, err), (1, said), "{env:?}");
 			let (code, _, err) =
 				crate::host::run_extra(&["find", "one", "-newermt", "no-date"], "", &root, &env).await;
 			let said = format!("interpret {open}no-date{close} as a date or time");
-			assert!(code != 0 && err.contains(&said), "LC_ALL={locale}: {code} {err}");
+			assert!(code != 0 && err.contains(&said), "{env:?}: {code} {err}");
 		}
 	}
 

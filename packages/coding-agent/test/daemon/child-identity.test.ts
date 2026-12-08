@@ -89,6 +89,16 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 		expect(managed.running).toBe(false);
 		expect(settled).toBe(false);
 		recycled = true;
+		const killSpy = spyOn(process, "kill").mockReturnValue(true);
+		const treeKillSpy = spyOn(natives.Process.prototype, "killTree").mockReturnValue(0);
+		try {
+			managed.kill("SIGKILL");
+			expect(killSpy).not.toHaveBeenCalled();
+			expect(treeKillSpy).not.toHaveBeenCalled();
+		} finally {
+			killSpy.mockRestore();
+			treeKillSpy.mockRestore();
+		}
 		await table.list({ op: "list" });
 		expect(store.loadUnits().find(unit => unit.key === ref.key)?.pidStartMark).toBeUndefined();
 		await expect(table.send({ op: "send", unit: ref, signal: "SIGTERM" })).rejects.toThrow("cannot be pinned");
@@ -109,3 +119,116 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 		await isolated.dispose();
 	}
 }, 30_000);
+
+it("still kills a live raw child when its owned wait fails", async () => {
+	const realReap = natives.reapChild;
+	const reapSpy = spyOn(natives, "reapChild").mockImplementation(pid => {
+		void realReap(pid).catch(() => undefined);
+		return Promise.reject(new Error("simulated wait failure"));
+	});
+	const child = children.spawnManagedChild({
+		application: process.execPath,
+		args: ["-e", "setInterval(() => {}, 60_000);"],
+		env: {},
+		cwd: process.cwd(),
+	});
+	const pinned = natives.Process.fromPid(child.pid);
+	try {
+		await Promise.resolve(); // Enter the failed-wait fallback before killing.
+		expect(child.running).toBe(false);
+		expect(pinned?.status()).toBe(natives.ProcessStatus.Running);
+		child.kill("SIGKILL");
+		await child.exited;
+		expect(pinned?.status()).toBe(natives.ProcessStatus.Exited);
+	} finally {
+		reapSpy.mockRestore();
+		if (pinned?.status() === natives.ProcessStatus.Running) pinned.killTree(9);
+		await child.exited;
+	}
+}, 30_000);
+
+it.skipIf(process.platform === "win32")(
+	"adopts inherited pipes from a pre-start-mark daemon",
+	async () => {
+		const isolated = await IsolatedDaemon.create();
+		const store = DaemonStore.open(daemonDbPath());
+		const proc = {
+			application: process.execPath,
+			args: [
+				"-e",
+				`process.stdin.once("data", data => {
+			console.log("adopted:" + data.toString().trim()); process.exit(0);
+		}); setInterval(() => {}, 60_000);`,
+			],
+			env: {},
+			cwd: isolated.dir,
+			pty: false,
+		};
+		const raw = natives.spawnRaw(proc);
+		const pinned = natives.Process.fromPid(raw.pid);
+		const table = new UnitTable({ store, modules: [], resumed: true, leaseGraceMs: 5_000, onLivenessChange() {} });
+		try {
+			const startedAt = pinned?.startTime();
+			if (startedAt == null) throw new Error("the inherited child has no start time");
+			const key = "legacy-exec-child";
+			const policy = { hold: "persist", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" } as const;
+			const now = Date.now();
+			// A pre-mark daemon's record: a start time, no `pidStartMark`.
+			store.saveUnit({
+				id: key,
+				kind: "proc",
+				scope: GLOBAL_SCOPE,
+				key,
+				label: key,
+				policy,
+				proc,
+				pid: raw.pid,
+				pidStartedAt: startedAt,
+				childFds: { kind: "pipe", stdin: raw.stdin, stdout: raw.stdout, stderr: raw.stderr },
+				snapshot: {
+					id: key,
+					kind: "proc",
+					scope: GLOBAL_SCOPE,
+					key,
+					label: key,
+					policy,
+					generation: "legacy-generation",
+					state: "running",
+					pids: [raw.pid],
+					createdAt: now,
+					startedAt: now,
+					restartCount: 0,
+					outputBytes: 0,
+					leases: 0,
+					supervised: true,
+				},
+				outputOffset: 0,
+				completion: { capable: false },
+				pendingCompletions: [],
+			});
+			store.setMeta("inherited_fds", JSON.stringify([raw.stdin, raw.stdout, raw.stderr]));
+			await table.start();
+			const ref = { kind: "proc", scope: GLOBAL_SCOPE, key };
+			await table.send({ op: "send", unit: ref, data: "hello\n" });
+			const exited = await table.wait({ op: "wait", unit: ref, for: "exit", timeoutMs: 5_000 });
+			expect(exited.matched).toBe(true);
+			expect(exited.unit.exitCode).toBe(0);
+			const logs = await table.logs({
+				op: "logs",
+				unit: ref,
+				lines: 10,
+				head: false,
+				follow: false,
+				timeoutMs: 0,
+			});
+			expect(logs.text).toContain("adopted:hello");
+		} finally {
+			if (pinned?.status() === natives.ProcessStatus.Running) pinned.killTree(9);
+			await natives.reapChild(raw.pid).catch(() => undefined);
+			await table.shutdown();
+			store.close();
+			await isolated.dispose();
+		}
+	},
+	30_000,
+);

@@ -1681,6 +1681,16 @@ impl TerminationTargets {
 			)
 			.map(drop);
 			complete = complete.and(signalled);
+			// A failed scan may not have included an already-pinned root.
+			for process in &self.processes {
+				if process.pid() != std::process::id() as i32
+					&& !self.family.iter().any(|member| member.pid == process.pid())
+					&& process.status() == ProcessStatus::Running
+					&& !process.signal(signal)
+				{
+					complete = complete.and(Err(io::Error::last_os_error()));
+				}
+			}
 		}
 		#[cfg(not(unix))]
 		for process in &self.processes {
@@ -1999,6 +2009,48 @@ mod tests {
 		targets.add_process(pinned);
 		targets.add_pid(self_pid);
 		assert_eq!(targets.processes.len(), 1, "duplicate pids must be deduped");
+	}
+
+	/// A held pidfd still signals a root when no descriptor can open /proc.
+	/// The failed family scan must also remain visible to the caller.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn targets_signal_a_pinned_root_when_the_scan_cannot_start() {
+		use crate::sys::proc::short_of_descriptors;
+		if !short_of_descriptors::pidfd_available() {
+			return; // Without a pidfd, identity rechecks themselves need /proc.
+		}
+		let mut command = std::process::Command::new("sleep");
+		command.arg(crate::testkit::child::LIFETIME.as_secs().to_string());
+		let mut child = crate::testkit::child::dies_with_this_process(&mut command)
+			.spawn()
+			.unwrap();
+		let probed =
+			short_of_descriptors::run("proctree::tests::targets_with_no_descriptor_left", child.id());
+		let _ = child.kill();
+		child.wait().unwrap();
+		probed.unwrap();
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run in a child process by targets_signal_a_pinned_root_when_the_scan_cannot_start"]
+	fn targets_with_no_descriptor_left() {
+		use crate::sys::proc::short_of_descriptors;
+		let Some(pid) = short_of_descriptors::pid() else {
+			return;
+		};
+		let root = Process::from_pid(pid).expect("pin the root before exhausting descriptors");
+		let mut targets = TerminationTargets::new();
+		targets.add_process(root.clone());
+		short_of_descriptors::leave_none();
+		let signalled = targets.signal(KILL_SIGNAL);
+		short_of_descriptors::restore();
+		assert_eq!(signalled.unwrap_err().raw_os_error(), Some(libc::EMFILE));
+		while root.status() == ProcessStatus::Running {
+			std::thread::yield_now();
+		}
+		assert_eq!(root.status(), ProcessStatus::Exited);
 	}
 
 	/// `wait_for_exit` on a lone process resolves when it exits, reports a

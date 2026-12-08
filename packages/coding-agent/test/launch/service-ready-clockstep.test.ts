@@ -1,8 +1,8 @@
 // Integration tests of a service's ready wait when the client waits for readiness itself (`startService` with a
 // ready interrupt): it asks the daemon to launch the service without waiting, then waits for what is left of the
-// spec's timeout. What is left is counted from the launch, on monotonic clocks: a wait measured from the daemon's
-// wall-clock `startedAt` would grow by a backward step of the wall clock (and be cut to nothing by a forward one), and
-// one counted from the client's request would also spend the time the daemon took before the launch.
+// spec's timeout. Current replies provide a monotonic launch age. Legacy replies estimate it from wall time,
+// clamped to the monotonic request duration: backward steps grant the full budget; forward steps can count
+// pre-launch delay against it. Neither case may extend the ready wait past its configured budget.
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -170,4 +170,49 @@ describe("service ready wait on the monotonic clock", () => {
 			});
 		}, 30_000);
 	}
+
+	it("bounds a legacy ready wait after both a delayed open and a forward clock step", async () => {
+		await withDaemon(async (session, client) => {
+			const realRequest = client.request.bind(client);
+			const realNow = Date.now.bind(Date);
+			let clockSpy: { mockRestore(): void } | undefined;
+			let launchedAt: number | undefined;
+			let readyWaitMs: number | undefined;
+			const reqSpy = spyOn(client, "request").mockImplementation((async (
+				operation: DaemonOp,
+				signal?: AbortSignal,
+			) => {
+				// The real daemon runs in another process; fake timers cannot delay its open RPC.
+				if (operation.op === "open") await Bun.sleep(2_000);
+				if (operation.op === "wait" && operation.for === "ready") readyWaitMs = operation.timeoutMs;
+				const result = await realRequest(operation, signal);
+				if (operation.op === "open") {
+					launchedAt = performance.now();
+					delete (result as OpenResult).launchedMsAgo;
+					clockSpy = spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+				}
+				return result;
+			}) as typeof client.request);
+			try {
+				const requestedAt = performance.now();
+				const outcome = await startService(
+					session,
+					{ name: NAME, command: "sleep 600", pty: false, ready: { log: "never printed", timeout: 3 } },
+					undefined,
+					new AbortController().signal,
+				);
+				expect(outcome.readyTimedOut).toBe(true);
+				expect(outcome.readyInterrupted).toBe(false);
+				if (launchedAt === undefined) throw new Error("service was not launched");
+				expect(launchedAt - requestedAt).toBeGreaterThanOrEqual(2_000 - 50);
+				expect(performance.now() - requestedAt).toBeGreaterThanOrEqual(3_000 - 50);
+				if (readyWaitMs === undefined) throw new Error("the client never requested readiness");
+				expect(readyWaitMs).toBeGreaterThanOrEqual(0);
+				expect(readyWaitMs).toBeLessThanOrEqual(1_000 + 50);
+			} finally {
+				reqSpy.mockRestore();
+				clockSpy?.mockRestore();
+			}
+		});
+	}, 30_000);
 });

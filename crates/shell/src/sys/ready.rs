@@ -512,11 +512,11 @@ mod tests {
 
 	use super::*;
 
-	struct Unpark(thread::Thread);
+	struct Notify(std::sync::mpsc::Sender<()>);
 
-	impl Wake for Unpark {
+	impl Wake for Notify {
 		fn wake(self: Arc<Self>) {
-			self.0.unpark();
+			let _ = self.0.send(());
 		}
 	}
 
@@ -525,16 +525,16 @@ mod tests {
 		let (r, mut w) = io::pipe().unwrap();
 		assert!(!now(r.as_raw_fd(), READ).unwrap());
 		assert!(now(w.as_raw_fd(), WRITE).unwrap());
-		let waker = Waker::from(Arc::new(Unpark(thread::current())));
+		let (woke, delivered) = std::sync::mpsc::channel();
+		let waker = Waker::from(Arc::new(Notify(woke)));
 		let _watch = watch(r.as_raw_fd(), READ, &waker).unwrap();
 		let writer = thread::spawn(move || {
 			thread::sleep(Duration::from_millis(50));
 			w.write_all(b"x").unwrap();
 			w
 		});
-		while !now(r.as_raw_fd(), READ).unwrap() {
-			thread::park_timeout(Duration::from_millis(100));
-		}
+		delivered.recv().expect("readiness callback");
+		assert!(now(r.as_raw_fd(), READ).unwrap(), "the callback reports readable data");
 		drop(writer.join().unwrap());
 		assert!(now(r.as_raw_fd(), READ).unwrap(), "hang-up also counts as ready");
 	}

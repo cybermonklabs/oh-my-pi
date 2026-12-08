@@ -20,7 +20,14 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
-import { adoptChild, pinProcess, processStartMark, processStartTime, spawnManagedChild } from "./children";
+import {
+	adoptChild,
+	isSameProcess,
+	pinProcess,
+	processStartMark,
+	processStartTime,
+	spawnManagedChild,
+} from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
 import {
@@ -2352,7 +2359,12 @@ export class UnitTable {
 
 	async #attemptPendingKill(entry: UnitEntry, pending: PendingKill): Promise<boolean> {
 		const runtime = entry.procRuntime;
-		const current = (): boolean => runtime !== undefined && pending.launch === runtime.launch;
+		if (!runtime || pending.launch !== runtime.launch || entry.removedByDetach) {
+			const at = entry.pendingKills.indexOf(pending);
+			if (at >= 0) entry.pendingKills.splice(at, 1);
+			return false;
+		}
+		const current = (): boolean => pending.launch === runtime.launch && !entry.removedByDetach;
 		const pin = pinProcess(pending.target);
 		if (pin.kind === "unpinned") return current();
 		if (pin.kind === "pinned") {
@@ -2431,6 +2443,7 @@ export class UnitTable {
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
 		await this.#readDetachedOutput(entry, launch);
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
+		entry.pendingKills.length = 0;
 		// The last matches, the unterminated line included, go out ahead of the exit notice.
 		runtime.notify?.tap.append(runtime.lines.current);
 		runtime.notify?.notifier.finish();
@@ -2756,7 +2769,7 @@ export class UnitTable {
 			this.#resumed &&
 			stored.childFds &&
 			pid !== undefined &&
-			live.kind === "pinned"
+			(live.kind === "pinned" || (stored.pidStartMark === undefined && isSameProcess(pid, stored.pidStartedAt)))
 		) {
 			if (await this.#adoptExec(entry, stored.childFds, pid)) return;
 		}

@@ -488,8 +488,10 @@ export async function startService(
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
 	if (!readyInterrupt || !readyPending(launched))
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
-	// Bound a legacy daemon's wall-clock launch age by the monotonic request duration.
-	// A backward clock step clamps the age to zero; a forward one cannot exceed that duration.
+	// Current replies give a monotonic launch age. For legacy replies, estimate it
+	// from the wall clock, clamped to [0, monotonic request duration]. A backward
+	// step grants the full budget; a forward step may count pre-launch stop/open
+	// time against readiness, so that fallback is not clock-step independent.
 	const sinceLaunch =
 		opened.launchedMsAgo === undefined
 			? Math.min(Math.max(0, Date.now() - launched.startedAt), performance.now() - requestedAt)

@@ -273,8 +273,8 @@ pub struct ShellRunResult {
 	/// The command ended with `errexit` on; the next command starts with it
 	/// off.
 	pub errexit:           bool,
-	/// An output reader did not finish during shutdown, so output may be
-	/// missing.
+	/// An output reader failed, lost its sink, or did not finish during bounded
+	/// shutdown, so output may be missing.
 	pub output_incomplete: bool,
 }
 
@@ -1579,13 +1579,12 @@ async fn run_shell_command_single(
 	if let Some(buffered) = command_run.buffered
 		&& let Some(config) = options.minimizer.as_ref()
 	{
-		// When the capture cap is exceeded the output was streamed raw and never
-		// buffered, so nothing was minimized — leave `minimized` absent, matching
-		// every other passthrough path and `apply_shell_minimizer`.
+		// A capped or incomplete capture cannot be minimized: leave `minimized`
+		// absent, matching the other passthrough paths.
 		// A command that reported an error yet exited 0 (jq after an input that
 		// fails) is left whole: a filter may cut the error, and its exit-code
 		// gate cannot see it.
-		if !buffered.exceeded && !command_run.reported_error {
+		if !buffered.exceeded && !buffered.incomplete && !command_run.reported_error {
 			let minimized = match minimizer_mode {
 				minimizer::engine::MinimizerMode::WholeCommand => {
 					minimizer::apply(&options.command, &buffered.text, status, config)
@@ -1709,10 +1708,9 @@ async fn run_shell_command_segmented_chain(
 		previous_succeeded = exit == 0;
 
 		if let Some(buffered) = command_run.buffered {
-			if buffered.exceeded {
-				// Cap exceeded mid-chain: output streamed raw, drop the buffered
-				// aggregate so the remaining segments stream too. No minimization
-				// happened, so we emit no `minimized` telemetry (see below).
+			if buffered.exceeded || buffered.incomplete {
+				// An incomplete or capped segment cannot contribute to a
+				// minimized aggregate; the remaining segments stream raw too.
 				aggregate = None;
 			} else if let Some(capture) = aggregate.as_mut() {
 				let next_input_bytes = capture.input_bytes.saturating_add(buffered.input_bytes);
@@ -1833,9 +1831,10 @@ async fn run_shell_command_once(
 					Result::<OutputRead>::Ok(OutputRead::Buffered(output))
 				},
 				CommandCaptureMode::Streaming => {
-					Box::pin(read_output(reader_file, reader_callback, reader_cancel, activity_tx))
-						.await;
-					Result::<OutputRead>::Ok(OutputRead::Streaming)
+					let incomplete =
+						Box::pin(read_output(reader_file, reader_callback, reader_cancel, activity_tx))
+							.await;
+					Result::<OutputRead>::Ok(OutputRead::Streaming(incomplete))
 				},
 			}
 		}
@@ -1931,10 +1930,14 @@ async fn run_shell_command_once(
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-	let output_incomplete = reader_output.is_none();
+	let output_incomplete = match &reader_output {
+		Some(OutputRead::Buffered(output)) => output.incomplete,
+		Some(OutputRead::Streaming(incomplete)) => *incomplete,
+		None => true,
+	};
 	let buffered = match reader_output {
 		Some(OutputRead::Buffered(output)) => Some(output),
-		Some(OutputRead::Streaming) | None => None,
+		Some(OutputRead::Streaming(_)) | None => None,
 	};
 	let reported_error = reported_error.is_some_and(|flag| flag.load(Ordering::Relaxed));
 	Ok(CommandRunOutput { outcome, buffered, reported_error, output_incomplete })
@@ -2041,11 +2044,11 @@ async fn run_shell_command_streams_in_filesystem(
 		}
 		tokio::select! {
 			res = &mut stdout_handle, if !stdout_finished => {
-				output_incomplete |= res.is_err();
+				output_incomplete |= res.unwrap_or(true);
 				stdout_finished = true;
 			}
 			res = &mut stderr_handle, if !stderr_finished => {
-				output_incomplete |= res.is_err();
+				output_incomplete |= res.unwrap_or(true);
 				stderr_finished = true;
 			}
 			msg = activity_rx.recv_async() => {
@@ -2072,7 +2075,7 @@ async fn run_shell_command_streams_in_filesystem(
 			continue;
 		}
 		if let Ok(result) = time::timeout_at(deadline, &mut *handle).await {
-			output_incomplete |= result.is_err();
+			output_incomplete |= result.unwrap_or(true);
 		} else {
 			output_incomplete = true;
 			handle.abort();
@@ -2098,23 +2101,29 @@ async fn read_output_bytes(
 	sink: Option<Sender<Bytes>>,
 	cancel_token: CancellationToken,
 	activity: Sender<()>,
-) {
+) -> bool {
 	const BUF: usize = 65536;
 
 	#[cfg(unix)]
 	let Ok(reader) = register_nonblocking_pipe(reader) else {
-		return;
+		return true;
 	};
 	#[cfg(not(unix))]
 	let mut reader = tokio::fs::File::from_std(reader);
 
 	#[cfg(unix)]
 	let mut drain = None;
+	let mut incomplete = false;
 	loop {
 		let mut buf = vec![0u8; BUF];
 		#[cfg(unix)]
-		let Some(n) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
-			break;
+		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
+			Ok(Some(n)) => n,
+			Ok(None) => break,
+			Err(_) => {
+				incomplete = true;
+				break;
+			},
 		};
 		#[cfg(not(unix))]
 		let n = {
@@ -2127,7 +2136,10 @@ async fn read_output_bytes(
 				Ok(0) => break,
 				Ok(n) => n,
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Err(_) => break,
+				Err(_) => {
+					incomplete = true;
+					break;
+				},
 			}
 		};
 		let _ = activity.try_send(());
@@ -2138,9 +2150,11 @@ async fn read_output_bytes(
 			&& sink.send_async(Bytes::from(buf)).await.is_err()
 		{
 			// Receiver dropped — stop forwarding and let the pipe close.
+			incomplete = true;
 			break;
 		}
 	}
+	incomplete
 }
 
 fn ensure_trailing_newline_for_heredoc(command: &mut String) {
@@ -2156,7 +2170,7 @@ fn ensure_trailing_newline_for_heredoc(command: &mut String) {
 }
 
 enum OutputRead {
-	Streaming,
+	Streaming(bool),
 	Buffered(BufferedOutput),
 }
 
@@ -2164,6 +2178,7 @@ struct BufferedOutput {
 	text:        String,
 	input_bytes: usize,
 	exceeded:    bool,
+	incomplete:  bool,
 }
 
 /// How long the capture reader waits for the rest of a held line before
@@ -2186,14 +2201,15 @@ async fn read_output(
 	on_chunk: Option<Sender<String>>,
 	cancel_token: CancellationToken,
 	activity: Sender<()>,
-) {
+) -> bool {
 	const BUF: usize = 65536;
 	let mut buf = vec![0u8; BUF];
 	let mut decoder = CaptureDecoder::new();
+	let mut incomplete = false;
 
 	#[cfg(unix)]
 	let Ok(reader) = register_nonblocking_pipe(reader) else {
-		return;
+		return true;
 	};
 	#[cfg(not(unix))]
 	let reader = tokio::fs::File::from_std(reader);
@@ -2204,8 +2220,13 @@ async fn read_output(
 	let mut drain = None;
 	loop {
 		#[cfg(unix)]
-		let Some(n) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
-			break;
+		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
+			Ok(Some(n)) => n,
+			Ok(None) => break,
+			Err(_) => {
+				incomplete = true;
+				break;
+			},
 		};
 		#[cfg(not(unix))]
 		let n = {
@@ -2216,7 +2237,7 @@ async fn read_output(
 					res = &mut read_future => break Some(res),
 					() = cancel_token.cancelled() => break None,
 					() = capture_line_idle(decoder.holds_line()) => {
-						emit_chunk(decoder.flush_line(), on_chunk.as_ref()).await;
+						incomplete |= emit_chunk(decoder.flush_line(), on_chunk.as_ref()).await;
 					}
 				}
 			};
@@ -2227,22 +2248,26 @@ async fn read_output(
 				Ok(0) => break, // EOF
 				Ok(n) => n,
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Err(_) => break,
+				Err(_) => {
+					incomplete = true;
+					break;
+				},
 			}
 		};
 		if n > 0 {
 			let _ = activity.try_send(());
 			let text = decoder.push(&buf[..n]);
 			if !text.is_empty() {
-				emit_chunk(text, on_chunk.as_ref()).await;
+				incomplete |= emit_chunk(text, on_chunk.as_ref()).await;
 			}
 		}
 	}
 
 	let rest = decoder.finish();
 	if !rest.is_empty() {
-		emit_chunk(rest, on_chunk.as_ref()).await;
+		incomplete |= emit_chunk(rest, on_chunk.as_ref()).await;
 	}
+	incomplete
 }
 
 async fn read_output_buffered(
@@ -2261,10 +2286,16 @@ async fn read_output_buffered(
 	let mut captured_bytes = 0usize;
 	let mut exceeded = false;
 	let mut decoder = CaptureDecoder::new();
+	let mut incomplete = false;
 
 	#[cfg(unix)]
 	let Ok(reader) = register_nonblocking_pipe(reader) else {
-		return BufferedOutput { text: String::new(), input_bytes: 0, exceeded: true };
+		return BufferedOutput {
+			text:        String::new(),
+			input_bytes: 0,
+			exceeded:    true,
+			incomplete:  true,
+		};
 	};
 	#[cfg(not(unix))]
 	let reader = tokio::fs::File::from_std(reader);
@@ -2275,8 +2306,13 @@ async fn read_output_buffered(
 	let mut drain = None;
 	loop {
 		#[cfg(unix)]
-		let Some(n) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
-			break;
+		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
+			Ok(Some(n)) => n,
+			Ok(None) => break,
+			Err(_) => {
+				incomplete = true;
+				break;
+			},
 		};
 		#[cfg(not(unix))]
 		let n = {
@@ -2291,7 +2327,7 @@ async fn read_output_buffered(
 						if !exceeded {
 							captured.push_str(&text);
 						}
-						emit_chunk(text, on_chunk.as_ref()).await;
+						incomplete |= emit_chunk(text, on_chunk.as_ref()).await;
 					}
 				}
 			};
@@ -2302,7 +2338,10 @@ async fn read_output_buffered(
 				Ok(0) => break,
 				Ok(n) => n,
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Err(_) => break,
+				Err(_) => {
+					incomplete = true;
+					break;
+				},
 			}
 		};
 		if n > 0 {
@@ -2325,7 +2364,7 @@ async fn read_output_buffered(
 			if !exceeded {
 				captured.push_str(&text);
 			}
-			emit_chunk(text, on_chunk.as_ref()).await;
+			incomplete |= emit_chunk(text, on_chunk.as_ref()).await;
 		}
 	}
 
@@ -2334,10 +2373,10 @@ async fn read_output_buffered(
 		if !exceeded {
 			captured.push_str(&rest);
 		}
-		emit_chunk(rest, on_chunk.as_ref()).await;
+		incomplete |= emit_chunk(rest, on_chunk.as_ref()).await;
 	}
 
-	BufferedOutput { text: captured, input_bytes, exceeded }
+	BufferedOutput { text: captured, input_bytes, exceeded, incomplete }
 }
 
 #[cfg(unix)]
@@ -2378,8 +2417,8 @@ fn read_nonblocking<T: std::os::fd::AsRawFd>(file: &T, buf: &mut [u8]) -> io::Re
 	}
 }
 
-/// The next read of an output pipe: `Some(n)` bytes read, or `None` at end of
-/// file, on an error, or once a cancelled reader has read what the pipe held.
+/// The next read of an output pipe: `Some(n)` bytes read, `None` at EOF or
+/// after the cancellation snapshot was drained, or an I/O error.
 ///
 /// A cancel (the run's post-exit wait, or the cancel bridge) ends the wait for
 /// more output, never the read of output already written: on it the reader
@@ -2393,22 +2432,23 @@ async fn next_read(
 	buf: &mut [u8],
 	cancel_token: &CancellationToken,
 	drain: &mut Option<usize>,
-) -> Option<usize> {
+) -> io::Result<Option<usize>> {
 	loop {
 		if let Some(left) = drain {
 			let want = (*left).min(buf.len());
 			if want == 0 {
-				return None;
+				return Ok(None);
 			}
 			return match read_nonblocking(reader.get_ref(), &mut buf[..want]) {
-				Ok(0) => None,
+				Ok(0) => Ok(None),
 				Ok(n) => {
 					*left -= n;
-					Some(n)
+					Ok(Some(n))
 				},
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				// `WouldBlock` included: nothing more was queued.
-				Err(_) => None,
+				// Another reader may have taken the queued bytes.
+				Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+				Err(e) => Err(e),
 			};
 		}
 		// The cancel first, so the snapshot is taken on it and no normal read
@@ -2416,33 +2456,32 @@ async fn next_read(
 		let mut readiness = tokio::select! {
 			biased;
 			() = cancel_token.cancelled() => {
-				*drain = Some(queued_bytes(reader.get_ref()));
+				*drain = Some(queued_bytes(reader.get_ref())?);
 				continue;
 			}
-			ready = reader.readable() => ready.ok()?,
+			ready = reader.readable() => ready?,
 		};
 		match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), buf)) {
-			Ok(Ok(0)) => return None,
-			Ok(Ok(n)) => return Some(n),
+			Ok(Ok(0)) => return Ok(None),
+			Ok(Ok(n)) => return Ok(Some(n)),
 			Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {},
-			Ok(Err(_)) => return None,
+			Ok(Err(error)) => return Err(error),
 			Err(_would_block) => {},
 		}
 	}
 }
 
-/// How many bytes `file`, a pipe's read end, holds (`FIONREAD`); 0 if that
-/// cannot be read.
+/// How many bytes `file`, a pipe's read end, holds (`FIONREAD`).
 #[cfg(unix)]
-fn queued_bytes<T: std::os::fd::AsRawFd>(file: &T) -> usize {
+fn queued_bytes<T: std::os::fd::AsRawFd>(file: &T) -> io::Result<usize> {
 	let mut queued: libc::c_int = 0;
 	// SAFETY: `FIONREAD` writes one `c_int` through the pointer, which is valid
 	// for that write; the fd stays open for the call.
 	let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
 	if rc < 0 {
-		0
+		Err(io::Error::last_os_error())
 	} else {
-		usize::try_from(queued).unwrap_or(0)
+		Ok(usize::try_from(queued).unwrap_or(0))
 	}
 }
 
@@ -2453,9 +2492,12 @@ fn queued_bytes<T: std::os::fd::AsRawFd>(file: &T) -> usize {
 /// can never buffer unbounded output in memory (#4078). A disconnected
 /// receiver (consumer gone) fails immediately, so the pipe keeps draining
 /// and the child never wedges on a full pipe.
-async fn emit_chunk(text: String, callback: Option<&Sender<String>>) {
+/// Returns true when the receiver disconnected, so the run reports output loss.
+async fn emit_chunk(text: String, callback: Option<&Sender<String>>) -> bool {
 	if let Some(callback) = callback {
-		let _ = callback.send_async(text).await;
+		callback.send_async(text).await.is_err()
+	} else {
+		false
 	}
 }
 

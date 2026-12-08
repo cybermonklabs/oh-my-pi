@@ -146,6 +146,10 @@ fn named_categories_load<'v>(_: &impl Fn(&str) -> Option<&'v str>) -> bool {
 /// when `var` supplies a different path. Host-based [`locale_is_utf8`] keeps
 /// the shell-LOCPATH policy; this hostless probe never mutates the process
 /// environment to search another path.
+///
+/// glibc reads `LOCPATH` only from the loading process's environment. Even an
+/// absolute locale name is looked up through those directories (glibc 2.39);
+/// changing the environment to probe `var`'s path would affect every thread.
 pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 	let Some(name) = locale_in(&var, "LC_CTYPE") else {
 		return false;
@@ -155,7 +159,7 @@ pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 
 /// `name` quoted for a diagnostic as GNU's `quote` (quotearg's
 /// `locale_quoting_style`) quotes it, `utf8` being whether the utility's
-/// `LC_CTYPE` is UTF-8 ([`ctype_is_utf8`] for a caller with a [`Host`],
+/// whole locale is UTF-8 ([`locale_is_utf8`] for a caller with a [`Host`],
 /// [`ctype_is_utf8_in`] for one with an environment), as coreutils' `env`
 /// and `timeout` and findutils' `find` print a command they could not run:
 /// `‘name’` in UTF-8, `'name'` otherwise (the C locale, where a `'` in the
@@ -163,16 +167,25 @@ pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 /// the locale is a C escape (`\t`, `\n`, …) or the octal escapes of its
 /// bytes (`\303\251` for `é` in the C locale).
 pub fn gnu_quote(utf8: bool, name: &str) -> String {
+	gnu_quote_bytes(utf8, name.as_bytes())
+}
+
+/// [`gnu_quote`] for OS names that need not be UTF-8. Invalid bytes are octal
+/// escapes, never replacement characters.
+pub(crate) fn gnu_quote_bytes(utf8: bool, name: &[u8]) -> String {
 	let (open, close) = if utf8 { ('‘', '’') } else { ('\'', '\'') };
-	let mut out = String::with_capacity(name.len() + 2);
+	let mut out = String::with_capacity(name.len() + open.len_utf8() + close.len_utf8());
 	out.push(open);
-	for c in name.chars() {
-		match c {
-			'\\' => out.push_str("\\\\"),
-			'\'' if !utf8 => out.push_str("\\'"),
-			c if printable(c, utf8) => out.push(c),
-			c => escape(&mut out, c),
+	for chunk in name.utf8_chunks() {
+		for c in chunk.valid().chars() {
+			match c {
+				'\\' => out.push_str("\\\\"),
+				'\'' if !utf8 => out.push_str("\\'"),
+				c if printable(c, utf8) => out.push(c),
+				c => escape(&mut out, c),
+			}
 		}
+		escape_bytes(&mut out, chunk.invalid());
 	}
 	out.push(close);
 	out
@@ -233,7 +246,6 @@ fn printable(c: char, utf8: bool) -> bool {
 /// quotearg's backslash escape of the unprintable `c`: a C escape, else the
 /// octal escape of each of its bytes.
 fn escape(out: &mut String, c: char) {
-	use std::fmt::Write as _;
 	let letter = match c {
 		'\x07' => Some('a'),
 		'\x08' => Some('b'),
@@ -250,7 +262,12 @@ fn escape(out: &mut String, c: char) {
 		return;
 	}
 	let mut bytes = [0; 4];
-	for byte in c.encode_utf8(&mut bytes).bytes() {
+	escape_bytes(out, c.encode_utf8(&mut bytes).as_bytes());
+}
+
+fn escape_bytes(out: &mut String, bytes: &[u8]) {
+	use std::fmt::Write as _;
+	for byte in bytes {
 		let _ = write!(out, "\\{byte:03o}");
 	}
 }
@@ -397,6 +414,15 @@ pub(crate) fn numeric_symbols(host: &Host) -> NumericSymbols {
 	}
 }
 
+/// A loadable UTF-8 locale for diagnostics and multibyte fixture assertions.
+#[cfg(test)]
+pub(crate) fn utf8_locale() -> &'static str {
+	let name = if cfg!(target_os = "linux") { "C.UTF-8" } else { "en_US.UTF-8" };
+	#[cfg(unix)]
+	assert!(locale_loadable(name, libc::LC_ALL_MASK), "the UTF-8 cases need the {name} locale");
+	name
+}
+
 #[cfg(test)]
 mod tests {
 	use super::codeset_is_utf8;
@@ -426,6 +452,7 @@ mod tests {
 		use crate::host::Host;
 
 		const MISSING: &str = "xx_YY.UTF-8";
+		let utf8 = super::utf8_locale();
 		let ask = |env: &[(&str, &str)]| {
 			let (mut host, _) = Host::for_test("probe", "", "/");
 			for (key, value) in env {
@@ -433,16 +460,16 @@ mod tests {
 			}
 			locale_is_utf8(&host)
 		};
-		if !ask(&[("LC_ALL", "C.UTF-8")]) || locale_loadable(MISSING, libc::LC_COLLATE_MASK) {
-			eprintln!("skipping: needs C.UTF-8 and a C library that refuses {MISSING}");
+		if !ask(&[("LC_ALL", utf8)]) || locale_loadable(MISSING, libc::LC_COLLATE_MASK) {
+			eprintln!("skipping: needs {utf8} and a C library that refuses {MISSING}");
 			return;
 		}
 		for (env, expected) in [
-			(&[("LC_CTYPE", "C.UTF-8")][..], true),
-			(&[("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", MISSING)], false),
-			(&[("LC_CTYPE", "C.UTF-8"), ("LANG", MISSING)], false),
-			(&[("LC_ALL", "C.UTF-8"), ("LC_COLLATE", MISSING)], true),
-			(&[("LC_CTYPE", "C.UTF-8"), ("LC_COLLATE", "")], true),
+			(&[("LC_CTYPE", utf8)][..], true),
+			(&[("LC_CTYPE", utf8), ("LC_COLLATE", MISSING)], false),
+			(&[("LC_CTYPE", utf8), ("LANG", MISSING)], false),
+			(&[("LC_ALL", utf8), ("LC_COLLATE", MISSING)], true),
+			(&[("LC_CTYPE", utf8), ("LC_COLLATE", "")], true),
 		] {
 			assert_eq!(ask(env), expected, "{env:?}");
 		}
@@ -492,14 +519,15 @@ mod tests {
 	#[test]
 	fn a_category_that_does_not_load_leaves_the_c_locale() {
 		const MISSING: &str = "xx_YY.UTF-8";
+		let utf8 = super::utf8_locale();
 		let cases: [(&[(&str, &str)], bool); 7] = [
-			(&[("LC_CTYPE", "C.UTF-8")], true),
-			(&[("LC_ALL", "C.UTF-8"), ("LC_TIME", MISSING)], true),
-			(&[("LC_CTYPE", "C.UTF-8"), ("LC_TIME", MISSING)], false),
-			(&[("LC_CTYPE", "C.UTF-8"), ("LC_MESSAGES", MISSING)], false),
-			(&[("LANG", "C.UTF-8"), ("LC_COLLATE", MISSING)], false),
-			(&[("LANG", MISSING), ("LC_CTYPE", "C.UTF-8")], false),
-			(&[("LC_ALL", ""), ("LC_CTYPE", "C.UTF-8"), ("LC_TIME", "C")], true),
+			(&[("LC_CTYPE", utf8)], true),
+			(&[("LC_ALL", utf8), ("LC_TIME", MISSING)], true),
+			(&[("LC_CTYPE", utf8), ("LC_TIME", MISSING)], false),
+			(&[("LC_CTYPE", utf8), ("LC_MESSAGES", MISSING)], false),
+			(&[("LANG", utf8), ("LC_COLLATE", MISSING)], false),
+			(&[("LANG", MISSING), ("LC_CTYPE", utf8)], false),
+			(&[("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "C")], true),
 		];
 		for (env, utf8) in cases {
 			let var = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);

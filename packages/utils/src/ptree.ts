@@ -430,11 +430,10 @@ export class ChildProcess<In extends InMask = InMask> {
 		if (this.proc.exitCode !== null && this.#windowsRootProcess && this.#openPipeReaders > 0) {
 			// The retained handle keeps the dead root PID reserved, making the
 			// Windows Toolhelp descendant walk identity-safe after root exit.
-			// The root is dead: an unusable handle leaves nothing to signal.
-			try {
-				signalTree(this.#windowsRootProcess);
-			} catch {}
-			this.#terminating = Promise.resolve();
+			const root = this.#windowsRootProcess;
+			this.#terminating = Promise.resolve().then(() => signalTree(root));
+			// Consumers of wait()/text()/bytes() receive the original cleanup error.
+			void this.#terminating.catch(() => {});
 			return;
 		}
 		if (!this.proc.killed) {
@@ -463,19 +462,21 @@ export class ChildProcess<In extends InMask = InMask> {
 		return this.#signalChild(gracefulMs);
 	}
 
-	/** SIGTERM the child (its group when it leads one), then SIGKILL if it outlives `gracefulMs`. */
+	/** SIGTERM the child or its owned group, then SIGKILL any survivors after the grace. */
 	async #signalChild(gracefulMs: number): Promise<void> {
+		const group = this.#terminateGroup && process.platform !== "win32";
 		const signal = (name: NodeJS.Signals) => {
 			try {
-				if (this.#terminateGroup && process.platform !== "win32") process.kill(-this.proc.pid, name);
+				if (group) process.kill(-this.proc.pid, name);
 				else this.proc.kill(name);
 			} catch {}
 		};
 		if (gracefulMs >= 0) {
 			signal("SIGTERM");
-			await Promise.race([this.proc.exited, Bun.sleep(gracefulMs)]);
+			if (group) await Bun.sleep(gracefulMs);
+			else await Promise.race([this.proc.exited, Bun.sleep(gracefulMs)]);
 		}
-		if (this.proc.exitCode === null && this.proc.signalCode === null) signal("SIGKILL");
+		if (group || (this.proc.exitCode === null && this.proc.signalCode === null)) signal("SIGKILL");
 	}
 
 	/**
@@ -556,10 +557,9 @@ export class ChildProcess<In extends InMask = InMask> {
 	async #throwIfAborted(): Promise<void> {
 		// A kill() issued before Bun reports the root's exit only records the
 		// reason as pending; output readers that do not wait for exit must still see it.
-		const exitReason = this.#exitReason ?? this.#exitReasonPending;
-		if (!exitReason?.aborted) return;
 		if (this.#terminating) await this.#terminating;
-		throw exitReason;
+		const exitReason = this.#exitReason ?? this.#exitReasonPending;
+		if (exitReason?.aborted) throw exitReason;
 	}
 
 	async text(): Promise<string> {
@@ -689,10 +689,9 @@ export class ChildProcess<In extends InMask = InMask> {
 			exitError = new NonZeroExitError(this.exitCode, this.#stderrTail);
 		}
 
-		// On abort/timeout, hold the result until the tree is actually gone: the
-		// native terminate() is graceful-first, and reporting before it finishes
-		// would leave timed-out descendants alive past the caller's budget.
-		if (exitError?.aborted && this.#terminating) await this.#terminating;
+		// A requested stop must finish before returning, even when the root
+		// exited cleanly first. Propagate cleanup errors as well as aborts.
+		if (this.#terminating) await this.#terminating;
 
 		const exitCode = this.exitCode ?? (exitError && !exitError.aborted ? exitError.exitCode : null);
 		const ok = exitCode === 0;

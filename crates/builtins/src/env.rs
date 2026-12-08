@@ -46,7 +46,7 @@ use crate::{
 		Host, ShellCommand, Utility, command_line_too_long, format_usage, line_bytes, os_bytes_lossy,
 		strip_errno,
 	},
-	locale::{self, gnu_quote},
+	locale::{self, gnu_quote_bytes},
 	quoting_style::quoting_style_by_name,
 };
 
@@ -585,7 +585,7 @@ impl Run<'_> {
 					},
 					_ => (EXIT_CANNOT_INVOKE, strip_errno(&error)),
 				};
-				let name = gnu_quote(self.utf8, &String::from_utf8_lossy(&program));
+				let name = gnu_quote_bytes(locale::locale_is_utf8(self.host), &program);
 				self.error(&format!("{name}: {text}"));
 				if code == EXIT_ENOENT && program.iter().any(|byte| C_ISSPACE_CHARS.contains(byte)) {
 					self.error("use -[v]S to pass options in shebang lines");
@@ -1458,6 +1458,35 @@ mod tests {
 		assert_eq!((code, err.as_str()), (127, "env: '-u': No such file or directory\n"));
 		let (code, out, _) = env(&["-i", "A=1", "echo", "-i", "-u"]).await;
 		assert_eq!((code, out.as_str()), (0, "-i -u\n"));
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn missing_commands_preserve_invalid_bytes_and_use_the_whole_locale() {
+		use std::{io::{Read, Seek}, os::unix::ffi::OsStringExt as _};
+		use crate::extras::{Fd, Invocation};
+
+		let utf8 = crate::locale::utf8_locale();
+		for (vars, quoted) in [
+			(vec![("LC_ALL", "C")], "'\\303\\251\\377'"),
+			(vec![("LC_ALL", utf8)], "‘é\\377’"),
+			(vec![("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")],
+				"'\\303\\251\\377'"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			let mut stderr = tempfile::tempfile().unwrap();
+			let argv = vec![OsString::from("env"), OsString::from_vec(b"\xc3\xa9\xff".to_vec())];
+			let mut invocation = Invocation::new(argv, dir.path().to_path_buf(), omp_vfs::Fs::native());
+			invocation.env = vars.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+			invocation.stdio = [Fd::Closed, Fd::Closed, Fd::File(stderr.try_clone().unwrap())];
+			let (runner, _) = crate::host::Refusing::new(1, 0, libc::ENOENT);
+			invocation.commands = Some(Box::new(runner));
+			let code = crate::extras::run(invocation).await;
+			stderr.rewind().unwrap();
+			let mut text = String::new();
+			stderr.read_to_string(&mut text).unwrap();
+			assert_eq!((code, text), (127, format!("env: {quoted}: No such file or directory\n")));
+		}
 	}
 
 	/// Runs `env` four times through [`Host::run_command`], alternating

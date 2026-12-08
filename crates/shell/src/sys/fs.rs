@@ -802,14 +802,17 @@ mod fifo {
 		path: &BStr,
 		flags: OpenFlags,
 		mode: u32,
-	) -> Option<Box<dyn FsPending<Box<dyn File>>>> {
+	) -> io::Result<Option<Box<dyn FsPending<Box<dyn File>>>>> {
 		let write = flags.contains(OpenFlags::WRITE);
 		if flags.contains(OpenFlags::READ) == write {
-			return None;
+			return Ok(None);
 		}
-		let host = host_path(path).ok()?;
-		if !fs::metadata(&host).ok()?.file_type().is_fifo() {
-			return None;
+		let host = host_path(path)?;
+		match fs::metadata(&host) {
+			Ok(metadata) if metadata.file_type().is_fifo() => {},
+			Ok(_) => return Ok(None),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+			Err(error) => return Err(error),
 		}
 		let slot = Arc::new(Mutex::new(Slot::default()));
 		let (opts, target, helper) = (options(flags, mode), host.to_path_buf(), Arc::clone(&slot));
@@ -832,7 +835,7 @@ mod fifo {
 		if let Err(e) = spawned {
 			slot.lock().result = Some(Err(e));
 		}
-		Some(Box::new(FifoOpen { slot, path: host.to_path_buf(), write }))
+		Ok(Some(Box::new(FifoOpen { slot, path: host.to_path_buf(), write })))
 	}
 
 	impl FsPending<Box<dyn File>> for FifoOpen {
@@ -1171,8 +1174,10 @@ impl Fs for StdFs {
 		// reader then inside a blocking open of the FIFO returns with no writer
 		// and reads end of file, while this writer waits for a reader for ever.
 		#[cfg(unix)]
-		if let Some(pending) = fifo::pending(path, flags, mode) {
-			return FsPoll::Pending(pending);
+		match fifo::pending(path, flags, mode) {
+			Ok(Some(pending)) => return FsPoll::Pending(pending),
+			Ok(None) => {},
+			Err(error) => return FsPoll::Ready(Err(error)),
 		}
 		#[cfg(unix)]
 		if flags.contains(OpenFlags::WRITE) && !flags.contains(OpenFlags::READ) {
@@ -1180,8 +1185,10 @@ impl Fs for StdFs {
 				// A FIFO made since the check above, with no reader yet (or no
 				// FIFO at all: `pending` tells).
 				Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
-					if let Some(pending) = fifo::pending(path, flags, mode) {
-						return FsPoll::Pending(pending);
+					match fifo::pending(path, flags, mode) {
+						Ok(Some(pending)) => return FsPoll::Pending(pending),
+						Ok(None) => {},
+						Err(error) => return FsPoll::Ready(Err(error)),
 					}
 				},
 				opened => return FsPoll::Ready(opened),
@@ -1536,6 +1543,22 @@ mod tests {
 		};
 
 		use super::*;
+
+		/// A metadata failure is an open error, not evidence of a non-FIFO.
+		#[test]
+		fn one_way_open_propagates_a_metadata_failure() {
+			use std::os::unix::fs::symlink;
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("loop");
+			symlink("loop", &path).unwrap();
+			let name = BString::from(path.as_os_str().as_encoded_bytes());
+			for flags in [OpenFlags::READ, OpenFlags::WRITE] {
+				let result = fifo::pending(name.as_bstr(), flags, 0);
+				assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::ELOOP));
+				let result = ready(StdFs::default().open(name.as_bstr(), flags, 0));
+				assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::ELOOP));
+			}
+		}
 
 		struct Unpark(thread::Thread);
 

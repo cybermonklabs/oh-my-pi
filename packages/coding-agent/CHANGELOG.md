@@ -22,12 +22,15 @@
 
 ### Fixed
 
+- Daemons resume inherited services recorded before process start marks were added, and retry stops after an earlier unpinned launch exits.
+- Browser cleanup reports termination failures instead of treating a still-running browser as stopped.
+- Bash tool: `env` preserves invalid filename bytes in failure diagnostics and uses C-locale quotes if any named category cannot load; `xargs -I` without a command prints each input line.
 - Bash tool: `timeout` and `nohup` keep C-locale diagnostic quoting when a non-CTYPE category cannot load, even if the command supplies a different `LOCPATH`.
 - Daemon clients reject malformed process start marks and non-finite launch ages before passing replies or events to callers.
 - Bash tool: includes upstream's fix for dropped final output on busy Linux/macOS hosts by draining output already queued when a command exits ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)). Readers still have a bounded shutdown when consumers stop taking output.
 - Bash tool: `xargs` and `find -exec ... {} +` no longer fail with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, or large exported variables for `find`); like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error
 - Daemons: a unit record the daemon could not persist (a full or read-only disk) is written again once the store takes writes, a unit's exit too, which was lost before; the failure is warned once, and polls retry it with a backoff of up to 5 s. The daemon's unit uptime (which decides whether a crash grows its restart backoff), persist backoff, and the client's wait for the daemon it starts are timed on the monotonic clock, so a step of the wall clock neither holds nor shortens them; unit process identity uses kernel start marks and never kills an unpinnable process by its bare pid
-- Services: the wait for a service to become ready is timed on the monotonic clock from its launch, so a step of the wall clock after launch or a replaced service's stop no longer lengthens it or cuts it short
+- Services: readiness uses the daemon's monotonic launch age when available, excluding replacement-stop time; legacy replies estimate that age from wall time capped by the monotonic request duration, so clock steps can change their remaining readiness budget.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

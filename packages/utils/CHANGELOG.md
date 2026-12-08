@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- Process-group cancellation escalates to SIGKILL even if the group leader exits before its descendants.
+- Process waits report an unusable retained Windows handle when descendant cleanup fails after the root exits.
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.8] - 2026-12-07

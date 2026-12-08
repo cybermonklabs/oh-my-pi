@@ -7,6 +7,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as natives from "@oh-my-pi/pi-natives";
 import { daemonClient } from "../../src/daemon/client";
 import { daemonDbPath } from "../../src/daemon/paths";
 import { GLOBAL_SCOPE, type UnitSnapshot } from "../../src/daemon/protocol";
@@ -258,14 +259,19 @@ describe("daemon unit table and client after a backward step of the wall clock",
 		const harness = await IsolatedDaemon.create();
 		const realSpawn = Bun.spawn;
 		let stepped: { undo(): void } | undefined;
-		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
+		const nonListeningChild = () => {
 			if (!stepped) {
 				setTimeout(() => {
 					stepped = stepTheWallClock(-60_000);
 				}, 200);
 			}
 			return realSpawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-		}) as unknown as typeof Bun.spawn);
+		};
+		const spawnSpy = spyOn(Bun, "spawn").mockImplementation(nonListeningChild as unknown as typeof Bun.spawn);
+		const breakawaySpy =
+			process.platform === "win32"
+				? spyOn(natives, "spawnBreakaway").mockImplementation(() => nonListeningChild().pid)
+				: undefined;
 		try {
 			const failed = daemonClient().then(
 				() => "connected",
@@ -275,6 +281,7 @@ describe("daemon unit table and client after a backward step of the wall clock",
 			expect(await Promise.race([failed, held])).toStartWith("The omp daemon did not answer at");
 		} finally {
 			spawnSpy.mockRestore();
+			breakawaySpy?.mockRestore();
 			stepped?.undo();
 			await harness.dispose();
 		}

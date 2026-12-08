@@ -608,6 +608,9 @@ impl CommandBuilder<'_> {
 				let arg_str = arg.to_string_lossy();
 				OsString::from(arg_str.replace(replace_str, &replacement))
 			}));
+			if matches!(self.options.action, ExecAction::Echo) {
+				argv.append(&mut self.extra_args);
+			}
 			// The whole line comes of one input argument: it is not split.
 			argv.len()
 		} else {
@@ -2125,6 +2128,12 @@ mod tests {
 	async fn replace_mode_skips_empty_input_without_r() {
 		let result = run_simple(&["-I", "{}", "echo", "{}"], "").await;
 		assert_eq!(result, (0, String::new(), String::new()));
+	}
+
+	#[tokio::test]
+	async fn replace_without_a_command_echoes_each_input_line() {
+		let result = run_simple(&["-I", "{}"], "hi there\nnext line\n").await;
+		assert_eq!(result, (0, "hi there\nnext line\n".to_owned(), String::new()));
 	}
 
 	#[tokio::test]

@@ -163,3 +163,33 @@ fn a_streams_run_ends_when_its_consumer_stops_reading() {
 	assert!(!result.timed_out);
 	assert!(result.output_incomplete, "aborting the parked byte reader must report missing output");
 }
+
+/// A dropped byte receiver is output loss even if the reader joins cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streams_run_reports_a_disconnected_output_sink() {
+	let (tx, rx) = flume::unbounded::<Bytes>();
+	drop(rx);
+	let result = execute_shell_streams(
+		ShellExecuteOptions { command: "echo lost".to_owned(), ..Default::default() },
+		StreamSinks { stdout: Some(tx), stderr: None },
+		CancelToken::default(),
+	)
+	.await
+	.expect("execute");
+	assert_eq!(result.exit_code, Some(0));
+	assert!(!result.cancelled && !result.timed_out);
+	assert!(result.output_incomplete);
+}
+
+/// A pipe reader's I/O failure is not a clean EOF in any capture mode.
+#[tokio::test]
+async fn output_reader_io_errors_report_loss() {
+	let directory = tempfile::tempdir().expect("directory");
+	let open = || fs::File::open(directory.path()).expect("open directory as unreadable pipe");
+	let (activity, _seen) = flume::unbounded();
+	assert!(read_output_bytes(open(), None, CancellationToken::new(), activity.clone()).await);
+	assert!(read_output(open(), None, CancellationToken::new(), activity.clone()).await);
+	let buffered =
+		read_output_buffered(open(), None, CancellationToken::new(), activity, 1024).await;
+	assert!(buffered.incomplete);
+}

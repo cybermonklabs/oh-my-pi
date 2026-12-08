@@ -23,6 +23,16 @@ use crate::{
 	vfs::VfsFs,
 };
 
+/// Match the installed UTF-8 locale convention used by the multibyte tests.
+#[cfg(target_os = "linux")]
+fn utf8_locale() -> &'static str {
+	if cfg!(target_os = "linux") {
+		"C.UTF-8"
+	} else {
+		"en_US.UTF-8"
+	}
+}
+
 /// The process environment without pi's switches, plus `extra`.
 fn env_with(extra: &[(&str, &str)]) -> Vec<(BString, BString)> {
 	std::env::vars_os()
@@ -860,7 +870,7 @@ async fn find_reports_a_command_it_cannot_start() {
 	let dir = cannot_run_dir();
 	let p = dir.path();
 	let abs = |name: &str| p.join(name).display().to_string();
-	for locale in ["C", "C.UTF-8"] {
+	for locale in ["C", utf8_locale()] {
 		let mut s = session_in(p, &[("LC_ALL", locale)]);
 		let mut check = async |command: String, program: &str, said: &str, times: usize, rc: i32| {
 			let ran = run(&mut s, &format!("{command}; echo rc=$?")).await;
@@ -1002,16 +1012,16 @@ async fn env_reports_a_command_it_cannot_run_as_coreutils() {
 		("C", "./ia", 126, "env: './ia': Permission denied\n"),
 		("C", "./s", 126, "env: './s': File name too long\n"),
 		(
-			"C.UTF-8",
+			utf8_locale(),
 			"no-such-command-here",
 			127,
 			"env: ‘no-such-command-here’: No such file or directory\n",
 		),
-		("C.UTF-8", "./nosuch", 127, "env: ‘./nosuch’: No such file or directory\n"),
-		("C.UTF-8", "./mi", 127, "env: ‘./mi’: No such file or directory\n"),
-		("C.UTF-8", "./noexec", 126, "env: ‘./noexec’: Permission denied\n"),
-		("C.UTF-8", "./ia", 126, "env: ‘./ia’: Permission denied\n"),
-		("C.UTF-8", "./s", 126, "env: ‘./s’: File name too long\n"),
+		(utf8_locale(), "./nosuch", 127, "env: ‘./nosuch’: No such file or directory\n"),
+		(utf8_locale(), "./mi", 127, "env: ‘./mi’: No such file or directory\n"),
+		(utf8_locale(), "./noexec", 126, "env: ‘./noexec’: Permission denied\n"),
+		(utf8_locale(), "./ia", 126, "env: ‘./ia’: Permission denied\n"),
+		(utf8_locale(), "./s", 126, "env: ‘./s’: File name too long\n"),
 	] {
 		assert_wrapper_as_coreutils(dir.path(), "env", program, locale, &[], (status, "", stderr))
 			.await;
@@ -1046,32 +1056,32 @@ async fn timeout_reports_a_command_it_cannot_run_as_coreutils() {
 		("C", "./s", 126, "timeout: failed to run command './s': File name too long\n"),
 		("C", "./d", 126, "timeout: failed to run command './d': Permission denied\n"),
 		(
-			"C.UTF-8",
+			utf8_locale(),
 			"no-such-command-here",
 			127,
 			"timeout: failed to run command ‘no-such-command-here’: No such file or directory\n",
 		),
 		(
-			"C.UTF-8",
+			utf8_locale(),
 			"./nosuch",
 			127,
 			"timeout: failed to run command ‘./nosuch’: No such file or directory\n",
 		),
 		(
-			"C.UTF-8",
+			utf8_locale(),
 			"./mi",
 			127,
 			"timeout: failed to run command ‘./mi’: No such file or directory\n",
 		),
 		(
-			"C.UTF-8",
+			utf8_locale(),
 			"./noexec",
 			126,
 			"timeout: failed to run command ‘./noexec’: Permission denied\n",
 		),
-		("C.UTF-8", "./ia", 126, "timeout: failed to run command ‘./ia’: Permission denied\n"),
-		("C.UTF-8", "./s", 126, "timeout: failed to run command ‘./s’: File name too long\n"),
-		("C.UTF-8", "./d", 126, "timeout: failed to run command ‘./d’: Permission denied\n"),
+		(utf8_locale(), "./ia", 126, "timeout: failed to run command ‘./ia’: Permission denied\n"),
+		(utf8_locale(), "./s", 126, "timeout: failed to run command ‘./s’: File name too long\n"),
+		(utf8_locale(), "./d", 126, "timeout: failed to run command ‘./d’: Permission denied\n"),
 	] {
 		let expected = (status, "", stderr);
 		assert_wrapper_as_coreutils(dir.path(), "timeout 5", program, locale, &[], expected).await;
@@ -1086,7 +1096,7 @@ async fn timeout_reports_a_command_it_cannot_run_as_coreutils() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nohup_reports_a_command_it_cannot_run_as_coreutils() {
 	let dir = cannot_run_dir();
-	for locale in ["C", "C.UTF-8"] {
+	for locale in ["C", utf8_locale()] {
 		for (program, status, stderr) in [
 			(
 				"no-such-command-here",
@@ -1147,33 +1157,33 @@ async fn wrappers_quote_a_name_they_cannot_run_as_coreutils() {
 			"timeout: failed to run command '\\303\\251': No such file or directory\n",
 			"nohup: failed to run command ''$'\\303\\251': No such file or directory\n",
 		]),
-		("C.UTF-8", "it's", [
+		(utf8_locale(), "it's", [
 			"env: ‘it's’: No such file or directory\n",
 			"timeout: failed to run command ‘it's’: No such file or directory\n",
 			"nohup: failed to run command \"it's\": No such file or directory\n",
 		]),
-		("C.UTF-8", "it's\"q", [
+		(utf8_locale(), "it's\"q", [
 			"env: ‘it's\"q’: No such file or directory\n",
 			"timeout: failed to run command ‘it's\"q’: No such file or directory\n",
 			"nohup: failed to run command 'it'\\''s\"q': No such file or directory\n",
 		]),
-		("C.UTF-8", "a b", [
+		(utf8_locale(), "a b", [
 			"env: ‘a b’: No such file or directory\nenv: use -[v]S to pass options in shebang lines\n",
 			"timeout: failed to run command ‘a b’: No such file or directory\n",
 			"nohup: failed to run command 'a b': No such file or directory\n",
 		]),
-		("C.UTF-8", "t\tab", [
+		(utf8_locale(), "t\tab", [
 			"env: ‘t\\tab’: No such file or directory\nenv: use -[v]S to pass options in shebang \
 			 lines\n",
 			"timeout: failed to run command ‘t\\tab’: No such file or directory\n",
 			"nohup: failed to run command 't'$'\\t''ab': No such file or directory\n",
 		]),
-		("C.UTF-8", "b\\s", [
+		(utf8_locale(), "b\\s", [
 			"env: ‘b\\\\s’: No such file or directory\n",
 			"timeout: failed to run command ‘b\\\\s’: No such file or directory\n",
 			"nohup: failed to run command 'b\\s': No such file or directory\n",
 		]),
-		("C.UTF-8", "é", [
+		(utf8_locale(), "é", [
 			"env: ‘é’: No such file or directory\n",
 			"timeout: failed to run command ‘é’: No such file or directory\n",
 			"nohup: failed to run command 'é': No such file or directory\n",
@@ -1189,7 +1199,7 @@ async fn wrappers_quote_a_name_they_cannot_run_as_coreutils() {
 
 /// A locale environment whose `LC_CTYPE` loads but another category does
 /// not (`xx_YY.UTF-8` exists nowhere): coreutils' `setlocale(LC_ALL, "")`
-/// fails as a whole and leaves C, so `timeout` and `nohup` quote as in C
+/// fails as a whole and leaves C, so env, timeout and nohup quote as in C
 /// (`'it\'s'`, octal escapes for `é`), as coreutils 9.4 does. `LC_ALL` is
 /// empty, so each category is read from its own variable, then `LANG`; the
 /// last case names the missing locale in `LANG`, for every category left
@@ -1200,29 +1210,34 @@ async fn timeout_and_nohup_quote_in_c_when_a_category_does_not_load() {
 	const MISSING: &str = "xx_YY.UTF-8";
 	let dir = tempfile::tempdir().unwrap();
 	let cases: [&[(&str, &str)]; 3] = [
-		&[("LC_CTYPE", "C.UTF-8"), ("LC_TIME", MISSING)],
-		&[("LC_CTYPE", "C.UTF-8"), ("LC_MESSAGES", MISSING)],
-		&[("LANG", MISSING), ("LC_CTYPE", "C.UTF-8")],
+		&[("LC_CTYPE", utf8_locale()), ("LC_TIME", MISSING)],
+		&[("LC_CTYPE", utf8_locale()), ("LC_MESSAGES", MISSING)],
+		&[("LANG", MISSING), ("LC_CTYPE", utf8_locale())],
 	];
 	for env in cases {
-		for (name, timeout_said, nohup_said) in [
+		for (name, env_said, timeout_said, nohup_said) in [
 			(
 				"it's",
+				"env: 'it\\'s': No such file or directory\n",
 				"timeout: failed to run command 'it\\'s': No such file or directory\n",
 				"nohup: failed to run command \"it's\": No such file or directory\n",
 			),
 			(
 				"é",
+				"env: '\\303\\251': No such file or directory\n",
 				"timeout: failed to run command '\\303\\251': No such file or directory\n",
 				"nohup: failed to run command ''$'\\303\\251': No such file or directory\n",
 			),
 			(
 				"plain",
+				"env: 'plain': No such file or directory\n",
 				"timeout: failed to run command 'plain': No such file or directory\n",
 				"nohup: failed to run command 'plain': No such file or directory\n",
 			),
 		] {
-			for (wrapper, said) in [("timeout 5", timeout_said), ("nohup", nohup_said)] {
+			for (wrapper, said) in
+				[("env", env_said), ("timeout 5", timeout_said), ("nohup", nohup_said)]
+			{
 				assert_wrapper_as_coreutils(dir.path(), wrapper, name, "", env, (127, "", said)).await;
 			}
 		}
@@ -1425,7 +1440,7 @@ async fn a_missing_interpreter_is_reported_as_at_base() {
 			said(&format!("{p}/findroot/a/../../mi")),
 		),
 	];
-	for locale in ["C", "C.UTF-8"] {
+	for locale in ["C", utf8_locale()] {
 		let mut s = session_in(dir.path(), &[("LC_ALL", locale)]);
 		for (command, status, stderr) in &cases {
 			let ran = run(&mut s, command).await;

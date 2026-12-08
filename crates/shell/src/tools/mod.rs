@@ -363,9 +363,7 @@ impl SpawnLog {
 		if spawns.is_empty() {
 			return;
 		}
-		let Ok(table) = proc::list() else {
-			return;
-		};
+		let (table, _) = proc::scan();
 		let me = std::process::id() as i32;
 		let scope = |id: i32| {
 			table

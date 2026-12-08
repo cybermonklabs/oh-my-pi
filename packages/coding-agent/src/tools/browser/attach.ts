@@ -922,9 +922,15 @@ export async function gracefulKillTreeOnce(pid: number, gracePeriodMs = 2000): P
 	const process = Process.fromPid(pid);
 	if (!process) return;
 	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500 }).catch(error => {
+		const message = error instanceof Error ? error.message : String(error);
+		if (
+			!message.includes("but one the walk could not read may not have been") ||
+			process.status() === ProcessStatus.Running
+		)
+			throw error;
 		logger.warn("Browser process tree stopped, but part of it could not be read", {
 			pid,
-			error: error instanceof Error ? error.message : String(error),
+			error: message,
 		});
 	});
 }

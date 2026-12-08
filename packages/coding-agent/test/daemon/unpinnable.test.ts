@@ -465,3 +465,24 @@ it("recovers its own pipe child's missing mark while an exit wait is pending wit
 		}
 	});
 }, 20_000);
+
+it("can stop a restarted unit after an earlier unpinned stop ended by the child's own exit", async () => {
+	await withMarklessUnit(false, async (table, _store, pid, _mark, _dbPath, failing) => {
+		failing.now = true;
+		const firstStop = await table.stop({ op: "stop", unit: REF, timeoutMs: 0 });
+		expect(firstStop.unit.state).toBe("stopping");
+		process.kill(pid, "SIGTERM");
+		await waitForExit(table);
+
+		const restarted = await table.restart({ op: "restart", unit: REF });
+		const nextPid = restarted.unit.pids[0];
+		if (nextPid === undefined) throw new Error("restarted unit has no pid");
+		expect(signalReaches(nextPid)).toBe(true);
+		const secondStop = await table.stop({ op: "stop", unit: REF, timeoutMs: 0 });
+		expect(secondStop.unit.state).toBe("stopping");
+		failing.now = false;
+		const stopped = await waitForExit(table);
+		expect(stopped.pids).toEqual([]);
+		expect(signalReaches(nextPid)).toBe(false);
+	});
+}, 20_000);

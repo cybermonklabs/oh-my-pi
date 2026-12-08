@@ -418,7 +418,6 @@ fn shell_test_lock() -> &'static TokioMutex<()> {
 
 /// Runs `command` under [`shell_test_lock`] and returns its result and
 /// output.
-#[cfg(unix)]
 async fn run_command_capture(
 	command: &str,
 	cwd: Option<&std::path::Path>,

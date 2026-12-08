@@ -1872,9 +1872,7 @@ impl UnixProc {
 		if matches!(self.scope, Scope::Process { .. }) {
 			return Vec::new();
 		}
-		let Ok(table) = proc::list() else {
-			return Vec::new();
-		};
+		let (table, _) = proc::scan();
 		let mut roots: Vec<ProcInfo> = table
 			.iter()
 			.filter(|p| p.pid == self.pid)

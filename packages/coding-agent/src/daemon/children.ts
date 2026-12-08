@@ -110,6 +110,7 @@ class RawManagedChild implements ManagedChild {
 	readonly #stderr = new OutputChannel();
 	#done = false;
 	#running = true;
+	#reaped = false;
 	#inputClosed = false;
 
 	constructor(state: ManagedChildState) {
@@ -138,6 +139,7 @@ class RawManagedChild implements ManagedChild {
 			let exit: ChildExit;
 			try {
 				const result = await reapChild(pid);
+				this.#reaped = true;
 				this.#running = false;
 				exit = { exitCode: result.exitCode ?? undefined, signal: result.signal ?? undefined };
 			} catch (error) {
@@ -208,7 +210,7 @@ class RawManagedChild implements ManagedChild {
 	}
 
 	kill(signal: NodeJS.Signals = "SIGTERM"): void {
-		if (this.#done) return;
+		if (this.#done || this.#reaped) return;
 		try {
 			if (process.platform === "win32") Process.fromPid(this.pid)?.killTree();
 			else process.kill(-this.pid, signal);

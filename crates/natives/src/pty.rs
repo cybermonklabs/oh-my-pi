@@ -13,7 +13,7 @@ mod unix;
 use std::{
 	collections::HashMap,
 	fs::File,
-	io::{Read, Write},
+	io::{self, Read, Write},
 	path::Path,
 	sync::{
 		Arc,
@@ -1340,7 +1340,12 @@ fn drive_pty(
 				Err(error) => last = Some(error),
 			}
 		}
-		unreached = last;
+		unreached = last.map(|error| {
+			io::Error::new(
+				error.kind(),
+				format!("the PTY command could not be pinned to walk its process tree: {error}"),
+			)
+		});
 		None
 	});
 	if let Some(process) = &pinned_child {

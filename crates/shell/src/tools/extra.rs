@@ -9,9 +9,11 @@
 //! an extra) runs through `command`, so shell functions never run, as in
 //! pi's earlier shell; any other name is searched on the
 //! command's own `PATH` (with environment changes applied; the C library's
-//! default path without one) and runs by absolute path through `exec -a`, so
-//! the program sees the name it was asked for. A command line
-//! ([`ShellCommand::line`]: `awk`'s `system()` and pipes) is not looked up:
+//! default path without one) and runs by absolute path through `builtin
+//! exec -a`, so the program sees the name it was asked for and no function
+//! named `exec` runs instead. `command PROG` and `exec PROG` run PROG the
+//! same way: those builtins run nothing before they `exec` it. A command line
+//! ([`ShellCommand::line`]: awk's `system()` and pipes) is not looked up:
 //! its source runs verbatim in the subshell, with no positional parameters,
 //! so pi's builtins and `scheme://` paths work in it and a missing command is
 //! the shell's own diagnostic and status 127. Environment changes (`env -i`,
@@ -37,10 +39,27 @@
 //! reaches that command's tree alone, as one to its process group would;
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
 //!
-//! A program's refused `exec` is handed back only when its command asks for
-//! it. `xargs` and `find -exec +` retry a line refused as too long; wrappers
-//! forward that refusal only before doing work a retry would repeat.
-//! Callout children run without inherited functions, aliases or trace traps.
+//! An external refused at `exec` because its line is too long (`E2BIG`, or
+//! `ENAMETOOLONG` past `_POSIX_ARG_MAX` with paths that fit) normally keeps the
+//! shell's diagnostic and status 126. On Unix, a generated program `exec`
+//! instead returns the error without printing when
+//! [`ShellCommand::too_long_as_error`] asks for it, so xargs and find can split
+//! the line. The wrappers `env`, `ifne`, `nohup` and `timeout` forward that
+//! refusal only before doing work a retry would repeat (`env --env0-from`
+//! keeps it after reading its file). Another builtin's own `exec`, as in
+//! `xargs eval '…; exec prog'`, keeps the shell's handling: retrying could
+//! repeat earlier work.
+//!
+//! [`ShellCommand::refusal_as_error`] also returns other refusals of the
+//! generated program `exec` (`EACCES`, a missing `#!` interpreter, a path's
+//! `ENAMETOOLONG`), for env's own diagnostics. `ENOEXEC` still runs the file as
+//! a script, as `execvp` does. Without that request, xargs and find leave those
+//! refusals to the shell.
+//!
+//! The subshell has none of the caller's functions, aliases, DEBUG, ERR or
+//! RETURN traps, starts with xtrace off and every builtin enabled
+//! ([`Script::as_program`]). Shell state its own command defines remains its
+//! own.
 
 use std::{
 	ffi::{OsStr, OsString},
@@ -107,12 +126,20 @@ struct Run {
 
 /// What a requested command is, decided by the lookup before it is sent.
 pub(super) enum Program {
+	/// A builtin, run through `command`.
 	Builtin,
-	Path { path: PathBuf, skip: usize },
+	/// The program at `path`, replacing the first `skip` words, which only
+	/// wrap its exec ([`Lookup::program`]); a refused line can be retried.
+	Path {
+		path: PathBuf,
+		skip: usize,
+	},
 	Line,
 }
 
 impl Program {
+	/// Whether a refused line can reach the caller: a generated program exec,
+	/// or a wrapper that has done nothing a retry would repeat.
 	pub(super) fn hands_up_too_long(&self, name: &[u8]) -> bool {
 		match self {
 			Self::Path { .. } => true,
@@ -128,6 +155,7 @@ struct Running {
 	cancel:    CancellationToken,
 	requests:  flume::Receiver<Request>,
 	env_names: Vec<BString>,
+	/// A wrapper's handed-up refusal errno; zero until one is reported.
 	too_long:  Option<Arc<AtomicI32>>,
 }
 
@@ -281,7 +309,10 @@ impl Extra {
 	}
 
 	/// `run` ended with `status`; `false` when it is not one of this call's
-	/// commands.
+	/// commands. A refused long line reaches the utility as its errno, so it
+	/// can retry. Other refusals keep their kind and text but no errno: a
+	/// utility that cannot see the resolved program must not mistake a path's
+	/// `ENAMETOOLONG` for a line too long.
 	pub(super) fn on_done(
 		&mut self,
 		run: RunId,
@@ -448,6 +479,10 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		},
 		Program::Builtin => source.extend_from_slice(b"\\command -- \"$@\""),
 		Program::Path { path, skip } => {
+			// Run by the path lookup found (including a relative name joined
+			// to its cwd): diagnostics and a script's $0 keep that path. The
+			// presented argv[0] still uses the caller's name. Quoted `builtin`
+			// prevents either a function or an alias named exec from running.
 			args.drain(..*skip);
 			let argv0 = command
 				.presented_argv0()
@@ -605,6 +640,7 @@ pub(super) struct Lookup {
 }
 
 impl Lookup {
+	/// Lookup using this tool call's PATH and working directory.
 	pub(super) fn for_call(call: &ToolCall, config: &ToolConfig) -> Self {
 		Self {
 			path:   call
@@ -618,6 +654,11 @@ impl Lookup {
 
 	/// How `command` runs; `NotFound` when nothing has its name,
 	/// `PermissionDenied` when only files that cannot be executed have it.
+	///
+	/// `command PROG` and `exec PROG` (optionally behind `builtin` or with
+	/// `--`) resolve as PROG alone: nothing before its exec would be repeated
+	/// on a retry. Options, builtins, missing programs and presented argv[0]
+	/// keep the original builtin and its own errors instead.
 	fn program(&self, command: &ShellCommand) -> io::Result<Program> {
 		if command.source().is_some() {
 			return Ok(Program::Line);
@@ -643,6 +684,7 @@ impl Lookup {
 		self.lookup_args(command, args)
 	}
 
+	/// Resolve `args` with the command's environment changes applied to PATH.
 	fn lookup_args(&self, command: &ShellCommand, args: &[OsString]) -> io::Result<Program> {
 		let name = args
 			.first()

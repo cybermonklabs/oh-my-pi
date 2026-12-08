@@ -43,14 +43,22 @@ def fionread(fd):
     return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
 
 
-def free_reader(path):
-    """A writer of the probe's own, so a reader waiting in open(2) for one returns."""
-    fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
-    os.close(fd)
+def free_reader(path, opened):
+    """Keep a rescue writer until the real reader returns from open(2), not just the keeper."""
+    keeper = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            opened.wait()
+        finally:
+            os.close(fd)
+    finally:
+        os.close(keeper)
 
 
-def read_all(path, got, done):
+def read_all(path, got, done, opened):
     fd = os.open(path, os.O_RDONLY)
+    opened.set()
     data = b""
     while True:
         chunk = os.read(fd, 64)
@@ -63,7 +71,7 @@ def read_all(path, got, done):
 
 
 def try_old(path, writer_kind, order, control):
-    got, done = {}, threading.Event()
+    got, done, opened = {}, threading.Event(), threading.Event()
 
     def writer():
         if writer_kind == "spin":
@@ -91,10 +99,10 @@ def try_old(path, writer_kind, order, control):
         keeper = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         writer()
         os.close(keeper)
-        r = threading.Thread(target=read_all, args=(path, got, done))
+        r = threading.Thread(target=read_all, args=(path, got, done, opened))
         r.start()
     else:
-        r = threading.Thread(target=read_all, args=(path, got, done))
+        r = threading.Thread(target=read_all, args=(path, got, done, opened))
         w = threading.Thread(target=writer)
         first, second = (w, r) if order == "writer-first" else (r, w)
         first.start()
@@ -102,18 +110,18 @@ def try_old(path, writer_kind, order, control):
         w.join()
     stranded = not done.wait(STRAND_AFTER)
     if stranded:
-        free_reader(path)
+        free_reader(path, opened)
         done.wait()
     r.join()
     return stranded, got.get("data")
 
 
 def try_new(path):
-    got, done = {}, threading.Event()
+    got, done, opened = {}, threading.Event(), threading.Event()
     keeper = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     wfd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
     os.write(wfd, b"x")
-    r = threading.Thread(target=read_all, args=(path, got, done))
+    r = threading.Thread(target=read_all, args=(path, got, done, opened))
     r.start()
     # The writer stays open until the reader has taken the byte, so the reader's open finds a writer.
     start = time.monotonic()
@@ -125,7 +133,7 @@ def try_new(path):
         time.sleep(0)
     os.close(wfd)
     if stranded:
-        free_reader(path)
+        free_reader(path, opened)
     done.wait()
     r.join()
     os.close(keeper)
