@@ -604,8 +604,10 @@ export interface SessionStorage {
 	 * U+FEFF kept and no title laid over it, the bytes the id rows are read
 	 * from. With them, from the same read, the title {@link readTextSlices}
 	 * lays over that head as the session's title slot, `undefined` when it lays
-	 * none. Optional: a storage that lays no title over its stored bytes omits
-	 * it, and its {@link readTextSlices} with `keepBom` reads them as stored.
+	 * none. File storage implements this separately from its display read, so
+	 * legacy three-argument display overrides cannot change physical-header
+	 * validation. Other storage without title metadata can omit it when its
+	 * {@link readTextSlices} with `keepBom` reads the head as stored.
 	 */
 	readStoredSlices?(
 		path: string,
@@ -2047,7 +2049,24 @@ export class FileSessionStorage implements SessionStorage {
 		suffixBytes: number,
 		keepBom = false,
 	): Promise<[string, string]> {
-		const headDecoder = keepBom ? utf8DecoderKeepingBom : utf8Decoder;
+		return this.#readTextSlices(path, prefixBytes, suffixBytes, keepBom ? utf8DecoderKeepingBom : utf8Decoder);
+	}
+
+	async readStoredSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+		const [head, tail] = await this.#readTextSlices(path, prefixBytes, suffixBytes, utf8DecoderKeepingBom);
+		return [head, tail, undefined];
+	}
+
+	async #readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		headDecoder: TextDecoder,
+	): Promise<[string, string]> {
 		// A gzip member cannot be read end-first, so an archived transcript is
 		// inflated whole and then windowed. Only the listing of an archive hits
 		// this; the live tree keeps the two bounded reads.

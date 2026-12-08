@@ -19,7 +19,7 @@ import {
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { stripBom } from "../edit/normalize";
 import { Semaphore } from "../task/parallel";
-import { type SessionStorageChunk, titledBytes } from "./indexed-session-storage";
+import { type SessionStorageChunk, type SessionStorageReadTitle, titledBytes } from "./indexed-session-storage";
 import { isArchivedSessionPath } from "./session-archive";
 import {
 	BlobStore,
@@ -316,17 +316,44 @@ function sessionHeaderIdFromPrefix(prefix: Uint8Array, final: boolean): string |
 }
 
 /**
- * The header a load of `filePath` adopts ({@link loadSessionFile}, {@link probeSessionFile}), judged from `head`,
- * the first `headBytes` bytes of its stored transcript as {@link readStoredSlices} reads them (no title laid over
- * them, a leading byte-order mark kept), by the parse that load runs on those bytes: the stream parse for a
- * transcript of `size` bytes that {@link shouldStreamEntries} streams, else the whole-text parse
- * ({@link parseSessionContent}) of the text the storage's whole read gives, which on file storage has no leading
- * byte-order mark. A load adopts the first record its parse reads when that is a session header, so this is
- * `undefined` when that record is something else or there is none. A head is the transcript's end only when the
- * transcript is no longer than it. A first record that runs past `head` in a longer transcript is read again from
- * a stored head of up to {@link SESSION_HEADER_READ_LIMIT} bytes, as {@link readSessionHeaderId} reads one; one that
- * runs past that head as well is read by the probe `SessionManager.open` runs ({@link probeSessionFile}), which
- * loads a transcript it does not stream whole and streams one it streams up to its first record.
+ * Slices for the load's header adoption, not strict physical-header validation. Non-file storage keeps its stored
+ * view and separate title. File storage goes through the original three-argument display read: if a BOM remains,
+ * restoring the one its decoder removed gives the physical head. Otherwise zero and one original BOM are
+ * adoption-equivalent for an ordinary first record. A streamed blank first line uses physical bytes instead,
+ * because the display prefix cannot distinguish a BOM before that line from no BOM.
+ */
+export async function readAdoptionSlices(
+	storage: SessionStorage,
+	filePath: string,
+	prefixBytes: number,
+	suffixBytes: number,
+	size: number,
+): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+	if (!(storage instanceof FileSessionStorage)) return readStoredSlices(storage, filePath, prefixBytes, suffixBytes);
+	const [head, tail] = await storage.readTextSlices(filePath, prefixBytes, suffixBytes);
+	if (head.startsWith("\uFEFF")) return [`\uFEFF${head}`, tail, undefined];
+	if (shouldStreamEntries(storage, filePath, size)) {
+		const newline = head.indexOf("\n");
+		if (newline !== -1 && !head.slice(0, newline).trim()) {
+			return readStoredSlices(storage, filePath, prefixBytes, suffixBytes);
+		}
+	}
+	return [head, tail, undefined];
+}
+
+/**
+ * The header a load of `filePath` adopts ({@link loadSessionFile}, {@link probeSessionFile}), judged from the first
+ * `headBytes` bytes supplied as `head`. Listings use {@link readAdoptionSlices}: on file storage its head is
+ * adoption-equivalent, not necessarily the physical stored text. A physical head from {@link readStoredSlices},
+ * with no title laid over it and a leading byte-order mark kept, is also accepted.
+ * The load uses the stream parse for a transcript of `size` bytes that {@link shouldStreamEntries} streams,
+ * otherwise the whole-text parse ({@link parseSessionContent}). A load adopts its first parsed record when that
+ * is a session header; otherwise this is `undefined`. The whole-text file parse removes one leading BOM, which
+ * an adoption-equivalent head may already omit.
+ * A head is the transcript's end only when the transcript is no longer than it. A first record that runs past
+ * `head` in a longer transcript is read again through {@link readAdoptionSlices}, up to
+ * {@link SESSION_HEADER_READ_LIMIT} bytes. If that window is also incomplete, the probe `SessionManager.open`
+ * runs ({@link probeSessionFile}) reads the whole transcript for a whole-text load, or streams to its first record.
  */
 export async function adoptedSessionHeader(
 	filePath: string,
@@ -338,7 +365,7 @@ export async function adoptedSessionHeader(
 	const streamed = shouldStreamEntries(storage, filePath, size);
 	let first = firstLoadedRecord(head, streamed, storage, size <= headBytes);
 	if (first === HEADER_INCOMPLETE && size > headBytes) {
-		const [window] = await readStoredSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0);
+		const [window] = await readAdoptionSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0, size);
 		first = firstLoadedRecord(window, streamed, storage, size <= SESSION_HEADER_READ_LIMIT);
 		if (first === HEADER_INCOMPLETE && size > SESSION_HEADER_READ_LIMIT) {
 			return (await probeSessionFile(filePath, storage)).header;
@@ -348,14 +375,15 @@ export async function adoptedSessionHeader(
 }
 
 /**
- * The first record the load's parse reads from `head` ({@link adoptedSessionHeader}): the stream parse
- * ({@link TranscriptRecordParser}, as {@link visitEntriesFromChunksSync} runs it), which peels a title line its
- * decoder reads with a leading byte-order mark dropped, or the whole-text parse. The whole-text parse reads the
- * text of `storage`'s whole read ({@link readStoredText}): on file storage Bun's file `text()`, which drops a
- * byte-order mark that starts the file, while `head` keeps it. `final` says `head` is the whole transcript. Only
- * then does the stream parse finish its trailing record: finishing one that continues past a prefix reads a cut
- * multi-line header as malformed and the lines after its cut as records of their own, such as a scalar the parse
- * would never read from the whole transcript. {@link HEADER_INCOMPLETE} asks the caller to read more.
+ * The first record the load's parse reads from the adoption-equivalent or physical `head`
+ * ({@link adoptedSessionHeader}). The stream parse ({@link TranscriptRecordParser}, as
+ * {@link visitEntriesFromChunksSync} runs it) peels a title line its decoder reads with a leading BOM dropped.
+ * The whole-text parse matches `storage`'s whole read ({@link readStoredText}): on file storage it removes one
+ * leading BOM if `head` still has it; an adoption-equivalent head may already omit it. This does not recover
+ * physical bytes for strict lookup. `final` says `head` reaches the transcript's end. Only then does the stream
+ * parse finish its trailing record: finishing one that continues past a prefix reads a cut multi-line header as
+ * malformed and the lines after its cut as records of their own, such as a scalar the whole transcript would
+ * never produce. {@link HEADER_INCOMPLETE} asks the caller to read more.
  */
 function firstLoadedRecord(
 	head: string,

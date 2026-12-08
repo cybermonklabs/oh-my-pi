@@ -37,6 +37,7 @@ There are two different listing pipelines:
    - On file storage, an indexed title selects a header check: one 4 KiB prefix for an ordinary indexed row. A file whose current load adopts no header is not listed, and the current adopted title controls its name.
    - Files without an indexed title, and indexed files whose adopted header has no title, use the same prefix/tail scan and assistant-detection fallback as full listings, skip untitled empty stubs, and backfill discovered titles into the index.
    - Understands current fixed-width title-slot files and legacy header-first files.
+   - File adoption keeps the original three-argument `readTextSlices` contract, so older subclasses need no BOM-argument forwarding. Strict lookup uses physical `readStoredSlices` windows separately; a streamed blank first line also needs a physical window because display decoding can hide its leading BOM.
    - Returns lightweight `RecentSessionInfo` (`path`, `name`, `timeAgo`).
 
 2. `SessionManager.list(...)` / `SessionManager.listAll()` (resume pickers and ID matching)
@@ -60,7 +61,7 @@ For recent summaries (`RecentSessionInfo`):
 
 For `SessionInfo` list entries:
 
-- `title` is the fixed title-slot value when present, otherwise `header.title`, otherwise the last compaction `shortSummary` seen in the prefix
+- `title` is the title the load adopts: the title slot's when present, otherwise the header's. An empty or whitespace-only title clears it, and a non-string header title is absent; compaction `shortSummary` never supplies a fallback.
 - `firstMessage` is first user message text discoverable from the prefix or `"(no messages)"`
 - the picker also shows modified time, file size, a `current` marker on the live session, lifecycle status (except `unknown`), fork marker, and cwd in all-projects scope
 

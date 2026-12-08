@@ -21,7 +21,7 @@ import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { findArchivedSessionFiles } from "./session-archive";
 import type { SessionHeader } from "./session-entries";
 import { WHOLE_SESSION_ID_RE } from "./session-id-format";
-import { adoptedSessionHeader, visitEntriesFromFile } from "./session-loader";
+import { adoptedSessionHeader, readAdoptionSlices, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import {
 	defaultSessionStorage,
@@ -401,8 +401,8 @@ interface SessionListHeader {
 	timestamp?: string;
 }
 
-function normalizeTitleOverride(title: string | undefined): string | null | undefined {
-	if (title === undefined) return undefined;
+function normalizeTitleOverride(title: unknown): string | null | undefined {
+	if (typeof title !== "string") return undefined;
 	return title.trim() ? title : null;
 }
 
@@ -455,38 +455,37 @@ async function storedListHeader(
 }
 
 /**
- * The stored head a listing judges a file's identity from, with the title the storage lays over it for display, if
- * any (see {@link readListSlices}).
+ * The adoption head a listing judges a file's identity from, with the title the storage lays over it for display,
+ * if any (see {@link readListSlices}). Strict lookup reads physical bytes separately.
  */
-interface StoredListHead {
+interface AdoptionListHead {
 	head: string;
 	title?: SessionTitleUpdate;
 }
 
 /**
  * A listing's read of `file`: its first {@link SESSION_LIST_PREFIX_BYTES} and
- * last `suffixBytes` for display, and the stored head {@link listedHeader}
- * judges its identity from, whether or not the storage lays a title over it.
- * One read gives the stored head, its leading U+FEFF kept
- * ({@link readStoredSlices}), the suffix and any separate title. The display
- * head uses the existing title overlay. File storage's display decoder drops
- * a leading U+FEFF, so that display head uses the bytes already read. Other
- * backends may decode it differently and read the display head again; the
- * stored head still supplies the identity {@link listedHeader} judges.
+ * last `suffixBytes` for display, and the adoption head {@link listedHeader}
+ * judges its identity from. File storage uses its original three-argument
+ * display read, restoring a removed BOM only when another remains; this
+ * preserves legacy overrides and does not claim to recover physical bytes
+ * for strict lookup. Other backends keep their stored head and separate
+ * title, and may read the display head again when their BOM decoding differs.
  */
 async function readListSlices(
 	storage: SessionStorage,
 	file: string,
 	suffixBytes: number,
-): Promise<[content: string, suffix: string, stored: StoredListHead]> {
-	const [head, suffix, title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
-	const stored = { head, title };
+	size: number,
+): Promise<[content: string, suffix: string, adoption: AdoptionListHead]> {
+	const [head, suffix, title] = await readAdoptionSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes, size);
+	const adoption = { head, title };
 	if (head.startsWith("\uFEFF")) {
-		if (storage instanceof FileSessionStorage) return [head.slice(1), suffix, stored];
+		if (storage instanceof FileSessionStorage) return [head.slice(1), suffix, adoption];
 		const [content, shownSuffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
-		return [content, shownSuffix, stored];
+		return [content, shownSuffix, adoption];
 	}
-	return [title ? overlayTitleSlotPrefix(head, SESSION_LIST_PREFIX_BYTES, title) : head, suffix, stored];
+	return [title ? overlayTitleSlotPrefix(head, SESSION_LIST_PREFIX_BYTES, title) : head, suffix, adoption];
 }
 
 /**
@@ -500,19 +499,18 @@ async function readListSlices(
 async function listedHeader(
 	file: string,
 	storage: SessionStorage,
-	stored: StoredListHead,
+	adoption: AdoptionListHead,
 	size: number,
 ): Promise<SessionListHeader | undefined> {
-	const adopted = await adoptedSessionHeader(file, storage, size, stored.head, SESSION_LIST_PREFIX_BYTES);
-	const title = stored.title ? slottedTitle(stored.title).title : adopted?.title;
+	const adopted = await adoptedSessionHeader(file, storage, size, adoption.head, SESSION_LIST_PREFIX_BYTES);
+	const title = adoption.title ? slottedTitle(adoption.title).title : adopted?.title;
 	return sessionListHeaderFromRecord(adopted, normalizeTitleOverride(title) ?? null);
 }
 
 /**
  * The header {@link listedHeader} names `file` under, from one read of its first {@link SESSION_LIST_PREFIX_BYTES}
- * stored bytes: no display head, tail or line scan. Only a first record that does not end within them is read
- * further, as {@link adoptedSessionHeader} reads it. `undefined` when the load adopts no header or the file cannot
- * be read.
+ * bytes for adoption: no tail or line scan. Only a first record that does not end within them, or an ambiguous
+ * streamed blank first line, is read further. `undefined` when the load adopts no header or the file cannot be read.
  */
 async function adoptedListHeader(
 	file: string,
@@ -521,7 +519,7 @@ async function adoptedListHeader(
 ): Promise<SessionListHeader | undefined> {
 	try {
 		return await retryRacedRead(async () => {
-			const [head, , title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, 0);
+			const [head, , title] = await readAdoptionSlices(storage, file, SESSION_LIST_PREFIX_BYTES, 0, size);
 			return listedHeader(file, storage, { head, title }, size);
 		});
 	} catch {
@@ -588,7 +586,7 @@ async function scanSessionFile(
  * stored-header rule ({@link storedListHeader}) instead of the listing's
  * lenient read, and caches nothing. Any other pass reads the display bytes
  * for prompt and status, cached by stat. Its row names the file by the header
- * and title its load adopts ({@link listedHeader}), judged from the stored
+ * and title its load adopts ({@link listedHeader}), judged from the adoption
  * head ({@link readListSlices}).
  */
 async function scanSessionFileOnce(
@@ -618,11 +616,11 @@ async function scanSessionFileOnce(
 		let content: string;
 		let suffix: string;
 		let title: SessionTitleUpdate | undefined;
-		let stored: StoredListHead | undefined;
+		let adoption: AdoptionListHead | undefined;
 		if (options.fresh) {
 			[content, suffix, title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
 		} else {
-			[content, suffix, stored] = await readListSlices(storage, file, suffixBytes);
+			[content, suffix, adoption] = await readListSlices(storage, file, suffixBytes, stat.size);
 		}
 		const { size, mtime } = stat;
 		const entries = parseJsonlLenient<Record<string, unknown>>(content);
@@ -631,7 +629,7 @@ async function scanSessionFileOnce(
 		applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
 		const header = options.fresh
 			? await storedListHeader(file, storage, content, title, size)
-			: stored && (await listedHeader(file, storage, stored, size));
+			: adoption && (await listedHeader(file, storage, adoption, size));
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
 			// until its stat identity changes.
