@@ -310,6 +310,13 @@ fn register(wakers: &mut Vec<Waker>, cx: &Context<'_>) {
 /// stdio) refuses a write with `WouldBlock` when full; that waits until it
 /// is writable and writes again, rather than ending the chunk.
 fn write_all_waiting(file: &mut fs::File, mark: &Mark) -> io::Result<()> {
+	#[cfg(all(test, target_os = "linux"))]
+	{
+		let mut held = WRITERS_HELD.lock();
+		while *held {
+			WRITERS_RESUME.wait(&mut held);
+		}
+	}
 	let mut bytes = mark.bytes();
 	while !bytes.is_empty() {
 		match file.write(bytes) {
@@ -387,6 +394,34 @@ const FORCE_BLOCKING_WRITER_ENV: &str = "PI_SHELL_TEST_FORCE_BLOCKING_WRITER";
 #[cfg(all(test, target_os = "linux"))]
 static FORCE_BLOCKING_WRITER: std::sync::LazyLock<bool> =
 	std::sync::LazyLock::new(|| std::env::var_os(FORCE_BLOCKING_WRITER_ENV).is_some());
+
+/// Test only: pause writer threads before their kernel writes. The hold
+/// belongs to one isolated blocking-writer test process and ends on drop.
+#[cfg(all(test, target_os = "linux"))]
+#[must_use]
+pub(crate) struct HeldWriters;
+
+#[cfg(all(test, target_os = "linux"))]
+static WRITERS_HELD: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
+#[cfg(all(test, target_os = "linux"))]
+static WRITERS_RESUME: parking_lot::Condvar = parking_lot::Condvar::new();
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_writers() -> HeldWriters {
+	assert!(*FORCE_BLOCKING_WRITER, "hold writers only in an isolated blocking-writer process");
+	let mut held = WRITERS_HELD.lock();
+	assert!(!*held, "writer threads are already held");
+	*held = true;
+	HeldWriters
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for HeldWriters {
+	fn drop(&mut self) {
+		*WRITERS_HELD.lock() = false;
+		WRITERS_RESUME.notify_all();
+	}
+}
 
 /// Runs `body` in a child process of this test binary where every
 /// `StdFile` takes the [`BlockingWriter`] route. `test` is the test's full

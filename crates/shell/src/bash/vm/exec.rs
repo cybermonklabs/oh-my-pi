@@ -862,6 +862,19 @@ fn unpark(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 /// diagnostic stream are dropped, as bash does.
 pub fn flush_out(k: &Kernel, vp: &mut Vproc) -> Option<i32> {
 	use super::zle::tty;
+	// Job notices already handed to the terminal precede the shell's next
+	// output, as zsh's blocking writes order them.
+	if super::jobctl::shout_waits(k, vp) {
+		return Some(tty::FD);
+	}
+	flush_queued(k, vp)
+}
+
+/// Write queued diagnostics without the job-notice gate. A failed compound
+/// redirection uses this before restoring fd 2; a notice must not defer a
+/// write that the redirected descriptor can accept now.
+fn flush_queued(k: &Kernel, vp: &mut Vproc) -> Option<i32> {
+	use super::zle::tty;
 	// The editor's display bytes still pending were queued before anything
 	// in `vp.out` (later ones wait in it, as `tty::FD` entries): the
 	// terminal gets them first, as zsh's blocking writes order them.
@@ -919,6 +932,23 @@ pub fn flush_out(k: &Kernel, vp: &mut Vproc) -> Option<i32> {
 		}
 	}
 	None
+}
+
+/// Whether [`flush_out`] would wait now, without writing anything: the
+/// shell's job notices still going out to its terminal, the editor's
+/// display bytes not out (queued, or taken by the terminal's writer thread
+/// and not settled), or diagnostics queued in `vp.out`. A writer that goes
+/// around the staged output (the fast path's `write_now` in
+/// [`super::command`]) writes only when this is false: written at once on
+/// another writer thread, its bytes could reach the terminal first.
+pub fn output_waits(k: &Kernel, vp: &Vproc) -> bool {
+	super::jobctl::shout_pending(k, vp)
+		|| vp
+			.zle
+			.as_deref()
+			.and_then(|z| z.tty.as_ref())
+			.is_some_and(super::zle::tty::Tty::pending)
+		|| !vp.out.is_empty()
 }
 
 /// Grammar switches from the current options (also `zpty`'s parse of its
@@ -3123,7 +3153,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			Err(redir::Halt::Failed) => {
 				// The message goes to stderr as the redirections so far left
 				// it; what would block is written after the restore.
-				let _ = flush_out(k, vp);
+				let _ = flush_queued(k, vp);
 				clear_scratch(&mut k.root, cx.store, vp);
 				vp.status = 1;
 				Flow::Jump(op.b)
