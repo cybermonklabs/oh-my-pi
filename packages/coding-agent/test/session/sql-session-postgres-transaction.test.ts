@@ -121,6 +121,7 @@ const SELECT_SIZES = /^SELECT sha256, byte_len FROM "public"\.omp_session_files_
 const LOCK_BLOBS_SHARED = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR SHARE$/;
 const LOCK_BLOBS_EXCLUSIVE = /^SELECT sha256 FROM "public"\.omp_session_files_blobs WHERE .* FOR UPDATE$/;
 const INSERT_REF = /^INSERT INTO "public"\.omp_session_files_refs /;
+const REFERENCED = /^SELECT (?:DISTINCT )?sha256 FROM "public"\.omp_session_files_refs WHERE sha256 IN /;
 const CLAIM_BOUND = /^SET LOCAL lock_timeout = \d+$/;
 const CLAIM_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock\(\d+, /;
 const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
@@ -153,6 +154,7 @@ const SCHEMA = [
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_cpath ON "public".omp_session_files (path COLLATE "C")',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_parts (path TEXT NOT NULL, start_offset BIGINT NOT NULL, content TEXT NOT NULL, PRIMARY KEY (path, start_offset))',
+	'CREATE INDEX IF NOT EXISTS omp_session_files_ppath ON "public".omp_session_files_parts (path COLLATE "C")',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, mime_type TEXT, created_ms BIGINT NOT NULL)',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))',
 	'CREATE INDEX IF NOT EXISTS omp_session_files_rhash ON "public".omp_session_files_refs (sha256)',
@@ -359,7 +361,6 @@ function answer(
 				: (DECLARED[table] ?? {});
 		return reply(Object.keys(columns).map(column_name => ({ column_name })));
 	}
-	if (sql.startsWith("SELECT 1 AS unmeasured ")) return reply(server.legacy ? [{ unmeasured: 1 }] : []);
 	if (sql.startsWith("SELECT i.indexrelid::text AS oid ")) {
 		if (!sql.endsWith("a.attname = 'holder'")) return reply([{ oid: "2" }]);
 		return reply(server.holderIndex ? [{ oid: "1" }] : []);
@@ -510,8 +511,9 @@ function answer(
 		return reply([]);
 	}
 	if (sql.startsWith(`WITH gone AS (DELETE FROM ${SESSIONS} `)) {
-		for (const path of server.sessions.keys()) {
-			if (path.startsWith(String(bound[1]))) server.sessions.delete(path);
+		for (const path of strings) {
+			server.sessions.delete(path);
+			server.partBytes.delete(path);
 		}
 		return reply([]);
 	}
@@ -594,10 +596,7 @@ function answer(
 	if (sql.startsWith(`SELECT sha256, path FROM ${REFS} WHERE path IN `)) {
 		return reply(server.refs.filter(ref => strings.includes(ref.path)).map(ref => ({ ...ref })));
 	}
-	if (sql.startsWith(`SELECT sha256, path FROM ${REFS} WHERE substr(`)) {
-		return reply(server.refs.filter(ref => ref.path.startsWith(String(bound[1]))).map(ref => ({ ...ref })));
-	}
-	if (sql.startsWith(`SELECT sha256 FROM ${REFS} `)) {
+	if (REFERENCED.test(sql)) {
 		return reply(server.refs.filter(ref => strings.includes(ref.sha256)).map(ref => ({ sha256: ref.sha256 })));
 	}
 	if (sql.startsWith(`DELETE FROM ${REFS} `)) {
@@ -1499,17 +1498,23 @@ describe("the client", () => {
 	});
 });
 
+/** Callable members only; optional methods count, capability metadata does not. */
+type MethodKeys<T> = {
+	[K in keyof T]-?: NonNullable<T[K]> extends (...args: never[]) => unknown ? K : never;
+}[keyof T];
+
 /**
- * Each backend operation, and the claim's; `scopeReads` is a property of the backend, and `claimsPath` reads only
- * the store's own claims in memory, so neither is an operation.
+ * SQL backend operations, blob operations and claims. `claimsPath` reads only local claim state.
+ * `loadIndexAndFindPathsById` and `readFullCapped` are optional Redis-only backend capabilities, not SQL operations.
  */
 type Operation =
-	| Exclude<keyof SessionStorageBackend, "scopeReads" | "claimsPath">
-	| keyof SessionBlobTier
+	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById" | "readFullCapped">
+	| MethodKeys<SessionBlobTier>
 	| "claim"
 	| "acquire"
 	| "heartbeat"
-	| "release";
+	| "release"
+	| "sweepExpiredLeases";
 
 /** How the inventory drives the store to one operation's send sites. */
 interface Driver {
@@ -1542,7 +1547,6 @@ const OPERATIONS = {
 			[/^SELECT i\.indexrelid::text AS oid FROM .* a\.attname = 'holder'$/, "read"],
 			[/^SELECT c\.oid::text AS oid, c\.relkind::text AS kind, /, "read"],
 			[/^ALTER TABLE "public"\.omp_session_files ADD COLUMN /, "write"],
-			[/^SELECT 1 AS unmeasured FROM /, "read"],
 			[/^UPDATE "public"\.omp_session_files SET byte_len = /, "write"],
 			[/^CREATE INDEX IF NOT EXISTS omp_session_leases_holder ON /, "write"],
 			[/^SELECT a\.attname AS name, /, "read"],
@@ -1569,6 +1573,12 @@ const OPERATIONS = {
 			await (await claiming(fake)).readTextSlices(FILE, 64, 64);
 		},
 		sites: [[SLICES, "read"]],
+	},
+	readHeads: {
+		async drive(fake) {
+			await (await claiming(fake)).readTextHeads([FILE, OTHER_FILE], 64);
+		},
+		sites: [[/^SELECT 0 AS kind, path, 0 AS start_offset, /, "read"]],
 	},
 	readFrom: {
 		async drive(fake) {
@@ -1710,12 +1720,12 @@ const OPERATIONS = {
 		},
 		sites: [
 			[/^SELECT path FROM "public"\.omp_session_files WHERE path IN \(\$1\) ORDER BY path FOR UPDATE$/, "write"],
-			[/^SELECT path FROM "public"\.omp_session_files WHERE .* OR \(substr\(path, 1, /, "write"],
+			[/^SELECT path FROM "public"\.omp_session_files WHERE .* OR \(path COLLATE "C" >= /, "write"],
 			[/^DELETE FROM "public"\.omp_session_files WHERE path = \$1$/, "write"],
 			[/^WITH gone AS \(DELETE FROM "public"\.omp_session_files /, "write"],
-			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE substr\(/, "write"],
+			[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "write"],
 			[LOCK_BLOBS_EXCLUSIVE, "write"],
-			[/^SELECT sha256 FROM "public"\.omp_session_files_refs WHERE sha256 IN /, "write"],
+			[REFERENCED, "write"],
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],
 	},
@@ -1828,6 +1838,37 @@ const OPERATIONS = {
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],
 	},
+	referencesComplete: {
+		async drive(fake) {
+			expect(await (await claiming(fake)).blobTier.referencesComplete?.()).toBe(false);
+		},
+		sites: [[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "read"]],
+	},
+	markReferencesComplete: {
+		async drive(fake) {
+			await (await claiming(fake)).blobTier.markReferencesComplete?.();
+		},
+		sites: [[INSERT_REF, "write"]],
+	},
+	backfillReferences: {
+		async drive(fake) {
+			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
+			await (await claiming(fake)).blobTier.backfillReferences?.(FILE, [ICON_HASH]);
+		},
+		sites: [
+			[LOCK_BLOBS_SHARED, "write"],
+			[INSERT_REF, "write"],
+		],
+	},
+	referenced: {
+		async drive(fake) {
+			fake.server.refs.push({ path: FILE, sha256: ICON_HASH });
+			expect(await (await claiming(fake)).blobTier.referenced?.([ICON_HASH, IMAGE_HASH])).toEqual(
+				new Set([ICON_HASH]),
+			);
+		},
+		sites: [[REFERENCED, "read"]],
+	},
 	claim: {
 		async drive(fake) {
 			const storage = await claiming(fake);
@@ -1909,6 +1950,15 @@ const OPERATIONS = {
 		sites: [
 			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND i\.session_id < \$2 AND /, "read"],
 			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND substr\(/, "read"],
+		],
+	},
+	sweepExpiredLeases: {
+		async drive(fake) {
+			await (await claiming(fake)).sweepExpiredLeases();
+		},
+		sites: [
+			[/^INSERT INTO "public"\.omp_session_leases .* - 3600000 OR /, "write"],
+			[/^DELETE FROM "public"\.omp_session_leases WHERE session_id IN \(SELECT /, "write"],
 		],
 	},
 } satisfies Record<Operation, Driver>;

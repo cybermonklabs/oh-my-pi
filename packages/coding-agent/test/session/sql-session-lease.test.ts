@@ -1588,7 +1588,6 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT pg_advisory_xact_lock\(\d+\)$/,
 	/^SELECT (attname|column_name) AS column_name FROM /,
 	/^SELECT pg_catalog\.to_regclass\((\$1| \$omp\$)/,
-	/^SELECT 1 AS unmeasured FROM /,
 	/^SELECT i\.indexrelid::text AS oid FROM pg_catalog\.pg_index i /,
 	/^SELECT c\.oid::text AS oid, c\.relkind::text AS kind, /,
 	// The index load: plain columns of every session row, whichever columns it lists, and nothing after the table.

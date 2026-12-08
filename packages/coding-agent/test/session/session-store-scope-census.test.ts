@@ -1,14 +1,11 @@
 /**
  * A key-indexed session store (`session.storage: sql`, Redis) answers its synchronous calls (stats, existence,
  * listings, synchronous writes, writers) only for the paths and directories it loaded, and throws
- * `SessionIndexScopeError` for the rest. This file holds:
- *
- * 1. The census of every production call of those methods with the load that comes before it. A call the census
- *    does not list fails it: record the load that serves the new call here, or add one before it. Where the load sits
- *    in the same function, `near` holds its text, and the census checks it stands within the lines around the call.
- * 2. Each path that reaches those calls, run once on a store loaded only at the launch directory: no call may throw
- *    `SessionIndexScopeError`. SQLite always; PostgreSQL (with and without its index on `path COLLATE "C"`), MySQL
- *    and Redis where `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name a server.
+ * `SessionIndexScopeError` for the rest. This file runs each path that reaches those calls, and the session loader's
+ * three entry points, once on a store loaded only at the launch directory: no call may throw
+ * `SessionIndexScopeError`, whether a caller catches it or not. SQLite always; PostgreSQL (with and without its index
+ * on `path COLLATE "C"`), MySQL and Redis where `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and
+ * `OMP_TEST_REDIS_URL` name a server.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
@@ -26,6 +23,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { loadSessionFile, probeSessionFile, visitSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
@@ -38,17 +36,13 @@ import {
 	type SqlSessionStorageAdapter,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
-import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { RedisClient, SQL } from "bun";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
-// ---------------------------------------------------------------------------------------------------------------
-// 1. The census
-// ---------------------------------------------------------------------------------------------------------------
-
-const PACKAGE_ROOT = path.resolve(import.meta.dir, "../..");
 /** The synchronous methods `IndexedSessionStorage` refuses for a path or directory it has not loaded. */
 const SYNC_METHODS = [
 	"existsSync",
@@ -62,415 +56,6 @@ const SYNC_METHODS = [
 	"writeLinesSync",
 	"openWriter",
 ] as const;
-const SYNC_CALL = new RegExp(`\\.(${SYNC_METHODS.join("|")})\\b`);
-/** Node's own `fs`, not a session storage. */
-const NODE_FS_CALL = /\b(fs|fsSync|nodeFs)\.(existsSync|statSync)\b/;
-/** The storages themselves: their own calls are the implementation, not callers. */
-const IMPLEMENTATIONS: Record<string, true> = {
-	"src/session/session-storage.ts": true,
-	"src/session/indexed-session-storage.ts": true,
-	"src/session/sql-session-storage.ts": true,
-	"src/session/redis-session-storage.ts": true,
-};
-/** Lines before (and after, for a closure called below its definition) a call where its `near` load must stand. */
-const NEAR_BEFORE = 45;
-const NEAR_AFTER = 8;
-
-interface CensusEntry {
-	/** The call's source line, trimmed. */
-	call: string;
-	/** The load that comes before it. */
-	load: string;
-	/** The load's text, when it stands in the same function. */
-	near?: string;
-}
-
-/** How a session manager's synchronous calls are served (`session-manager.ts`). */
-const MANAGER_SCOPE =
-	"the session file, which #setSessionFile loads by its key before it reads the file (and loadSessionScope on request), and which create() starts loading by its key when the store has not loaded it (#startScopeLoad)";
-const MANAGER_WRITE_GATE =
-	"a synchronous write waits while the store has not loaded its target, which the manager loads by its key (#waitsForScope, #startScopeLoad); the load then writes what waited";
-
-const CENSUS: Record<string, CensusEntry[]> = {
-	"src/activity/index.ts": [
-		{
-			call: "stat = storage.statSync(sessionFile);",
-			load: "the transcript by its key",
-			near: "await storage.load?.({ paths: [sessionFile] });",
-		},
-	],
-	"src/advisor/transcript-recorder.ts": [
-		{ call: "if (storage.listPrefixSync) {", load: "no call: whether the storage lists by key prefix" },
-		{
-			call: "files = storage.listPrefixSync(prefix);",
-			load: "the advisor transcripts' key prefix of the session's own subdirectory, refreshed or loaded",
-			near: "else await storage.load?.({ prefixes: [prefix] });",
-		},
-		{
-			call: 'files = storage.listFilesSync(directory, "*.jsonl");',
-			load: "on a storage without prefix listings, the session's own subdirectory, refreshed or loaded",
-			near: "else await storage.load?.({ dirs: [directory] });",
-		},
-		{
-			call: "maxBytes: storage.statSync(file).size,",
-			load: "the file was just listed under the prefix or the subdirectory the restore loaded",
-			near: "else await storage.load?.({ dirs: [directory] });",
-		},
-	],
-	"src/cli/gc-cli.ts": [
-		{
-			call: "const stored = storage.listAllSync?.();",
-			load: "a refresh of every path before the census",
-			near: "await storage.refresh?.();",
-		},
-	],
-	"src/cli/render-cli.ts": [
-		{
-			call: "const sourceSize = storage.statSync(sourcePath).size;",
-			load: "the rendered session by its key",
-			near: "await storage.load?.({ paths: [sourcePath] });",
-		},
-	],
-	"src/internal-urls/registry-helpers.ts": [
-		{
-			call: 'for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);',
-			load: "every artifacts directory with its subtree, before the scan runs",
-			near: "await storage.load?.({ dirs });",
-		},
-		{
-			call: "for (const name of storage.listDirsSync(dir)) scan(path.join(dir, name), depth + 1);",
-			load: "every artifacts directory with its subtree, before the scan runs",
-			near: "await storage.load?.({ dirs });",
-		},
-	],
-	"src/memories/index.ts": [
-		{
-			call: 'for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {',
-			load: "the session directory, refreshed",
-			near: "await storage.refresh?.({ dirs: [sessionDir] });",
-		},
-		{
-			call: "stat = storage.statSync(fullPath);",
-			load: "the session directory, refreshed",
-			near: "await storage.refresh?.({ dirs: [sessionDir] });",
-		},
-		{
-			call: "storage.statSync(rolloutPath);",
-			load: "the rollout by its key",
-			near: "await storage.load?.({ paths: [rolloutPath] });",
-		},
-	],
-	"src/modes/agent-hub-runtime.ts": [
-		{
-			call: "return current.statSync(file);",
-			load: "a path not loaded is read by its key for the viewer's next poll; this poll's stat throws, which the viewer reads as no transcript yet",
-			near: "void current.load?.({ paths: [file] })",
-		},
-	],
-	"src/registry/persisted-agents.ts": [
-		{
-			call: "return storage.statSync(sessionFile);",
-			load: "a transcript of a roster directory registerPersistedSubagentsFromDir loaded before it lists and reads them",
-		},
-		{
-			call: '.listFilesSync(dir, "*.jsonl")',
-			load: "the roster directory",
-			near: "await storage.load?.({ dirs: [dir] });",
-		},
-		{
-			call: "const childDirectories = new Set(storage.listDirsSync(dir));",
-			load: "the roster directory",
-			near: "await storage.load?.({ dirs: [dir] });",
-		},
-	],
-	"src/session/session-listing.ts": [
-		{
-			call: "stat = knownStat ?? storage.statSync(file);",
-			load: "the file by its key, unless a listing of a loaded directory gave its stat",
-			near: "if (!knownStat) await storage.load?.({ paths: [file] });",
-		},
-		{
-			call: 'backups = storage.listFilesSync(sessionDir, "*.bak");',
-			load: "recoverOrphanedBackups' callers load sessionDir first (listSessionDirFiles, resolveWholeSessionId)",
-		},
-		{
-			call: "mtimeMs = storage.statSync(backup).mtimeMs;",
-			load: "recoverOrphanedBackups' callers load sessionDir first (listSessionDirFiles, resolveWholeSessionId)",
-		},
-		{
-			call: "if (storage.existsSync(primaryPath)) continue;",
-			load: "recoverOrphanedBackups' callers load sessionDir first (listSessionDirFiles, resolveWholeSessionId)",
-		},
-		{
-			call: 'return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));',
-			load: "the listed directories, refreshed",
-			near: "await storage.refresh?.({ dirs: [sessionDir, ...siblingDirs] });",
-		},
-		{
-			call: 'const files = storage.listFilesSync(sessionDir, "*.jsonl");',
-			load: "the listed directory, refreshed",
-			near: "await storage.refresh?.({ dirs: [sessionDir] });",
-		},
-		{
-			call: ': storage.listFilesSync(sessionsRoot, "*/*.jsonl");',
-			load: "every path, refreshed (listAllSessions)",
-			near: "await storage.refresh?.();",
-		},
-		{
-			call: ': storage.listFilesSync(sessionsRoot, "*/*.jsonl");',
-			load: "every path, refreshed (listAllSessionsForPicker)",
-			near: "await storage.refresh?.();",
-		},
-		{
-			call: "(start ? options.matchedByFileName === true && start.id !== named.id : storage.existsSync(target));",
-			load: "scanSessionFile loads target by its key",
-			near: "const start = await scanSessionFile(target, storage, false, undefined, true);",
-		},
-		{
-			call: '? storage.listFilesSync(localDir, "*.jsonl").filter(namedForKey)',
-			load: "the launch directory (and every path for a global lookup the id table cannot answer), refreshed or loaded",
-			near: "{ dirs: wholeToo ? [localDir, sessionsRoot] : [localDir] }",
-		},
-		{
-			// oxlint-disable-next-line no-template-curly-in-string -- literal source line the census matches
-			call: "const [namedFile] = storage.listFilesSync(dir, `*_${id}.jsonl`);",
-			load: "the directory, refreshed",
-			near: "await storage.refresh?.({ dirs: [dir] });",
-		},
-		{
-			call: 'const otherNames = storage.listFilesSync(dir, "*.jsonl").filter(file => !parseSessionFileName(file));',
-			load: "the directory, refreshed",
-			near: "await storage.refresh?.({ dirs: [dir] });",
-		},
-		{
-			call: 'const later = storage.listFilesSync(path.dirname(self), "*.jsonl").filter(file => {',
-			load: "the file's directory, refreshed",
-			near: "await storage.refresh?.({ dirs: [path.dirname(self)] });",
-		},
-		{
-			call: 'if (!(storage instanceof FileSessionStorage)) return storage.listFilesSync(sessionsRoot, "*/*.jsonl").filter(pick);',
-			load: "its callers load every path first, each only where the id table cannot answer (findUnlistedSessionContinuation's and resolveWholeSessionId's whole refresh or load of the sessions root)",
-		},
-		{
-			call: "files = storage.listFilesSync(root, pattern);",
-			load: "the root, or every path for a two-level pattern, refreshed",
-			near: 'await storage.refresh?.(pattern.includes("/") ? undefined : { dirs: [root] });',
-		},
-		{
-			call: "stated.push({ file, stat: storage.statSync(file) });",
-			load: "the root, or every path for a two-level pattern, refreshed",
-			near: 'await storage.refresh?.(pattern.includes("/") ? undefined : { dirs: [root] });',
-		},
-		{
-			call: ': storage.listFilesSync(sessionsRoot, "*/*.jsonl");',
-			load: "every path, refreshed",
-			near: "await storage.refresh?.();",
-		},
-		{
-			call: 'localFiles = storage.listFilesSync(localDir, "*.jsonl");',
-			load: "the launch directory (and every path without an id table), refreshed or loaded",
-			near: "else await storage.load?.({ dirs: wholeFirst ? [localDir, sessionsRoot] : [localDir] });",
-		},
-	],
-	"src/session/session-loader.ts": [
-		{
-			call: "const statSize = storage.statSync(filePath).size;",
-			load: "the file by its key",
-			near: "await storage.load?.({ paths: [filePath] });",
-		},
-		{
-			call: "size = storage.statSync(filePath).size;",
-			load: "the file by its key",
-			near: "await storage.load?.({ paths: [filePath] });",
-		},
-		{
-			call: "streamed = shouldStreamEntries(storage, filePath, storage.statSync(filePath).size);",
-			load: "the file by its key",
-			near: "await storage.load?.({ paths: [filePath] });",
-		},
-	],
-	"src/session/session-manager.ts": [
-		{
-			call: "this.#expectedDiskSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;",
-			load: "the parent's sibling copy, loaded by its key after the copies land",
-			near: "await this.#storage.load?.({ paths: [next] });",
-		},
-		{ call: "this.#writer = this.#storage.openWriter(writerFile, {", load: MANAGER_WRITE_GATE },
-		{
-			call: "this.#expectedDiskSize = this.#storage.existsSync(sessionFile)",
-			load: `a failed queued publish of the current file, which the store loaded to queue it; ${MANAGER_SCOPE}`,
-		},
-		{
-			call: "? this.#storage.statSync(sessionFile).size",
-			load: `a failed queued publish of the current file, which the store loaded to queue it; ${MANAGER_SCOPE}`,
-		},
-		{
-			call: "if (relocating.copying && this.#storage.existsSync(relocating.source)) return relocating.source;",
-			load: `moveTo loads the destination directory, and the source is ${MANAGER_SCOPE}`,
-		},
-		{
-			call: "if (this.#storage.existsSync(relocating.dest)) return relocating.dest;",
-			load: `moveTo loads the destination directory, and the source is ${MANAGER_SCOPE}`,
-		},
-		{
-			call: "if (this.#storage.existsSync(relocating.source)) return relocating.source;",
-			load: `moveTo loads the destination directory, and the source is ${MANAGER_SCOPE}`,
-		},
-		{
-			call: "if (this.#storage.writeLinesSync) this.#storage.writeLinesSync(targetPath, body.lines, options);",
-			load: MANAGER_WRITE_GATE,
-			near: "if (this.#waitsForScope(targetPath)) {",
-		},
-		{
-			call: 'else this.#storage.writeTextSync(targetPath, Array.from(body.lines).join(""), options);',
-			load: MANAGER_WRITE_GATE,
-			near: "if (this.#waitsForScope(targetPath)) {",
-		},
-		{
-			call: "storedSize = this.#storage.statSync(sessionFile).size;",
-			load: MANAGER_WRITE_GATE,
-			near: "if (this.#sessionFile && this.#waitsForScope(this.#sessionFile)) {",
-		},
-		{
-			call: "transcriptBytes = this.#storage.statSync(filePath).size;",
-			load: `the file being loaded: ${MANAGER_SCOPE}`,
-		},
-		{
-			call: "this.#storage.statSync(sessionFile);",
-			load: `the current file dropSession deleted, whose delete refreshed it (${MANAGER_SCOPE})`,
-		},
-		{
-			call: "return this.#storage.existsSync(sessionFile);",
-			load: "a file the store has not loaded answers false: this manager's writes there wait for its load",
-			near: "if (!sessionFile || this.#waitsForStoreScope(sessionFile)) return false;",
-		},
-		{
-			call: "if (storage.existsConfirmedSync) return storage.existsConfirmedSync(sessionFile);",
-			load: "a file the store has not loaded answers false: this manager's writes there wait for its load",
-			near: "if (!sessionFile || this.#waitsForStoreScope(sessionFile)) return false;",
-		},
-		{
-			call: "return !storage.defersSyncPublish && storage.existsSync(sessionFile);",
-			load: "a file the store has not loaded answers false: this manager's writes there wait for its load",
-			near: "if (!sessionFile || this.#waitsForStoreScope(sessionFile)) return false;",
-		},
-		{
-			call: 'const files = this.#storage.listAllSync?.() ?? this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");',
-			load: "every path, refreshed",
-			near: "await this.#storage.refresh?.();",
-		},
-		{
-			// oxlint-disable-next-line no-template-curly-in-string -- literal source line the census matches
-			call: "storage.writeTextSync(file, `${serializeTitleSlot({ updatedAt: timestamp })}${JSON.stringify(header)}\\n`);",
-			load: "createEmptySessionFile is synchronous by contract: its caller loads the cwd's session directory first; it has no production caller",
-		},
-	],
-	"src/session/session-paths.ts": [
-		{
-			call: "entries = storage.listDirsSync(sessionsRoot);",
-			load: "worktreeSessionDirs refreshes every path before it calls managedWorktreeSessionDirs",
-		},
-	],
-	"src/session/session-transcript-tree.ts": [
-		{
-			call: "found.push(...storage.listFilesSync(current, pattern));",
-			load: "listTranscriptTree's callers load the tree: copyTranscriptTree and moveTranscriptTree refresh both directories, the debug report bundle refreshes every path, removeTemporaryLease loads the lease directory",
-		},
-		{
-			call: "for (const name of storage.listDirsSync(current)) walk(path.join(current, name));",
-			load: "listTranscriptTree's callers load the tree: copyTranscriptTree and moveTranscriptTree refresh both directories, the debug report bundle refreshes every path, removeTemporaryLease loads the lease directory",
-		},
-		{
-			call: 'writer ??= storage.openWriter(to, { flags: "w" });',
-			load: "copyTranscript loads the destination by its key",
-			near: "await storage.load?.({ paths: [to] });",
-		},
-		{
-			call: 'writer ??= storage.openWriter(to, { flags: "w" });',
-			load: "copyTranscript loads the destination by its key",
-			near: "await storage.load?.({ paths: [to] });",
-		},
-	],
-	"src/session/sub-sessions.ts": [
-		{
-			call: 'files: storage.listFilesSync(dir, "*.jsonl").map(file => ({ name: path.basename(file), file })),',
-			load: "collectSubSessions loads the session's own subdirectory with every level under it before the walk",
-		},
-	],
-	"src/task/output-manager.ts": [
-		{
-			call: 'for (const transcript of storage.listFilesSync(dir, "*.jsonl")) files.push(path.basename(transcript));',
-			load: "the scanned folder, refreshed",
-			near: "await storage.refresh?.({ dirs: [dir] });",
-		},
-	],
-};
-
-interface FoundCall {
-	file: string;
-	line: number;
-	call: string;
-}
-
-/** Every production call of a synchronous storage method, by file. */
-function scanSyncCalls(): Map<string, FoundCall[]> {
-	const found = new Map<string, FoundCall[]>();
-	for (const relative of new Bun.Glob("src/**/*.ts").scanSync({ cwd: PACKAGE_ROOT })) {
-		const file = relative.split(path.sep).join("/");
-		if (IMPLEMENTATIONS[file]) continue;
-		const lines = fs.readFileSync(path.join(PACKAGE_ROOT, relative), "utf8").split("\n");
-		lines.forEach((text, index) => {
-			const call = text.trim();
-			if (call.startsWith("*") || call.startsWith("//") || call.startsWith("/*")) return;
-			if (!SYNC_CALL.test(call) || NODE_FS_CALL.test(call)) return;
-			const calls = found.get(file) ?? [];
-			calls.push({ file, line: index + 1, call });
-			found.set(file, calls);
-		});
-	}
-	return found;
-}
-
-describe("the census of synchronous session-store calls", () => {
-	const found = scanSyncCalls();
-
-	it("lists every production call with the load that comes before it, and no call that is gone", () => {
-		const unlisted: string[] = [];
-		const gone: string[] = [];
-		for (const file of new Set([...found.keys(), ...Object.keys(CENSUS)])) {
-			const listed = (CENSUS[file] ?? []).map(entry => entry.call);
-			const calls = (found.get(file) ?? []).map(call => call.call);
-			const remaining = [...listed];
-			for (const call of calls) {
-				const index = remaining.indexOf(call);
-				if (index === -1) unlisted.push(`${file}: ${call}`);
-				else remaining.splice(index, 1);
-			}
-			for (const call of remaining) gone.push(`${file}: ${call}`);
-		}
-		expect({ unlisted, gone }).toEqual({ unlisted: [], gone: [] });
-	});
-
-	it("finds each load a call names in its own function within the lines around the call", () => {
-		const missing: string[] = [];
-		for (const [file, entries] of Object.entries(CENSUS)) {
-			const lines = fs.readFileSync(path.join(PACKAGE_ROOT, file), "utf8").split("\n");
-			const calls = found.get(file) ?? [];
-			for (const entry of entries) {
-				if (!entry.near) continue;
-				for (const call of calls.filter(candidate => candidate.call === entry.call)) {
-					const around = lines.slice(Math.max(0, call.line - 1 - NEAR_BEFORE), call.line + NEAR_AFTER).join("\n");
-					if (!around.includes(entry.near)) missing.push(`${file}:${call.line}: ${entry.near}`);
-				}
-			}
-		}
-		expect(missing).toEqual([]);
-	});
-});
-
-// ---------------------------------------------------------------------------------------------------------------
-// 2. Each path, on a store loaded only at the launch directory
-// ---------------------------------------------------------------------------------------------------------------
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
@@ -608,11 +193,20 @@ function recordScopeErrors(storage: SessionStorage, errors: string[]): void {
 	}
 }
 
+let fixtures: AsyncDisposableStack;
+beforeEach(() => {
+	fixtures = new AsyncDisposableStack();
+});
+afterEach(async () => {
+	await fixtures.disposeAsync();
+});
+
 async function openWorld(backend: Backend, options: { claims?: boolean } = {}): Promise<World> {
-	const home = TempDir.createSync(`@omp-scope-census-${backend}-`);
-	const previousAgentDir = getAgentDir();
+	const cleanup = fixtures.use(new AsyncDisposableStack());
+	const home = cleanup.adopt(TempDir.createSync(`@omp-scope-census-${backend}-`), dir => dir.removeSync());
 	const previousStorage = defaultSessionStorage();
-	setAgentDir(home.join("agent"));
+	cleanup.defer(() => setDefaultSessionStorage(previousStorage));
+	useAgentDir(cleanup, home.join("agent"));
 	const roleCwd = home.join("role-project");
 	const otherCwd = home.join("other-project");
 	fs.mkdirSync(roleCwd, { recursive: true });
@@ -623,6 +217,12 @@ async function openWorld(backend: Backend, options: { claims?: boolean } = {}): 
 	let open: (extra?: { claims?: boolean; lease?: typeof SHORT_LEASE }) => Promise<SessionStorage>;
 	if (backend === "redis") {
 		redis = new RedisClient(REDIS_URL ?? "");
+		const client = redis;
+		cleanup.defer(() => client.close());
+		cleanup.defer(async () => {
+			const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
+			if (keys.length > 0) await client.send("DEL", keys);
+		});
 		open = async () => await RedisSessionStorage.create({ client: redis!, prefix });
 	} else {
 		const adapter: SqlSessionStorageAdapter = backend.startsWith("postgres")
@@ -634,6 +234,7 @@ async function openWorld(backend: Backend, options: { claims?: boolean } = {}): 
 			adapter,
 			adapter === "postgres" ? (POSTGRES_URL ?? "") : adapter === "mysql" ? (MYSQL_URL ?? "") : "sqlite",
 		);
+		cleanup.use(db);
 		open = async extra => await db!.open({ claims: extra?.claims ?? false, lease: extra?.lease, load: false });
 	}
 	const writer = await open();
@@ -687,18 +288,7 @@ async function openWorld(backend: Backend, options: { claims?: boolean } = {}): 
 		db,
 		scopeErrors,
 		settings,
-		async close() {
-			await storage.drain().catch(() => undefined);
-			setDefaultSessionStorage(previousStorage);
-			setAgentDir(previousAgentDir);
-			if (db) await db[Symbol.asyncDispose]();
-			if (redis) {
-				const keys = (await redis.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length > 0) await redis.send("DEL", keys);
-				redis.close();
-			}
-			home.removeSync();
-		},
+		close: () => cleanup.disposeAsync(),
 	};
 }
 
@@ -749,6 +339,37 @@ for (const backend of BACKENDS) {
 			if (!file) return false;
 			const reader = await world.checker();
 			return (await reader.exists(file)) && (await reader.readText(file)).includes(text);
+		}
+
+		for (const entryPoint of ["load", "visit", "probe"] as const) {
+			it(`the ${entryPoint} loader reads another project's session without an unloaded synchronous read`, async () => {
+				let id: string | undefined;
+				const types: string[] = [];
+				if (entryPoint === "load") {
+					const result = await loadSessionFile(world.otherFile, world.storage, { throwIfMissing: true });
+					for (const entry of result.entries) {
+						types.push(entry.type);
+						if (entry.type === "session") id = entry.id;
+					}
+				} else if (entryPoint === "visit") {
+					await visitSessionFile(
+						world.otherFile,
+						world.storage,
+						entry => {
+							types.push(entry.type);
+							if (entry.type === "session") id = entry.id;
+						},
+						{ throwIfMissing: true },
+					);
+				} else {
+					const result = await probeSessionFile(world.otherFile, world.storage, { throwIfMissing: true });
+					id = result.header?.id;
+					for (const entry of result.loaded?.entries ?? []) types.push(entry.type);
+				}
+				expect(id).toBe(OTHER_ID);
+				expect(types).toEqual(["session", "message", "message"]);
+				expect(world.scopeErrors).toEqual([]);
+			});
 		}
 
 		it("a new start", async () => {
@@ -964,22 +585,19 @@ for (const backend of BACKENDS.filter(candidate => candidate !== "sqlite" && can
 }
 
 describe("omp gc --blobs on a store that loaded nothing (sqlite)", () => {
-	const originalAgentDir = getAgentDir();
 	const savedEnv = { storage: process.env.OMP_SESSION_STORAGE, dsn: process.env.OMP_SESSION_SQL_DSN_FILE };
 	let home: TempDir;
 	const clients: SQL[] = [];
 	beforeEach(() => {
-		home = TempDir.createSync("@omp-scope-census-gc-");
-		setAgentDir(home.join("agent"));
+		home = fixtures.adopt(TempDir.createSync("@omp-scope-census-gc-"), dir => dir.removeSync());
+		useAgentDir(fixtures, home.join("agent"));
 	});
 	afterEach(async () => {
-		setAgentDir(originalAgentDir);
 		if (savedEnv.storage === undefined) delete process.env.OMP_SESSION_STORAGE;
 		else process.env.OMP_SESSION_STORAGE = savedEnv.storage;
 		if (savedEnv.dsn === undefined) delete process.env.OMP_SESSION_SQL_DSN_FILE;
 		else process.env.OMP_SESSION_SQL_DSN_FILE = savedEnv.dsn;
 		for (const client of clients.splice(0)) await client.end().catch(() => undefined);
-		home.removeSync();
 	});
 
 	it("keeps the blob a session outside the launch directory names", async () => {

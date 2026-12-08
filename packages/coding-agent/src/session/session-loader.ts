@@ -162,6 +162,20 @@ export interface LoadSessionOptions {
 	digest?: boolean;
 	/** Storage holding the transcript; defaults to the configured storage. */
 	storage?: SessionStorage;
+	/**
+	 * Read the transcript's bytes afresh by its key, with reads that bring the storage's view of the path up to date
+	 * from the same read (`readTextRefreshing`, `readChunksRefreshing`): only for a storage that
+	 * {@link readsRefreshing}.
+	 */
+	refresh?: boolean;
+}
+
+/**
+ * Whether `storage` reads a path afresh with its bytes, bringing its view of the path up to date from the same read
+ * ({@link LoadSessionOptions.refresh}): a key-indexed store whose reads give the size and time with the bytes.
+ */
+export function readsRefreshing(storage: SessionStorage): boolean {
+	return storage.readTextRefreshing !== undefined && storage.readChunksRefreshing !== undefined;
 }
 
 /** Parsed session entries plus corruption metadata needed by writable loaders. */
@@ -681,6 +695,23 @@ function shouldStreamEntries(storage: SessionStorage, filePath: string, size: nu
 }
 
 /**
+ * The size the storage's view holds for `filePath`, for a refreshing read ({@link LoadSessionOptions.refresh}),
+ * which loads nothing first: `undefined` for a path the view holds as absent or has not loaded. It asks
+ * {@link SessionStorage.isLoaded} before the synchronous stat, so a path the store has not loaded gets no
+ * synchronous call, which the store would refuse with `SessionIndexScopeError`. Any other error is thrown.
+ */
+function refreshingViewSize(storage: SessionStorage, filePath: string): number | undefined {
+	if (storage.isLoaded?.(filePath) === false) return undefined;
+	try {
+		return storage.statSync(filePath).size;
+	} catch (caught) {
+		// The view holds the path as absent: the refreshing read finds the stored file, or its absence, by key.
+		if (isEnoent(caught)) return undefined;
+		throw caught;
+	}
+}
+
+/**
  * Digest of `filePath`'s current bytes, hashed chunk by chunk as
  * {@link transcriptByteChunks} yields them, so a transcript the storage
  * streams is never held whole. Equal to a load's
@@ -713,23 +744,11 @@ async function hashTranscriptPass(filePath: string, storage: SessionStorage): Pr
 	return hasher.digest("hex");
 }
 
-async function loadWithKnownSize(
-	filePath: string,
-	storage: SessionStorage,
-	size: number,
+/** Parse a whole-text load once, retaining the digest and invalid-header policy of `loadSessionFile`. */
+function loadSessionText(
+	content: string,
 	options?: LoadSessionOptions,
-): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
-	if (shouldStreamEntries(storage, filePath, size)) {
-		// A full rewrite or delete raced the stream (another process, or this one's queued writes, which
-		// reads do not wait for): stream it again from its start, never as one whole-text read. A path an
-		// attempt finds missing throws ENOENT, so loadSessionFile applies the caller's missing-file policy.
-		const loaded = await retryRacedRead(() =>
-			loadEntriesFromFileStream(filePath, { ...options, throwIfMissing: true, storage }),
-		);
-		const sourceSize = loaded.sourceSize ?? 0;
-		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
-	}
-	const content = await storage.readText(filePath);
+): { loaded: SessionLoadResult; sourceSize: number } {
 	const loaded = parseSessionContent(content);
 	if (options?.digest)
 		loaded.sourceDigest = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(content).digest("hex");
@@ -737,6 +756,43 @@ async function loadWithKnownSize(
 		loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded,
 		sourceSize: Buffer.byteLength(content, "utf8"),
 	};
+}
+
+async function loadWithKnownSize(
+	filePath: string,
+	storage: SessionStorage,
+	size: number,
+	options?: LoadSessionOptions,
+): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
+	let content: string | undefined;
+	if (
+		options?.refresh &&
+		storage.readTextRefreshingCapped &&
+		!shouldStreamEntries(storage, filePath, size) &&
+		shouldStreamEntries(storage, filePath, Number.POSITIVE_INFINITY)
+	) {
+		content = await storage.readTextRefreshingCapped(filePath, STREAM_LOAD_THRESHOLD_BYTES);
+		if (content === undefined) size = Number.POSITIVE_INFINITY;
+	}
+	if (shouldStreamEntries(storage, filePath, size)) {
+		// A full rewrite or delete raced the stream (another process, or this one's queued writes, which
+		// reads do not wait for): stream it again from its start, never as one whole-text read. A path an
+		// attempt finds missing throws ENOENT, so loadSessionFile applies the caller's missing-file policy.
+		const loaded = await retryRacedRead(() =>
+			loadEntriesFromFileStream(filePath, {
+				...options,
+				throwIfMissing: true,
+				storage,
+				chunks: options?.refresh ? storage.readChunksRefreshing?.(filePath) : undefined,
+			}),
+		);
+		const sourceSize = loaded.sourceSize ?? 0;
+		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
+	}
+	content ??= await (options?.refresh && storage.readTextRefreshing
+		? storage.readTextRefreshing(filePath)
+		: storage.readText(filePath));
+	return loadSessionText(content, options);
 }
 
 /**
@@ -772,9 +828,15 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
-		// A key-indexed store answers the synchronous stat only for a path it loaded.
-		await storage.load?.({ paths: [filePath] });
-		const statSize = storage.statSync(filePath).size;
+		let statSize: number;
+		if (options.refresh) {
+			// The size chooses a read strategy, not whether a refreshing read reaches the backend.
+			statSize = refreshingViewSize(storage, filePath) ?? Number.POSITIVE_INFINITY;
+		} else {
+			// A key-indexed store answers the synchronous stat only for a path it loaded.
+			await storage.load?.({ paths: [filePath] });
+			statSize = storage.statSync(filePath).size;
+		}
 		const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, statSize, options);
 		return { ...loaded, sourceSize };
 	} catch (caught) {
@@ -855,11 +917,34 @@ export async function visitSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionFileVisit> {
 	let size: number;
-	try {
-		await storage.load?.({ paths: [filePath] });
-		size = storage.statSync(filePath).size;
-	} catch (caught) {
-		return missingSessionVisit(caught, filePath, storage, options);
+	if (options.refresh) {
+		// A refreshing stream reads even a path the view holds as absent or has not loaded.
+		size = refreshingViewSize(storage, filePath) ?? Number.POSITIVE_INFINITY;
+	} else {
+		try {
+			await storage.load?.({ paths: [filePath] });
+			size = storage.statSync(filePath).size;
+		} catch (caught) {
+			return missingSessionVisit(caught, filePath, storage, options);
+		}
+	}
+	if (
+		options.refresh &&
+		storage.readTextRefreshingCapped &&
+		!shouldStreamEntries(storage, filePath, size) &&
+		shouldStreamEntries(storage, filePath, Number.POSITIVE_INFINITY)
+	) {
+		let content: string | undefined;
+		try {
+			content = await storage.readTextRefreshingCapped(filePath, STREAM_LOAD_THRESHOLD_BYTES);
+		} catch (caught) {
+			return missingSessionVisit(caught, filePath, storage, options);
+		}
+		if (content !== undefined) {
+			const { loaded, sourceSize } = loadSessionText(content, options);
+			return visitLoadedSession({ ...loaded, sourceSize }, visit);
+		}
+		size = Number.POSITIVE_INFINITY;
 	}
 	if (!shouldStreamEntries(storage, filePath, size))
 		return visitLoadedSession(await loadSessionFile(filePath, storage, options), visit);
@@ -896,6 +981,7 @@ export async function visitSessionFile(
 				onChunk: chunk => {
 					sourceSize += chunk.byteLength;
 				},
+				chunks: options.refresh ? storage.readChunksRefreshing?.(filePath) : undefined,
 			},
 		);
 		return {
@@ -917,6 +1003,8 @@ export async function visitSessionFile(
  * too, so a caller need not read it twice; a streamed one yields its header
  * alone, read again from its start when a full rewrite or delete raced it
  * (`SessionReadConflictError`). Missing files follow {@link loadSessionFile}.
+ * With `options.refresh`, the bytes and the storage's view of this path come
+ * from the same fresh backend read, even when the view held the path absent.
  */
 export async function probeSessionFile(
 	filePath: string,
@@ -924,11 +1012,39 @@ export async function probeSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<{ header: SessionHeader | undefined; loaded: SessionLoadResult | undefined }> {
 	let streamed = false;
-	await storage.load?.({ paths: [filePath] });
-	try {
-		streamed = shouldStreamEntries(storage, filePath, storage.statSync(filePath).size);
-	} catch {
-		// A missing or unreadable path: the read below applies loadSessionFile's rules.
+	if (options.refresh) {
+		// A path the view does not hold streams by key: the stream's first window gives its stored row.
+		const size = refreshingViewSize(storage, filePath);
+		streamed = size === undefined || shouldStreamEntries(storage, filePath, size);
+	} else {
+		await storage.load?.({ paths: [filePath] });
+		try {
+			streamed = shouldStreamEntries(storage, filePath, storage.statSync(filePath).size);
+		} catch {
+			// A missing or unreadable path: the read below applies loadSessionFile's rules.
+		}
+	}
+	if (
+		!streamed &&
+		options.refresh &&
+		storage.readTextRefreshingCapped &&
+		shouldStreamEntries(storage, filePath, Number.POSITIVE_INFINITY)
+	) {
+		let content: string | undefined;
+		try {
+			content = await storage.readTextRefreshingCapped(filePath, STREAM_LOAD_THRESHOLD_BYTES);
+		} catch (caught) {
+			return {
+				header: undefined,
+				loaded: { entries: [], ...(await missingSessionVisit(caught, filePath, storage, options)) },
+			};
+		}
+		if (content !== undefined) {
+			const { loaded, sourceSize } = loadSessionText(content, options);
+			const first = loaded.entries[0];
+			return { header: isValidSessionHeader(first) ? first : undefined, loaded: { ...loaded, sourceSize } };
+		}
+		streamed = true;
 	}
 	if (!streamed) {
 		const loaded = await loadSessionFile(filePath, storage, options);

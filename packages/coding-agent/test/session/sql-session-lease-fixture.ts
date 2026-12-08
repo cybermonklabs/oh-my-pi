@@ -79,7 +79,7 @@ export const ROW_LEASE_BACKENDS = LEASE_BACKENDS.filter(backend => backend.adapt
 export const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
 
 /** Milliseconds since the epoch on the database clock, as the store writes lease times. */
-const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
+export const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
 	postgres: "(extract(epoch from clock_timestamp()) * 1000)::bigint",
 	mysql: "CAST(UNIX_TIMESTAMP(NOW(3)) * 1000 AS SIGNED)",
 	sqlite: "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
@@ -96,6 +96,7 @@ export interface LeaseRow {
 }
 
 export interface LeaseDb extends AsyncDisposable {
+	[Symbol.asyncDispose](): Promise<void>;
 	readonly adapter: SqlSessionStorageAdapter;
 	/** The server behind `adapter`, read from the database (`SELECT VERSION()` on MySQL). */
 	readonly server: LeaseServer;
@@ -168,13 +169,19 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
 			const client = new SQL(storeDsn ?? dsn);
-			const storage = await SqlSessionStorage.create({
-				client: wrap ? wrap(client) : client,
-				table,
-				leaseTable,
-				claims: true,
-				...storeOptions,
-			});
+			let storage: SqlSessionStorage;
+			try {
+				storage = await SqlSessionStorage.create({
+					client: wrap ? wrap(client) : client,
+					table,
+					leaseTable,
+					claims: true,
+					...storeOptions,
+				});
+			} catch (error) {
+				await client.end();
+				throw error;
+			}
 			stores.push({ storage, client });
 			if (load !== false) await storage.refresh();
 			return storage;
@@ -220,23 +227,35 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				await unlock.promise;
 			});
 			held.catch((err: unknown) => locked.reject(err));
-			await locked.promise;
+			try {
+				await locked.promise;
+			} catch (error) {
+				await locker.end();
+				throw error;
+			}
 			return async () => {
 				unlock.resolve();
-				await held.catch(() => undefined);
-				await locker.end();
+				try {
+					await held;
+				} finally {
+					await locker.end();
+				}
 			};
 		},
 		async [Symbol.asyncDispose]() {
-			try {
-				for (const { storage, client } of stores) {
-					await storage.drain().catch(() => undefined);
-					await client.end();
-				}
-				await dropSessionStoreTables(admin, table, leaseTable);
-			} finally {
-				await admin.end();
-				dir.removeSync();
+			await using cleanup = new AsyncDisposableStack();
+			cleanup.defer(() => dir.removeSync());
+			cleanup.defer(() => admin.end());
+			cleanup.defer(() => dropSessionStoreTables(admin, table, leaseTable));
+			for (const { storage, client } of stores) {
+				cleanup.defer(async () => {
+					try {
+						await storage.releaseHeldClaims?.();
+						await storage.drain().catch(() => undefined);
+					} finally {
+						await client.end();
+					}
+				});
 			}
 		},
 	};

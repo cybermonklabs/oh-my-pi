@@ -12,7 +12,8 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 const X = "01a1f800-1111-7000-8000-0000000000a1";
 const configs = [
@@ -48,13 +49,15 @@ async function fixture(
 	c: (typeof configs)[number],
 	run: (a: SessionStorage, b: SessionStorage, cwd: string) => Promise<void>,
 ) {
-	const temp = TempDir.createSync("rv5-sol-");
-	const old = getAgentDir();
-	setAgentDir(temp.join("agent"));
-	const db = c.kind === "redis" ? undefined : await openLeaseDb(c.kind, c.url!);
+	await using cleanup = new AsyncDisposableStack();
+	const temp = cleanup.adopt(TempDir.createSync("rv5-sol-"), dir => dir.removeSync());
+	useAgentDir(cleanup, temp.join("agent"));
+	const db = c.kind === "redis" ? undefined : cleanup.use(await openLeaseDb(c.kind, c.url!));
 	const client = c.kind === "redis" ? new RedisClient(c.url!) : undefined;
+	if (client) cleanup.defer(() => client.close());
 	const prefix = `rv5-sol:${crypto.randomUUID()}:`;
 	try {
+		if (client) await RedisSessionStorage.enablePathIndex({ client, prefix });
 		const open = () => (db ? db.open({ claims: false }) : RedisSessionStorage.create({ client: client!, prefix }));
 		const a: SessionStorage = await open();
 		if (c.noIndex && a.findPathsById) {
@@ -64,14 +67,10 @@ async function fixture(
 		const b = await open();
 		await run(a, b, temp.join("role"));
 	} finally {
-		if (db) await db[Symbol.asyncDispose]();
 		if (client) {
 			const keys = (await client.send("KEYS", [prefix + "*"])) as string[];
 			if (keys.length) await client.send("DEL", keys);
-			client.close();
 		}
-		setAgentDir(old);
-		temp.removeSync();
 	}
 }
 for (const c of configs) {

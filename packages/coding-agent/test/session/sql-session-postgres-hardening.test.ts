@@ -27,12 +27,12 @@ import {
 	cliDatabase,
 	type LeaseDb,
 	openLeaseDb,
-	reserveWrapped,
 	TcpProxy,
 	transcript,
 	until,
 	type WireRecord,
 } from "./sql-session-lease-fixture";
+import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
 // The heartbeat runs on the store's own interval timer, in real time; the
 // timings below keep that wait to a fraction of a second.
@@ -161,7 +161,6 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 				? [{ oid: "1", kind: "i", name: `public.${LEASE_TABLE}_holder`, on_table: `public.${LEASE_TABLE}` }]
 				: [];
 		}
-		if (sql.startsWith("SELECT 1 AS unmeasured FROM")) return [{ unmeasured: 1 }];
 		if (sql.includes("RETURNING holder")) return values?.includes(OTHER_ID) ? [] : [{ holder: "fake" }];
 		if (sql.startsWith("SELECT host, pid,")) return [{ host: "elsewhere", pid: 1, stale: 0 }];
 		// No other holder's fresh lease of a session the store did not claim; its own row of one it did.
@@ -172,6 +171,11 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		// The index load: each session's path, time and size.
 		if (sql.startsWith("SELECT path, mtime_ms, byte_len")) {
 			return (server.indexed ?? []).map(path => ({ path, mtime_ms: 1, byte_len: 0 }));
+		}
+		if (sql.startsWith("SELECT path FROM") && sql.includes(" OR (")) {
+			return (values ?? [])
+				.filter(value => typeof value === "string" && value.endsWith(".jsonl"))
+				.map(path => ({ path }));
 		}
 		if (sql.startsWith("SELECT path FROM")) return [{ path: "exists" }];
 		if (sql.startsWith("SELECT byte_len FROM")) return [{ byte_len: server.sizes?.[String(values?.[0])] ?? 0 }];
@@ -258,7 +262,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		const storage = await SqlSessionStorage.create({
 			// The append below is checked against the size the full write left.
 			client: recordingPostgres(sent, {
-				indexed: [moved],
+				indexed: [moved, `${moved.slice(0, -6)}/Child.jsonl`],
 				sizes: { [file]: Buffer.byteLength(transcript(ID, "full write")) },
 			}),
 			claims: true,
@@ -571,11 +575,11 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		// The CLI's path, which reads the variable.
 		const refused = await outcome(login.open("0"));
 		// The store the CLI builds for =0 (resolveSessionStorage makes its own client), with every statement it sends.
-		const sent: string[] = [];
+		const sent: SentStatement[] = [];
 		const client = new SQL(login.agentUrl);
 		const recorded = await outcome(
 			SqlSessionStorage.create({
-				client: recording(client as unknown as SqlSessionStorageClient, sent),
+				client: recordingClient(client as unknown as SqlSessionStorageClient, sent),
 				claims: true,
 				createTable: false,
 			}),
@@ -586,7 +590,7 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		expect({
 			refusal: refused.includes(tableCheck) ? tableCheck : refused,
 			recorded: recorded.includes(tableCheck) ? tableCheck : recorded,
-			creates: sent.filter(sql => /\bCREATE\b/i.test(sql)),
+			creates: sent.filter(({ sql }) => /\bCREATE\b/i.test(sql)),
 			made: await login.exists(PARTS_TABLE),
 		}).toEqual({ refusal: tableCheck, recorded: tableCheck, creates: [], made: false });
 	}, 60_000);
@@ -680,29 +684,12 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL, on the wire", () => {
 	}, 60_000);
 });
 
-/** `client` with every statement it, its transactions and its reserved connections send pushed onto `sent`, in order. */
-function recording(client: SqlSessionStorageClient, sent: string[]): SqlSessionStorageClient {
-	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-		unsafe(sql, values) {
-			sent.push(sql);
-			return executor.unsafe(sql, values);
-		},
-	});
-	return {
-		options: client.options,
-		unsafe: wrap(client).unsafe,
-		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
-		end: () => client.end?.() ?? Promise.resolve(),
-		...reserveWrapped(client, wrap),
-	};
-}
-
 /** How many times `sent` took the database-wide start-up lock, and how many tables and indexes it made. */
-function startUpLocks(sent: readonly string[]): { locks: number; creates: number } {
+function startUpLocks(sent: readonly SentStatement[]): { locks: number; creates: number } {
 	return {
-		locks: sent.filter(sql => /^SELECT pg_advisory_xact_lock\(\d+\)$/.test(sql)).length,
+		locks: sent.filter(({ sql }) => /^SELECT pg_advisory_xact_lock\(\d+\)$/.test(sql)).length,
 		creates: sent.reduce(
-			(count, sql) => count + (sql.match(/\bCREATE (TABLE|INDEX) IF NOT EXISTS\b/g)?.length ?? 0),
+			(count, { sql }) => count + (sql.match(/\bCREATE (TABLE|INDEX) IF NOT EXISTS\b/g)?.length ?? 0),
 			0,
 		),
 	};
@@ -712,15 +699,15 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 	// Every store start-up on a database queues on one advisory lock; a busy database makes each turn there slow.
 	it("takes the database-wide start-up lock once to make missing tables, and not at all on tables that exist", async () => {
 		await using db = await openLeaseDb("postgres", pgUrl ?? "");
-		const first: string[] = [];
-		await db.open({ wrap: client => recording(client as unknown as SqlSessionStorageClient, first) });
-		const again: string[] = [];
-		await db.open({ wrap: client => recording(client as unknown as SqlSessionStorageClient, again) });
+		const first: SentStatement[] = [];
+		await db.open({ wrap: client => recordingClient(client, first) });
+		const again: SentStatement[] = [];
+		await db.open({ wrap: client => recordingClient(client, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// The session, parts, blob, reference, id and lease tables, the session table's path index, the reference
-			// and lease tables' indexes, and the id table's two (on session_id, and on path COLLATE "C").
-			first: { locks: 1, creates: 11 },
+			// Six tables, the session and parts path indexes, the reference and lease indexes,
+			// and the id table's two indexes (on session_id and on path COLLATE "C").
+			first: { locks: 1, creates: 12 },
 			again: { locks: 0, creates: 0 },
 		});
 	});

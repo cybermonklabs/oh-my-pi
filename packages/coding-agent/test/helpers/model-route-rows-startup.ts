@@ -114,8 +114,7 @@ export async function spawnTaskThenRunAgain(options: {
 	]);
 	const catalogFind = modelRegistry.find.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "find").mockImplementation(
-		(provider, id) =>
-			mocks.find(mock => mock.provider === provider && mock.id === id) ?? catalogFind(provider, id),
+		(provider, id) => mocks.find(mock => mock.provider === provider && mock.id === id) ?? catalogFind(provider, id),
 	);
 	const unusable = new Set(options.models.filter(model => model.key === "unusable").map(routeOfMock));
 	const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);

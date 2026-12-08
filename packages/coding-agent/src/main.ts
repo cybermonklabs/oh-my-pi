@@ -1441,10 +1441,20 @@ export async function createSessionManager(
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	const storage = defaultSessionStorage();
+	// `--resume <whole id>` on a store that refreshes a directory and reads its id table in one operation
+	// (`refreshAndFindPathsById`, Redis storage): the lookup refreshes the role's own directory in that operation,
+	// so it reads the store's state once, and nothing loads the directory here.
+	const lookupRefreshes =
+		parsed.sessionId === undefined &&
+		!parsed.fork &&
+		typeof parsed.resume === "string" &&
+		WHOLE_SESSION_ID_RE.test(parsed.resume) &&
+		storage.refreshAndFindPathsById !== undefined;
 	// A key-indexed store (`session.storage: sql`) loads no session when it opens: the role's own session directory
 	// (`--session-dir`, or the cwd's), with everything under it, is loaded once here, before any lookup reads it.
-	if (!parsed.noSession) {
-		await defaultSessionStorage().refresh?.({
+	if (!parsed.noSession && !lookupRefreshes) {
+		await storage.refresh?.({
 			dirs: [parsed.sessionDir ?? SessionManager.getDefaultSessionDir(cwd)],
 		});
 	}
@@ -1528,12 +1538,13 @@ export async function createSessionManager(
 			}
 			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(manager, parsed.sessionDir));
 		}
-		// As for `--fork`, a whole id is looked up in the index the store loaded when it opened.
+		// As for `--fork`, a whole id is looked up in the index the store loaded when it opened, unless the lookup
+		// refreshes the role's own directory itself (`lookupRefreshes`).
 		const target =
 			followContinuation && !WHOLE_SESSION_ID_RE.test(sessionArg)
 				? await resolveResumeTarget(sessionArg, cwd, parsed.sessionDir)
-				: await resolveResumableSession(sessionArg, cwd, parsed.sessionDir, defaultSessionStorage(), {
-						refresh: false,
+				: await resolveResumableSession(sessionArg, cwd, parsed.sessionDir, storage, {
+						refresh: lookupRefreshes,
 					});
 		if (!target) {
 			throw new SessionResolutionError(`Session "${sessionArg}" not found.`, SESSION_NOT_FOUND_HINT);

@@ -25,6 +25,7 @@ import {
 	getTerminalSessionsDir,
 	hashPath,
 } from "@oh-my-pi/pi-utils";
+import { agedBlob as writeAgedBlob, hashFor } from "./helpers/gc-blob-fixture";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { paddedTranscript, raceAfterFirstChunk } from "./session/chunked-read-race";
 import { cliDatabase, LEASE_BACKENDS, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
@@ -65,10 +66,6 @@ afterEach(async () => {
 	await fs.rm(root, { recursive: true, force: true });
 });
 
-function hashFor(label: string): string {
-	return new Bun.SHA256().update(label).digest("hex");
-}
-
 function transcript(id: string, text: string): string {
 	return `${[
 		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-10-01T00:00:00.000Z", cwd: root }),
@@ -82,13 +79,7 @@ function transcript(id: string, text: string): string {
 	].join("\n")}\n`;
 }
 
-async function agedBlob(label: string): Promise<string> {
-	const blob = path.join(getBlobsDir(root), hashFor(label));
-	await Bun.write(blob, label);
-	const old = new Date(Date.now() - 86_400_000);
-	await fs.utimes(blob, old, old);
-	return blob;
-}
+const agedBlob = (label: string): Promise<string> => writeAgedBlob(root, label);
 
 async function agedFile(file: string, content: string): Promise<string> {
 	await Bun.write(file, content);

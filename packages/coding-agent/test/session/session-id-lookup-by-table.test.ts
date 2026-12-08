@@ -16,8 +16,10 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { findSessionContinuation, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { useAgentDir } from "../helpers/settings-test-state";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -60,17 +62,16 @@ function transcript(id: string, cwd: string): string {
 }
 
 let tempDir: TempDir | undefined;
-let previousAgentDir = "";
+let agentCleanup: AsyncDisposableStack;
 
 beforeEach(() => {
-	previousAgentDir = getAgentDir();
-	tempDir = TempDir.createSync("@omp-session-id-by-table-");
-	setAgentDir(tempDir.join("agent"));
+	agentCleanup = new AsyncDisposableStack();
+	tempDir = agentCleanup.adopt(TempDir.createSync("@omp-session-id-by-table-"), dir => dir.removeSync());
+	useAgentDir(agentCleanup, tempDir.join("agent"));
 });
 
-afterEach(() => {
-	setAgentDir(previousAgentDir);
-	tempDir?.removeSync();
+afterEach(async () => {
+	await agentCleanup.disposeAsync();
 	tempDir = undefined;
 });
 
@@ -89,23 +90,22 @@ async function openStore(store: (typeof STORES)[number]): Promise<{
 	setMtime(file: string, mtimeMs: number): Promise<void>;
 	dispose(): Promise<void>;
 }> {
+	const cleanup = agentCleanup.use(new AsyncDisposableStack());
 	if (store.kind === "redis") {
 		const client = new RedisClient(store.url ?? "");
 		const prefix = `omp-test:id-by-table:${crypto.randomUUID()}:`;
+		cleanup.defer(() => cleanupRedisPrefix(client, prefix));
+		await RedisSessionStorage.enablePathIndex({ client, prefix });
 		return {
 			storage: await RedisSessionStorage.create({ client, prefix }),
 			another: () => RedisSessionStorage.create({ client, prefix }),
 			async setMtime(file, mtimeMs) {
 				await client.send("HSET", [`${prefix}meta`, file, String(mtimeMs)]);
 			},
-			async dispose() {
-				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length > 0) await client.send("DEL", keys);
-				client.close();
-			},
+			dispose: () => cleanup.disposeAsync(),
 		};
 	}
-	const db: LeaseDb = await openLeaseDb(store.kind, store.url ?? "");
+	const db: LeaseDb = cleanup.use(await openLeaseDb(store.kind, store.url ?? ""));
 	// The store that makes the tables makes the C index with them; dropped, the next store opens without it.
 	await (await db.open({ claims: false })).drain();
 	if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
@@ -115,9 +115,7 @@ async function openStore(store: (typeof STORES)[number]): Promise<{
 		async setMtime(file, mtimeMs) {
 			await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
 		},
-		async dispose() {
-			await db[Symbol.asyncDispose]();
-		},
+		dispose: () => cleanup.disposeAsync(),
 	};
 }
 

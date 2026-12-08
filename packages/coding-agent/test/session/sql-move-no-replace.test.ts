@@ -334,11 +334,16 @@ describe.skipIf(!process.env.OMP_TEST_SQL_POSTGRES_URL)("deleting a postgres-sto
 		const fresh = path.join(artifactsDir, "Fresh.jsonl");
 		const creator = await connect();
 		let created = false;
-		// After each statement of the delete that matches the artifacts prefix,
-		// another client creates and commits a child there once.
-		const afterPrefixStatement = async (query: string): Promise<void> => {
-			// The directory's DELETE, not the lock of its rows that comes before it (a SELECT … FOR UPDATE).
-			if (created || !query.includes("substr(path, 1,") || query.includes("FOR UPDATE")) return;
+		// After the delete's statement that takes the directory's session rows with their parts, another client
+		// creates and commits a child there once. That statement is a `WITH … (DELETE …) DELETE …` whose every
+		// bound string is under the artifacts directory: the directory prefix itself (a delete by prefix) or the
+		// child paths its lock took (a delete by key). Never the refresh's SELECT, the lock of the rows (a SELECT …
+		// FOR UPDATE), a plain DELETE (a path's own row, the parts with no row, staging parts) or a lease statement.
+		const underArtifacts = `${artifactsDir}${path.sep}`;
+		const afterDirectoryDelete = async (query: string, values: readonly unknown[] | undefined): Promise<void> => {
+			if (created || !/^\s*WITH\b[\s\S]*\bDELETE\s+FROM\b/i.test(query)) return;
+			const bound = (values ?? []).filter((value): value is string => typeof value === "string");
+			if (bound.length === 0 || !bound.every(value => value.startsWith(underArtifacts))) return;
 			created = true;
 			await creator.storage.writeText(fresh, transcript("fresh"));
 			await creator.storage.drain();
@@ -346,7 +351,7 @@ describe.skipIf(!process.env.OMP_TEST_SQL_POSTGRES_URL)("deleting a postgres-sto
 		const hooked = (transaction: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query, values) {
 				const result = await transaction.unsafe(query, values);
-				await afterPrefixStatement(query);
+				await afterDirectoryDelete(query, values);
 				return result;
 			},
 		});

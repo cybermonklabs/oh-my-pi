@@ -112,11 +112,11 @@ async function runInheritingTaskChild(options: {
 
 	const childRequests: RouteRequest[] = [];
 	const childCalls: string[] = [];
-	const childRecorder = rows.recorder(
-		model => answerFor(routeOf(model)),
-		"agent",
-		{ requests: childRequests, calls: childCalls, run: () => 1 },
-	);
+	const childRecorder = rows.recorder(model => answerFor(routeOf(model)), "agent", {
+		requests: childRequests,
+		calls: childCalls,
+		run: () => 1,
+	});
 	const realSettingsStream = settingsStream.createSettingsAwareStreamFn;
 	vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slowMode) =>
 		realSettingsStream(settings, childRecorder, slowMode),
@@ -160,9 +160,7 @@ function editToolPropertyNames(context: Context | undefined): string[] {
 }
 
 function lastReadToolResultText(context: Context | undefined): string | undefined {
-	const result = context?.messages.findLast(
-		message => message.role === "toolResult" && message.toolName === "read",
-	);
+	const result = context?.messages.findLast(message => message.role === "toolResult" && message.toolName === "read");
 	if (!result || result.role !== "toolResult") return undefined;
 	return result.content
 		.filter((part): part is { type: "text"; text: string } => part.type === "text")
@@ -308,7 +306,9 @@ describe("round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5)", () => {
 		let deepseekKeyWorks = false;
 		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
 		vi.spyOn(rows.registry, "getApiKey").mockImplementation((model, ...rest) =>
-			!deepseekKeyWorks && routeOf(model) === DEEPSEEK_ROUTE ? Promise.resolve(undefined) : getApiKey(model, ...rest),
+			!deepseekKeyWorks && routeOf(model) === DEEPSEEK_ROUTE
+				? Promise.resolve(undefined)
+				: getApiKey(model, ...rest),
 		);
 
 		const { live, requests, calls } = await rows.start({

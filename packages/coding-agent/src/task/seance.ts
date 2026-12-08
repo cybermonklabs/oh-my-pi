@@ -6,7 +6,7 @@ import { sessionFilesFromDisk } from "../internal-urls/registry-helpers";
 import seanceAssignmentTemplate from "../prompts/system/seance-assignment.md" with { type: "text" };
 import seanceTaskGuidanceTemplate from "../prompts/tools/seance-task-guidance.md" with { type: "text" };
 import { buildSessionContext, getRestorableSessionModels } from "../session/session-context";
-import { listSessionsReadOnly } from "../session/session-listing";
+import { listSessionsReadOnly, readSessionIds, sessionFilesForIdPrefix } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
 import { resolveSessionLeafId, type SessionEntry } from "../session/session-entries";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
@@ -104,7 +104,9 @@ async function validateSourceFile(file: string, storage: SessionStorage): Promis
 /**
  * Resolve an explicit session path or an unambiguous stored session id without opening its writer.
  * Ids search the caller's artifact tree, then the current project; `includeGlobal` (user-typed
- * `/seance` ids) also searches every project's sessions.
+ * `/seance` ids) also searches every project's sessions. A store with an id table finds a project's
+ * sessions of the id through it ({@link sessionFilesForIdPrefix}), reading only those files' headers;
+ * any other store reads every session of each scope.
  */
 export async function resolveSeanceSource(
 	selector: string,
@@ -143,11 +145,14 @@ export async function resolveSeanceSource(
 		if (match) return validateSourceFile(match.path, storage);
 	}
 	const sessionDir = options.sessionDirHint ?? sessionDirForCwd(options.cwd);
-	const local = await listSessionsReadOnly(sessionDir, storage);
+	// A store with an id table names the files of a matching id in one read; each is confirmed by its header.
+	const byId = await sessionFilesForIdPrefix(source, sessionDir, storage);
+	const local = byId ? await readSessionIds(byId.local, storage) : await listSessionsReadOnly(sessionDir, storage);
 	const localMatch = chooseId(local, source);
 	if (localMatch) return validateSourceFile(localMatch.path, storage);
 	if (options.includeGlobal) {
-		const matchGlobal = chooseId(await SessionManager.listAll(storage), source);
+		const global = byId ? await readSessionIds(byId.others, storage) : await SessionManager.listAll(storage);
+		const matchGlobal = chooseId(global, source);
 		if (matchGlobal) return validateSourceFile(matchGlobal.path, storage);
 	}
 	throw new Error(`Session "${label}" was not found.`);

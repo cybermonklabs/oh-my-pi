@@ -42,6 +42,7 @@ import {
 	type RedisSessionStorageOptions,
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { loadSessionFile, probeSessionFile, visitSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionReadConflictError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -1002,7 +1003,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		}
 	}
 
-	it("deleting a session removes, in one command, every key and its metadata under the directory", async () => {
+	it("deleting a session removes every key and its metadata under the directory in its one deleting script, after at most one read-only discovery and 5 repeats", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix, connect } = open(cleanup);
 		const storage = await createLoaded({ client, prefix });
@@ -1012,20 +1013,77 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		await other.writeText("/s/p/Late*[x].jsonl", "late\n");
 		await other.writeText("/s/p-sibling.jsonl", "sibling\n");
 		const send = client.send.bind(client);
-		const commands: string[] = [];
-		client.send = (command: string, args: string[]) => {
-			commands.push(command);
-			return send(command, args);
+		const calls: Array<{ command: string; reply: unknown }> = [];
+		client.send = async (command: string, args: string[]) => {
+			const reply = await send(command, args);
+			calls.push({ command, reply });
+			return reply;
 		};
 		storage.refresh = async () => {};
 
 		await storage.deleteSessionWithArtifacts("/s/p.jsonl");
 
-		expect(commands).toEqual(["EVAL"]);
+		// Before its one deleting script, a directory delete may send one read-only discovery call and up to 5 repeats.
+		expect(calls.length).toBeGreaterThanOrEqual(1);
+		expect(calls.length).toBeLessThanOrEqual(6);
+		expect(calls.every(call => call.command === "EVAL")).toBe(true);
+		const deleting = calls.filter(call => Array.isArray(call.reply) && Number(call.reply[0]) === 1);
+		const discovery = calls.filter(
+			call => Array.isArray(call.reply) && Number(call.reply[0]) === 0 && Array.isArray(call.reply[1]),
+		);
+		expect(deleting).toHaveLength(1);
+		expect(discovery.length + deleting.length).toBe(calls.length);
 		expect(await client.exists(`${prefix}file:/s/p.jsonl`)).toBe(false);
 		expect(await client.exists(`${prefix}file:/s/p/Late*[x].jsonl`)).toBe(false);
 		expect(await client.hget(`${prefix}meta`, "/s/p/Late*[x].jsonl")).toBeNull();
 		expect(await client.get(`${prefix}file:/s/p-sibling.jsonl`)).toBe("sibling\n");
+	}, 30_000);
+
+	it("readTextHeads distinguishes an existing empty file from an absent file on Redis", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		const storage = await createLoaded({ client, prefix });
+		const empty = "/s/empty.jsonl";
+		const present = "/s/present.jsonl";
+		const absent = "/s/absent.jsonl";
+		await storage.writeText(empty, "");
+		await storage.writeText(present, "hello\n");
+		await storage.drain();
+		// Remove `absent` behind the local index so the backend read must omit it while keeping `empty`.
+		await storage.writeText(absent, "temporary\n");
+		await storage.drain();
+		await client.del(`${prefix}file:${absent}`);
+
+		const heads = await storage.readTextHeads([empty, absent, present], 64);
+		expect([...heads.entries()].sort(([a], [b]) => a.localeCompare(b))).toEqual([
+			[empty, ""],
+			[present, "hello\n"],
+		]);
+	}, 30_000);
+
+	it("refreshing loader reads preserve Redis read errors and missing-file results on the capped-small path", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		const storage = await createLoaded({ client, prefix });
+		const file = "/s/capped-errors.jsonl";
+		const body = `${JSON.stringify({ type: "session", version: 3, id: "capped-read", cwd: "/work" })}\n`;
+		await storage.writeText(file, body);
+		await storage.drain();
+		await client.set(`${prefix}title`, "wrong type");
+		for (const read of [
+			() => loadSessionFile(file, storage, { refresh: true }),
+			() => visitSessionFile(file, storage, () => false, { refresh: true }),
+			() => probeSessionFile(file, storage, { refresh: true }),
+		])
+			await expect(read()).rejects.toThrow("WRONGTYPE");
+		expect(await client.get(`${prefix}file:${file}`)).toBe(body);
+		expect(await client.get(`${prefix}title`)).toBe("wrong type");
+
+		await client.del(`${prefix}title`, `${prefix}file:${file}`);
+		expect((await loadSessionFile(file, storage, { refresh: true })).sourceSize).toBeNull();
+		expect((await visitSessionFile(file, storage, () => false, { refresh: true })).sourceSize).toBeNull();
+		expect((await probeSessionFile(file, storage, { refresh: true })).header).toBeUndefined();
+		await expect(storage.readTextRefreshing!(file)).rejects.toMatchObject({ code: "ENOENT" });
 	}, 30_000);
 
 	// If this regresses, a long session's bytes on Redis come back with a character split between two
@@ -1112,6 +1170,49 @@ describe("RedisSessionStorage", () => {
 		redis = createFakeRedis();
 	}, 30_000);
 
+	for (const indexed of [false, true]) {
+		it(`a failed metadata publication ${indexed ? "completes marked rows" : "keeps unmarked partial writes"} without replaying the file write`, async () => {
+			const prefix = "publication:";
+			const file = "/s/publication.jsonl";
+			await redis.set(`${prefix}file:${file}`, "before\n");
+			await redis.hset(`${prefix}meta`, file, "1");
+			await redis.hset(`${prefix}generation`, file, "original 1");
+			if (indexed) await RedisSessionStorage.enablePathIndex({ client: redis, prefix });
+			const storage = await createLoaded({ client: redis, prefix });
+			redis.failNext("hset", new Error("publication failed"));
+
+			await expect(storage.writeText(file, "after\n")).rejects.toThrow("publication failed");
+			expect(await redis.get(`${prefix}file:${file}`)).toBe("after\n");
+			if (indexed) {
+				expect(await redis.hget(`${prefix}sizes`, file)).toBe(String(Buffer.byteLength("after\n")));
+				expect(Number(await redis.hget(`${prefix}meta`, file))).toBeGreaterThan(1);
+				expect(await redis.hget(`${prefix}generation`, file)).not.toBe("original 1");
+				expect(await redis.exists(`${prefix}paths`)).toBe(true);
+			} else {
+				expect(await redis.hget(`${prefix}meta`, file)).toBe("1");
+				expect(await redis.hget(`${prefix}generation`, file)).toBe("original 1");
+				expect(await redis.exists(`${prefix}paths`)).toBe(false);
+			}
+		}, 30_000);
+	}
+
+	it("an unmarked append to a missing file refuses a wrong-type title hash before creating the body", async () => {
+		const prefix = "missing-append:";
+		const file = "/s/not-created.jsonl";
+		await redis.set(`${prefix}title`, "wrong type");
+		const storage = await createLoaded({ client: redis, prefix });
+		const writer = storage.openWriter(file);
+		try {
+			await expect(writer.append("must not create\n")).rejects.toThrow("WRONGTYPE");
+			expect(await redis.get(`${prefix}file:${file}`)).toBeNull();
+			expect(await redis.get(`${prefix}title`)).toBe("wrong type");
+			expect(await redis.hget(`${prefix}meta`, file)).toBeNull();
+		} finally {
+			await writer.close().catch(() => undefined);
+			await storage.drain().catch(() => undefined);
+		}
+	}, 30_000);
+
 	it("indexes writeText metadata and reads content asynchronously", async () => {
 		const storage = await createLoaded({ client: redis });
 		await storage.writeText("/sessions/p/a.jsonl", "line1\nline2\n");
@@ -1140,24 +1241,28 @@ describe("RedisSessionStorage", () => {
 		expect(redis.calls.some(call => call.method === "send" && call.args[0] === "EVAL")).toBe(true);
 	}, 30_000);
 
-	it("create() warms the metadata index with STRLEN and never reads full content", async () => {
+	it("reads a prefix nobody enabled as a build without the index does, and an enabled one from its path set and size hash, never reading full content", async () => {
 		redis.strings.set("omp:sessions:file:/sessions/p/huge.jsonl", "0123456789");
 		redis.hashes.set("omp:sessions:meta", new Map([["/sessions/p/huge.jsonl", String(Date.now())]]));
+		const sent = () =>
+			redis.calls.map(call =>
+				call.method === "send" ? String((call.args[1] as string[])[0]).split("\n")[0] : call.method,
+			);
 
+		// Not enabled: the open writes nothing, and a whole listing, after the one script that finds the mark absent,
+		// reads the meta hash, SCANs the keys and measures each one with STRLEN, as the base does.
 		const storage = await createLoaded({ client: redis });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
-		// Every content read is a script (`send`), as `get` was before. The open reads no session's bytes: its only
-		// `get` is the mark of the id rows' fill, and its only script that fill, which reads each file's header on the
-		// server and returns no bytes.
-		expect(redis.calls.filter(call => call.method === "get").map(call => call.args)).toEqual([
-			["omp:sessions:ids-filled"],
-		]);
-		expect(
-			redis.calls
-				.filter(call => call.method === "send")
-				.map(call => String((call.args[1] as string[])[0]).split("\n")[0]),
-		).toEqual(["-- OMP_FILL_IDS"]);
-		expect(redis.calls.some(call => call.method === "strlen")).toBe(true);
+		expect(sent()).toEqual(["-- OMP_LOAD_INDEX", "hgetall", "scan", "strlen"]);
+		expect([...redis.strings.keys()].sort()).toEqual(["omp:sessions:file:/sessions/p/huge.jsonl"]);
+		expect([...redis.hashes.keys()].sort()).toEqual(["omp:sessions:meta"]);
+
+		// The operator enables the prefix: a whole listing is then one script over the path set and the size hash.
+		await RedisSessionStorage.enablePathIndex({ client: redis });
+		redis.calls.length = 0;
+		const enabled = await createLoaded({ client: redis });
+		expect(enabled.statSync("/sessions/p/huge.jsonl").size).toBe(10);
+		expect(sent()).toEqual(["-- OMP_LOAD_INDEX"]);
 	}, 30_000);
 
 	it("listFilesSync returns only direct children matching the glob", async () => {

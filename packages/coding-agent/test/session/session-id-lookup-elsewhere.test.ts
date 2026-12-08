@@ -12,8 +12,9 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const X = "01a1f800-3333-7000-8000-0000000000a1";
@@ -39,17 +40,19 @@ const backends = [
 
 for (const backend of backends) {
 	it.skipIf(!backend.url)(`reads no unnamed file of another project's directory (${backend.kind})`, async () => {
-		const temp = TempDir.createSync("@omp-id-lookup-elsewhere-");
-		const previousAgentDir = getAgentDir();
-		setAgentDir(temp.join("agent"));
-		const db = backend.kind === "redis" ? undefined : await openLeaseDb(backend.kind, backend.url ?? "");
+		await using cleanup = new AsyncDisposableStack();
+		const temp = cleanup.adopt(TempDir.createSync("@omp-id-lookup-elsewhere-"), dir => dir.removeSync());
+		useAgentDir(cleanup, temp.join("agent"));
+		const db = backend.kind === "redis" ? undefined : cleanup.use(await openLeaseDb(backend.kind, backend.url ?? ""));
 		const client = backend.kind === "redis" ? new RedisClient(backend.url ?? "") : undefined;
+		if (client) cleanup.defer(() => client.close());
 		const prefix = `omp-id-lookup-elsewhere:${crypto.randomUUID()}:`;
 		const open = async (): Promise<SessionStorage> =>
 			db
 				? await db.open({ claims: false, load: false })
 				: await RedisSessionStorage.create({ client: client!, prefix });
 		try {
+			if (client) await RedisSessionStorage.enablePathIndex({ client, prefix });
 			const writer = await open();
 			const storage = await open();
 			const cwd = temp.join("role");
@@ -67,17 +70,19 @@ for (const backend of backends) {
 			if (db) await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [olderBuild]);
 			else {
 				await client!.send("HDEL", [`${prefix}ids`, olderBuild]);
-				await client!.send("SREM", [`${prefix}id:${X}`, olderBuild]);
+				await client!.send("ZREM", [`${prefix}id:${X}`, olderBuild]);
 			}
 			// As the CLI opens it: the launch loads the role's own directory.
 			await storage.load?.({ dirs: [localDir] });
 			const reads: string[] = [];
 			const store = storage as unknown as Record<string, unknown>;
-			for (const method of ["readTextSlices", "readText", "readChunks"]) {
+			for (const method of ["readTextSlices", "readText", "readChunks", "readTextHeads"]) {
 				const original = store[method];
 				if (typeof original !== "function") continue;
 				store[method] = function (this: unknown, ...args: unknown[]) {
-					reads.push(String(args[0]));
+					if (method === "readTextHeads") {
+						for (const file of args[0] as string[]) reads.push(file);
+					} else reads.push(String(args[0]));
 					return (original as (...callArgs: unknown[]) => unknown).apply(this, args);
 				};
 			}
@@ -87,14 +92,10 @@ for (const backend of backends) {
 			expect(result?.session.path).toBe(found);
 			expect(reads.filter(file => file === holdsAnother || file === olderBuild)).toEqual([]);
 		} finally {
-			if (db) await db[Symbol.asyncDispose]();
 			if (client) {
 				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
 				if (keys.length > 0) await client.send("DEL", keys);
-				client.close();
 			}
-			setAgentDir(previousAgentDir);
-			temp.removeSync();
 		}
 	});
 }

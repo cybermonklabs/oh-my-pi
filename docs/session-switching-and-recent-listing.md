@@ -47,6 +47,7 @@ There are two different listing pipelines:
    - The underlying scans sort by `modified` descending; manager APIs put pinned sessions first. Stat-keyed scan results are cached; large listings use bounded parallel workers.
 
 Picker callers use `listForPicker(...)` / `listAllForPicker()`, which also drop untitled empty stubs unless pinned. Titles or discoverable first prompts preserve zero-turn sessions; tail lifecycle status prevents an answered session from being mistaken for an empty stub. Explicit ID resolution keeps the unfiltered scan.
+Whole-id candidate selection reads only each candidate file's first 4 KiB, with no tail window or line scan, so a match there has no lifecycle status; archive and continuation checks keep their own reads (see [session-operations-export-share-fork-resume.md](session-operations-export-share-fork-resume.md)).
 
 Normal per-directory scans repair the newest orphaned `.bak` created by the EPERM atomic-rewrite fallback when its primary JSONL is absent. `listSessionsReadOnly` is the non-mutating variant.
 

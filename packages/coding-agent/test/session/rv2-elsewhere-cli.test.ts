@@ -20,8 +20,9 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const X = "01a1f800-6666-7000-8000-0000000000a1";
@@ -58,12 +59,16 @@ for (const backend of backends) {
 			it.skipIf(!backend.url)(
 				`${flag} <whole id> reads only what the table names elsewhere, ${named} a file named for the id and no row (${backend.kind})`,
 				async () => {
-					const temp = TempDir.createSync("@omp-rv2-elsewhere-");
-					const previousAgentDir = getAgentDir();
+					await using cleanup = new AsyncDisposableStack();
+					const temp = cleanup.adopt(TempDir.createSync("@omp-rv2-elsewhere-"), dir => dir.removeSync());
 					const previousStorage = defaultSessionStorage();
-					setAgentDir(temp.join("agent"));
-					const db = backend.kind === "redis" ? undefined : await openLeaseDb(backend.kind, backend.url ?? "");
+					useAgentDir(cleanup, temp.join("agent"));
+					const db =
+						backend.kind === "redis"
+							? undefined
+							: cleanup.use(await openLeaseDb(backend.kind, backend.url ?? ""));
 					const client = backend.kind === "redis" ? new RedisClient(backend.url ?? "") : undefined;
+					if (client) cleanup.defer(() => client.close());
 					const prefix = `omp-rv2-elsewhere:${crypto.randomUUID()}:`;
 					const open = async (): Promise<SessionStorage> =>
 						db
@@ -71,6 +76,7 @@ for (const backend of backends) {
 							: await RedisSessionStorage.create({ client: client!, prefix });
 					let manager: SessionManager | undefined;
 					try {
+						if (client) await RedisSessionStorage.enablePathIndex({ client, prefix });
 						const writer = await open();
 						const cwd = temp.join("role");
 						const otherCwd = temp.join("other");
@@ -98,7 +104,7 @@ for (const backend of backends) {
 							if (db) await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [file]);
 							else {
 								await client!.send("HDEL", [`${prefix}ids`, file]);
-								await client!.send("SREM", [`${prefix}id:${X}`, file]);
+								await client!.send("ZREM", [`${prefix}id:${X}`, file]);
 							}
 						}
 						const storage = await open();
@@ -106,11 +112,22 @@ for (const backend of backends) {
 						const reads: string[] = [];
 						const loads: string[] = [];
 						const store = storage as unknown as Record<string, unknown>;
-						for (const method of ["readTextSlices", "readText", "readTextFrom", "readChunks", "scanLines"]) {
+						for (const method of [
+							"readTextSlices",
+							"readText",
+							"readTextFrom",
+							"readChunks",
+							"readTextHeads",
+							"readTextRefreshing",
+							"readChunksRefreshing",
+							"scanLines",
+						]) {
 							const original = store[method];
 							if (typeof original !== "function") continue;
 							store[method] = function (this: unknown, ...args: unknown[]) {
-								reads.push(String(args[0]));
+								if (method === "readTextHeads") {
+									for (const file of args[0] as string[]) reads.push(file);
+								} else reads.push(String(args[0]));
 								return (original as (...callArgs: unknown[]) => unknown).apply(this, args);
 							};
 						}
@@ -161,14 +178,10 @@ for (const backend of backends) {
 					} finally {
 						await manager?.close().catch(() => undefined);
 						setDefaultSessionStorage(previousStorage);
-						if (db) await db[Symbol.asyncDispose]();
 						if (client) {
 							const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
 							if (keys.length > 0) await client.send("DEL", keys);
-							client.close();
 						}
-						setAgentDir(previousAgentDir);
-						temp.removeSync();
 					}
 				},
 			);

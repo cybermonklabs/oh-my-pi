@@ -124,7 +124,7 @@ async function redisRows(client: RedisClient, prefix: string): Promise<Row[]> {
 	const sets = ((await client.send("KEYS", [`${order}*`])) as string[]).filter(k => k !== order).sort();
 	expect(sets).toEqual([...paths.keys()].map(i => `${order}${i}`).sort());
 	for (const [i, members] of paths)
-		expect(((await client.send("SMEMBERS", [`${order}${i}`])) as string[]).sort()).toEqual(members.sort());
+		expect(((await client.send("ZRANGE", [`${order}${i}`, "0", "-1"])) as string[]).sort()).toEqual(members.sort());
 	return rows;
 }
 
@@ -138,6 +138,7 @@ async function redisFiles(client: RedisClient, prefix: string): Promise<Map<stri
 async function redisHarness(url: string): Promise<Harness & { client: RedisClient; prefix: string }> {
 	const prefix = `rv-m2r2:${crypto.randomUUID()}:`;
 	const client = new RedisClient(url);
+	await RedisSessionStorage.enablePathIndex({ client, prefix });
 	const storage = await RedisSessionStorage.create({ client, prefix });
 	const stores: Store[] = [storage];
 	return {
@@ -297,15 +298,18 @@ describe("rv m2r2", () => {
 			try {
 				for (let n = 0; n < 640; n++)
 					await seedOlder(admin, prefix, file(1000 + n, `/sessions/--d${n % 7}--`), variedBody(n));
-				// Four stores open the prefix at once.
+				// Four operator steps enable the same prefix concurrently before their stores open.
 				const stores = await Promise.all(
-					clients.map((client, i) => RedisSessionStorage.create({ client, prefix, scanCount: 23 + i * 17 })),
+					clients.map(async (client, i) => {
+						const options = { client, prefix, scanCount: 23 + i * 17 };
+						await RedisSessionStorage.enablePathIndex(options);
+						return RedisSessionStorage.create(options);
+					}),
 				);
 				const rows = await redisRows(admin, prefix);
 				expect(rows).toEqual(await expectedOf(admin, prefix));
 				expect(rows.length).toBe((640 / 8) * 2);
-				expect(await admin.get(`${prefix}ids-filled`)).toBe("1");
-				// A later open fills nothing more: its only fill-related call is the mark's GET.
+				// A new store reads the completed index without a key scan or another fill.
 				const sent: string[] = [];
 				const spy = new Proxy(admin, {
 					get(target, key) {
@@ -317,8 +321,22 @@ describe("rv m2r2", () => {
 						};
 					},
 				});
-				await RedisSessionStorage.create({ client: spy as unknown as RedisClient, prefix });
-				expect(sent.filter(c => c.includes("OMP_FILL_IDS"))).toEqual([]);
+				const scans = async () => {
+					const info = String(await admin.send("INFO", ["commandstats"]));
+					return Number(/^cmdstat_scan:calls=(\d+)/m.exec(info)?.[1] ?? 0);
+				};
+				const before = await scans();
+				const fresh = await RedisSessionStorage.create({ client: spy as unknown as RedisClient, prefix });
+				await fresh.refresh();
+				const [firstPath, firstId] = rows[0];
+				expect((await fresh.findPathsById(firstId))?.some(row => row.path === firstPath)).toBe(true);
+				const scanDelta = (await scans()) - before;
+				expect(fresh.listAllSync().sort()).toEqual([...(await redisFiles(admin, prefix)).keys()].sort());
+				expect(scanDelta).toBe(0);
+				console.log(
+					"D_FILL_NEW_STORE",
+					JSON.stringify({ commands: sent, scans: scanDelta, files: fresh.listAllSync().length }),
+				);
 				for (const s of stores) await s.drain();
 			} finally {
 				const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
@@ -340,15 +358,13 @@ describe("rv m2r2", () => {
 				const older = (n: number) => file(2000 + n, `/sessions/--o${n % 5}--`);
 				for (let n = 0; n < 300; n++) await seedOlder(admin, prefix, older(n), header(sid(2000 + n)) + turn("o"));
 				await seedOlder(admin, prefix, older(300), slot());
-				await admin.send("DEL", [`${prefix}ids-filled`]);
 				await s1.refresh?.();
 				const moved = `${older(7)}.moved.jsonl`;
 				const fresh = file(2999, "/sessions/--new--");
 				const lateOlder = older(301);
 				let batch = 0;
 				const during = async () => {
-					// This build: rewrite an older file to another id, complete the header of an older slot-only file,
-					// delete one, move one, write a new one; an older build writes one too.
+					// Rewrite an older file, complete a slot-only header, delete one, move one, and create two files.
 					await s1.writeText(older(3), header(sid(9003)) + turn("rewritten"));
 					const w = s1.openWriter(older(300));
 					await w.append(header(sid(2300)) + turn("completed"));
@@ -357,7 +373,8 @@ describe("rv m2r2", () => {
 					await s1.rename(older(7), moved);
 					await s1.writeText(fresh, header(sid(2999)) + turn("fresh"));
 					await s1.drain();
-					await seedOlder(admin, prefix, lateOlder, header(sid(2301)) + turn("late older"));
+					await s1.writeText(lateOlder, header(sid(2301)) + turn("late older"));
+					await s1.drain();
 				};
 				const filler: RedisClient = new Proxy(fillerClient, {
 					get(target, key) {
@@ -371,7 +388,7 @@ describe("rv m2r2", () => {
 						};
 					},
 				});
-				await RedisSessionStorage.create({ client: filler, prefix, scanCount: 40 });
+				await RedisSessionStorage.enablePathIndex({ client: filler, prefix, scanCount: 40 });
 				const rows = await redisRows(admin, prefix);
 				const want = await expectedOf(admin, prefix);
 				const missing = want.filter(([p]) => !rows.some(([q]) => q === p)).map(([p]) => p);
@@ -384,8 +401,8 @@ describe("rv m2r2", () => {
 				for (const p of [older(3), older(300), fresh])
 					expect(rows.find(([q]) => q === p)).toEqual(want.find(([q]) => q === p));
 				expect(rows.some(([p]) => p === older(5))).toBe(false);
-				// Only a file this build moved before the fill reached it, or an older build wrote during it, may miss.
-				expect(missing.filter(p => p !== moved && p !== lateOlder)).toEqual([]);
+				// Every file written or moved during the fill comes from this build and keeps its id row.
+				expect(missing).toEqual([]);
 			} finally {
 				const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
 				if (keys.length > 0) await admin.send("DEL", keys);

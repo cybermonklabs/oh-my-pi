@@ -1,8 +1,9 @@
-import { describe, expect, test, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { RedisClient } from "bun";
-import { getAgentDir, setAgentDir, getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
@@ -46,11 +47,20 @@ const backends = [
 	...(process.env.OMP_TEST_SQL_MYSQL_URL ? ["mysql"] : []),
 	...(process.env.OMP_TEST_REDIS_URL ? ["redis"] : []),
 ];
+let fixtures: AsyncDisposableStack;
+beforeEach(() => {
+	fixtures = new AsyncDisposableStack();
+});
+afterEach(async () => {
+	await fixtures.disposeAsync();
+});
+
 async function world(kind: string) {
-	const tmp = TempDir.createSync("@review-m2b-sol-");
-	const oldAgent = getAgentDir();
+	const cleanup = fixtures.use(new AsyncDisposableStack());
+	const tmp = cleanup.adopt(TempDir.createSync("@review-m2b-sol-"), dir => dir.removeSync());
 	const oldStore = defaultSessionStorage();
-	setAgentDir(tmp.join("agent"));
+	cleanup.defer(() => setDefaultSessionStorage(oldStore));
+	useAgentDir(cleanup, tmp.join("agent"));
 	const cwd = tmp.join("role");
 	const otherCwd = tmp.join("other");
 	fs.mkdirSync(cwd, { recursive: true });
@@ -67,9 +77,22 @@ async function world(kind: string) {
 							: "sqlite",
 				);
 	const redis = kind === "redis" ? new RedisClient(process.env.OMP_TEST_REDIS_URL!) : undefined;
+	if (db) cleanup.use(db);
+	if (redis) {
+		const client = redis;
+		cleanup.defer(() => client.close());
+	}
 	const prefix = `review-m2b-sol:${crypto.randomUUID()}:`;
+	if (redis) {
+		const client = redis;
+		cleanup.defer(async () => {
+			const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
+			if (keys.length > 0) await client.send("DEL", keys);
+		});
+	}
 	const open = async () =>
 		db ? await db.open({ claims: false, load: false }) : await RedisSessionStorage.create({ client: redis!, prefix });
+	if (redis) await RedisSessionStorage.enablePathIndex({ client: redis, prefix });
 	const writer = await open();
 	await writer.refresh?.();
 	if (kind === "postgres-no-c" && "findPathsById" in writer) await db!.sql(`DROP INDEX IF EXISTS ${db!.table}_cpath`);
@@ -78,6 +101,9 @@ async function world(kind: string) {
 	const dir = SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 	const other = SessionManager.getDefaultSessionDir(otherCwd, undefined, storage);
 	const managers: SessionManager[] = [];
+	cleanup.defer(async () => {
+		for (const manager of managers) await manager.close().catch(() => {});
+	});
 	return {
 		tmp,
 		cwd,
@@ -98,21 +124,10 @@ async function world(kind: string) {
 			if (db) await db.sql(`DELETE FROM ${db.table}_ids WHERE path = @1`, [file]);
 			else {
 				await redis!.send("HDEL", [`${prefix}ids`, file]);
-				await redis!.send("SREM", [`${prefix}id:${X}`, file]);
+				await redis!.send("ZREM", [`${prefix}id:${X}`, file]);
 			}
 		},
-		async close() {
-			for (const manager of managers) await manager.close().catch(() => {});
-			setDefaultSessionStorage(oldStore);
-			if (db) await db[Symbol.asyncDispose]();
-			if (redis) {
-				const keys = (await redis.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length) await redis.send("DEL", keys);
-				redis.close();
-			}
-			setAgentDir(oldAgent);
-			tmp.removeSync();
-		},
+		close: () => cleanup.disposeAsync(),
 	};
 }
 for (const kind of backends)
@@ -142,16 +157,23 @@ for (const kind of backends)
 				// read (a slice from offset 0 within the listing's head window, no tail), never in full and never by
 				// another path.
 				const HEAD_WINDOW_BYTES = 4096; // SESSION_LIST_PREFIX_BYTES in session-listing.ts
-				const unrelatedReads: Array<{ method: string; args: unknown[]; continuation: boolean }> = [];
+				const unrelatedReads: Array<{ method: string; via: string; args: unknown[]; continuation: boolean }> = [];
 				const store = w.storage as unknown as Record<string, unknown>;
 				const restores: Array<() => void> = [];
-				for (const method of ["readTextSlices", "readText", "readChunks"]) {
+				for (const method of ["readTextSlices", "readText", "readChunks", "readTextHeads"]) {
 					const original = store[method];
 					if (typeof original !== "function") continue;
 					store[method] = function (this: unknown, ...args: unknown[]) {
-						if (args[0] === unrelated) {
+						const batched = method === "readTextHeads" && Array.isArray(args[0]) && args[0].includes(unrelated);
+						if (args[0] === unrelated || batched) {
 							const continuation = (new Error().stack ?? "").includes("continuationsAfter");
-							unrelatedReads.push({ method, args: args.slice(1), continuation });
+							// A requested batched head is the same per-path prefix read, with no tail.
+							unrelatedReads.push({
+								method: batched ? "readTextSlices" : method,
+								via: method,
+								args: batched ? [args[1], 0] : args.slice(1),
+								continuation,
+							});
 						}
 						return (original as (...callArgs: unknown[]) => unknown).apply(this, args);
 					};

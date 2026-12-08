@@ -1,7 +1,7 @@
 // A reviewer's two cases of a local id-prefix resume (from `test/session/round2-sol.test.ts`), unchanged except
 // formatting: a canonical prefix reads the id table, not unrelated sessions (LOCAL_PREFIX), and the CLI never opens a
 // file whose stored header names another id (LOCAL_REPLACED_CLI); its `world` helper keeps only what the two use.
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -11,8 +11,9 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const X = "01a1f800-1111-7000-8000-0000000000a1";
@@ -35,11 +36,20 @@ const kinds = [
 	...(process.env.OMP_TEST_SQL_MYSQL_URL ? ["mysql"] : []),
 	...(process.env.OMP_TEST_REDIS_URL ? ["redis"] : []),
 ];
+let fixtures: AsyncDisposableStack;
+beforeEach(() => {
+	fixtures = new AsyncDisposableStack();
+});
+afterEach(async () => {
+	await fixtures.disposeAsync();
+});
+
 async function world(kind: string) {
-	const tmp = TempDir.createSync("@round2-sol-");
-	const previousDir = getAgentDir();
+	const cleanup = fixtures.use(new AsyncDisposableStack());
+	const tmp = cleanup.adopt(TempDir.createSync("@round2-sol-"), dir => dir.removeSync());
 	const previousStore = defaultSessionStorage();
-	setAgentDir(tmp.join("agent"));
+	cleanup.defer(() => setDefaultSessionStorage(previousStore));
+	useAgentDir(cleanup, tmp.join("agent"));
 	const cwd = tmp.join("role");
 	const elsewhere = tmp.join("other");
 	fs.mkdirSync(cwd, { recursive: true });
@@ -56,9 +66,22 @@ async function world(kind: string) {
 							: "sqlite",
 				);
 	const redis = kind === "redis" ? new RedisClient(process.env.OMP_TEST_REDIS_URL!) : undefined;
+	if (db) cleanup.use(db);
+	if (redis) {
+		const client = redis;
+		cleanup.defer(() => client.close());
+	}
 	const prefix = `round2-sol:${crypto.randomUUID()}:`;
+	if (redis) {
+		const client = redis;
+		cleanup.defer(async () => {
+			const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
+			if (keys.length > 0) await client.send("DEL", keys);
+		});
+	}
 	const open = async () =>
 		db ? await db.open({ claims: false, load: false }) : await RedisSessionStorage.create({ client: redis!, prefix });
+	if (redis) await RedisSessionStorage.enablePathIndex({ client: redis, prefix });
 	const writer = await open();
 	await writer.refresh?.();
 	if (kind === "postgres-no-c" && "findPathsById" in writer) await db!.sql(`DROP INDEX IF EXISTS ${db!.table}_cpath`);
@@ -67,6 +90,9 @@ async function world(kind: string) {
 	const dir = SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 	const other = SessionManager.getDefaultSessionDir(elsewhere, undefined, storage);
 	const managers: SessionManager[] = [];
+	cleanup.defer(async () => {
+		for (const manager of managers) await manager.close().catch(() => {});
+	});
 	return {
 		tmp,
 		cwd,
@@ -82,18 +108,7 @@ async function world(kind: string) {
 			await writer.drain();
 			return file;
 		},
-		async close() {
-			for (const m of managers) await m.close().catch(() => {});
-			setDefaultSessionStorage(previousStore);
-			setAgentDir(previousDir);
-			if (db) await db[Symbol.asyncDispose]();
-			if (redis) {
-				const keys = (await redis.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length) await redis.send("DEL", keys);
-				redis.close();
-			}
-			tmp.removeSync();
-		},
+		close: () => cleanup.disposeAsync(),
 	};
 }
 for (const kind of kinds)
@@ -116,8 +131,16 @@ for (const kind of kinds)
 					reads.push(args[0]);
 					return originalSlices(...args);
 				});
+				const originalHeads = w.storage.readTextHeads?.bind(w.storage);
+				const heads = originalHeads
+					? spyOn(w.storage, "readTextHeads").mockImplementation((files, bytes) => {
+							for (const file of files) reads.push(file);
+							return originalHeads(files, bytes);
+						})
+					: undefined;
 				const result = await resolveResumableSession(X.slice(0, 8), w.cwd, undefined, w.storage);
 				slices.mockRestore();
+				heads?.mockRestore();
 				console.log(
 					"LOCAL_PREFIX",
 					kind,

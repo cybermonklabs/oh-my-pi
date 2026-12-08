@@ -1,4 +1,5 @@
-import { logger, toError } from "@oh-my-pi/pi-utils";
+import { toError } from "@oh-my-pi/pi-utils";
+import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
@@ -66,97 +67,259 @@ const STAGING_PART_BYTES = 1024 * 1024;
 /** Most bytes one window of a chunked read (`readChunks`) fetches. */
 const READ_WINDOW_BYTES = 1024 * 1024;
 /**
- * A command Redis refuses this user, as it reports it: `NOPERM` (Redis 7 and
- * later, and a command outside a script), or, for a command inside a script
- * on Redis 6, a message of its own inside the script's error.
+ * The refusal Redis gives when this user may not access a key a command
+ * declares, before it runs the command: Redis 7 and later, then Redis 6. A
+ * script that Redis refused so ran none of its commands. A command inside a
+ * running script reports an ACL failure in another form (`ERR ACL failure in
+ * script…`, or on Redis 6 `ERR Error running script…`), which never matches.
  */
-const REDIS_REFUSAL =
-	/\bNOPERM\b|The user executing the script can't (run this command|access at least one of the keys)/;
+const KEY_REFUSAL =
+	/^NOPERM (No permissions to access a key|this user has no permissions to access one of the keys used as arguments)$/;
+/** Redis 6's reply to `EVAL_RO`, a command Redis 7 added. */
+const NO_EVAL_RO = /^ERR unknown command [`']EVAL_RO[`']/i;
 
-// The id rows: the hash `<prefix>ids` maps each stored file whose header
-// names a session id to that id (`storedSessionHeader`), the set
-// `<prefix>id:<id>` holds the paths of each id, and the sorted set
-// `<prefix>id:` holds every id that has a path, in lexical order, so an id
-// prefix is one `ZRANGEBYLEX`. The sorted set's key is also the prefix of each
-// id's set (an id is never empty), so a script passes it once. The scripts
-// that write a file keep them: a full write and the swap of a staged one set
-// the path's id, an append that starts the file or completes its header line
-// too, a move moves it and a delete deletes it; a fill gives a row to each
-// file written before them (FILL_IDS_SCRIPT).
+/**
+ * Whether Redis refused this user `command` itself before running it: `NOPERM … permissions to run the
+ * '<command>' command` (Redis 6 adds "or its subcommand"). A command that a running script calls is refused
+ * in another form (see {@link KEY_REFUSAL}), or under its own name.
+ */
+function commandRefused(message: string, command: string): boolean {
+	return (
+		message.startsWith("NOPERM ") &&
+		message.toLowerCase().includes(`permissions to run the '${command.toLowerCase()}' command`)
+	);
+}
+
+/** Whether Redis refused `command`, or a key it declares, before running it: the script ran none of its commands. */
+function refusedAtDispatch(error: unknown, command: string): boolean {
+	const message = toError(error).message;
+	return KEY_REFUSAL.test(message) || commandRefused(message, command);
+}
+
+// The operator's mark of a prefix's path index, `<prefix>path-index`: absent
+// while the index is off, `filling:<token>` while the enabling step with that
+// token fills it, `done:<token>` once that step recorded its fill. Every
+// script that writes a file takes the base's keys first and, from a client
+// whose user may access them (see `#write`), the derived keys (the id rows, the
+// path set and the size hash) and the mark last. Each script reads the mark
+// itself before its first write: while it is absent, and from a client that
+// passes only the base's keys, it writes only the base's keys, as a build
+// without the index does; while the prefix is filling or done it keeps every
+// derived key in the same script. Its reply ends with 1 when it found the mark
+// (filling or done), else 0: the mark the client last saw (`#indexSeen`). A
+// read trusts the derived keys only where the mark reads `done:` in the same
+// script. A mark of another type fails the script's GET, before any write.
+function indexMode(baseKeys: number): string {
+	return `local INDEXED = false
+if #KEYS > ${baseKeys} then
+	local mark = redis.call("GET", KEYS[#KEYS])
+	INDEXED = mark ~= false
+end`;
+}
+
+/** Whether the mark in KEYS[n] reads `done:`: the test of a read that trusts the derived keys. */
+function indexDone(n: number): string {
+	return `local function index_done()
+	local mark = redis.call("GET", KEYS[${n}])
+	return mark ~= false and string.sub(mark, 1, 5) == "done:"
+end`;
+}
+
+// The id rows: the hash `<prefix>ids` maps each stored file whose header names
+// a session id to that id; `<prefix>id:<id>` is a score-zero sorted set of
+// that id's paths, and the sorted set `<prefix>id:` holds every id that has a
+// path, in byte order. While the prefix is filling or enabled, every script
+// that writes a file checks each actual metadata/index command and key type
+// before its first write, runs its native file command first, and then
+// publishes every row in the same script.
 //
-// Redis keeps a failed script's earlier writes, so every script that writes a
-// file orders its writes so that a failure at any of them leaves at most an
-// extra id row, which an id read passes over (it reads each file's header, and
-// ID_PATHS_SCRIPT leaves out a path whose key is gone), and never a stored file
-// without its row: `id_offer` adds the path to its new id's set before the
-// file's write (one more candidate until the write lands), and `id_settle`,
-// after the file's write and its metadata, sets the path's id in the hash and
-// takes the path out of its old id's set. The hash so holds the id the path's
-// last write that ran to its end gave it, and a move or a delete takes the old
-// id from it. A move gives the destination the id the moved bytes' header
-// names, read in its script (see MOVE_SCRIPT). Each script also checks, before
-// its first write, that it can run each write to its end: it reads every key
-// it writes, so one that holds another type fails that read, and, on Redis 7
-// and later, asks `redis.acl_check_cmd` whether this user may run each write
-// command on its keys (`may`, `may_hashes`), so a command the user may not run
-// fails the script there with NOPERM. Redis 6 has no such call: there the
-// write the user may not run fails the script, and the order above holds.
-// `id_read` does both checks for the id keys `id_offer` and `id_settle` may
-// write for `path` (those that give it `id` only when `id` is not ""), and
-// returns the path's id, or false.
-const ID_ROWS = `local function may(command, ...)
-	if redis.acl_check_cmd and not redis.acl_check_cmd(command, ...) then
+// Permission preflights. Redis 7 and later check each actual command/key tuple
+// with `redis.acl_check_cmd`. Redis 6 has no dry-run call; its first-argument
+// ACL rules check the actual key, so a probe there runs that command on the
+// actual key and writes nothing: HSET and ZADD with valid arity and invalid
+// syntax (they fail their own syntax check after the ACL check, before they
+// read the key), and HDEL and ZREM of a field or member proven absent. A probe
+// name is ordinary data, never reserved: it starts at `<probe base>:permission-probe`
+// and takes another "." while a read proves nothing about its absence. Each
+// absence proof reads only what the operation reads anyway (HGET of the hash,
+// ZSCORE of the path set), or reads nothing:
+// - a hash field: HGET of that hash;
+// - a path-set member: ZSCORE of the path set (`may_paths` reads it too);
+// - a member of `<prefix>id:<id>`: HGET of the id hash, by invariant I1;
+// - a member of the id order: none, by invariant I2.
+// Invariants of a filling or enabled prefix, given the enabling precondition
+// in docs/session.md (only this build writes it, the enabling step began from
+// no derived key, and no other client writes the derived keys): I1, a path is a member of
+// `<prefix>id:<id>` exactly when the id hash maps it to that id; I2, every id
+// in the id order is a stored id key (`sessionIdKey`, Lua `string.lower`),
+// which has no ASCII capital letter; I3, an id is in the id order exactly when
+// its sorted set has a member. Each script keeps them, since it publishes the
+// id hash, the per-id sorted sets and the id order together, after every
+// preflight passed. ZCARD of a per-id key reads its type and member count.
+function idRows(probeBase: string): string {
+	return `local PROBE = ${probeBase} .. ":permission-probe"
+local checked = {}
+local function first(command, key)
+	local keys = checked[command]
+	if not keys then
+		keys = {}
+		checked[command] = keys
+	end
+	if keys[key] then return false end
+	keys[key] = true
+	return true
+end
+local function syntax_refused(probe, expected)
+	if type(probe) ~= "table" or not probe.err or
+		not string.find(string.lower(probe.err), expected, 1, true) then
+		error(type(probe) == "table" and probe.err or "Unexpected permission probe reply")
+	end
+end
+local function removal_probe(command, key, absent)
+	local probe = redis.pcall(command, key, absent)
+	if type(probe) == "table" and probe.err then error(probe.err) end
+end
+local function acl(command, ...)
+	if not redis.acl_check_cmd(command, ...) then
 		error({err = "NOPERM this user has no permissions to run the '" .. command .. "' command this script runs"})
 	end
 end
-local function may_hashes(path, ...)
-	for _, hash in ipairs({...}) do
-		may("HSET", hash, path, "")
-		may("HDEL", hash, path)
+local function may(command, ...)
+	if redis.acl_check_cmd then return acl(command, ...) end
+	local key = ...
+	if command == "HSET" then
+		if first(command, key) then syntax_refused(redis.pcall("HSET", key, "", "", ""), "wrong number of arg") end
+	elseif command == "ZADD" then
+		if first(command, key) then syntax_refused(redis.pcall("ZADD", key, "NX", "XX", 0, ""), "xx and nx options") end
+	elseif command == "HDEL" then
+		if first(command, key) then
+			local field = PROBE
+			while redis.call("HGET", key, field) do field = field .. "." end
+			removal_probe("HDEL", key, field)
+		end
+	elseif command == "ZREM" then
+		error("A ZREM preflight needs its absence proof")
+	end
+end
+local function may_zrem(key, member, candidate, absent)
+	if redis.acl_check_cmd then return acl("ZREM", key, member) end
+	if not first("ZREM", key) then return end
+	while not absent(candidate) do candidate = candidate .. "." end
+	removal_probe("ZREM", key, candidate)
+end
+local function may_zrem_path(paths, path)
+	may_zrem(paths, path, PROBE, function(member) return not redis.call("ZSCORE", paths, member) end)
+end
+local id_counts = {}
+local function plan_member(ids, order, id, path, present)
+	local key = order .. id
+	local state = id_counts[key]
+	if not state then
+		state = {order = order, id = id, count = redis.call("ZCARD", key), members = {}}
+		id_counts[key] = state
+	end
+	local before = state.members[path]
+	if before == nil then before = redis.call("HGET", ids, path) == id end
+	if before ~= present then state.count = state.count + (present and 1 or -1) end
+	state.members[path] = present
+end
+local function may_unlist(ids, order, path, id)
+	may_zrem(order .. id, path, PROBE, function(member) return redis.call("HGET", ids, member) ~= id end)
+	plan_member(ids, order, id, path, false)
+end
+local function ids_ready()
+	for _, state in pairs(id_counts) do
+		if state.count == 0 then
+			may_zrem(state.order, state.id, "ID-ORDER-PERMISSION-PROBE", function(member)
+				return string.find(member, "%u") ~= nil
+			end)
+		end
 	end
 end
 local function id_read(ids, order, path, id)
-	may("HDEL", ids, path)
-	may("ZREM", order, "")
-	redis.call("ZCARD", order)
+	if not INDEXED then return false end
 	local old = redis.call("HGET", ids, path)
-	if old then
-		may("SREM", order .. old, path)
-		redis.call("SCARD", order .. old)
-	end
+	redis.call("ZCARD", order)
+	if old == id or (not old and id == "") then return old end
 	if id ~= "" then
 		may("HSET", ids, path, id)
 		may("ZADD", order, "0", id)
-		may("SADD", order .. id, path)
-		redis.call("SCARD", order .. id)
+		may("ZADD", order .. id, "0", path)
+		plan_member(ids, order, id, path, true)
+	else
+		may("HDEL", ids, path)
 	end
+	if old then may_unlist(ids, order, path, old) end
 	return old
 end
 local function id_offer(order, path, old, id)
-	if id == "" or old == id then
-		return
-	end
-	redis.call("SADD", order .. id, path)
+	if not INDEXED or id == "" or old == id then return end
+	redis.call("ZADD", order .. id, 0, path)
 	redis.call("ZADD", order, 0, id)
 end
 local function id_unlist(order, path, id)
-	redis.call("SREM", order .. id, path)
-	if redis.call("SCARD", order .. id) == 0 then
-		redis.call("ZREM", order, id)
-	end
+	if not INDEXED then return end
+	redis.call("ZREM", order .. id, path)
+	if redis.call("ZCARD", order .. id) == 0 then redis.call("ZREM", order, id) end
 end
 local function id_settle(ids, order, path, old, id)
-	if old == id or (not old and id == "") then
-		return
-	end
+	if not INDEXED or old == id or (not old and id == "") then return end
 	if id == "" then
 		redis.call("HDEL", ids, path)
 	else
 		redis.call("HSET", ids, path, id)
 	end
-	if old then
-		id_unlist(order, path, old)
+	if old then id_unlist(order, path, old) end
+end`;
+}
+
+// The caller preflighted every command and key in publish. Complete this
+// idempotent publication after a native file mutation: Lua keeps earlier writes
+// on error. Never repeat SET, APPEND or RENAME or require an undo grant. A fill
+// uses the same completion for its preflighted rows, without changing any file.
+// The original error still reaches the caller. Unmarked writes, appends, moves
+// and unlinks pass legacy: their metadata publication runs once, in the base's
+// command order, and a failure keeps exactly the base's earlier writes.
+const COMPLETE_WRITE = `local function complete_write(publish, legacy)
+	if legacy then return publish() end
+	local ok, err = pcall(publish)
+	if not ok then
+		publish()
+		error(err)
 	end
+end`;
+
+// The path index: the sorted set `<prefix>paths` holds every stored file's
+// path (score 0, so it orders by bytes, and a directory is one bounded
+// `ZRANGEBYLEX`), and the hash `<prefix>sizes` each path's byte length. The
+// scripts that write a file keep both, in the script that changes its bytes:
+// a full write, the swap of a staged one and an append, a move and a delete;
+// the enabling step's fill gives them the files written before (FILL_INDEX_SCRIPT).
+// `may_paths` checks actual-key type/ACL permissions before any publication.
+// `path_offer` and `path_settle` run after the native file mutation, in that
+// same script, after every index and metadata command passed its preflight.
+const PATH_INDEX = `local function may_paths(paths, sizes, path)
+	if not INDEXED then
+		return
+	end
+	may("ZADD", paths, "0", path)
+	may("HSET", sizes, path, "")
+	may("HDEL", sizes, path)
+	redis.call("ZSCORE", paths, path)
+	redis.call("HGET", sizes, path)
+end
+local function path_offer(paths, sizes, path)
+	if not INDEXED then
+		return
+	end
+	redis.call("ZADD", paths, 0, path)
+	redis.call("HDEL", sizes, path)
+end
+local function path_settle(sizes, path, size)
+	if not INDEXED then
+		return
+	end
+	redis.call("HSET", sizes, path, size)
 end`;
 
 // The session header a script reads, by the rule `storedSessionHeader`
@@ -326,18 +489,21 @@ end`;
 // chunked read compares the generation at each window (READ_WINDOW_SCRIPT).
 //
 // KEYS[1] is the file key, KEYS[2] the meta hash, KEYS[3] the title hash,
-// KEYS[4] the generation hash, KEYS[5] the id hash and KEYS[6] the id order
-// (see ID_ROWS); ARGV the content, the session's path, its mtime, "1" with its
+// KEYS[4] the generation hash, KEYS[5] the id hash, KEYS[6] the id order
+// (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
+// PATH_INDEX); ARGV the content, the session's path, its mtime, "1" with its
 // title metadata (else "0" and ""), the size the write expects the key to have
 // ("" for any, -1 for none), the new generation's token and the id the
-// content's header names ("" for none). A size other than the expected writes
-// nothing and returns {0, the size or -1}. Before the SET, its first write, the
-// script reads the hashes and checks its writes (see ID_ROWS), so one it could
-// not run fails it there, and it changes nothing; the path joins its new id's
-// set before the SET, and the hash and the old id's set change after the
-// metadata (see ID_ROWS).
+// content's header names ("" for none). Returns {1, the content's byte length,
+// the mark} (see indexMode); a size other than the expected writes nothing and
+// returns {0, the size or -1, the mark}. On a filling or enabled prefix every
+// actual metadata/index type and command is checked before SET. An unmarked
+// prefix keeps the base's hash reads and SET/metadata order, including errors.
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
-${ID_ROWS}
+${indexMode(4)}
+${idRows("KEYS[#KEYS]")}
+${COMPLETE_WRITE}
+${PATH_INDEX}
 local expected = ARGV[6]
 if expected ~= "" then
 	local actual = -1
@@ -345,17 +511,26 @@ if expected ~= "" then
 		actual = redis.call("STRLEN", KEYS[1])
 	end
 	if actual ~= tonumber(expected) then
-		return {0, actual}
+		return {0, actual, INDEXED and 1 or 0}
 	end
 end
 redis.call("HGET", KEYS[2], ARGV[2])
 redis.call("HGET", KEYS[3], ARGV[2])
 redis.call("HGET", KEYS[4], ARGV[2])
-may("SET", KEYS[1], "")
-may_hashes(ARGV[2], KEYS[2], KEYS[3], KEYS[4])
+if INDEXED then
+	may("SET", KEYS[1], "")
+	may("HSET", KEYS[2], ARGV[2], ARGV[3])
+	may(ARGV[4] == "1" and "HSET" or "HDEL", KEYS[3], ARGV[2], ARGV[5])
+	may("HSET", KEYS[4], ARGV[2], ARGV[7] .. " " .. ARGV[3])
+end
+may_paths(KEYS[7], KEYS[8], ARGV[2])
 local old = id_read(KEYS[5], KEYS[6], ARGV[2], ARGV[8])
-id_offer(KEYS[6], ARGV[2], old, ARGV[8])
+ids_ready()
 redis.call("SET", KEYS[1], ARGV[1])
+complete_write(function()
+id_offer(KEYS[6], ARGV[2], old, ARGV[8])
+path_offer(KEYS[7], KEYS[8], ARGV[2])
+path_settle(KEYS[8], ARGV[2], string.len(ARGV[1]))
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 if ARGV[4] == "1" then
 	redis.call("HSET", KEYS[3], ARGV[2], ARGV[5])
@@ -364,7 +539,8 @@ else
 end
 redis.call("HSET", KEYS[4], ARGV[2], ARGV[7] .. " " .. ARGV[3])
 id_settle(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
-return {1, string.len(ARGV[1])}`;
+end, not INDEXED)
+return {1, string.len(ARGV[1]), INDEXED and 1 or 0}`;
 
 // One part of a streamed full write: appended to the write's staging key,
 // which then expires ARGV[2] ms later, so a killed writer's key goes.
@@ -374,21 +550,24 @@ redis.call("PEXPIRE", KEYS[1], ARGV[2])
 return size`;
 
 // One script, so the size check, the swap of the staging key (KEYS[1]) over
-// the file key, and its mtime, title, generation and id row run with no other
-// client's command between. KEYS[6] is the id hash and KEYS[7] the id order
-// (see ID_ROWS). ARGV[5] is the expected size ("" for none, "-1" for no key),
+// the file key, and its mtime, title, generation, id row and path index run
+// with no other client's command between. KEYS[6] is the id hash and KEYS[7]
+// the id order (see idRows), KEYS[8] the path set and KEYS[9] the size hash
+// (see PATH_INDEX). ARGV[5] is the expected size ("" for none, "-1" for no key),
 // ARGV[6] the body's byte length, ARGV[7] the new generation's token, ARGV[8]
-// the id the body's header names ("" for none). Returns {1, size} once
-// swapped; {0, actual} when the size check refuses, and {-1, staged} when the
-// staging key does not hold the body (it expired), both after deleting the
-// staging key, the only write before they return. After those checks, before
-// the SET or RENAME, its first file write, the script reads the hashes and
-// checks its writes (see ID_ROWS), so one it could not run fails it there,
-// and it changes nothing (its caller then deletes the staging key); the path
-// joins its new id's set before the SET or RENAME, and the hash and the old
-// id's set change after the metadata (see ID_ROWS).
+// the id the body's header names ("" for none). Returns {1, size, the mark}
+// (see indexMode) once swapped; {0, actual, the mark} when the size check
+// refuses, and {-1, staged, the mark} when the staging key does not hold the
+// body (it expired), both after deleting the staging key, the only write before
+// they return. On a filling or enabled prefix every actual metadata/index
+// command is preflighted before publication, and a nonempty publish validates
+// RENAME without changing its source and proves PERSIST on its destination
+// before renaming. An unmarked prefix keeps the base's publish/error order.
 const WRITE_STAGED_SCRIPT = `-- OMP_WRITE_STAGED
-${ID_ROWS}
+${indexMode(5)}
+${idRows("KEYS[#KEYS]")}
+${COMPLETE_WRITE}
+${PATH_INDEX}
 local expected = ARGV[5]
 if expected ~= "" then
 	local actual = -1
@@ -397,32 +576,50 @@ if expected ~= "" then
 	end
 	if actual ~= tonumber(expected) then
 		redis.call("DEL", KEYS[1])
-		return {0, actual}
+		return {0, actual, INDEXED and 1 or 0}
 	end
 end
 local staged = redis.call("STRLEN", KEYS[1])
 if staged ~= tonumber(ARGV[6]) then
 	redis.call("DEL", KEYS[1])
-	return {-1, staged}
+	return {-1, staged, INDEXED and 1 or 0}
 end
 redis.call("HGET", KEYS[3], ARGV[1])
 redis.call("HGET", KEYS[4], ARGV[1])
 redis.call("HGET", KEYS[5], ARGV[1])
-if staged == 0 then
-	may("SET", KEYS[2], "")
-else
-	may("RENAME", KEYS[1], KEYS[2])
-	may("PERSIST", KEYS[2])
+if INDEXED then
+	if staged == 0 then
+		may("SET", KEYS[2], "")
+	else
+		may("RENAME", KEYS[1], KEYS[2])
+		may("PERSIST", KEYS[2])
+	end
+	may("HSET", KEYS[3], ARGV[1], ARGV[2])
+	may(ARGV[3] == "1" and "HSET" or "HDEL", KEYS[4], ARGV[1], ARGV[4])
+	may("HSET", KEYS[5], ARGV[1], ARGV[7] .. " " .. ARGV[2])
 end
-may_hashes(ARGV[1], KEYS[3], KEYS[4], KEYS[5])
+may_paths(KEYS[8], KEYS[9], ARGV[1])
 local old = id_read(KEYS[6], KEYS[7], ARGV[1], ARGV[8])
-id_offer(KEYS[7], ARGV[1], old, ARGV[8])
+ids_ready()
+-- RENAME source source proves source existence and its Redis 6 first-argument
+-- command grant without changing it. Both native keys are declared in EVAL.
+-- PERSIST destination is the first forward mutation: after it, RENAME cannot
+-- fail for ACL, missing source, type, expiry or Redis 6's initial OOM check.
+-- It also proves the identical PERSIST after the rename, with no undo grant.
+if INDEXED and staged > 0 then
+	redis.call("RENAME", KEYS[1], KEYS[1])
+	redis.call("PERSIST", KEYS[2])
+end
 if staged == 0 then
 	redis.call("SET", KEYS[2], "")
 else
 	redis.call("RENAME", KEYS[1], KEYS[2])
-	redis.call("PERSIST", KEYS[2])
 end
+complete_write(function()
+if staged > 0 then redis.call("PERSIST", KEYS[2]) end
+id_offer(KEYS[7], ARGV[1], old, ARGV[8])
+path_offer(KEYS[8], KEYS[9], ARGV[1])
+path_settle(KEYS[9], ARGV[1], staged)
 redis.call("HSET", KEYS[3], ARGV[1], ARGV[2])
 if ARGV[3] == "1" then
 	redis.call("HSET", KEYS[4], ARGV[1], ARGV[4])
@@ -431,7 +628,8 @@ else
 end
 redis.call("HSET", KEYS[5], ARGV[1], ARGV[7] .. " " .. ARGV[2])
 id_settle(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
-return {1, staged}`;
+end, not INDEXED)
+return {1, staged, INDEXED and 1 or 0}`;
 
 // The token a session's generation holds: the one the generation hash holds,
 // while the mtime recorded beside it is the one the meta hash holds; nil when
@@ -450,8 +648,9 @@ const HELD_TOKEN = `local function held_token(meta, generation, path)
 end`;
 
 // KEYS[1] is the file key, KEYS[2] the meta hash, KEYS[3] the generation
-// hash, KEYS[4] the title hash, KEYS[5] the id hash and KEYS[6] the id order
-// (see ID_ROWS); ARGV the line, the session's path, its mtime, the new
+// hash, KEYS[4] the title hash, KEYS[5] the id hash, KEYS[6] the id order
+// (see idRows), KEYS[7] the path set and KEYS[8] the size hash (see
+// PATH_INDEX); ARGV the line, the session's path, its mtime, the new
 // generation's token and the id the line's header names ("" for none). An
 // append that creates the key first deletes the title metadata its path may
 // hold for no body (one an older build's title update stored after the
@@ -462,81 +661,114 @@ end`;
 // bytes) onto bytes that hold no whole header line, and completes it, sets
 // the row to the id that line names (see HEADER), wherever it starts. Bytes
 // with two newlines hold the whole header line (a title slot's and the
-// header's end one each), so only bytes with fewer are parsed. Before the
-// first write the script reads every hash it writes and checks its writes
-// (see ID_ROWS), so one it could not run fails it there, and it changes
-// nothing; the path joins its new id's set before the APPEND, and the hash
-// and the old id's set change after the metadata (see ID_ROWS).
+// header's end one each), so only bytes with fewer are parsed. On a filling or
+// enabled prefix every actual metadata/index command is preflighted before
+// APPEND, the first mutation, and title cleanup and publication follow it.
+// An unmarked prefix reads only the held token, clears a missing body's title
+// before APPEND, and publishes metadata once, as the base does. Returns
+// {the key's byte length after the append, the mark} (see indexMode).
 const APPEND_SCRIPT = `-- OMP_APPEND
+${indexMode(4)}
 ${HELD_TOKEN}
-${ID_ROWS}
+${idRows("KEYS[#KEYS]")}
+${COMPLETE_WRITE}
+${PATH_INDEX}
 ${HEADER}
 local token = held_token(KEYS[2], KEYS[3], ARGV[2]) or ARGV[4]
-redis.call("HGET", KEYS[2], ARGV[2])
-redis.call("HGET", KEYS[4], ARGV[2])
-local size = redis.call("STRLEN", KEYS[1])
-local id = nil
-if size == 0 then
-	id = ARGV[5]
-elseif size <= ${SESSION_HEADER_PREFIX_BYTES} then
+if INDEXED then
+	redis.call("HGET", KEYS[2], ARGV[2])
+	redis.call("HGET", KEYS[4], ARGV[2])
+end
+local function append_id()
+	if not INDEXED then return nil end
+	local size = redis.call("STRLEN", KEYS[1])
+	if size == 0 then return ARGV[5] end
+	if size > ${SESSION_HEADER_PREFIX_BYTES} then return nil end
 	local before = redis.call("GETRANGE", KEYS[1], 0, size - 1)
 	local first = string.find(before, "\\n", 1, true)
-	if not (first and string.find(before, "\\n", first + 1, true)) and not header_line(before) then
-		local line = header_line(string.sub(before .. ARGV[1], 1, ${SESSION_HEADER_PREFIX_BYTES}))
-		if line then
-			id = header_id(line)
-		end
+	if (first and string.find(before, "\\n", first + 1, true)) or header_line(before) then return nil end
+	local line = header_line(string.sub(before .. ARGV[1], 1, ${SESSION_HEADER_PREFIX_BYTES}))
+	return line and header_id(line) or nil
+end
+local id = append_id()
+if INDEXED then
+	may("APPEND", KEYS[1], "")
+	may("HSET", KEYS[2], ARGV[2], ARGV[3])
+	may("HSET", KEYS[3], ARGV[2], token .. " " .. ARGV[3])
+end
+local missing = redis.call("EXISTS", KEYS[1]) == 0
+if missing then
+	if INDEXED then
+		may("HDEL", KEYS[4], ARGV[2])
+	else
+		redis.call("HDEL", KEYS[4], ARGV[2])
 	end
 end
-may("APPEND", KEYS[1], "")
-may_hashes(ARGV[2], KEYS[2], KEYS[3], KEYS[4])
+may_paths(KEYS[7], KEYS[8], ARGV[2])
 local old = false
 if id then
 	old = id_read(KEYS[5], KEYS[6], ARGV[2], id)
-	id_offer(KEYS[6], ARGV[2], old, id)
 end
-if redis.call("EXISTS", KEYS[1]) == 0 then
-	redis.call("HDEL", KEYS[4], ARGV[2])
-end
+ids_ready()
 local grown = redis.call("APPEND", KEYS[1], ARGV[1])
+complete_write(function()
+if INDEXED and missing then redis.call("HDEL", KEYS[4], ARGV[2]) end
+if id then id_offer(KEYS[6], ARGV[2], old, id) end
+path_offer(KEYS[7], KEYS[8], ARGV[2])
+path_settle(KEYS[8], ARGV[2], grown)
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 redis.call("HSET", KEYS[3], ARGV[2], token .. " " .. ARGV[3])
 if id then
 	id_settle(KEYS[5], KEYS[6], ARGV[2], old, id)
 end
-return grown`;
+end, not INDEXED)
+return {grown, INDEXED and 1 or 0}`;
 
 // KEYS[1] is the meta hash, KEYS[2] the title hash, KEYS[3] the generation
-// hash and KEYS[4] the file key. Returns 0, and writes nothing, when the file
-// key is missing: a store whose index still lists a session another store
-// removed stores no title for a body that is gone. Redis keeps a failed
-// script's earlier writes, so the script reads the title hash before its
-// first write: a title key that holds another type fails that HGET, and the
-// script changes nothing. The held token reads the generation hash before it
-// too, and the meta hash needs no read: its HSET is the first write, so a
-// failure there changes nothing.
+// hash and KEYS[4] the file key; a wide call also declares the derived keys
+// and mark. Returns {0, mark}, and writes nothing, when the file key is
+// missing: a store whose index still lists a session another store removed
+// stores no title for a body that is gone. On a filling or enabled prefix,
+// all three hashes and their actual HSET permissions are checked before the
+// first write. An unmarked prefix keeps the base's metadata write order.
 const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
+${indexMode(4)}
 ${HELD_TOKEN}
+${idRows("KEYS[1]")}
 if redis.call("EXISTS", KEYS[4]) == 0 then
-	return 0
+	return {0, INDEXED and 1 or 0}
 end
 local token = held_token(KEYS[1], KEYS[3], ARGV[1]) or ARGV[4]
 redis.call("HGET", KEYS[2], ARGV[1])
+if INDEXED then
+	may("HSET", KEYS[1], ARGV[1], ARGV[2])
+	may("HSET", KEYS[2], ARGV[1], ARGV[3])
+	may("HSET", KEYS[3], ARGV[1], token .. " " .. ARGV[2])
+end
 redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 redis.call("HSET", KEYS[3], ARGV[1], token .. " " .. ARGV[2])
-return 1`;
+return {1, INDEXED and 1 or 0}`;
 
-// One script, so the value and its title metadata come from one read: no
-// client's write lands between them. KEYS[2] is the title hash and ARGV[1] the
-// session's path in it. Returns {the value, its title metadata or nil}; nil
-// when the key is missing.
+// One script, so the value, its title metadata and its mtime come from one
+// read: no client's write lands between them. KEYS[2] is the title hash, KEYS[3]
+// the meta hash, and ARGV[1] the session's path in both. Returns {the value, its
+// title metadata or nil, its mtime or nil}; nil when the key is missing. The
+// value's byte length and that mtime are the path's row as a scoped read gives
+// it (SCOPE_ROWS_SCRIPT), so a read that refreshes the path needs no other read.
+// An optional ARGV[2] caps only a refreshing loader read: at or above that size, return {false, size, title, mtime}
+// instead of the bytes. It uses exactly the legacy GET/HGET commands and declared keys, with their errors unchanged.
 const READ_FULL_SCRIPT = `-- OMP_READ_FULL
 local text = redis.call("GET", KEYS[1])
 if not text then
 	return false
 end
-return {text, redis.call("HGET", KEYS[2], ARGV[1])}`;
+local title = redis.call("HGET", KEYS[2], ARGV[1])
+local mtime = redis.call("HGET", KEYS[3], ARGV[1])
+if ARGV[2] and #text >= tonumber(ARGV[2]) then
+	return {false, #text, title, mtime}
+end
+return {text, title, mtime}`;
 
 // One script, so both windows and the title metadata come from one read.
 // KEYS[2] is the title hash and ARGV[1] the session's path in it; ARGV[2] is
@@ -581,8 +813,11 @@ end`;
 
 // One script, so the size, the title metadata and the bytes of the window
 // that title picks come from one read: no client's write lands between them.
-// KEYS[2] is the title hash and ARGV[5] the session's path in it. A session
-// whose value there is title metadata by the rule `decodeTitleMeta` reads it
+// KEYS[2] is the title hash and ARGV[5] the session's path in it. A client
+// whose user may access the derived keys also passes the size hash (KEYS[3])
+// and the mark (KEYS[4]): only where the mark reads `done:` does the size come
+// from the size hash, else from STRLEN. A session whose title hash value is
+// metadata by the rule `decodeTitleMeta` reads it
 // with (a JSON object whose `updatedAt` is a string that is not empty) takes
 // the titled window: from byte ARGV[3], at most ARGV[4] bytes ("" for the
 // rest). One without (no value, or one that rule reads as none: malformed or
@@ -602,7 +837,12 @@ ${BACK_TO_START}
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return false
 end
-local size = redis.call("STRLEN", KEYS[1])
+${indexDone(4)}
+local size = false
+if #KEYS > 2 and index_done() then
+	size = redis.call("HGET", KEYS[3], ARGV[5])
+end
+size = tonumber(size or redis.call("STRLEN", KEYS[1]))
 local title = redis.call("HGET", KEYS[2], ARGV[5])
 local titled = false
 if title then
@@ -660,7 +900,10 @@ return {size, text, title, before, length}`;
 // from byte ARGV[1] at most ARGV[2] bytes, up to ARGV[3], the size the read's
 // first window saw ("" for the first window, which reads up to the size it
 // finds). KEYS[2] is the meta hash, KEYS[3] the generation hash, KEYS[4] the
-// title hash and ARGV[4] the session's path in them. The generation is its
+// title hash; ARGV[4] is the session's path in them. A client whose user may
+// access the derived keys also passes the size hash (KEYS[5]) and the mark
+// (KEYS[6]): only where the mark reads `done:` does the size come from the
+// size hash, else from STRLEN. The generation is its
 // held token (see
 // `HELD_TOKEN`), and `UNVERSIONED` when it holds none (a write that keeps no
 // generation, an earlier version's, came after the last one that did):
@@ -681,17 +924,23 @@ return {size, text, title, before, length}`;
 // nothing (each backs over at most three continuation bytes, and not at all
 // where the bytes are not UTF-8). Returns {size, generation, the window's
 // byte length, its SHA-1 or "", the window, the bytes it starts before
-// ARGV[1], the title metadata or nil}, the title read by the first window
-// only (the read's start record gives it; a later window's reply has nil);
-// {size} alone when the key is shorter than ARGV[3] now, and nil when it is
-// missing.
+// ARGV[1], the title metadata or nil, the mtime or nil}, the title and the
+// mtime read by the first window only (the read's start record gives them,
+// with the size: the path's row as a scoped read gives it; a later window's
+// reply has nil for both); {size} alone when the key is shorter than ARGV[3]
+// now, and nil when it is missing.
 const READ_WINDOW_SCRIPT = `-- OMP_READ_WINDOW
 ${HELD_TOKEN}
 ${BACK_TO_START}
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return false
 end
-local size = redis.call("STRLEN", KEYS[1])
+${indexDone(6)}
+local size = false
+if #KEYS > 4 and index_done() then
+	size = redis.call("HGET", KEYS[5], ARGV[4])
+end
+size = tonumber(size or redis.call("STRLEN", KEYS[1]))
 local stop = size
 if ARGV[3] ~= "" then
 	stop = tonumber(ARGV[3])
@@ -701,12 +950,14 @@ if ARGV[3] ~= "" then
 end
 local generation = held_token(KEYS[2], KEYS[3], ARGV[4]) or "${UNVERSIONED}"
 local title = false
+local mtime = false
 if ARGV[3] == "" then
 	title = redis.call("HGET", KEYS[4], ARGV[4])
+	mtime = redis.call("HGET", KEYS[2], ARGV[4])
 end
 local first = tonumber(ARGV[1])
 if first >= stop then
-	return {size, generation, 0, "", "", 0, title}
+	return {size, generation, 0, "", "", 0, title, mtime}
 end
 local start = first
 if first > 0 and ARGV[3] == "" then
@@ -721,7 +972,7 @@ local digest = ""
 if generation == "${UNVERSIONED}" then
 	digest = redis.sha1hex(text)
 end
-return {size, generation, string.len(text), digest, text, first - start, title}`;
+return {size, generation, string.len(text), digest, text, first - start, title, mtime}`;
 
 // The check at the end of a chunked read that found no generation, in one
 // script, so it compares one state of the key: 1 when the key holds, from
@@ -749,52 +1000,75 @@ for i = 5, #ARGV, 2 do
 end
 return 1`;
 
-// One script, so the key, its mtime, its title, its generation and its id row
-// move together: no client's write to either path can land between them. KEYS
-// are the source and destination file keys, the meta hash, the title hash,
-// the generation hash, the id hash and the id order (see ID_ROWS); ARGV the
-// source and destination paths, the destination's mtime, "1" when a taken
-// destination leaves everything as it was (returns 0), and the destination's
-// new generation token. A destination title the source has none for is
-// deleted, and so is a destination's id row. The destination's row is the id
-// the moved bytes' header names (see HEADER), read here, not the source's id
-// in the hash: on Redis 6 a write that failed after its bytes landed left the
-// hash's old id. Before the RENAME, its first file write, the script reads
-// the hashes and checks its writes (see ID_ROWS), so one it could not run
-// fails it there, and a missing source fails the RENAME: either way it
-// changes nothing. The destination joins its id's set before the RENAME; the
-// hash, the source's sets (its id in the hash, and the header's) and the set
-// of the file the move replaces change after the metadata (see ID_ROWS).
+// One script, so the key, its mtime, its title, its generation, its id row
+// and its path index move together: no client's write to either path can land
+// between them. KEYS are the source and destination file keys, the meta hash,
+// the title hash, the generation hash, the id hash and the id order (see
+// idRows), the path set and the size hash (see PATH_INDEX); ARGV the source
+// and destination paths, the destination's mtime, "1" when a taken
+// destination leaves everything as it was (returns {0, the mark}), and the
+// destination's new generation token. A destination title the source has none
+// for is deleted, and so is a destination's id row. The destination's row is
+// the id the moved bytes' header names (see HEADER), read here, not the
+// source's id in the hash: legacy data can hold a stale hint. On a filling or
+// enabled prefix every actual metadata/index write is checked before RENAME.
+// An unmarked prefix keeps the base's RENAME/metadata order, including errors.
+// A move returns {1, the mark} (see indexMode).
 const MOVE_SCRIPT = `-- OMP_MOVE
-${ID_ROWS}
+${indexMode(5)}
+${idRows("KEYS[#KEYS]")}
+${COMPLETE_WRITE}
+${PATH_INDEX}
 ${HEADER}
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
-	return 0
+	return {0, INDEXED and 1 or 0}
 end
 local title = redis.call("HGET", KEYS[4], ARGV[1])
 redis.call("HGET", KEYS[3], ARGV[1])
 redis.call("HGET", KEYS[5], ARGV[1])
-may("RENAME", KEYS[1], KEYS[2])
-may_hashes(ARGV[1], KEYS[3], KEYS[4], KEYS[5])
+if INDEXED then
+	may("RENAME", KEYS[1], KEYS[2])
+	may("HDEL", KEYS[3], ARGV[1])
+	may("HSET", KEYS[3], ARGV[2], ARGV[3])
+	may("HDEL", KEYS[4], ARGV[1])
+	may(title and "HSET" or "HDEL", KEYS[4], ARGV[2], title or "")
+	may("HDEL", KEYS[5], ARGV[1])
+	may("HSET", KEYS[5], ARGV[2], ARGV[5] .. " " .. ARGV[3])
+end
+may_paths(KEYS[8], KEYS[9], ARGV[2])
+if INDEXED and ARGV[1] ~= ARGV[2] then
+	may_zrem_path(KEYS[8], ARGV[1])
+	may("HDEL", KEYS[9], ARGV[1])
+end
+-- A missing source fails the RENAME, here before any write, with the error the RENAME gives.
+if INDEXED and redis.call("EXISTS", KEYS[1]) == 0 then
+	redis.call("RENAME", KEYS[1], KEYS[2])
+end
 local moved = ARGV[1] ~= ARGV[2]
 local held = false
 local moving = ""
 local replaced = false
-if moved then
-	-- A missing source fails the RENAME, here before the id row writes, with the error the RENAME gives.
-	if redis.call("EXISTS", KEYS[1]) == 0 then
-		redis.call("RENAME", KEYS[1], KEYS[2])
-	end
+if moved and INDEXED then
 	local line = header_line(redis.call("GETRANGE", KEYS[1], 0, ${SESSION_HEADER_PREFIX_BYTES - 1}))
 	moving = line and header_id(line) or ""
 	held = id_read(KEYS[6], KEYS[7], ARGV[1], "")
 	replaced = id_read(KEYS[6], KEYS[7], ARGV[2], moving)
 	if moving ~= "" and moving ~= held then
-		may("SREM", KEYS[7] .. moving, ARGV[1])
+		may_unlist(KEYS[6], KEYS[7], ARGV[1], moving)
 	end
-	id_offer(KEYS[7], ARGV[2], replaced, moving)
 end
+ids_ready()
 redis.call("RENAME", KEYS[1], KEYS[2])
+complete_write(function()
+id_offer(KEYS[7], ARGV[2], replaced, moving)
+if moved and INDEXED then redis.call("HDEL", KEYS[9], ARGV[1]) end
+path_offer(KEYS[8], KEYS[9], ARGV[2])
+if INDEXED then
+	path_settle(KEYS[9], ARGV[2], redis.call("STRLEN", KEYS[2]))
+end
+if moved and INDEXED then
+	redis.call("ZREM", KEYS[8], ARGV[1])
+end
 redis.call("HDEL", KEYS[3], ARGV[1])
 redis.call("HSET", KEYS[3], ARGV[2], ARGV[3])
 redis.call("HDEL", KEYS[4], ARGV[1])
@@ -805,156 +1079,406 @@ else
 end
 redis.call("HDEL", KEYS[5], ARGV[1])
 redis.call("HSET", KEYS[5], ARGV[2], ARGV[5] .. " " .. ARGV[3])
-if moved then
+if moved and INDEXED then
 	id_settle(KEYS[6], KEYS[7], ARGV[1], held, "")
 	if moving ~= "" and moving ~= held then
 		id_unlist(KEYS[7], ARGV[1], moving)
 	end
 	id_settle(KEYS[6], KEYS[7], ARGV[2], replaced, moving)
 end
-return 1`;
+end, not INDEXED)
+return {1, INDEXED and 1 or 0}`;
 
-// One script, so finding the keys under a directory, deleting them and
-// deleting their mtime, title, generation and id rows run with no other
-// client's command between: a child set after the scan cannot survive, and a
-// replacement written after the delete keeps its metadata. KEYS are the meta,
-// title and generation hashes, the id hash and the id order (see ID_ROWS).
-// ARGV[1] is the file-key prefix, ARGV[2] a SCAN pattern for the directory
-// ("" for none), ARGV[3..] explicit paths. It deletes every key it found or
-// was given before any metadata. Before its first DEL the script reads the
-// hashes and each path's id row and checks every write it will run (see
-// ID_ROWS), so one it could not run fails it there, and it changes nothing.
-// The id rows go last, after the keys and their metadata: no key stays while
-// its id row is gone. Files beside the store (the artifacts directory on
-// disk) are the caller's, removed after the script.
+/**
+ * How many times a directory delete repeats its read-only discovery (REMOVE_SCRIPT's `{0, paths, mark}`) while the
+ * directory keeps changing: a directory that changed before each of 1 + REMOVE_REPEATS scripts in a row fails the
+ * delete with an error that names it, and nothing is written (see `remove`).
+ */
+const REMOVE_REPEATS = 5;
+
+// The delete declares every file key before mutating it. A directory is
+// collected again inside the script; a child absent from KEYS returns a
+// read-only retry with that complete path list. Thus the command that
+// deletes has a complete declared-key ACL check, including concurrent children.
+// KEYS are the three base hashes, the five derived keys for a wide call, then
+// the declared file keys. ARGV[5] counts those declarations; ARGV[6..] are
+// explicit paths. DEL uses bounded chunks with the same original first key,
+// preserving Redis 6 first-argument grants without read or undo grants.
+// Returns {1, the number of paths it deleted, the mark}, or the read-only
+// retry as {0, paths, the mark} (see indexMode).
+// Only an unmarked non-directory unlink keeps the base's DEL-before-metadata
+// failures. Directory deletion keeps the declared-key/preflight exception on
+// every prefix, even when it has no mark.
 const REMOVE_SCRIPT = `-- OMP_REMOVE
-${ID_ROWS}
+local INDEXED = false
+local INDEX_DONE = false
+local declared_count = tonumber(ARGV[5])
+local wide = #KEYS == declared_count + 8
+if wide then
+	local mark = redis.call("GET", KEYS[8])
+	INDEXED = mark ~= false
+	INDEX_DONE = INDEXED and string.sub(mark, 1, 5) == "done:"
+end
+local legacy = not INDEXED and ARGV[4] == ""
+${idRows("KEYS[wide and 8 or 3]")}
+${COMPLETE_WRITE}
 local prefix = ARGV[1]
 local paths = {}
-for i = 3, #ARGV do
-	paths[#paths + 1] = ARGV[i]
+local seen = {}
+local function add(path)
+	if not seen[path] then
+		seen[path] = true
+		paths[#paths + 1] = path
+	end
 end
-if ARGV[2] ~= "" then
-	local cursor = "0"
-	repeat
-		local reply = redis.call("SCAN", cursor, "MATCH", ARGV[2], "COUNT", 1000)
-		cursor = reply[1]
-		for _, key in ipairs(reply[2]) do
-			paths[#paths + 1] = string.sub(key, #prefix + 1)
+for i = 6, #ARGV do
+	add(ARGV[i])
+end
+if ARGV[4] ~= "" then
+	if INDEX_DONE then
+		for _, path in ipairs(redis.call("ZRANGEBYLEX", KEYS[6], ARGV[2], ARGV[3])) do
+			add(path)
 		end
-	until cursor == "0"
+	else
+		local cursor = "0"
+		repeat
+			local reply = redis.call("SCAN", cursor, "MATCH", ARGV[4], "COUNT", 1000)
+			cursor = reply[1]
+			for _, key in ipairs(reply[2]) do
+				add(string.sub(key, #prefix + 1))
+			end
+		until cursor == "0"
+	end
+end
+local declared = {}
+for i = (wide and 9 or 4), #KEYS do declared[KEYS[i]] = true end
+for _, path in ipairs(paths) do
+	if not declared[prefix .. path] then return {0, paths, INDEXED and 1 or 0} end
 end
 if #paths > 0 then
 	redis.call("HGET", KEYS[1], paths[1])
 	redis.call("HGET", KEYS[2], paths[1])
 	redis.call("HGET", KEYS[3], paths[1])
-	may("HDEL", KEYS[1], paths[1])
-	may("HDEL", KEYS[2], paths[1])
-	may("HDEL", KEYS[3], paths[1])
+	if not legacy then
+		may("HDEL", KEYS[1], paths[1])
+		may("HDEL", KEYS[2], paths[1])
+		may("HDEL", KEYS[3], paths[1])
+	end
+	if INDEXED then
+		redis.call("HGET", KEYS[7], paths[1])
+		redis.call("ZSCORE", KEYS[6], paths[1])
+		may("HDEL", KEYS[7], paths[1])
+		may_zrem_path(KEYS[6], paths[1])
+	end
 end
 local olds = {}
 for i, path in ipairs(paths) do
-	may("DEL", prefix .. path)
 	olds[i] = id_read(KEYS[4], KEYS[5], path, "")
 end
-for _, path in ipairs(paths) do
-	redis.call("DEL", prefix .. path)
+ids_ready()
+local deletes = {}
+for first = 1, #paths, 500 do
+	local command = {"DEL", prefix .. paths[1]}
+	for i = first, math.min(first + 499, #paths) do
+		if i ~= 1 then command[#command + 1] = prefix .. paths[i] end
+	end
+	if not legacy then may(unpack(command)) end
+	deletes[#deletes + 1] = command
 end
+-- No mutation has run. All file-key patterns were checked by EVAL dispatch;
+-- every DEL below has the identical command/first argument on Redis 6.
+if #deletes > 0 then redis.call(unpack(deletes[1])) end
+complete_write(function()
+for i = 2, #deletes do redis.call(unpack(deletes[i])) end
 for i, path in ipairs(paths) do
 	redis.call("HDEL", KEYS[1], path)
 	redis.call("HDEL", KEYS[2], path)
 	redis.call("HDEL", KEYS[3], path)
 	id_settle(KEYS[4], KEYS[5], path, olds[i], "")
+	if INDEXED then redis.call("HDEL", KEYS[7], path) end
+	if INDEXED then
+		redis.call("ZREM", KEYS[6], path)
+	end
 end
-return #paths`;
+end, legacy)
+return {1, #paths, INDEXED and 1 or 0}`;
 
-// The files of the ids from the id order (see ID_ROWS), in one script, so the
-// paths and their sizes and mtimes come from one read. KEYS[1] is the id order
-// and KEYS[2] the meta hash; ARGV[1] the file-key prefix, then either "id" and
-// one id, or "range" and the bounds of a ZRANGEBYLEX of the id order. Returns
-// each file's path, size and mtime ("" for none) in turn; a path whose key is
-// gone is left out.
+// The files of `ids`, each an id of the id order `order` (see idRows): each
+// file's path, size (from the size hash `sizes`, else STRLEN) and mtime (from
+// the meta hash `meta`, "" for none) in turn, each file key `prefix` .. path; a
+// path whose key is gone is left out. Its caller reads it only where the mark
+// reads `done:` in the same script.
+const ID_FILES = `local function id_files(order, meta, sizes, prefix, ids)
+	local found = {}
+	for _, id in ipairs(ids) do
+		for _, path in ipairs(redis.call("ZRANGE", order .. id, 0, -1)) do
+			local key = prefix .. path
+			if redis.call("EXISTS", key) == 1 then
+				found[#found + 1] = path
+				found[#found + 1] = redis.call("HGET", sizes, path) or redis.call("STRLEN", key)
+				found[#found + 1] = redis.call("HGET", meta, path) or ""
+			end
+		end
+	end
+	return found
+end`;
+
+// The files of the ids from the id order (see idRows), in one script, so the
+// paths and their sizes and mtimes come from one read. KEYS[1] is the id order,
+// KEYS[2] the meta hash, KEYS[3] the size hash and KEYS[4] the mark; ARGV[1]
+// the file-key prefix, then either "id" and one id, or "range" and the bounds
+// of a ZRANGEBYLEX of the id order. Returns false, reading no id row, unless
+// the mark reads `done:`; else the files of those ids (see ID_FILES).
 const ID_PATHS_SCRIPT = `-- OMP_ID_PATHS
+${indexDone(4)}
+${ID_FILES}
+if not index_done() then
+	return false
+end
 local ids
 if ARGV[2] == "id" then
 	ids = {ARGV[3]}
 else
 	ids = redis.call("ZRANGEBYLEX", KEYS[1], ARGV[3], ARGV[4])
 end
-local found = {}
-for _, id in ipairs(ids) do
-	for _, path in ipairs(redis.call("SMEMBERS", KEYS[1] .. id)) do
-		local key = ARGV[1] .. path
-		if redis.call("EXISTS", key) == 1 then
-			found[#found + 1] = path
-			found[#found + 1] = redis.call("STRLEN", key)
-			found[#found + 1] = redis.call("HGET", KEYS[2], path) or ""
-		end
-	end
-end
-return found`;
+return id_files(KEYS[1], KEYS[2], KEYS[3], ARGV[1], ids)`;
 
-// The fill of the id rows of files written before them, by a build that kept
-// none: KEYS[1] is the id hash and KEYS[2] the id order (see ID_ROWS); ARGV[1]
-// the file-key prefix, ARGV[2..] paths. Each path that has no row, and whose
-// key holds bytes whose header names an id (its first
-// ${SESSION_HEADER_PREFIX_BYTES} bytes, see HEADER), gets that row; a path
-// that has a row keeps it, since a write that keeps the rows set it. One
-// script, so no write of a path lands between the read of its header and its
-// row. Returns the number of rows it set.
-const FILL_IDS_SCRIPT = `-- OMP_FILL_IDS
-${ID_ROWS}
+// The enabling step's start. KEYS are the id hash, the id order, the path set,
+// the size hash and the mark; ARGV[1] a fresh token. A prefix with a mark keeps
+// it: the step goes on with the token of a fill still `filling:`, or finds the
+// index done. A prefix without one first deletes every derived key (each id's
+// set, from the id order, then the rest), so a set a disabled index left is
+// never trusted, then marks the prefix `filling:<token>`. From then on every
+// writer keeps the derived keys. Returns the mark.
+const ENABLE_INDEX_SCRIPT = `-- OMP_ENABLE_INDEX
+local mark = redis.call("GET", KEYS[5])
+if mark then
+	return mark
+end
+for _, id in ipairs(redis.call("ZRANGE", KEYS[2], 0, -1)) do
+	redis.call("DEL", KEYS[2] .. id)
+end
+redis.call("DEL", KEYS[1], KEYS[2], KEYS[3], KEYS[4])
+redis.call("SET", KEYS[5], "filling:" .. ARGV[1])
+return "filling:" .. ARGV[1]`;
+
+// One batch of the enabling step's fill, for files written before the prefix
+// was marked: KEYS as ENABLE_INDEX_SCRIPT's; ARGV[1] the step's token, ARGV[2]
+// the file-key prefix, ARGV[3..] paths. It writes nothing and returns -2 when
+// another step finished this same token, or -1 unless the mark still reads
+// `filling:<token>`. A step overtaken by disabling or a later token changes
+// nothing. It reads the derived keys' types before its first write. Each path whose key exists
+// joins the path set with its key's length, and, where it has no id row and
+// its header (its first ${SESSION_HEADER_PREFIX_BYTES} bytes, see HEADER)
+// names an id, gets that row; a row a writer set since the mark stays. One
+// script, so no write of a path lands between the read of its bytes and its
+// rows. Returns the number of paths it found.
+const FILL_INDEX_SCRIPT = `-- OMP_FILL_INDEX
+local INDEXED = true
+${idRows("KEYS[5]")}
+${COMPLETE_WRITE}
 ${HEADER}
-local filled = 0
-for i = 2, #ARGV do
+local mark = redis.call("GET", KEYS[5])
+if mark == "done:" .. ARGV[1] then
+	return -2
+elseif mark ~= "filling:" .. ARGV[1] then
+	return -1
+end
+redis.call("HLEN", KEYS[1])
+redis.call("ZCARD", KEYS[2])
+redis.call("ZCARD", KEYS[3])
+redis.call("HLEN", KEYS[4])
+local entries = {}
+for i = 3, #ARGV do
 	local path = ARGV[i]
-	local key = ARGV[1] .. path
-	if not redis.call("HGET", KEYS[1], path) and redis.call("EXISTS", key) == 1 then
-		local line = header_line(redis.call("GETRANGE", key, 0, ${SESSION_HEADER_PREFIX_BYTES - 1}))
-		local id = line and header_id(line) or ""
-		if id ~= "" then
-			local old = id_read(KEYS[1], KEYS[2], path, id)
-			id_offer(KEYS[2], path, old, id)
-			id_settle(KEYS[1], KEYS[2], path, old, id)
-			filled = filled + 1
+	local key = ARGV[2] .. path
+	if redis.call("EXISTS", key) == 1 then
+		local id = ""
+		if not redis.call("HGET", KEYS[1], path) then
+			local line = header_line(redis.call("GETRANGE", key, 0, ${SESSION_HEADER_PREFIX_BYTES - 1}))
+			id = line and header_id(line) or ""
 		end
+		local old = id ~= "" and id_read(KEYS[1], KEYS[2], path, id) or false
+		local size = redis.call("STRLEN", key)
+		may("ZADD", KEYS[3], 0, path)
+		may("HSET", KEYS[4], path, size)
+		entries[#entries + 1] = {path, id, old, size}
 	end
 end
-return filled`;
+ids_ready()
+complete_write(function()
+for _, entry in ipairs(entries) do
+	local path, id, old, size = unpack(entry)
+	id_offer(KEYS[2], path, old, id)
+	id_settle(KEYS[1], KEYS[2], path, old, id)
+	redis.call("ZADD", KEYS[3], 0, path)
+	redis.call("HSET", KEYS[4], path, size)
+end
+end)
+return #entries`;
 
-// The size and mtime of each path of ARGV[2..] whose file key (ARGV[1], the file-key prefix, then the path)
-// exists, in one script, so they come from one read; KEYS[1] is the meta hash. Returns each such path, its size
-// and its mtime ("" for none) in turn, as ID_PATHS_SCRIPT does.
-const PATH_ROWS_SCRIPT = `-- OMP_PATH_ROWS
+// The enabling step's end: KEYS[1] is the mark and ARGV[1] the step's token.
+// Marks the prefix `done:<token>` only while it still reads `filling:<token>`.
+// Returns 1 then or when another step finished this same token, else 0 and writes nothing.
+const FINISH_INDEX_SCRIPT = `-- OMP_FINISH_INDEX
+local mark = redis.call("GET", KEYS[1])
+if mark == "done:" .. ARGV[1] then
+	return 1
+elseif mark ~= "filling:" .. ARGV[1] then
+	return 0
+end
+redis.call("SET", KEYS[1], "done:" .. ARGV[1])
+return 1`;
+
+// The disabling step: KEYS as ENABLE_INDEX_SCRIPT's. Deletes the mark and
+// every derived key in one script, so no read after it trusts the index and
+// no batch or end of an earlier enabling step changes anything after it.
+const DISABLE_INDEX_SCRIPT = `-- OMP_DISABLE_INDEX
+if redis.call("TYPE", KEYS[2])["ok"] == "zset" then
+	for _, id in ipairs(redis.call("ZRANGE", KEYS[2], 0, -1)) do
+		redis.call("DEL", KEYS[2] .. id)
+	end
+end
+redis.call("DEL", KEYS[5], KEYS[1], KEYS[2], KEYS[3], KEYS[4])
+return 1`;
+
+// Every indexed path, size and mtime from one snapshot: one read of the path
+// set, one of the size hash and one of the mtime hash, with no command per
+// indexed path. Only a missing size row needs a key read, which also leaves
+// out an extra path a failed script left after its key went (see PATH_INDEX).
+// KEYS are the path set, the size hash, the meta hash and the mark; ARGV[1]
+// the file-key prefix. Returns false, reading nothing more, unless the mark
+// reads `done:`: the caller then reads the keys as a build without the index
+// does (`#scanRows`).
+const LOAD_INDEX_SCRIPT = `-- OMP_LOAD_INDEX
+${indexDone(4)}
+if not index_done() then
+	return false
+end
+local paths = redis.call("ZRANGE", KEYS[1], 0, -1)
+local function fields(key)
+	local values = redis.call("HGETALL", key)
+	local found = {}
+	for i = 1, #values, 2 do
+		found[values[i]] = values[i + 1]
+	end
+	return found
+end
+local sizes = fields(KEYS[2])
+local times = fields(KEYS[3])
 local found = {}
-for i = 2, #ARGV do
-	local key = ARGV[1] .. ARGV[i]
-	if redis.call("EXISTS", key) == 1 then
-		found[#found + 1] = ARGV[i]
-		found[#found + 1] = redis.call("STRLEN", key)
-		found[#found + 1] = redis.call("HGET", KEYS[1], ARGV[i]) or ""
+for _, path in ipairs(paths) do
+	local size = sizes[path]
+	if not size and redis.call("EXISTS", ARGV[1] .. path) == 1 then
+		size = redis.call("STRLEN", ARGV[1] .. path)
+	end
+	if size then
+		found[#found + 1] = path
+		found[#found + 1] = size
+		found[#found + 1] = times[path] or ""
 	end
 end
 return found`;
 
-/** Paths one {@link PATH_ROWS_SCRIPT} call reads. */
+// A scoped read in one script, so the rows come from one read: KEYS[1] is the
+// meta hash, followed by the path set (KEYS[2]), the size hash (KEYS[3]), the
+// mark (KEYS[4]), the id hash (KEYS[5]) and the id order (KEYS[6]). ARGV[1]
+// is the file-key prefix, ARGV[2] the number n of directories, ARGV[3] an id
+// whose files the read also finds ("" for none), ARGV[4..3+2n] the bounds of
+// one ZRANGEBYLEX of the path set per directory, then explicit paths. Only
+// where the mark reads `done:` are the directories read, from the path set,
+// with each size from the size hash (STRLEN for a path without a size row,
+// which also leaves out a path whose key is gone), an explicit path's size
+// from the size hash too, and the id's files from the id rows (see ID_FILES),
+// so the mark is read in the script that reads the rows at every call. Each
+// explicit path whose key exists gets its size (else from STRLEN) and mtime.
+// Returns {1 when the directories were read, else 2 while the prefix is
+// filling and 0 while it has no mark, the rows: path, size and mtime ("" for
+// none) in turn, each path once, the id's files or nil}; without 1 the caller
+// reads the directories as a build without the index does (`#scanRows`), and
+// the id's files are nil, as ID_PATHS_SCRIPT answers. A user
+// that may not GET the mark gets {-1, {}, nil} and reads the scope as a user
+// limited to the base's keys does; any other GET error, such as a mark of another
+// type, fails the script with that error's text, before any read of the rows.
+const SCOPE_ROWS_SCRIPT = `-- OMP_SCOPE_ROWS
+${ID_FILES}
+local mark = redis.pcall("GET", KEYS[4])
+if type(mark) == "table" and mark.err then
+	-- GET is optional index access; a user denied it can still read the legacy scope.
+	if string.find(mark.err, "NOPERM", 1, true)
+		or string.find(mark.err, "The user executing the script can't run this command", 1, true) then
+		return {-1, {}, false}
+	end
+	error(mark.err)
+end
+local done = mark ~= false and string.sub(mark, 1, 5) == "done:"
+local found = {}
+local seen = {}
+local function row(path, size)
+	seen[path] = true
+	found[#found + 1] = path
+	found[#found + 1] = size
+	found[#found + 1] = redis.call("HGET", KEYS[1], path) or ""
+end
+local explicit = 4 + 2 * tonumber(ARGV[2])
+if done then
+	for i = 4, explicit - 1, 2 do
+		for _, path in ipairs(redis.call("ZRANGEBYLEX", KEYS[2], ARGV[i], ARGV[i + 1])) do
+			local size = redis.call("HGET", KEYS[3], path)
+			if not size and redis.call("EXISTS", ARGV[1] .. path) == 1 then
+				size = redis.call("STRLEN", ARGV[1] .. path)
+			end
+			if size and not seen[path] then
+				row(path, size)
+			end
+		end
+	end
+end
+for i = explicit, #ARGV do
+	local key = ARGV[1] .. ARGV[i]
+	if not seen[ARGV[i]] and redis.call("EXISTS", key) == 1 then
+		row(ARGV[i], (done and redis.call("HGET", KEYS[3], ARGV[i])) or redis.call("STRLEN", key))
+	end
+end
+local id_rows = false
+if done and ARGV[3] ~= "" then
+	id_rows = id_files(KEYS[6], KEYS[1], KEYS[3], ARGV[1], {ARGV[3]})
+end
+return {done and 1 or (mark and 2 or 0), found, id_rows}`;
+
+/** Explicit paths one {@link SCOPE_ROWS_SCRIPT} call reads. */
 const PATH_ROWS_BATCH = 500;
 
+/** Keep distinct prefixes in input order, omitting those covered by another prefix. */
+function outermostPrefixes(prefixes: readonly string[]): string[] {
+	return [...new Set(prefixes)].filter(
+		(prefix, _, all) => !all.some(other => other !== prefix && prefix.startsWith(other)),
+	);
+}
+
 /**
- * The index entries of a reply of {@link ID_PATHS_SCRIPT} or {@link PATH_ROWS_SCRIPT}: path, size and mtime in
- * turn. A path without an mtime takes the time of this read, as a whole `loadIndex` gives it.
+ * The mtime a script returns for a path: its meta hash value, or "" or nil for none, which takes `fallbackMtimeMs`,
+ * the time of the read, as a whole `loadIndex` gives it.
+ */
+function storedMtime(raw: unknown, fallbackMtimeMs: number): number {
+	const text = String(raw ?? "");
+	const mtimeMs = text === "" ? Number.NaN : Number(text);
+	return Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs;
+}
+
+/**
+ * The index entries of rows a script returns ({@link ID_PATHS_SCRIPT}, {@link LOAD_INDEX_SCRIPT},
+ * {@link SCOPE_ROWS_SCRIPT}): path, size and mtime in turn (see {@link storedMtime}).
  */
 function indexEntries(reply: unknown): SessionStorageIndexEntry[] {
 	const found = Array.isArray(reply) ? reply : [];
 	const fallbackMtimeMs = Date.now();
 	const entries: SessionStorageIndexEntry[] = [];
 	for (let i = 0; i + 2 < found.length; i += 3) {
-		const raw = String(found[i + 2]);
-		const mtimeMs = raw === "" ? Number.NaN : Number(raw);
 		entries.push({
 			path: String(found[i]),
 			size: Number(found[i + 1]),
-			mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs,
+			mtimeMs: storedMtime(found[i + 2], fallbackMtimeMs),
 		});
 	}
 	return entries;
@@ -963,6 +1487,23 @@ function indexEntries(reply: unknown): SessionStorageIndexEntry[] {
 /** A `SCAN MATCH` glob for the keys starting with `prefix`, its glob characters escaped. */
 function keysStartingWith(prefix: string): string {
 	return `${prefix.replace(/[*?[\]\\]/g, "\\$&")}*`;
+}
+
+/** The inclusive start and exclusive end of a UTF-8 path prefix, in Redis's byte order. */
+function pathPrefixBounds(prefix: string): [string, string] {
+	prefix = prefix.toWellFormed();
+	for (let end = prefix.length; end > 0;) {
+		let at = end - 1;
+		const unit = prefix.charCodeAt(at);
+		if (unit >= 0xdc00 && unit <= 0xdfff) at--;
+		const point = prefix.codePointAt(at)!;
+		if (point < 0x10ffff) {
+			const next = point === 0xd7ff ? 0xe000 : point + 1;
+			return [`[${prefix}`, `(${prefix.slice(0, at)}${String.fromCodePoint(next)}`];
+		}
+		end = at;
+	}
+	return [prefix === "" ? "-" : `[${prefix}`, "+"];
 }
 
 function encodeTitleMeta(title: SessionTitleUpdate): string {
@@ -993,7 +1534,7 @@ function decodeTitleMeta(raw: unknown): SessionTitleUpdate | undefined {
 }
 
 /**
- * The conflict a write script reports as `{0, actual}`: `actual` is the
+ * The conflict a write script reports as `{0, actual, mark}`: `actual` is the
  * session's byte length, or -1 when it has none; a reply that carries no
  * number there (NaN) reads as none too.
  */
@@ -1001,7 +1542,10 @@ function sizeConflict(path: string, expectedSize: number | null, actual: number)
 	return new SessionWriteConflictError(path, expectedSize, actual === -1 || !Number.isFinite(actual) ? null : actual);
 }
 
-/** A write script's `{status, size}` reply as two numbers, each NaN where the reply has no number. */
+/**
+ * The status and size of a write script's `{status, size, mark}` reply (a move's reply starts with its status
+ * too), each NaN where the reply has no number there.
+ */
 function writeReply(result: unknown): [status: number, size: number] {
 	return Array.isArray(result) ? [Number(result[0]), Number(result[1])] : [Number.NaN, Number.NaN];
 }
@@ -1036,12 +1580,47 @@ export class RedisSessionStorage extends IndexedSessionStorage {
 		await storage.initialize();
 		return storage;
 	}
+
+	/**
+	 * The operator's step that enables the path index of `options.prefix`. Run it only once every writer of the
+	 * prefix runs a build that keeps the index. Grant its index keys to every writer's Redis user, then restart
+	 * every writer process or drain every operation begun before the grant; only then enable (docs/session.md).
+	 * An older build does not keep the index. It marks the prefix filling, after which every
+	 * writer keeps the derived keys; fills them for the keys stored before, a SCAN batch at a time; then
+	 * records the fill as done, and only then do reads use the index. Running it again goes on with a fill
+	 * that stopped. It rejects, recording nothing more, where a disabling step or a later enabling step
+	 * overtook it.
+	 */
+	static async enablePathIndex(options: RedisSessionStorageOptions): Promise<void> {
+		await new RedisSessionStorageBackend(options).enablePathIndex();
+	}
+
+	/**
+	 * The operator's step that disables the path index of `options.prefix`, before an older build writes the
+	 * prefix again: it deletes the mark and every derived key in one script, so from its next read every client
+	 * reads the prefix by SCAN, writers stop keeping the index, and no earlier enabling step changes anything.
+	 */
+	static async disablePathIndex(options: RedisSessionStorageOptions): Promise<void> {
+		await new RedisSessionStorageBackend(options).disablePathIndex();
+	}
 }
 
 class RedisSessionStorageBackend implements SessionStorageBackend {
 	readonly #client: RedisSessionStorageClient;
 	readonly #prefix: string;
 	readonly #scanCount: number;
+	/**
+	 * Whether the mark this client last read, in a script that declared the derived keys and the mark, was filling
+	 * or done: each write script's reply and the scope read's report it, and a whole or id read that returns rows
+	 * found it done. While it is, a write that Redis refuses before running it writes nothing and fails (see
+	 * `#write`). It starts false, and a later reply that finds no mark makes it false again.
+	 */
+	#indexSeen = false;
+	/**
+	 * The command that runs read scripts: `EVAL`, as the base sends them, until Redis refuses it to this user and
+	 * runs the script with `EVAL_RO` (Redis 7 and later, for a user whose key grant is read-only); see `#evalRead`.
+	 */
+	#readCommand: "EVAL" | "EVAL_RO" = "EVAL";
 
 	constructor(options: RedisSessionStorageOptions) {
 		this.#client = options.client;
@@ -1049,104 +1628,319 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		this.#scanCount = options.scanCount ?? DEFAULT_SCAN_COUNT;
 	}
 
-	/** {@link SessionStorageBackend.scopeReads}: a directory by a `SCAN` of its file keys, a path by its key. */
+	/** {@link SessionStorageBackend.scopeReads}: a directory by one bounded lexicographic set read, a path by its key. */
 	readonly scopeReads = "range";
 
 	/**
-	 * Fill the id rows, once per key prefix, of the files written before this
-	 * build kept them (an older build's, which keeps none): until the mark
-	 * `<prefix>ids-filled` is set, each open walks the file keys, a
-	 * `SCAN` batch at a time, and gives each file that has no row the row its
-	 * header names (`FILL_IDS_SCRIPT`), then sets the mark. Stores that open at
-	 * once may both fill; a file's row is set in one script with the read of its
-	 * header, so neither undoes the other's, nor a write's. A file an older
-	 * build writes after the mark gets no row until a write of this build sets
-	 * its bytes from offset 0: a row is a hint. A store whose Redis user may
-	 * not write (one with `+@read` alone, say) skips the fill when Redis
-	 * refuses it a write (NOPERM) and opens as it would without id rows: a
-	 * store that may write fills them at its open.
+	 * {@link SessionStorageBackend.readsStoredRows}: a whole read gives the session's mtime with its bytes
+	 * ({@link READ_FULL_SCRIPT}), and the first window of a chunked read its size and mtime
+	 * ({@link READ_WINDOW_SCRIPT}), each from the script that reads the bytes.
 	 */
-	async init(): Promise<void> {
-		const mark = `${this.#prefix}ids-filled`;
-		if ((await this.#client.get(mark)) !== null) return;
-		const filePrefix = this.#fileKey("");
-		const pattern = keysStartingWith(filePrefix);
-		try {
-			let cursor = "0";
-			do {
-				const [next, keys] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
-				cursor = next;
-				if (keys.length === 0) continue;
-				await this.#client.send("EVAL", [
-					FILL_IDS_SCRIPT,
-					"2",
-					this.#idsKey(),
-					this.#idOrderKey(),
-					filePrefix,
-					...keys.map(key => key.slice(filePrefix.length)),
-				]);
-			} while (cursor !== "0");
-			await this.#client.set(mark, "1");
-		} catch (err) {
-			if (!REDIS_REFUSAL.test(toError(err).message)) throw err;
-			logger.debug("RedisSessionStorage skips the id row fill: this user may not write", { prefix: this.#prefix });
+	readonly readsStoredRows = true;
+
+	/** Opening a store neither enables nor fills the derived index; marked-prefix writes maintain it. */
+	async init(): Promise<void> {}
+
+	/**
+	 * Runs write `script` with `wide`, unless `tryWide` is false: this call's base keys, every derived key and the
+	 * mark. The reply ends with the mark the script found (see `indexMode`), which becomes `#indexSeen`. Where Redis
+	 * refuses a declared key before running the script, it runs the base-key `narrow` variant, as a build without
+	 * the index writes, only while the mark this client last saw was absent: the refused attempt is one extra
+	 * command, and a user narrowed to the base's keys on a prefix nobody enabled keeps the base's answer. While that
+	 * mark was filling or done it writes nothing and fails with a `NOPERM` error that names the prefix and says to
+	 * restart the writer: a base-key write would leave the index without the file, and the refusal alone cannot
+	 * tell that prefix from one disabled since (docs/session.md gives the order that avoids it). Any other error
+	 * propagates, so no script publishes twice. Refusals are not remembered: the next operation tries the wide keys
+	 * again, so a grant takes effect at once.
+	 */
+	async #write(
+		script: string,
+		wide: string[],
+		narrow: string[],
+		argv: string[],
+		tryWide = true,
+	): Promise<{ reply: unknown; refused: boolean }> {
+		if (tryWide) {
+			try {
+				const reply = await this.#client.send("EVAL", [script, String(wide.length), ...wide, ...argv]);
+				if (Array.isArray(reply)) this.#indexSeen = Number(reply.at(-1)) === 1;
+				return { reply, refused: false };
+			} catch (err) {
+				if (!KEY_REFUSAL.test(toError(err).message)) throw err;
+				if (this.#indexSeen) {
+					throw new Error(
+						`NOPERM this writer last read the path index of ${this.#prefix} as filling or enabled, and Redis now refuses its user the index's keys, so it wrote nothing. Restart the writer; to narrow writers to the base's keys, run the disabling step, restart every writer, then narrow (docs/session.md).`,
+						{ cause: err },
+					);
+				}
+			}
 		}
+		return {
+			reply: await this.#client.send("EVAL", [script, String(narrow.length), ...narrow, ...argv]),
+			refused: true,
+		};
 	}
 
 	/**
-	 * Every file key's path, size and mtime; with `scope`, those of the file
-	 * keys that start with each key prefix of `scope.dirs` (a directory and its
-	 * separator, or a file-name prefix inside one; one `SCAN MATCH` each) and of
-	 * each path of `scope.paths` the store holds, read by {@link PATH_ROWS_SCRIPT}.
+	 * Runs read-only `script` with `wide`, unless `tryWide` is false: the base's keys, every derived key and the
+	 * mark. Where Redis refuses that before running the script, it runs the base-key `narrow` variant whatever mark
+	 * this client last saw, since a read publishes nothing; with no `narrow` the reply is undefined, and the caller
+	 * reads as a build without the index does. Both attempts go through `#evalRead`.
+	 */
+	async #read(
+		script: string,
+		wide: string[],
+		narrow: string[] | null,
+		argv: string[],
+		tryWide = true,
+	): Promise<{ reply: unknown; refused: boolean }> {
+		if (tryWide) {
+			try {
+				return { reply: await this.#evalRead(script, wide, argv, false), refused: false };
+			} catch (err) {
+				if (!refusedAtDispatch(err, this.#readCommand)) throw err;
+			}
+		}
+		if (narrow === null) return { reply: undefined, refused: true };
+		return { reply: await this.#evalRead(script, narrow, argv, true), refused: true };
+	}
+
+	/**
+	 * Runs read-only `script` over `keys` with `#readCommand`. Where Redis refuses this user that command, or (with
+	 * `keyRefusal`) one of `keys`, before running the script, the other command runs it once and, when Redis runs
+	 * it, becomes `#readCommand`: `EVAL_RO` (Redis 7 and later) runs a read script for a user whose key grant is
+	 * read-only (`%R~`), which `EVAL` refuses, and `EVAL` runs one for a user that may not run `EVAL_RO`. Where that
+	 * attempt is refused too, or Redis has no `EVAL_RO` (Redis 6), the first refusal propagates. A wide read retries
+	 * a refused command only, never a refused key, so a user limited to the base's keys still reaches its base-key
+	 * variant after one refusal.
+	 */
+	async #evalRead(script: string, keys: string[], argv: string[], keyRefusal: boolean): Promise<unknown> {
+		const command = this.#readCommand;
+		const args = [script, String(keys.length), ...keys, ...argv];
+		try {
+			return await this.#client.send(command, args);
+		} catch (err) {
+			const message = toError(err).message;
+			if (!commandRefused(message, command) && !(keyRefusal && KEY_REFUSAL.test(message))) throw err;
+			const other = command === "EVAL" ? "EVAL_RO" : "EVAL";
+			try {
+				const reply = await this.#client.send(other, args);
+				this.#readCommand = other;
+				return reply;
+			} catch (retry) {
+				if (refusedAtDispatch(retry, other) || NO_EVAL_RO.test(toError(retry).message)) throw err;
+				throw retry;
+			}
+		}
+	}
+
+	/** {@link RedisSessionStorage.enablePathIndex}. */
+	async enablePathIndex(): Promise<void> {
+		const keys = this.#indexKeys();
+		const mark = String(
+			await this.#client.send("EVAL", [ENABLE_INDEX_SCRIPT, String(keys.length), ...keys, crypto.randomUUID()]),
+		);
+		if (mark.startsWith("done:")) return;
+		const token = mark.startsWith("filling:") ? mark.slice("filling:".length) : "";
+		if (!token) throw new Error(`RedisSessionStorage: ${this.#markKey()} holds ${JSON.stringify(mark)}, no mark`);
+		const filePrefix = this.#fileKey("");
+		const pattern = keysStartingWith(filePrefix);
+		let cursor = "0";
+		do {
+			const [next, found] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
+			cursor = next;
+			if (found.length === 0) continue;
+			const filled = await this.#client.send("EVAL", [
+				FILL_INDEX_SCRIPT,
+				String(keys.length),
+				...keys,
+				token,
+				filePrefix,
+				...found.map(key => key.slice(filePrefix.length)),
+			]);
+			if (Number(filled) === -2) return;
+			if (Number(filled) < 0) throw this.#overtaken();
+		} while (cursor !== "0");
+		const finished = await this.#client.send("EVAL", [FINISH_INDEX_SCRIPT, "1", this.#markKey(), token]);
+		if (Number(finished) !== 1) throw this.#overtaken();
+	}
+
+	#overtaken(): Error {
+		return new Error(
+			`RedisSessionStorage: a disabling or later enabling step overtook the path index fill of ${this.#prefix}`,
+		);
+	}
+
+	/** {@link RedisSessionStorage.disablePathIndex}. */
+	async disablePathIndex(): Promise<void> {
+		const keys = this.#indexKeys();
+		await this.#client.send("EVAL", [DISABLE_INDEX_SCRIPT, String(keys.length), ...keys]);
+	}
+
+	/**
+	 * Every path, size and mtime of the whole store or of `scope`. Where the path index is done, the whole list is
+	 * one script, with no per-path command unless its size row is missing, and a scope is one script too, with a
+	 * bounded `ZRANGEBYLEX` per directory (also on Redis 6, unlike `ZRANGE … BYLEX`). Else, and for a user limited
+	 * to the base's keys, the keys are read as a build without the index reads them (`#scanRows`), after the
+	 * marker-checking or dispatch-refused script.
 	 */
 	async loadIndex(scope?: SessionStorageBackendScope): Promise<SessionStorageIndexEntry[]> {
 		const filePrefix = this.#fileKey("");
-		if (scope) {
-			const paths = new Set(scope.paths);
-			for (const dir of scope.dirs) {
-				for (const key of await this.#scanFileKeys(this.#fileKey(dir))) paths.add(key.slice(filePrefix.length));
-			}
-			const found = [...paths];
-			const entries: SessionStorageIndexEntry[] = [];
-			for (let start = 0; start < found.length; start += PATH_ROWS_BATCH) {
-				const batch = found.slice(start, start + PATH_ROWS_BATCH);
-				const reply = await this.#client.send("EVAL", [
-					PATH_ROWS_SCRIPT,
-					"1",
-					this.#metaKey(),
-					filePrefix,
-					...batch,
-				]);
-				entries.push(...indexEntries(reply));
-			}
-			return entries;
+		if (!scope) {
+			const { reply } = await this.#read(
+				LOAD_INDEX_SCRIPT,
+				[this.#pathsKey(), this.#sizesKey(), this.#metaKey(), this.#markKey(), this.#idsKey(), this.#idOrderKey()],
+				null,
+				[filePrefix],
+			);
+			if (!Array.isArray(reply)) return this.#scanRows([""]);
+			this.#indexSeen = true;
+			return indexEntries(reply);
 		}
-		const metaRaw = await this.#client.hgetall(this.#metaKey());
-		const meta: Record<string, string> = metaRaw ?? {};
-		const seen = await this.#scanFileKeys(filePrefix);
+		return (await this.#scopeRows(scope, "")).rows;
+	}
 
+	/**
+	 * {@link SessionStorageBackend.loadIndexAndFindPathsById}: the rows of `scope` and the files of `id`'s rows from
+	 * one script ({@link SCOPE_ROWS_SCRIPT}), which reads the mark at every call: where it reads `done:` the
+	 * directories come from the path set and the files from the id rows; else the directories are read as
+	 * {@link loadIndex} reads them, and `found` is `undefined`, as {@link findPathsById} answers there. An id that
+	 * gets no row ({@link sessionIdRowKey}) finds none, as {@link findPathsById} answers it.
+	 */
+	async loadIndexAndFindPathsById(
+		scope: SessionStorageBackendScope,
+		id: string,
+		fallbackDirs: readonly string[],
+	): Promise<{ rows: SessionStorageIndexEntry[]; found: SessionStorageIndexEntry[] | undefined }> {
+		const key = sessionIdRowKey(id);
+		if (key === undefined) return { rows: (await this.#scopeRows(scope, "")).rows, found: [] };
+		return this.#scopeRows(scope, key, fallbackDirs);
+	}
+
+	/**
+	 * The rows of `scope`, and the files of `id` ("" for none) from the same fresh mark decision. Directory
+	 * fallback scans non-overlapping prefixes; a refused multi-path read shares one discovery walk and measures
+	 * only scoped files. A refused capability probe is retried by the next operation.
+	 */
+	async #scopeRows(
+		scope: SessionStorageBackendScope,
+		id: string,
+		fallbackDirs: readonly string[] = [],
+	): Promise<{ rows: SessionStorageIndexEntry[]; found: SessionStorageIndexEntry[] | undefined }> {
+		if (scope.dirs.length === 0 && scope.paths.length === 0 && id === "") return { rows: [], found: undefined };
+		const filePrefix = this.#fileKey("");
+		const dirs = outermostPrefixes(scope.dirs);
+		const fallbackPrefixes = [...dirs, ...fallbackDirs];
+		const bounds = dirs.flatMap(dir => pathPrefixBounds(dir));
+		const entries: SessionStorageIndexEntry[] = [];
+		let found: SessionStorageIndexEntry[] | undefined;
+		let read = false;
+		for (let start = 0; start === 0 || start < scope.paths.length; start += PATH_ROWS_BATCH) {
+			const first = start === 0;
+			const count = first ? dirs.length : 0;
+			const rows = await this.#read(
+				SCOPE_ROWS_SCRIPT,
+				[this.#metaKey(), this.#pathsKey(), this.#sizesKey(), this.#markKey(), this.#idsKey(), this.#idOrderKey()],
+				null,
+				[
+					filePrefix,
+					String(count),
+					first ? id : "",
+					...(count > 0 ? bounds : []),
+					...scope.paths.slice(start, start + PATH_ROWS_BATCH),
+				],
+			);
+			const [flag, scoped, idRows] = Array.isArray(rows.reply) ? rows.reply : [0, [], null];
+			if (rows.refused || Number(flag) === -1) {
+				const paths = new Set(scope.paths);
+				const scanPrefixes = scope.paths.every(file => fallbackPrefixes.some(dir => file.startsWith(dir)))
+					? fallbackPrefixes
+					: scope.paths.length === 1 && fallbackPrefixes.length === 0
+						? scope.paths
+						: [""];
+				return {
+					rows: await this.#scanRows(
+						scanPrefixes,
+						file => paths.has(file) || fallbackPrefixes.some(dir => file.startsWith(dir)),
+					),
+					found: undefined,
+				};
+			}
+			this.#indexSeen = Number(flag) !== 0;
+			if (first) {
+				read = Number(flag) === 1;
+				if (Array.isArray(idRows)) found = indexEntries(idRows);
+			}
+			for (const entry of indexEntries(scoped)) entries.push(entry);
+		}
+		if (!read && fallbackPrefixes.length > 0) {
+			const known = new Set(entries.map(entry => entry.path));
+			for (const entry of await this.#scanRows(fallbackPrefixes, file => !known.has(file))) entries.push(entry);
+		}
+		return { rows: entries, found };
+	}
+
+	/**
+	 * The rows under `dirs` (key prefixes), keeping the legacy whole meta read and client commands. `keep`
+	 * filters discovered paths before any STRLEN, so a refused scoped read never measures an unrelated file.
+	 */
+	async #scanRows(dirs: readonly string[], keep?: (path: string) => boolean): Promise<SessionStorageIndexEntry[]> {
+		const filePrefix = this.#fileKey("");
+		const meta: Record<string, string> = (await this.#client.hgetall(this.#metaKey())) ?? {};
+		const keys = new Set<string>();
+		const prefixes = outermostPrefixes(dirs);
+		for (const dir of prefixes) {
+			for (const key of await this.#scanFileKeys(this.#fileKey(dir))) {
+				if (!keep || keep(key.slice(filePrefix.length))) keys.add(key);
+			}
+		}
 		const fallbackMtimeMs = Date.now();
 		return Promise.all(
-			Array.from(seen, async key => {
+			[...keys].map(async key => {
 				const path = key.slice(filePrefix.length);
 				const size = await this.#client.strlen(key);
-				const rawMtime = meta[path];
-				const parsedMtime = rawMtime === undefined ? Number.NaN : Number(rawMtime);
-				return { path, size, mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : fallbackMtimeMs };
+				const raw = meta[path];
+				const mtimeMs = raw === undefined ? Number.NaN : Number(raw);
+				return { path, size, mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs };
 			}),
 		);
 	}
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
-		const reply = await this.#client.send("EVAL", [
+		const reply = await this.#evalRead(
 			READ_FULL_SCRIPT,
-			"2",
-			this.#fileKey(path),
-			this.#titleMetaKey(),
-			path,
-		]);
+			[this.#fileKey(path), this.#titleMetaKey(), this.#metaKey()],
+			[path],
+			true,
+		);
 		if (!Array.isArray(reply)) return null;
-		return { text: String(reply[0]), title: decodeTitleMeta(reply[1]) };
+		return {
+			text: String(reply[0]),
+			title: decodeTitleMeta(reply[1]),
+			mtimeMs: storedMtime(reply[2], Date.now()),
+		};
+	}
+
+	/** The same read and grants as `readFull`, with a size-only reply when a cached-small path grew large. */
+	async readFullCapped(
+		path: string,
+		maxBytes: number,
+	): Promise<SessionStorageFullRead | { size: number; mtimeMs: number } | null> {
+		const reply = await this.#evalRead(
+			READ_FULL_SCRIPT,
+			[this.#fileKey(path), this.#titleMetaKey(), this.#metaKey()],
+			[path, String(maxBytes)],
+			true,
+		);
+		if (!Array.isArray(reply)) return null;
+		if (reply[0] === null || reply[0] === false) {
+			return { size: Number(reply[1]), mtimeMs: storedMtime(reply[3], Date.now()) };
+		}
+		return {
+			text: String(reply[0]),
+			title: decodeTitleMeta(reply[1]),
+			mtimeMs: storedMtime(reply[2], Date.now()),
+		};
 	}
 
 	async readSlices(
@@ -1154,17 +1948,37 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		prefixBytes: number,
 		suffixBytes: number,
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
-		const reply = await this.#client.send("EVAL", [
+		const reply = await this.#evalRead(
 			READ_SLICES_SCRIPT,
-			"2",
-			this.#fileKey(path),
-			this.#titleMetaKey(),
-			path,
-			String(prefixBytes),
-			String(suffixBytes),
-		]);
+			[this.#fileKey(path), this.#titleMetaKey()],
+			[path, String(prefixBytes), String(suffixBytes)],
+			true,
+		);
 		if (!Array.isArray(reply)) return ["", "", undefined];
 		return [String(reply[0] ?? ""), String(reply[1] ?? ""), decodeTitleMeta(reply[2])];
+	}
+
+	/** Head reads retain the slice script's distinction between an empty body and an absent key. */
+	async readHeads(
+		paths: readonly string[],
+		prefixBytes: number,
+	): Promise<Map<string, { head: string; title: SessionStorageReadTitle }>> {
+		const { results } = await mapWithConcurrencyLimitAllSettled([...paths], 16, async path => {
+			const reply = await this.#evalRead(
+				READ_SLICES_SCRIPT,
+				[this.#fileKey(path), this.#titleMetaKey()],
+				[path, String(prefixBytes), "0"],
+				true,
+			);
+			return Array.isArray(reply) ? { head: String(reply[0] ?? ""), title: decodeTitleMeta(reply[2]) } : undefined;
+		});
+		const heads = new Map<string, { head: string; title: SessionStorageReadTitle }>();
+		for (let i = 0; i < paths.length; i++) {
+			const result = results[i];
+			if (result?.status === "rejected") throw result.reason;
+			if (result?.status === "fulfilled" && result.value !== undefined) heads.set(paths[i], result.value);
+		}
+		return heads;
 	}
 
 	/**
@@ -1181,17 +1995,26 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		maxBytes: number | undefined,
 		titled: SessionStorageStoredWindow,
 	): Promise<SessionStorageWindowRead | null> {
-		const result = await this.#client.send("EVAL", [
+		const { reply: result } = await this.#read(
 			READ_FROM_SCRIPT,
-			"2",
-			this.#fileKey(path),
-			this.#titleMetaKey(),
-			String(offset),
-			maxBytes === undefined ? "" : String(maxBytes),
-			String(titled.start),
-			titled.maxBytes === undefined ? "" : String(titled.maxBytes),
-			path,
-		]);
+			[
+				this.#fileKey(path),
+				this.#titleMetaKey(),
+				this.#sizesKey(),
+				this.#markKey(),
+				this.#idsKey(),
+				this.#idOrderKey(),
+				this.#pathsKey(),
+			],
+			[this.#fileKey(path), this.#titleMetaKey()],
+			[
+				String(offset),
+				maxBytes === undefined ? "" : String(maxBytes),
+				String(titled.start),
+				titled.maxBytes === undefined ? "" : String(titled.maxBytes),
+				path,
+			],
+		);
 		if (!Array.isArray(result)) return null;
 		const before = Number(result[3]);
 		const bytes = Buffer.from(String(result[1]), "utf-8").subarray(before, before + Number(result[4]));
@@ -1199,7 +2022,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * The read's start record, with the title metadata its first window read,
+	 * The read's start record, with the title metadata, the size and the mtime its first window read,
 	 * then the stored bytes from `fromByte`, a window of at most
 	 * {@link READ_WINDOW_BYTES} per script (`READ_WINDOW_SCRIPT`), each window
 	 * one chunk. A window starts and ends between characters, so its text
@@ -1232,26 +2055,27 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
 		const key = this.#fileKey(path);
+		const base = [key, this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
+		const wide = [...base, this.#sizesKey(), this.#markKey(), this.#idsKey(), this.#idOrderKey(), this.#pathsKey()];
 		// The size, the generation and the title metadata (as the title hash holds it) the first window saw.
 		let first: { stop: number; generation: string; title: unknown } | undefined;
 		// The end check's arguments: the byte the first window starts at, then each window's byte length and SHA-1.
 		const windows: string[] = [];
 		let failed = false;
+		// Whether this read's first window found this user limited to the base's keys: the rest go narrow at once.
+		let refused = false;
 		try {
 			let at = Math.max(0, Math.trunc(fromByte));
 			do {
-				const reply = await this.#client.send("EVAL", [
+				const window = await this.#read(
 					READ_WINDOW_SCRIPT,
-					"4",
-					key,
-					this.#metaKey(),
-					this.#generationKey(),
-					this.#titleMetaKey(),
-					String(at),
-					String(READ_WINDOW_BYTES),
-					first === undefined ? "" : String(first.stop),
-					path,
-				]);
+					wide,
+					base,
+					[String(at), String(READ_WINDOW_BYTES), first === undefined ? "" : String(first.stop), path],
+					!refused,
+				);
+				refused ||= window.refused;
+				const reply = window.reply;
 				if (!Array.isArray(reply)) {
 					if (first === undefined) throw enoent(path);
 					throw new SessionReadConflictError(path);
@@ -1260,7 +2084,10 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				const generation = String(reply[1]);
 				if (first === undefined) {
 					first = { stop: size, generation, title: reply[6] };
-					yield { title: decodeTitleMeta(first.title) };
+					yield {
+						title: decodeTitleMeta(first.title),
+						stored: { size, mtimeMs: storedMtime(reply[7], Date.now()) },
+					};
 				} else if (size < first.stop || generation !== first.generation) {
 					// Without a token at either window both read `UNVERSIONED`, and the check at the read's end decides.
 					throw new SessionReadConflictError(path);
@@ -1293,16 +2120,12 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * the first one starts at, then each one's byte length and SHA-1.
 	 */
 	async #confirmWindows(path: string, key: string, title: unknown, windows: string[]): Promise<void> {
-		const held = await this.#client.send("EVAL", [
+		const held = await this.#evalRead(
 			CHECK_WINDOWS_SCRIPT,
-			"2",
-			key,
-			this.#titleMetaKey(),
-			path,
-			typeof title === "string" ? "1" : "0",
-			typeof title === "string" ? title : "",
-			...windows,
-		]);
+			[key, this.#titleMetaKey()],
+			[path, typeof title === "string" ? "1" : "0", typeof title === "string" ? title : "", ...windows],
+			true,
+		);
 		if (Number(held) !== 1) throw new SessionReadConflictError(path);
 	}
 
@@ -1313,15 +2136,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 	): Promise<void> {
-		const result = await this.#client.send("EVAL", [
-			WRITE_FULL_SCRIPT,
-			"6",
-			this.#fileKey(path),
-			this.#metaKey(),
-			this.#titleMetaKey(),
-			this.#generationKey(),
-			this.#idsKey(),
-			this.#idOrderKey(),
+		const base = [this.#fileKey(path), this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
+		const { reply: result } = await this.#write(WRITE_FULL_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			content,
 			path,
 			String(mtimeMs),
@@ -1346,7 +2162,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * that the staging key holds the whole body, renames it over the file key
 	 * and sets the mtime, title, generation and id row. No other write knows
 	 * the staging key, so none can rename it, and no listing sees it (they scan
-	 * file keys). A failure deletes it and leaves the session as it was.
+	 * file keys). A failure deletes the staging key; on an unmarked prefix a
+	 * metadata failure can leave the published body, as in the base.
 	 */
 	async writeFullStream(
 		path: string,
@@ -1372,16 +2189,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			if (staged !== byteLength) {
 				throw new Error(`RedisSessionStorage: a full write of ${path} streamed ${staged} bytes, not ${byteLength}`);
 			}
-			result = await this.#client.send("EVAL", [
-				WRITE_STAGED_SCRIPT,
-				"7",
-				staging,
-				this.#fileKey(path),
-				this.#metaKey(),
-				this.#titleMetaKey(),
-				this.#generationKey(),
-				this.#idsKey(),
-				this.#idOrderKey(),
+			const base = [staging, this.#fileKey(path), this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
+			({ reply: result } = await this.#write(WRITE_STAGED_SCRIPT, [...base, ...this.#indexKeys()], base, [
 				path,
 				String(mtimeMs),
 				title ? "1" : "0",
@@ -1390,7 +2199,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				String(byteLength),
 				crypto.randomUUID(),
 				storedSessionId(head) ?? "",
-			]);
+			]));
 		} catch (err) {
 			try {
 				await this.#client.send("DEL", [staging]);
@@ -1414,15 +2223,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * may have emptied it since this store last looked).
 	 */
 	async append(path: string, line: string, mtimeMs: number): Promise<void> {
-		await this.#client.send("EVAL", [
-			APPEND_SCRIPT,
-			"6",
-			this.#fileKey(path),
-			this.#metaKey(),
-			this.#generationKey(),
-			this.#titleMetaKey(),
-			this.#idsKey(),
-			this.#idOrderKey(),
+		const base = [this.#fileKey(path), this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
+		await this.#write(APPEND_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			line,
 			path,
 			String(mtimeMs),
@@ -1433,59 +2235,78 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	/** Rejects with `ENOENT`, storing nothing, when the store holds no session at `path`. */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
-		const updated = await this.#client.send("EVAL", [
-			UPDATE_TITLE_SCRIPT,
-			"4",
-			this.#metaKey(),
-			this.#titleMetaKey(),
-			this.#generationKey(),
-			this.#fileKey(path),
+		const base = [this.#metaKey(), this.#titleMetaKey(), this.#generationKey(), this.#fileKey(path)];
+		const { reply: updated } = await this.#write(UPDATE_TITLE_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			path,
 			String(mtimeMs),
 			encodeTitleMeta(title),
 			crypto.randomUUID(),
 		]);
-		if (Number(updated) !== 1) throw enoent(path);
+		if (writeReply(updated)[0] !== 1) throw enoent(path);
 	}
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {
 		await this.writeFull(path, "", mtimeMs);
 	}
 
+	/**
+	 * Delete `paths` and, with `dir`, every key under it, all in one script ({@link REMOVE_SCRIPT}) that declares
+	 * each file key it deletes. That script reads the directory again and, finding a key it was not given, writes
+	 * nothing and returns the paths it found: a read-only discovery, after which the delete sends the script again
+	 * declaring them, at most {@link REMOVE_REPEATS} times. A directory that changed before each of the first script
+	 * and those repeats fails the delete with an error that names it, having written nothing. A script Redis
+	 * refused before running it, for a user limited to the base's keys, is no discovery: its base-key variant runs
+	 * in its place while this client last saw no mark (see `#write`).
+	 */
 	async remove(paths: string[], dir?: string): Promise<void> {
 		if (paths.length === 0 && dir === undefined) return;
-		await this.#client.send("EVAL", [
-			REMOVE_SCRIPT,
-			"5",
-			this.#metaKey(),
-			this.#titleMetaKey(),
-			this.#generationKey(),
-			this.#idsKey(),
-			this.#idOrderKey(),
-			this.#fileKey(""),
-			dir === undefined ? "" : keysStartingWith(this.#fileKey(dir)),
-			...paths,
-		]);
+		const base = [this.#metaKey(), this.#titleMetaKey(), this.#generationKey()];
+		const declared = new Set(paths.map(path => this.#fileKey(path)));
+		let tryWide = true;
+		for (let discoveries = 1; ; discoveries++) {
+			const files = [...declared];
+			const { reply, refused } = await this.#write(
+				REMOVE_SCRIPT,
+				[...base, ...this.#indexKeys(), ...files],
+				[...base, ...files],
+				[
+					this.#fileKey(""),
+					...(dir === undefined ? ["", ""] : pathPrefixBounds(dir)),
+					dir === undefined ? "" : keysStartingWith(this.#fileKey(dir)),
+					String(files.length),
+					...paths,
+				],
+				tryWide,
+			);
+			if (!Array.isArray(reply) || Number(reply[0]) !== 0) return;
+			if (discoveries > REMOVE_REPEATS) {
+				throw new Error(
+					`RedisSessionStorage: the directory ${dir} changed before each of ${discoveries} delete scripts in a row; nothing was deleted`,
+				);
+			}
+			for (const path of reply[1] as string[]) declared.add(this.#fileKey(path));
+			// This operation's dispatch-refused capability stays narrow, as a
+			// chunked read does. The next operation tries the wide keys again.
+			tryWide &&= !refused;
+		}
 	}
 
 	async move(src: string, dst: string, mtimeMs: number, noReplace = false): Promise<void> {
-		const moved = await this.#client.send("EVAL", [
-			MOVE_SCRIPT,
-			"7",
+		const base = [
 			this.#fileKey(src),
 			this.#fileKey(dst),
 			this.#metaKey(),
 			this.#titleMetaKey(),
 			this.#generationKey(),
-			this.#idsKey(),
-			this.#idOrderKey(),
+		];
+		const { reply: moved } = await this.#write(MOVE_SCRIPT, [...base, ...this.#indexKeys()], base, [
 			src,
 			dst,
 			String(mtimeMs),
 			noReplace ? "1" : "0",
 			crypto.randomUUID(),
 		]);
-		if (Number(moved) !== 1) throw eexist(dst);
+		if (writeReply(moved)[0] !== 1) throw eexist(dst);
 	}
 
 	/**
@@ -1493,7 +2314,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * its set, with their sizes and mtimes; none for an id no row holds
 	 * ({@link sessionIdRowKey}).
 	 */
-	async findPathsById(id: string): Promise<SessionStorageIndexEntry[]> {
+	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		const key = sessionIdRowKey(id);
 		return key === undefined ? [] : this.#idPaths(["id", key]);
 	}
@@ -1511,15 +2332,15 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/** The files `ID_PATHS_SCRIPT` finds for `select` (its arguments after the file-key prefix), as index entries. */
-	async #idPaths(select: string[]): Promise<SessionStorageIndexEntry[]> {
-		const reply = await this.#client.send("EVAL", [
+	async #idPaths(select: string[]): Promise<SessionStorageIndexEntry[] | undefined> {
+		const { reply } = await this.#read(
 			ID_PATHS_SCRIPT,
-			"2",
-			this.#idOrderKey(),
-			this.#metaKey(),
-			this.#fileKey(""),
-			...select,
-		]);
+			[this.#idOrderKey(), this.#metaKey(), this.#sizesKey(), this.#markKey(), this.#idsKey(), this.#pathsKey()],
+			null,
+			[this.#fileKey(""), ...select],
+		);
+		if (!Array.isArray(reply)) return undefined;
+		this.#indexSeen = true;
 		return indexEntries(reply);
 	}
 
@@ -1553,13 +2374,33 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		return `${this.#prefix}generation`;
 	}
 
-	/** The hash of each stored file's id, by path; see `ID_ROWS`. */
+	/** The hash of each stored file's id, by path; see `idRows`. */
 	#idsKey(): string {
 		return `${this.#prefix}ids`;
 	}
 
-	/** The sorted set of every id that has a path, also the prefix of each id's set of paths; see `ID_ROWS`. */
+	/** The sorted set of every id that has a path, also the prefix of each id's score-zero paths; see `idRows`. */
 	#idOrderKey(): string {
 		return `${this.#prefix}id:`;
+	}
+
+	/** The sorted set of stored paths, all with score 0; see `PATH_INDEX`. */
+	#pathsKey(): string {
+		return `${this.#prefix}paths`;
+	}
+
+	/** The hash of each path's byte size; see `PATH_INDEX`. */
+	#sizesKey(): string {
+		return `${this.#prefix}sizes`;
+	}
+
+	/** The operator's mark of the path index: absent, `filling:<token>` or `done:<token>`; see `indexMode`. */
+	#markKey(): string {
+		return `${this.#prefix}path-index`;
+	}
+
+	/** The derived keys and the mark, in the order every script that keeps them takes them. */
+	#indexKeys(): string[] {
+		return [this.#idsKey(), this.#idOrderKey(), this.#pathsKey(), this.#sizesKey(), this.#markKey()];
 	}
 }

@@ -12,7 +12,8 @@ import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient, SQL } from "bun";
 import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
@@ -32,15 +33,16 @@ const turn = (text: string): string =>
 	`${JSON.stringify({ type: "message", id: "m0000000", parentId: null, timestamp: "2026-12-05T00:00:01.000Z", message: { role: "user", content: text, timestamp: 1 } })}\n`;
 const TITLE = serializeTitleSlot({ title: "Titled", source: "user", updatedAt: "2026-12-05T00:00:02.000Z" });
 
-const original = getAgentDir();
 let agentDir: TempDir | undefined;
+let agentCleanup: AsyncDisposableStack;
 beforeEach(() => {
-	agentDir = TempDir.createSync("@rv-m2r3-");
-	setAgentDir(agentDir.path());
+	agentCleanup = new AsyncDisposableStack();
+	agentDir = agentCleanup.adopt(TempDir.createSync("@rv-m2r3-"), dir => dir.removeSync());
+	useAgentDir(agentCleanup, agentDir.path());
 });
-afterEach(() => {
-	setAgentDir(original);
-	agentDir?.removeSync();
+afterEach(async () => {
+	await agentCleanup.disposeAsync();
+	agentDir = undefined;
 });
 
 type Pred = (query: string) => boolean;
@@ -778,7 +780,7 @@ it.skipIf(!RD)(
 			unlink: s => s.unlink(P0),
 			deleteWithArtifacts: s => s.deleteSessionWithArtifacts(P0),
 		};
-		const commands = ["set", "append", "rename", "hset", "hdel", "sadd", "srem", "zadd", "zrem", "del", "persist"];
+		const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
 		const tally = { cases: 0, refused: 0, missed: 0, goneReturned: 0, staleHints: 0, prefixMissed: 0, drift: 0 };
 		const examples: string[] = [];
 		try {
@@ -791,6 +793,7 @@ it.skipIf(!RD)(
 					await seeding.writeText(P1, header(B) + turn("p1"));
 					await seeding.writeText(P3, TITLE);
 					await seeding.drain();
+					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 					const user = `rv3_${crypto.randomUUID().replaceAll("-", "")}`;
 					const secret = crypto.randomUUID();
 					await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
@@ -838,7 +841,9 @@ it.skipIf(!RD)(
 									);
 								}
 							}
-							const members = ((await admin.send("SMEMBERS", [`${prefix}id:${id}`])) as string[]).sort();
+							const members = (
+								(await admin.send("ZRANGE", [`${prefix}id:${id}`, "0", "-1"])) as string[]
+							).sort();
 							const byHash = Object.entries(hash)
 								.filter(([, i]) => i === id)
 								.map(([p]) => p)
@@ -1117,8 +1122,9 @@ for (const way of ["fill", "append"] as const) {
 						await admin.set(`${prefix}file:${pathOf(index)}`, body);
 						await admin.hset(`${prefix}meta`, pathOf(index), "1796462400000");
 					}
-					await RedisSessionStorage.create({ client: admin, prefix, scanCount: 200 });
+					await RedisSessionStorage.enablePathIndex({ client: admin, prefix, scanCount: 200 });
 				} else {
+					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 					const s = await RedisSessionStorage.create({ client: admin, prefix });
 					// Changed: a store loads no path when it opens, and openWriter is synchronous, so load the
 					// directory the writers open their paths in first.

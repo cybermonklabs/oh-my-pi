@@ -13,6 +13,7 @@ for (const c of [
 		const db = c.kind === "redis" ? undefined : await openLeaseDb(c.kind, c.url!);
 		const client = c.kind === "redis" ? new RedisClient(c.url!) : undefined;
 		const prefix = `rv4-encoded:${crypto.randomUUID()}:`;
+		if (client) await RedisSessionStorage.enablePathIndex({ client, prefix });
 		const storage = db
 			? await db.open({ claims: false })
 			: await RedisSessionStorage.create({ client: client!, prefix });
