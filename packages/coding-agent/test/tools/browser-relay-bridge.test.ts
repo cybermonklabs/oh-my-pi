@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { closeRelayTarget } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
 import { type FrontApp, RelayBridge, type RelaySocket } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
 import type {
+	ExtToRelayMessage,
 	RelayRpcRequest,
 	RelayToExtMessage,
 	TabSnapshot,
@@ -1669,7 +1670,7 @@ describe("RelayBridge multiple extension instances", () => {
 				discardedTabsProtocol: 1,
 				tabs,
 				attachedTabIds,
-			});
+			} satisfies ExtToRelayMessage);
 		}
 
 		function notices(cdp: FakeCdpSocket, method: string): Array<Record<string, unknown>> {
@@ -1687,6 +1688,787 @@ describe("RelayBridge multiple extension instances", () => {
 				return info !== null && typeof info === "object" && "targetId" in info && info.targetId === targetId;
 			});
 		}
+
+		async function deliverFrame(bridge: RelayBridge, ext: FakeExtSocket, frame: ExtToRelayMessage): Promise<void> {
+			bridge.extMessage(ext, JSON.stringify(frame));
+			await flush();
+		}
+
+		it.each([
+			"E1 root, Runtime and child recipients",
+			"E2 user cancellation",
+			"E2 relay detach echo",
+			"E3 counted creation and discovery-only catch-up",
+			"E4 replayed update",
+			"E5 superseded activation",
+			"E6 explicit removal recipients",
+			"E7 adopted-socket ping",
+			"E8 discovery knowledge is not session ownership",
+			"E9 create reply preserves newer metadata",
+			"E9 attach refusal",
+			"E9 group and ungroup replies",
+			"E9 other pending callers",
+		] as const)("retained extension state reaches its intended recipients across hello (%s)", async row => {
+			const bridge = new RelayBridge(
+				row === "E9 group and ungroup replies" ? { group: { title: "omp", color: "cyan" } } : {},
+			);
+			const ext = new FakeExtSocket();
+			const current = tab({ tabId: 1, url: "https://example.com/current", title: "Current" });
+			const pageTarget = pageId(1, "chrome/run-1");
+			const tabTarget = `TAB${instanceCode("chrome/run-1")}.1`;
+			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await flush();
+			const d = new FakeCdpSocket();
+			const dConn = bridge.cdpConnected(d);
+			bridge.cdpMessage(
+				dConn,
+				JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+			);
+			await flush();
+
+			switch (row) {
+				case "E1 root, Runtime and child recipients": {
+					const first = await attachPage(bridge, ext, d, dConn, 1, "chrome/run-1");
+					const disabled = await attachPage(bridge, ext, d, dConn, 1, "chrome/run-1");
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({ id: ++msgSeq, sessionId: disabled, method: "Runtime.disable" }),
+					);
+					await flush();
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({
+							id: ++msgSeq,
+							sessionId: first,
+							method: "Target.setAutoAttach",
+							params: { autoAttach: true, flatten: true, waitForDebuggerOnStart: false },
+						}),
+					);
+					await flush();
+					const arm = ext.pending("send").find(rpc => rpc.method === "Target.setAutoAttach");
+					if (!arm) throw new Error("page auto-attach started no RPC");
+					await answerCapturedRpc(bridge, ext, arm, { ok: true, result: {} });
+					bridge.extClosed(ext);
+					await flush();
+					const back = new FakeExtSocket();
+					bridge.extConnected(back);
+					const frames: ExtToRelayMessage[] = [
+						{ t: "cdpEvent", tabId: 1, method: "Page.loadEventFired", params: { timestamp: 1 } },
+						{
+							t: "cdpEvent",
+							tabId: 1,
+							method: "Runtime.executionContextCreated",
+							params: { context: { id: 17 } },
+						},
+						{
+							t: "cdpEvent",
+							tabId: 1,
+							method: "Target.attachedToTarget",
+							params: { sessionId: "inventory-child", targetInfo: { targetId: "frame", type: "iframe" } },
+						},
+						{
+							t: "cdpEvent",
+							tabId: 1,
+							sessionId: "inventory-child",
+							method: "Page.frameNavigated",
+							params: { frame: { id: "frame" } },
+						},
+					];
+					for (const frame of frames) await deliverFrame(bridge, back, frame);
+					bridge.extMessage(back, hello([current], [1]));
+					await flush();
+					expect(notices(d, "Page.loadEventFired").map(message => message.sessionId)).toEqual([
+						first,
+						disabled,
+					]);
+					expect(notices(d, "Runtime.executionContextCreated").map(message => message.sessionId)).toEqual([
+						first,
+					]);
+					await deliverFrame(bridge, back, frames[1]!);
+					expect(notices(d, "Runtime.executionContextCreated")).toHaveLength(1);
+					expect(notices(d, "Page.frameNavigated")).toMatchObject([{ sessionId: "inventory-child" }]);
+					expect(
+						notices(d, "Target.attachedToTarget").filter(message => {
+							const params = message.params;
+							return (
+								params !== null &&
+								typeof params === "object" &&
+								"sessionId" in params &&
+								params.sessionId === "inventory-child"
+							);
+						}),
+					).toMatchObject([{ sessionId: first }]);
+					const command = ++msgSeq;
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({ id: command, sessionId: "inventory-child", method: "Page.enable" }),
+					);
+					await flush();
+					const send = back.pending("send").find(rpc => rpc.sessionId === "inventory-child");
+					if (!send) throw new Error("retained child could not route a command");
+					await answerCapturedRpc(bridge, back, send, { ok: true, result: {} });
+					expect(d.messages.find(message => message.id === command)).toEqual({
+						id: command,
+						sessionId: "inventory-child",
+						result: {},
+					});
+					break;
+				}
+				case "E2 user cancellation":
+				case "E2 relay detach echo": {
+					const sessionId = await attachPage(bridge, ext, d, dConn, 1, "chrome/run-1");
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({
+							id: ++msgSeq,
+							sessionId,
+							method: "Target.setAutoAttach",
+							params: { autoAttach: true, flatten: true, waitForDebuggerOnStart: false },
+						}),
+					);
+					await flush();
+					const arm = ext.pending("send").find(rpc => rpc.method === "Target.setAutoAttach");
+					if (!arm) throw new Error("page auto-attach started no RPC");
+					await answerCapturedRpc(bridge, ext, arm, { ok: true, result: {} });
+					await deliverFrame(bridge, ext, {
+						t: "cdpEvent",
+						tabId: 1,
+						method: "Target.attachedToTarget",
+						params: {
+							sessionId: "inventory-detach-child",
+							targetInfo: { targetId: "detach-frame", type: "iframe" },
+						},
+					});
+					const cancelled = row === "E2 user cancellation";
+					const frame: ExtToRelayMessage = {
+						t: "detached",
+						tabId: 1,
+						reason: cancelled ? "canceled_by_user" : "target_closed",
+						relayInitiated: !cancelled,
+					};
+					let adopted = ext;
+					if (cancelled) {
+						bridge.extClosed(ext);
+						await flush();
+						adopted = new FakeExtSocket();
+						bridge.extConnected(adopted);
+						await deliverFrame(bridge, adopted, frame);
+					} else {
+						const release = ++msgSeq;
+						bridge.cdpMessage(
+							dConn,
+							JSON.stringify({ id: release, method: "Target.detachFromTarget", params: { sessionId } }),
+						);
+						await flush();
+						const detach = adopted.pending("detach")[0];
+						if (!detach) throw new Error("last-session release started no detach");
+						await deliverFrame(bridge, adopted, frame);
+						await answerCapturedRpc(bridge, adopted, detach, { ok: true, result: {} });
+						expect(d.messages.filter(message => message.id === release)).toEqual([{ id: release, result: {} }]);
+					}
+					bridge.extMessage(adopted, hello([current], cancelled ? [1] : []));
+					await flush();
+					if (cancelled) {
+						expect(notices(d, "OMP.debuggerDetached")).toMatchObject([
+							{ sessionId, params: { reason: "canceled_by_user" } },
+						]);
+						expect(targetNotices(d, pageTarget, "Target.detachedFromTarget")).toHaveLength(1);
+						expect(notices(d, "Target.detachedFromTarget")).toHaveLength(2);
+						expect(notices(d, "Target.detachedFromTarget")).toContainEqual({
+							method: "Target.detachedFromTarget",
+							sessionId,
+							params: { sessionId: "inventory-detach-child" },
+						});
+						expect(notices(d, "Target.targetDestroyed")).toHaveLength(2);
+						expect(bridge.listTargets()).toEqual([]);
+						const command = ++msgSeq;
+						bridge.cdpMessage(
+							dConn,
+							JSON.stringify({ id: command, method: "Target.attachToTarget", params: { targetId: pageTarget } }),
+						);
+						await flush();
+						expectOneErrorReply(d, command);
+						expect(adopted.rpcs("attach")).toEqual([]);
+					} else {
+						expect(notices(d, "OMP.debuggerDetached")).toEqual([]);
+						expect(notices(d, "Target.targetDestroyed")).toEqual([]);
+						expect(notices(d, "Target.detachedFromTarget")).toHaveLength(2);
+						expect(notices(d, "Target.targetCreated")).toHaveLength(2);
+						const readopted = await attachPage(bridge, adopted, d, dConn, 1, "chrome/run-1");
+						expect(readopted).not.toBe(sessionId);
+						await expectReplacementPageUsable(bridge, adopted, d, dConn, readopted, 1);
+					}
+					break;
+				}
+				case "E3 counted creation and discovery-only catch-up": {
+					bridge.extClosed(ext);
+					await flush();
+					const c = new FakeCdpSocket();
+					const cConn = bridge.cdpConnected(c);
+					bridge.cdpMessage(
+						cConn,
+						JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+					);
+					await flush();
+					const created = tab({ tabId: 2, url: "https://example.com/created", title: "Created" });
+					const back = new FakeExtSocket();
+					bridge.extConnected(back);
+					await deliverFrame(bridge, back, { t: "tabCreated", tab: created });
+					await deliverFrame(bridge, back, {
+						t: "hello",
+						instanceId: "chrome",
+						browserSession: "run-1",
+						userAgent: "test",
+						browserVersion: "Chrome/151.0.0.0",
+						discardedTabsProtocol: 1,
+						tabs: [current, created],
+						attachedTabIds: [],
+						tabEventsBeforeSnapshot: 1,
+					});
+					// Discovery-only C needs creation even though no client requests an attachment.
+					expect(targetNotices(c, tabTarget, "Target.targetCreated")).toHaveLength(1);
+					for (const client of [d, c]) {
+						for (const targetId of [
+							tabTarget,
+							pageTarget,
+							`TAB${instanceCode("chrome/run-1")}.2`,
+							pageId(2, "chrome/run-1"),
+						]) {
+							expect(targetNotices(client, targetId, "Target.targetCreated")).toHaveLength(1);
+						}
+						expect(notices(client, "Target.attachedToTarget")).toEqual([]);
+					}
+					expect(back.rpcs("attach")).toEqual([]);
+					break;
+				}
+				case "E4 replayed update": {
+					const observer = new FakeCdpSocket();
+					bridge.cdpConnected(observer);
+					bridge.extClosed(ext);
+					await flush();
+					const final = tab({ tabId: 1, url: "https://example.com/final", title: "Final" });
+					const back = new FakeExtSocket();
+					bridge.extConnected(back);
+					await deliverFrame(bridge, back, { t: "tabUpdated", tab: final });
+					bridge.extMessage(back, hello([current]));
+					await flush();
+					for (const targetId of [tabTarget, pageTarget]) {
+						expect(targetNotices(d, targetId, "Target.targetInfoChanged")).toMatchObject([
+							{ params: { targetInfo: { targetId, url: final.url, title: final.title } } },
+						]);
+					}
+					expect(notices(d, "Target.targetInfoChanged")).toHaveLength(2);
+					expect(notices(d, "Target.targetCreated")).toHaveLength(2);
+					expect(observer.messages).toEqual([]);
+					expect(bridge.listTargets()).toContainEqual(
+						expect.objectContaining({ id: pageTarget, url: final.url, title: final.title }),
+					);
+					break;
+				}
+				case "E5 superseded activation": {
+					const edge = new FakeExtSocket();
+					connectInstance(bridge, edge, "edge", [tab({ tabId: 1, active: true })]);
+					await flush();
+					bridge.extClosed(ext);
+					await flush();
+					const back = new FakeExtSocket();
+					bridge.extConnected(back);
+					await deliverFrame(bridge, back, { t: "tabUpdated", tab: { ...current, active: true } });
+					const final = { ...current, url: "https://example.com/newer", title: "Newer" };
+					await deliverFrame(bridge, back, {
+						t: "hello",
+						instanceId: "chrome",
+						browserSession: "run-1",
+						userAgent: "test",
+						browserVersion: "Chrome/151.0.0.0",
+						discardedTabsProtocol: 1,
+						tabs: [final],
+						attachedTabIds: [],
+						tabEventsBeforeSnapshot: 1,
+					});
+					expect(bridge.listTargets()).toContainEqual(
+						expect.objectContaining({ id: pageTarget, url: final.url, title: final.title, active: "false" }),
+					);
+					const command = ++msgSeq;
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({ id: command, method: "Target.createTarget", params: { url: "about:blank" } }),
+					);
+					await flush();
+					const create = edge.pending("createTab")[0];
+					if (!create) throw new Error("superseded activation stole default-browser selection");
+					await answerCapturedRpc(bridge, edge, create, { ok: true, result: { tab: tab({ tabId: 9 }) } });
+					expect(back.rpcs("createTab")).toEqual([]);
+					expect(d.messages.find(message => message.id === command)).toEqual({
+						id: command,
+						result: { targetId: pageId(9, "edge") },
+					});
+					break;
+				}
+				case "E6 explicit removal recipients": {
+					const holder = new FakeCdpSocket();
+					const holderConn = bridge.cdpConnected(holder);
+					const sessionId = await attachPage(bridge, ext, holder, holderConn, 1, "chrome/run-1");
+					await deliverFrame(bridge, ext, { t: "tabRemoved", tabId: 1 });
+					expect(notices(d, "Target.targetDestroyed")).toHaveLength(2);
+					expect(notices(d, "Target.detachedFromTarget")).toEqual([]);
+					expect(notices(holder, "Target.detachedFromTarget")).toMatchObject([{ params: { sessionId } }]);
+					expect(notices(holder, "Target.targetDestroyed")).toEqual([]);
+					await deliverFrame(bridge, ext, { t: "tabUpdated", tab: current });
+					expect(bridge.listTargets()).toEqual([]);
+					expect(notices(d, "Target.targetCreated")).toHaveLength(2);
+					break;
+				}
+				case "E7 adopted-socket ping": {
+					const back = new FakeExtSocket();
+					bridge.extConnected(back);
+					await deliverFrame(bridge, back, { t: "ping" });
+					expect(back.messages).toEqual([]);
+					bridge.extMessage(back, hello([current]));
+					await flush();
+					await deliverFrame(bridge, ext, { t: "ping" });
+					await deliverFrame(bridge, back, { t: "ping" });
+					expect(ext.messages.filter(message => message.t === "pong")).toEqual([]);
+					expect(back.messages.filter(message => message.t === "pong")).toEqual([{ t: "pong" }]);
+					expect(bridge.listTargets().map(target => target.id)).toEqual([pageTarget]);
+					break;
+				}
+				case "E8 discovery knowledge is not session ownership": {
+					const c = new FakeCdpSocket();
+					const cConn = bridge.cdpConnected(c);
+					const sessionId = await attachPage(bridge, ext, c, cConn, 1, "chrome/run-1");
+					bridge.extClosed(ext);
+					await flush();
+					bridge.cdpMessage(
+						cConn,
+						JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+					);
+					await flush();
+					const back = new FakeExtSocket();
+					connectInstance(bridge, back, "chrome", [current], [1], "run-1");
+					await flush();
+					expect(notices(c, "Target.targetCreated")).toHaveLength(2);
+					expect(notices(d, "Target.targetCreated")).toHaveLength(2);
+					expect(c.attachedSessions()).toEqual([sessionId]);
+					await expectReplacementPageUsable(bridge, back, c, cConn, sessionId, 1);
+					expect(back.rpcs("attach")).toEqual([]);
+					break;
+				}
+				case "E9 create reply preserves newer metadata": {
+					const command = ++msgSeq;
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({ id: command, method: "Target.createTarget", params: { url: "about:blank" } }),
+					);
+					await flush();
+					const create = ext.pending("createTab")[0];
+					if (!create) throw new Error("create command started no RPC");
+					const final = tab({ tabId: 2, url: "https://example.com/navigated", title: "Navigated" });
+					await deliverFrame(bridge, ext, { t: "tabCreated", tab: final });
+					bridge.extMessage(ext, hello([current, final]));
+					await flush();
+					await answerCapturedRpc(bridge, ext, create, {
+						ok: true,
+						result: { tab: tab({ tabId: 2, url: "about:blank", title: "" }) },
+					});
+					expect(d.messages.filter(message => message.id === command)).toEqual([
+						{ id: command, result: { targetId: pageId(2, "chrome/run-1") } },
+					]);
+					expect(bridge.listTargets()).toContainEqual(
+						expect.objectContaining({ id: pageId(2, "chrome/run-1"), url: final.url, title: final.title }),
+					);
+					expect(targetNotices(d, pageId(2, "chrome/run-1"), "Target.targetCreated")).toHaveLength(1);
+					break;
+				}
+				case "E9 attach refusal": {
+					const command = ++msgSeq;
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({ id: command, method: "Target.attachToTarget", params: { targetId: pageTarget } }),
+					);
+					await flush();
+					const attach = ext.pending("attach")[0];
+					if (!attach) throw new Error("explicit attach started no RPC");
+					await answerCapturedRpc(bridge, ext, attach, { ok: false, error: "Host access is restricted by policy." });
+					expectOneErrorReply(d, command);
+					expect(d.attachedSessions()).toEqual([]);
+					expect(bridge.listTargets()).toEqual([]);
+					const final = { ...current, url: "https://example.com/retry" };
+					bridge.extMessage(ext, hello([final]));
+					await flush();
+					const sessionId = await attachPage(bridge, ext, d, dConn, 1, "chrome/run-1");
+					await expectReplacementPageUsable(bridge, ext, d, dConn, sessionId, 1);
+					expect(bridge.listTargets().map(target => target.url)).toEqual([final.url]);
+					break;
+				}
+				case "E9 group and ungroup replies": {
+					const worker = bridge.cdpConnected(new FakeCdpSocket(), pageTarget);
+					await flush();
+					const group = ext.pending("group")[0];
+					if (!group) throw new Error("claim started no grouping RPC");
+					bridge.cdpClosed(worker);
+					await flush();
+					await answerCapturedRpc(bridge, ext, group, { ok: true, result: { grouped: { "1": 42 } } });
+					const ungroup = ext.pending("ungroup")[0];
+					if (!ungroup) throw new Error("departed claim did not undo its late grouping");
+					expect(ungroup.tabIds).toEqual([1]);
+					await answerCapturedRpc(bridge, ext, ungroup, { ok: true, result: {} });
+					bridge.extMessage(ext, hello([current]));
+					await flush();
+					expect(ext.rpcs("group")).toHaveLength(1);
+					expect(bridge.listTargets().map(target => target.id)).toEqual([pageTarget]);
+					expect(notices(d, "Target.targetDestroyed")).toEqual([]);
+					break;
+				}
+				case "E9 other pending callers": {
+					const sessionId = await attachPage(bridge, ext, d, dConn, 1, "chrome/run-1");
+					await deliverFrame(bridge, ext, {
+						t: "hello",
+						instanceId: "chrome",
+						browserSession: "run-1",
+						userAgent: "test",
+						browserVersion: "Chrome/151.0.0.0",
+						discardedTabsProtocol: 1,
+						downloadsProtocol: 1,
+						tabs: [current],
+						attachedTabIds: [1],
+					});
+					const other = new FakeCdpSocket();
+					bridge.cdpConnected(other);
+					const sendCommand = ++msgSeq;
+					bridge.cdpMessage(dConn, JSON.stringify({ id: sendCommand, sessionId, method: "Page.enable" }));
+					await flush();
+					const send = ext.pending("send")[0];
+					if (!send) throw new Error("page command started no RPC");
+					await answerCapturedRpc(bridge, ext, send, { ok: false, error: "page command refused" });
+					expectOneErrorReply(d, sendCommand);
+					const downloadCommand = ++msgSeq;
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({
+							id: downloadCommand,
+							sessionId,
+							method: "OMP.downloadPath",
+							params: { guid: "pending" },
+						}),
+					);
+					await flush();
+					const download = ext.pending("findDownload")[0];
+					if (!download) throw new Error("download command started no RPC");
+					await answerCapturedRpc(bridge, ext, download, {
+						ok: true,
+						result: { filename: "/downloads/incomplete", state: "in_progress" },
+					});
+					expectOneErrorReply(d, downloadCommand);
+					for (const [method, op] of [
+						["Target.activateTarget", "activateTab"],
+						["Target.closeTarget", "removeTab"],
+					] as const) {
+						const command = ++msgSeq;
+						bridge.cdpMessage(dConn, JSON.stringify({ id: command, method, params: { targetId: pageTarget } }));
+						await flush();
+						const rpc = ext.pending(op)[0];
+						if (!rpc) throw new Error(`${method} started no RPC`);
+						await answerCapturedRpc(bridge, ext, rpc, { ok: false, error: "Chrome refused the command" });
+						expectOneErrorReply(d, command);
+					}
+					const release = ++msgSeq;
+					bridge.cdpMessage(
+						dConn,
+						JSON.stringify({ id: release, method: "Target.detachFromTarget", params: { sessionId } }),
+					);
+					await flush();
+					const detach = ext.pending("detach")[0];
+					if (!detach) throw new Error("last-session release started no detach");
+					await deliverFrame(bridge, ext, {
+						t: "detached",
+						tabId: 1,
+						reason: "target_closed",
+						relayInitiated: true,
+					});
+					await answerCapturedRpc(bridge, ext, detach, { ok: true, result: {} });
+					expect(d.messages.filter(message => message.id === release)).toEqual([{ id: release, result: {} }]);
+					expect(bridge.listTargets().map(target => target.id)).toEqual([pageTarget]);
+					expect(notices(d, "Target.targetDestroyed")).toEqual([]);
+					expect(other.messages).toEqual([]);
+					break;
+				}
+			}
+		});
+
+		// F3 — Source prediction: extClosed clears the settled attachment, so the next hello's
+		// wasAttached guard misses retained demand. Assert the reattach before answering any RPC.
+		it("restores a retained page attachment and its wanted switches after close-first reconnect", async () => {
+			const bridge = new RelayBridge({});
+			const ext = new FakeExtSocket();
+			const current = tab({ tabId: 2 });
+			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await flush();
+			const cdp = new FakeCdpSocket();
+			const connId = bridge.cdpConnected(cdp);
+			bridge.cdpMessage(
+				connId,
+				JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+			);
+			await flush();
+			const sessionId = await attachPage(bridge, ext, cdp, connId, 2, "chrome/run-1");
+			await setSwitch(bridge, ext, connId, sessionId, FOCUS, true);
+			await setSwitch(bridge, ext, connId, sessionId, CHOOSER, true);
+			expect(ext.pending("attach")).toEqual([]);
+			expect(ext.pending("send")).toEqual([]);
+			const created = notices(cdp, "Target.targetCreated");
+			const attached = notices(cdp, "Target.attachedToTarget");
+			const sessions = cdp.attachedSessions();
+			const settledAt = cdp.messages.length;
+			bridge.extClosed(ext);
+			await flush();
+			const back = new FakeExtSocket();
+			connectInstance(bridge, back, "chrome", [current], [], "run-1");
+			await flush();
+			const reattaches = back.pending("attach");
+			expect(reattaches).toHaveLength(1);
+			expect(reattaches[0]).toMatchObject({ tabId: 2 });
+			await answerCapturedRpc(bridge, back, reattaches[0]!, { ok: true, result: {} });
+			expect(switchSends(back, FOCUS)).toEqual([true]);
+			expect(switchSends(back, CHOOSER)).toEqual([true]);
+			for (const rpc of back.pending("send")) {
+				await answerCapturedRpc(bridge, back, rpc, { ok: true, result: {} });
+			}
+			await expectReplacementPageUsable(bridge, back, cdp, connId, sessionId);
+			expect(back.rpcs("attach")).toEqual(reattaches);
+			expect(cdp.attachedSessions()).toEqual(sessions);
+			expect(notices(cdp, "Target.targetCreated")).toEqual(created);
+			expect(notices(cdp, "Target.attachedToTarget")).toEqual(attached);
+			expectNoRetirementSince(cdp, settledAt);
+			expect(back.rpcs("detach")).toEqual([]);
+			expect(back.rpcs("removeTab")).toEqual([]);
+		});
+
+		// F4 — The snapshot changes registry metadata silently at S. No update frame replays;
+		// the first missing effect is the informed client's final tab/page change pair.
+		it("updates informed targets from a reconnect snapshot without replayed updates", async () => {
+			const bridge = new RelayBridge({});
+			const ext = new FakeExtSocket();
+			const current = tab({ tabId: 2, url: "https://example.com/before", title: "Before" });
+			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await flush();
+			const d = new FakeCdpSocket();
+			const dConn = bridge.cdpConnected(d);
+			bridge.cdpMessage(
+				dConn,
+				JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+			);
+			await flush();
+			const sessionId = await attachPage(bridge, ext, d, dConn, 2, "chrome/run-1");
+			const created = notices(d, "Target.targetCreated");
+			const attached = notices(d, "Target.attachedToTarget");
+			const sessions = d.attachedSessions();
+			const settledAt = d.messages.length;
+			bridge.extClosed(ext);
+			await flush();
+			const final = tab({ tabId: 2, url: "https://example.com/after", title: "After" });
+			const back = new FakeExtSocket();
+			connectInstance(bridge, back, "chrome", [final], [2], "run-1");
+			await flush();
+			expect(notices(d, "Target.targetInfoChanged")).toHaveLength(2);
+			for (const targetId of [`TAB${instanceCode("chrome/run-1")}.2`, pageId(2, "chrome/run-1")]) {
+				expect(targetNotices(d, targetId, "Target.targetInfoChanged")).toMatchObject([
+					{ params: { targetInfo: { targetId, url: final.url, title: final.title, attached: true } } },
+				]);
+			}
+			expect(bridge.listTargets().map(target => [target.id, target.url, target.title])).toEqual([
+				[pageId(2, "chrome/run-1"), final.url, final.title],
+			]);
+			expect(notices(d, "Target.targetCreated")).toEqual(created);
+			expect(notices(d, "Target.attachedToTarget")).toEqual(attached);
+			expect(d.attachedSessions()).toEqual(sessions);
+			expectNoRetirementSince(d, settledAt);
+			await expectReplacementPageUsable(bridge, back, d, dConn, sessionId);
+			expect(back.rpcs("attach")).toEqual([]);
+			expect(back.rpcs("detach")).toEqual([]);
+			expect(back.rpcs("removeTab")).toEqual([]);
+		});
+
+		it.each([
+			{ recovery: "tabUpdated", lifetime: "named" },
+			{ recovery: "hello", lifetime: "named" },
+			{ recovery: "tabUpdated", lifetime: "sessionless" },
+			{ recovery: "hello", lifetime: "sessionless" },
+		] as const)(
+			"keeps explicit removal authority when a counted hello supersedes the removal event ($recovery, $lifetime)",
+			async ({ recovery, lifetime }) => {
+				const bridge = new RelayBridge({});
+				const ext = new FakeExtSocket();
+				const browserSession = lifetime === "named" ? "run-1" : undefined;
+				const namespace = browserSession ? `chrome/${browserSession}` : "chrome";
+				const current = tab({ tabId: 2, url: "https://example.com/removed", title: "Removed" });
+				connectInstance(bridge, ext, "chrome", [current], [], browserSession);
+				await flush();
+				const cdp = new FakeCdpSocket();
+				const connId = bridge.cdpConnected(cdp);
+				enableDiscoveryAndAutoAttach(bridge, connId);
+				for (const rpc of ext.pending("attach")) {
+					await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+				}
+				const sessionId = await attachPage(bridge, ext, cdp, connId, 2, namespace);
+				const created = notices(cdp, "Target.targetCreated");
+				const attached = notices(cdp, "Target.attachedToTarget");
+				bridge.extClosed(ext);
+				await flush();
+				const back = new FakeExtSocket();
+				bridge.extConnected(back);
+				const params = { frame: { id: "before-counted-removal", url: current.url } };
+				await deliverFrame(bridge, back, { t: "cdpEvent", tabId: 2, method: "Page.frameNavigated", params });
+				await deliverFrame(bridge, back, { t: "tabRemoved", tabId: 2 });
+				// connectInstance sends an immediate uncounted hello; this adoption must count the buffered removal.
+				const countedHello: Extract<ExtToRelayMessage, { t: "hello" }> = {
+					t: "hello",
+					instanceId: "chrome",
+					browserSession,
+					userAgent: "test",
+					browserVersion: "Chrome/151.0.0.0",
+					discardedTabsProtocol: 1,
+					tabs: [],
+					attachedTabIds: [],
+					tabEventsBeforeSnapshot: 1,
+				};
+				await deliverFrame(bridge, back, countedHello);
+				const delivered = notices(cdp, "Page.frameNavigated");
+				expect(delivered).toEqual([{ method: "Page.frameNavigated", params, sessionId }]);
+				const retired = [
+					...notices(cdp, "Target.detachedFromTarget"),
+					...notices(cdp, "Target.targetDestroyed"),
+				];
+				expect(notices(cdp, "Target.detachedFromTarget")).toHaveLength(2);
+				expect(notices(cdp, "Target.targetDestroyed")).toHaveLength(2);
+				for (const message of retired) {
+					expect(cdp.messages.indexOf(delivered[0]!)).toBeLessThan(cdp.messages.indexOf(message));
+				}
+				expect(bridge.listTargets()).toEqual([]);
+				expect(back.rpcs("attach")).toEqual([]);
+				const staleHello: Extract<ExtToRelayMessage, { t: "hello" }> = {
+					...countedHello,
+					tabs: [current],
+					attachedTabIds: [2],
+					tabEventsBeforeSnapshot: 0,
+				};
+				if (recovery === "tabUpdated") {
+					await deliverFrame(bridge, back, { t: "tabUpdated", tab: current });
+				} else {
+					await deliverFrame(bridge, back, staleHello);
+				}
+				// Drain a control's erroneous resurrection before the intended absence assertion.
+				for (const op of ["attach", "send", "detach", "removeTab"] as const) {
+					for (const rpc of back.pending(op)) {
+						await answerCapturedRpc(bridge, back, rpc, { ok: true, result: {} });
+					}
+				}
+				// F5's first causal failure at S is resurrection, after correct delivery and omission retirement.
+				expect(bridge.listTargets()).toEqual([]);
+				expect(notices(cdp, "Target.targetCreated")).toEqual(created);
+				expect(notices(cdp, "Target.attachedToTarget")).toEqual(attached);
+				expect(back.rpcs("attach")).toEqual([]);
+				// Repeating a correct-looking hello on the same socket must not clear removal authority.
+				await deliverFrame(bridge, back, staleHello);
+				for (const op of ["attach", "send", "detach", "removeTab"] as const) {
+					for (const rpc of back.pending(op)) {
+						await answerCapturedRpc(bridge, back, rpc, { ok: true, result: {} });
+					}
+				}
+				expect(bridge.listTargets()).toEqual([]);
+				expect(notices(cdp, "Target.targetCreated")).toEqual(created);
+				expect(back.rpcs("attach")).toEqual([]);
+				if (browserSession) {
+					const sameRun = new FakeExtSocket();
+					connectInstance(bridge, sameRun, "chrome", [current], [2], browserSession);
+					await flush();
+					for (const op of ["attach", "send", "detach", "removeTab"] as const) {
+						for (const rpc of sameRun.pending(op)) {
+							await answerCapturedRpc(bridge, sameRun, rpc, { ok: true, result: {} });
+						}
+					}
+					expect(bridge.listTargets()).toEqual([]);
+					expect(notices(cdp, "Target.targetCreated")).toEqual(created);
+					expect(sameRun.rpcs("attach")).toEqual([]);
+				}
+				// Named removals end with the browser run; sessionless removals end with the socket.
+				const fresh = new FakeExtSocket();
+				const nextRun = browserSession ? "run-2" : undefined;
+				const nextNamespace = nextRun ? `chrome/${nextRun}` : "chrome";
+				connectInstance(bridge, fresh, "chrome", [current], [], nextRun);
+				await flush();
+				const freshAttach = fresh.pending("attach");
+				expect(freshAttach).toHaveLength(1);
+				await answerCapturedRpc(bridge, fresh, freshAttach[0]!, { ok: true, result: {} });
+				expect(bridge.listTargets()).toContainEqual(
+					expect.objectContaining({ id: pageId(2, nextNamespace), url: current.url, title: current.title }),
+				);
+				const freshCreated = targetNotices(cdp, pageId(2, nextNamespace), "Target.targetCreated");
+				expect(freshCreated).toHaveLength(browserSession ? 1 : 2);
+				expect(targetNotices(cdp, `TAB${instanceCode(nextNamespace)}.2`, "Target.attachedToTarget")).toHaveLength(
+					browserSession ? 1 : 2,
+				);
+			},
+		);
+
+		// F6 — The pre-create-answer removal guard has already passed. Only public removal
+		// during the attachment await invalidates the final target-id reply.
+		it("errors once when a created tab is removed while its attachment answer is pending", async () => {
+			const bridge = new RelayBridge({});
+			const ext = new FakeExtSocket();
+			const baseline = tab({ tabId: 1 });
+			connectInstance(bridge, ext, "chrome", [baseline], [], "run-1");
+			await flush();
+			const cdp = new FakeCdpSocket();
+			const connId = bridge.cdpConnected(cdp);
+			enableDiscoveryAndAutoAttach(bridge, connId);
+			for (const rpc of ext.pending("attach")) {
+				await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+			}
+			const heldSession = await attachPage(bridge, ext, cdp, connId, 1, "chrome/run-1");
+			const unrelatedAttached = targetNotices(cdp, pageId(1, "chrome/run-1"), "Target.attachedToTarget");
+			const command = ++msgSeq;
+			bridge.cdpMessage(
+				connId,
+				JSON.stringify({
+					id: command,
+					method: "Target.createTarget",
+					params: { url: "https://example.com/created" },
+				}),
+			);
+			await flush();
+			const create = ext.pending("createTab")[0];
+			if (!create) throw new Error("create command started no createTab RPC");
+			await answerCapturedRpc(bridge, ext, create, {
+				ok: true,
+				result: { tab: tab({ tabId: 2, url: "https://example.com/created" }) },
+			});
+			const attaches = ext.pending("attach").filter(rpc => rpc.tabId === 2);
+			expect(attaches).toHaveLength(1);
+			const attach = attaches[0]!;
+			expect(cdp.messages.some(message => message.id === command)).toBeFalse();
+			await deliverFrame(bridge, ext, { t: "tabRemoved", tabId: 2 });
+			const retiredAt = cdp.messages.length;
+			await answerCapturedRpc(bridge, ext, attach, { ok: true, result: {} });
+			for (const op of ["attach", "detach", "removeTab"] as const) {
+				for (const rpc of ext.pending(op)) {
+					await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+				}
+			}
+			expectOneErrorReply(cdp, command);
+			expect(cdp.messages.find(message => message.id === command)).not.toHaveProperty("result.targetId");
+			expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(1, "chrome/run-1")]);
+			expect(targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.attachedToTarget")).toEqual([]);
+			expect(targetNotices(cdp, `TAB${instanceCode("chrome/run-1")}.2`, "Target.attachedToTarget")).toEqual([]);
+			expect(targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.targetCreated")).toHaveLength(1);
+			expectNoRetirementSince(cdp, retiredAt);
+			expect(targetNotices(cdp, pageId(1, "chrome/run-1"), "Target.attachedToTarget")).toEqual(unrelatedAttached);
+			expect(ext.rpcs("detach")).toEqual([]);
+			expect(ext.rpcs("removeTab")).toEqual([]);
+			expect(ext.rpcs("attach").filter(rpc => rpc.tabId === 2)).toEqual([attach]);
+			await expectReplacementPageUsable(bridge, ext, cdp, connId, heldSession, 1);
+			expectOneErrorReply(cdp, command);
+		});
 
 		// B12 — Source prediction at 7e5490dd: :614-639 retains global announcement and D's sessions.
 		// With no interrupted attach, :888-901 skips C. First expected failure: C's tab creation count is zero.
@@ -2267,18 +3049,21 @@ describe("RelayBridge multiple extension instances", () => {
 			reply: { ok: boolean; result?: unknown; error?: string },
 		): Promise<void> {
 			ext.markAcked(rpc.id);
-			bridge.extMessage(ext, JSON.stringify({ t: "rpcResult", id: rpc.id, ...reply }));
+			bridge.extMessage(ext, JSON.stringify({ t: "rpcResult", id: rpc.id, ...reply } satisfies ExtToRelayMessage));
 			await flush();
 		}
 
-		function requestPageSession(bridge: RelayBridge, connId: number): number {
+		function requestPageSession(bridge: RelayBridge, connId: number, kind: "page" | "tab" = "page"): number {
 			const id = ++msgSeq;
 			bridge.cdpMessage(
 				connId,
 				JSON.stringify({
 					id,
 					method: "Target.attachToTarget",
-					params: { targetId: pageId(2, "chrome/run-1"), flatten: true },
+					params: {
+						targetId: kind === "page" ? pageId(2, "chrome/run-1") : `TAB${instanceCode("chrome/run-1")}.2`,
+						flatten: true,
+					},
 				}),
 			);
 			return id;
@@ -2329,11 +3114,12 @@ describe("RelayBridge multiple extension instances", () => {
 			cdp: FakeCdpSocket,
 			connId: number,
 			sessionId: string,
+			tabId = 2,
 		): Promise<void> {
 			const id = ++msgSeq;
 			bridge.cdpMessage(connId, JSON.stringify({ id, sessionId, method: "Page.enable" }));
 			await flush();
-			const sends = ext.pending("send").filter(rpc => rpc.tabId === 2 && rpc.method === "Page.enable");
+			const sends = ext.pending("send").filter(rpc => rpc.tabId === tabId && rpc.method === "Page.enable");
 			expect(sends).toHaveLength(1);
 			await answerCapturedRpc(bridge, ext, sends[0]!, { ok: true, result: {} });
 			expect(cdp.messages.find(message => message.id === id)).toEqual({ id, sessionId, result: {} });
@@ -2443,57 +3229,155 @@ describe("RelayBridge multiple extension instances", () => {
 			await expectReplacementPageUsable(bridge, ext, cdp, connId, pageSession);
 		});
 
+		// B13 2c — B has completed before A. Its page still holds the debugger, but the
+		// explicitly released tab session no longer suppresses A's obsolete session emission.
+		it("does not recreate a released replacement tab session when an obsolete initial attach completes", async () => {
+			const bridge = new RelayBridge({});
+			const ext = new FakeExtSocket();
+			const baseline = tab({ tabId: 1 });
+			const original = tab({ tabId: 2, url: "https://example.com/original", title: "Original" });
+			connectInstance(bridge, ext, "chrome", [baseline, original], [], "run-1");
+			await flush();
+			const cdp = new FakeCdpSocket();
+			const connId = bridge.cdpConnected(cdp);
+			const commands = enableDiscoveryAndAutoAttach(bridge, connId);
+			const firstAttach = ext.pending("attach").find(rpc => rpc.tabId === 1);
+			const oldAttach = ext.pending("attach").find(rpc => rpc.tabId === 2);
+			if (!firstAttach || !oldAttach) throw new Error("initial auto-attach did not request both tabs");
+			await answerCapturedRpc(bridge, ext, firstAttach, { ok: true, result: {} });
+			bridge.extMessage(ext, hello([baseline], [1]));
+			await flush();
+			const replacement = tab({ tabId: 2, url: "https://example.com/replacement", title: "Replacement" });
+			await deliverFrame(bridge, ext, { t: "tabUpdated", tab: replacement });
+			const b = await attachReplacementPageBeforeOldResult(bridge, ext, cdp, connId, oldAttach);
+			const tabTarget = `TAB${instanceCode("chrome/run-1")}.2`;
+			const attached = targetNotices(cdp, tabTarget, "Target.attachedToTarget");
+			expect(attached).toHaveLength(1);
+			expect(attached[0]).toMatchObject({
+				params: { targetInfo: { targetId: tabTarget, url: replacement.url, title: replacement.title } },
+			});
+			const params = attached[0]!.params;
+			if (!params || typeof params !== "object" || !("sessionId" in params) || typeof params.sessionId !== "string") {
+				throw new Error("replacement tab attachment produced no session");
+			}
+			const tabSession = params.sessionId;
+			const release = ++msgSeq;
+			bridge.cdpMessage(
+				connId,
+				JSON.stringify({ id: release, method: "Target.detachFromTarget", params: { sessionId: tabSession } }),
+			);
+			await flush();
+			const unexpectedDetaches = ext.pending("detach");
+			for (const rpc of unexpectedDetaches) {
+				await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+			}
+			expect(unexpectedDetaches).toEqual([]);
+			expect(cdp.messages.filter(message => message.id === release)).toEqual([{ id: release, result: {} }]);
+			expect(targetNotices(cdp, tabTarget, "Target.detachedFromTarget")).toMatchObject([
+				{ params: { sessionId: tabSession } },
+			]);
+			expect(targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.detachedFromTarget")).toEqual([]);
+			const pageAttached = targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.attachedToTarget");
+			const settledAt = cdp.messages.length;
+			// A settles in its own drained frame, after the tab release and while B's page remains held.
+			await answerCapturedRpc(bridge, ext, oldAttach, { ok: true, result: {} });
+			for (const op of ["attach", "detach", "removeTab"] as const) {
+				for (const rpc of ext.pending(op)) {
+					await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+				}
+			}
+			expect(targetNotices(cdp, tabTarget, "Target.attachedToTarget")).toEqual(attached);
+			expect(targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.attachedToTarget")).toEqual(pageAttached);
+			expectNoRetirementSince(cdp, settledAt);
+			for (const id of commands) {
+				expect(cdp.messages.filter(message => message.id === id)).toEqual([{ id, result: {} }]);
+			}
+			expect(bridge.listTargets()).toContainEqual(
+				expect.objectContaining({ id: pageId(2, "chrome/run-1"), url: replacement.url, title: replacement.title }),
+			);
+			expect(ext.rpcs("attach").filter(rpc => rpc.tabId === 2)).toEqual([oldAttach, b.attach]);
+			expect(ext.rpcs("detach")).toEqual([]);
+			expect(ext.rpcs("removeTab")).toEqual([]);
+			await expectReplacementPageUsable(bridge, ext, cdp, connId, b.sessionId);
+		});
+
 		// B13 — Injected-wire prediction at 7e5490dd: explicit attach captures the old object
 		// before bridge.ts:1528, then :1540-1543 mints a session with its obsolete metadata.
 		// B succeeds before A on the same adopted socket. First expected failure: original A
 		// replies successfully instead of returning one truthful error for the replaced object.
-		it("rejects an obsolete explicit attach without minting a stale replacement session", async () => {
-			const bridge = new RelayBridge({});
-			const ext = new FakeExtSocket();
-			const baseline = tab({ tabId: 1 });
-			connectInstance(
-				bridge,
-				ext,
-				"chrome",
-				[baseline, tab({ tabId: 2, url: "https://example.com/original" })],
-				[],
-				"run-1",
-			);
-			await flush();
-			const cdp = new FakeCdpSocket();
-			const connId = bridge.cdpConnected(cdp);
-			bridge.cdpMessage(
-				connId,
-				JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
-			);
-			const originalCommand = requestPageSession(bridge, connId);
-			const oldAttach = ext.pending("attach").find(rpc => rpc.tabId === 2);
-			if (!oldAttach) throw new Error("explicit attach started no RPC");
-			bridge.extMessage(ext, hello([baseline]));
-			await flush();
-			const replacement = tab({ tabId: 2, url: "https://example.com/replacement" });
-			bridge.extMessage(ext, JSON.stringify({ t: "tabUpdated", tab: replacement }));
-			await flush();
-			const b = await attachReplacementPageBeforeOldResult(bridge, ext, cdp, connId, oldAttach);
-			const sessions = cdp.attachedSessions();
-			const attached = targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.attachedToTarget");
-			expect(attached).toHaveLength(1);
-			expect(attached[0]).toMatchObject({ params: { targetInfo: { url: replacement.url } } });
-			const settledAt = cdp.messages.length;
-			await answerCapturedRpc(bridge, ext, oldAttach, { ok: true, result: {} });
-			expectOneErrorReply(cdp, originalCommand);
-			expect(cdp.attachedSessions()).toEqual(sessions);
-			expect(targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.attachedToTarget")).toEqual(attached);
-			expectNoRetirementSince(cdp, settledAt);
-			expect(bridge.listTargets()).toContainEqual(
-				expect.objectContaining({
-					id: pageId(2, "chrome/run-1"),
-					url: replacement.url,
-				}),
-			);
-			expect(ext.rpcs("detach")).toEqual([]);
-			await expectReplacementPageUsable(bridge, ext, cdp, connId, b.sessionId);
-		});
+		it.each(["page", "tab"] as const)(
+			"rejects an obsolete explicit attach without minting a stale replacement session (%s target)",
+			async kind => {
+				const bridge = new RelayBridge({});
+				const ext = new FakeExtSocket();
+				const baseline = tab({ tabId: 1 });
+				connectInstance(
+					bridge,
+					ext,
+					"chrome",
+					[baseline, tab({ tabId: 2, url: "https://example.com/original" })],
+					[],
+					"run-1",
+				);
+				await flush();
+				const cdp = new FakeCdpSocket();
+				const connId = bridge.cdpConnected(cdp);
+				bridge.cdpMessage(
+					connId,
+					JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+				);
+				await flush();
+				const originalCommand = requestPageSession(bridge, connId, kind);
+				const oldAttach = ext.pending("attach").find(rpc => rpc.tabId === 2);
+				if (!oldAttach) throw new Error("explicit attach started no RPC");
+				bridge.extMessage(ext, hello([baseline]));
+				await flush();
+				const replacement = tab({ tabId: 2, url: "https://example.com/replacement", title: "Replacement" });
+				bridge.extMessage(ext, JSON.stringify({ t: "tabUpdated", tab: replacement }));
+				await flush();
+				const b = await attachReplacementPageBeforeOldResult(bridge, ext, cdp, connId, oldAttach);
+				if (kind === "tab") {
+					const replacementCommand = requestPageSession(bridge, connId, kind);
+					await flush();
+					expect(cdp.sessionFor(replacementCommand)).not.toBeUndefined();
+				}
+				const sessions = cdp.attachedSessions();
+				const attached = targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.attachedToTarget");
+				expect(attached).toHaveLength(1);
+				expect(attached[0]).toMatchObject({ params: { targetInfo: { url: replacement.url } } });
+				expect(attached[0]).toMatchObject({ params: { targetInfo: { title: replacement.title } } });
+				const targetId = kind === "page" ? pageId(2, "chrome/run-1") : `TAB${instanceCode("chrome/run-1")}.2`;
+				const kindAttached = targetNotices(cdp, targetId, "Target.attachedToTarget");
+				expect(kindAttached).toHaveLength(1);
+				expect(kindAttached[0]).toMatchObject({
+					params: { targetInfo: { targetId, type: kind, url: replacement.url, title: replacement.title } },
+				});
+				const settledAt = cdp.messages.length;
+				await answerCapturedRpc(bridge, ext, oldAttach, { ok: true, result: {} });
+				for (const op of ["attach", "detach", "removeTab"] as const) {
+					for (const rpc of ext.pending(op)) {
+						await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+					}
+				}
+				expectOneErrorReply(cdp, originalCommand);
+				expect(cdp.attachedSessions()).toEqual(sessions);
+				expect(targetNotices(cdp, pageId(2, "chrome/run-1"), "Target.attachedToTarget")).toEqual(attached);
+				expect(targetNotices(cdp, targetId, "Target.attachedToTarget")).toEqual(kindAttached);
+				expectNoRetirementSince(cdp, settledAt);
+				expect(bridge.listTargets()).toContainEqual(
+					expect.objectContaining({
+						id: pageId(2, "chrome/run-1"),
+						url: replacement.url,
+					}),
+				);
+				expect(bridge.listTargets()).toContainEqual(
+					expect.objectContaining({ id: pageId(2, "chrome/run-1"), title: replacement.title }),
+				);
+				expect(ext.rpcs("detach")).toEqual([]);
+				expect(ext.rpcs("removeTab")).toEqual([]);
+				await expectReplacementPageUsable(bridge, ext, cdp, connId, b.sessionId);
+			},
+		);
 
 		// B13 — Injected-wire prediction at 7e5490dd: a valid createTab answer starts A;
 		// bridge.ts:1599-1603 later uses old A's refusal to close by the replacement's shared key.
