@@ -165,7 +165,8 @@ async fn a_directory_opened_to_search_needs_only_its_search_permission() {
 	let mid = session.open_dir(&top.join("mid")).await.unwrap();
 	std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o311)).unwrap();
 	std::fs::set_permissions(top.join("mid"), std::fs::Permissions::from_mode(0o311)).unwrap();
-	let restore = |path: &Path| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+	let restore =
+		|path: &Path| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
 	let listing = session.open_dir(&top).await.map(drop);
 	let by_path = session.open_dir_to_search(&top).await;
 	let parent = session.open_parent(&mid);
