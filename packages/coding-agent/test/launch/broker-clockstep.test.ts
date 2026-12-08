@@ -56,7 +56,13 @@ async function startSleep(client: DaemonClient, projectDir: string, detached: bo
 		kind: "proc",
 		scope: { kind: "project", dir: projectDir },
 		key: NAME,
-		proc: { application: "sleep", args: ["600"], env: {}, cwd: projectDir, pty: false },
+		proc: {
+			application: process.execPath,
+			args: ["-e", "setInterval(() => {}, 60_000);"],
+			env: {},
+			cwd: projectDir,
+			pty: false,
+		},
 		policy: { hold: "persist", restart: "no", survive: detached ? "detached" : "exec" },
 	});
 	const pid = started.unit.pids[0];
@@ -82,12 +88,14 @@ describe("daemon after a forward step of the wall clock", () => {
 					const aliveAfterList = signalReaches(pid);
 					const stopped = await client.request({ op: "stop", unit: NAME, timeoutMs: 1_000 });
 					await ended(pid);
-					expect({ before, after, aliveAfterList, stopped: stopped.unit.state }).toEqual({
+					expect({ before, after, aliveAfterList }).toEqual({
 						before: "running",
 						after: "running",
 						aliveAfterList: true,
-						stopped: "exited",
 					});
+					// Windows reports TerminateProcess's exit code, not a Unix signal exit.
+					if (process.platform === "win32") expect(["exited", "failed"]).toContain(stopped.unit.state);
+					else expect(stopped.unit.state).toBe("exited");
 				} finally {
 					stepped.undo();
 					if (signalReaches(pid)) process.kill(pid, "SIGKILL");
@@ -203,7 +211,7 @@ describe("daemon and client after a backward step of the wall clock", () => {
 				stepTimer = setTimeout(() => {
 					stepped = stepTheWallClock(-60_000);
 				}, 200);
-			return realSpawn(["true"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+			return realSpawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
 		}) as unknown as typeof Bun.spawn);
 		try {
 			const failed = daemonClient("startup-only").then(

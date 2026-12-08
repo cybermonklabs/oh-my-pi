@@ -39,7 +39,13 @@ async function startSleep(client: DaemonClient, projectDir: string, detached: bo
 		kind: "proc",
 		scope: { kind: "project", dir: projectDir },
 		key: NAME,
-		proc: { application: "sleep", args: ["600"], env: {}, cwd: projectDir, pty: false },
+		proc: {
+			application: process.execPath,
+			args: ["-e", "setInterval(() => {}, 60_000);"],
+			env: {},
+			cwd: projectDir,
+			pty: false,
+		},
 		policy: { hold: "persist", restart: "no", survive: detached ? "detached" : "exec" },
 	});
 	const pid = started.unit.pids[0];
@@ -181,6 +187,66 @@ for (const detached of [false, true]) {
 			} finally {
 				io.writable = true;
 				killDaemon(daemon, "SIGKILL");
+			}
+		});
+	}, 30_000);
+}
+
+for (const kind of ["exit", "ready", "logs"] as const) {
+	it(`retries a pinned pipe unit's failed write during a pending ${kind} wait without another request`, async () => {
+		await withDaemon(false, async ({ client, projectDir, io, warned }) => {
+			const opened = await client.open({
+				kind: "proc",
+				scope: { kind: "project", dir: projectDir },
+				key: NAME,
+				proc: {
+					application: process.execPath,
+					args: ["-e", "setInterval(() => {}, 60_000);"],
+					env: {},
+					cwd: projectDir,
+					pty: false,
+					ready: { log: "never printed", timeoutMs: 60_000 },
+				},
+				policy: { hold: "persist", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
+				awaitReady: false,
+			});
+			expect(opened.unit.processStart).toBeTruthy();
+			const controller = new AbortController();
+			let waiting: Promise<unknown> | undefined;
+			try {
+				io.writable = false;
+				await client.request({ op: "mode", unit: NAME, mode: "persist" });
+				expect(warned.failed).toBe(1);
+				const beforeWait = io.writes;
+				waiting =
+					kind === "logs"
+						? client.request(
+								{ op: "logs", unit: NAME, lines: 10, head: false, follow: true, timeoutMs: 60_000 },
+								controller.signal,
+							)
+						: client.request({ op: "wait", unit: NAME, for: kind, timeoutMs: 60_000 }, controller.signal);
+				let finished = false;
+				void waiting.then(
+					() => {
+						finished = true;
+					},
+					() => {
+						finished = true;
+					},
+				);
+				while (io.writes === beforeWait) await Bun.sleep(20);
+				const failedWrites = io.writes;
+				io.writable = true;
+				while (warned.again === 0) await Bun.sleep(20);
+				expect(io.writes).toBeGreaterThan(failedWrites);
+				expect(warned).toEqual({ failed: 1, again: 1 });
+				expect(finished).toBe(false);
+				controller.abort();
+				await expect(waiting).rejects.toThrow(/abort|cancel/i);
+			} finally {
+				io.writable = true;
+				controller.abort();
+				await waiting?.catch(() => undefined);
 			}
 		});
 	}, 30_000);

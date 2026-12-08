@@ -205,7 +205,7 @@ describe("daemon with a detached service it cannot pin", () => {
 });
 
 /**
- * Starts a `sleep` service (detached or pipe) under a fresh daemon while every pin fails (as with
+ * Starts a long-lived Bun service (detached or pipe) under a fresh daemon while every pin fails (as with
  * no descriptor left), so its record has no mark; then pins work again, and `body` runs with the
  * service's pid, its real mark, and a store-write switch. The service is stopped afterwards.
  */
@@ -216,16 +216,21 @@ async function withMarklessDaemon(
 		pid: number,
 		mark: string | null | undefined,
 		io: { writable: boolean },
+		failing: { now: boolean; onFailure?: () => void },
 	) => Promise<void>,
 ): Promise<void> {
 	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
 	// Every pin fails while `failing.now` (as with no descriptor left) except the test's own.
 	const realFromPid = Process.fromPid.bind(Process);
-	const failing = { now: true };
-	const pinSpy = spyOn(Process, "fromPid").mockImplementation(candidate =>
-		failing.now && candidate !== process.pid ? null : realFromPid(candidate),
-	);
+	const failing: { now: boolean; onFailure?: () => void } = { now: true };
+	const pinSpy = spyOn(Process, "fromPid").mockImplementation(candidate => {
+		if (failing.now && candidate !== process.pid) {
+			failing.onFailure?.();
+			return null;
+		}
+		return realFromPid(candidate);
+	});
 	const io = { writable: true };
 	const realSave = DaemonStore.prototype.saveUnit;
 	const saveSpy = spyOn(DaemonStore.prototype, "saveUnit").mockImplementation(function (
@@ -241,14 +246,20 @@ async function withMarklessDaemon(
 			kind: "proc",
 			scope: { kind: "project", dir: isolated.dir },
 			key: NAME,
-			proc: { application: "sleep", args: ["600"], env: {}, cwd: isolated.dir, pty: false },
+			proc: {
+				application: process.execPath,
+				args: ["-e", "setInterval(() => {}, 60_000);"],
+				env: {},
+				cwd: isolated.dir,
+				pty: false,
+			},
 			policy: { hold: "persist", restart: "no", survive: detached ? "detached" : "exec" },
 		});
 		const pid = started.unit.pids[0];
 		if (pid === undefined) throw new Error("the service has no pid");
 		expect(started.unit.processStart).toBeUndefined();
 		failing.now = false;
-		await body(active.client, pid, realFromPid(pid)?.startMark, io);
+		await body(active.client, pid, realFromPid(pid)?.startMark, io, failing);
 		// And the service stops through its pin.
 		const stopped = await active.client.request({ op: "stop", unit: NAME, timeoutMs: 2_000 });
 		expect(["exited", "failed"]).toContain(stopped.unit.state);
@@ -313,7 +324,10 @@ async function withRecoveredOrphan(
 	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
 	const now = Date.now();
-	const orphan = Bun.spawn(["sleep", "600"], { detached: true, stdio: ["ignore", "ignore", "ignore"] });
+	const orphan = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 60_000);"], {
+		detached: true,
+		stdio: ["ignore", "ignore", "ignore"],
+	});
 	const orphanMark = Process.fromPid(orphan.pid)?.startMark;
 	if (orphanMark == null) throw new Error("the orphan cannot be pinned");
 	const scope = { kind: "project" as const, dir: isolated.dir };
@@ -328,7 +342,13 @@ async function withRecoveredOrphan(
 			key: NAME,
 			label: NAME,
 			policy,
-			proc: { application: "sleep", args: ["600"], env: {}, cwd: isolated.dir, pty: false },
+			proc: {
+				application: process.execPath,
+				args: ["-e", "setInterval(() => {}, 60_000);"],
+				env: {},
+				cwd: isolated.dir,
+				pty: false,
+			},
 			snapshot: {
 				id,
 				kind: "proc",
@@ -393,7 +413,8 @@ describe("daemon with a non-detached service of a previous daemon it cannot pin"
 				const reaped = await waitForExit(daemon.client);
 				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 				await orphan.exited;
-				expect(orphan.signalCode).toBe("SIGTERM");
+				if (process.platform === "win32") expect(signalReaches(orphan.pid)).toBe(false);
+				else expect(orphan.signalCode).toBe("SIGTERM");
 			},
 		);
 	}, 20_000);
@@ -457,3 +478,28 @@ describe("daemon with a non-detached service of a previous daemon it cannot pin"
 		]);
 	}, 20_000);
 });
+
+it("recovers its own pipe child's missing mark while an exit wait is pending without another request", async () => {
+	await withMarklessDaemon(false, async (client, _pid, mark, _io, failing) => {
+		const attempted = Promise.withResolvers<void>();
+		failing.now = true;
+		failing.onFailure = attempted.resolve;
+		const controller = new AbortController();
+		const waiting = client.request({ op: "wait", unit: NAME, for: "exit", timeoutMs: 60_000 }, controller.signal);
+		void waiting.catch(() => undefined);
+		try {
+			await attempted.promise;
+			failing.onFailure = undefined;
+			failing.now = false;
+			while (persistedMark() === null) await Bun.sleep(20);
+			expect(mark).not.toBeNull();
+			expect(mark).not.toBeUndefined();
+			expect(persistedMark()).toBe(mark);
+		} finally {
+			failing.now = false;
+			failing.onFailure = undefined;
+			controller.abort();
+			await expect(waiting).rejects.toThrow(/abort|cancel/i);
+		}
+	});
+}, 20_000);

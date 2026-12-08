@@ -113,13 +113,14 @@ class RawManagedChild implements ManagedChild {
 				exit = { exitCode: result.exitCode ?? undefined, signal: result.signal ?? undefined };
 				this.#running = false;
 			} catch (error) {
+				// A failed wait cannot prove that this is still our unreaped child.
+				this.#running = false;
 				logger.debug("reapChild failed; polling the process instead", {
 					pid,
 					error: error instanceof Error ? error.message : String(error),
 				});
 				while (isSameManagedProcess(pid, startedAt, state.processStart)) await Bun.sleep(250);
 				exit = {};
-				this.#running = false;
 			}
 			// Output written right before exit is still in the pipes. The grace timer is cleared
 			// once they close: left pending it would hold an in-process host's exit for its full length.

@@ -124,14 +124,23 @@ it("does not cut a service's ready wait across a forward step with a broker that
  * shell cannot run the `SIGTERM` handler that cancels its command, so the daemon's TERM stays pending through the grace.
  * Returns how long the second start took from its request. With `released`, the start answers lose `launchedMsAgo`, as
  * a released broker's do.
+ * With `delayBeforeLaunchMs`, hold the replacement's real open request instead
+ * of suspending a Unix process, so every platform can test the same deadline.
  */
-async function replaceTakes(session: ToolSession, client: DaemonClient, released: boolean): Promise<number> {
-	if (released) {
+async function replaceTakes(
+	session: ToolSession,
+	client: DaemonClient,
+	released: boolean,
+	delayBeforeLaunchMs = 0,
+): Promise<number> {
+	if (released || delayBeforeLaunchMs > 0) {
 		const realRequest = client.request.bind(client);
+		let opens = 0;
 		vi.spyOn(client, "request").mockImplementation(
 			async <O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> => {
+				if (operation.op === "open" && ++opens > 1 && delayBeforeLaunchMs > 0) await Bun.sleep(delayBeforeLaunchMs);
 				const result = await realRequest(operation, signal);
-				if (operation.op === "open") delete (result as OpenResult).launchedMsAgo;
+				if (released && operation.op === "open") delete (result as OpenResult).launchedMsAgo;
 				return result;
 			},
 		);
@@ -144,9 +153,11 @@ async function replaceTakes(session: ToolSession, client: DaemonClient, released
 		neverInterrupted.signal,
 	);
 	expect(replaced.readyTimedOut).toBe(false);
-	const replacedPid = replaced.daemon.pids[0];
-	if (replacedPid === undefined) throw new Error("the replaced service has no pid");
-	expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
+	if (delayBeforeLaunchMs === 0) {
+		const replacedPid = replaced.daemon.pids[0];
+		if (replacedPid === undefined) throw new Error("the replaced service has no pid");
+		expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
+	}
 	const requested = performance.now();
 	const outcome = await startService(
 		session,
@@ -187,3 +198,11 @@ it.skipIf(process.platform === "win32")(
 	},
 	30_000,
 );
+
+for (const released of [false, true]) {
+	it(`counts readiness from launch after a delayed replacement request (${released ? "legacy" : "current"} reply)`, async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, released, 2_000)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	}, 30_000);
+}

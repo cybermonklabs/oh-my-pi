@@ -258,20 +258,23 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
-	pub exit_code:   Option<i32>,
-	pub cancelled:   bool,
-	pub timed_out:   bool,
+	pub exit_code:         Option<i32>,
+	pub cancelled:         bool,
+	pub timed_out:         bool,
 	/// The command ended through `exit` or `set -e`: the termination path,
 	/// not a claim about what was left; a trailing `exit` sets it too.
-	pub exited:      bool,
-	pub minimized:   Option<MinimizerResult>,
-	pub working_dir: Option<String>,
+	pub exited:            bool,
+	pub minimized:         Option<MinimizerResult>,
+	pub working_dir:       Option<String>,
 	/// The command ended in another directory than it started in (a `cd` in
 	/// it); a later command that passes `cwd` starts there instead.
-	pub moved_cwd:   bool,
+	pub moved_cwd:         bool,
 	/// The command ended with `errexit` on; the next command starts with it
 	/// off.
-	pub errexit:     bool,
+	pub errexit:           bool,
+	/// An output reader did not finish during shutdown, so output may be
+	/// missing.
+	pub output_incomplete: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -627,12 +630,13 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 
 /// What a run reports when it ends normally.
 struct CommandResult {
-	status:      i32,
-	exited:      bool,
-	minimized:   Option<MinimizerResult>,
-	working_dir: String,
-	moved_cwd:   bool,
-	errexit:     bool,
+	status:            i32,
+	exited:            bool,
+	minimized:         Option<MinimizerResult>,
+	working_dir:       String,
+	moved_cwd:         bool,
+	errexit:           bool,
+	output_incomplete: bool,
 }
 
 impl CommandResult {
@@ -644,11 +648,13 @@ impl CommandResult {
 		status: i32,
 		exited: bool,
 		minimized: Option<MinimizerResult>,
+		output_incomplete: bool,
 	) -> Self {
 		Self {
 			status,
 			exited,
 			minimized,
+			output_incomplete,
 			working_dir: session.cwd.to_str_lossy().into_owned(),
 			moved_cwd: session.cwd != started_in,
 			errexit: session.errexit,
@@ -657,29 +663,31 @@ impl CommandResult {
 
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
-			exit_code:   Some(self.status),
-			cancelled:   false,
-			timed_out:   false,
-			exited:      self.exited,
-			minimized:   self.minimized,
-			working_dir: Some(self.working_dir),
-			moved_cwd:   self.moved_cwd,
-			errexit:     self.errexit,
+			exit_code:         Some(self.status),
+			cancelled:         false,
+			timed_out:         false,
+			exited:            self.exited,
+			minimized:         self.minimized,
+			working_dir:       Some(self.working_dir),
+			moved_cwd:         self.moved_cwd,
+			errexit:           self.errexit,
+			output_incomplete: self.output_incomplete,
 		}
 	}
 }
 
 /// The result of a run cancelled by `reason`.
-const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
+const fn cancelled_result(reason: AbortReason, output_incomplete: bool) -> ShellRunResult {
 	ShellRunResult {
-		exit_code:   None,
-		cancelled:   matches!(reason, AbortReason::Signal),
-		timed_out:   matches!(reason, AbortReason::Timeout),
-		exited:      false,
-		minimized:   None,
+		exit_code: None,
+		cancelled: matches!(reason, AbortReason::Signal),
+		timed_out: matches!(reason, AbortReason::Timeout),
+		exited: false,
+		minimized: None,
 		working_dir: None,
-		moved_cwd:   false,
-		errexit:     false,
+		moved_cwd: false,
+		errexit: false,
+		output_incomplete,
 	}
 }
 
@@ -728,6 +736,10 @@ async fn run_shell_session(
 		reason = ct.wait() => {
 			tokio_cancel.cancel();
 			let graceful = time::timeout(cancel_grace.unwrap_or(CANCEL_RUN_GRACE), &mut run_task).await;
+			let output_incomplete = match &graceful {
+				Ok(Ok(Ok(result))) => result.output_incomplete,
+				_ => true,
+			};
 			// A run that wound down by itself leaves the session usable, with
 			// the background jobs earlier commands left running (a cancel
 			// spares them). One that had to be dropped, or that failed, leaves
@@ -746,7 +758,7 @@ async fn run_shell_session(
 				*guard = None;
 				*active.lock() = None;
 			}
-			return Ok(cancelled_result(reason));
+			return Ok(cancelled_result(reason, output_incomplete));
 		}
 	};
 	let res =
@@ -784,11 +796,15 @@ async fn run_shell_oneshot(
 		reason = ct.wait() => {
 			tokio_cancel.cancel();
 			let graceful = time::timeout(CANCEL_RUN_GRACE, &mut task).await;
+			let output_incomplete = match &graceful {
+				Ok(Ok(Ok(result))) => result.output_incomplete,
+				_ => true,
+			};
 			if graceful.is_err() {
 				task.abort();
 				let _ = task.await;
 			}
-			return Ok(cancelled_result(reason));
+			return Ok(cancelled_result(reason, output_incomplete));
 		},
 	};
 
@@ -817,11 +833,15 @@ async fn run_shell_oneshot_streams(
 		reason = ct.wait() => {
 			tokio_cancel.cancel();
 			let graceful = time::timeout(CANCEL_RUN_GRACE, &mut task).await;
+			let output_incomplete = match &graceful {
+				Ok(Ok(Ok(result))) => result.output_incomplete,
+				_ => true,
+			};
 			if graceful.is_err() {
 				task.abort();
 				let _ = task.await;
 			}
-			return Ok(cancelled_result(reason));
+			return Ok(cancelled_result(reason, output_incomplete));
 		},
 	};
 
@@ -1208,7 +1228,7 @@ async fn run_process_command(
 			report_close_failure(&mut stderr, &err, &mut result);
 		}
 		let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
+		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None, false))
 	}
 	.await;
 	restore_session_filesystem(session);
@@ -1325,10 +1345,11 @@ enum CommandCaptureMode {
 
 /// How one session run of a command ended.
 struct CommandRunOutput {
-	outcome:        RunOutcome,
-	buffered:       Option<BufferedOutput>,
+	outcome:           RunOutcome,
+	buffered:          Option<BufferedOutput>,
 	/// A command reported an error yet went on, so the exit status hides it.
-	reported_error: bool,
+	reported_error:    bool,
+	output_incomplete: bool,
 }
 
 /// What every session run of one command shares.
@@ -1505,7 +1526,6 @@ async fn run_shell_command_in_filesystem(
 	cancel_token: CancellationToken,
 ) -> Result<CommandResult> {
 	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
-	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 	let scope = CommandScope::new(options, cancel_token);
 
 	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
@@ -1514,16 +1534,14 @@ async fn run_shell_command_in_filesystem(
 		minimizer::engine::MinimizerMode::None
 	};
 
-	let (status, exited, minimized) = match minimizer_mode {
+	match minimizer_mode {
 		minimizer::engine::MinimizerMode::SegmentedChain => {
-			run_shell_command_segmented_chain(session, &scope, cwd, on_chunk).await?
+			run_shell_command_segmented_chain(session, &scope, cwd, on_chunk).await
 		},
 		minimizer::engine::MinimizerMode::WholeCommand | minimizer::engine::MinimizerMode::None => {
-			run_shell_command_single(session, &scope, cwd, on_chunk, minimizer_mode).await?
+			run_shell_command_single(session, &scope, cwd, on_chunk, minimizer_mode).await
 		},
-	};
-
-	Ok(CommandResult::ended(session, &started_in, status, exited, minimized))
+	}
 }
 
 async fn run_shell_command_single(
@@ -1532,9 +1550,10 @@ async fn run_shell_command_single(
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
 	minimizer_mode: minimizer::engine::MinimizerMode,
-) -> Result<(i32, bool, Option<MinimizerResult>)> {
+) -> Result<CommandResult> {
 	debug_assert!(!matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain));
 	let options = scope.options;
+	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 
 	let capture_mode = match minimizer_mode {
 		minimizer::engine::MinimizerMode::WholeCommand => {
@@ -1602,7 +1621,14 @@ async fn run_shell_command_single(
 		}
 	}
 
-	Ok((status, exited, minimized_out))
+	Ok(CommandResult::ended(
+		session,
+		&started_in,
+		status,
+		exited,
+		minimized_out,
+		command_run.output_incomplete,
+	))
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
@@ -1618,7 +1644,7 @@ async fn run_shell_command_segmented_chain(
 	scope: &CommandScope<'_>,
 	cwd: Option<BString>,
 	on_chunk: Option<Sender<String>>,
-) -> Result<(i32, bool, Option<MinimizerResult>)> {
+) -> Result<CommandResult> {
 	let options = scope.options;
 	let unsegmented = minimizer::engine::MinimizerMode::None;
 	let Some(config) = options.minimizer.as_ref() else {
@@ -1637,11 +1663,13 @@ async fn run_shell_command_segmented_chain(
 		return run_shell_command_single(session, scope, cwd, on_chunk, unsegmented).await;
 	};
 
+	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 	let mut cwd = cwd;
 	let mut aggregate = Some(ChainCapture::new());
 	let mut previous_succeeded = true;
 	let mut last_status = None;
 	let mut ended_early = false;
+	let mut output_incomplete = false;
 	let max_capture_bytes = config.max_capture_bytes as usize;
 	for segment in segments {
 		if segment.run_if_previous_succeeded && !previous_succeeded {
@@ -1681,6 +1709,7 @@ async fn run_shell_command_segmented_chain(
 
 		let exit = command_run.outcome.status;
 		let exited = command_run.outcome.exited;
+		output_incomplete |= command_run.output_incomplete;
 		previous_succeeded = exit == 0;
 
 		if let Some(buffered) = command_run.buffered {
@@ -1754,7 +1783,14 @@ async fn run_shell_command_segmented_chain(
 	// not minimized — `minimized_out` stays `None`, matching the whole-command
 	// path and `apply_shell_minimizer`.
 
-	Ok((status, ended_early, minimized_out))
+	Ok(CommandResult::ended(
+		session,
+		&started_in,
+		status,
+		ended_early,
+		minimized_out,
+		output_incomplete,
+	))
 }
 
 /// Run `command` once on the session, its stdout and stderr merged into one
@@ -1899,12 +1935,13 @@ async fn run_shell_command_once(
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
+	let output_incomplete = reader_output.is_none();
 	let buffered = match reader_output {
 		Some(OutputRead::Buffered(output)) => Some(output),
 		Some(OutputRead::Streaming) | None => None,
 	};
 	let reported_error = reported_error.is_some_and(|flag| flag.load(Ordering::Relaxed));
-	Ok(CommandRunOutput { outcome, buffered, reported_error })
+	Ok(CommandRunOutput { outcome, buffered, reported_error, output_incomplete })
 }
 
 async fn run_shell_command_streams(
@@ -1998,6 +2035,7 @@ async fn run_shell_command_streams_in_filesystem(
 	let cancelled = cancel_token.is_cancelled();
 	let mut stdout_finished = false;
 	let mut stderr_finished = false;
+	let mut output_incomplete = false;
 	let mut idle_timer = Box::pin(time::sleep(POST_EXIT_IDLE));
 	let mut max_timer = Box::pin(time::sleep(POST_EXIT_MAX));
 
@@ -2007,11 +2045,11 @@ async fn run_shell_command_streams_in_filesystem(
 		}
 		tokio::select! {
 			res = &mut stdout_handle, if !stdout_finished => {
-				let _ = res;
+				output_incomplete |= res.is_err();
 				stdout_finished = true;
 			}
 			res = &mut stderr_handle, if !stderr_finished => {
-				let _ = res;
+				output_incomplete |= res.is_err();
 				stderr_finished = true;
 			}
 			msg = activity_rx.recv_async() => {
@@ -2031,27 +2069,33 @@ async fn run_shell_command_streams_in_filesystem(
 	// One deadline for both readers, so the two waits together stay under
 	// `CANCEL_RUN_GRACE`.
 	let deadline = time::Instant::now() + READER_SHUTDOWN_TIMEOUT;
-	if !stdout_finished
-		&& time::timeout_at(deadline, &mut stdout_handle)
-			.await
-			.is_err()
+	for (handle, finished) in
+		[(&mut stdout_handle, stdout_finished), (&mut stderr_handle, stderr_finished)]
 	{
-		stdout_handle.abort();
-		let _ = stdout_handle.await;
-	}
-	if !stderr_finished
-		&& time::timeout_at(deadline, &mut stderr_handle)
-			.await
-			.is_err()
-	{
-		stderr_handle.abort();
-		let _ = stderr_handle.await;
+		if finished {
+			continue;
+		}
+		match time::timeout_at(deadline, &mut *handle).await {
+			Ok(result) => output_incomplete |= result.is_err(),
+			Err(_) => {
+				output_incomplete = true;
+				handle.abort();
+				let _ = handle.await;
+			},
+		}
 	}
 	cancel_bridge.abort();
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
-	Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
+	Ok(CommandResult::ended(
+		session,
+		&started_in,
+		outcome.status,
+		outcome.exited,
+		None,
+		output_incomplete,
+	))
 }
 
 async fn read_output_bytes(

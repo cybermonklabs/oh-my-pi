@@ -22,6 +22,9 @@
 
 ### Fixed
 
+- Bash tool: `timeout` and `nohup` keep C-locale diagnostic quoting when a non-CTYPE category cannot load, even if the command supplies a different `LOCPATH`.
+- Daemon clients reject malformed process start marks and non-finite launch ages before passing replies or events to callers.
+- Bash tool: includes upstream's fix for dropped final output on busy Linux/macOS hosts by draining output already queued when a command exits ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)). Readers still have a bounded shutdown when consumers stop taking output.
 - Bash tool: `xargs` and `find -exec ... {} +` no longer fail with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, or large exported variables for `find`); like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error
 - Daemons: failed service-record writes, including exits, are retried with a backoff of up to 5 s and one warning per outage. Service process identity, crash backoff, readiness waits and daemon connection deadlines no longer depend on wall-clock changes.
 - Services: the wait for a service to become ready is timed on the monotonic clock, so a step of the wall clock after the launch no longer lengthens it or cuts it to nothing
