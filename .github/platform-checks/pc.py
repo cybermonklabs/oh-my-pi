@@ -17,20 +17,28 @@
                            junit.xml), then one line per test
   pc.py report RESULTS BUILDS OUT
                            the verdicts as markdown on stdout, plus OUT/summary.md,
-                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed
+                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed.
+                           PC_JOBS (optional) names a file of the run's jobs as the REST API
+                           lists them, one per line: a leg whose job never got a runner says so
 
 Verdicts follow the PP109 classifier (scratch-pp109-run.sh), read from nextest's test list
 and JUnit report instead of libtest's text. Per tree, platform and user, over every repeat:
   TIMEOUT  a test the filter selects ran past the per-test time bound and nextest ended it
            (nextest's own TIMEOUT status, with the test named)
   FAIL     a test the filter selects failed in some repeat
+           A TIMEOUT or FAIL in what was read stands beside a repeat or a partition that left
+           no result (a cut leg, a leg with no JUnit report, a partition with no test list),
+           and its line names what is missing
   UNKNOWN  the leg was cut short by its deadline (leg.sh stops nextest in time for it to write
            its report before the job limit) with no failure in the repeats it finished; the
            repeat it stopped is never counted
+  UNKNOWN  a partition left no test list (each of its legs failed early, its scan refused its
+           logs, or its job never got a runner) with no failure in the other partitions; its
+           tests are not known, so they are not counted
   UNKNOWN  the filter selected no test that runs here (none, or only #[ignore] ones), no test
-           list, a repeat with no JUnit report (build failed, crash, job ended), a selected
-           test missing from a report or unable to start, a reported test the list did not
-           select
+           list from any partition, a repeat with no JUnit report (build failed, crash, job
+           ended), a selected test missing from a report or unable to start, a reported test
+           the list did not select
   FLAKY    every selected test passed in every repeat, some only on a nextest retry
   PASS     every selected test passed on its first try in every repeat, at least one ran;
            #[ignore] tests are counted apart, never as a pass or a failure
@@ -219,23 +227,30 @@ def list_sets(path):
     return runnable, ignored
 
 
-def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
+def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False, unlisted="", gaps=()):
     """One group's verdict: one tree, platform and user over every repeat.
 
     reports: {repeat index from 1: {key: status}, or None when that repeat left no report}.
-    Returns (verdict line, {key: per-test row}).
+    gaps: repeats one partition left no report for; reports holds the other partitions'
+    statuses there, and that partition's tests read MISSING.
+    unlisted: what names the partitions that left no test list, whose tests are not in runnable
+    ("" when every partition left one). The group then never reads PASS.
+    A failure or timeout in what was read stands beside a cut, a gap or an unlisted partition,
+    and its line names them. Returns (verdict line, {key: per-test row}).
     """
     if not listed:
         return "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=?", {}
     n_ign = len(ignored)
     if not runnable:
-        return f"UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored={n_ign}", {}
+        why = unlisted or "ran nothing: the filter selects no test that runs here"
+        return f"UNKNOWN ({why}) run=0 ignored={n_ign}", {}
     rows = {key: {"PASS": 0, "FLAKY": 0, "FAIL": 0, "TIMEOUT": 0, "ERROR": 0, "MISSING": 0} for key in runnable}
     no_report, extra = [], set()
     for i in range(1, repeat + 1):
         got = reports.get(i)
-        if got is None:
+        if got is None or i in gaps:
             no_report.append(i)
+        if got is None:
             for key in runnable:
                 rows[key]["MISSING"] += 1
             continue
@@ -267,16 +282,21 @@ def classify(runnable, ignored, reports, repeat, listed=True, cut_short=False):
     tail = f"run={len(runnable)} ignored={n_ign}"
     done = repeat - len(no_report)
     cut = f"cut short by the leg's deadline after {done} of {repeat} repeats; the repeat it stopped is not counted"
-    # A failure in a finished repeat stands even when the leg was cut short.
-    if counts["TIMEOUT"]:
-        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
-    if counts["FAIL"]:
-        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}" + (f" ({cut})" if cut_short else ""), tests
+    shown = ",".join(map(str, no_report[:10])) + ("..." if len(no_report) > 10 else "")
+    # What the group could not read, in the order an UNKNOWN names it. A failure in a finished
+    # repeat, or in a partition that reported, stands beside it, and its line names it.
+    unread = [unlisted] if unlisted else []
     if cut_short:
-        return f"UNKNOWN ({cut}) {tail}", tests
-    if no_report:
-        shown = ",".join(map(str, no_report[:10])) + ("..." if len(no_report) > 10 else "")
-        return f"UNKNOWN (no JUnit report for repeat {shown}) {tail}", tests
+        unread.append(cut)
+    elif no_report:
+        unread.append(f"no JUnit report for repeat {shown}")
+    more = "".join(f" ({u})" for u in unread)
+    if counts["TIMEOUT"]:
+        return f"TIMEOUT ({counts['TIMEOUT']} past the time bound: {named('TIMEOUT')}) {tail}{more}", tests
+    if counts["FAIL"]:
+        return f"FAIL ({counts['FAIL']} failed: {named('FAIL')}) {tail}{more}", tests
+    if unread:
+        return f"UNKNOWN ({unread[0]}) {tail}" + "".join(f" ({u})" for u in unread[1:]), tests
     if extra:
         return f"UNKNOWN (the reports hold {len(extra)} tests the list did not select) {tail}", tests
     if counts["UNKNOWN"]:
@@ -310,12 +330,15 @@ def read_kv(path):
     return out
 
 
-def leg_results(d, offset, count):
+def leg_results(d, offset, count, no_runner=False):
     """(runnable, ignored, {repeat: statuses or None}, cut_short, note) for one leg's folder;
-    runnable is None when the leg left no usable test list."""
+    runnable is None when the leg left no usable test list. no_runner: the leg's job never got a
+    runner, so it left nothing."""
     meta = read_kv(d / "meta.env")
     reports = {offset + s + 1: None for s in range(count)}
     if meta.get("list_exit") != "0" or not (d / "list.json").is_file():
+        if no_runner:
+            return None, None, reports, False, "the job never got a runner"
         return None, None, reports, False, meta.get("note") or "no results (the leg failed early, or the scan refused its logs)"
     try:
         runnable, ignored = list_sets(d / "list.json")
@@ -350,17 +373,46 @@ def verdict(d):
 # ---------------------------------------------------------------- report
 
 
-def group_results(results_dir, platform, tree, who, members, repeat, images):
-    """(runnable, ignored, reports, listed, cut, notes) of one tree, platform and user over its legs.
+def jobs_without_runner(path):
+    """The leg jobs of this run that never got a runner, each named `<platform> / test <tree>
+    <who> <leg>`, from PATH: the run's jobs as the REST API lists them, one JSON object per line
+    (the report job's step "The run's jobs"). Empty when PATH is unset or missing.
+
+    A job GitHub gave no runner completes with runner_id 0 and no steps, and uploads nothing
+    (run 47828185046, job 146670646562: "The job was not acquired by Runner of type hosted even
+    after multiple attempts"). A job's name is its callers' job names and its own, joined by
+    " / ": the last two name the leg (platform-checks.yml's job `name: macos`, and
+    platform-checks-platform.yml's `name: test <tree> <who> <leg>`), dispatched or called.
+    """
+    out = set()
+    if not path or not Path(path).is_file():
+        return out
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            job = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(job, dict) and job.get("runner_id") == 0:
+            out.add(" / ".join(str(job.get("name", "")).split(" / ")[-2:]))
+    return out
+
+
+def group_results(results_dir, platform, tree, who, members, repeat, images, no_runner=frozenset()):
+    """(runnable, ignored, reports, listed, cut, notes, unlisted, gaps) of one tree, platform and
+    user over its legs, for classify.
 
     The legs of one partition run the same tests (their lists must agree); the partitions'
-    lists must not share a test, and the group's tests are their union. A repeat has a report
-    only when every partition reported it, and its statuses are the partitions' together.
+    lists must not share a test, and the group's tests are their union. A repeat's statuses are
+    the partitions' together; a repeat one partition did not report (a leg with no results, or
+    no JUnit report) is a gap, where that partition's tests read MISSING and the others' stand.
+    A partition none of whose legs left a test list is unlisted: its tests are unknown, and the
+    others' results stand. When no partition left one, the group has no test list.
+    no_runner: the leg jobs that never got a runner (jobs_without_runner).
     """
     parts = defaultdict(list)
     for leg in members:
         parts[leg.get("partition", 1)].append(leg)
-    runnable, ignored, notes = set(), set(), []
+    runnable, ignored, notes, unlisted, gaps = set(), set(), [], [], set()
     reports = {i: {} for i in range(1, repeat + 1)}
     listed, cut = True, False
     for part, legs in sorted(parts.items()):
@@ -375,28 +427,41 @@ def group_results(results_dir, platform, tree, who, members, repeat, images):
                 listed = False
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
                 continue
-            r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"])
+            r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"],
+                                                     f"{platform} / test {tree} {who} {leg['leg']}" in no_runner)
             preps.update(reps)
             cut = cut or leg_cut
             if note:
                 notes.append(f"leg {leg['leg']}: {note}")
             if r is None:
-                listed = False
-            elif pr is None:
+                continue  # its repeats have no report; the partition's list is its other legs'
+            if pr is None:
                 pr, pi = r, ig
             elif (r, ig) != (pr, pi):
                 listed = False
                 notes.append(f"leg {leg['leg']}: its test list differs from another leg's")
-        if pr is not None:
-            if runnable & pr or ignored & pi:
-                listed = False
-                notes.append(f"partition {part}: its test list shares tests with another partition's")
-            runnable |= pr
-            ignored |= pi
+        if pr is None:
+            unlisted.append(part)
+            continue
+        if runnable & pr or ignored & pi:
+            listed = False
+            notes.append(f"partition {part}: its test list shares tests with another partition's")
+        runnable |= pr
+        ignored |= pi
         for i in range(1, repeat + 1):
             got = preps.get(i)
-            reports[i] = None if got is None or reports[i] is None else {**reports[i], **got}
-    return runnable, ignored, reports, listed, cut, notes
+            if got is None:
+                gaps.add(i)
+            else:
+                reports[i].update(got)
+    if len(unlisted) == len(parts):
+        listed = False
+    named = ""
+    if unlisted:
+        of = members[0].get("partitions", len(parts))
+        named = (f"no test list for partition {unlisted[0]} of {of}: its tests are UNKNOWN" if len(unlisted) == 1 else
+                 f"no test list for partitions {', '.join(map(str, unlisted))} of {of}: their tests are UNKNOWN")
+    return runnable, ignored, reports, listed, cut, notes, named, gaps
 
 
 def report(results_dir, builds_dir, out_dir):
@@ -466,14 +531,16 @@ def report(results_dir, builds_dir, out_dir):
     groups = defaultdict(list)
     for leg in legs:
         groups[(leg["platform"], leg["tree"], leg["who"])].append(leg)
+    no_runner = jobs_without_runner(env.get("PC_JOBS", ""))
     verdict_rows, test_rows, group_tests, group_lines = [], [], {}, {}
     md.append("## Verdicts")
     md.append("")
     md.append("| platform | tree | user | verdict |")
     md.append("|---|---|---|---|")
     for (platform, tree, who), members in groups.items():
-        runnable, ignored, reports, listed, cut, notes = group_results(results_dir, platform, tree, who, members, repeat, images)
-        line, tests = classify(runnable, ignored, reports, repeat, listed, cut)
+        runnable, ignored, reports, listed, cut, notes, unlisted, gaps = group_results(
+            results_dir, platform, tree, who, members, repeat, images, no_runner)
+        line, tests = classify(runnable, ignored, reports, repeat, listed, cut, unlisted, gaps)
         if notes:
             line += " (" + "; ".join(notes) + ")"
         group_tests[(platform, tree, who)] = tests
@@ -822,8 +889,9 @@ def classifier_selftest():
 
 
 def partition_selftest():
-    """Two partitions of one group: disjoint lists read as one; a shared test, or a partition
-    with no report, is UNKNOWN."""
+    """Partitions of one group: disjoint lists read as one; a shared test is UNKNOWN; a partition
+    with no report or no test list leaves its tests UNKNOWN and the group never PASS, and a
+    failure beside it stands; a missing leg whose job never got a runner says so."""
     rows = []
     with tempfile.TemporaryDirectory() as d:
         def leg(n, part, tests, kinds=None):
@@ -834,12 +902,22 @@ def partition_selftest():
                 t: {"ignored": False, "filter-match": {"status": "matches"}} for t in tests}}}}), encoding="utf-8")
             if kinds is not None:
                 (f / "junit.xml").write_bytes(_junit([[("pi-shell", t, k) for t, k in zip(tests, kinds)]]))
-            return {"platform": "macos", "tree": "head", "who": "user", "leg": n, "offset": 0, "count": 1,
+            return gone(n, part)
+
+        def gone(n, part, offset=0):
+            """A leg that left no folder."""
+            return {"platform": "macos", "tree": "head", "who": "user", "leg": n, "offset": offset, "count": 1,
                     "partition": part, "partitions": 2}
 
-        def verdict(members):
-            r, ig, reps, listed, cut, notes = group_results(d, "macos", "head", "user", members, 1, defaultdict(set))
-            return classify(r, ig, reps, 1, listed, cut)[0] + (" (" + "; ".join(notes) + ")" if notes else "")
+        tests = {}
+
+        def verdict(members, no_runner=frozenset(), repeat=1):
+            r, ig, reps, listed, cut, notes, unlisted, gaps = group_results(
+                d, "macos", "head", "user", members, repeat, defaultdict(set), no_runner)
+            line, got = classify(r, ig, reps, repeat, listed, cut, unlisted, gaps)
+            tests.clear()
+            tests.update(got)
+            return line + (" (" + "; ".join(notes) + ")" if notes else "")
 
         a, b = leg(1, 1, ["a::x", "a::y"], ["pass", "pass"]), leg(2, 2, ["b::z"], ["fail"])
         rows.append(("two partitions, one failure", "FAIL (1 failed: pi-shell b::z) run=3", verdict([a, b])))
@@ -850,6 +928,42 @@ def partition_selftest():
         b = leg(2, 2, ["b::z"])
         (Path(d) / "pc-results-macos-head-user-2" / "junit.xml").unlink()
         rows.append(("a partition with no report", "UNKNOWN (no JUnit report for repeat 1)", verdict([a, b])))
+        failing = leg(3, 1, ["a::x", "a::y"], ["pass", "fail"])
+        rows.append(("a partition with no report beside a failing one: the failure stands",
+                     "FAIL (1 failed: pi-shell a::y) run=3 ignored=0 (no JUnit report for repeat 1)", verdict([failing, b])))
+        # The jobs API's answer for the run, one job per line (the report job's "The run's jobs").
+        jobs = Path(d) / "jobs.jsonl"
+        jobs.write_text("\n".join(json.dumps(j) for j in [
+            {"name": "platforms / macos / test head user 4", "runner_id": 0},
+            {"name": "macos / test head user 6", "runner_id": 1002219984},
+            {"name": "platforms / ubuntu", "runner_id": None},
+        ]) + "\nnot json\n", encoding="utf-8")
+        no_runner = jobs_without_runner(jobs)
+        rows.append(("the run's jobs: only runner_id 0 is a job that never got a runner", "macos / test head user 4",
+                     ", ".join(sorted(no_runner))))
+        rows.append(("a missing partition beside a failing one: the failure stands, the partition is UNKNOWN",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (no test list for partition 2 of 2: its tests are UNKNOWN) "
+                     "(leg 6: no results (the leg failed early, or the scan refused its logs))",
+                     verdict([failing, gone(6, 2)], no_runner)))
+        rows.append(("  the failure is a test row", "FAIL 0/1",
+                     f"{tests[('pi-shell', 'a::y')]['verdict']} {tests[('pi-shell', 'a::y')]['passed']}/1"))
+        rows.append(("a missing partition beside a timeout: the timeout stands",
+                     "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=0 (no test list for partition 2 of 2",
+                     verdict([leg(5, 1, ["a::x", "a::y"], ["pass", "timeout"]), gone(6, 2)])))
+        passing = leg(5, 1, ["a::x", "a::y"], ["pass", "pass"])
+        rows.append(("a missing partition beside a passing one: UNKNOWN, never PASS",
+                     "UNKNOWN (no test list for partition 2 of 2: its tests are UNKNOWN) run=2 ignored=0 "
+                     "(leg 6: no results (the leg failed early, or the scan refused its logs))",
+                     verdict([passing, gone(6, 2)], no_runner)))
+        rows.append(("a missing partition whose job never got a runner",
+                     "UNKNOWN (no test list for partition 2 of 2: its tests are UNKNOWN) run=2 ignored=0 "
+                     "(leg 4: the job never got a runner)", verdict([passing, gone(4, 2)], no_runner)))
+        rows.append(("every partition missing: no test list",
+                     "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
+                     "(leg 4: the job never got a runner; leg 6: no results", verdict([gone(4, 1), gone(6, 2)], no_runner)))
+        rows.append(("a missing leg of a partition split over two legs: the other leg's failure stands",
+                     "FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (no JUnit report for repeat 2) (leg 7: no results",
+                     verdict([failing, gone(7, 1, offset=1)], repeat=2)))
     bad = 0
     for name, want, got in rows:
         print(f"{'OK      ' if got.startswith(want) else 'MISMATCH'} partitions: {name}: {got}")

@@ -607,8 +607,9 @@ jobs:
     # The most the called workflow may ask. GitHub checks each called job's permissions against
     # these before the run starts, whether or not the job runs, and platform-checks.yml's
     # cache-prune job asks for actions: write. That job runs only on a dispatch of
-    # platform-checks.yml itself, so in this workflow no job holds actions: write; every other
-    # called job asks only for contents: read.
+    # platform-checks.yml itself, so in this workflow no job holds actions: write. The report job
+    # asks for actions: read, to list the run's jobs; every other called job asks only for
+    # contents: read.
     permissions:
       actions: write
       contents: read
