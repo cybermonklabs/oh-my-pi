@@ -348,12 +348,74 @@ describe("queued user delivery policy", () => {
 		expect(await state.recallForCompaction(messages)).toBeUndefined();
 		expect(fx.recalls()).toBe(1);
 		expect(requests).toHaveLength(3);
+		for (const request of requests) expect(JSON.stringify(request)).not.toContain("recovered recall");
 
 		setSystemTime(Date.now() + 30 * 60_000 + 1_000);
 		expect(await state.recallForCompaction(messages)).toContain("recovered recall");
 		expect(fx.recalls()).toBe(2);
 		await session.prompt("lookup after the wait");
 		expect(requests.at(-1)?.systemPrompt).toEqual(requests[0]?.systemPrompt);
+	});
+
+	it.each(["resumed", "reset"] as const)(
+		"does not rewrite hindsight prompts after a first turn delivered during a %s pause",
+		async boundary => {
+			const failedAt = Date.now();
+			setSystemTime(failedAt);
+			const fx = await setupMemory("hindsight", attempt => {
+				if (attempt === 1) throw new Error("recall unavailable");
+				return "recovered recall";
+			});
+			await session.prompt("lookup unavailable");
+			const state = session.getHindsightSessionState()!;
+			if (boundary === "resumed") {
+				session.setHindsightSessionState(
+					new HindsightSessionState({
+						sessionId: session.sessionId,
+						session,
+						config: state.config,
+						client: state.client,
+						bankId: state.bankId,
+						banksSet: state.banksSet,
+					}),
+				);
+				state.dispose();
+			} else {
+				expect(await session.newSession()).toBe(true);
+			}
+
+			await session.prompt("first prompt during the pause");
+			expect(fx.recalls()).toBe(1);
+			expect(fx.requests).toHaveLength(2);
+			expect(fx.prompt(1)).not.toContain("recovered recall");
+			const pausedPrompt = fx.requests[1].systemPrompt;
+
+			setSystemTime(failedAt + 30 * 60_000 + 1_000);
+			await session.prompt("ordinary prompt after the pause");
+			expect(fx.recalls()).toBe(1);
+			expect(fx.requests).toHaveLength(3);
+			expect(fx.requests[2].systemPrompt).toEqual(pausedPrompt);
+		},
+	);
+
+	it("recalls after the pause when its first paused turn was cancelled before delivery", async () => {
+		const failedAt = Date.now();
+		setSystemTime(failedAt);
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		const state = session.getHindsightSessionState()!;
+		expect(await state.recallForCompaction([{ role: "user", content: "look up the project" }])).toBeUndefined();
+		await fx.interrupt(() => session.steer("cancel paused first turn"));
+		expect(fx.requests).toEqual([]);
+		expect(fx.recalls()).toBe(1);
+
+		setSystemTime(failedAt + 30 * 60_000 + 1_000);
+		await session.prompt("deliver after the pause");
+		await session.waitForIdle();
+		expect(fx.recalls()).toBe(2);
+		expect(fx.prompt(0)).toContain("recovered recall");
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {

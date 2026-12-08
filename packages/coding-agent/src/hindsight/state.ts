@@ -644,7 +644,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			await Promise.race([this.mentalModelsLoadPromise, Bun.sleep(MENTAL_MODEL_FIRST_TURN_DEADLINE_MS)]);
 		}
 
-		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
+		if (signal?.aborted || !this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 
 		const latestPrompt = promptText.trim();
 		if (!latestPrompt) return undefined;
@@ -658,7 +658,10 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				commit: () => this.#commitRecall(generation, persisted.text, false),
 			};
 		}
-		if (this.#skipRecallAfterFailure()) return undefined;
+		if (this.#skipRecallAfterFailure()) {
+			// Delivery without recall still freezes this transcript's prompt, just like a failed recall.
+			return { context: undefined, commit: () => this.#commitRecall(generation, "", false) };
+		}
 
 		const history = extractMessages(this.session.sessionManager.getEntries());
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];

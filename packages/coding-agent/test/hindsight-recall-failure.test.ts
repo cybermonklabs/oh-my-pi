@@ -246,7 +246,7 @@ describe("Hindsight automatic recall after a failure", () => {
 
 		expect(first).toMatchObject({ context: undefined, commit: expect.any(Function) });
 		expect(firstWaitMs).toBeGreaterThanOrEqual(25_000);
-		expect(second).toBeUndefined();
+		expect(second).toMatchObject({ context: undefined, commit: expect.any(Function) });
 		expect(secondWaitMs).toBeLessThan(1_000);
 		expect(recallRequests).toBe(1);
 	}, 90_000);
@@ -326,11 +326,13 @@ describe("Hindsight automatic recall after a failure", () => {
 		expect(client.calls).toBe(4);
 	});
 
-	it("a resumed session during the pause does not recall", async () => {
+	it("a resumed first turn delivered during the pause does not recall after it ends", async () => {
 		setSystemTime(T0);
 		const firstManager = newSessionManager();
 		const first = start(firstManager, new CountingRecallApi());
-		expect(await first.state.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
+		const firstPreparation = await first.state.beforeAgentStartPrompt(PROMPT);
+		expect(firstPreparation).toMatchObject({ context: undefined });
+		expect(firstPreparation?.commit()).toBe(true);
 		const sessionFile = await writeTurn(firstManager);
 		await firstManager.close();
 
@@ -345,11 +347,47 @@ describe("Hindsight automatic recall after a failure", () => {
 		const waitMs = performance.now() - started;
 
 		expect(client.calls).toBe(0);
-		expect(preparation).toBeUndefined();
+		expect(preparation).toMatchObject({ context: undefined, commit: expect.any(Function) });
 		expect(waitMs).toBeLessThan(1_000);
 		expect(resumed.notices).toHaveLength(1);
 		expect(resumed.notices[0]).toMatchObject({ level: "warning", source: HINDSIGHT_NOTICE_SOURCE });
 		expect(resumed.notices[0].message).toContain("boom");
+
+		const pausedBranch = resumedManager.getBranch();
+		expect(resumed.state.hasRecalledForFirstTurn).toBe(false);
+		expect(preparation?.commit()).toBe(true);
+		expect(resumedManager.getBranch()).toEqual(pausedBranch);
+		expect(await promptAt(resumed.state, T0 + COOLDOWN_MS + 1_000)).toBeUndefined();
+		expect(client.calls).toBe(0);
+	});
+
+	it("leaves an ineligible or superseded paused first turn available for later delivery", async () => {
+		setSystemTime(T0);
+		const client = new CountingRecallApi();
+		const { state } = start(newSessionManager(), client);
+		await state.recallForCompaction([{ role: "user", content: PROMPT }]);
+		client.answer = answerWith("The deploy host is beta-9.");
+
+		expect(await state.beforeAgentStartPrompt(" \t ")).toBeUndefined();
+		state.config = { ...config, autoRecall: false };
+		expect(await state.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		state.config = config;
+		const controller = new AbortController();
+		controller.abort();
+		expect(await state.beforeAgentStartPrompt(PROMPT, controller.signal)).toBeUndefined();
+
+		const beforeReset = await state.beforeAgentStartPrompt(PROMPT);
+		state.resetConversationTracking();
+		expect(beforeReset?.commit()).toBe(false);
+		const superseded = await state.beforeAgentStartPrompt(PROMPT);
+		await state.beforeAgentStartPrompt("And the staging host?");
+		expect(superseded?.commit()).toBe(false);
+		expect(client.calls).toBe(1);
+
+		const delivered = await promptAt(state, T0 + COOLDOWN_MS + 1_000);
+		expect(delivered?.context).toContain("beta-9");
+		expect(delivered?.commit()).toBe(true);
+		expect(client.calls).toBe(2);
 	});
 
 	it("a stored failure cause is cleaned before it is shown", async () => {
@@ -379,7 +417,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		managers.push(resumedManager);
 		const client = new CountingRecallApi();
 		const resumed = start(resumedManager, client);
-		expect(await resumed.state.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		expect(await resumed.state.beforeAgentStartPrompt(PROMPT)).toMatchObject({ context: undefined });
 
 		expect(client.calls).toBe(0);
 		expect(resumed.notices).toHaveLength(1);
@@ -473,7 +511,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		expect(sessionManager.getBranch()).toEqual(afterFailure);
 
 		client.answer = answerWith("The current deploy host is beta-9.");
-		expect(await promptAt(state, failedAt + COOLDOWN_MS - 1)).toBeUndefined();
+		expect(await promptAt(state, failedAt + COOLDOWN_MS - 1)).toMatchObject({ context: undefined });
 		expect(client.calls).toBe(2);
 		expect((await promptAt(state, failedAt + COOLDOWN_MS))?.context).toContain("beta-9");
 		expect(client.calls).toBe(3);
@@ -507,7 +545,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		setSystemTime(T0);
 		expect(await compacted.recallForCompaction(messages)).toBeUndefined();
 		expect(afterCompaction.calls).toBe(1);
-		expect(await promptAt(compacted, T0 + 60_000)).toBeUndefined();
+		expect(await promptAt(compacted, T0 + 60_000)).toMatchObject({ context: undefined });
 		expect(afterCompaction.calls).toBe(1);
 	});
 
@@ -521,7 +559,7 @@ describe("Hindsight automatic recall after a failure", () => {
 		});
 
 		await expect(promptAt(state, T0)).resolves.toMatchObject({ context: undefined });
-		await expect(promptAt(state, T0 + 60_000)).resolves.toBeUndefined();
+		await expect(promptAt(state, T0 + 60_000)).resolves.toMatchObject({ context: undefined });
 
 		expect(client.calls).toBe(1);
 		const failureLines = warn.mock.calls.filter(([message]) => message === "Hindsight: recall failed");
