@@ -9,7 +9,14 @@ import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as openModule from "@oh-my-pi/pi-coding-agent/utils/open";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
-import { assistant, type FullDisk, heldIds, installFullDisk, storedIds, until } from "./helpers/refusing-session-stores";
+import {
+	assistant,
+	type FullDisk,
+	heldIds,
+	installFullDisk,
+	storedIds,
+	until,
+} from "./helpers/refusing-session-stores";
 import { createModeHarness, type ModeHarness } from "./helpers/tcodingagen19";
 
 // Regression coverage for #12238: when the session store keeps failing, dispose() rejects.
