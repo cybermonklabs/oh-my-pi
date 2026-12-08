@@ -62,7 +62,7 @@ async function runConfigSet(tempDir: TempDir, settingsInit: SettingsInitMode): P
 		[process.execPath, ...preloadArgs, cliEntry, "config", "set", "collab.autoStart", "control"],
 		{
 			cwd: tempDir.path(),
-			env: isolatedCliEnv(home, "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT"),
+			env: isolatedCliEnv(home),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

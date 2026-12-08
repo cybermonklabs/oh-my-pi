@@ -287,7 +287,9 @@ describe("OTEL_* from omp's own .env files", () => {
 		bashChildEnv: Record<string, string>;
 	}
 
-	// The dotenv loader runs at module load, so each case needs a fresh process whose agent dir and HOME are temp dirs.
+	// The dotenv loader runs at module load, so each case needs a fresh process
+	// whose agent dir and HOME are temp dirs. It runs as production (no
+	// PI_TEST_RUNTIME): a test process never reads the home or config-root .env.
 	async function runProbe(shellEnv: Record<string, string>): Promise<ProbeResult> {
 		const home = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-utils-otel-home-"));
 		tempDirs.push(home);
@@ -319,14 +321,17 @@ describe("OTEL_* from omp's own .env files", () => {
 				HOME: home,
 				USERPROFILE: home,
 				PI_CODING_AGENT_DIR: agentDir,
-				// Every variable `dirs.ts` consults for the profile, agent dir or config/state roots: inheriting any of
-				// them from the developer's shell would point the probe at a different agent dir than its fixture.
+				// Clear directory selectors from both the developer's shell and the test preload
+				// so the probe reads the agent dir and config root under its fixture home.
 				OMP_PROFILE: undefined,
 				PI_PROFILE: undefined,
 				PI_CONFIG_DIR: undefined,
+				OMP_CONFIG_ROOT: undefined,
+				OMP_DOWNLOAD_ROOT: undefined,
 				XDG_DATA_HOME: undefined,
 				XDG_STATE_HOME: undefined,
 				XDG_CACHE_HOME: undefined,
+				PI_TEST_RUNTIME: undefined,
 				...Object.fromEntries(names.map(name => [name, undefined])),
 				...shellEnv,
 			},

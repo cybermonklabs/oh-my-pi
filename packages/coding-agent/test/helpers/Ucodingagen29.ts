@@ -76,6 +76,8 @@ export function isolatedCliEnv(home: string, ...extraUnset: string[]): Record<st
 	for (const key of [
 		"PI_CODING_AGENT_DIR",
 		"PI_CONFIG_DIR",
+		"OMP_CONFIG_ROOT",
+		"OMP_DOWNLOAD_ROOT",
 		"OMP_PROFILE",
 		"PI_PROFILE",
 		...xdgPaths,

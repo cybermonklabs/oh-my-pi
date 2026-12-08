@@ -49,6 +49,8 @@ process.stdout.write(JSON.stringify({ url: "http://" + server.hostname + ":" + s
 			TMP: tmpDir,
 			TEMP: tmpDir,
 			PI_CONFIG_DIR: ".omp",
+			OMP_CONFIG_ROOT: undefined,
+			OMP_DOWNLOAD_ROOT: undefined,
 			PI_CODING_AGENT_DIR: path.join(root, ".omp", "agent"),
 			OMP_PROFILE: "",
 			PI_PROFILE: "",
