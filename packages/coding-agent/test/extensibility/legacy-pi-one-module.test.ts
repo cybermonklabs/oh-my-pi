@@ -4825,6 +4825,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let addedBySecondRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let addedByHostDuring: string[];
+			let beforeSecondSettles: number;
 			try {
 				const beforeSecondRequire = evaluations("I75").length;
 				secondRequiredBefore = requireTargetAfterLoad(held.pending);
@@ -4844,13 +4845,18 @@ describe("one legacy extension load evaluates each source file once", () => {
 				hostDuring = hostRequire(target);
 				addedByHostDuring = evaluations("I75").slice(beforeHost);
 			} finally {
+				beforeSecondSettles = evaluations("I75").length;
 				held.release();
 			}
 			const second = await held.settled;
+			const bySecondSettlement = evaluations("I75").length - beforeSecondSettles;
 			const beforeOwnedAfter = evaluations("I75").length;
 			const requiredAfter = requireTargetAfterLoad(first);
+			const beforeSecondOwnedAfter = evaluations("I75").length;
 			const secondRequiredAfter = requireTargetAfterLoad(second);
 			const addedByOwnedAfter = evaluations("I75").slice(beforeOwnedAfter);
+			const byFirstOwnedAfter = beforeSecondOwnedAfter - beforeOwnedAfter;
+			const bySecondOwnedAfter = addedByOwnedAfter.length - byFirstOwnedAfter;
 			const beforeHostAfter = evaluations("I75").length;
 			const hostAfter = hostRequire(target);
 			const addedByHostAfter = evaluations("I75").slice(beforeHostAfter);
@@ -4873,9 +4879,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${ownedRecord}: index.ts's load first reached pkg-c while second.ts's load, which tags it, was in flight, and pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's untagged import in index.ts's load. Evaluations by index.ts's load and by its loadC: ${firstLog}`,
 			).toBe(first.direct);
 			expect(
-				addedByFirst.length + addedByLoadC.length,
-				`${oneRecord}: index.ts's load and its loadC evaluated pkg-c/index.cjs more than once: ${firstLog}`,
-			).toBeLessThanOrEqual(1);
+				addedByFirst,
+				`${oneRecord}: index.ts's load must evaluate pkg-c/index.cjs once, in its own record, when its untagged import first reaches the file while second.ts's load is in flight: ${firstLog}`,
+			).toHaveLength(1);
+			expect(
+				addedByLoadC,
+				`${ownedRecord}: pkg-d's require("pkg-c") in index.ts's loadC evaluated pkg-c again: ${firstLog}`,
+			).toEqual([]);
+			expect(
+				first.direct,
+				`${oneRecord}: pkg-q's untagged import in index.ts's load got second.ts's in-flight pkg-c/index.cjs object instead of its own: ${firstLog}`,
+			).not.toBe(held.pending.direct);
 			expect(
 				secondRequiredDuring.obj,
 				`${ownedRecord}: while index.ts's load ran, second.ts's pending require("pkg-c") got another pkg-c/index.cjs object than its tagged import`,
@@ -4916,10 +4930,20 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${noThirdRecord}: host code's require of pkg-c/index.cjs after second.ts's load settled got the pkg-c/index.cjs object of neither load`,
 			).toBe(true);
 			const all = evaluations("I75").slice(start);
+			const counts = {
+				tagger:
+					addedBySecond.length +
+					addedBySecondRequireBefore.length +
+					addedBySecondRequireDuring.length +
+					bySecondSettlement +
+					bySecondOwnedAfter,
+				consumer: addedByFirst.length + addedByLoadC.length + byFirstOwnedAfter,
+				hostPlain: addedByHostDuring.length + addedByHostAfter.length,
+			};
 			expect(
-				all.length,
-				`${noThirdRecord}: the two loads may evaluate pkg-c/index.cjs once each at most, and no other reach may evaluate it: ${JSON.stringify(all)}`,
-			).toBeLessThanOrEqual(2);
+				counts,
+				`${oneRecord}: pkg-c/index.cjs must evaluate once in each load and never for a host plain record: ${JSON.stringify({ counts, evaluations: all })}`,
+			).toEqual({ tagger: 1, consumer: 1, hostPlain: 0 });
 		});
 
 		// "With one load in flight, it shares that load's evaluation, as it does at
@@ -5719,7 +5743,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 					`index.ts's reload: false load, whose entry ${order}, must evaluate each file once: ${JSON.stringify(logged)}`,
 				).toEqual(Object.fromEntries(CLASSIFIED_FILES.map(({ file }) => [file, 1])));
 				const rank = codeKey(String(logged["own.ts"]?.[0])).rank;
-				expect(rank, "The load has a numeric start rank").toMatch(/^\d+$/);
+				expect(String(rank), "The load has a numeric start rank").toMatch(/^\d+$/);
 				const classified: Record<string, string> = {};
 				for (const { key, file } of CLASSIFIED_FILES) {
 					const evaluatedUrl = String(logged[file]?.[0]);
