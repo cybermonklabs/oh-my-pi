@@ -9,7 +9,6 @@ import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import * as lspWritethrough from "@oh-my-pi/pi-coding-agent/lsp/writethrough";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
@@ -367,8 +366,8 @@ describe("the write tool and an abort around a conflict:// write", () => {
 		expect(await Bun.file(first).text()).toBe(overwritten);
 		expect(await Bun.file(second).text()).toBe(TWO_WAY);
 		expect(controller.signal.aborted).toBe(true);
-		expect(settled).toBeInstanceOf(ToolError);
-		const text = (settled as ToolError).message;
+		expect(settled).toBeInstanceOf(Error);
+		const text = (settled as Error).message;
 		expect(text).toContain("Failed to resolve 2 files");
 		expect(text).toContain("a.ts: 1 conflict (the file on disk does not hold the resolution after the write");
 		expect(text).toContain("b.ts: 1 conflict (not written: the call was aborted)");
