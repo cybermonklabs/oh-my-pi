@@ -35,6 +35,7 @@ function makeHostContext(): InteractiveModeContext {
 		sessionManager: {
 			getStorage: () => hostStorage,
 			getSessionId: () => "sess-transcript-storage",
+			getSessionFile: () => "/tmp/sess-transcript-storage.jsonl",
 			getCwd: () => "/tmp",
 			snapshotForReplication: () => ({
 				header: {
