@@ -1810,7 +1810,6 @@ export class SessionManager {
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#artifactManager = null;
-		this.#artifactManagerSessionFile = null;
 		this.#rememberBreadcrumb(this.#cwd, next);
 		this.#claimSession();
 		this.#notifyPersistenceNotice({ reason: "open-elsewhere", from: childFile, to: next });
