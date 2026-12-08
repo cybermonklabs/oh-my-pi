@@ -28,6 +28,7 @@
 - Fixed Hindsight sending a transcript window again in a new document when the process stopped between the retain's send and its record
 - Fixed Hindsight sending already retained messages again after a fork at a message
 - Fixed Hindsight cutting a stored retain window over 500,000 characters, stalling on a refused window, and copying a parent's unsent window into a fork; a window the bank refused is passed over, and no later window sends it again, neither as overlap turns, nor from `/memory enqueue`, nor in a fork's copy
+- Fixed Hindsight append mode dropping final turns when an earlier write finishes during shutdown.
 
 
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.

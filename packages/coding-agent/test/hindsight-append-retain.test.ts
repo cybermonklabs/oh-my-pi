@@ -1160,7 +1160,7 @@ describe("Hindsight append retain", () => {
 				bank.runOperation(operationId);
 				const readsBeforeRetry = bank.operationReads.length;
 				const expectedAppend = bank.next("answer");
-				vi.advanceTimersByTime(2_000);
+				vi.advanceTimersByTime(250);
 				vi.useRealTimers();
 				await arrival(expectedAppend, "the remaining append of the single final turn");
 				await remaining;

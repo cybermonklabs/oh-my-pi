@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AgentSessionConfig } from "../src/session/agent-session-types";
-import { useSessionHarness } from "./helpers/agent-session-8";
+import { type AgentSessionConfig, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../src/session/agent-session-types";
+import { assistantMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { appendConfig, expectEachOnce, FakeBank, heldRequest, messageTexts, turn } from "./hindsight-retain-harness";
 
 describe("AgentSession concurrent disposal", () => {
 	const harness = useSessionHarness();
@@ -117,6 +119,92 @@ describe("AgentSession concurrent disposal", () => {
 		expect(warn).toHaveBeenCalledWith("Session dispose: Hindsight final retain did not finish", {
 			error: "Error: Timed out retaining the last Hindsight turns during dispose",
 		});
+	});
+
+	it("retains final append turns within the default shutdown budget after a pending write completes", async () => {
+		const session = createSession();
+		const bank = new FakeBank();
+		const hindsight = new HindsightSessionState({
+			sessionId: session.sessionManager.getSessionId(),
+			client: bank,
+			bankId: "bank",
+			config: appendConfig({ "hindsight.retainEveryNTurns": 3 }),
+			session,
+			banksSet: new Set<string>(),
+			agentDir: harness.cwd,
+		});
+		session.setHindsightSessionState(hindsight);
+		hindsight.attachSessionListeners();
+		const addTurn = (name: string) => {
+			const text = `question ${name}`;
+			session.sessionManager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+			session.sessionManager.appendMessage(assistantMessage(`reply to ${text}`));
+		};
+		for (const name of ["one", "two", "three"]) addTurn(name);
+		const pendingWrite = bank.next("pending-retry");
+		await hindsight.forceRetainCurrentSession();
+		const initial = heldRequest(pendingWrite);
+		expect(initial.operationId).toBeDefined();
+		const operationId = initial.operationId!;
+		expect(hindsight.lastRetainedTurn).toBe(3);
+		addTurn("four");
+
+		const retain = vi.spyOn(hindsight, "retainRemainingTurns");
+		const retryArmed = Promise.withResolvers<{ delay: number; pending: Promise<void>; signal: AbortSignal }>();
+		const wait = scheduler.wait.bind(scheduler);
+		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
+			const pending = wait(delay, options);
+			if (options?.signal && options.signal === retain.mock.calls[0]?.[0]) {
+				retryArmed.resolve({ delay, pending, signal: options.signal });
+			}
+			return pending;
+		});
+
+		vi.useFakeTimers();
+		const startedAt = Date.now();
+		const dispose = session.dispose();
+		try {
+			const retry = await retryArmed.promise;
+			// This is the real final-retain call: AgentSession already detached and disposed its state.
+			expect(session.getHindsightSessionState()).toBeUndefined();
+			expect(hindsight.lastRetainedTurn).toBe(3);
+			expect(bank.requests).toHaveLength(1);
+			expect(bank.operationReads.some(read => read.operationId === operationId && read.status === "pending")).toBe(
+				true,
+			);
+
+			vi.advanceTimersByTime(100);
+			bank.runOperation(operationId);
+			// Drive the actual retry or the real disposal deadline, whichever comes first.
+			// The former 2 s retry therefore reaches the unchanged 1.5 s cancellation instead of sending.
+			vi.advanceTimersByTime(Math.min(retry.delay, SHUTDOWN_CONSOLIDATE_BUDGET_MS) - 100);
+			await retry.pending.catch(() => {});
+			await dispose;
+			expect(bank.requests).toHaveLength(2);
+
+			expect(Date.now() - startedAt).toBeLessThan(SHUTDOWN_CONSOLIDATE_BUDGET_MS);
+			expect(retry.signal.aborted).toBe(false);
+			expect(retain).toHaveBeenCalledTimes(1);
+			const append = bank.requests[1];
+			const completedRead = bank.operationReads.find(
+				read => read.operationId === operationId && read.status === "completed",
+			);
+			expect(completedRead).toBeDefined();
+			expect(completedRead!.seq).toBeLessThan(append!.seq);
+			expect(append!.documentId).toBe(initial.documentId);
+			expect(append!.operationId).not.toBe(initial.operationId);
+			expect(append!.updateMode).toBe("append");
+			expect(messageTexts(append!.content)).toEqual(turn("four"));
+			expect(hindsight.lastRetainedTurn).toBe(4);
+			expect(bank.maxInFlight).toBe(1);
+			vi.advanceTimersByTime(60_000);
+			expect(bank.requests).toHaveLength(2);
+			expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
+		} finally {
+			vi.advanceTimersByTime(SHUTDOWN_CONSOLIDATE_BUDGET_MS);
+			await dispose;
+			vi.useRealTimers();
+		}
 	});
 
 	it("bounds post-prompt work that ignores abort", async () => {

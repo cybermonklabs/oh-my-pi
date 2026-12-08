@@ -96,8 +96,10 @@ function repositoryPath(remoteUrl: string | null | undefined): string | undefine
 const RETAIN_FLUSH_BATCH_SIZE = 16;
 const RETAIN_FLUSH_INTERVAL_MS = 5_000;
 const RETAIN_RETRY_MAX_MS = 30 * 60 * 1000;
-/** Delays of an append retain held behind an open operation: each later try waits the next, the last repeats. */
+/** Background append retry delays: each later try waits the next, the last repeats. */
 const HELD_RETAIN_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 32_000, 60_000];
+/** Final retention must poll before the caller's short shutdown deadline. */
+const REMAINING_RETAIN_POLL_MS = 250;
 /** Operation states after which an operation can no longer change its document. */
 const FINAL_OPERATION_STATES: Record<string, "completed" | "lost"> = {
 	completed: "completed",
@@ -924,7 +926,6 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		};
 		let replaceAll = forced;
 		let sentMessages = 0;
-		let remainingTries = 0;
 		try {
 			for (;;) {
 				if (!(await this.#finishUnfinished(sessionManager, ownership, documentId))) return;
@@ -952,10 +953,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					}
 					if (read.open.length > 0) {
 						if (kind === "remaining") {
-							// Keep final retention in-flight: disposal must not cancel its retry
-							// timer, and retrying as auto would lose below-cadence turns.
-							const delay = HELD_RETAIN_DELAYS_MS[Math.min(remainingTries++, HELD_RETAIN_DELAYS_MS.length - 1)];
-							await scheduler.wait(delay, { signal });
+							// Keep final retention in-flight so it keeps below-cadence turns.
+							// Poll within the shutdown budget instead of using the background backoff.
+							await scheduler.wait(REMAINING_RETAIN_POLL_MS, { signal });
 							if (!this.#ownsSession(sessionManager, ownership)) return;
 							continue;
 						}
