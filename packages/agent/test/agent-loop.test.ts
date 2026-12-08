@@ -886,7 +886,7 @@ describe("agentLoop with AgentMessage", () => {
 			expect(text).not.toContain("Tool execution failed due to an error");
 			expect(text.toLowerCase()).toContain("not executed");
 			expect(text.toLowerCase()).toContain("provider");
-			expect(text).toContain(upstream);
+			expect(text).not.toContain(upstream);
 			const replay = toProviderReplayMessage(result);
 			expect(replay).toBeDefined();
 			expect(textOf(replay!)).not.toContain(upstream);
@@ -896,6 +896,51 @@ describe("agentLoop with AgentMessage", () => {
 			expect(end.isError).toBe(true);
 			expect(end.result.details).toMatchObject(marker);
 		});
+
+		it.each(["error", "aborted"] as const)(
+			"keeps per-tool local instructions separate from the provider report on an %s stop",
+			async stopReason => {
+				const upstream = "provider stopped the request";
+				const localReason = "TTSR matched rule: no-unwrap";
+				const matched = call("echo", { value: "matched" }, "matched");
+				const sibling = call("echo", { value: "sibling" }, "sibling");
+				const partial: AssistantMessage = {
+					...createAssistantMessage([matched, sibling], stopReason),
+					errorMessage: upstream,
+					toolCallAbortMessages: { matched: localReason },
+				};
+				const executed: string[] = [];
+				const { messages, events } = await runLoop({
+					tools: [echoTool(executed)],
+					streamFn: scriptedStream([
+						{ type: "start", partial },
+						{ type: "toolcall_end", contentIndex: 0, toolCall: matched, partial },
+						{ type: "toolcall_end", contentIndex: 1, toolCall: sibling, partial },
+						{ type: "error", reason: stopReason, error: partial },
+					]),
+				});
+
+				expect(executed).toEqual([]);
+				const results = toolResults(messages);
+				expect(results.map(result => result.toolCallId)).toEqual(["matched", "sibling"]);
+				expect(textOf(results[0])).toContain(localReason);
+				expect(textOf(results[1])).not.toContain(localReason);
+				for (const result of results) {
+					expect(textOf(result)).not.toContain(upstream);
+					expect(result.details).toMatchObject({
+						__synthetic: true,
+						source: `assistant_stop_${stopReason}`,
+						executed: false,
+						upstreamError: upstream,
+					});
+				}
+				expect(textOf(toProviderReplayMessage(results[0]))).toContain(localReason);
+				for (const event of eventsOf(events, "tool_execution_end")) {
+					expect(JSON.stringify(event.result.content)).not.toContain(upstream);
+					expect(event.result.details).toMatchObject({ upstreamError: upstream });
+				}
+			},
+		);
 	});
 
 	describe("fallback tool resolution", () => {

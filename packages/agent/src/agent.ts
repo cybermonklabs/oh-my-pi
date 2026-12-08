@@ -2380,7 +2380,7 @@ export class Agent {
 					if (block.type !== "toolCall") continue;
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
 					const toolResult = transformToolResultMessage(
-						createSyntheticToolResultMessage(block, "error", errorMessage),
+						createSyntheticToolResultMessage(block, "error", { upstreamError: errorMessage }),
 						this.#transformToolResult,
 					);
 					this.#emit({

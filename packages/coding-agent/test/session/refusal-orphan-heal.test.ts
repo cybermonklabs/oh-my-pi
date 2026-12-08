@@ -11,14 +11,12 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import {
-	createSyntheticToolResultMessage,
-	isSyntheticToolResultMessage,
-	toProviderReplayMessage,
-} from "@oh-my-pi/pi-agent-core";
+import { createSyntheticToolResultMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { isSyntheticNotExecutedToolResult, transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { convertMessagesForContextView, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { buildSessionContext, isOrphanedSyntheticResult } from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
 import { loadEntriesFromFile } from "../../src/session/session-loader";
@@ -100,7 +98,7 @@ function syntheticResult(toolCallId: string): AgentMessage {
 	return createSyntheticToolResultMessage(
 		{ type: "toolCall", id: toolCallId, name: "bash", arguments: { command: "ls" } },
 		"error",
-		REFUSAL_MARKER,
+		{ upstreamError: REFUSAL_MARKER },
 	) as AgentMessage;
 }
 
@@ -127,13 +125,11 @@ async function loadFixture(file: string): Promise<SessionEntry[]> {
 
 describe("synthetic tool result content", () => {
 	it("keeps the provider's words out of the model's view, and omp's own words in it", () => {
-		const refused = toProviderReplayMessage(
-			createSyntheticToolResultMessage(
-				{ type: "toolCall", id: "call-1", name: "bash", arguments: {} },
-				"error",
-				REFUSAL_MARKER,
-			),
-		) as ToolResultMessage<{ upstreamError?: string }>;
+		const refused = createSyntheticToolResultMessage(
+			{ type: "toolCall", id: "call-1", name: "bash", arguments: {} },
+			"error",
+			{ upstreamError: REFUSAL_MARKER },
+		);
 
 		expect(JSON.stringify(refused.content)).not.toContain(REFUSAL_MARKER);
 		expect(refused.content).toEqual([
@@ -148,22 +144,50 @@ describe("synthetic tool result content", () => {
 	});
 
 	it("tells the model omp's own reason, which is what it must act on", () => {
-		// A steering rule cancelled the call. Only provider-error text is
-		// removed at the replay boundary; the local reason still tells the
-		// model why the call was cancelled.
-		const cancelled = toProviderReplayMessage(
-			createSyntheticToolResultMessage(
-				{ type: "toolCall", id: "call-1", name: "bash", arguments: {} },
-				"aborted",
-				"TTSR matched rule: no-unwrap",
-			),
-		) as ToolResultMessage<{ upstreamError?: string }>;
+		// A steering rule cancelled the call. Keep its instruction independently
+		// of the provider's report, even when both arrive on the same turn.
+		const cancelled = createSyntheticToolResultMessage(
+			{ type: "toolCall", id: "call-1", name: "bash", arguments: {} },
+			"aborted",
+			{ localReason: "TTSR matched rule: no-unwrap", upstreamError: REFUSAL_MARKER },
+		);
 
 		expect(cancelled.content).toEqual([
 			{ type: "text", text: "Tool execution was aborted: TTSR matched rule: no-unwrap" },
 		]);
 		expect(JSON.stringify(cancelled.content)).not.toContain(REFUSAL_MARKER);
-		expect(cancelled.details?.upstreamError).toBeUndefined();
+		expect(cancelled.details?.upstreamError).toBe(REFUSAL_MARKER);
+	});
+
+	it("preserves paired local instructions through the public converter and replay view without provider text", () => {
+		const localReason = "Call the required tool before trying again";
+		const placeholder = createSyntheticToolResultMessage(
+			{ type: "toolCall", id: "call-1", name: "bash", arguments: {} },
+			"error",
+			{ localReason, upstreamError: REFUSAL_MARKER },
+		);
+		const messages = [
+			userMessage("run it"),
+			assistantWithCall("call-1", "toolUse"),
+			placeholder,
+			userMessage("next prompt"),
+		];
+
+		for (const converted of [
+			convertToLlm(messages),
+			convertMessagesForContextView(messages).map(({ message }) => message),
+		]) {
+			const request = transformMessages(converted, anthropicModel());
+			expect(request.map(message => message.role)).toEqual(["user", "assistant", "toolResult", "user"]);
+			const result = request.find(message => message.role === "toolResult");
+			expect(result?.toolCallId).toBe("call-1");
+			expect(JSON.stringify(result?.content)).toContain(localReason);
+			expect(JSON.stringify(request.map(message => message.content))).not.toContain(REFUSAL_MARKER);
+			expect(placeholder.details?.upstreamError).toBe(REFUSAL_MARKER);
+			const wire = convertAnthropicMessages(request, anthropicModel(), false);
+			expect(JSON.stringify(wire)).toContain(localReason);
+			expect(JSON.stringify(wire)).not.toContain(REFUSAL_MARKER);
+		}
 	});
 });
 
@@ -344,9 +368,12 @@ describe("the agent loop's placeholder and the request builder's predicate agree
 			const placeholder = createSyntheticToolResultMessage(
 				{ type: "toolCall", id: `call-${reason}`, name: "bash", arguments: {} },
 				reason,
-				reason === "error" ? REFUSAL_MARKER : "local",
+				{ localReason: "local", upstreamError: REFUSAL_MARKER },
 			);
 			expect(isSyntheticNotExecutedToolResult(placeholder)).toBe(true);
+			expect(JSON.stringify(placeholder.content)).toContain("local");
+			expect(JSON.stringify(placeholder.content)).not.toContain(REFUSAL_MARKER);
+			expect(placeholder.details?.upstreamError).toBe(REFUSAL_MARKER);
 		}
 	});
 

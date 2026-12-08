@@ -1719,12 +1719,14 @@ async function runLoopBody(
 						(scopedAbort ? buildToolCallAbortMessages(message, scopedAbort) : undefined);
 					const toolResults: ToolResultMessage[] = [];
 					for (const toolCall of toolCalls) {
-						const errorMessage = toolCallAbortMessages?.[toolCall.id] ?? message.errorMessage;
 						const result = createAbortedToolResult(
 							toolCall,
 							stream,
 							message.stopReason,
-							errorMessage,
+							{
+								localReason: toolCallAbortMessages?.[toolCall.id],
+								upstreamError: message.errorMessage,
+							},
 							config.transformToolResult,
 						);
 						currentContext.messages.push(result);
@@ -1814,8 +1816,11 @@ async function runLoopBody(
 							toolCall,
 							stream,
 							"skipped",
-							wrongInvocationNotice ??
-								`Not executed: call the \`${softRequiredTool}\` tool to resolve the pending action before using other tools.`,
+							{
+								localReason:
+									wrongInvocationNotice ??
+									`Not executed: call the \`${softRequiredTool}\` tool to resolve the pending action before using other tools.`,
+							},
 							config.transformToolResult,
 						);
 						currentContext.messages.push(result);
@@ -1871,13 +1876,13 @@ async function runLoopBody(
 					// Turn ended on a non-runnable reason (`length` truncation) or deadline was exceeded
 					// but left toolCall blocks behind. pair each with a placeholder result.
 					const skipReason = deadlinePassed ? "aborted" : message.stopReason === "length" ? "length" : "skipped";
-					const skipErrMsg = deadlinePassed ? "Deadline exceeded" : undefined;
+					const skipText = deadlinePassed ? { localReason: "Deadline exceeded" } : undefined;
 					for (const toolCall of toolCalls) {
 						const result = createAbortedToolResult(
 							toolCall,
 							stream,
 							skipReason,
-							skipErrMsg,
+							skipText,
 							config.transformToolResult,
 						);
 						currentContext.messages.push(result);
@@ -4138,10 +4143,12 @@ async function executeToolCalls(
  * `source` names the state that prevented execution — either an assistant-side
  * turn termination (`assistant_stop_*`) or a mid-batch interrupt that skipped a
  * still-pending call to service queued steering/peer input (`interrupt_skipped`).
- * `upstreamError` is the provider-reported message when the turn ended with
- * `stopReason === "error"`.
+ * `upstreamError` retains whatever the provider reported, for any stop reason.
+ * It stays in metadata; only the independently supplied `localReason` belongs
+ * in model-visible content. The local reason also keeps legacy replay cleanup
+ * from replacing a locally authored instruction.
  */
-export interface SyntheticToolResultDetails {
+export interface SyntheticToolResultDetails extends SyntheticToolResultText {
 	__synthetic: true;
 	source:
 		| "assistant_stop_aborted"
@@ -4150,7 +4157,6 @@ export interface SyntheticToolResultDetails {
 		| "assistant_stop_length"
 		| "interrupt_skipped";
 	executed: false;
-	upstreamError?: string;
 }
 
 /**
@@ -4180,9 +4186,19 @@ export function isSyntheticToolResultMessage(
 	);
 }
 
+/**
+ * Text origins for a not-executed result. Local instructions tell the model
+ * what to do next; provider errors stay in metadata so a refusal is never
+ * quoted back to the model on later turns.
+ */
+export interface SyntheticToolResultText {
+	localReason?: string;
+	upstreamError?: string;
+}
+
 function syntheticDetailsFor(
 	reason: "aborted" | "error" | "skipped" | "length",
-	errorMessage: string | undefined,
+	text: SyntheticToolResultText | undefined,
 ): SyntheticToolResultDetails {
 	const source: SyntheticToolResultDetails["source"] =
 		reason === "aborted"
@@ -4196,7 +4212,8 @@ function syntheticDetailsFor(
 		__synthetic: true,
 		source,
 		executed: false,
-		...(reason === "error" && errorMessage ? { upstreamError: errorMessage } : {}),
+		...(text?.localReason ? { localReason: text.localReason } : {}),
+		...(text?.upstreamError ? { upstreamError: text.upstreamError } : {}),
 	};
 }
 
@@ -4207,7 +4224,7 @@ function syntheticDetailsFor(
 export function createSyntheticToolResultMessage(
 	toolCall: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
 	reason: "aborted" | "error" | "skipped" | "length",
-	errorMessage?: string,
+	text?: SyntheticToolResultText,
 ): ToolResultMessage<SyntheticToolResultDetails> {
 	const message =
 		reason === "aborted"
@@ -4217,12 +4234,13 @@ export function createSyntheticToolResultMessage(
 				: reason === "skipped"
 					? "Tool call was not executed because the assistant ended its turn"
 					: "Tool call was not executed because the provider stream ended with an error before the tool could run";
-	const details = syntheticDetailsFor(reason, errorMessage);
+	const details = syntheticDetailsFor(reason, text);
+	const localReason = text?.localReason;
 	return {
 		role: "toolResult",
 		toolCallId: toolCall.id,
 		toolName: toolCall.name,
-		content: [{ type: "text", text: errorMessage ? `${message}: ${errorMessage}` : `${message}.` }],
+		content: [{ type: "text", text: localReason ? `${message}: ${localReason}` : `${message}.` }],
 		details,
 		isError: true,
 		timestamp: Date.now(),
@@ -4237,11 +4255,11 @@ function createAbortedToolResult(
 	toolCall: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	reason: "aborted" | "error" | "skipped" | "length",
-	errorMessage?: string,
+	text?: SyntheticToolResultText,
 	transformResult?: AgentLoopConfig["transformToolResult"],
 ): ToolResultMessage {
 	const toolResultMessage = transformToolResultMessage(
-		createSyntheticToolResultMessage(toolCall, reason, errorMessage),
+		createSyntheticToolResultMessage(toolCall, reason, text),
 		transformResult,
 	);
 	const result = { content: toolResultMessage.content, details: toolResultMessage.details };

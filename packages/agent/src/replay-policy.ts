@@ -15,12 +15,17 @@ export function isProviderRefusalMessage(message: AssistantMessage): boolean {
 }
 
 /**
- * Detects the placeholder result agent-loop persists for a tool call whose
- * assistant turn ended on a provider error (`source: "assistant_stop_error"`).
+ * Detects a provider-error placeholder that needs legacy replay cleanup.
+ * New results with a local reason already exclude provider text at production;
+ * replacing their content would erase that instruction and its transforms.
  */
 function isProviderErrorPlaceholder(message: ToolResultMessage): boolean {
-	const details = message.details as { __synthetic?: unknown; source?: unknown } | undefined;
-	return details?.__synthetic === true && details.source === "assistant_stop_error";
+	const details = message.details as { __synthetic?: unknown; source?: unknown; localReason?: unknown } | undefined;
+	return (
+		details?.__synthetic === true &&
+		details.source === "assistant_stop_error" &&
+		typeof details.localReason !== "string"
+	);
 }
 
 /**
