@@ -1637,6 +1637,7 @@ export class ExtensionUiController {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
 		const revision = signal(0);
 		let handle: OverlayHandle | undefined;
+		let release: (() => void) | undefined;
 		let closed = false;
 
 		const finish = (settle: () => void) => {
@@ -1646,6 +1647,7 @@ export class ExtensionUiController {
 			try {
 				handle?.close();
 			} finally {
+				release?.();
 				settle();
 			}
 		};
@@ -1666,6 +1668,14 @@ export class ExtensionUiController {
 					if (output && typeof output === "object" && "dispose" in output) output.dispose?.();
 					return;
 				}
+				release =
+					(options?.timeout ?? 0) > 0
+						? undefined
+						: holdBlockedStatus({
+								state: "blocked",
+								kind: options?.waitKind ?? "question",
+								msg: "an extension custom dialog",
+							});
 				// The view (and a rows object's `dispose`) lives in the mounted root.
 				const view = (): UiNode =>
 					singleNode(

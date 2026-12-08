@@ -56,6 +56,7 @@ import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import type { BlockedKind } from "../../utils/run-status";
 import type { ContextBreakdown } from "../../session/context-usage";
 import type {
 	Api,
@@ -319,6 +320,13 @@ export interface ExtensionCustomOptions {
 	onHandle?: (handle: ExtensionOverlayHandle) => void;
 	/** Abort the custom UI and reject its promise. */
 	signal?: AbortSignal;
+	/** Classification of an untimed custom view's TUI status; defaults to `question`. */
+	waitKind?: BlockedKind;
+	/**
+	 * A factory-managed deadline in milliseconds. Positive values skip user-wait accounting and
+	 * blocked status; the factory must still call `done` or abort `signal` when its deadline expires.
+	 */
+	timeout?: number;
 }
 
 /** Builds a `ExtensionUIContext.custom()` view; call `done` to close it and resolve `custom()`. */

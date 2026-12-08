@@ -494,7 +494,14 @@ describe("ExtensionUiController custom view", () => {
 		const h = makeHarness();
 		const ui = await h.init();
 		const onHandle = vi.fn();
-		void ui.custom<void>(() => ({ render: () => ["overlay view"] }), { overlay: true, onHandle });
+		let finish: (() => void) | undefined;
+		const pending = ui.custom<void>(
+			(_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["overlay view"] };
+			},
+			{ overlay: true, onHandle },
+		);
 		await flushMicrotasks();
 		expect(h.ctx.shell.overlays.open()).toBe(true);
 		const handle = onHandle.mock.calls[0]![0] as ExtensionOverlayHandle;
@@ -505,6 +512,8 @@ describe("ExtensionUiController custom view", () => {
 		handle.close();
 		expect(handle.closed).toBe(true);
 		expect(h.ctx.shell.overlays.open()).toBe(false);
+		finish!();
+		await pending;
 	});
 
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {
@@ -860,6 +869,75 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		h.press("escape");
 		expect(await pending).toBeUndefined();
 		expect(writes.at(-1)).toBe(report("state=idle:app=omp"));
+	});
+
+	it.each([
+		{ name: "unnamed editor view", options: undefined, kind: "question", cancel: false },
+		{
+			name: "permission overlay",
+			options: { overlay: true, waitKind: "permission" },
+			kind: "permission",
+			cancel: true,
+		},
+	] as const)("keeps an untimed custom $name blocked until it settles", async ({ options, kind, cancel }) => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		let finish: ((value: string) => void) | undefined;
+		const pending = ui.custom<string>(
+			(_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["custom status view"] };
+			},
+			{ ...options, signal: abort.signal },
+		);
+		try {
+			await flushMicrotasks();
+			expect(h.screen()).toContain("custom status view");
+			expect(writes).toEqual([blocked(kind, "an extension custom dialog")]);
+			setRunStatus({ state: "done" });
+			expect(writes).toEqual([blocked(kind, "an extension custom dialog")]);
+			if (cancel) {
+				abort.abort();
+				await expect(pending).rejects.toBe(abort.signal.reason);
+			} else {
+				finish!("answer");
+				expect(await pending).toBe("answer");
+			}
+			expect(writes).toEqual([blocked(kind, "an extension custom dialog"), report("state=done:app=omp")]);
+		} finally {
+			abort.abort();
+			await pending.catch(() => {});
+		}
+	});
+
+	it.each([false, true])("does not block a timed custom view (overlay: %s)", async overlay => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		let timer: NodeJS.Timeout | undefined;
+		vi.useFakeTimers();
+		const pending = ui.custom<string>(
+			(_ui, _theme, _keys, done) => {
+				timer = setTimeout(() => done("expired"), 10);
+				return { render: () => ["timed custom view"] };
+			},
+			{ overlay, timeout: 10, waitKind: "permission", signal: abort.signal },
+		);
+		try {
+			await flushMicrotasks();
+			expect(h.ctx.shell.overlays.open()).toBe(true);
+			expect(writes).toEqual([]);
+			setRunStatus({ state: "done" });
+			vi.advanceTimersByTime(10);
+			expect(await pending).toBe("expired");
+			expect(writes).toEqual([report("state=done:app=omp")]);
+		} finally {
+			clearTimeout(timer);
+			abort.abort();
+			await pending.catch(() => {});
+			vi.useRealTimers();
+		}
 	});
 
 	it("keeps a dialog's operation across transcript resets and run transitions until it is answered", async () => {
