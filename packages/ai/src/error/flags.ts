@@ -984,11 +984,9 @@ export function classify(error: unknown, api?: Api): number {
 					!isTerminalClientErrorStatus(status(link) ?? governingTerminalStatus)
 				) {
 					kinds |= Flag.Transient;
-				}
-				// Preserve the narrower wire-failure distinction in addition to the
-				// shared transient-errno classification. An HTTP status excludes it.
-				if (WIRE_FAILURE_CODE_PATTERN.test(link.code)) {
-					kinds |= Flag.Connection | Flag.Transient;
+					// Final assembly excludes Connection for any HTTP status, even
+					// when the errno still qualifies as transient.
+					if (WIRE_FAILURE_CODE_PATTERN.test(link.code)) kinds |= Flag.Connection;
 				}
 			}
 		}

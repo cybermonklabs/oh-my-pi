@@ -18,6 +18,7 @@
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
 - Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 - Wire failures reported only as `err.code` (`ECONNRESET`, `EPIPE`, `ECONNABORTED`, undici's `UND_ERR_SOCKET`) now carry the connection-failure distinction as well as the transient classification.
+- A wire errno no longer makes an otherwise terminal HTTP client error retriable, including when the errno is on a nested cause.
 
 ## [19.4.8] - 2026-12-07
 

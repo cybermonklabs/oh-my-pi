@@ -96,6 +96,70 @@ describe("connection-failure classification", () => {
 		expect(AIError.is(AIError.classify(error), AIError.Flag.Connection)).toBe(true);
 	});
 
+	it.each(["ECONNRESET", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET"])(
+		"keeps statusless %s failures on the retriable connection lane",
+		code => {
+			const cause = Object.assign(new Error("generic failure"), { code });
+			for (const error of [cause, new Error("request failed", { cause })]) {
+				const id = AIError.classify(error);
+				expect(AIError.is(id, AIError.Flag.Connection)).toBe(true);
+				expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+				expect(AIError.retriable(id)).toBe(true);
+			}
+		},
+	);
+
+	it.each(["ECONNRESET", "EPIPE", "ECONNABORTED", "UND_ERR_SOCKET"])(
+		"keeps %s wire failures governed by HTTP 400 non-retriable",
+		code => {
+			const cause = Object.assign(new Error("generic failure"), { code });
+			for (const error of [
+				Object.assign(new Error("generic failure"), { code, status: 400 }),
+				Object.assign(new Error("request failed", { cause }), { status: 400 }),
+				new Error("request failed", {
+					cause: Object.assign(new Error("generic failure"), { code, status: 400 }),
+				}),
+			]) {
+				const id = AIError.classify(error);
+				expect(AIError.is(id, AIError.Flag.Connection)).toBe(false);
+				expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
+				expect(AIError.retriable(id)).toBe(false);
+			}
+		},
+	);
+
+	it.each([
+		[407, false],
+		[408, true],
+		[409, false],
+		[428, false],
+		[429, true],
+		[430, false],
+		[499, false],
+		[500, true],
+	] as const)("classifies direct and wrapped wire errors at HTTP %d as retriable=%s", (status, retriable) => {
+		const cause = Object.assign(new Error("generic failure"), { code: "EPIPE" });
+		for (const error of [
+			Object.assign(new Error("generic failure"), { code: "EPIPE", status }),
+			Object.assign(new Error("request failed", { cause }), { status }),
+		]) {
+			const id = AIError.classify(error);
+			expect(AIError.is(id, AIError.Flag.Connection)).toBe(false);
+			expect(AIError.is(id, AIError.Flag.Transient)).toBe(retriable);
+			expect(AIError.retriable(id)).toBe(retriable);
+		}
+	});
+
+	it("lets an explicit retryable wire-cause status override an outer terminal status", () => {
+		const cause = Object.assign(new Error("generic failure"), { code: "EPIPE", status: 503 });
+		const error = Object.assign(new Error("request failed", { cause }), { status: 400 });
+		const id = AIError.classify(error);
+
+		expect(AIError.is(id, AIError.Flag.Connection)).toBe(false);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
+	});
+
 	it("does not fabricate the connection lane from a status carried on the message", () => {
 		// `errorStatus` is authoritative even when the text names only the wire:
 		// a status means a status line arrived, which the transport retry covers.
