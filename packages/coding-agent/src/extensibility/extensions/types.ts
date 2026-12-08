@@ -302,7 +302,10 @@ export interface ExtensionWidgetOptions {
 /** An open `ExtensionUIContext.custom()` overlay. */
 export interface ExtensionOverlayHandle {
 	readonly closed: boolean;
-	/** Close the overlay (idempotent); the `custom()` promise stays pending until `done` is called. */
+	/**
+	 * Close the overlay and release its TUI status hold (idempotent).
+	 * The `custom()` promise stays pending until `done` is called or its signal aborts.
+	 */
 	close(): void;
 	/** Whether keyboard focus is on the overlay or a node inside it (false once closed). */
 	isFocused(): boolean;
@@ -323,8 +326,9 @@ export interface ExtensionCustomOptions {
 	/** Classification of an untimed custom view's TUI status; defaults to `question`. */
 	waitKind?: BlockedKind;
 	/**
-	 * A factory-managed deadline in milliseconds. Positive values skip user-wait accounting and
-	 * blocked status; the factory must still call `done` or abort `signal` when its deadline expires.
+	 * An advisory, factory-managed deadline in milliseconds. Positive values skip user-wait accounting
+	 * and blocked status. The host starts no timer; the factory must call `done` or abort `signal`
+	 * when its deadline expires.
 	 */
 	timeout?: number;
 }

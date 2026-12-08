@@ -1072,12 +1072,14 @@ keep the run blocked. This report belongs to the dialog, so changing the viewed
 agent or rebuilding its transcript does not clear it. Dialog waits are not
 persisted and are not session events on the RPC wire.
 
-Untimed `ctx.ui.custom` views also hold blocked status until `done`, abort, or a
-presentation failure settles them. They use the label `an extension custom dialog`
-and default to `question`; `ExtensionCustomOptions.waitKind` can declare
-`permission`. A positive `ExtensionCustomOptions.timeout` skips that hold and keeps
-the wait as agent time. It declares a factory-managed deadline: the factory must
-still call `done` or abort its signal when the deadline expires.
+Untimed `ctx.ui.custom` views also hold blocked status while presented. They use
+the label `an extension custom dialog` and default to `question`;
+`ExtensionCustomOptions.waitKind` can declare `permission`. Closing or replacing
+the view releases its status hold, but leaves the custom promise pending until
+`done` or signal cancellation. Answer, abort and presentation failure also release
+the hold. A positive `ExtensionCustomOptions.timeout` skips that hold and keeps
+the wait as agent time. This deadline is advisory: the host starts no timer, so the
+factory must still call `done` or abort its signal when its own deadline expires.
 
 ### Interactive mode (`extension-ui-controller.ts`)
 

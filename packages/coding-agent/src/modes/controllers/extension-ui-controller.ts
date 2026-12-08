@@ -281,7 +281,7 @@ export class ExtensionUiController {
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
-			custom: (factory, options) => this.showHookCustom(factory, options),
+			custom: (factory, options) => this.#showCustom(factory, options, true),
 			setEditorText: text => this.ctx.composer.setText(text),
 			pasteToEditor: text => {
 				// Through the composer's paste handling (image paths, large pastes collapsed into a
@@ -1633,7 +1633,15 @@ export class ExtensionUiController {
 	 * `options.overlay`, as an overlay (the whole screen with `fullscreen`). `done` closes it and
 	 * resolves; an abort of `options.signal` closes it and rejects.
 	 */
-	async showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
+	showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
+		return this.#showCustom(factory, options, false);
+	}
+
+	async #showCustom<T>(
+		factory: ExtensionCustomFactory<T>,
+		options: ExtensionCustomOptions | undefined,
+		reportStatus: boolean,
+	): Promise<T> {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
 		const revision = signal(0);
 		let handle: OverlayHandle | undefined;
@@ -1669,7 +1677,7 @@ export class ExtensionUiController {
 					return;
 				}
 				release =
-					(options?.timeout ?? 0) > 0
+					!reportStatus || (options?.timeout ?? 0) > 0
 						? undefined
 						: holdBlockedStatus({
 								state: "blocked",
@@ -1686,7 +1694,7 @@ export class ExtensionUiController {
 						}) ?? [],
 					);
 				if (!options?.overlay) {
-					handle = this.#showEditorAreaDialog(view);
+					handle = this.#showEditorAreaDialog(view, release ? { onClose: release } : undefined);
 					return;
 				}
 				let node: UiNode | undefined;
@@ -1696,6 +1704,7 @@ export class ExtensionUiController {
 					{
 						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
 						mouse: options.mouse,
+						onClose: release,
 					},
 				);
 				options.onHandle?.({

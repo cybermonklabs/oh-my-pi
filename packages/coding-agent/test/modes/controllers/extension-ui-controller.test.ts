@@ -18,6 +18,7 @@ import { ExtensionUiController } from "../../../src/modes/controllers/extension-
 import { EventController } from "../../../src/modes/controllers/event-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { OverlayHandle } from "../../../src/ui/shell/overlays";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -937,6 +938,115 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 			abort.abort();
 			await pending.catch(() => {});
 			vi.useRealTimers();
+		}
+	});
+
+	it("releases a replaced custom view's status without settling its result", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let editorArea: OverlayHandle | undefined;
+		// Match InteractiveMode's close-before-mount behavior for editor-area dialogs.
+		h.ctx.showEditorAreaDialog = (view, options) => {
+			editorArea?.close();
+			editorArea = h.ctx.shell.overlays.show(view, options);
+			return editorArea;
+		};
+		let finish: ((value: string) => void) | undefined;
+		let settled = false;
+		const pending = ui
+			.custom<string>((_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["displaced custom view"] };
+			})
+			.then(value => {
+				settled = true;
+				return value;
+			});
+		try {
+			await flushMicrotasks();
+			expect(h.screen()).toContain("displaced custom view");
+			expect(writes).toEqual([blocked("question", "an extension custom dialog")]);
+			const replacement = ui.confirm("Replace custom view?", "Confirm");
+			expect(h.screen()).not.toContain("displaced custom view");
+			setRunStatus({ state: "done" });
+			h.press("escape");
+			expect(await replacement).toBe(false);
+			await flushMicrotasks();
+			expect(settled).toBe(false);
+			const expected = [
+				blocked("question", "an extension custom dialog"),
+				blocked("permission", "Replace custom view? Confirm"),
+				report("state=done:app=omp"),
+			];
+			expect(writes).toEqual(expected);
+			finish!("late answer");
+			expect(await pending).toBe("late answer");
+			expect(writes).toEqual(expected);
+		} finally {
+			h.press("escape");
+			finish?.("cleanup");
+			await pending;
+		}
+	});
+
+	it("releases a custom overlay's status on handle close but waits for done to resolve", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let handle: ExtensionOverlayHandle | undefined;
+		let finish: (() => void) | undefined;
+		let settled = false;
+		const pending = ui
+			.custom<void>(
+				(_ui, _theme, _keys, done) => {
+					finish = done;
+					return { render: () => ["custom overlay"] };
+				},
+				{ overlay: true, onHandle: opened => (handle = opened) },
+			)
+			.then(() => {
+				settled = true;
+			});
+		try {
+			await flushMicrotasks();
+			expect(writes).toEqual([blocked("question", "an extension custom dialog")]);
+			setRunStatus({ state: "done" });
+			handle!.close();
+			await flushMicrotasks();
+			expect(handle!.closed).toBe(true);
+			expect(settled).toBe(false);
+			const expected = [blocked("question", "an extension custom dialog"), report("state=done:app=omp")];
+			expect(writes).toEqual(expected);
+			handle!.close();
+			finish!();
+			await pending;
+			expect(settled).toBe(true);
+			expect(writes).toEqual(expected);
+		} finally {
+			finish?.();
+			await pending;
+		}
+	});
+
+	it("does not label a built-in custom picker as an extension wait", async () => {
+		const h = makeHarness();
+		let finish: (() => void) | undefined;
+		const pending = h.controller.showHookCustom<void>(
+			(_ui, _theme, _keys, done) => {
+				finish = done;
+				return { render: () => ["built-in picker"] };
+			},
+			{ overlay: true },
+		);
+		try {
+			await flushMicrotasks();
+			expect(h.screen()).toContain("built-in picker");
+			expect(writes).toEqual([]);
+			finish!();
+			await pending;
+			expect(writes).toEqual([]);
+		} finally {
+			finish?.();
+			await pending;
 		}
 	});
 
