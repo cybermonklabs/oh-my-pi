@@ -134,11 +134,17 @@ import {
 	SessionIdError,
 	type SessionInfo,
 } from "./session/session-listing";
-import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
+import {
+	ForkSourceNotFoundError,
+	isSessionExclusive,
+	SessionManager,
+	SessionMoveRefusedError,
+} from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
 import { setDefaultSessionStorage } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
-import { forkIfMovedAway } from "./session/session-transfer";
+import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
+import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
 import {
@@ -1347,9 +1353,12 @@ export async function createSessionManager(
 
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;
+		// A launcher's recorded id (OMP_SESSION_EXCLUSIVE=1), and an exact id, open
+		// exactly that session: no continuation an older build recorded is followed.
+		const followContinuation = !isSessionExclusive();
 		if (isSessionPathArg(sessionArg)) {
 			// The conversation may have gone on in a sibling file while another process held this one.
-			const continuation = await findSessionContinuation(sessionArg);
+			const continuation = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
 			try {
@@ -1360,21 +1369,27 @@ export async function createSessionManager(
 				if (isEnoent(err) || isEnotdir(err)) throw sessionNotFound(sessionArg);
 				throw err;
 			}
-			// A copy whose conversation moved to another machine continues as a fork.
-			return await forkIfMovedAway(manager, sessionDir);
+			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(manager, sessionDir));
 		}
-		const target = await resolveResumeTarget(sessionArg, cwd, sessionDir);
+		const target =
+			followContinuation && !SESSION_ID_ARG_RE.test(sessionArg)
+				? await resolveResumeTarget(sessionArg, cwd, sessionDir)
+				: await resolveResumableSession(sessionArg, cwd, sessionDir);
 		if (!target) throw sessionNotFound(sessionArg);
-		if (target.continuation) options.onSessionContinuation?.(target.continuation);
+		const continuation = "continuation" in target ? target.continuation : undefined;
+		if (continuation) options.onSessionContinuation?.(continuation);
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
-		return manager && (await forkIfMovedAway(manager, sessionDir));
+		return manager && (await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(manager, sessionDir)));
 	}
-	const continueRecent = async () =>
-		forkIfMovedAway(
-			await SessionManager.continueRecent(cwd, sessionDir, undefined, {
-				onSessionContinuation: options.onSessionContinuation,
-			}),
-			sessionDir,
+	const continueRecent = async (wait = true) =>
+		claimOpenedSession(
+			await forkIfMovedAwayUnlessExclusive(
+				await SessionManager.continueRecent(cwd, sessionDir, undefined, {
+					onSessionContinuation: options.onSessionContinuation,
+				}),
+				sessionDir,
+			),
+			{ wait },
 		);
 	if (parsed.continue) {
 		const manager = await continueRecent();
@@ -1392,13 +1407,62 @@ export async function createSessionManager(
 		);
 	}
 	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
-	// an explicit startup goal starts fresh.
+	// an explicit startup goal starts fresh. A start that names no session and picks none claims without waiting.
 	if (parsed.goal === undefined && cfgAutoResume.get(activeSettings)) {
-		const manager = await continueRecent();
+		const manager = await continueRecent(false);
 		if (manager.getEntries().length > 0) parsed.continue = true;
 		return manager;
 	}
 	return undefined;
+}
+
+/**
+ * {@link forkIfMovedAway}, except under `OMP_SESSION_EXCLUSIVE=1`: a
+ * `departed` entry (`omp session moved`, or one another process appended)
+ * never moves the launcher's recorded id. The start logs the entry, naming
+ * it, and opens the session itself, which it writes its next turn to.
+ */
+async function forkIfMovedAwayUnlessExclusive(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
+	if (!isSessionExclusive()) return forkIfMovedAway(manager, sessionDir);
+	const marker = lastSessionTransfer(manager.getEntries());
+	if (marker?.kind !== "departed") return manager;
+	logger.warn("Session holds a departed entry; OMP_SESSION_EXCLUSIVE=1 opens it anyway", {
+		sessionId: manager.getSessionId(),
+		sessionFile: manager.getSessionFile(),
+		departedTo: marker.to,
+	});
+	process.stderr.write(
+		`Session ${manager.getSessionId()} holds a departed entry (moved to ${marker.to}); OMP_SESSION_EXCLUSIVE=1 opens it here anyway.\n`,
+	);
+	return manager;
+}
+
+/**
+ * Claim the session `manager` opened before anything else sees it, on a
+ * storage that can tell at once (SQL storage; see
+ * `SessionManager.claimOpenedSession`). An explicit resume (`--resume`, the
+ * session `--continue` picks, the picker's pick) first waits up to
+ * {@link SESSION_OPEN_CLAIM_WAIT_MS} for another holder's lease to go or
+ * expire, telling the person on stderr, so a resume after its holder was
+ * killed keeps the id; the automatic resume (`wait: false`) does not. One
+ * still held then moves to a minted id, or, under `OMP_SESSION_EXCLUSIVE=1`,
+ * ends the process non-zero naming the holder.
+ */
+async function claimOpenedSession(manager: SessionManager, options: { wait?: boolean } = {}): Promise<SessionManager> {
+	if (options.wait === false) {
+		await manager.claimOpenedSession();
+		return manager;
+	}
+	await manager.claimOpenedSession({
+		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
+		onWait: holder => {
+			process.stderr.write(
+				`Session ${manager.getSessionId()} is held by another omp process (host ${holder.host}, pid ${holder.pid}); ` +
+					`waiting up to ${SESSION_OPEN_CLAIM_WAIT_MS / 1000} s for its lease to expire…\n`,
+			);
+		},
+	});
+	return manager;
 }
 
 /**
@@ -2167,11 +2231,13 @@ export async function runRootCommand(
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
 			const manager = await exitOnSessionResolutionError(async () =>
-				forkIfMovedAway(
-					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
-						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
-					parsedArgs.sessionDir,
+				claimOpenedSession(
+					await forkIfMovedAwayUnlessExclusive(
+						(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
+							? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
+							: await SessionManager.open(chosen.path),
+						parsedArgs.sessionDir,
+					),
 				),
 			);
 			sessionManager = manager;

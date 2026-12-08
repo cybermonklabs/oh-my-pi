@@ -7,6 +7,11 @@
 - `SqlSessionStorage` with `createTable: false` refuses to start until the session table has a `byte_len` column and a `<table>_parts` table exists; docs/session.md gives the DDL, backfill, and rollback for each dialect. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))
 - `SqlSessionStorage` refuses table names longer than 57 characters, leaving room for the `<table>_parts` table. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))
 - An older Oh My Pi can no longer read a SQL session table this version has written until you run the rollback in docs/session.md. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))
+- `SqlSessionStorage` with `createTable: false` and `claims: true` on PostgreSQL or MySQL refuses to start until the lease table (`omp_session_leases`, or the `leaseTable` option) exists; docs/session.md gives its DDL.
+- `SqlSessionStorage` on PostgreSQL refuses to start when one of its tables has a column it does not declare, a column of another type, a default, a trigger, a rule, row-level security, a constraint other than a key or not-null one, an expression or partial index, or an inheriting table, or when the lease table has no index on `holder` or something else holds the name `<leaseTable>_holder`, whatever `createTable` is; docs/session.md lists what it checks.
+- `SqlSessionStorage` on PostgreSQL names its tables `public.<table>`, whatever the login's `search_path` is: a login whose `search_path` puts another schema first, where an older Oh My Pi made and used the tables, now opens on (and makes, with `createTable`) the tables in `public` instead. Move the tables to `public`, or give the login a `search_path` that starts with `public`, before upgrading.
+- `SqlSessionStorage` with `claims: true` (the CLI's store) refuses to start on MySQL before 8.0 or MariaDB before 10.3, naming the server's version: an older server cannot bound a lock wait without session state. A store without claims opens there as before. It also refuses, naming the version and the lock form, a server that rejects the lock syntax of the family its version names.
+- `SqlSessionStorage` on PostgreSQL that claims sessions or makes its tables (the CLI's store does both) refuses to start on a server in recovery (a hot standby or a read replica), naming that, instead of opening there and failing at its first write.
 
 ### Added
 
@@ -18,6 +23,9 @@
 - Transition tables now draw Sankey charts showing where counts or amounts flow between states.
 - Added `relocateForeignReasoning` (Model → Thinking, off by default) to keep code blocks and technical notes from other models' reasoning in their tool results after switching to Claude, instead of dropping that reasoning.
 - Added `task.pendingJobs` to choose what happens when a subagent finishes with background jobs still running: `handoff` (default) returns its result at once and passes its running bash jobs to the parent, naming them in the result; `block` keeps reminding the subagent to wait for or cancel its jobs before it may end a turn.
+- Under `session.storage: sql`, a second live omp process that opens a session another one holds now moves to a new session id instead of writing the same journal. PostgreSQL, MySQL and MariaDB claim a session with a heartbeated row in `omp_session_leases` that every write checks in its own transaction; a SQLite file with an OS lock. An explicit resume (`--resume`, `--continue`, a picker pick, a session switch) of a held session waits up to 35 s for the holder's lease to expire, so a resume after its holder was killed keeps the id, and that wait holds behind a holder stalled inside a write; the automatic resume claims at open without waiting. One case on MySQL 8 only waits longer: a claim that inserts a new lease row while another store's write to a session it has not claimed is stalled inside its transaction (the write's gap lock also covers other sessions' new rows) waits for that write, at most the resume's 35 s plus the server's `innodb_lock_wait_timeout` (50 s by default), and then counts the session as held. MySQL bounds no `INSERT`'s lock wait without session state; it is safe, because the claim lands only after that write, so no two writers share a session. A heartbeat more than one expiry in the future counts as expired, and a released row whose delete the database gave up on expires instead of being refreshed. Subagent transcripts share their session's lease and follow it to the sibling it moves to. It works through a transaction-mode connection pooler such as PgBouncer: every transaction locks `search_path` itself, the lone heartbeat names only `pg_catalog` objects, and no connection-level setting is sent. `SqlSessionStorage` takes the new `claims`, `leaseTable` and `lease` options.
+- `OMP_SESSION_EXCLUSIVE=1` keeps a launcher's recorded session id: a session still held after the wait, a lease taken over or gone, or a file another writer changed or replaced ends the process non-zero, naming the reason, instead of moving to a new id; a `departed` entry is logged and the session opens as it is.
+- `OMP_SESSION_SQL_CREATE_TABLE=0` opens SQL session storage without creating its tables, for a login that may not create objects. On PostgreSQL a login without `CREATE` on the schema can also open the store on tables that exist without it: start-up looks for the tables first and makes none that exists.
 
 ### Changed
 
@@ -26,6 +34,9 @@
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
 - Viewing a subagent that hands its result over, is parked or is killed now returns you to its parent agent (the main session when the parent is not live) instead of leaving you on the finished agent or always sending you to the main session.
 - Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
+
+- A session that moves to a new id because another writer holds its file is now a fork: its header names the old id as `parentSession` and no `continuationOf`, and an exact `--resume <id>` opens that id without following a continuation.
+- `SqlSessionStorage` start-up on PostgreSQL takes the database-wide start-up lock only when a table is missing, and then once, making every missing table (and the lease table's index) in one round trip; on tables that exist it sends no `CREATE` at all. Many stores starting at once on a busy database no longer queue on that lock.
 
 ### Fixed
 
@@ -69,6 +80,12 @@
 - Fixed print, RPC, ACP and SDK sessions without a UI sending background-job widget and caption model requests on `wait` or `proc://` reads (an explicit `async.widgets: true` still asks for them), and print and SDK sessions naming an untitled session after a todo replan although nothing displays the title ([#22063](https://github.com/can1357/oh-my-pi/pull/22063) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `asyncio.run(...)` failing inside Python eval cells with "cannot be called from a running event loop" ([#21967](https://github.com/can1357/oh-my-pi/pull/21967) by [@abilliontokens](https://github.com/abilliontokens))
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
+- Under `session.storage: sql`, a session whose file an older omp (or any writer that claims nothing) appended to or replaced no longer erases that writer's entries or writes itself over the other session when its next append or queued save lands: it keeps the other writer's entries and saves again, or moves to a new session id (`replaced`, or `contested` after repeated conflicts). A rewrite computed from a stale view (`rewriteEntries()`) still rejects with `SessionWriteConflictError`.
+- Under `session.storage: sql`, a subagent transcript whose session another omp process holds forks to a session of its own beside it instead of keeping its entries only in memory.
+
+### Security
+
+- `SqlSessionStorage` on PostgreSQL runs every transaction with `search_path` locked to `pg_catalog, pg_temp` and names its tables with their schema, so a function or operator another login planted in `public` (an exact match where `pg_catalog` matches only through a cast) no longer runs inside the store's statements.
 
 ## [19.4.8] - 2026-12-07
 
