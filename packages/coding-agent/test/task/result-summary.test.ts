@@ -123,8 +123,14 @@ describe("formatTaskResultSummary", () => {
 		// before the force-stop settles as an ordinary "completed" result
 		// (aborted: false). Without this, the parent has no signal that budget
 		// was crossed at all (dispatch://INFRA-28).
-		const result = { ...settledResult("final report"), budgetCrossed: true, softRequestBudget: 90 };
-		const summary = formatTaskResultSummary(result, { totalDurationMs: 5 });
+		// `taskResult` counts one request; this run made two before it yielded.
+		const result = {
+			...settledResult("final report"),
+			requests: 2,
+			budgetCrossed: true,
+			softRequestBudget: 90,
+		};
+		const summary = formatTaskResultSummary(result, timing);
 
 		expect(summary).not.toContain("<abort-reason>");
 		expect(summary).toContain('<budget-notice requests="2" budget="90">');
