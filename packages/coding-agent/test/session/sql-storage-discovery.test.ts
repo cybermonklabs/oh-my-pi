@@ -3,7 +3,7 @@ import { SQL } from "bun";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { parseMentionQuery } from "@oh-my-pi/pi-coding-agent/autocomplete/mentions";
+import { parseMentionQuery } from "@oh-my-pi/pi-coding-agent/autocomplete/mentions/parse";
 import { HistoryMentions } from "@oh-my-pi/pi-coding-agent/autocomplete/mentions/sources/sessions";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SessionProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/session-protocol";
