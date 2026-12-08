@@ -28,6 +28,7 @@ import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
 	driverImages,
+	EXIT_FLUSH_MAX_ROWS,
 	type HistoryFlushOptions,
 	type ReplayOptions,
 	type SelectionMotion,
@@ -40,7 +41,7 @@ import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
 import { CURSOR_HIDE } from "./driver/output/ansi";
 import { logger } from "@oh-my-pi/pi-utils";
-import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
+import { markExpectedCleanupError, Reason } from "@oh-my-pi/pi-utils/postmortem";
 import { type Accessor, type Reactive, signal } from "./reactive";
 
 export { EXIT_FLUSH_MAX_ROWS, type HistoryFlushOptions } from "./term/backend";
@@ -103,7 +104,7 @@ export interface HostOptions extends Pick<
 	 * terminal-only painters lazily so native Tern sessions never load them.
 	 */
 	readonly beforeTerminalRenderer?: () => void;
-	/** Read at a graceful exiting stop; absent, the complete transcript is flushed. */
+	/** Read at an exiting stop or non-signal restoration; absent, the eligible transcript is flushed in full. */
 	readonly exitFlush?: () => HistoryFlushOptions;
 }
 
@@ -176,7 +177,7 @@ export interface Host {
 	/**
 	 * Hand the terminal to `run` (an external editor, a job-control stop): rendering and input pause
 	 * and the terminal is restored; once `run` settles the driver starts again and the display is
-	 * redrawn whole.
+	 * redrawn whole. Inline handoffs flush the settled prefix in full; fullscreen handoffs flush nothing.
 	 */
 	suspend<R>(run: () => Promise<R>): Promise<R>;
 	/**
@@ -318,7 +319,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
-	let haltRenderer: (() => void) | undefined;
+	let haltRenderer: ((reason?: Reason) => void) | undefined;
 	let cancelConfirmation: (() => void) | undefined;
 	const driver = createTerminalDriver(
 		{
@@ -327,12 +328,12 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...options.driver,
 			...(native ? { hello: encodeHelloQuery(options.version ? { ver: options.version } : {}) } : {}),
 		},
-		() => {
+		reason => {
 			if (stopped) return;
 			stopped = true;
 			watchdog.stop();
 			cancelConfirmation?.();
-			haltRenderer?.();
+			haltRenderer?.(reason);
 		},
 	);
 	// Both read the reply to the driver's `hello` probe, so they exist before it starts.
@@ -489,10 +490,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			environment: backend.environment,
 			stop: host.stop,
 		});
-		haltRenderer = () => {
+		const halt = (reason?: Reason): void => {
 			debug?.stop();
-			backend.stop();
+			try {
+				backend.flush(
+					reason === Reason.SIGHUP || reason === Reason.SIGTERM || reason === Reason.SIGINT
+						? { maxRows: EXIT_FLUSH_MAX_ROWS }
+						: options.exitFlush?.(),
+				);
+			} finally {
+				backend.stop();
+			}
 		};
+		haltRenderer = halt;
 		backend.start();
 		return {
 			native: false,
@@ -516,7 +526,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => backend.copySelection(),
 			extendSelection: motion => backend.extendSelection(motion),
 			async suspend(run) {
-				backend.renderNow();
+				if (backend.fullscreen) backend.renderNow();
+				else backend.flush();
 				backend.stop();
 				await driver.stop();
 				try {
@@ -531,14 +542,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					backend.start();
 				}
 			},
-			stop() {
-				// A suspend never reaches this exiting-stop policy.
-				try {
-					backend.flush(options.exitFlush?.());
-				} finally {
-					backend.stop();
-				}
-			},
+			stop: halt,
 		};
 	};
 

@@ -96,6 +96,8 @@ export interface FramePlan {
 	readonly cursor: { readonly row: number; readonly col: number } | null;
 	/** A fullscreen layer drawn on the alternate screen instead of the inline viewport. */
 	readonly fullscreen?: readonly string[];
+	/** A stop-time flush: cancel a queued destructive clear and preserve already-written history. */
+	readonly flush?: true;
 }
 
 /** The inline-image side of a driver, as the frame loop needs it. */

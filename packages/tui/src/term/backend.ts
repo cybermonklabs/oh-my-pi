@@ -15,14 +15,15 @@
  * the shutdown flush. Replays (a lost display,
  * a block inserted above history, a streaming head whose history rows no
  * longer match) rewrite the ledger under a fresh id; {@link TermBackend.flush}
- * writes everything into history at shutdown. The protocol, its invariants and
- * how they map here: docs/tui-core-renderer.md.
+ * writes the eligible settled prefix into history at shutdown. The protocol,
+ * its invariants and how they map here: docs/tui-core-renderer.md.
  *
  * Input becomes the same events a Tern terminal sends: keys first offer
  * themselves to `onKey` handlers from the focused node up, then to the
  * focused kind's widget (an editor turns them into `edit` events); clicks
  * resolve through the last frame's hit regions.
  */
+import { logger } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import type {
 	FramePlan,
@@ -661,21 +662,21 @@ export class TermBackend {
 		this.#disposeWatch = undefined;
 	}
 
+	/** Whether a fullscreen session or layer holds the terminal during a resuming handoff. */
+	get fullscreen(): boolean {
+		return this.#options.screen?.() === "fullscreen" || this.#surface.layer().some(isFullscreen);
+	}
+
 	/**
-	 * Write the live transcript as it is now, including unsettled blocks, before
-	 * stopping. A cap keeps only its newest whole blocks; acknowledgement still
-	 * retires every block. An owed display replay is bounded by the same cap.
+	 * Write the settled prefix before the first active block. A cap keeps its
+	 * newest whole blocks; acknowledgement also retires the omitted older ones.
+	 * Cancel a pending replay so terminal-owned history remains untouched.
 	 */
 	flush(options: HistoryFlushOptions = {}): void {
 		if (!this.#running) return;
 		if (this.#options.screen?.() === "fullscreen" && this.#options.exitTranscript?.() === false) return;
 		this.#pending = undefined;
-		if (options.maxRows !== undefined && this.#replay) {
-			// The writer still owes the clear paired with this replay. Bound the
-			// replacement itself instead of painting the old ledger first.
-			this.#committed.clear();
-			this.#emitted.clear();
-		}
+		this.#replay = false;
 		this.#flushing = options;
 		try {
 			this.renderNow();
@@ -1223,7 +1224,7 @@ export class TermBackend {
 		const ledgerBlocks: Block[] = [];
 		let ledgerMarks: Map<object, HistoryRowMark> | undefined;
 		let remark = false;
-		if (this.#replay && !this.#pending) {
+		if (!flush && this.#replay && !this.#pending) {
 			this.#emitted.clear();
 			this.#committed = new Set(main.slice(0, start));
 			ledger = [];
@@ -1318,8 +1319,9 @@ export class TermBackend {
 		// `boundary`: the last live block whose rows and those of every block after it overflow the
 		// viewport (-1 when the whole live tail fits). Rows from `i` to the end exceed the capacity
 		// exactly when `i <= boundary`: retirement asks nothing else of the blocks above it.
-		// The shutdown flush retires every live block, settled or not (frozen as it is now).
-		let boundary = flush ? count - 1 : -1;
+		const unsettled = flush ? this.#unsettled() : undefined;
+		const eligible = unsettled ? (unsettled[lowerBound(unsettled, first)] ?? main.length) - first : count;
+		let boundary = flush ? eligible - 1 : -1;
 		for (let i = count - 1, rows = 0; !flush && i >= 0; i--) {
 			rows += shownRows(i);
 			if (rows > capacity) {
@@ -1347,10 +1349,10 @@ export class TermBackend {
 			let marked = ledgerMarks;
 			const maxRows = this.#flushing?.maxRows;
 			if (maxRows !== undefined) {
-				let from = count;
+				let from = eligible;
 				let keptRows = 0;
 				let below: UiNode | undefined;
-				for (let i = count - 1; i >= 0; i--) {
+				for (let i = eligible - 1; i >= 0; i--) {
 					const ownRows = Math.max(0, blockAt(i).rows.length - skipAt(i));
 					if (ownRows === 0) continue;
 					const node = main[first + i]!;
@@ -1362,6 +1364,9 @@ export class TermBackend {
 					keptRows += ownRows + gap;
 					below = node;
 					from = i;
+				}
+				if (from > 0) {
+					logger.debug("Capped history flush skipped older blocks", { skippedBlocks: from });
 				}
 				// Skipped blocks join the commit frontier without painting them.
 				for (; live < from; live++) {
@@ -1419,14 +1424,14 @@ export class TermBackend {
 			if (flush && this.#driver.images?.order) {
 				// Measurements run backwards; the budget must prefer display order.
 				this.#driver.images.order(() => {
-					while (live < count) {
+					while (live < eligible) {
 						releasePaintTree(main[first + live]!);
 						blocks[live] = undefined;
 						retireWhole();
 					}
 				});
 			} else {
-				while (live < count && (flush || (live < boundary && final(live)))) retireWhole();
+				while (live < count && (flush ? live < eligible : live < boundary && final(live))) retireWhole();
 			}
 			leads[live] = undefined;
 			// The block the room ends in gives up only the rows that would scroll away: all of a settled
@@ -1621,7 +1626,7 @@ export class TermBackend {
 		if (layer.length > 0) for (; free > 0; free--) viewport.push("");
 		for (const node of layer) place(viewport, node);
 		this.#hits = hits;
-		return { ...(history ? { history } : {}), viewport, cursor };
+		return { ...(history ? { history } : {}), ...(flush ? { flush: true as const } : {}), viewport, cursor };
 	}
 
 	/** Copy selected fullscreen transcript text. False leaves the key available to the focused widget. */

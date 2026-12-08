@@ -85,7 +85,7 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	 * {@link TerminalDriver.stop}: leave the alternate screen, show the cursor,
 	 * restore input modes and raw mode. The sink is not flushed.
 	 */
-	restoreNow(): void;
+	restoreNow(reason?: postmortem.Reason): void;
 }
 
 const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
@@ -116,7 +116,7 @@ function envFlag(value: string | undefined): boolean | undefined {
 /** Compose the process terminal driver. `stopRenderer` releases a host that cannot stop itself on a fatal exit. */
 export function createTerminalDriver(
 	options: TerminalDriverOptions = {},
-	stopRenderer?: () => void,
+	stopRenderer?: (reason?: postmortem.Reason) => void,
 ): ProcessTerminalDriver {
 	const env = options.env ?? Bun.env;
 	// The process's own terminal (not an injected one): foreign output is kept off its viewport while we run,
@@ -200,7 +200,7 @@ export function createTerminalDriver(
 			error: error === undefined ? undefined : String(error),
 		});
 		try {
-			driver.restoreNow();
+			driver.restoreNow(postmortem.Reason.SIGHUP);
 		} catch {
 			// The terminal is gone; nothing to restore.
 		}
@@ -437,9 +437,9 @@ export function createTerminalDriver(
 		stopping = handBack(emergency);
 		return stopping;
 	};
-	const restoreOwner = async (): Promise<void> => {
+	const restoreOwner = async (reason: postmortem.Reason): Promise<void> => {
 		try {
-			stopRenderer?.();
+			stopRenderer?.(reason);
 		} finally {
 			await stop(true);
 		}
@@ -509,25 +509,25 @@ export function createTerminalDriver(
 			}
 		},
 		stop: () => stop(false),
-		restoreNow() {
+		restoreNow(reason) {
 			if (!running && !handingBack) return;
 			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
 			// again: it goes out. A running session drops its stale frames and tears down afresh.
 			restoredNow = true;
+			const nativeClose = pendingNativeClose;
 			try {
-				stopRenderer?.();
+				// Drop stale queued frames before the renderer writes its exit flush.
+				if (!handingBack && stream?.syncWrites?.("drop") === "dropped") {
+					pendingNativeClose = "";
+					if (nativeClose) sink.write(nativeClose);
+					writer.reemitRestore("leave-alt");
+				}
+				stopRenderer?.(reason);
 			} finally {
 				running = false;
 				try {
-					const nativeClose = pendingNativeClose;
-					if (handingBack) {
-						if (stream?.syncWrites?.("flush") === "in-flight") {
-							reemitPostStopRestore(true, nativeClose);
-						}
-					} else if (stream?.syncWrites?.("drop") === "dropped") {
-						pendingNativeClose = "";
-						if (nativeClose) sink.write(nativeClose);
-						writer.reemitRestore("leave-alt");
+					if (handingBack && stream?.syncWrites?.("flush") === "in-flight") {
+						reemitPostStopRestore(true, nativeClose);
 					}
 					stopWriter(true);
 				} finally {
@@ -577,7 +577,7 @@ export function createTerminalDriver(
 			writer.setResizeScrollback(mode);
 		},
 		resetDisplay() {
-			images.reset();
+			// The writer frees main-screen images with the actual clear, not a reset an exit may cancel.
 			writer.resetDisplay();
 		},
 		setProgress: active => terminal.setProgress(active),

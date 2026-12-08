@@ -17,7 +17,7 @@ import type { TerminalIdentity, TerminalStdinListenerMap } from "./io";
 import { sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
-let restore: (() => Promise<void>) | undefined;
+let restore: ((reason: postmortem.Reason) => Promise<void>) | undefined;
 let restoreRegistered = false;
 let detected: DetectedTerminal | undefined;
 let stdoutErrorsHandled = false;
@@ -26,7 +26,7 @@ let activeStdinListeners: TerminalStdinListenerMap | null = null;
 /** Record `driver` as the terminal's owner (its `start`). */
 export function claimTerminal(
 	driver: ProcessTerminalDriver,
-	restoreOwner: () => Promise<void>,
+	restoreOwner: (reason: postmortem.Reason) => Promise<void>,
 	stdinListeners?: TerminalStdinListenerMap,
 ): void {
 	active = driver;
@@ -37,7 +37,7 @@ export function claimTerminal(
 	// Only the actual exit event cannot await replies. Signals and fatal errors
 	// still have an event loop: hand the terminal back before printing the report.
 	postmortem.register("terminal-restore", reason =>
-		reason === postmortem.Reason.EXIT ? emergencyTerminalRestore() : restore?.(),
+		reason === postmortem.Reason.EXIT ? emergencyTerminalRestore(reason) : restore?.(reason),
 	);
 }
 
@@ -115,9 +115,9 @@ export function notifyTerminal(message: string | TerminalNotification): void {
  * the running driver restores screen, cursor, input modes and raw mode.
  * Registered with postmortem once a driver has started.
  */
-export function emergencyTerminalRestore(): void {
+export function emergencyTerminalRestore(reason?: postmortem.Reason): void {
 	try {
-		active?.restoreNow();
+		active?.restoreNow(reason);
 	} catch {
 		// The terminal may already be gone.
 	} finally {

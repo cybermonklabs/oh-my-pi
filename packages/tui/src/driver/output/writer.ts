@@ -546,8 +546,8 @@ export class FrameWriter {
 		this.#anchoring = false;
 		this.#resize?.cancel?.();
 		this.#resize = undefined;
-		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
-		const deferred = emergency && this.#alt ? undefined : this.#deferred;
+		// A fresh exit flush is safe to write; stale fullscreen-era frames are not.
+		const deferred = emergency && this.#alt && !this.#deferred?.flush ? undefined : this.#deferred;
 		this.#deferred = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
@@ -687,7 +687,10 @@ export class FrameWriter {
 		let body = "";
 		const offered = frame.history;
 		const history = offered && offered.id > this.#written ? offered : undefined;
-		if (history?.kind === "replay") {
+		if (frame.flush) {
+			this.#pendingClear = false;
+			this.#replayAppends = false;
+		} else if (history?.kind === "replay") {
 			if (this.#replayAppends) this.#replayAppends = false;
 			else this.#pendingClear = true;
 		}

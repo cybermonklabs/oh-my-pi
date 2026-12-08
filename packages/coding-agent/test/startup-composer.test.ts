@@ -22,8 +22,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
+import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
+import { Reason } from "@oh-my-pi/pi-utils/postmortem";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
@@ -461,9 +463,27 @@ describe("startup prepaint frame", () => {
 		await initialTurn;
 	});
 
-	it.each(["unsaved", "saved", "unconfirmed", "disk failure", "teardown failed"] as const)(
-		"caps a %s session's exit only while its confirmed file is still being written",
-		async state => {
+	it.each(
+		(["unsaved", "saved", "unconfirmed", "disk failure", "teardown failed"] as const).flatMap(state => {
+			const routes =
+				state === "unsaved" || state === "saved"
+					? ([
+							"stop",
+							"ctrl+d",
+							"disconnect",
+							Reason.UNCAUGHT_EXCEPTION,
+							Reason.EXIT,
+							Reason.MANUAL,
+							Reason.SIGHUP,
+							Reason.SIGTERM,
+							Reason.SIGINT,
+						] as const)
+					: (["stop", Reason.UNCAUGHT_EXCEPTION, Reason.MANUAL] as const);
+			return routes.map(route => ({ state, route }));
+		}),
+	)(
+		"flushes a $state session through $route using the session policy except on signals and disconnect",
+		async ({ state, route }) => {
 			const lease = await prepaint({ columns: 40, rows: 10 });
 			const { mode, session, sessionManager } = await adopt(lease, { inMemory: state === "unsaved" });
 			if (state !== "unsaved") await sessionManager.ensureOnDisk();
@@ -508,9 +528,20 @@ describe("startup prepaint frame", () => {
 			batch(() => {
 				for (let i = 0; i < blocks; i++) mode.present(() => jsx("rows", { lines: [`row-${i}`] }));
 			});
-			mode.stop();
+			if (route === "stop") mode.stop();
+			else if (route === "ctrl+d") {
+				term.press("ctrl+d");
+				await term.waitFor(() => exit.mock.calls.length > 0);
+				expect(exit).toHaveBeenCalledWith(0);
+			} else if (route === "disconnect") {
+				// The fixture supplies the memory stdin behind the driver's stream interface.
+				const stdin = term.memory.options.stdin as MemoryStdin;
+				stdin.emit("end");
+			} else emergencyTerminalRestore(route);
 			await mode.shell.stop();
-			const kept = state === "saved" ? EXIT_FLUSH_MAX_ROWS / 2 : blocks;
+			const forcedCap =
+				route === "disconnect" || route === Reason.SIGHUP || route === Reason.SIGTERM || route === Reason.SIGINT;
+			const kept = state === "saved" || forcedCap ? EXIT_FLUSH_MAX_ROWS / 2 : blocks;
 			expect(rows).toEqual(Array.from({ length: kept }, (_, i) => `row-${blocks - kept + i}`));
 		},
 	);
