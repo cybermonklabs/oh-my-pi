@@ -212,7 +212,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		await seedApiKeys(["stored-key"]);
 		const [row] = store.listAuthCredentials(PROVIDER);
 		const resolved = await auth.keys.resolver(PROVIDER)({ lastChance: false, error: undefined });
-		expect(resolved).toEqual({ apiKey: "stored-key", credentialId: row?.id });
+		expect(resolved).toEqual({ apiKey: "stored-key", credentialId: row?.id, credentialType: "api_key" });
 	});
 
 	test("resolver rotates the credential matching previousKey instead of a stale sticky", async () => {

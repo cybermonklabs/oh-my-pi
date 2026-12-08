@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added **Anthropic Console** to `/login`: sign in with a Claude Console account to use Claude models billed to your Console organization, without creating an API key. Console logins sit alongside Claude Pro/Max logins for the same organization.
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 
 ### Changed
@@ -12,6 +13,7 @@
 
 ### Fixed
 
+- OAuth aliases retain their original login identity after credential reloads, including non-refreshing Z.AI Coding Plan sign-ins.
 - Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
 - Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors

@@ -64,6 +64,7 @@ import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } fro
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
 	type AgentTelemetry,
+	classifyTelemetryAuthKind,
 	failChatSpan,
 	finishChatSpan,
 	finishExecuteToolSpan,
@@ -77,6 +78,7 @@ import {
 	startChatSpan,
 	startExecuteToolSpan,
 	startInvokeAgentSpan,
+	trackTelemetryAuthKind,
 } from "./telemetry";
 import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { validateAgentToolArguments } from "./tool-arguments";
@@ -2305,7 +2307,10 @@ async function streamAssistantResponse(
 			systemPrompt: llmContext.systemPrompt,
 			messages: llmContext.messages,
 		},
+		authKind: telemetry ? classifyTelemetryAuthKind(resolvedCredential ?? resolvedApiKey) : undefined,
 	});
+	// The provider may rotate credentials mid-request; record the one it sent last.
+	const telemetryApiKey = trackTelemetryAuthKind(chatSpan, apiKey);
 
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
@@ -2384,7 +2389,7 @@ async function streamAssistantResponse(
 			onProviderStart?.();
 			let response = await streamFunction(model, llmContext, {
 				...config,
-				apiKey,
+				apiKey: telemetryApiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
 				reasoning: effectiveReasoning,

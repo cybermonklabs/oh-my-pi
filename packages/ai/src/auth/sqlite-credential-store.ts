@@ -269,9 +269,16 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
 			identifiers.find(identifier => identifier.startsWith("account:")) ??
 			identifiers.find(identifier => identifier.startsWith("project:"));
 		const orgIdentifier = identifiers.find(identifier => identifier.startsWith("org:"));
-		if (base) return orgIdentifier ? `${base}|${orgIdentifier}` : base;
+		// A workspace-scoped grant (an Anthropic Console login) is a separate
+		// credential from a subscription grant for the same org, so the
+		// workspace further qualifies the org.
+		const workspaceIdentifier = orgIdentifier
+			? identifiers.find(identifier => identifier.startsWith("workspace:"))
+			: undefined;
+		const scope = workspaceIdentifier ? `${orgIdentifier}|${workspaceIdentifier}` : orgIdentifier;
+		if (base) return scope ? `${base}|${scope}` : base;
 		// No base identity at all: the org alone still distinguishes the row.
-		return orgIdentifier ?? null;
+		return scope ?? null;
 	}
 	const accountIdentifier = identifiers.find(identifier => identifier.startsWith("account:"));
 	if (accountIdentifier) return accountIdentifier;
@@ -294,7 +301,7 @@ export function resolveCredentialIdentityKey(provider: string, credential: AuthC
 	const orgScoped = authPolicyFor(provider)?.orgScopedIdentity === true;
 	if (orgScoped) {
 		const email = normalizeStoredEmail(credential.email);
-		if (email) {
+		if (email && !normalizeStoredAccountId(credential.workspaceId)) {
 			const org = normalizeStoredAccountId(credential.orgId);
 			return org ? `email:${email}|org:${org}` : `email:${email}`;
 		}
@@ -405,6 +412,7 @@ export function matchesReplacementCredential(
 export function isSameOAuthAccount(a: OAuthCredential, b: OAuthCredential): boolean {
 	const orgId = normalizeStoredAccountId(a.orgId);
 	if (orgId !== normalizeStoredAccountId(b.orgId)) return false;
+	if (normalizeStoredAccountId(a.workspaceId) !== normalizeStoredAccountId(b.workspaceId)) return false;
 	const emailA = normalizeStoredEmail(a.email);
 	const emailB = normalizeStoredEmail(b.email);
 	if (emailA !== null && emailB !== null) return emailA === emailB;
@@ -422,6 +430,8 @@ function extractOAuthCredentialIdentifiers(credential: OAuthCredential): string[
 	if (projectId) identifiers.add(`project:${projectId}`);
 	const orgId = normalizeStoredAccountId(credential.orgId);
 	if (orgId) identifiers.add(`org:${orgId}`);
+	const workspaceId = normalizeStoredAccountId(credential.workspaceId);
+	if (workspaceId) identifiers.add(`workspace:${workspaceId}`);
 	const accessIdentifiers = extractOAuthTokenIdentifiers(credential.access) ?? [];
 	for (const identifier of accessIdentifiers) {
 		identifiers.add(identifier);

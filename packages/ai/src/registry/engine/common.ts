@@ -190,6 +190,7 @@ export function mapCredentials(
 		"accountId",
 		"orgId",
 		"orgName",
+		"workspaceId",
 		"projectId",
 		"apiEndpoint",
 		"enterpriseUrl",
