@@ -17,8 +17,7 @@ cargo_build_script(
     deps = all_crate_deps(build = True),
 )
 
-rust_library(
-    name = "shell",
+_SHELL_LIBRARY = dict(
     lint_config = "//bazel/lints:workspace_lints",
     srcs = glob(
         ["src/**/*.rs"],
@@ -49,6 +48,21 @@ rust_library(
         "//crates/vcs",
         "//crates/vfs",
     ],
+)
+
+rust_library(
+    name = "shell",
+    **_SHELL_LIBRARY
+)
+
+# Downstream process API tests must inject failures into the same omp_shell
+# instance that performs the scan. Never use this variant in a product build.
+rust_library(
+    name = "shell_test_support",
+    testonly = True,
+    visibility = ["//crates/natives:__pkg__"],
+    crate_features = ["test-support"],
+    **_SHELL_LIBRARY
 )
 
 # obash: the engine as a standalone shell, for differential tests and
