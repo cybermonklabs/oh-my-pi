@@ -32,8 +32,8 @@ const CHROMIUM_AVAILABLE = await chromiumAvailable();
 // viewport smoke test only with OMP_TEST_VISIBLE_BROWSER=1.
 const VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" && (await visibleBrowserAvailable());
 
-// One headless Chromium for the file, held for its whole run: every test opens and closes its own tabs, and none
-// changes the browser in a way another test reads.
+// One shared headless Chromium; deliberate renderer-crash cases start on a fresh browser.
+// Every test opens and closes its own tabs.
 let sharedHeadless: PuppeteerBrowserHandle | undefined;
 /** How the shared Chromium ended and what it printed last, for the error of a test that loses it. */
 let describeSharedChromium = (): string => "";
@@ -435,6 +435,12 @@ describe("visible OMP-owned browser tabs", () => {
 });
 
 describe("browser tabs whose renderer crashed", () => {
+	// Relaunch fresh headless Chromium for each deliberate renderer-crash case while real timers are active.
+	// Freeze the supervisor clock afterward; keep that browser for the whole test and its recovery checks.
+	beforeEach(async () => {
+		if (!CHROMIUM_AVAILABLE) return;
+		await relaunchSharedHeadless();
+	});
 	driveSupervisorClock();
 	const session = {
 		cwd: process.cwd(),
