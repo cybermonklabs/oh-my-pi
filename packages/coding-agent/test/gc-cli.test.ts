@@ -97,13 +97,6 @@ const archiveDir = (project = "project") => path.join(root, "archive", "sessions
 const statsDbPath = () => path.join(root, "stats.db");
 const blobRef = (hash: string) => `blob:sha256:${hash}`;
 const userMsg = (content: unknown) => ({ type: "message", message: { role: "user", content } });
-const msgEntry = (id: string, parentId: string | null, message: Record<string, unknown>, timestamp = TS) => ({
-	type: "message",
-	id,
-	parentId,
-	timestamp,
-	message,
-});
 
 function hashFor(label: string): string {
 	return new Bun.SHA256().update(label).digest("hex");
@@ -163,16 +156,6 @@ async function writeConfig(dir: string, settings: Record<string, unknown>): Prom
 	await Bun.write(path.join(dir, "config.yml"), ["gc:", ...lines, ""].join("\n"));
 }
 
-async function execDb(dbPath: string, ...statements: string[]): Promise<void> {
-	await fs.mkdir(path.dirname(dbPath), { recursive: true });
-	const db = new Database(dbPath);
-	try {
-		for (const statement of statements) db.run(statement);
-	} finally {
-		db.close();
-	}
-}
-
 function queryDb(dbPath: string, sql: string): unknown[] {
 	const db = new Database(dbPath);
 	try {
@@ -181,15 +164,6 @@ function queryDb(dbPath: string, sql: string): unknown[] {
 		db.close();
 	}
 }
-
-/** Creates history.db prompt history with one row per session id. */
-function seedHistory(...sessionIds: string[]): Promise<void> {
-	const rows = sessionIds.map(id => `INSERT INTO history (prompt, session_id) VALUES ('prompt', '${id}')`);
-	return execDb(getHistoryDbPath(root), HISTORY_TABLE, ...rows);
-}
-
-const hasErrorStartingWith = (result: GcResult, prefix: string) =>
-	result.archive?.errors.some(error => error.startsWith(prefix));
 
 /** Runs `run` while another writer holds `id`'s session ownership lease. */
 async function withLease<T>(id: string, file: string, run: () => Promise<T>): Promise<T> {
@@ -314,10 +288,7 @@ describe("runGcCommand blob sweep", () => {
 		const externalDir = path.join(root, "external-sessions");
 		await fs.mkdir(externalDir, { recursive: true });
 		const transcript = path.join(externalDir, hashFor("compressed-transcript"));
-		await Bun.write(
-			transcript,
-			gzipSync(`${JSON.stringify({ type: "message", ref: blobRef(inner.hash) })}\n`),
-		);
+		await Bun.write(transcript, gzipSync(`${JSON.stringify({ type: "message", ref: blobRef(inner.hash) })}\n`));
 		const registryDir = getCustomSessionFilesDir(root);
 		await fs.mkdir(registryDir, { recursive: true });
 		await Bun.write(path.join(registryDir, "session-1"), transcript);
@@ -1577,7 +1548,7 @@ describe("runGcCommand cold-session archive", () => {
 	});
 
 	test("does not publish a partial restored journal when the rollback destination fails", async () => {
-		const { session, artifacts, archive } = await writeSessionWithArtifact("rollback-write");
+		const { session, archive } = await writeSessionWithArtifact("rollback-write");
 		const original = await Bun.file(session).bytes();
 		beforeRename((_source, destination) => {
 			if (destination === session) throw new Error("rollback publish failed");

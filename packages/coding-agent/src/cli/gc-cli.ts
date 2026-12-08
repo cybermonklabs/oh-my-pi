@@ -30,10 +30,7 @@ import type { Setting } from "../config/registry";
 import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
-import {
-	sessionArtifactsPath,
-	sqliteNumber,
-} from "../session/session-db-purge";
+import { sessionArtifactsPath, sqliteNumber } from "../session/session-db-purge";
 import {
 	findArchivedSessionFiles,
 	getArchivedSessionsDir,
