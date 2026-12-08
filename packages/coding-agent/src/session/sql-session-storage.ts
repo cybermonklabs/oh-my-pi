@@ -4358,7 +4358,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!sweepCandidates || !sweepLock || !sweepRowLock || !sweepDelete) return undefined;
 			const skipsLocked = mysqlSkipsLocked(this.#mysqlVersion);
 			let swept: string[] | undefined;
-			await this.#client.transaction(async transaction => {
+			await this.#transaction("leaseSweep", async transaction => {
 				swept = undefined;
 				const [marker] = (await run(transaction, lease.sweepMarker, values)) as SweepMarkerRow[];
 				if (marker && rowNumber(marker.due) !== 1) return;
@@ -4395,6 +4395,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			return deleted;
 		} catch (err) {
+			// MySQL exhausted its transaction retries: an abort does not mean another store swept.
+			if (this.#adapter === "mysql" && isRetryableConflict(err)) throw err;
 			// Another store's sweep holds the marker, inserted it first, or met it in a deadlock: that store sweeps.
 			if (isLockTimeoutError(err) || isPrimaryKeyViolation(err) || isRetryableConflict(err)) return undefined;
 			throw err;
