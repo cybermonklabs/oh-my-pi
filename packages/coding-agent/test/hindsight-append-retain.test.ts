@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { BUILTIN_TOOLS, HIDDEN_TOOLS, MemoryRecallTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
@@ -38,7 +39,6 @@ import {
 	reopen,
 	requestsWhileOn,
 	sessionFileOf,
-	settle,
 	startClock,
 	stopClock,
 	switchDuringNextFlush,
@@ -78,6 +78,18 @@ function headerIdOf(omp: Process): string {
 	const id = omp.sessionManager.getHeader()?.id;
 	if (!id) throw new Error("session has no header id");
 	return id;
+}
+
+/** Observes the real retry timer being armed for this remaining request without replacing its wait. */
+function observeRemainingRetry(signal: AbortSignal): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const wait = scheduler.wait.bind(scheduler);
+	vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
+		const pending = wait(delay, options);
+		if (options?.signal === signal) resolve();
+		return pending;
+	});
+	return promise;
 }
 
 /** Runs git in `cwd` and throws with stderr on non-zero exit. */
@@ -1117,23 +1129,26 @@ describe("Hindsight append retain", () => {
 			await omp.endTurn();
 			const pending = bank.next("pending-retry", { hold: true });
 			omp.userTurn("question three");
-			omp.emitEnd();
+			const autoRetain = omp.endTurn();
 			await arrival(pending, "the in-flight auto-retain of the first three turns");
 			const operationId = expectUuid(heldRequest(pending).operationId);
 			const documentId = heldRequest(pending).documentId;
+			pending.release();
+			await autoRetain;
+			await omp.sessionManager.flush();
 			omp.userTurn("question four");
 			omp.emitEnd();
 			if (disposeAt === "before the final request") omp.state.dispose();
 
 			vi.useFakeTimers();
 			const cancel = new AbortController();
+			const retryArmed = observeRemainingRetry(cancel.signal);
 			let settled = false;
 			const remaining = omp.state.retainRemainingTurns(cancel.signal).then(() => {
 				settled = true;
 			});
 			try {
-				pending.release();
-				await settle();
+				await retryArmed;
 				expect(omp.state.lastRetainedTurn).toBe(3);
 				expect(bank.requests).toHaveLength(1);
 				expect(
@@ -1188,18 +1203,19 @@ describe("Hindsight append retain", () => {
 
 		vi.useFakeTimers();
 		const cancel = new AbortController();
+		const retryArmed = observeRemainingRetry(cancel.signal);
 		const remaining = omp.state.retainRemainingTurns(cancel.signal);
 		try {
-			await settle();
+			await retryArmed;
 			expect(bank.operationReads.some(read => read.operationId === operationId && read.status === "pending")).toBe(
 				true,
 			);
 			cancel.abort();
 			await remaining;
+			expect(vi.getTimerCount()).toBe(0);
 			bank.runOperation(operationId);
 			vi.advanceTimersByTime(60_000);
 			vi.useRealTimers();
-			await settle();
 			expect(bank.requests).toHaveLength(1);
 			expect(omp.state.lastRetainedTurn).toBe(3);
 		} finally {
