@@ -1,9 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { findFreeCdpPort, relaySelectionDiagnostic } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import type { BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
 	buildHeadlessLaunchArgs,
@@ -11,7 +11,8 @@ import {
 	DEFAULT_VIEWPORT,
 	ensureChromiumExecutable,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import { acquireBrowser, type BrowserHandle, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import type { RelayBridge, RelaySocket } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { FOREIGN_FRAME_REFUSAL, type TabSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
@@ -30,12 +31,540 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import { getPuppeteerDir } from "@oh-my-pi/pi-utils";
+import { getPuppeteerDir, isRecord } from "@oh-my-pi/pi-utils";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
+import { CDPSessionEvent } from "puppeteer-core/internal/api/CDPSession.js";
+import type { CdpBrowser } from "puppeteer-core/internal/cdp/Browser.js";
+import type { CdpCDPSession } from "puppeteer-core/internal/cdp/CdpSession.js";
+import type { CdpTarget } from "puppeteer-core/internal/cdp/Target.js";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const ASSETS = path.resolve(import.meta.dir, "../../src/tools/browser/relay/extension-assets");
+
+// Reuses the earlier diagnostic's recorder and public socket/CDP observers, now for every fixture in this file.
+const history: string[] = [];
+let seq = 0;
+let flushed = 0;
+let stage = "shard.module";
+let fixtureSeq = 0;
+let caseSeq = 0;
+let objectSeq = 0;
+const objectIds = new WeakMap<object, number>();
+const observedBrowsers = new Map<CdpBrowser, Record<string, unknown>>();
+const observedHandles = new Set<BrowserHandle>();
+const diagnosticFixtures = new Map<
+	number,
+	{
+		bridge: RelayBridge;
+		browsers: Array<{ browserId: number; inExtension(expression: string): Promise<unknown> }>;
+		postFailureStarted: boolean;
+		postFailureCompleted: Set<number>;
+	}
+>();
+function objectId(value: object): number {
+	let id = objectIds.get(value);
+	if (id === undefined) {
+		id = ++objectSeq;
+		objectIds.set(value, id);
+	}
+	return id;
+}
+function record(event: string, data: Record<string, unknown> = {}): void {
+	try {
+		// Never serialize storage values, CDP evaluation payloads, or token-bearing socket URLs.
+		history.push(JSON.stringify({ seq: ++seq, now: performance.now(), caseSeq, stage, event, ...data }));
+	} catch {
+		try {
+			history.push(JSON.stringify({ seq: ++seq, event: "observer.error", observer: event }));
+		} catch {}
+	}
+}
+function observe(read: () => void): void {
+	try {
+		read();
+	} catch {
+		record("observer.error");
+	}
+}
+function mark(next: string): void {
+	stage = next;
+	record("stage");
+}
+function beginCase(name: string): void {
+	mark("case.body");
+	record("case.named", { name });
+}
+function dump(reason: string): void {
+	try {
+		if (flushed >= history.length) return;
+		const lines = history.slice(flushed);
+		process.stderr.write(`[default-tab diagnostic:${reason}]\n${lines.join("\n")}\n`);
+		flushed = history.length;
+	} catch {}
+}
+function targetInfo(value: unknown): Record<string, unknown> {
+	const info = isRecord(value) ? value : {};
+	return {
+		targetId: info.targetId,
+		type: info.type,
+		url: info.url,
+		title: info.title,
+		subtype: info.subtype,
+		attached: info.attached,
+		openerId: info.openerId,
+		browserContextId: info.browserContextId,
+	};
+}
+function targetMessage(message: Record<string, unknown>): Record<string, unknown> {
+	const params = isRecord(message.params) ? message.params : {};
+	const result = isRecord(message.result) ? message.result : {};
+	const error = isRecord(message.error) ? message.error : {};
+	return {
+		id: message.id,
+		method: message.method,
+		outerSessionId: message.sessionId,
+		paramsSessionId: params.sessionId,
+		targetId: params.targetId,
+		targetInfo: targetInfo(params.targetInfo),
+		url: params.url,
+		enabled: params.enabled,
+		waitingForDebugger: params.waitingForDebugger,
+		discover: params.discover,
+		autoAttach: params.autoAttach,
+		flatten: params.flatten,
+		waitForDebuggerOnStart: params.waitForDebuggerOnStart,
+		hasResult: message.result !== undefined,
+		result: {
+			sessionId: result.sessionId,
+			targetId: result.targetId,
+			success: result.success,
+			targetInfo: targetInfo(result.targetInfo),
+			targetInfos: Array.isArray(result.targetInfos) ? result.targetInfos.map(targetInfo) : undefined,
+		},
+		error: { code: error.code, message: error.message },
+	};
+}
+function targetState(target: CdpTarget): Record<string, unknown> {
+	return {
+		objectId: objectId(target),
+		targetId: target._targetId,
+		info: targetInfo(target._getTargetInfo()),
+		initialized: target._initializedDeferred.resolved(),
+		initializationFinished: target._initializedDeferred.finished(),
+		initialization: String(target._initializedDeferred.value()),
+		exposed: target._isTargetExposed(),
+		retired: target._isClosedDeferred.finished(),
+		sessionId: target._session()?.id(),
+		parentSessionId: target._session()?.parentSession()?.id(),
+	};
+}
+function snapshot(point: string): void {
+	for (const [browser, tag] of observedBrowsers)
+		observe(() => {
+			const manager = browser._targetManager();
+			record("puppeteer.snapshot", {
+				...tag,
+				point,
+				browserId: objectId(browser),
+				connectionId: objectId(browser._connection),
+				connected: browser.connected,
+				discovered: Array.from(manager.getDiscoveredTargetInfos(), ([id, info]) => ({ id, ...targetInfo(info) })),
+				available: Array.from(manager.getAvailableTargets(), ([id, target]) => ({ id, ...targetState(target) })),
+				exposedTargetIds: browser.targets().map(target => target._targetId),
+				sessions: Array.from(browser._connection._sessions, ([id, session]) => ({
+					id,
+					objectId: objectId(session),
+					parentSessionId: session.parentSession()?.id(),
+					detached: session.detached,
+				})),
+			});
+		});
+}
+function observeBrowser(browser: CdpBrowser, tag: Record<string, unknown>): void {
+	if (observedBrowsers.has(browser)) return;
+	observedBrowsers.set(browser, tag);
+	const manager = browser._targetManager();
+	manager.on("targetDiscovered", info =>
+		observe(() => record("puppeteer.targetDiscovered", { ...tag, ...targetInfo(info) })),
+	);
+	manager.on("targetAvailable", target =>
+		observe(() => record("puppeteer.targetAvailable", { ...tag, ...targetState(target) })),
+	);
+	manager.on("targetGone", target =>
+		observe(() => record("puppeteer.targetGone", { ...tag, ...targetState(target) })),
+	);
+	manager.on("targetChanged", event =>
+		observe(() =>
+			record("puppeteer.targetChanged", {
+				...tag,
+				...targetState(event.target),
+				wasInitialized: event.wasInitialized,
+				previousURL: event.previousURL,
+			}),
+		),
+	);
+	for (const event of ["targetcreated", "targetchanged", "targetdestroyed"] as const)
+		browser.on(event, target =>
+			observe(() =>
+				record(`puppeteer.browser.${event}`, {
+					...tag,
+					...targetState(target as CdpTarget),
+				}),
+			),
+		);
+	const seenSessions = new WeakSet<CdpCDPSession>();
+	const watchSession = (session: CdpCDPSession) => {
+		if (seenSessions.has(session)) return;
+		seenSessions.add(session);
+		const sessionData = () => ({
+			...tag,
+			sessionId: session.id(),
+			parentSessionId: session.parentSession()?.id(),
+			detached: session.detached,
+		});
+		record("puppeteer.sessionObserved", sessionData());
+		for (const method of [
+			"Target.targetCreated",
+			"Target.targetDestroyed",
+			"Target.targetInfoChanged",
+			"Target.attachedToTarget",
+			"Target.detachedFromTarget",
+		] as const)
+			session.on(method, params =>
+				observe(() =>
+					record("puppeteer.sessionEvent", {
+						...sessionData(),
+						...targetMessage({ method, sessionId: session.id(), params }),
+					}),
+				),
+			);
+		session.on(CDPSessionEvent.Disconnected, () =>
+			observe(() => record("puppeteer.sessionDisconnected", sessionData())),
+		);
+	};
+	const connection = browser._connection;
+	connection.on(CDPSessionEvent.SessionAttached, session =>
+		observe(() => {
+			record("puppeteer.sessionAttached", {
+				...tag,
+				sessionId: session.id(),
+				parentSessionId: session.parentSession()?.id(),
+			});
+			watchSession(session as CdpCDPSession);
+		}),
+	);
+	connection.on(CDPSessionEvent.SessionDetached, session =>
+		observe(() =>
+			record("puppeteer.sessionDetached", {
+				...tag,
+				sessionId: session.id(),
+				parentSessionId: session.parentSession()?.id(),
+			}),
+		),
+	);
+	for (const method of [
+		"Target.targetCreated",
+		"Target.targetDestroyed",
+		"Target.targetInfoChanged",
+		"Target.attachedToTarget",
+		"Target.detachedFromTarget",
+	] as const)
+		connection.on(method, params =>
+			observe(() => record("puppeteer.rootEvent", { ...tag, ...targetMessage({ method, params }) })),
+		);
+	connection.on(CDPSessionEvent.Disconnected, () => observe(() => record("puppeteer.disconnected", tag)));
+	for (const session of connection._sessions.values()) watchSession(session);
+}
+function handleSnapshot(handle: BrowserHandle): Record<string, unknown> {
+	return {
+		objectId: objectId(handle),
+		key: handle.key,
+		refCount: handle.refCount,
+		browserId: "browser" in handle ? objectId(handle.browser) : undefined,
+		connected: "browser" in handle ? handle.browser.connected : undefined,
+		// Fixture endpoints contain no credentials. Never log a WebSocket query string.
+		cdpUrl: "browser" in handle ? handle.cdpUrl : undefined,
+		wsEndpoint: "browser" in handle ? handle.wsEndpoint.split("?")[0] : undefined,
+	};
+}
+function boundary(point: string, handle?: BrowserHandle): void {
+	observe(() => {
+		if (handle) {
+			observedHandles.add(handle);
+			if ("browser" in handle)
+				observeBrowser(handle.browser as unknown as CdpBrowser, {
+					role: "supervisor",
+					handleId: objectId(handle),
+					browserId: objectId(handle.browser),
+				});
+		}
+		record("ownership.boundary", {
+			point,
+			handle: handle ? handleSnapshot(handle) : undefined,
+			handles: Array.from(observedHandles, handleSnapshot),
+			tabs: Array.from(getTabsMapForTest().values(), tab => ({
+				name: tab.name,
+				backend: tab.backend,
+				state: tab.state,
+				targetId: tab.targetId,
+				browserKey: tab.browser.key,
+				handleId: objectId(tab.browser),
+				pendingCount: tab.pending.size,
+			})),
+		});
+	});
+}
+function failure(where: string, error: unknown): void {
+	observe(() =>
+		record(
+			"failure",
+			error instanceof Error ? { where, name: error.name, message: error.message, stack: error.stack } : { where },
+		),
+	);
+	snapshot(`${where}.error`);
+	boundary(`${where}.error`);
+	dump(`${where}.failure`);
+	// No added await, bound, retry, or normal-path query. Cleanup may close these connections first.
+	for (const [fixtureId, fixture] of diagnosticFixtures) {
+		if (fixture.postFailureStarted) continue;
+		fixture.postFailureStarted = true;
+		for (const browser of fixture.browsers)
+			observe(() => {
+				const startedAt = performance.now();
+				const tag = { fixtureId, browserId: browser.browserId, startedAt, caseSeq, stage };
+				record("chrome.postFailure.requested", tag);
+				void browser.inExtension('chrome.runtime.sendMessage({ op: "diagnosticSnapshot" })').then(
+					result =>
+						observe(() => {
+							const completed = isRecord(result) && Array.isArray(result.tabs) && Array.isArray(result.targets);
+							if (completed) fixture.postFailureCompleted.add(browser.browserId);
+							record(completed ? "chrome.postFailure.snapshot" : "chrome.postFailure.observerError", {
+								...tag,
+								observedAt: performance.now(),
+								result,
+							});
+							dump("post-failure.snapshot");
+						}),
+					() => {
+						record("chrome.postFailure.rejected", { ...tag, observedAt: performance.now() });
+						dump("post-failure.rejected");
+					},
+				);
+			});
+	}
+}
+function createBridgeObserver(fixtureId: number) {
+	let bridgeId: number | undefined;
+	let connectingCdp: { connId?: number } | undefined;
+	const onLog = (message: string, data?: Record<string, unknown>) =>
+		observe(() => {
+			if (message === "cdp client connected" && typeof data?.conn === "number" && connectingCdp)
+				connectingCdp.connId = data.conn;
+			record("bridge.log", { fixtureId, bridgeId, message, data });
+		});
+	const attach = (bridge: RelayBridge) => {
+		bridgeId = objectId(bridge);
+		const tag = { fixtureId, bridgeId };
+		let helloCount = 0;
+		const socketInstances = new WeakMap<RelaySocket, { instanceId?: string; browserSession?: string }>();
+		const requests = new Map<number, Record<string, unknown>>();
+		const claims = new Map<number, string | undefined>();
+		const commands = new Map<string, string>();
+		const traceCdp = (
+			direction: "in" | "out",
+			connId: number | undefined,
+			claim: string | undefined,
+			raw: string,
+		) => {
+			const message: unknown = JSON.parse(raw);
+			if (!isRecord(message)) return;
+			const key = `${connId}:${String(message.sessionId ?? "")}:${String(message.id)}`;
+			const method = typeof message.method === "string" ? message.method : commands.get(key);
+			if (
+				!method?.startsWith("Target.") &&
+				method !== "Emulation.setFocusEmulationEnabled" &&
+				method !== "OMP.debuggerDetached"
+			)
+				return;
+			if (direction === "in") commands.set(key, method);
+			else if (message.id !== undefined) commands.delete(key);
+			record(`cdp.${direction}`, { ...tag, connId, claim, ...targetMessage(message), method });
+		};
+		const tapSend = (socket: RelaySocket, tap: (raw: string) => void) => {
+			const send = socket.send;
+			socket.send = function (this: RelaySocket, ...args: Parameters<RelaySocket["send"]>) {
+				observe(() => tap(args[0]));
+				return send.apply(this, args);
+			};
+			const close = socket.close;
+			socket.close = function (this: RelaySocket, ...args: Parameters<RelaySocket["close"]>) {
+				observe(() =>
+					record("socket.close.request", { ...tag, socketId: objectId(socket), ...socketInstances.get(socket) }),
+				);
+				return close.apply(this, args);
+			};
+		};
+		const extConnected = bridge.extConnected;
+		bridge.extConnected = function (this: RelayBridge, ...args: Parameters<RelayBridge["extConnected"]>) {
+			const [socket] = args;
+			observe(() => {
+				record("ext.connected", { ...tag, socketId: objectId(socket), extensionId: args[1] });
+				tapSend(socket, raw => {
+					const message: unknown = JSON.parse(raw);
+					if (!isRecord(message) || message.t !== "rpc") return;
+					const params = isRecord(message.params) ? message.params : {};
+					const request = {
+						op: message.op,
+						tabId: message.tabId,
+						sessionId: message.sessionId,
+						method: message.method,
+						enabled: params.enabled,
+						url: message.url,
+						active: message.active,
+					};
+					// Do not collect arbitrary Runtime/evaluation params or results.
+					if (message.op === "send" && message.method !== "Emulation.setFocusEmulationEnabled") return;
+					requests.set(message.id as number, request);
+					record("ext.rpc", {
+						...tag,
+						socketId: objectId(socket),
+						...socketInstances.get(socket),
+						id: message.id,
+						...request,
+					});
+				});
+			});
+			return extConnected.apply(this, args);
+		};
+		const extMessage = bridge.extMessage;
+		bridge.extMessage = function (this: RelayBridge, ...args: Parameters<RelayBridge["extMessage"]>) {
+			const [socket, raw] = args;
+			let hello = false;
+			observe(() => {
+				const message: unknown = JSON.parse(raw);
+				if (!isRecord(message)) return;
+				const base = { ...tag, socketId: objectId(socket), ...socketInstances.get(socket) };
+				if (message.t === "hello") {
+					hello = true;
+					const identity = {
+						instanceId: typeof message.instanceId === "string" ? message.instanceId : undefined,
+						browserSession: typeof message.browserSession === "string" ? message.browserSession : undefined,
+					};
+					socketInstances.set(socket, identity);
+					record("ext.hello.before", {
+						...base,
+						...identity,
+						helloCount: ++helloCount,
+						tabs: message.tabs,
+						attachedTabIds: message.attachedTabIds,
+						tabEventsBeforeSnapshot: message.tabEventsBeforeSnapshot,
+					});
+				} else if (["tabCreated", "tabUpdated", "tabRemoved", "detached"].includes(String(message.t))) {
+					record(`ext.${message.t}`, {
+						...base,
+						tab: message.tab,
+						tabId: message.tabId,
+						reason: message.reason,
+						relayInitiated: message.relayInitiated,
+					});
+				} else if (message.t === "rpcResult") {
+					const request = requests.get(message.id as number);
+					if (!request) return;
+					requests.delete(message.id as number);
+					record("ext.rpcResult", {
+						...base,
+						...request,
+						id: message.id,
+						ok: message.ok,
+						result: message.result,
+						error: message.error,
+					});
+				} else if (
+					message.t === "cdpEvent" &&
+					typeof message.method === "string" &&
+					message.method.startsWith("Target.")
+				) {
+					record("ext.cdpEvent", { ...base, tabId: message.tabId, ...targetMessage(message) });
+				}
+			});
+			try {
+				return extMessage.apply(this, args);
+			} finally {
+				if (hello)
+					observe(() =>
+						record("ext.hello.after", {
+							...tag,
+							socketId: objectId(socket),
+							...socketInstances.get(socket),
+							helloCount,
+						}),
+					);
+			}
+		};
+		const extClosed = bridge.extClosed;
+		bridge.extClosed = function (this: RelayBridge, ...args: Parameters<RelayBridge["extClosed"]>) {
+			observe(() => record("ext.closed", { ...tag, socketId: objectId(args[0]), ...socketInstances.get(args[0]) }));
+			return extClosed.apply(this, args);
+		};
+		const cdpConnected = bridge.cdpConnected;
+		bridge.cdpConnected = function (this: RelayBridge, ...args: Parameters<RelayBridge["cdpConnected"]>) {
+			const [socket, claim] = args;
+			const connection: { connId?: number } = {};
+			const previous = connectingCdp;
+			observe(() => tapSend(socket, raw => traceCdp("out", connection.connId, claim, raw)));
+			connectingCdp = connection;
+			try {
+				const connId = cdpConnected.apply(this, args);
+				observe(() => {
+					connection.connId = connId;
+					claims.set(connId, claim);
+					record("cdp.connected", { ...tag, connId, socketId: objectId(socket), claim });
+				});
+				return connId;
+			} finally {
+				connectingCdp = previous;
+			}
+		};
+		const cdpMessage = bridge.cdpMessage;
+		bridge.cdpMessage = function (this: RelayBridge, ...args: Parameters<RelayBridge["cdpMessage"]>) {
+			observe(() => traceCdp("in", args[0], claims.get(args[0]), args[1]));
+			return cdpMessage.apply(this, args);
+		};
+		const cdpClosed = bridge.cdpClosed;
+		bridge.cdpClosed = function (this: RelayBridge, ...args: Parameters<RelayBridge["cdpClosed"]>) {
+			observe(() => record("cdp.closed", { ...tag, connId: args[0], claim: claims.get(args[0]) }));
+			return cdpClosed.apply(this, args);
+		};
+	};
+	return { attach, onLog };
+}
+const selectionObserver = (event: string, browser: Browser, data: Record<string, unknown>) =>
+	observe(() => {
+		observeBrowser(browser as unknown as CdpBrowser, { role: "selection", browserId: objectId(browser) });
+		record(event, { browserId: objectId(browser), ...data });
+		for (const [fixtureId, fixture] of diagnosticFixtures)
+			record("selection.currentBridgeJsonInventory", {
+				fixtureId,
+				bridgeId: objectId(fixture.bridge),
+				point: event,
+				entries: fixture.bridge.listTargets(),
+			});
+		snapshot(event);
+		if (event.endsWith(".error")) dump(event);
+	});
+beforeEach(() => {
+	caseSeq++;
+	mark("case.entry");
+	boundary("case.entry");
+	relaySelectionDiagnostic.observe = selectionObserver;
+});
+afterEach(() => {
+	boundary("case.exit");
+	snapshot("case.exit");
+	dump("case.exit");
+	if (relaySelectionDiagnostic.observe === selectionObserver) delete relaySelectionDiagnostic.observe;
+});
 
 interface TestWorker {
 	outcome: Promise<Extract<WorkerOutbound, { type: "ready" | "init-failed" }>>;
@@ -114,8 +643,27 @@ async function launchRelayFixture(
 	extensions: string[] = [],
 	holdStartupSettings = false,
 ): Promise<RelayFixture> {
+	const fixtureId = ++fixtureSeq;
+	const observer = createBridgeObserver(fixtureId);
+	record("fixture.start", { fixtureId });
 	const port = await findFreeCdpPort();
-	const server = startRelayServer({ port, group: false, log });
+	const server = startRelayServer({
+		port,
+		group: false,
+		log(message, data) {
+			observer.onLog(message, data);
+			// Keep the caller's counted hello gate and every other callback exactly as supplied.
+			log?.(message, data);
+		},
+	});
+	observe(() => observer.attach(server.bridge));
+	const diagnostic = {
+		bridge: server.bridge,
+		browsers: [] as Array<{ browserId: number; inExtension(expression: string): Promise<unknown> }>,
+		postFailureStarted: false,
+		postFailureCompleted: new Set<number>(),
+	};
+	diagnosticFixtures.set(fixtureId, diagnostic);
 	const extensionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-isolation-"));
 	// Every fixture browser saves downloads here, as the user's Chrome would its own folder (real names, " (1)" on a clash).
 	const downloads = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-downloads-")));
@@ -165,6 +713,14 @@ async function launchRelayFixture(
 	});
 	const browsers: Browser[] = [];
 	async function close() {
+		boundary(`fixture.${fixtureId}.before-cleanup`);
+		snapshot(`fixture.${fixtureId}.before-cleanup`);
+		record("fixture.cleanup.before", {
+			fixtureId,
+			bridgeId: objectId(server.bridge),
+			endpoint: `http://127.0.0.1:${port}`,
+		});
+		dump("fixture.before-cleanup");
 		// A failed test may leave a held download open; end it so the browser and server can stop.
 		for (const release of held) release.resolve();
 		try {
@@ -175,6 +731,24 @@ async function launchRelayFixture(
 			await fs.rm(extensionDir, { recursive: true, force: true });
 			await fs.rm(downloads, { recursive: true, force: true });
 			for (const profile of profiles) await fs.rm(profile, { recursive: true, force: true });
+			observe(() =>
+				record("fixture.cleanup.after", {
+					fixtureId,
+					bridgeId: objectId(server.bridge),
+					postFailureStarted: diagnostic.postFailureStarted,
+					postFailureCompletedBrowserIds: [...diagnostic.postFailureCompleted],
+					postFailureMissingBrowserIds: diagnostic.postFailureStarted
+						? diagnostic.browsers
+								.filter(browser => !diagnostic.postFailureCompleted.has(browser.browserId))
+								.map(browser => browser.browserId)
+						: [],
+					noPostFailureSnapshotCompleted:
+						diagnostic.postFailureStarted && diagnostic.postFailureCompleted.size === 0,
+				}),
+			);
+			boundary(`fixture.${fixtureId}.after-cleanup`);
+			dump("fixture.after-cleanup");
+			diagnosticFixtures.delete(fixtureId);
 		}
 	}
 	async function launchBrowser(): Promise<RelayBrowser> {
@@ -202,6 +776,22 @@ async function launchRelayFixture(
 				"--use-mock-keychain",
 			],
 		});
+		const browserId = objectId(browser);
+		observe(() => {
+			record("fixture.browser.launched", {
+				fixtureId,
+				bridgeId: objectId(server.bridge),
+				browserId,
+				ordinal: browsers.length + 1,
+			});
+			observeBrowser(browser as unknown as CdpBrowser, {
+				fixtureId,
+				browserId,
+				bridgeId: objectId(server.bridge),
+				role: "nativeChrome",
+				ordinal: browsers.length + 1,
+			});
+		});
 		browsers.push(browser);
 		const extensionId = await unpackedExtensionId(extensionDir);
 		if (!extensionId) throw new Error("Missing relay extension directory");
@@ -225,6 +815,16 @@ async function launchRelayFixture(
 		// default context, which `Runtime.evaluate` targets, has them.
 		const cdp = await page.createCDPSession();
 		async function inExtension(expression: string): Promise<unknown> {
+			observe(() => {
+				const op = /"op"\s*:\s*"([^"]+)"/.exec(expression)?.[1];
+				record("fixture.inExtension", {
+					fixtureId,
+					browserId,
+					op,
+					injectedDetach: op === "dismissDebugger",
+					storageKeys: expression.includes("chrome.storage.local.set({ token:") ? ["token"] : undefined,
+				});
+			});
 			const { result, exceptionDetails } = await cdp.send("Runtime.evaluate", {
 				expression,
 				awaitPromise: true,
@@ -233,6 +833,7 @@ async function launchRelayFixture(
 			if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
 			return result.value;
 		}
+		diagnostic.browsers.push({ browserId, inExtension });
 		return { browser, inExtension };
 	}
 	try {
@@ -245,7 +846,49 @@ async function launchRelayFixture(
 		// Point the disposable extension at this relay without deferring listener registration.
 		await fs.writeFile(
 			path.join(extensionDir, "background.js"),
-			`const testRegisterDetach = chrome.debugger.onDetach.addListener.bind(chrome.debugger.onDetach);
+			`const testDiagnosticEvents = [];
+let testDiagnosticIdentity = null;
+let testDiagnosticTabs = null;
+let testDiagnosticTargets = null;
+function testDiagnosticRecord(event, data) {
+	try { testDiagnosticEvents.push({ observedAt: performance.now(), event, ...data }); } catch {}
+}
+// Observe native API results without replacing their promises or introducing an awaited step.
+const testDiagnosticQuery = chrome.tabs.query.bind(chrome.tabs);
+chrome.tabs.query = (...args) => {
+	const pending = testDiagnosticQuery(...args);
+	void pending.then(tabs => {
+		try {
+			testDiagnosticTabs = { observedAt: performance.now(), tabs: tabs.map(tab => ({
+				tabId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title,
+				active: tab.active, discarded: tab.discarded, status: tab.status,
+			})) };
+		} catch { testDiagnosticRecord("observer.error", { observer: "tabs.query" }); }
+	}, () => testDiagnosticRecord("tabs.query.rejected", {}));
+	return pending;
+};
+const testDiagnosticGetTargets = chrome.debugger.getTargets.bind(chrome.debugger);
+chrome.debugger.getTargets = (...args) => {
+	const pending = testDiagnosticGetTargets(...args);
+	void pending.then(targets => {
+		try {
+			testDiagnosticTargets = { observedAt: performance.now(), targets: targets.map(target => ({
+				id: target.id, tabId: target.tabId, type: target.type, url: target.url,
+				title: target.title, attached: target.attached,
+			})) };
+		} catch { testDiagnosticRecord("observer.error", { observer: "debugger.getTargets" }); }
+	}, () => testDiagnosticRecord("debugger.getTargets.rejected", {}));
+	return pending;
+};
+chrome.tabs.onCreated.addListener(tab => testDiagnosticRecord("native.tabCreated", { tabId: tab.id, windowId: tab.windowId, url: tab.url }));
+chrome.tabs.onUpdated.addListener((tabId, _changes, tab) => testDiagnosticRecord("native.tabUpdated", {
+	tabId, windowId: tab.windowId, url: tab.url, title: tab.title, active: tab.active, discarded: tab.discarded,
+}));
+chrome.tabs.onRemoved.addListener(tabId => testDiagnosticRecord("native.tabRemoved", { tabId }));
+chrome.tabs.onActivated.addListener(info => testDiagnosticRecord("native.tabActivated", { tabId: info.tabId, windowId: info.windowId }));
+chrome.storage.onChanged.addListener((changes, area) => testDiagnosticRecord("native.storageChanged", { area, keys: Object.keys(changes) }));
+const testRegisterDetach = chrome.debugger.onDetach.addListener.bind(chrome.debugger.onDetach);
+testRegisterDetach((source, reason) => testDiagnosticRecord("native.debuggerDetach", { tabId: source.tabId, reason }));
 chrome.debugger.onDetach.addListener = listener => {
 	globalThis.testDebuggerDetach = listener;
 	testRegisterDetach(listener);
@@ -274,9 +917,27 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 		respond({});
 	} else if (message.op === "dismissDebugger") {
 		chrome.debugger.detach({ tabId: message.tabId }).then(() => {
+			testDiagnosticRecord("test.injectedDebuggerDetach", { tabId: message.tabId, reason: message.reason ?? "canceled_by_user" });
 			globalThis.testDebuggerDetach({ tabId: message.tabId }, message.reason ?? "canceled_by_user");
 			respond({});
 		}, error => respond({ error: String(error) }));
+		return true;
+	} else if (message.op === "diagnosticSnapshot") {
+		// Called only after the host has emitted the original failure; no waits or queries on the normal path.
+		const requestedAt = performance.now();
+		const lastObservedNativeTabs = testDiagnosticTabs;
+		const lastObservedNativeDebuggerTargets = testDiagnosticTargets;
+		Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets()]).then(([tabs, targets]) => {
+			try {
+				respond({
+					requestedAt, observedAt: performance.now(), identity: testDiagnosticIdentity,
+					lastObservedNativeTabs, lastObservedNativeDebuggerTargets,
+					events: testDiagnosticEvents,
+					tabs: tabs.map(tab => ({ tabId: tab.id, windowId: tab.windowId, url: tab.url, title: tab.title, active: tab.active, discarded: tab.discarded, status: tab.status })),
+					targets: targets.map(target => ({ id: target.id, tabId: target.tabId, type: target.type, url: target.url, title: target.title, attached: target.attached })),
+				});
+			} catch { respond({ observerError: "diagnosticSnapshot" }); }
+		}, () => respond({ observerError: "diagnosticSnapshot.query" }));
 		return true;
 	}
 });
@@ -356,14 +1017,32 @@ let testSocketCount = 0;
 const testSent = [];
 const testSentWaiters = [];
 const TestWebSocket = WebSocket;
+const testDiagnosticSocketIds = new WeakMap();
+let testDiagnosticHellos = 0;
 WebSocket = class extends TestWebSocket {
 	constructor(url) {
 		super(url);
 		testSocket = this;
 		testSocketCount++;
+		try {
+			const socketId = testSocketCount;
+			testDiagnosticSocketIds.set(this, socketId);
+			testDiagnosticRecord("socket.constructed", { socketId });
+			this.addEventListener("close", event => testDiagnosticRecord("socket.closed", { socketId, code: event.code }));
+		} catch { testDiagnosticRecord("observer.error", { observer: "socket.constructed" }); }
 	}
 	send(data) {
 		super.send(data);
+		try {
+			const message = JSON.parse(data);
+			if (message.t === "hello") {
+				testDiagnosticIdentity = { instanceId: message.instanceId, browserSession: message.browserSession };
+				testDiagnosticRecord("socket.hello.sent", {
+					socketId: testDiagnosticSocketIds.get(this), helloSequence: ++testDiagnosticHellos,
+					...testDiagnosticIdentity, attachedTabIds: message.attachedTabIds, tabEventsBeforeSnapshot: message.tabEventsBeforeSnapshot,
+				});
+			}
+		} catch { testDiagnosticRecord("observer.error", { observer: "socket.send" }); }
 		if (testGates.size === 0) return;
 		testSent.push(data);
 		for (const waiter of testSentWaiters) if (data.includes(waiter.text)) waiter.resolve();
@@ -430,6 +1109,12 @@ ${background.replace(defaultPort, `var DEFAULT_PORT = ${port};`)}`,
 		);
 		const { browser, inExtension } = await launchBrowser();
 		const cdpUrl = `http://127.0.0.1:${port}`;
+		record("fixture.ready", {
+			fixtureId,
+			bridgeId: objectId(server.bridge),
+			endpoint: cdpUrl,
+			origin: `http://127.0.0.1:${pages.port}`,
+		});
 		// Finish the extension hello before the native CDP client attaches to the sentinel.
 		if (!holdStartupSettings) {
 			const outcome = await waitForRelayExtension(cdpUrl);
@@ -450,6 +1135,7 @@ ${background.replace(defaultPort, `var DEFAULT_PORT = ${port};`)}`,
 			close,
 		};
 	} catch (error) {
+		failure(`fixture.${fixtureId}.setup`, error);
 		await close();
 		throw error;
 	}
@@ -481,12 +1167,14 @@ const session = {
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	it("opens default relay tabs in the background and closes them, leaving borrowed pages open", async () => {
+		beginCase("opens default relay tabs in the background and closes them, leaving borrowed pages open");
 		const fixture = await launchRelayFixture();
 		const human = await fixture.browser.newPage();
 		const humanUrl = `${fixture.origin}/human`;
 		await human.goto(humanUrl);
 		await human.bringToFront();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("predecessor.acquired", relay);
 		const names = [`relay-first-${process.pid}`, `relay-second-${process.pid}`, `relay-borrowed-${process.pid}`];
 		try {
 			const first = await acquireTab(names[0]!, relay, { url: `${fixture.origin}/first`, timeoutMs: 15_000 });
@@ -536,17 +1224,32 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			await releaseTab(names[2]!);
 			expect(human.isClosed()).toBeFalse();
 			expect(await human.title()).toBe("Human sentinel");
+		} catch (error) {
+			failure("predecessor", error);
+			throw error;
 		} finally {
+			boundary("predecessor.before-release", relay);
 			for (const name of names) await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
 			await fixture.close();
+			boundary("predecessor.after-release", relay);
 		}
 	}, 60_000);
 
 	it("opens a default tab in the browser of the tab omp used last, not the first selected one", async () => {
+		beginCase("opens a default tab in the browser of the tab omp used last, not the first selected one");
+		mark("target.entry");
+		boundary("target.entry");
 		const secondHello = Promise.withResolvers<void>();
 		let hellos = 0;
 		const fixture = await launchRelayFixture(message => {
+			observe(() =>
+				record("fixture.secondHello.counter", {
+					message,
+					hellosBeforeCallback: hellos,
+					resolvesOnThisCallback: message === "extension connected" && hellos === 1,
+				}),
+			);
 			if (message === "extension connected" && ++hellos === 2) secondHello.resolve();
 		});
 		// The first browser shows the first selected tab, which a new tab would otherwise follow.
@@ -554,6 +1257,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		await human.goto(`${fixture.origin}/human`);
 		await human.bringToFront();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("target.acquired", relay);
 		const names = [
 			`relay-near-human-${process.pid}`,
 			`relay-near-other-${process.pid}`,
@@ -563,25 +1267,46 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		const browserOf = (targetId: string) => targetId.slice(4, targetId.lastIndexOf("."));
 		try {
 			// Borrowing waits until the relay lists the tab, so the first browser's selected tab is listed first.
+			mark("borrow-human");
 			const inFirst = await acquireTab(names[0]!, relay, { target: "Human sentinel", timeoutMs: 15_000 });
+			record("borrow-human.result", { targetId: inFirst.tab.targetId });
+			mark("launch-second-browser");
 			const other = await fixture.launchBrowser();
+			record("second-browser.returned", {
+				browserId: objectId(other.browser),
+				hellos,
+				gateAlreadyResolvedByCount: hellos >= 2,
+			});
 			// The relay announces a browser's tabs to connected clients only as they change after its hello.
 			await secondHello.promise;
+			record("secondHello.wait.complete", { hellos, browserId: objectId(other.browser) });
+			mark("second-page-ready");
 			await (await other.browser.newPage()).goto(`${fixture.origin}/first`);
+			mark("borrow-first");
 			const inSecond = await acquireTab(names[1]!, relay, { target: "First", timeoutMs: 15_000 });
+			record("borrow-first.result", { targetId: inSecond.tab.targetId });
 			expect(browserOf(inSecond.tab.targetId)).not.toBe(browserOf(inFirst.tab.targetId));
+			mark("create-default");
 			const owned = await acquireTab(names[2]!, relay, { url: `${fixture.origin}/second`, timeoutMs: 15_000 });
+			record("create-default.result", { targetId: owned.tab.targetId });
 			expect(browserOf(owned.tab.targetId)).toBe(browserOf(inSecond.tab.targetId));
+		} catch (error) {
+			failure("default-tab", error);
+			throw error;
 		} finally {
+			boundary("target.before-release", relay);
 			for (const name of names) await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
 			await fixture.close();
+			boundary("target.after-release", relay);
 		}
 	}, 60_000);
 
 	it("closes an owned tab Chrome refuses to close at first", async () => {
+		beginCase("closes an owned tab Chrome refuses to close at first");
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const name = `relay-refused-close-${process.pid}`;
 		try {
 			const { tab } = await acquireTab(name, relay, { url: `${fixture.origin}/first`, timeoutMs: 15_000 });
@@ -590,6 +1315,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			await releaseTab(name);
 			// The close returned with the tab gone.
 			expect(await chromeTab(fixture, chromeTabId(tab.targetId))).toBeNull();
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
@@ -598,8 +1326,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}, 60_000);
 
 	it("leaves a persist tab open in the user's browser when its session ends and closes the others", async () => {
+		beginCase("leaves a persist tab open in the user's browser when its session ends and closes the others");
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const owner = `relay-session-${process.pid}`;
 		const names = [`relay-persist-${process.pid}`, `relay-plain-${process.pid}`];
 		try {
@@ -622,6 +1352,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			);
 			expect(await chromeTab(fixture, chromeTabId(closed.tab.targetId))).toBeNull();
 			expect(getTabsMapForTest().has(names[0]!)).toBeFalse();
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			for (const name of names) await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
@@ -630,8 +1363,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}, 60_000);
 
 	it("closes a persist tab whose close joins its session's end", async () => {
+		beginCase("closes a persist tab whose close joins its session's end");
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const owner = `relay-joined-session-${process.pid}`;
 		const name = `relay-joined-close-${process.pid}`;
 		try {
@@ -645,6 +1380,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			expect(await releaseTab(name)).toBe(true);
 			await ending;
 			expect(await chromeTab(fixture, chromeTabId(tab.targetId))).toBeNull();
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
@@ -653,8 +1391,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}, 60_000);
 
 	it("closes a persist tab when its close joins after the keep decision and browser disconnect", async () => {
+		beginCase("closes a persist tab when its close joins after the keep decision and browser disconnect");
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		if (!("browser" in relay)) throw new Error("Expected relay Chromium");
 		const owner = `relay-late-session-${process.pid}`;
 		const name = `relay-late-close-${process.pid}`;
@@ -677,6 +1417,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			expect(closing).toBeDefined();
 			expect(await closing).toBe(true);
 			expect(await chromeTab(fixture, chromeTabId(tab.targetId))).toBeNull();
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			relay.browser.disconnect = disconnect;
 			await releaseTab(name).catch(() => undefined);
@@ -686,6 +1429,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}, 60_000);
 
 	it("empties a password manager's menu only in the tab omp drives", async () => {
+		beginCase("empties a password manager's menu only in the tab omp drives");
 		// A stand-in password manager: a focused password field opens its inline menu, a chrome-extension:// frame in
 		// a closed shadow root, the way 1Password draws it.
 		const vaultDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-vault-"));
@@ -721,6 +1465,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		await user.focus("#pw");
 		await user.waitForFrame(frame => frame.url().startsWith("chrome-extension://"));
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const name = `relay-vault-${process.pid}`;
 		const fill = {
 			code: "await tab.fill('#pw', 'secret'); return await tab.value('#pw');",
@@ -737,6 +1482,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			expect(menuOpen(driven)).toBeFalse();
 			// Chrome refused the relay the user's tab too, yet its menu there is left alone.
 			expect(menuOpen(user)).toBeTrue();
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
@@ -745,6 +1493,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		}
 	}, 60_000);
 	it("closes an owned relay tab whose debugger the user dismissed", async () => {
+		beginCase("closes an owned relay tab whose debugger the user dismissed");
 		const detached = Promise.withResolvers<void>();
 		let ownedTabId = 0;
 		const fixture = await launchRelayFixture((message, data) => {
@@ -752,6 +1501,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 				detached.resolve();
 		});
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const name = `relay-detached-${process.pid}`;
 		const otherName = `relay-detached-other-${process.pid}`;
 		try {
@@ -776,6 +1526,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			expect(await chromeTab(fixture, ownedTabId)).toBeNull();
 			expect(await chromeTab(fixture, chromeTabId(other.targetId))).not.toBeNull();
 			expect(await human.title()).toBe("Human sentinel");
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseTab(otherName).catch(() => undefined);
@@ -794,8 +1547,12 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}
 
 	it("reports a relay tab's downloads, from its page and a cross-site frame, at the path Chrome saved them to", async () => {
+		beginCase(
+			"reports a relay tab's downloads, from its page and a cross-site frame, at the path Chrome saved them to",
+		);
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const name = `relay-download-${process.pid}`;
 		try {
 			await acquireTab(name, relay, { url: `${fixture.origin}/download`, timeoutMs: 15_000 });
@@ -820,6 +1577,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			expect(framed.path).toBe(path.join(fixture.downloads, "report (1).csv"));
 			const listed = await runInTab(name, { code: "return await tab.downloads();", timeoutMs: 10_000, session });
 			expect(listed.returnValue).toEqual([download, framed]);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
@@ -828,8 +1588,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 	}, 60_000);
 
 	it("reports each relay download's own file when a later download of the same URL finishes first", async () => {
+		beginCase("reports each relay download's own file when a later download of the same URL finishes first");
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const name = `relay-download-held-${process.pid}`;
 		try {
 			await acquireTab(name, relay, { url: `${fixture.origin}/download`, timeoutMs: 15_000 });
@@ -845,6 +1607,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			const earlier = await waitForDownload(name);
 			expect(earlier.path).toBe(path.join(fixture.downloads, "held.csv"));
 			expect(await Bun.file(earlier.path).text()).toBe("a,b\n1,2\n");
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
@@ -855,7 +1620,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 	it("keeps an owned target alive after a failed recovery init so a retry can adopt it", async () => {
+		beginCase("keeps an owned target alive after a failed recovery init so a retry can adopt it");
 		const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		boundary("acquireBrowser.headless", launched);
 		if (!("browser" in launched)) throw new Error("Expected Chromium");
 		const page = await launched.browser.newPage();
 		await page.goto("data:text/html,<title>Recovery sentinel</title>");
@@ -894,6 +1661,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 					return targets;
 				});
 			expect(targetInfos.map(info => info.targetId)).not.toContain(target._targetId);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await retried?.close();
 			await failed.close();
@@ -988,6 +1758,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// new socket before that socket's hello, and the relay drops it; the hello, whose tab list was read before the
 	// close, lists the tab, so the relay keeps listing a tab that is closed.
 	it("forgets a tab closed while the extension's hello is on its way", async () => {
+		beginCase("forgets a tab closed while the extension's hello is on its way");
 		const hellos = helloWatch();
 		const fixture = await launchRelayFixture(hellos.log);
 		try {
@@ -1005,6 +1776,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			expect(fixture.server.bridge.listTargets().map(target => target.url)).not.toContain(
 				`${fixture.origin}/second`,
 			);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await fixture.close();
 		}
@@ -1014,6 +1788,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// so the hello's tab list already shows it closed. The relay applies the tab's events after the hello anyway: the
 	// navigation lists the closed tab again and announces it to the client, until the close removes it once more.
 	it("applies only the tab events newer than the hello's tab list", async () => {
+		beginCase("applies only the tab events newer than the hello's tab list");
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1049,6 +1824,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				.filter(message => message.method === "Target.targetCreated")
 				.map(message => chromeTabId(message.params?.targetInfo?.targetId ?? ""));
 			expect(announced).not.toContain(tabId);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1060,6 +1838,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// answer comes after, so the extension counts the report as newer than the tab list, and the relay applies it, with
 	// the tab's URL and title at the activation, over the navigation that followed the snapshot.
 	it("drops an activation the hello's tab list already shows when its tab's answer comes late", async () => {
+		beginCase("drops an activation the hello's tab list already shows when its tab's answer comes late");
 		const fixture = await launchRelayFixture();
 		try {
 			const page = await fixture.browser.newPage();
@@ -1089,6 +1868,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await workerOp(fixture, { op: "release", gate: "hello" });
 			const listed = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
 			expect(listed).toMatchObject({ url: newer, title: "Login after" });
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await fixture.close();
 		}
@@ -1098,6 +1880,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// extension has replaced since; it goes out on the new socket after that socket's own hello, and its older tab list
 	// drops the tab opened in between.
 	it("keeps the tabs of the newest hello when a replaced socket's hello comes late", async () => {
+		beginCase("keeps the tabs of the newest hello when a replaced socket's hello comes late");
 		const hellos = helloWatch();
 		const fixture = await launchRelayFixture(hellos.log);
 		const listed = () => fixture.server.bridge.listTargets().map(target => target.url);
@@ -1113,6 +1896,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			expect(listed()).toContain(`${fixture.origin}/second`);
 			await workerOp(fixture, { op: "release", gate: "hello" });
 			expect(listed()).toContain(`${fixture.origin}/second`);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await fixture.close();
 		}
@@ -1122,9 +1908,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// the socket the extension drops. The relay takes the lost answer for Chrome's refusal and hides the tab, or, when
 	// the new socket's hello comes first, leaves it announced and unattached; no later hello attaches it.
 	it("attaches a tab whose attach was cut off by the extension's redial", async () => {
+		beginCase("attaches a tab whose attach was cut off by the extension's redial");
 		const hellos = helloWatch();
 		const fixture = await launchRelayFixture(hellos.log);
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const name = `relay-redial-attach-${process.pid}`;
 		try {
 			// The relay attaches each tab it announces for its auto-attaching client; the worker holds this one's attach.
@@ -1136,6 +1924,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await helloed;
 			const { tab } = await acquireTab(name, relay, { target: "Second", timeoutMs: 15_000 });
 			expect(chromeTabId(tab.targetId)).toBe((await secondTabId(fixture)) as number);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await workerOp(fixture, { op: "release", gate: "attach" }).catch(() => undefined);
 			await releaseTab(name).catch(() => undefined);
@@ -1148,8 +1939,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// new hello read the tab as unattached, so the relay's retry of the cut-off attach gets Chrome's "already attached"
 	// answer for the extension's own attachment, which the relay records as Chrome refusing the tab, and hides it.
 	it("adopts the attachment a cut-off attach made after the new hello read the tabs", async () => {
+		beginCase("adopts the attachment a cut-off attach made after the new hello read the tabs");
 		const fixture = await launchRelayFixture();
 		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		boundary("acquireBrowser", relay);
 		const name = `relay-late-attach-${process.pid}`;
 		try {
 			await workerOp(fixture, { op: "arm", gate: "attach" });
@@ -1170,6 +1963,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			expect(fixture.server.bridge.listTargets().map(target => target.url)).toContain(`${fixture.origin}/second`);
 			const { tab } = await acquireTab(name, relay, { target: "Second", timeoutMs: 15_000 });
 			expect(chromeTabId(tab.targetId)).toBe((await secondTabId(fixture)) as number);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
@@ -1182,6 +1978,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// attach for a reason other than that attachment. The extension's probe finds the attachment, and it answers
 	// success: the relay takes the tab as attached, and Chrome's refusal is lost.
 	it("keeps Chrome's refusal of an attach other than already attached on a tab the extension holds", async () => {
+		beginCase("keeps Chrome's refusal of an attach other than already attached on a tab the extension holds");
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1207,6 +2004,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			expect(fixture.server.bridge.listTargets().map(target => target.url)).not.toContain(
 				`${fixture.origin}/second`,
 			);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1218,6 +2018,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// hello; the relay drops the report and takes the hello's word that the tab is attached, so it keeps offering a tab
 	// the user refused, and the client's session on it never ends.
 	it("hears of a user detach sent while the extension's hello is on its way", async () => {
+		beginCase("hears of a user detach sent while the extension's hello is on its way");
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1237,6 +2038,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				message => message.method === "Target.detachedFromTarget" && message.params?.sessionId === sessionId,
 			);
 			expect(ended).toHaveLength(1);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1247,6 +2051,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// the page logs while the new socket's hello is on its way; the worker sends the event before the hello, and the
 	// relay drops it, so the client whose session enabled Runtime never sees the log.
 	it("passes on a page event sent while the extension's hello is on its way", async () => {
+		beginCase("passes on a page event sent while the extension's hello is on its way");
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1265,6 +2070,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				.filter(message => message.sessionId === sessionId && message.method === "Runtime.consoleAPICalled")
 				.map(message => message.params?.args?.[0]?.value);
 			expect(logged).toContain(line);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1275,6 +2083,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// page logs on the new socket, then closes before the hello reads the tabs. The hello, whose tab list omits the
 	// page, retires the client's target and session first, and the log, applied after it, finds no tab and is dropped.
 	it("passes on a page event sent before the hello to the session of a tab that closes before the snapshot", async () => {
+		beginCase("passes on a page event sent before the hello to the session of a tab that closes before the snapshot");
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1310,6 +2119,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				return [];
 			});
 			expect(seen).toEqual(["log", "session retired", "target retired"]);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1326,6 +2138,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// the activation answer. Predicted at the fix head: a sessionless peer's removals hold within its socket only, a
 	// removed tab's delayed reports are dropped, and every assertion passes.
 	it("does not list a closed tab again when an activation after the snapshot answers late", async () => {
+		beginCase("does not list a closed tab again when an activation after the snapshot answers late");
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1407,6 +2220,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await workerOp(fixture, { op: "pass", gate: "tabsGet" });
 			await workerOp(fixture, { op: "release", gate: "hello" });
 			expect(fixture.server.bridge.listTargets().map(target => chromeTabId(target.id))).not.toContain(tabId);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1418,6 +2234,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// Forced schedule: `tabsGet` holds the activation answer until the navigation update is sent.
 	// Predicted at the fix head: the newer tab update invalidates the answer and the assertion passes.
 	it("keeps a navigation newer than a live socket's delayed activation answer", async () => {
+		beginCase("keeps a navigation newer than a live socket's delayed activation answer");
 		const fixture = await launchRelayFixture();
 		try {
 			const page = await fixture.browser.newPage();
@@ -1436,6 +2253,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await workerOp(fixture, { op: "release", gate: "tabsGet" });
 			const listed = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
 			expect(listed).toMatchObject({ url: newer, title: "Login live" });
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await fixture.close();
 		}
@@ -1446,6 +2266,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// marks the older activation active again. Forced schedule: `tabsGet` holds the first answer, not the second.
 	// Predicted at the fix head: the newest activation in the activation event's windowId wins and both flags pass.
 	it("keeps the newest active tab in a window when an earlier activation answers last", async () => {
+		beginCase("keeps the newest active tab in a window when an earlier activation answers last");
 		const fixture = await launchRelayFixture();
 		try {
 			await (await fixture.browser.newPage()).goto(`${fixture.origin}/second`);
@@ -1469,6 +2290,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			const listed = fixture.server.bridge.listTargets();
 			expect(listed.find(target => chromeTabId(target.id) === firstId)).toMatchObject({ active: "false" });
 			expect(listed.find(target => chromeTabId(target.id) === lastId)).toMatchObject({ active: "true" });
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await fixture.close();
 		}
@@ -1479,6 +2303,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// dead target id. Forced schedule: `tabsCreate` holds Chrome's successful create answer until removal is applied.
 	// Predicted at the fix head: the released answer gets an error reply before the sync ping, without a listed/dead id.
 	it("answers createTarget with an error when its tab closes before Chrome's create answer arrives", async () => {
+		beginCase("answers createTarget with an error when its tab closes before Chrome's create answer arrives");
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1502,6 +2327,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			expect(reply?.result?.targetId).toBeUndefined();
 			expect(fixture.server.bridge.listTargets().map(target => chromeTabId(target.id))).not.toContain(tabId);
 			await creating;
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1516,6 +2344,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// Source-derived prediction: that guard passes at 30f6bae0 (:824 precedes :861). At the fix head both it and
 	// delivery pass: the later client attach reaches Chrome again and its first command succeeds.
 	it("delivers a frame event before retiring its child session when the parent detaches before the snapshot", async () => {
+		beginCase(
+			"delivers a frame event before retiring its child session when the parent detaches before the snapshot",
+		);
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1573,6 +2404,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				return [];
 			});
 			expect(seen).toEqual(["log", "child retired"]);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1587,6 +2421,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// closes, and `injectHello` sends its builder's hello for that socket, listing the same tab id as discarded.
 	// No debugger detach is fabricated here. Predicted at the fix head: replay delivers the log before retirement.
 	it("delivers a background page's event before retiring the session of a tab discarded before the snapshot", async () => {
+		beginCase(
+			"delivers a background page's event before retiring the session of a tab discarded before the snapshot",
+		);
 		const fixture = await launchRelayFixture();
 		const client = relayClient(fixture);
 		try {
@@ -1615,6 +2452,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				return [];
 			});
 			expect(seen).toEqual(["log", "session retired"]);
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1630,6 +2470,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// Removing only `if (!ours) throw error;` loses the latter refusal; it is not this row's failing before-control.
 	// Predicted at the fix head: both retained refusal guards and the command after a new attachment pass.
 	it("attaches again after navigation when a cancelled attach's successful answer arrives late", async () => {
+		beginCase("attaches again after navigation when a cancelled attach's successful answer arrives late");
 		const otherDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-other-"));
 		await fs.writeFile(
 			path.join(otherDir, "manifest.json"),
@@ -1694,6 +2535,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			const firstCommand = await client.call("Runtime.evaluate", { expression: "document.title" }, sessionId);
 			expect(firstCommand.error).toBeUndefined();
 			expect(firstCommand).toMatchObject({ result: { result: { value: "Login reattached" } } });
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			client.close();
 			await fixture.close();
@@ -1709,6 +2553,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 	// Predicted at 30f6bae0 and the fix head: one startup socket/hello, no self-redial, then one genuine settings redial
 	// (background.ts:372-378,478-489). This row covers the initial connection fix, not a later before-control.
 	it("shares overlapping startup connects and redials only when relay settings change", async () => {
+		beginCase("shares overlapping startup connects and redials only when relay settings change");
 		const hellos = helloWatch();
 		const fixture = await launchRelayFixture(hellos.log, [], true);
 		try {
@@ -1731,6 +2576,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await workerOp(fixture, { op: "connectionsSettled" });
 			await workerOp(fixture, { op: "synced" });
 			expect(await workerOp(fixture, { op: "connectionCounts" })).toEqual({ sockets: 2, hellos: 2 });
+		} catch (error) {
+			failure("case.body", error);
+			throw error;
 		} finally {
 			await fixture.close();
 		}

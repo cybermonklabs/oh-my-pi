@@ -525,6 +525,21 @@ export interface PickTargetOptions {
 	signal?: AbortSignal;
 }
 
+/** Temporary passive sink used only by the whole-shard relay diagnostic fixture. */
+export const relaySelectionDiagnostic: {
+	observe?: (event: string, browser: Browser, data: Record<string, unknown>) => void;
+} = {};
+
+function traceRelaySelection(event: string, browser: Browser, data: () => Record<string, unknown>): void {
+	try {
+		if (relaySelectionDiagnostic.observe) relaySelectionDiagnostic.observe(event, browser, data());
+	} catch {
+		try {
+			relaySelectionDiagnostic.observe?.("observer.error", browser, { observer: event });
+		} catch {}
+	}
+}
+
 const PAGE_ATTACH_TIMEOUT_MS = 10_000;
 const FRAME_READY_TIMEOUT_MS = 8_000;
 const FRAME_READY_POLL_MS = 120;
@@ -709,6 +724,11 @@ function selectRelayEntry(entries: RelayJsonEntry[], options: PickTargetOptions)
 
 /** Select relay pages from /json metadata before probing pages; enumerate targets when metadata offers no selection. */
 export async function pickElectronTarget(browser: Browser, options: PickTargetOptions = {}): Promise<Page> {
+	traceRelaySelection("selection.entry", browser, () => ({
+		matcher: options.matcher,
+		relayJson: options.relayJson,
+		preferVisible: options.preferVisible,
+	}));
 	throwIfAborted(options.signal);
 	if (options.relayJson) {
 		let entries = await fetchRelayEntries(options.relayJson, options.signal);
@@ -732,8 +752,15 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 		}
 		if (entries) {
 			const pageEntries = entries.filter(e => e.type === "page");
+			traceRelaySelection("selection.jsonInventory", browser, () => ({ matcher: options.matcher, pageEntries }));
 			const selected = pageEntries.length > 0 ? selectRelayEntry(pageEntries, options) : null;
 			const targets = browser.targets();
+			traceRelaySelection("selection.selected", browser, () => ({
+				matcher: options.matcher,
+				selected,
+				actualPageEntries: pageEntries,
+				initialTargetIds: targets.map(t => (t as Target & { _targetId?: string })._targetId),
+			}));
 			if (options.preferVisible && !options.matcher) {
 				const active = pageEntries.filter(e => e.active === "true" && isAdoptableRelayEntry(e));
 				if (active.length > 1) {
@@ -774,6 +801,17 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 							browser.waitForTarget(isSelected, { timeout: PAGE_ATTACH_TIMEOUT_MS, signal: options.signal }),
 						);
 					} catch (error) {
+						traceRelaySelection("selection.targetWait.error", browser, () => ({
+							matcher: options.matcher,
+							selected,
+							actualPageEntries: pageEntries,
+							initialTargetIds: targets.map(t => (t as Target & { _targetId?: string })._targetId),
+							currentTargetIds: browser.targets().map(t => (t as Target & { _targetId?: string })._targetId),
+							error:
+								error instanceof Error
+									? { name: error.name, message: error.message, stack: error.stack }
+									: String(error),
+						}));
 						throwIfAborted(options.signal);
 						if (isPuppeteerTimeout(error)) {
 							throw new ToolError(
@@ -784,8 +822,17 @@ export async function pickElectronTarget(browser: Browser, options: PickTargetOp
 					}
 				}
 				const page = await attachPageWithTimeout(target, attachDeadline - Date.now(), options.signal);
-				if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal)))
+				traceRelaySelection("selection.pageAttach.result", browser, () => ({
+					selected,
+					pageAvailable: page !== null,
+				}));
+				if (!page || !(await waitForMainFrame(page, FRAME_READY_TIMEOUT_MS, options.signal))) {
+					traceRelaySelection("selection.pageReady.error", browser, () => ({
+						selected,
+						actualPageEntries: pageEntries,
+					}));
 					throw new ToolError("Selected tab is not ready; retry after it loads");
+				}
 				return page;
 			}
 		}
