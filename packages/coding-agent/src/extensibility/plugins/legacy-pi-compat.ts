@@ -3782,25 +3782,22 @@ function pinGraphCommonJsSource(
 }
 
 /**
- * Rebuild a CommonJS definition from disk for `context`, from the targets its
- * load pinned. `tag` is the load's tag or the untagged walk's scope key,
+ * Rebuild a CommonJS definition from disk using the targets its metadata
+ * pinned. `tag` is the load's tag or that metadata's untagged graph scope key,
  * which binds its `node:module` and `createRequire` ({@link bindFactories}).
  */
 function rewriteExtensionSpecifiersFromCache(
 	source: string,
 	importerPath: string,
-	context: CommonJsContext,
+	metadata: CommonJsModuleMetadata,
 	tag: string,
 ): string {
 	const analysis = getExtensionSourceAnalysis(source, importerPath);
-	const resolvedSpecifierTargets = context.specifierTargets.get(importerPath);
 	const edits = bindFactories(source, importerPath, analysis, tag);
-	if (resolvedSpecifierTargets) {
-		for (const reference of analysis.references) {
-			const replacement = resolvedSpecifierTargets.get(specifierTargetKey(reference));
-			if (replacement) {
-				edits.push(specifierEdit(reference, replacement));
-			}
+	for (const reference of analysis.references) {
+		const replacement = metadata.specifierTargets.get(specifierTargetKey(reference));
+		if (replacement) {
+			edits.push(specifierEdit(reference, replacement));
 		}
 	}
 	return edits.length === 0 ? source : applySourceEdits(source, edits);
@@ -3864,6 +3861,18 @@ interface CommonJsDefinition {
 	readonly dirname: string;
 }
 
+/**
+ * One CommonJS preparation's graph, pinned targets and executable definition,
+ * published together. Clearing the definition drops its source text, not the
+ * graph and targets needed for a later first evaluation. An ES-module walk
+ * never replaces this metadata.
+ */
+interface CommonJsModuleMetadata {
+	readonly graph: GraphFiles;
+	readonly specifierTargets: Map<string, string>;
+	definition?: CommonJsDefinition;
+}
+
 interface CommonJsModuleRecord {
 	exports: unknown;
 	filename: string;
@@ -3896,14 +3905,12 @@ interface CommonJsModuleRecord {
  * later `require()` another copy than theirs.
  */
 interface CommonJsContext {
-	readonly definitions: Map<string, CommonJsDefinition>;
-	/** Each module's resolved specifier targets, which rebuild its definition from disk after its load clears it. */
-	readonly specifierTargets: Map<string, Map<string, string>>;
+	readonly modules: Map<string, CommonJsModuleMetadata>;
 	readonly cache: Map<string, CommonJsModuleRecord>;
 }
 
 function createCommonJsContext(): CommonJsContext {
-	return { definitions: new Map(), specifierTargets: new Map(), cache: new Map() };
+	return { modules: new Map(), cache: new Map() };
 }
 
 const untaggedCommonJs = createCommonJsContext();
@@ -3932,19 +3939,19 @@ interface GraphFiles {
 
 /**
  * For each module of a graph, the files of the graph of the walk that last
- * prepared it ({@link ensureExtensionGraphHook}). An untagged CommonJS
- * evaluation takes those files for its wrapper's `require`
- * ({@link graphRequireCall}). An ES module's untagged rewrite reads them
- * once when served, fixing its import policy and the scope key of its
- * `require`, `node:module` and `createRequire` bindings
+ * prepared it ({@link ensureExtensionGraphHook}). An ES module's untagged
+ * rewrite reads them once when served, fixing its import policy and the scope
+ * key of its `require`, `node:module` and `createRequire` bindings
  * ({@link untaggedRecordSpecifiers}, {@link loadBoundRequire},
  * {@link bindGraphCreateRequire}). Every load that reaches the module
- * untagged shares that record. The walk holds the module and
- * every file its literal `require()` calls reach; a `reload: false` load,
- * whose modules are all untagged, prepares each one from its own walk, so a
- * target that only another load's graph holds goes to the native `require`.
- * Its own entry tells whether a file is a CommonJS file of a graph
- * ({@link isUntaggedGraphCommonJs}).
+ * untagged shares that record. A CommonJS evaluation instead takes its graph
+ * from {@link CommonJsModuleMetadata}, so a later ES-module walk cannot
+ * replace the graph that prepared its definition and targets.
+ * The walk holds the module and every file its literal `require()` calls
+ * reach; a `reload: false` load, whose modules are all untagged, prepares each
+ * one from its own walk, so a target that only another load's graph holds goes
+ * to the native `require`. This map also tells whether the last walk prepared
+ * the file as CommonJS ({@link isUntaggedGraphCommonJs}).
  */
 const untaggedModuleGraphs = new Map<string, GraphFiles>();
 
@@ -4375,8 +4382,8 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
  * ({@link evaluateGraphCommonJsByPath}).
  * Within one context the file keeps one evaluation and one `module.exports`.
  * The module's own `require` belongs to the graph whose record it makes: the
- * owner load's, or, for an untagged record, the graph of the walk that
- * prepared the module ({@link untaggedModuleGraphs}).
+ * owner load's, or, for an untagged record, the graph kept with its CommonJS
+ * definition and pinned targets ({@link CommonJsModuleMetadata}).
  */
 function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad | undefined): unknown {
 	const context = owner?.commonJs ?? untaggedCommonJs;
@@ -4384,20 +4391,21 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad | undefin
 	if (cached) {
 		return cached.exports;
 	}
-	const graph = owner ? owner.graph : untaggedModuleGraphs.get(modulePath);
-	let definition = context.definitions.get(modulePath);
-	if (!definition && graph?.commonJs.has(modulePath)) {
+	const metadata = context.modules.get(modulePath);
+	if (!metadata) {
+		throw new Error(`Missing graph-owned CommonJS definition: ${modulePath}`);
+	}
+	const { graph } = metadata;
+	let { definition } = metadata;
+	if (!definition) {
 		const targetPath = commonJsFallbackModulePaths.get(modulePath) ?? modulePath;
 		const source = rewriteExtensionSpecifiersFromCache(
 			fs.readFileSync(targetPath, "utf8"),
 			modulePath,
-			context,
+			metadata,
 			owner?.tag ?? retainScope(graph),
 		);
-		definition = prepareGraphCommonJsDefinition(context, modulePath, source, targetPath);
-	}
-	if (!definition) {
-		throw new Error(`Missing graph-owned CommonJS definition: ${modulePath}`);
+		definition = prepareGraphCommonJsDefinition(metadata, source, targetPath);
 	}
 
 	const nativeRequire = createRequire(definition.filename);
@@ -4419,7 +4427,7 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad | undefin
 	module.require = graphRequire;
 	const execute = new Function("exports", "require", "module", "__filename", "__dirname", definition.source);
 	try {
-		if (!owner && graph) retainScope(graph);
+		if (!owner) retainScope(graph);
 		execute.call(module.exports, module.exports, graphRequire, module, definition.filename, definition.dirname);
 		module.loaded = true;
 		return module.exports;
@@ -4488,7 +4496,7 @@ function resolveFromBase(specifier: string, basePath: string): string | null {
 /**
  * A `require()` call for code of `load`, whose graph's files are `graph`: the
  * load's own, or, for code of an untagged record, those of the walk that
- * prepared it ({@link untaggedModuleGraphs}).
+ * prepared its rewrite ({@link CommonJsModuleMetadata}, {@link untaggedModuleGraphs}).
  * The target is the file that `nativeRequire` resolves the specifier to; for
  * a `require` that a `createRequire` returned, whose base names `basePath`, it
  * is the file the loader's own resolver finds from that base, as for a pinned
@@ -5442,16 +5450,15 @@ export async function __collectLegacyPiExtensionSourcesForTests(
 }
 
 /**
- * Register executable source with the shared CommonJS evaluator, which gives
- * ESM imports and sibling `require()` calls the same `module.exports` value and
- * cycle-aware cache within `context`. An evaluation `context` already holds
- * stays ({@link CommonJsContext}).
+ * Prepare executable source in the module's metadata for the shared CommonJS
+ * evaluator, which gives ESM imports and sibling `require()` calls the same
+ * `module.exports` value and cycle-aware cache within its context. An
+ * evaluation the context already holds stays ({@link CommonJsContext}).
  */
 function prepareGraphCommonJsDefinition(
-	context: CommonJsContext,
-	modulePath: string,
+	metadata: CommonJsModuleMetadata,
 	source: string,
-	targetPath = modulePath,
+	targetPath: string,
 ): CommonJsDefinition {
 	let commonJsSource = source;
 	if (commonJsSource.startsWith("#!")) {
@@ -5463,7 +5470,7 @@ function prepareGraphCommonJsDefinition(
 		? commonJsTypeScriptTranspiler.transformSync(commonJsSource)
 		: commonJsSource;
 	const definition = { source: executableSource, filename: targetPath, dirname: path.dirname(targetPath) };
-	context.definitions.set(modulePath, definition);
+	metadata.definition = definition;
 	return definition;
 }
 
@@ -5472,7 +5479,7 @@ function prepareGraphCommonJsDefinition(
  * native canvas.
  */
 async function prepareGraphCommonJsModule(
-	context: CommonJsContext,
+	metadata: CommonJsModuleMetadata,
 	modulePath: string,
 	source: string,
 ): Promise<CommonJsDefinition> {
@@ -5486,7 +5493,7 @@ async function prepareGraphCommonJsModule(
 		commonJsFallbackModulePaths.set(modulePath, targetPath);
 		executableSource = await Bun.file(targetPath).text();
 	}
-	return prepareGraphCommonJsDefinition(context, modulePath, executableSource, targetPath);
+	return prepareGraphCommonJsDefinition(metadata, executableSource, targetPath);
 }
 
 /** The transpilers that scan a module's exports, by loader ({@link exportsDefault}). */
@@ -5895,12 +5902,14 @@ function installExtensionGraphHook(entryRealPath: string, modulePaths: ReadonlyS
  * ({@link plainPathCommonJsRecords}).
  *
  * Once the hooks serve the graph, after every await of the preparation and
- * before the load's import starts, in one step, each file of the graph takes
- * this walk's files for its untagged record ({@link untaggedModuleGraphs}),
- * and each file of the walk's own set joins {@link ownGraphModules}; an ES
- * module that joins for the first time loses the `require.cache` entry of its
- * plain path, unless it is in {@link plainPathModules}, where a native record
- * of the path becomes its untagged record ({@link adoptNativePlainPathRecord}),
+ * before the load's import starts, in one step, each CommonJS file publishes
+ * its definition, targets and graph together ({@link CommonJsModuleMetadata}).
+ * Each file also takes this walk's files for an ES untagged rewrite
+ * ({@link untaggedModuleGraphs}), and each file of the walk's own set joins
+ * {@link ownGraphModules}; an ES module that joins for the first time loses its
+ * plain path's `require.cache` entry, unless it is in
+ * {@link plainPathModules}, where a native record of the path becomes its
+ * untagged record ({@link adoptNativePlainPathRecord}),
  * or the hook evaluated that path's record before
  * ({@link untaggedEvaluationKeys}), when the file joins
  * {@link plainPathModules} and that record stays as its untagged record, or
@@ -5957,10 +5966,11 @@ async function ensureExtensionGraphHook(
 				};
 	// Each CommonJS module gets the shared untagged definition, and the load's
 	// own when the load tags the module.
-	const stagedUntaggedCommonJs = createCommonJsContext();
+	const stagedUntaggedCommonJs = new Map<string, CommonJsModuleMetadata>();
 	for (const [modulePath, { references, bindings, untagged }] of commonJsModules) {
-		stagedUntaggedCommonJs.specifierTargets.set(modulePath, untagged.specifierTargets);
-		const untaggedDefinition = await prepareGraphCommonJsModule(stagedUntaggedCommonJs, modulePath, untagged.source);
+		const untaggedMetadata: CommonJsModuleMetadata = { graph: files, specifierTargets: untagged.specifierTargets };
+		stagedUntaggedCommonJs.set(modulePath, untaggedMetadata);
+		const untaggedDefinition = await prepareGraphCommonJsModule(untaggedMetadata, modulePath, untagged.source);
 		if (!load?.taggedModules.has(modulePath)) continue;
 		const pinned = pinGraphCommonJsSource(
 			await graph.sources.read(modulePath),
@@ -5969,13 +5979,14 @@ async function ensureExtensionGraphHook(
 			bindings,
 			load.specifierTags,
 		);
-		load.commonJs.specifierTargets.set(modulePath, pinned.specifierTargets);
+		const taggedMetadata: CommonJsModuleMetadata = { graph: files, specifierTargets: pinned.specifierTargets };
+		load.commonJs.modules.set(modulePath, taggedMetadata);
 		if (pinned.source === untagged.source) {
 			// No target carries the tag: the definition is the same, and each
 			// context keeps its own cache of evaluations.
-			load.commonJs.definitions.set(modulePath, untaggedDefinition);
+			taggedMetadata.definition = untaggedDefinition;
 		} else {
-			await prepareGraphCommonJsModule(load.commonJs, modulePath, pinned.source);
+			await prepareGraphCommonJsModule(taggedMetadata, modulePath, pinned.source);
 		}
 	}
 	let hookedModules = extensionGraphHookModules.get(entryRealPath);
@@ -6011,15 +6022,12 @@ async function ensureExtensionGraphHook(
 		}
 	}
 	// The hooks serve every path of the graph now, so a reach of a plain path
-	// whose record this deletes calls them. Each file takes this walk's graph
-	// for its untagged record in the same step as its CommonJS definitions and
-	// targets are published and it joins the sets below, after every await of
-	// preparation, so no serve or evaluation reads a partially published walk.
-	for (const [modulePath, targets] of stagedUntaggedCommonJs.specifierTargets) {
-		untaggedCommonJs.specifierTargets.set(modulePath, targets);
-	}
-	for (const [modulePath, definition] of stagedUntaggedCommonJs.definitions) {
-		untaggedCommonJs.definitions.set(modulePath, definition);
+	// whose record this deletes calls them. Each CommonJS module publishes its
+	// definition, targets and graph together, separately from the latest walk
+	// used for ES untagged rewrites. This and the set joins below follow every
+	// preparation await, so no serve or evaluation reads a partially published walk.
+	for (const [modulePath, metadata] of stagedUntaggedCommonJs) {
+		untaggedCommonJs.modules.set(modulePath, metadata);
 	}
 	for (const modulePath of currentModules.keys()) {
 		untaggedModuleGraphs.set(modulePath, files);
@@ -6095,8 +6103,11 @@ async function ensureExtensionGraphHook(
 			for (const key of pendingKeys) {
 				pendingGraphSources.delete(key);
 			}
+			// Drop only this walk's source text, keeping each module's graph and
+			// targets for a first evaluation after its load settles.
 			for (const modulePath of commonJsPaths) {
-				untaggedCommonJs.definitions.delete(modulePath);
+				const metadata = untaggedCommonJs.modules.get(modulePath);
+				if (metadata && metadata.graph === files) delete metadata.definition;
 			}
 			if (load) {
 				inFlightLegacyPiLoads.delete(load);
@@ -6104,7 +6115,7 @@ async function ensureExtensionGraphHook(
 				// The load's evaluations stay with it: an `import()` or `require()`
 				// under its tag after this gets the same `module.exports`. A module
 				// it never evaluated is rebuilt from disk then.
-				load.commonJs.definitions.clear();
+				for (const metadata of load.commonJs.modules.values()) delete metadata.definition;
 			}
 		},
 	};
