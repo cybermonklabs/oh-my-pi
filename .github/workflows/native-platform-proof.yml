@@ -1,0 +1,549 @@
+# Private, one-use proof tooling. Not a release member or a permanent CI lane.
+# Intended workflow-only child of SOURCE_SHA; install only at the path/ref below.
+# No source/test/config edits, Apple skips, reduced depths or profile overrides.
+name: Native copy and removal proof
+run-name: Native copy and removal proof at 8021f026e597
+
+"on":
+  push:
+    branches: [verify/native-copy-removal-proof]
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  SOURCE_SHA: 5539f7cd7de6a8a6c5701b3b3644a481e2e22ed0
+  SOURCE_TREE: b735e815e92d3cd0b7badbb1a39aec0633ce6097
+  SOURCE_PARENT: 793d028c588e5888af4455914bd58fc3e2412527
+  RUST_CHANNEL: nightly-2026-11-08
+  NEXTEST_VERSION: "0.9.149"
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+
+jobs:
+  native_macos_proof:
+    name: Unchanged cp depth and unreadable-parent removal on Darwin
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare proof logs and verify the one-use trigger
+        timeout-minutes: 2
+        run: |
+          logs="$RUNNER_TEMP/native-platform-proof"
+          mkdir -p "$logs"
+          echo "PROOF_LOGS=$logs" >> "$GITHUB_ENV"
+          printf 'status=NOT RUN\n' > "$logs/cp-result.txt"
+          printf 'status=NOT RUN\n' > "$logs/vfs-result.txt"
+          {
+            echo "event=$GITHUB_EVENT_NAME"
+            echo "ref=$GITHUB_REF"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } | tee "$logs/trigger.txt"
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/verify/native-copy-removal-proof
+
+      - name: Check out SOURCE_SHA rather than the workflow commit
+        id: source
+        timeout-minutes: 5
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: cybermonklabs/oh-my-pi
+          ref: 8021f026e59759622fff5fb1075c1437819db87a
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Record and verify the exact source binding
+        id: source_identity
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          parents=$(git show -s --format=%P HEAD)
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          {
+            echo "workflow_ref=$WORKFLOW_REF"
+            echo "workflow_sha=$WORKFLOW_SHA"
+            echo "source_repository=cybermonklabs/oh-my-pi"
+            echo "source_sha=$actual"
+            echo "source_tree=$tree"
+            echo "source_parents=$parents"
+            echo "source_status_begin"
+            printf '%s\n' "$status"
+            echo "source_status_end"
+            git show -s --format='commit=%H%ntree=%T%nparents=%P%nauthor_date=%aI%ncommitter_date=%cI' HEAD
+            git ls-tree -r HEAD -- crates/builtins/src/cp.rs crates/builtins/src/own_process.rs crates/builtins/src/deep_tree.rs crates/vfs/src/native/remove_tree.rs rust-toolchain.toml Cargo.toml Cargo.lock .cargo/config.toml .config/nextest.toml
+          } | tee "$PROOF_LOGS/source.txt"
+          test "$actual" = "$SOURCE_SHA"
+          test "$tree" = "$SOURCE_TREE"
+          test "$parents" = "$SOURCE_PARENT"
+          test -z "$status"
+          test "$WORKFLOW_SHA" != "$SOURCE_SHA"
+          test "$WORKFLOW_REF" = cybermonklabs/oh-my-pi/.github/workflows/native-platform-proof.yml@refs/heads/verify/native-copy-removal-proof
+
+      - name: Record the actual Darwin runner and require its nonroot user
+        id: runner
+        timeout-minutes: 2
+        run: |
+          {
+            echo "runner_label=macos-15"
+            echo "runner_os=$RUNNER_OS"
+            echo "runner_arch=$RUNNER_ARCH"
+            echo "image=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+            uname -a
+            uname -m
+            /usr/bin/sw_vers
+            id
+            printf 'open_file_limit='
+            ulimit -n
+            printf 'stack_limit_kib='
+            ulimit -s
+          } 2>&1 | tee "$PROOF_LOGS/runner.txt"
+          test "$RUNNER_OS" = macOS
+          test "$(uname -s)" = Darwin
+          test "$(id -u)" != 0
+          case "$(uname -m)/$RUNNER_ARCH" in
+            arm64/ARM64 | x86_64/X64) ;;
+            *) echo '::error::Runner and native architecture do not agree'; exit 1 ;;
+          esac
+
+      - name: Install the source toolchain's exact channel
+        id: rust
+        timeout-minutes: 15
+        run: |
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test "$channel" = "$RUST_CHANNEL"
+          rustup toolchain install "$channel" --profile minimal --no-self-update 2>&1 | tee "$PROOF_LOGS/rustup-install.log"
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - name: Install the existing pinned nextest
+        id: nextest
+        timeout-minutes: 10
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          checksum: "true"
+
+      - name: Record tool identities and require a native Darwin Rust host
+        id: toolchain
+        timeout-minutes: 3
+        run: |
+          {
+            command -v rustc cargo cargo-nextest
+            rustup show active-toolchain
+            rustc -vV
+            cargo -vV
+            cargo nextest --version
+            cat rust-toolchain.toml .cargo/config.toml .config/nextest.toml
+            echo 'cargo_profile=standard default test profile; no --cargo-profile or CARGO_PROFILE overrides added'
+            echo 'nextest_profile=repository default; --retries=0; no configuration edits'
+          } 2>&1 | tee "$PROOF_LOGS/toolchain.txt"
+          case "$(uname -m)" in
+            arm64) host=aarch64-apple-darwin ;;
+            x86_64) host=x86_64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          rustc -vV | grep -Fx "host: $host"
+          case "$(cargo nextest --version)" in
+            "cargo-nextest $NEXTEST_VERSION" | "cargo-nextest $NEXTEST_VERSION "*) ;;
+            *) echo '::error::Unexpected nextest version'; exit 1 ;;
+          esac
+
+      - name: Run only cp's unchanged 1500-depth and 256-KiB-stack test
+        id: cp
+        if: ${{ always() && steps.source_identity.outcome == 'success' && steps.runner.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        timeout-minutes: 40
+        run: |
+          command=(cargo nextest run --locked -p omp-builtins --lib --no-default-features --features util.cp --no-tests=fail --retries=0 --color=never --status-level=pass --final-status-level=fail --success-output=immediate --failure-output=immediate-final -E 'package(omp-builtins) & test(=cp::tests::copies_a_tree_deeper_than_the_stack)')
+          { printf '%q ' "${command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/cp-command.txt"
+          if "${command[@]}" 2>&1 | tee "$PROOF_LOGS/cp.log"; then
+            pipeline_status=("${PIPESTATUS[@]}")
+          else
+            pipeline_status=("${PIPESTATUS[@]}")
+          fi
+          printf 'status=RAN\nnextest_exit=%s\nlog_exit=%s\n' "${pipeline_status[0]}" "${pipeline_status[1]}" | tee "$PROOF_LOGS/cp-result.txt"
+          if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
+          test "${pipeline_status[1]}" -eq 0
+          # --no-tests=fail plus one exact PASS excludes empty/ignored selections.
+          # Successful test output is retained too, so an in-test skip is not proof.
+          awk '
+            /^[[:space:]]*PASS[[:space:]]+\[[^]]+\][[:space:]]+\([[:space:]]*1\/1\)[[:space:]]+omp-builtins[[:space:]]+cp::tests::copies_a_tree_deeper_than_the_stack[[:space:]]*$/ { passed++ }
+            tolower($0) ~ /(^|[[:space:]])skipped:/ { skipped++ }
+            END {
+              printf "matching_passes=%d\nreported_skips=%d\n", passed, skipped
+              exit (passed != 1 || skipped != 0)
+            }
+          ' "$PROOF_LOGS/cp.log" | tee -a "$PROOF_LOGS/cp-result.txt"
+
+      - name: Run only native removal's unreadable-parent test as the runner user
+        id: vfs
+        if: ${{ always() && steps.source_identity.outcome == 'success' && steps.runner.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          command=(cargo nextest run --locked -p omp-vfs --lib --no-tests=fail --retries=0 --color=never --status-level=pass --final-status-level=fail --success-output=immediate --failure-output=immediate-final -E 'package(omp-vfs) & test(=native::remove_tree::tests::removes_from_a_writable_searchable_but_unreadable_parent)')
+          { printf '%q ' "${command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/vfs-command.txt"
+          if "${command[@]}" 2>&1 | tee "$PROOF_LOGS/vfs.log"; then
+            pipeline_status=("${PIPESTATUS[@]}")
+          else
+            pipeline_status=("${PIPESTATUS[@]}")
+          fi
+          printf 'status=RAN\nnextest_exit=%s\nlog_exit=%s\n' "${pipeline_status[0]}" "${pipeline_status[1]}" | tee "$PROOF_LOGS/vfs-result.txt"
+          if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
+          test "${pipeline_status[1]}" -eq 0
+          awk '
+            /^[[:space:]]*PASS[[:space:]]+\[[^]]+\][[:space:]]+\([[:space:]]*1\/1\)[[:space:]]+omp-vfs[[:space:]]+native::remove_tree::tests::removes_from_a_writable_searchable_but_unreadable_parent[[:space:]]*$/ { passed++ }
+            tolower($0) ~ /(^|[[:space:]])skipped:/ { skipped++ }
+            END {
+              printf "matching_passes=%d\nreported_skips=%d\n", passed, skipped
+              exit (passed != 1 || skipped != 0)
+            }
+          ' "$PROOF_LOGS/vfs.log" | tee -a "$PROOF_LOGS/vfs-result.txt"
+
+      - name: Require the source tree and all source assertions to remain unchanged
+        id: final_source
+        if: ${{ always() && steps.source.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          {
+            echo "source_sha=$actual"
+            echo "source_tree=$tree"
+            echo "source_status_begin"
+            printf '%s\n' "$status"
+            echo "source_status_end"
+            git diff --exit-code HEAD --
+          } 2>&1 | tee "$PROOF_LOGS/final-source.txt"
+          test "$actual" = "$SOURCE_SHA"
+          test "$tree" = "$SOURCE_TREE"
+          test -z "$status"
+
+      - name: Record all step outcomes without hiding an earlier failure
+        if: always()
+        timeout-minutes: 1
+        env:
+          SOURCE_OUTCOME: ${{ steps.source_identity.outcome }}
+          RUNNER_OUTCOME: ${{ steps.runner.outcome }}
+          RUST_OUTCOME: ${{ steps.rust.outcome }}
+          NEXTEST_OUTCOME: ${{ steps.nextest.outcome }}
+          TOOLCHAIN_OUTCOME: ${{ steps.toolchain.outcome }}
+          CP_OUTCOME: ${{ steps.cp.outcome }}
+          VFS_OUTCOME: ${{ steps.vfs.outcome }}
+          FINAL_SOURCE_OUTCOME: ${{ steps.final_source.outcome }}
+        run: |
+          printf 'source=%s\nrunner=%s\nrust=%s\nnextest=%s\ntoolchain=%s\ncp=%s\nvfs=%s\nfinal_source=%s\n' "$SOURCE_OUTCOME" "$RUNNER_OUTCOME" "$RUST_OUTCOME" "$NEXTEST_OUTCOME" "$TOOLCHAIN_OUTCOME" "$CP_OUTCOME" "$VFS_OUTCOME" "$FINAL_SOURCE_OUTCOME" | tee "$PROOF_LOGS/outcomes.txt"
+
+      - name: Retain complete proof logs even on failure
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-platform-proof-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-platform-proof/
+          if-no-files-found: error
+          retention-days: 14
+
+  native_linux_rm_proof:
+    name: Nonroot rm5000 and exact root bind-mount cycle on Linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    # Test code has the hosted runner's existing sudo surface. Do not restore
+    # or save shared caches, or provide cache credentials to this job.
+    steps:
+      - name: Prepare proof logs and verify the one-use trigger
+        timeout-minutes: 2
+        run: |
+          logs="$RUNNER_TEMP/native-platform-proof"
+          mkdir -p "$logs"
+          echo "PROOF_LOGS=$logs" >> "$GITHUB_ENV"
+          printf 'status=NOT RUN\n' > "$logs/rm-build-result.txt"
+          printf 'status=NOT RUN\n' > "$logs/rm5000-result.txt"
+          printf 'status=NOT RUN\n' > "$logs/cycle-result.txt"
+          {
+            echo "event=$GITHUB_EVENT_NAME"
+            echo "ref=$GITHUB_REF"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } | tee "$logs/trigger.txt"
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/verify/native-copy-removal-proof
+
+      - name: Check out SOURCE_SHA rather than the workflow commit
+        id: source
+        timeout-minutes: 5
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: cybermonklabs/oh-my-pi
+          ref: 8021f026e59759622fff5fb1075c1437819db87a
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Record and verify the exact source and unchanged rm assertions
+        id: source_identity
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          parents=$(git show -s --format=%P HEAD)
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          {
+            echo "workflow_ref=$WORKFLOW_REF"
+            echo "workflow_sha=$WORKFLOW_SHA"
+            echo "source_repository=cybermonklabs/oh-my-pi"
+            echo "source_sha=$actual"
+            echo "source_tree=$tree"
+            echo "source_parents=$parents"
+            echo "source_status_begin"
+            printf '%s\n' "$status"
+            echo "source_status_end"
+            git show -s --format='commit=%H%ntree=%T%nparents=%P%nauthor_date=%aI%ncommitter_date=%cI' HEAD
+            git ls-tree -r HEAD -- crates/builtins/src/rm.rs crates/builtins/src/own_process.rs crates/builtins/src/deep_tree.rs crates/builtins/src/lib.rs crates/builtins/Cargo.toml rust-toolchain.toml Cargo.toml Cargo.lock .cargo/config.toml .config/nextest.toml
+          } | tee "$PROOF_LOGS/source.txt"
+          git show HEAD:crates/builtins/src/rm.rs > "$PROOF_LOGS/rm-source.rs"
+          test "$actual" = "$SOURCE_SHA"
+          test "$tree" = "$SOURCE_TREE"
+          test "$parents" = "$SOURCE_PARENT"
+          test -z "$status"
+          test "$WORKFLOW_SHA" != "$SOURCE_SHA"
+          test "$WORKFLOW_REF" = cybermonklabs/oh-my-pi/.github/workflows/native-platform-proof.yml@refs/heads/verify/native-copy-removal-proof
+
+      - name: Record the actual Linux runner before privileged execution
+        id: runner
+        timeout-minutes: 2
+        run: |
+          {
+            echo "runner_label=ubuntu-22.04"
+            echo "runner_os=$RUNNER_OS"
+            echo "runner_arch=$RUNNER_ARCH"
+            echo "image=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+            uname -a
+            uname -m
+            cat /etc/os-release
+            id
+            printf 'open_file_limit='
+            ulimit -n
+            printf 'stack_limit_kib='
+            ulimit -s
+          } 2>&1 | tee "$PROOF_LOGS/runner.txt"
+          test "$RUNNER_OS" = Linux
+          test "$(uname -s)" = Linux
+          test "$(uname -m)/$RUNNER_ARCH" = x86_64/X64
+          test "$(id -u)" != 0
+
+      - name: Install the source toolchain's exact channel
+        id: rust
+        timeout-minutes: 15
+        run: |
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test "$channel" = "$RUST_CHANNEL"
+          rustup toolchain install "$channel" --profile minimal --no-self-update 2>&1 | tee "$PROOF_LOGS/rustup-install.log"
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - name: Install the existing pinned nextest
+        id: nextest
+        timeout-minutes: 10
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          checksum: "true"
+
+      - name: Record tool identities and require a native Linux Rust host
+        id: toolchain
+        timeout-minutes: 3
+        run: |
+          {
+            command -v rustc cargo cargo-nextest sudo timeout mount umount
+            rustup show active-toolchain
+            rustc -vV
+            cargo -vV
+            cargo nextest --version
+            timeout --version
+            mount --version
+            umount --version
+            cat rust-toolchain.toml .cargo/config.toml .config/nextest.toml
+            echo 'cargo_profile=standard default test profile; no --cargo-profile or CARGO_PROFILE overrides added'
+            echo 'nextest_profile=repository default; --retries=0; no configuration edits'
+          } 2>&1 | tee "$PROOF_LOGS/toolchain.txt"
+          rustc -vV | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          case "$(cargo nextest --version)" in
+            "cargo-nextest $NEXTEST_VERSION" | "cargo-nextest $NEXTEST_VERSION "*) ;;
+            *) echo '::error::Unexpected nextest version'; exit 1 ;;
+          esac
+
+      - name: Prebuild only the util.rm library tests once for both Linux cases
+        id: rm_build
+        timeout-minutes: 40
+        run: |
+          command=(cargo nextest run --no-run --locked -p omp-builtins --lib --no-default-features --features util.rm --color=never)
+          { printf '%q ' "${command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/rm-build-command.txt"
+          if "${command[@]}" 2>&1 | tee "$PROOF_LOGS/rm-build.log"; then
+            pipeline_status=("${PIPESTATUS[@]}")
+          else
+            pipeline_status=("${PIPESTATUS[@]}")
+          fi
+          printf 'status=RAN\nnextest_exit=%s\nlog_exit=%s\n' "${pipeline_status[0]}" "${pipeline_status[1]}" | tee "$PROOF_LOGS/rm-build-result.txt"
+          if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
+          test "${pipeline_status[1]}" -eq 0
+
+      - name: Record the Linux security and temporary-filesystem context read-only
+        id: platform
+        if: ${{ always() && steps.runner.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          # Best-effort reads only: a refused read is recorded, never worked around.
+          if [ -d "${TEST_TMPDIR-}" ]; then temp_root=$TEST_TMPDIR; else temp_root=${TMPDIR-/tmp}; fi
+          {
+            echo "test_tmpdir=${TEST_TMPDIR-<unset>}"
+            echo "tmpdir=${TMPDIR-<unset>}"
+            echo "fixture_temp_root=$temp_root"
+            for source in /sys/kernel/security/lsm /sys/module/apparmor/parameters/enabled /sys/module/apparmor/parameters/path_max /proc/self/attr/current /proc/self/attr/apparmor/current; do
+              echo "--- $source"
+              cat "$source" || echo "read_exit=$?"
+              echo
+            done
+            echo '--- /proc/self/status security fields'
+            grep -E '^(CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs|Seccomp|Seccomp_filters):' /proc/self/status || echo "read_exit=$?"
+            echo "--- limits for $temp_root"
+            getconf PATH_MAX "$temp_root" || echo "read_exit=$?"
+            getconf NAME_MAX "$temp_root" || echo "read_exit=$?"
+            echo "--- filesystem for $temp_root"
+            stat -f -c 'fstype=%T block_size=%S blocks=%b free_blocks=%f inodes=%c free_inodes=%d name_max=%l' "$temp_root" || echo "read_exit=$?"
+            findmnt -T "$temp_root" -o TARGET,SOURCE,FSTYPE,OPTIONS || echo "read_exit=$?"
+          } 2>&1 | tee "$PROOF_LOGS/platform.txt"
+
+      - name: Run only rm's unchanged 5000-level and 512-KiB-stack test as the runner user
+        id: rm5000
+        if: ${{ always() && steps.source_identity.outcome == 'success' && steps.runner.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.rm_build.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          command=(cargo nextest run --locked -p omp-builtins --lib --no-default-features --features util.rm --no-tests=fail --retries=0 --color=never --status-level=pass --final-status-level=fail --success-output=immediate --failure-output=immediate-final -E 'package(omp-builtins) & test(=rm::tests::removes_a_5000_level_directory_chain_deeper_than_the_stack)')
+          { printf '%q ' "${command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/rm5000-command.txt"
+          if "${command[@]}" 2>&1 | tee "$PROOF_LOGS/rm5000.log"; then
+            pipeline_status=("${PIPESTATUS[@]}")
+          else
+            pipeline_status=("${PIPESTATUS[@]}")
+          fi
+          printf 'status=RAN\nnextest_exit=%s\nlog_exit=%s\n' "${pipeline_status[0]}" "${pipeline_status[1]}" | tee "$PROOF_LOGS/rm5000-result.txt"
+          if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
+          test "${pipeline_status[1]}" -eq 0
+          awk '
+            /^[[:space:]]*PASS[[:space:]]+\[[^]]+\][[:space:]]+\([[:space:]]*1\/1\)[[:space:]]+omp-builtins[[:space:]]+rm::tests::removes_a_5000_level_directory_chain_deeper_than_the_stack[[:space:]]*$/ { passed++ }
+            tolower($0) ~ /(^|[[:space:]])skipped:/ { skipped++ }
+            END {
+              printf "matching_passes=%d\nreported_skips=%d\n", passed, skipped
+              exit (passed != 1 || skipped != 0)
+            }
+          ' "$PROOF_LOGS/rm5000.log" | tee -a "$PROOF_LOGS/rm5000-result.txt"
+
+      - name: Run exactly the ignored real cycle case as root outside a sandbox
+        id: cycle
+        if: ${{ always() && steps.source_identity.outcome == 'success' && steps.runner.outcome == 'success' && steps.toolchain.outcome == 'success' && steps.rm_build.outcome == 'success' }}
+        timeout-minutes: 22
+        run: |
+          test_command=(cargo nextest run --locked -p omp-builtins --lib --no-default-features --features util.rm --run-ignored=only --no-tests=fail --retries=0 --color=never --status-level=pass --final-status-level=fail --success-output=immediate --failure-output=immediate-final -E 'package(omp-builtins) & test(=rm::tests::reports_a_directory_that_is_its_own_ancestor)')
+          command=(sudo -n -E env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_TOOLCHAIN=$RUST_CHANNEL" bash -e -o pipefail -c '
+            id
+            test "$(id -u)" = 0
+            uname -a
+            command -v rustc cargo cargo-nextest timeout mount umount
+            rustup show active-toolchain
+            rustc -vV
+            cargo -vV
+            cargo nextest --version
+            mount --version
+            umount --version
+            timeout --version
+            printf "open_file_limit="
+            ulimit -n
+            printf "stack_limit_kib="
+            ulimit -s
+            rustc -vV | grep -Fx "host: x86_64-unknown-linux-gnu"
+            case "$(cargo nextest --version)" in
+              "cargo-nextest $NEXTEST_VERSION" | "cargo-nextest $NEXTEST_VERSION "*) ;;
+              *) exit 1 ;;
+            esac
+            printf "bounded_test_command="
+            printf "%q " timeout --verbose --signal=KILL 1200s "$@"
+            printf "\n"
+            exec timeout --verbose --signal=KILL 1200s "$@"
+          ' native-cycle-proof "${test_command[@]}")
+          { printf '%q ' "${test_command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/cycle-test-command.txt"
+          { printf '%q ' "${command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/cycle-command.txt"
+          if "${command[@]}" 2>&1 | tee "$PROOF_LOGS/cycle.log"; then
+            pipeline_status=("${PIPESTATUS[@]}")
+          else
+            pipeline_status=("${PIPESTATUS[@]}")
+          fi
+          printf 'status=RAN\nbounded_test_exit=%s\nlog_exit=%s\n' "${pipeline_status[0]}" "${pipeline_status[1]}" | tee "$PROOF_LOGS/cycle-result.txt"
+          if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
+          test "${pipeline_status[1]}" -eq 0
+          # A named PASS proves the unchanged mount, rm diagnostic and umount assertions.
+          awk '
+            /^[[:space:]]*PASS[[:space:]]+\[[^]]+\][[:space:]]+\([[:space:]]*1\/1\)[[:space:]]+omp-builtins[[:space:]]+rm::tests::reports_a_directory_that_is_its_own_ancestor[[:space:]]*$/ { passed++ }
+            tolower($0) ~ /(^|[[:space:]])skipped:/ { skipped++ }
+            END {
+              printf "matching_passes=%d\nreported_skips=%d\n", passed, skipped
+              exit (passed != 1 || skipped != 0)
+            }
+          ' "$PROOF_LOGS/cycle.log" | tee -a "$PROOF_LOGS/cycle-result.txt"
+
+      - name: Require the source tree and all source assertions to remain unchanged
+        id: final_source
+        if: ${{ always() && steps.source.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          {
+            echo "source_sha=$actual"
+            echo "source_tree=$tree"
+            echo "source_status_begin"
+            printf '%s\n' "$status"
+            echo "source_status_end"
+            git diff --exit-code HEAD --
+          } 2>&1 | tee "$PROOF_LOGS/final-source.txt"
+          test "$actual" = "$SOURCE_SHA"
+          test "$tree" = "$SOURCE_TREE"
+          test -z "$status"
+
+      - name: Record all step outcomes without hiding an earlier failure
+        if: always()
+        timeout-minutes: 1
+        env:
+          SOURCE_OUTCOME: ${{ steps.source_identity.outcome }}
+          RUNNER_OUTCOME: ${{ steps.runner.outcome }}
+          RUST_OUTCOME: ${{ steps.rust.outcome }}
+          NEXTEST_OUTCOME: ${{ steps.nextest.outcome }}
+          TOOLCHAIN_OUTCOME: ${{ steps.toolchain.outcome }}
+          RM_BUILD_OUTCOME: ${{ steps.rm_build.outcome }}
+          PLATFORM_OUTCOME: ${{ steps.platform.outcome }}
+          RM5000_OUTCOME: ${{ steps.rm5000.outcome }}
+          CYCLE_OUTCOME: ${{ steps.cycle.outcome }}
+          FINAL_SOURCE_OUTCOME: ${{ steps.final_source.outcome }}
+        run: |
+          printf 'source=%s\nrunner=%s\nrust=%s\nnextest=%s\ntoolchain=%s\nrm_build=%s\nplatform=%s\nrm5000=%s\ncycle=%s\nfinal_source=%s\n' "$SOURCE_OUTCOME" "$RUNNER_OUTCOME" "$RUST_OUTCOME" "$NEXTEST_OUTCOME" "$TOOLCHAIN_OUTCOME" "$RM_BUILD_OUTCOME" "$PLATFORM_OUTCOME" "$RM5000_OUTCOME" "$CYCLE_OUTCOME" "$FINAL_SOURCE_OUTCOME" | tee "$PROOF_LOGS/outcomes.txt"
+
+      - name: Retain complete proof logs even on failure
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-platform-proof-linux-rm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-platform-proof/
+          if-no-files-found: error
+          retention-days: 14
