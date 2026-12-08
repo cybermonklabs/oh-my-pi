@@ -347,7 +347,8 @@ describe("Hindsight automatic recall after a failure", () => {
 		const waitMs = performance.now() - started;
 
 		expect(client.calls).toBe(0);
-		expect(preparation).toMatchObject({ context: undefined, commit: expect.any(Function) });
+		expect(preparation?.context).toBeUndefined();
+		expect(typeof preparation?.commit).toBe("function");
 		expect(waitMs).toBeLessThan(1_000);
 		expect(resumed.notices).toHaveLength(1);
 		expect(resumed.notices[0]).toMatchObject({ level: "warning", source: HINDSIGHT_NOTICE_SOURCE });
