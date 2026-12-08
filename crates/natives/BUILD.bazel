@@ -134,11 +134,12 @@ rust_binary(
     target_compatible_with = ["@platforms//os:macos"],
 )
 
-# The Linux addon's only export: the N-API entry point. Linked in place of
-# rustc's version script, which lists every #[no_mangle] function in the crate
-# graph (wasmtime's C API for tree-sitter, src/bundled_libc.rs). Generated
-# rather than checked in: next to the generated :syntax_set, rules_rust moves
-# source compile_data, so a source file's $(execpath) misses the action input.
+# The zig-linked Linux addon's only export: the N-API entry point. Linked in
+# place of rustc's version script, which lists every #[no_mangle] function in
+# the crate graph (wasmtime's C API for tree-sitter, src/bundled_libc.rs).
+# Generated rather than checked in: next to the generated :syntax_set,
+# rules_rust moves source compile_data, so a source file's $(execpath) misses
+# the action input.
 write_file(
     name = "exports_map",
     out = "exports.map",
@@ -236,19 +237,26 @@ rust_shared_library(
         # -adhoc_codesign: linkers sign arm64 ad hoc by default but not
         # x86_64; every shipped darwin addon carries a signature.
         # -install_name: otherwise the addon's id is its sandbox output path.
-        # --version-script (linux): export only the N-API entry point. zig cc
-        # keeps the last version script it is given, so :exports_map replaces
-        # the one rustc writes; every other symbol (src/bundled_libc.rs, the
-        # wasm C API) becomes local and binds within the addon.
         "@platforms//os:macos": [
             "-Clink-arg=-Wl,-undefined,dynamic_lookup",
             "-Clink-arg=-Wl,-adhoc_codesign",
             "-Clink-arg=-Wl,-install_name,@rpath/libpi_natives.dylib",
         ],
-        "@platforms//os:linux": [
-            "-Clink-arg=-Wl,-z,nodelete",
-            "-Clink-arg=-Wl,--version-script=$(execpath :exports_map)",
-        ],
+        "@platforms//os:linux": ["-Clink-arg=-Wl,-z,nodelete"],
+        "//conditions:default": [],
+    }) + select({
+        # --version-script: export only the N-API entry point. zig cc keeps the
+        # last version script it is given, so :exports_map replaces the one
+        # rustc writes; every other symbol (src/bundled_libc.rs, the wasm C
+        # API) becomes local and binds within the addon. MODULE.bazel registers
+        # only libc-aware zig toolchains, so only platforms that pin one of
+        # these libcs (//bazel/platforms:linux-*) link with zig. Other Linux
+        # builds use the host cc toolchain, whose linker merges both scripts:
+        # GNU ld rejects a second anonymous script, and gold's
+        # --no-undefined-version check reports the entry point both name as
+        # undefined. Those links keep rustc's script alone, as cargo does.
+        "@zig_sdk//libc:gnu.2.17": ["-Clink-arg=-Wl,--version-script=$(execpath :exports_map)"],
+        "@zig_sdk//libc:musl": ["-Clink-arg=-Wl,--version-script=$(execpath :exports_map)"],
         "//conditions:default": [],
     }) + select({
         # musl defaults to +crt-static, under which rustc silently emits no
