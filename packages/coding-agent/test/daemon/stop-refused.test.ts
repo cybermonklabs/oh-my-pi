@@ -313,11 +313,14 @@ it("retains a recovered live unit after a refused stop and reaps it only after a
 		});
 		const fromPid = Process.fromPid.bind(Process);
 		let refusals = 0;
+		let monitorAfter: number | undefined;
+		const monitorRetried = Promise.withResolvers<void>();
 		const pin = spyOn(Process, "fromPid").mockImplementation(candidate => {
 			const target = fromPid(candidate);
 			if (target && candidate === child.pid) {
 				spyOn(target, "terminate").mockImplementation(() => {
 					refusals++;
+					if (monitorAfter !== undefined && refusals >= monitorAfter) monitorRetried.resolve();
 					return Promise.reject(new Error("recovered stop refused"));
 				});
 			}
@@ -330,14 +333,39 @@ it("retains a recovered live unit after a refused stop and reaps it only after a
 			pidStartMark: mark,
 			snapshot: { state: "running", generation: "recovered-generation", pids: [child.pid] },
 		});
+		const retained = { state: "running", generation: "recovered-generation", pids: [child.pid] };
+		expect((await table.list({ op: "list", kind: "proc", scope: GLOBAL_SCOPE })).units).toContainEqual(
+			expect.objectContaining(retained),
+		);
+		expect((await table.describe({ op: "describe", unit: KEY })).unit).toMatchObject(retained);
+		await expect(table.stop({ op: "stop", unit: KEY, timeoutMs: 0 })).rejects.toThrow("recovered stop refused");
+		expect((await table.describe({ op: "describe", unit: KEY })).unit).toMatchObject({
+			state: "stopping",
+			generation: retained.generation,
+			pids: retained.pids,
+		});
+		// No table requests from here until two further native attempts: only the monitor can make them.
+		monitorAfter = refusals + 2;
+		await monitorRetried.promise;
+		expect(fromPid(child.pid)?.status()).toBe(ProcessStatus.Running);
+		expect(readStoredUnits(daemonDbPath()).find(unit => unit.key === KEY)).toMatchObject({
+			pidStartMark: mark,
+			snapshot: { state: "stopping", generation: retained.generation, pids: retained.pids },
+		});
 		pin.mockRestore();
+		await child.exited;
+		// Lifting the refusal alone must let that same monitor kill and reap the original generation.
+		const reaped = await waitFor(
+			() => readStoredUnits(daemonDbPath()).find(unit => unit.key === KEY && unit.snapshot.state === "exited"),
+			"the recovered generation to be reaped without another table request",
+		);
+		expect(reaped.snapshot).toMatchObject({ state: "exited", generation: retained.generation, pids: [] });
 		const listed = await table.list({ op: "list", kind: "proc", scope: GLOBAL_SCOPE });
 		expect(listed.units.find(unit => unit.key === KEY)).toMatchObject({
 			state: "exited",
 			generation: "recovered-generation",
 			pids: [],
 		});
-		await child.exited;
 		expect(fromPid(child.pid)?.status()).not.toBe(ProcessStatus.Running);
 	} finally {
 		mock.restore();

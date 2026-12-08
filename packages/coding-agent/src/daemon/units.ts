@@ -1188,27 +1188,38 @@ export class UnitTable {
 	 */
 	async prepareReexec(): Promise<void> {
 		this.#shuttingDown = true;
+		const failures: unknown[] = [];
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
-			if (this.#releaseForExit(entry)) continue;
-			if (isTerminal(entry.snapshot.state)) continue;
-			const survive = entry.snapshot.policy.survive;
-			if (entry.moduleRuntime) {
-				if (!(await this.#flushModule(entry, survive !== "none"))) {
-					await this.#stopEntry(entry, 2_000, "daemon replaced");
+			try {
+				if (this.#releaseForExit(entry)) continue;
+				if (isTerminal(entry.snapshot.state)) continue;
+				const survive = entry.snapshot.policy.survive;
+				if (entry.moduleRuntime) {
+					if (!(await this.#flushModule(entry, survive !== "none"))) {
+						await this.#stopEntry(entry, 2_000, "daemon replaced");
+					}
+					continue;
 				}
-				continue;
-			}
-			const runtime = entry.procRuntime;
-			if (!runtime) continue;
-			if (survive === "none") await this.#stopEntry(entry, 2_000, "daemon replaced");
-			else if (runtime.restartTimer) {
-				// A relaunch racing the exec opens fds this image never records; the successor (or abortReexec) relaunches.
-				clearTimeout(runtime.restartTimer);
-				runtime.restartTimer = undefined;
+				const runtime = entry.procRuntime;
+				if (!runtime) continue;
+				if (survive === "none") await this.#stopEntry(entry, 2_000, "daemon replaced");
+				else if (runtime.restartTimer) {
+					// A relaunch racing the exec opens fds this image never records; the successor (or abortReexec) relaunches.
+					clearTimeout(runtime.restartTimer);
+					runtime.restartTimer = undefined;
+				}
+			} catch (error) {
+				failures.push(error);
 			}
 		}
 		await this.#disposeModules();
+		if (failures.length > 0) {
+			throw new AggregateError(
+				failures,
+				`Daemon re-exec preparation failed: ${failures.map(errorMessage).join("; ")}`,
+			);
+		}
 	}
 
 	/**
@@ -1310,37 +1321,50 @@ export class UnitTable {
 	/** Stop everything except units that outlive the daemon; used by `shutdown`, the Windows `upgrade`, and daemon exit. */
 	async shutdown(): Promise<void> {
 		this.#shuttingDown = true;
+		const failures: unknown[] = [];
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
-			if (this.#releaseForExit(entry)) continue;
-			const runtime = entry.procRuntime;
-			if (entry.moduleRuntime) {
-				if (isTerminal(entry.snapshot.state)) continue;
-				// `survive: "detached"` module units (their workers run in their own session) are re-adopted by the next daemon.
-				if (!(await this.#flushModule(entry, entry.snapshot.policy.survive === "detached"))) {
-					await this.#stopEntry(entry, 2_000, "daemon exited");
+			try {
+				if (this.#releaseForExit(entry)) continue;
+				const runtime = entry.procRuntime;
+				if (entry.moduleRuntime) {
+					if (isTerminal(entry.snapshot.state)) continue;
+					// Detached module units are re-adopted by the next daemon.
+					if (!(await this.#flushModule(entry, entry.snapshot.policy.survive === "detached"))) {
+						await this.#stopEntry(entry, 2_000, "daemon exited");
+					}
+					continue;
 				}
-				continue;
-			}
-			const detached =
-				entry.snapshot.policy.survive === "detached" &&
-				!runtime?.stopRequested &&
-				!isTerminal(entry.snapshot.state);
-			if (detached) {
-				// Outlives this daemon; the next one re-adopts it. Retire this launch's callbacks.
-				if (runtime) {
-					runtime.launch++;
-					runtime.notify?.notifier.stop();
-					await runtime.log?.close();
+				const detached =
+					entry.snapshot.policy.survive === "detached" &&
+					!runtime?.stopRequested &&
+					!isTerminal(entry.snapshot.state);
+				if (detached) {
+					// Outlives this daemon; the next one re-adopts it. Retire this launch's callbacks.
+					if (runtime) {
+						runtime.launch++;
+						runtime.notify?.notifier.stop();
+						await runtime.log?.close();
+					}
+					this.#persist(entry);
+					continue;
 				}
-				this.#persist(entry);
-				continue;
+				// A refused stop still closes its log; a later close error must not hide the refusal.
+				try {
+					if (!isTerminal(entry.snapshot.state)) await this.#stopEntry(entry, 2_000, "daemon exited");
+				} catch (error) {
+					failures.push(error);
+				}
+				clearTimeout(runtime?.restartTimer);
+				await runtime?.log?.close();
+			} catch (error) {
+				failures.push(error);
 			}
-			if (!isTerminal(entry.snapshot.state)) await this.#stopEntry(entry, 2_000, "daemon exited");
-			clearTimeout(runtime?.restartTimer);
-			await runtime?.log?.close();
 		}
 		await this.#disposeModules();
+		if (failures.length > 0) {
+			throw new AggregateError(failures, `Daemon shutdown failed: ${failures.map(errorMessage).join("; ")}`);
+		}
 	}
 
 	/**
@@ -2373,8 +2397,16 @@ export class UnitTable {
 		const pin = pinProcess(pending.target);
 		if (pin.kind === "unpinned") return current();
 		if (pin.kind === "pinned") {
-			if (pending.adopted) await terminateAdopted(pin.process, pending.gracefulMs, entry.snapshot.key);
-			else await terminateUnitTree(pin.process, pending.gracefulMs, pending.timeoutMs, entry.snapshot.key);
+			try {
+				if (pending.adopted) await terminateAdopted(pin.process, pending.gracefulMs, entry.snapshot.key);
+				else await terminateUnitTree(pin.process, pending.gracefulMs, pending.timeoutMs, entry.snapshot.key);
+			} catch (error) {
+				logger.warn("Unit kill refused; it stays pending", {
+					key: entry.snapshot.key,
+					error: errorMessage(error),
+				});
+				return current();
+			}
 			if (pin.process.status() === "running") return current();
 		}
 		const at = entry.pendingKills.indexOf(pending);
@@ -2803,13 +2835,7 @@ export class UnitTable {
 				timeoutMs: 2_000,
 				reap: { completion: recoverableExit },
 			});
-			if (live.kind === "pinned") {
-				try {
-					await this.#retryPendingKills(entry);
-				} catch (error) {
-					logger.warn("Failed to stop recovered unit", { id: stored.id, error: errorMessage(error) });
-				}
-			}
+			if (live.kind === "pinned") await this.#retryPendingKills(entry);
 			if (entry.pendingKills.length > 0) {
 				this.#monitorProc(entry, runtime.launch);
 				this.#persist(entry);

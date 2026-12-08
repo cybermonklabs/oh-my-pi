@@ -23,6 +23,7 @@
 ### Fixed
 
 - Daemon stops report refused signals and still-live targets as failures, and keep recovered live-unit records until an identity-pinned stop succeeds.
+- Daemon shutdowns and upgrades attempt every required stop and cleanup before reporting failures; a refused recovered stop no longer breaks unit listing or ends its background retry monitor.
 - Daemons resume inherited services recorded before process start marks were added, and retry stops after an earlier unpinned launch exits.
 - Daemon restarts refuse to replace a process that has not stopped, retaining its pending stop until process pinning recovers; a refused detached-mode change also preserves the current launch and survival policy.
 - Browser cleanup reports termination failures instead of treating a still-running browser as stopped.
