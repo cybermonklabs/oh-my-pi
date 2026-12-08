@@ -10,7 +10,7 @@ import * as url from "node:url";
 import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 
-// INFRA-8096 plan v50, spec v22 / Verification v21. The v18 group names are
+// INFRA-8096 plan v50, spec v23 / Verification v22. The v18 group names are
 // frozen external selectors. Only the public loader is used, including at the
 // before-controls. Each parameterized title identifies a real fixture execution.
 const roots: string[] = [];
@@ -747,7 +747,7 @@ describe("v18 owned acquisitions", () => {
 							: "make(import.meta.url)";
 				const declarations = `${origin === "factory" ? 'import {createRequire as make} from "node:module";' : ""}const r=${cap};${common ? "" : "export "}const capability=r;`;
 				const known = name === "literal" ? '"./b.ts"' : '["./b","ts"].join(".")';
-				const outside = name === "literal" ? '"./outside.cjs"' : '["./outside","cjs"].join(".")';
+				const outside = '["./outside","cjs"].join(".")';
 				const functions = `function known(){${runtimeBody(known)}}function outside(){${runtimeBody(outside)}}`;
 				const root = await writePackage({
 					"package.json": pkg(fixture),
@@ -768,9 +768,12 @@ describe("v18 owned acquisitions", () => {
 						record(call(cap, "capability", "./b.ts")).obj,
 						`${id}: host calls the exported capability itself`,
 					).toBe(record(mod.b).obj);
-					const native = hostRequire(path.join(root, "outside.cjs"));
-					for (const got of call(cap, "outside") as { form: string; value: Mod }[])
+					const outsidePath = path.join(root, "outside.cjs");
+					const native = hostRequire(outsidePath);
+					for (const got of call(cap, "outside") as { form: string; value: Mod }[]) {
 						expect(got.value, `${id}/${got.form}: outside remains native`).toBe(native);
+						expect(got.value.physical).toBe(outsidePath);
+					}
 					expect(events(fixture, "B")).toHaveLength(before);
 				};
 				const a = await load(path.join(root, "a.ts"), "memo");
@@ -823,7 +826,7 @@ describe("v18 owned acquisitions", () => {
 	for (const moduleName of ["node:module", "module"])
 		for (const processSource of ["process", "globalThis.process", "importedProcess"])
 			for (const sourceBinding of ["direct", "const", "let", "var"] as const)
-				for (const read of ["dot", "destructure", "computed"] as const)
+				for (const read of ["dot", "destructure", "computed", "bracket-literal"] as const)
 					for (const argument of ["literal", "computed"] as const)
 						for (const binding of ["direct", "const", "let", "var"] as const)
 							for (const base of ["own", "foreign"] as const)
@@ -843,7 +846,9 @@ describe("v18 owned acquisitions", () => {
 													? `${p}.getBuiltinModule`
 													: read === "computed"
 														? `${p}[["get","BuiltinModule"].join("")]`
-														: "destructured";
+														: read === "bracket-literal"
+															? `${p}["getBuiltinModule"]`
+															: "destructured";
 											const argumentText =
 												argument === "literal"
 													? JSON.stringify(moduleName)
@@ -881,7 +886,7 @@ async function acquisitionCase(fixture: string, acquisition: string, row: Acquis
 				: 'new URL("./foreign/base.cjs",import.meta.url)';
 	const code = common ? acquisition.replaceAll("export const unrelated=", "const unrelated=") : acquisition;
 	const r = row.resultForm === "stored" ? "const r=factory(BASE);" : "const r=(name)=>factory(BASE)(name);";
-	const runtime = `${r.replace("BASE", base)}const capability=r;function known(name){${runtimeBody("name")}}function outside(){${runtimeBody('"./outside.cjs"')}}`;
+	const runtime = `${r.replace("BASE", base)}const capability=r;function known(name){${runtimeBody("name")}}function outside(){${runtimeBody('["./outside","cjs"].join(".")')}}`;
 	const root = await writePackage({
 		"package.json": pkg("acquisition"),
 		"b.ts": source(fixture, "B"),
@@ -1026,7 +1031,13 @@ describe("v18 contexts", () => {
 					const entryResult = n > 4 ? undefined : record(await get());
 					const run = () => (entryResult ? call(entryResult, "read") : get());
 					const first = await outcome(run);
-					const firstCached = codeKeys(path.join(root, file)).length;
+					const cacheTarget = n === 5 ? entryPath : path.join(root, file);
+					// Native and contextual keys differ; retain every cached physical record, including duplicates.
+					const cacheState = () =>
+						codeKeys(cacheTarget)
+							.map(key => path.relative(root, key.split("?")[0]))
+							.sort();
+					const firstCached = cacheState();
 					const beforeRepeat = reads.snapshot();
 					const second = await outcome(run);
 					if (!native && n > 4)
@@ -1037,7 +1048,7 @@ describe("v18 contexts", () => {
 						first,
 						second,
 						firstCached,
-						finalCached: codeKeys(path.join(root, file)).length,
+						finalCached: cacheState(),
 						attempts: events(key, "body", "start").length,
 						failed: events(key, "body", "failed").length,
 						completed: events(key, "body").length,
@@ -1055,8 +1066,8 @@ describe("v18 contexts", () => {
 				failed: owned.failed,
 				completed: owned.completed,
 				sameError: owned.first.error === owned.second.error,
-				cachedAfterFirst: owned.firstCached > 0,
-				cachedFinally: owned.finalCached > 0,
+				cachedAfterFirst: owned.firstCached,
+				cachedFinally: owned.finalCached,
 			}).toEqual({
 				first: native.first.ok,
 				second: native.second.ok,
@@ -1064,8 +1075,8 @@ describe("v18 contexts", () => {
 				failed: native.failed,
 				completed: native.completed,
 				sameError: native.first.error === native.second.error,
-				cachedAfterFirst: native.firstCached > 0,
-				cachedFinally: native.finalCached > 0,
+				cachedAfterFirst: native.firstCached,
+				cachedFinally: native.finalCached,
 			});
 			if (!native.first.ok) expect(errorClass(owned.first.error)).toBe(errorClass(native.first.error));
 		});
@@ -1832,61 +1843,172 @@ describe("v18 native parity", () => {
 					});
 				}
 
-	for (const behavior of ["dynamic", "primitive", "cycle", "late"] as const) {
-		it(`NP3/${behavior} CommonJS dynamic exports, primitive values, late changes and cycles match native`, async () => {
-			const run = async (native: boolean) => {
-				const id = `NP3.${behavior}.${native}`;
-				const body =
+	for (const form of ["static", "dynamic", "runtime"] as const)
+		for (const importer of ["own", "dependency"] as const)
+			for (const mode of ["default", "memo"] as const) {
+				it(`inventories native asset interpretations NP2/napi-valid/${form}/${importer}/${mode}`, async () => {
+					const id = `NP2.napi-valid.${form}.${importer}.${mode}`;
+					const payload = await pinnedAddonPayload();
+					const run = async (native: boolean) => {
+						const work = await writePackage({ "package.json": pkg(id) });
+						return runAddonChild(
+							work,
+							[
+								'import assert from "node:assert/strict";import * as fs from "node:fs";import * as path from "node:path";',
+								...(native
+									? []
+									: [
+											`import {loadLegacyPiModule} from ${JSON.stringify(import.meta.resolve("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat"))};`,
+										]),
+								`const row=${JSON.stringify({ native, form, importer, mode })};const payload=${JSON.stringify(payload)};`,
+								NAPI_SCENARIO,
+							].join("\n"),
+							`${id}/${native ? "native" : "graph"}`,
+						);
+					};
+					const native = await run(true);
+					const owned = await run(false);
+					console.info(
+						JSON.stringify({ case: id, bun: Bun.version, sha256: payload.sha256, native, graph: owned }),
+					);
+					expect(owned.result, `${id}: a valid addon follows its same-Bun typed-import outcome`).toEqual(
+						native.result,
+					);
+				}, 120_000);
+			}
+
+	for (const behavior of ["dynamic", "primitive", "late"] as const) {
+		const run = async (native: boolean, mode: "es-import" | "require") => {
+			const id = `NP3.${behavior}.${mode}.${native}`;
+			const body =
+				behavior === "primitive"
+					? "module.exports=29;"
+					: behavior === "dynamic"
+						? 'exports["dy"+"namic"]=3;Object.defineProperty(exports,"defined",{enumerable:true,value:7});'
+						: "module.exports={value:1};module.exports.change=()=>{module.exports.value=2};module.exports.replace=()=>{module.exports={value:3}};";
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"a.cjs": `${event(id, "A", "cjs")}${body}`,
+				"b.cjs": 'const a=require("./a.cjs");module.exports={partial:a.name,loadedDuring:a.loading};',
+				"star.ts": 'export * from "./a.cjs";',
+				"e.ts":
+					'import a from "./a.cjs";export {a};export * from "./a.cjs";export const read=()=>require("./a.cjs");',
+				"e.cjs":
+					'const a=require("./a.cjs");const star=require("./star.ts");module.exports={a,star,read:()=>require("./a.cjs")};',
+			});
+			const entry = path.join(root, mode === "es-import" ? "e.ts" : "e.cjs");
+			const mod =
+				mode === "es-import"
+					? record(await (native ? nativeImport(entry) : load(entry)))
+					: native
+						? record(hostRequire(entry))
+						: valueOf(await load(entry), "cjs");
+			const first = mod.a;
+			const star = mode === "es-import" ? mod : record(mod.star);
+			const exportNames = Object.keys(Object(first)).sort();
+			const starBefore = behavior === "dynamic" ? { dynamic: star.dynamic, defined: star.defined } : star.value;
+			expect(call(mod, "read")).toBe(first);
+			let changed: unknown;
+			let replaced: unknown;
+			let changedNames: string[] | undefined;
+			let replacedNames: string[] | undefined;
+			let starChanged: unknown;
+			if (behavior === "late") {
+				const held = record(first);
+				call(held, "change");
+				const afterChange = record(call(mod, "read"));
+				expect(afterChange).toBe(held);
+				changed = afterChange.value;
+				changedNames = Object.keys(afterChange).sort();
+				starChanged = star.value;
+				call(held, "replace");
+				const afterReplace = record(call(mod, "read"));
+				expect(afterReplace).not.toBe(held);
+				expect(call(mod, "read")).toBe(afterReplace);
+				replaced = afterReplace.value;
+				replacedNames = Object.keys(afterReplace).sort();
+			}
+			expect(events(id, "A")).toHaveLength(1);
+			return {
+				names: Object.keys(mod).sort(),
+				exportNames,
+				star: {
+					names: Object.keys(star).sort(),
+					before: starBefore,
+					changed: starChanged,
+					after: behavior === "dynamic" ? { dynamic: star.dynamic, defined: star.defined } : star.value,
+				},
+				value:
 					behavior === "primitive"
-						? "module.exports=29;"
+						? first
 						: behavior === "dynamic"
-							? 'exports["dy"+"namic"]=3;Object.defineProperty(exports,"defined",{enumerable:true,value:7});'
-							: behavior === "late"
-								? "module.exports={value:1};module.exports.change=()=>{module.exports.value=2};module.exports.replace=()=>{module.exports={value:3}};"
-								: 'exports.name="a";exports.loading=module.loaded;const b=require("./b.cjs");exports.partial=b.partial;exports.loadedDuring=b.loadedDuring;';
+							? { dynamic: record(first).dynamic, defined: record(first).defined }
+							: { changed, replaced, held: record(first).value },
+				changedNames,
+				replacedNames,
+				order: state(id).events.map(({ file, phase, version }) => ({ file, phase, version })),
+			};
+		};
+		for (const mode of ["es-import", "require"] as const) {
+			it(`NP3/${behavior}/${mode} preserves CommonJS exports, star values and late changes beside its same-mode native twin`, async () => {
+				const owned = await run(false, mode);
+				const native = await run(true, mode);
+				expect(owned).toEqual(native);
+			});
+		}
+	}
+
+	for (const mode of ["es-import", "require"] as const) {
+		it(`NP3/cycle/${mode} preserves partial exports, module.loaded, export names and evaluation order beside its same-mode native twin`, async () => {
+			const run = async (native: boolean) => {
+				const id = `NP3.cycle.${mode}.${native}`;
 				const root = await writePackage({
 					"package.json": pkg(id),
-					"a.cjs": `${event(id, "A", "cjs")}${body}`,
-					"b.cjs": 'const a=require("./a.cjs");module.exports={partial:a.name,loadedDuring:a.loading};',
+					"a.cjs": `${event(id, "A", "cjs", "v1", "start")}exports.name="a";exports.loading=module.loaded;const b=require("./b.cjs");exports.partial=b.partial;exports.loadedDuring=b.loadedDuring;${event(id, "A", "cjs")}`,
+					"b.cjs": `${event(id, "B", "cjs", "v1", "start")}const a=require("./a.cjs");module.exports={partial:a.name,loadedDuring:a.loading};${event(id, "B", "cjs")}`,
 					"e.ts":
 						'import a from "./a.cjs";export {a};export * from "./a.cjs";export const read=()=>require("./a.cjs");',
+					"e.cjs": 'const a=require("./a.cjs");module.exports={a,read:()=>require("./a.cjs")};',
 				});
-				const mod = record(await (native ? nativeImport(path.join(root, "e.ts")) : load(path.join(root, "e.ts"))));
-				const first = mod.a;
+				const entry = path.join(root, mode === "es-import" ? "e.ts" : "e.cjs");
+				const mod =
+					mode === "es-import"
+						? record(await (native ? nativeImport(entry) : load(entry)))
+						: native
+							? record(hostRequire(entry))
+							: valueOf(await load(entry), "cjs");
+				const first = record(mod.a);
 				expect(call(mod, "read")).toBe(first);
-				let changed: unknown;
-				let replaced: unknown;
-				if (behavior === "late") {
-					call(record(first), "change");
-					changed = record(call(mod, "read")).value;
-					call(record(first), "replace");
-					replaced = record(call(mod, "read")).value;
+				expect(first.partial).toBe("a");
+				for (const file of ["A", "B"]) {
+					expect(events(id, file, "start")).toHaveLength(1);
+					expect(events(id, file)).toHaveLength(1);
 				}
-				expect(events(id, "A")).toHaveLength(1);
 				return {
-					names: Object.keys(mod).sort(),
-					loaded: behavior === "cycle" ? record(first).loadedDuring : undefined,
-					value:
-						behavior === "primitive"
-							? first
-							: behavior === "cycle"
-								? { partial: record(first).partial }
-								: behavior === "dynamic"
-									? { dynamic: record(first).dynamic, defined: record(first).defined }
-									: { changed, replaced, held: record(first).value },
+					loaded: { a: first.loading, b: first.loadedDuring },
+					observables: {
+						names: Object.keys(mod).sort(),
+						exportNames: Object.keys(first).sort(),
+						name: first.name,
+						partial: first.partial,
+						star: mode === "es-import" ? { name: mod.name, partial: mod.partial } : undefined,
+						order: state(id).events.map(({ file, phase, version }) => ({ file, phase, version })),
+					},
 				};
 			};
 			const owned = await run(false);
-			const nativeRun = await run(true);
-			expect({ names: owned.names, value: owned.value }).toEqual({ names: nativeRun.names, value: nativeRun.value });
-			// Bun reports module.loaded true while a CommonJS body runs under an ES import. The graph's CommonJS
-			// evaluator keeps module.loaded false there: that value is asserted for the graph and only observed for native.
-			if (behavior === "cycle") {
-				expect(owned.loaded, "NP3/cycle: module.loaded seen by the cycle partner while a is still running").toBe(
-					false,
-				);
-				state(`NP3.cycle.native-loaded`).observations.push({ bun: Bun.version, nativeLoaded: nativeRun.loaded });
-			}
+			const native = await run(true);
+			console.info(
+				JSON.stringify({
+					case: "NP3/cycle",
+					mode,
+					bun: Bun.version,
+					graphLoaded: owned.loaded,
+					nativeLoaded: native.loaded,
+				}),
+			);
+			expect(owned.loaded, `NP3/cycle/${mode}: module.loaded while a is still running`).toEqual(native.loaded);
+			expect(owned.observables).toEqual(native.observables);
 		});
 	}
 	for (const behavior of ["simple-cycle", "package-cycle", "live", "default-shape", "interop"] as const) {
@@ -2190,6 +2312,162 @@ async function observeAsset(
 	};
 }
 
+async function runAddonChild(work: string, program: string, title: string): Promise<Mod> {
+	const runner = path.join(work, "runner.ts");
+	await Bun.write(runner, program);
+	const child = Bun.spawn([process.execPath, runner], {
+		cwd: work,
+		env: {
+			...process.env,
+			HOME: path.join(work, "home"),
+			TMPDIR: work,
+			PI_CODING_AGENT_DIR: path.join(work, "agent"),
+			BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(work, "cache"),
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exit] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(exit, `${title}: isolated addon assertions\n${stdout}\n${stderr}`).toBe(0);
+	return record(JSON.parse(stdout));
+}
+
+interface AddonPayload {
+	file: string;
+	sha256: string;
+	control: Mod;
+}
+let addonPayloadPromise: Promise<AddonPayload> | undefined;
+async function pinnedAddonPayload(): Promise<AddonPayload> {
+	if (addonPayloadPromise) return addonPayloadPromise;
+	addonPayloadPromise = (async () => {
+		const nativeDir = path.dirname(url.fileURLToPath(import.meta.resolve("@oh-my-pi/pi-natives")));
+		const tag = `${process.platform}-${process.arch}`;
+		const names =
+			process.arch === "x64"
+				? [`pi_natives.${tag}-modern.node`, `pi_natives.${tag}-baseline.node`, `pi_natives.${tag}.node`]
+				: [`pi_natives.${tag}.node`];
+		const candidates = names.map(name => path.join(nativeDir, name));
+		let file: string | undefined;
+		let sha256: string | undefined;
+		for (const candidate of candidates) {
+			try {
+				sha256 = new Bun.CryptoHasher("sha256").update(await Bun.file(candidate).arrayBuffer()).digest("hex");
+				file = candidate;
+				break;
+			} catch (error) {
+				if (!isRecord(error) || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) throw error;
+			}
+		}
+		assert(
+			file && sha256,
+			`NP2/napi-valid requires the provisioned repository addon; expected one of: ${candidates.join(", ")}`,
+		);
+		const work = await writePackage({ "package.json": pkg("addon-control") });
+		const control = await runAddonChild(
+			work,
+			[
+				'import assert from "node:assert/strict";import {createRequire} from "node:module";',
+				`const addon=createRequire(import.meta.url)(${JSON.stringify(file)});`,
+				'assert.equal(typeof addon.visibleWidth,"function");',
+				'const widths=[addon.visibleWidth("plain",4),addon.visibleWidth("A\\x1b[31mB\\x1b[0m\\t界",4)];',
+				"assert.deepEqual(widths,[5,8]);",
+				"process.stdout.write(JSON.stringify({names:Object.keys(addon).sort(),widths,bun:Bun.version}));",
+			].join("\n"),
+			"NP2/napi-valid native require control",
+		);
+		expect(control.bun).toBe(Bun.version);
+		console.info(JSON.stringify({ case: "NP2/napi-valid/control", file, sha256, ...control }));
+		return { file, sha256, control };
+	})();
+	return addonPayloadPromise;
+}
+
+// The payload is immutable. Reloads edit the importer, while a fresh native
+// query controls the addon's record identity without rebuilding or rewriting it.
+const NAPI_SCENARIO = String.raw`
+const root=path.join(import.meta.dir,"fixture");
+const dir=row.importer==="own"?root:path.join(root,"node_modules/holder");
+await fs.promises.mkdir(dir,{recursive:true});
+await Bun.write(path.join(root,"package.json"),JSON.stringify({name:"addon-fixture",type:"module"}));
+const asset=path.join(dir,"asset.js");
+await fs.promises.copyFile(payload.file,asset);
+assert.equal(new Bun.CryptoHasher("sha256").update(await Bun.file(asset).arrayBuffer()).digest("hex"),payload.sha256);
+const importer=(version,nativeReload=false)=>{
+	const name=JSON.stringify("./asset.js"+(nativeReload?"?native-reload=2":""));
+	const body=row.form==="static"
+		?"import * as addon from "+name+' with {type:"napi"};export const read=()=>addon;'
+		:row.form==="dynamic"
+			?'export const read=()=>import('+name+',{with:{type:"napi"}});'
+			:'export const read=options=>import('+name+',options);';
+	return body+"export const version="+version+";";
+};
+await Bun.write(path.join(dir,"importer.ts"),importer(1));
+if(row.importer==="dependency"){
+	await Bun.write(path.join(dir,"package.json"),JSON.stringify({name:"holder",type:"module",exports:"./importer.ts"}));
+	await Bun.write(path.join(root,"node_modules/outer/package.json"),JSON.stringify({name:"outer",type:"module",exports:"./index.ts"}));
+	await Bun.write(path.join(root,"node_modules/outer/index.ts"),'export * from "holder";');
+}
+const entry=path.join(root,"e.ts");
+await Bun.write(entry,row.importer==="own"?'export * from "./importer.ts";':'export * from "outer";');
+const diagnostics=[];
+const observe=async(run)=>{
+	const reads=[];
+	const logged=(name,value)=>new Proxy(value,{
+		get(target,key,receiver){reads.push(name+".get:"+String(key));return Reflect.get(target,key,receiver)},
+		ownKeys(target){reads.push(name+".keys");return Reflect.ownKeys(target)},
+		getOwnPropertyDescriptor(target,key){reads.push(name+".descriptor:"+String(key));return Reflect.getOwnPropertyDescriptor(target,key)}
+	});
+	const options=logged("options",{with:logged("attributes",{type:"napi"})});
+	let mod,namespace;
+	try{
+		mod=await run();
+		namespace=await mod.read(...(row.form==="runtime"?[options]:[]));
+	}catch(error){
+		const message=error instanceof Error?error.message:String(error);
+		diagnostics.push({error:error?.constructor?.name??typeof error,message});
+		const messageClass=message.replaceAll(root,"<root>").replaceAll("importer-reload.ts","importer.ts").replaceAll("e-reload.ts","e.ts").replace(/\?(?:omp-native-import=napi(?:&mtime=\d+)?|native-reload=2|mtime=\d+|omp-context=\d+)/g,"");
+		return {mod,summary:{ok:false,version:mod?.version,error:error?.constructor?.name??typeof error,messageClass,reads}};
+	}
+	const addon=namespace.default??namespace;
+	assert.deepEqual(Object.keys(addon).sort(),payload.control.names);
+	assert.equal(typeof addon.visibleWidth,"function");
+	const widths=[addon.visibleWidth("plain",4),addon.visibleWidth("A\x1b[31mB\x1b[0m\t界",4)];
+	assert.deepEqual(widths,payload.control.widths);
+	return {mod,namespace,addon,summary:{ok:true,version:mod.version,names:Object.keys(namespace).sort(),addonNames:Object.keys(addon).sort(),widths,reads}};
+};
+const run=()=>row.native?import(entry):loadLegacyPiModule(entry,row.mode==="memo"?{reload:false}:{});
+const first=await observe(run);
+const repeated=await observe(()=>first.mod??run());
+assert.deepEqual(repeated.summary,first.summary);
+if(first.summary.ok){
+	assert.equal(repeated.namespace,first.namespace);
+	assert.equal(repeated.addon,first.addon);
+	assert.equal(repeated.addon.visibleWidth,first.addon.visibleWidth);
+}
+await Bun.write(path.join(dir,"importer.ts"),importer(2));
+let reload=run;
+if(row.native&&row.mode==="default"){
+	await Bun.write(path.join(dir,"importer-reload.ts"),importer(2,true));
+	const nextEntry=path.join(root,"e-reload.ts");
+	await Bun.write(nextEntry,"export * from "+JSON.stringify("./"+path.relative(root,path.join(dir,"importer-reload.ts")).split(path.sep).join("/"))+";");
+	reload=()=>import(nextEntry);
+}
+const changed=await observe(reload);
+let identity;
+if(first.summary.ok&&changed.summary.ok){
+	assert.equal(changed.mod===first.mod,row.mode==="memo");
+	assert.equal(changed.mod.version,row.mode==="memo"?1:2);
+	identity={namespace:changed.namespace===first.namespace,addon:changed.addon===first.addon,export:changed.addon.visibleWidth===first.addon.visibleWidth};
+	if(row.mode==="memo")assert.deepEqual(identity,{namespace:true,addon:true,export:true});
+}
+process.stdout.write(JSON.stringify({result:{first:first.summary,repeated:repeated.summary,changed:changed.summary,identity},diagnostics}));
+`;
+
 interface HostRow {
 	id: string;
 	root: "real" | "symlink";
@@ -2368,8 +2646,8 @@ if(row.id==="HB-a"){
   else if(row.reach==="require")code='export const p=require('+JSON.stringify(P)+');';
   else code=importer("p",row.reach==="file"?fileURL:row.reach==="relative"?relative(importerPath):row.reach==="imports"?"#fixture":P)+"export {p};";
   if(row.importer==="dependency"){
-    await write("node_modules/dep/package.json",packageJson("dep",{exports:"./index.ts",imports:{"#fixture":"./via.ts"}}));
-    await write("node_modules/dep/via.ts","export * from "+JSON.stringify(P)+";");
+    await write("node_modules/dep/package.json",packageJson("dep",{exports:"./index.ts",imports:{"#fixture":row.reach==="imports"?"@oh-my-pi/pi-coding-agent/context-fixture":"./via.ts"}}));
+    if(row.reach!=="imports")await write("node_modules/dep/via.ts","export * from "+JSON.stringify(P)+";");
     await write("node_modules/dep/index.ts",code);code='export {p} from "dep";';
   }
   const before=log().length;
@@ -2378,7 +2656,7 @@ if(row.id==="HB-a"){
   assert.equal(mod.p.obj,hostRecord.obj);
   assert.equal((await import(P)).obj,hostRecord.obj);
   assert.equal(log().filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,0);
-  assert.equal(log().length-before,1);
+  assert.deepEqual(log().slice(before).map(e=>e.key),[fileURL]);
   assert.equal(native.cache[P].exports.obj,hostRecord.obj);
   asserted="native identity at every non-own reach";
 }else if(row.id==="HB-b"){
@@ -2394,7 +2672,7 @@ if(row.id==="HB-a"){
     const nativeP=native(P);assert.notEqual(nativeP.obj,mod.p.obj);
     assert.equal(native.cache[P].exports.obj,nativeP.obj);
     assert.equal(log().filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,1);
-    assert.equal(log().filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).length,1);
+    assert.deepEqual(log().filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).map(e=>e.key),[fileURL]);
     asserted="one contextual record at every own reach";
   }finally{await removeWithRetries(ownDir)}
 }else if(row.id==="HB-c"){
@@ -2416,7 +2694,7 @@ if(row.id==="HB-a"){
     if(beforeNative)assert.equal(hp,beforeNative);
     assert.equal((await import(P)).obj,hp.obj);assert.equal(native.cache[P].exports.obj,hp.obj);
     assert.equal(log().filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,1);
-    assert.equal(log().filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).length,1);
+    assert.deepEqual(log().filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).map(e=>e.key),[fileURL]);
     release.resolve();const am=await aPromise;assert.equal(am.p.obj,ap.obj);
     assert.equal(native(P),hp);assert.equal(xm.p.obj,hp.obj);
     assert.equal(log().length,2);
@@ -2446,7 +2724,7 @@ if(row.id==="HB-a"){
     const evaluations=globalThis[Symbol.for("HB.ordinary")];
     assert.equal(evaluations.filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,2);
     assert.equal(globalThis[Symbol.for("HB.child")].filter(e=>/[?&](mtime|omp-context)=/.test(e.key)).length,2);
-    assert.equal(globalThis[Symbol.for("HB.child")].filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).length,own?0:1);
+    assert.deepEqual(globalThis[Symbol.for("HB.child")].filter(e=>!/[?&](mtime|omp-context)=/.test(e.key)).map(e=>e.key),own?[]:[url.pathToFileURL(fs.realpathSync(child)).href]);
     asserted="ordinary classification and edited reload";
   }finally{if(row.population==="example")await fs.promises.rm(entry,{force:true});if(nested)await removeWithRetries(packageRoot)}
 }
