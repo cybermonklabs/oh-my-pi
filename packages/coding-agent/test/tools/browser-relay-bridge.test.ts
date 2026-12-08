@@ -1640,6 +1640,170 @@ describe("RelayBridge multiple extension instances", () => {
 		});
 	}
 
+	// B12 — Source-derived prediction, not a run: 7e5490dd leaves tab.announced globally true after extClosed.
+	// With the original attach settled, attachesCutOff is empty, so reconnect gives the offline client neither
+	// targetCreated nor attachedToTarget. Predicted at the fixed head: catch up that client without duplicating
+	// the first client's two target announcements or replacing its existing session.
+	it("catches up discovery and auto-attach enabled offline without duplicating an existing client's targets or session", async () => {
+		const bridge = new RelayBridge({});
+		const ext = new FakeExtSocket();
+		connect(bridge, ext, [tab({ tabId: 1 })]);
+		const first = new FakeCdpSocket();
+		const firstConn = bridge.cdpConnected(first);
+		bridge.cdpMessage(
+			firstConn,
+			JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+		);
+		bridge.cdpMessage(
+			firstConn,
+			JSON.stringify({
+				id: ++msgSeq,
+				method: "Target.setAutoAttach",
+				params: { autoAttach: true, flatten: true, waitForDebuggerOnStart: false },
+			}),
+		);
+		ack(bridge, ext, "attach");
+		await flush();
+		expect(ext.pending("attach")).toHaveLength(0);
+		const created = (cdp: FakeCdpSocket) => cdp.messages.filter(message => message.method === "Target.targetCreated");
+		const attached = (cdp: FakeCdpSocket) =>
+			cdp.messages.filter(message => message.method === "Target.attachedToTarget");
+		const firstCreated = created(first);
+		const firstAttached = attached(first);
+		expect(firstCreated).toHaveLength(2);
+		expect(firstCreated).toMatchObject([
+			{ params: { targetInfo: { targetId: `TAB${ANON}.1`, type: "tab" } } },
+			{ params: { targetInfo: { targetId: pageId(1), type: "page" } } },
+		]);
+		expect(firstAttached).toHaveLength(1);
+		expect(firstAttached).toMatchObject([{ params: { targetInfo: { targetId: `TAB${ANON}.1` } } }]);
+
+		// No attach is in flight when the extension goes offline; the first client's session survives.
+		bridge.extClosed(ext);
+		const offline = new FakeCdpSocket();
+		const offlineConn = bridge.cdpConnected(offline);
+		bridge.cdpMessage(
+			offlineConn,
+			JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+		);
+		bridge.cdpMessage(
+			offlineConn,
+			JSON.stringify({
+				id: ++msgSeq,
+				method: "Target.setAutoAttach",
+				params: { autoAttach: true, flatten: true, waitForDebuggerOnStart: false },
+			}),
+		);
+		await flush();
+		expect(created(offline)).toHaveLength(0);
+		expect(attached(offline)).toHaveLength(0);
+
+		const reconnected = new FakeExtSocket();
+		connect(bridge, reconnected, [tab({ tabId: 1 })], []);
+		ack(bridge, reconnected, "attach");
+		await flush();
+		expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(1)]);
+		expect(created(offline)).toHaveLength(2);
+		expect(created(offline)).toMatchObject([
+			{ params: { targetInfo: { targetId: `TAB${ANON}.1`, type: "tab" } } },
+			{ params: { targetInfo: { targetId: pageId(1), type: "page" } } },
+		]);
+		expect(attached(offline)).toHaveLength(1);
+		expect(attached(offline)).toMatchObject([{ params: { targetInfo: { targetId: `TAB${ANON}.1` } } }]);
+		expect(created(first)).toEqual(firstCreated);
+		expect(attached(first)).toEqual(firstAttached);
+		expect(first.messages.filter(message => message.method === "Target.detachedFromTarget")).toEqual([]);
+	});
+
+	// B13 — Forced wire schedule: settle initial auto-attach, then omit and restore tab 2 on the same socket to start
+	// #attachForAutoAttach. Hold that RPC, omit and restore tab 2 again, attach its replacement, then answer the old RPC.
+	// Same-socket hellos do not reject pending RPCs; omission does not add a removed id, so tabUpdated can restore it.
+	// Source-derived prediction, not a run: 7e5490dd reaches bridge.ts:1910-1912 with ok=true and a replaced TabState.
+	// #retractTab(oldTab) removes the replacement's sessions by tabKey, then #detachIfUnheld sends detach for it.
+	// Predicted at the fixed head: the stale continuation leaves the replacement's targets and sessions intact.
+	it("keeps a replacement tab attached when an older auto-attach succeeds after same-socket omission and restoration", async () => {
+		const bridge = new RelayBridge({});
+		const ext = new FakeExtSocket();
+		const baseline = tab({ tabId: 1, url: "https://example.com/stable" });
+		const original = tab({ tabId: 2, url: "https://example.com/live" });
+		connectInstance(bridge, ext, "chrome", [baseline, original], [], "run-1");
+		const cdp = new FakeCdpSocket();
+		const connId = bridge.cdpConnected(cdp);
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({ id: ++msgSeq, method: "Target.setDiscoverTargets", params: { discover: true } }),
+		);
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({
+				id: ++msgSeq,
+				method: "Target.setAutoAttach",
+				params: { autoAttach: true, flatten: true, waitForDebuggerOnStart: false },
+			}),
+		);
+		ack(bridge, ext, "attach");
+		await flush();
+		expect(ext.pending("attach")).toHaveLength(0);
+		expect(cdp.attachedSessions()).toHaveLength(2);
+
+		const omittedHello = JSON.stringify({
+			t: "hello",
+			instanceId: "chrome",
+			browserSession: "run-1",
+			userAgent: "test",
+			browserVersion: "Chrome/151.0.0.0",
+			discardedTabsProtocol: 1,
+			tabs: [baseline],
+			attachedTabIds: [1],
+		});
+		// The first restoration starts an announcement-driven attach, not the initial setAutoAttach command's attach.
+		bridge.extMessage(ext, omittedHello);
+		bridge.extMessage(ext, JSON.stringify({ t: "tabUpdated", tab: original }));
+		const staleAttach = ext.pending("attach").find(rpc => rpc.tabId === 2);
+		if (!staleAttach) throw new Error("no auto-attach RPC pending for the restored tab");
+
+		// Keep this socket and browser run: replacing the socket would reject the held RPC instead of succeeding late.
+		bridge.extMessage(ext, omittedHello);
+		expect(ext.closed).toBeFalse();
+		expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(1, "chrome/run-1")]);
+		const replacement = tab({ tabId: 2, url: "https://example.com/replacement" });
+		const restoredAt = cdp.messages.length;
+		bridge.extMessage(ext, JSON.stringify({ t: "tabUpdated", tab: replacement }));
+		const replacementAttach = ext.pending("attach").find(rpc => rpc.tabId === 2 && rpc.id !== staleAttach.id);
+		if (!replacementAttach) throw new Error("no auto-attach RPC pending for the replacement tab");
+		expect(ext.pending("attach").map(rpc => rpc.id)).toEqual([staleAttach.id, replacementAttach.id]);
+		ext.markAcked(replacementAttach.id);
+		bridge.extMessage(ext, JSON.stringify({ t: "rpcResult", id: replacementAttach.id, ok: true, result: {} }));
+		await flush();
+		expect(
+			cdp.messages.slice(restoredAt).filter(message => message.method === "Target.attachedToTarget"),
+		).toMatchObject([{ params: { targetInfo: { targetId: `TAB${instanceCode("chrome/run-1")}.2` } } }]);
+		expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([
+			[pageId(1, "chrome/run-1"), baseline.url],
+			[pageId(2, "chrome/run-1"), replacement.url],
+		]);
+		expect(ext.rpcs("detach")).toHaveLength(0);
+		const settledAt = cdp.messages.length;
+		const sessions = cdp.attachedSessions();
+
+		ext.markAcked(staleAttach.id);
+		bridge.extMessage(ext, JSON.stringify({ t: "rpcResult", id: staleAttach.id, ok: true, result: {} }));
+		await flush();
+		expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([
+			[pageId(1, "chrome/run-1"), baseline.url],
+			[pageId(2, "chrome/run-1"), replacement.url],
+		]);
+		expect(
+			cdp.messages
+				.slice(settledAt)
+				.filter(
+					message => message.method === "Target.detachedFromTarget" || message.method === "Target.targetDestroyed",
+				),
+		).toEqual([]);
+		expect(cdp.attachedSessions()).toEqual(sessions);
+		expect(ext.rpcs("detach").filter(rpc => rpc.tabId === 2)).toEqual([]);
+	});
+
 	it("replaces the socket, resets runtime state, and keeps the registry when the same instance reconnects", async () => {
 		const bridge = new RelayBridge({});
 		const first = new FakeExtSocket();
