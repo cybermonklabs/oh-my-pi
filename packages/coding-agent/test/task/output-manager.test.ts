@@ -105,6 +105,14 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("__advisor")).toBe("__advisor-2");
 		// Unrelated names that begin like a reserved name are unaffected.
 		expect(await mgr.allocate("__advisor-notes")).toBe("__advisor-notes");
+	});
+
+	it("cleans the pinned-HUD toggle sentinel so a task can't collide with it", async () => {
+		const mgr = new AgentOutputManager(() => null);
+		const toggleId = "@omp:toggle-pinned-hud";
+		// Cleaning prevents a task ID from matching the jump-list expander's click target.
+		expect(await mgr.allocate(toggleId)).not.toBe(toggleId);
+		// Unrelated names that begin like a reserved name are unaffected.
 		expect(await mgr.allocate("omp-other")).toBe("omp-other");
 	});
 
@@ -133,6 +141,7 @@ describe("AgentOutputManager", () => {
 		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
 		expect(await mgr.allocate("local")).toBe("Anna.local");
 		expect(await mgr.allocate("mcp")).toBe("Anna.mcp");
+		expect(await mgr.allocate("url-search")).toBe("Anna.url-search");
 	});
 
 	it("reserves Windows device names for a top-level id, in any letter case", async () => {
