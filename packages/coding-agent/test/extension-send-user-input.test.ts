@@ -25,6 +25,7 @@ import type {
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import type { RpcCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -393,8 +394,10 @@ describe("pi.sendUserInput", () => {
 	});
 });
 
-/** Frames a real RPC-mode process writes while a bridge extension forwards each input through `sendUserInput`. */
-async function runRpcBridge(inputs: string[]): Promise<{ frames: Record<string, unknown>[]; results: unknown[] }> {
+/** Sends RPC commands in response order, collecting bridge results alongside the client's frames. */
+async function runRpcBridge(
+	commands: RpcCommand[],
+): Promise<{ frames: Record<string, unknown>[]; results: unknown[] }> {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-rpc-${Snowflake.next()}-`));
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "send-user-input-rpc-agent.ts")], {
 		cwd: directory,
@@ -407,10 +410,9 @@ async function runRpcBridge(inputs: string[]): Promise<{ frames: Record<string, 
 	const stderr = new Response(child.stderr).text();
 	const frames: Record<string, unknown>[] = [];
 	const results: unknown[] = [];
+	let completed = 0;
 	const send = async (index: number): Promise<void> => {
-		child.stdin.write(
-			`${JSON.stringify({ type: "prompt", id: `p${index}`, message: `/bridge ${inputs[index]}` })}\n`,
-		);
+		child.stdin.write(`${JSON.stringify({ ...commands[index], id: `p${index}` })}\n`);
 		await child.stdin.flush();
 	};
 	try {
@@ -418,28 +420,67 @@ async function runRpcBridge(inputs: string[]): Promise<{ frames: Record<string, 
 		for await (const frame of readJsonl<unknown>(child.stdout)) {
 			if (!isRecord(frame)) continue;
 			frames.push(frame);
-			if (frame.type !== "extension_ui_request" || frame.method !== "notify") continue;
-			results.push(JSON.parse(String(frame.message)));
-			if (results.length === inputs.length) break;
-			await send(results.length);
+			if (frame.type === "extension_ui_request" && frame.method === "notify") {
+				results.push(JSON.parse(String(frame.message)));
+			}
+			if (frame.type !== "response" || frame.id !== `p${completed}`) continue;
+			completed++;
+			if (completed === commands.length) break;
+			await send(completed);
 		}
 	} finally {
 		child.stdin.end();
 		await child.exited;
 		await removeWithRetries(directory);
 	}
-	if (results.length !== inputs.length) throw new Error(`RPC bridge ended early: ${await stderr}`);
+	if (completed !== commands.length) throw new Error(`RPC bridge ended early: ${await stderr}`);
 	return { frames, results };
 }
 
 describe("pi.sendUserInput in RPC mode", () => {
-	it("runs a built-in with the hooks RPC gives typed input, so the client sees its output and the new title", async () => {
-		const { frames, results } = await runRpcBridge(["/rename Bridge title"]);
+	it("keeps typed and extension rename notifications on the durable session after provider rotation", async () => {
+		const { frames, results } = await runRpcBridge([
+			{ type: "get_state" },
+			{ type: "prompt", message: "/session info" },
+			{ type: "prompt", message: "/fresh" },
+			{ type: "prompt", message: "/session info" },
+			{ type: "prompt", message: "/rename Typed title" },
+			{ type: "get_state" },
+			{ type: "prompt", message: "/bridge /rename Bridge title" },
+			{ type: "get_state" },
+		]);
 
 		expect(results).toEqual([{ handled: "command", output: "Session renamed to Bridge title." }]);
 		expect(frames).toContainEqual(
 			expect.objectContaining({ type: "command_output", text: "Session renamed to Bridge title." }),
 		);
-		expect(frames).toContainEqual(expect.objectContaining({ type: "session_info_update", title: "Bridge title" }));
+		expect(frames).toContainEqual(
+			expect.objectContaining({ type: "command_output", text: "Session renamed to Typed title." }),
+		);
+		const states = frames.flatMap(frame =>
+			frame.type === "response" && frame.command === "get_state" && isRecord(frame.data) ? [frame.data] : [],
+		);
+		expect(states).toHaveLength(3);
+		const durableId = states[0]!.sessionId;
+		expect(durableId).toEqual(expect.any(String));
+		expect(states[1]).toMatchObject({ sessionId: durableId, sessionName: "Typed title" });
+		expect(states[2]).toMatchObject({ sessionId: durableId, sessionName: "Bridge title" });
+
+		// `/session info` reports the live provider id; `/fresh` must rotate it, not the durable conversation.
+		const providerIds = frames.flatMap(frame => {
+			if (frame.type !== "command_output" || typeof frame.text !== "string") return [];
+			const match = /^Session: ([^\n]+)\n/.exec(frame.text);
+			return match ? [match[1]!] : [];
+		});
+		expect(providerIds).toHaveLength(2);
+		expect(providerIds[0]).toBe(durableId);
+		expect(providerIds[1]).not.toBe(durableId);
+
+		const titleUpdates = frames.filter(frame => frame.type === "session_info_update");
+		expect(titleUpdates).toEqual([
+			{ type: "session_info_update", title: "Typed title", sessionId: durableId },
+			{ type: "session_info_update", title: "Bridge title", sessionId: durableId },
+		]);
+		expect(titleUpdates.map(frame => frame.sessionId)).not.toContain(providerIds[1]);
 	}, 30_000);
 });

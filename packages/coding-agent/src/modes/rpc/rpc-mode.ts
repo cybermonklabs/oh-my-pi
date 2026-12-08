@@ -2051,7 +2051,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		refreshCommands: emitAvailableCommandsUpdate,
 		reloadPlugins: reloadPluginState,
 		notifyTitleChanged: async () => {
-			output({ type: "session_info_update", title: session.sessionName, sessionId: session.sessionId });
+			output({
+				type: "session_info_update",
+				title: session.sessionName,
+				sessionId: session.sessionManager.getSessionId(),
+			});
 		},
 		notifyConfigChanged: async () => {
 			output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
