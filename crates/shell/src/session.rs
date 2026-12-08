@@ -478,7 +478,7 @@ impl Merge {
 /// `OLDPWD`, the directory stack), which pi sets for every command; the
 /// command hash table, a cache ([`flush_hash`] empties it when `PATH`
 /// carries); the shell's bookkeeping (`$_`, history, counters); and the
-/// process state a fork does not copy (jobs, scopes).
+/// process state a fork does not copy (jobs, scopes, kept statuses).
 fn carried(key: Key<'_>) -> bool {
 	match key {
 		Key::Var(name) => !matches!(name.as_bytes(), b"PWD" | b"OLDPWD"),
@@ -510,7 +510,8 @@ fn carried(key: Key<'_>) -> bool {
 		| Key::Job(_)
 		| Key::Proc(_)
 		| Key::Scope(_)
-		| Key::Local { .. } => false,
+		| Key::Local { .. }
+		| Key::BgPid(_) => false,
 	}
 }
 
