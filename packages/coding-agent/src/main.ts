@@ -1329,6 +1329,7 @@ export async function createSessionManager(
 				sessionId,
 			});
 		} catch (err) {
+			if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
 			if (!(err instanceof ForkSourceNotFoundError)) throw err;
 			throw isPath ? new SessionResolutionError(err.message, SESSION_NOT_FOUND_HINT) : sessionNotFound(forkSource);
 		}
@@ -1379,12 +1380,17 @@ export async function createSessionManager(
 	}
 	// A named session is new: it never auto-resumes.
 	if (sessionDir || sessionId !== undefined) {
-		return SessionManager.create(
-			cwd,
-			sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
-			undefined,
-			{ sessionId },
-		);
+		try {
+			return SessionManager.create(
+				cwd,
+				sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
+				undefined,
+				{ sessionId },
+			);
+		} catch (err) {
+			if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
+			throw err;
+		}
 	}
 	// Auto-resume behaves like --continue (marking it, so the session's model/thinking are restored);
 	// an explicit startup goal starts fresh.

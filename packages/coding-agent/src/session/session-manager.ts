@@ -120,6 +120,7 @@ import {
 	parseSessionFileName,
 	type PickerListing,
 	resolveExplicitSessionId,
+	SessionIdError,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -1422,17 +1423,17 @@ export class SessionManager {
 
 	/**
 	 * Hold this process's ownership claim on `#sessionId`, moving it off a
-	 * previous session. Only write paths claim, so the first process to write a
-	 * session owns it and inspection (`omp share`, `--export`, `render`) never
-	 * does. A failed claim is retried on the next write, so a writer takes over
-	 * once the owner closed the session or exited.
+	 * previous session. New drafts and write paths claim; inspection
+	 * (`omp share`, `--export`, `render`) never does. Returns false when the
+	 * storage refuses the claim. Existing-session writers retry on their next
+	 * write; a caller-chosen new id must fail before publishing its breadcrumb.
 	 */
-	#claimSession(options?: { draftCwd?: string; draftDirectories?: readonly string[] }): void {
+	#claimSession(options?: { draftCwd?: string; draftDirectories?: readonly string[] }): boolean {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
-		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
+		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return true;
 		const current = this.#sessionClaim;
-		if (current?.sessionId === sessionId && current.release) return;
+		if (current?.sessionId === sessionId && current.release) return true;
 		SessionManager.#releaseClaimRef(current);
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
@@ -1442,6 +1443,7 @@ export class SessionManager {
 			release: this.#storage.claimSession(sessionId, sessionFile, options) ?? undefined,
 			refs: 1,
 		};
+		return this.#sessionClaim.release !== undefined;
 	}
 
 	/**
@@ -2503,7 +2505,10 @@ export class SessionManager {
 			this.#sessionFile =
 				forcedSessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
-			this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
+			const claimed = this.#claimSession({ draftCwd: this.#cwd, draftDirectories: this.#additionalDirectories });
+			if (!claimed && options?.sessionId !== undefined) {
+				throw new SessionIdError(`Session id ${this.#sessionId} is already in use.`);
+			}
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;

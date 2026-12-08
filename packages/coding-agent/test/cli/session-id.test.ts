@@ -2,15 +2,16 @@
  * Launcher-chosen session ids use the current open-or-create path, reserve unwritten sessions,
  * and reject invalid input before session selection. A full resume id never selects a longer id.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { restartArgv } from "@oh-my-pi/pi-coding-agent/cli/flag-tables";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
-import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { resolveExplicitSessionId, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import * as sessionPaths from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -55,6 +56,7 @@ async function storeSession(storage: SessionStorage, dir: string, id: string, cw
 
 const clients: SQL[] = [];
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await Promise.all(clients.splice(0).map(client => client.end()));
 });
 
@@ -147,6 +149,31 @@ describe("omp --session-id", () => {
 		}
 	});
 
+	it.each(["create", "fork"] as const)(
+		"refuses a failed %s claim after a free-id probe without publishing a session or breadcrumb",
+		async kind => {
+			using dir = TempDir.createSync("@omp-session-id-lost-claim-");
+			const source =
+				kind === "fork"
+					? await storeSession(new FileSessionStorage(), dir.path(), OTHER_ID, dir.path(), EARLIER)
+					: undefined;
+			const before = fs.readdirSync(dir.path()).sort();
+			expect(await resolveExplicitSessionId(SESSION_ID, { sessionDir: dir.path(), resume: "never" })).toBe("create");
+			const claim = vi.spyOn(FileSessionStorage.prototype, "claimSession").mockReturnValue(null);
+			const breadcrumb = vi.spyOn(sessionPaths, "writeTerminalBreadcrumb").mockImplementation(() => {});
+			const parsed = { ...parseArgs(["--session-id", SESSION_ID]), sessionDir: dir.path(), fork: source };
+
+			await expect(createSessionManager(parsed, dir.path(), settings())).rejects.toMatchObject({
+				name: "SessionResolutionError",
+				message: `Session id ${SESSION_ID} is already in use.`,
+				hint: expect.stringContaining("--session-id"),
+			});
+			expect(claim).toHaveBeenCalledTimes(1);
+			expect(breadcrumb).not.toHaveBeenCalled();
+			expect(fs.readdirSync(dir.path()).sort(), "no failed launch transcript was published").toEqual(before);
+		},
+	);
+
 	it("refuses an id another live process has claimed, before that process writes anything", async () => {
 		using dir = TempDir.createSync("@omp-session-id-claimed-");
 		const owner = await createSessionManager(
@@ -200,6 +227,91 @@ describe("omp --session-id", () => {
 			expect(parsed.resume).toBe(SESSION_ID);
 			expect(parsed.sessionId).toBeUndefined();
 			expect(fs.readdirSync(dir.path()).sort(), "no extra session file was written").toEqual(before);
+		} finally {
+			await manager?.close();
+		}
+	});
+
+	it.each(["current.jsonl", `2026-11-01T10-00-00-000Z_${OTHER_ID}.jsonl`])(
+		"reopens the stored header id from %s instead of creating a duplicate",
+		async name => {
+			using dir = TempDir.createSync("@omp-session-id-renamed-");
+			const storage = new FileSessionStorage();
+			const original = await storeSession(storage, dir.path(), SESSION_ID, dir.path(), EARLIER);
+			const renamed = path.join(dir.path(), name);
+			await storage.rename(original, renamed);
+			const before = fs.readdirSync(dir.path()).sort();
+			const parsed = { ...parseArgs(["--session-id", SESSION_ID]), sessionDir: dir.path() };
+			const manager = await createSessionManager(parsed, dir.path(), settings());
+			try {
+				expect(manager?.getSessionFile()).toBe(renamed);
+				expect(manager?.getSessionId()).toBe(SESSION_ID);
+				expect(manager?.getEntries().filter(entry => entry.type === "message")).toHaveLength(2);
+				expect(fs.readdirSync(dir.path()).sort()).toEqual(before);
+			} finally {
+				await manager?.close();
+			}
+		},
+	);
+
+	it.each(["fork", "no-session"] as const)("refuses a stored header id on the create-only %s path", async kind => {
+		using dir = TempDir.createSync("@omp-session-id-header-collision-");
+		const storage = new FileSessionStorage();
+		const original = await storeSession(storage, dir.path(), SESSION_ID, dir.path(), EARLIER);
+		await storage.rename(original, path.join(dir.path(), "current.jsonl"));
+		const source = await storeSession(storage, dir.path(), OTHER_ID, dir.path(), LATER);
+		const before = fs.readdirSync(dir.path()).sort();
+		const parsed = {
+			...parseArgs(["--session-id", SESSION_ID, ...(kind === "fork" ? ["--fork", source] : ["--no-session"])]),
+			sessionDir: dir.path(),
+		};
+
+		await expect(createSessionManager(parsed, dir.path(), settings())).rejects.toMatchObject({
+			name: "SessionResolutionError",
+			message: `Session id ${SESSION_ID} is already in use.`,
+		});
+		expect(fs.readdirSync(dir.path()).sort()).toEqual(before);
+	});
+
+	it("finds renamed SQL headers through the supplied storage for resume and create-only collision checks", async () => {
+		const storage = await sqlStorage();
+		const dir = path.resolve("/sessions/session-id-header");
+		const longer = await storeSession(storage, dir, LONGER_ID, "/work", LATER);
+		await storage.rename(longer, path.join(dir, "longer.jsonl"));
+		expect(await resolveExplicitSessionId(SESSION_ID, { sessionDir: dir, resume: "never" }, storage)).toBe("create");
+
+		const original = await storeSession(storage, dir, SESSION_ID, "/work", EARLIER);
+		const renamed = path.join(dir, "current.jsonl");
+		await storage.rename(original, renamed);
+		expect(await resolveExplicitSessionId(SESSION_ID, { sessionDir: dir, resume: "local" }, storage)).toBe("resume");
+		expect((await resolveResumableSession(SESSION_ID, "/work", dir, storage))?.session.path).toBe(renamed);
+		await expect(
+			resolveExplicitSessionId(SESSION_ID, { sessionDir: dir, resume: "never" }, storage),
+		).rejects.toMatchObject({ name: "SessionIdError", message: `Session id ${SESSION_ID} is already in use.` });
+	});
+
+	it("keeps local resume precedence and the explicit-directory boundary for renamed global headers", async () => {
+		using dir = TempDir.createSync("@omp-session-id-global-header-");
+		const storage = new FileSessionStorage();
+		const localDir = sessionPaths.sessionDirForCwd(dir.path());
+		const globalDir = sessionPaths.sessionDirForCwd(path.join(dir.path(), "other"));
+		const original = await storeSession(storage, globalDir, SESSION_ID, dir.path(), EARLIER);
+		await storage.rename(original, path.join(globalDir, "current.jsonl"));
+
+		await expect(
+			resolveExplicitSessionId(SESSION_ID, { sessionDir: localDir, resume: "local" }, storage),
+		).rejects.toMatchObject({ name: "SessionIdError", message: `Session id ${SESSION_ID} is already in use.` });
+		expect(await resolveExplicitSessionId(SESSION_ID, { sessionDir: localDir, resume: "global" }, storage)).toBe(
+			"resume",
+		);
+
+		const localOriginal = await storeSession(storage, localDir, SESSION_ID, dir.path(), LATER);
+		const localFile = path.join(localDir, "local.jsonl");
+		await storage.rename(localOriginal, localFile);
+		const manager = await createSessionManager(parseArgs(["--session-id", SESSION_ID]), dir.path(), settings());
+		try {
+			expect(manager?.getSessionFile()).toBe(localFile);
+			expect(manager?.getSessionId()).toBe(SESSION_ID);
 		} finally {
 			await manager?.close();
 		}
