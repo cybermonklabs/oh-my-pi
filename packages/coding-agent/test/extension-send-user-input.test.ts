@@ -462,7 +462,7 @@ describe("pi.sendUserInput in RPC mode", () => {
 		);
 		expect(states).toHaveLength(3);
 		const durableId = states[0]!.sessionId;
-		expect(durableId).toEqual(expect.any(String));
+		if (typeof durableId !== "string") throw new Error("Expected get_state to return a string sessionId");
 		expect(states[1]).toMatchObject({ sessionId: durableId, sessionName: "Typed title" });
 		expect(states[2]).toMatchObject({ sessionId: durableId, sessionName: "Bridge title" });
 
