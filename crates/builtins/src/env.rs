@@ -1479,7 +1479,7 @@ mod tests {
 			let mut invocation = Invocation::new(argv, dir.path().to_path_buf(), omp_vfs::Fs::native());
 			invocation.env = vars.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
 			invocation.stdio = [Fd::Closed, Fd::Closed, Fd::File(stderr.try_clone().unwrap())];
-			let (runner, _) = crate::host::Refusing::new(1, 0, libc::ENOENT);
+			let (runner, _) = crate::host::Refusing::new(0, 0, libc::ENOENT);
 			invocation.commands = Some(Box::new(runner));
 			let code = crate::extras::run(invocation).await;
 			stderr.rewind().unwrap();

@@ -4,7 +4,7 @@
 //! driver, which runs it in a subshell of the caller.
 //!
 //! As in pi, a command is looked up before it runs, so the utility reports
-//! a missing or unexecutable command in its own words (`xargs: nope: No such
+//! a missing or unexecutable file in its own words (`xargs: nope: No such
 //! file or directory`, status 127): a builtin (an engine intrinsic, a tool or
 //! an extra) runs through `command`, so shell functions never run, as in
 //! pi's earlier shell; any other name is searched on the
@@ -55,6 +55,9 @@
 //! `ENAMETOOLONG`), for env's own diagnostics. `ENOEXEC` still runs the file as
 //! a script, as `execvp` does. Without that request, xargs and find leave those
 //! refusals to the shell.
+//! Lookup leaves an executable script's interpreter to that exec unless the
+//! caller requests every refusal. Without that request, directories count
+//! as missing commands, preserving xargs and find's lookup diagnostics.
 //!
 //! The subshell has none of the caller's functions, aliases, DEBUG, ERR or
 //! RETURN traps, starts with xtrace off and every builtin enabled
@@ -654,6 +657,9 @@ impl Lookup {
 
 	/// How `command` runs; `NotFound` when nothing has its name,
 	/// `PermissionDenied` when only files that cannot be executed have it.
+	/// With `refusal_as_error`, directories and Linux script interpreters
+	/// are checked as `execve` checks them. Otherwise directories name no
+	/// command, and a script's exec refusal belongs to the shell.
 	///
 	/// `command PROG` and `exec PROG` (optionally behind `builtin` or with
 	/// `--`) resolve as PROG alone: nothing before its exec would be repeated
@@ -696,7 +702,7 @@ impl Lookup {
 		}
 		let cwd = command.dir().unwrap_or(&self.cwd);
 		if has_separator(name) {
-			return match executable(cwd.join(name), cwd) {
+			return match executable(cwd.join(name), cwd, command.refusal_is_error()) {
 				Some(Candidate::Runs(file)) => Ok(Program::Path { path: file, skip: 0 }),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				None => Err(io::ErrorKind::NotFound.into()),
@@ -731,7 +737,7 @@ impl Lookup {
 		}
 		let mut denied = false;
 		for dir in std::env::split_paths(OsStr::new(path)) {
-			match executable(cwd.join(dir).join(name), cwd) {
+			match executable(cwd.join(dir).join(name), cwd, command.refusal_is_error()) {
 				Some(Candidate::Runs(file)) => return Ok(Program::Path { path: file, skip: 0 }),
 				Some(Candidate::Denied) => denied = true,
 				None => {},
@@ -789,13 +795,12 @@ enum Candidate {
 	Denied,
 }
 
-/// What `path` names as a command, as `execve` would take it: `None` for
-/// nothing; [`Candidate::Denied`] for a directory, a file without an execute
-/// bit, or a path through a directory the user cannot search (`EACCES`). Only
-/// on Linux is a script also refused for its `#!` interpreter
-/// ([`interpreted`]); elsewhere the run reports it.
+/// What `path` names as a command: `None` for nothing, and
+/// [`Candidate::Denied`] for a file without execute bits or a path the user
+/// cannot search. Callers that report every refusal also reject directories
+/// and, on Linux, invalid script interpreters before starting the command.
 #[cfg(unix)]
-fn executable(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
+fn executable(path: PathBuf, cwd: &std::path::Path, report_refusals: bool) -> Option<Candidate> {
 	let meta = match std::fs::metadata(&path) {
 		Ok(meta) => meta,
 		// A path through a directory the user cannot search: `execve` fails
@@ -805,10 +810,13 @@ fn executable(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 		},
 		Err(_) => return None,
 	};
+	if !meta.is_file() {
+		return report_refusals.then_some(Candidate::Denied);
+	}
 	if !runs(&meta) {
 		return Some(Candidate::Denied);
 	}
-	if cfg!(target_os = "linux") {
+	if report_refusals && cfg!(target_os = "linux") {
 		interpreted(path, cwd)
 	} else {
 		Some(Candidate::Runs(path))
@@ -883,7 +891,7 @@ fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 /// appended (as a shell's `PATHEXT` search does, so `python3.11` finds
 /// `python3.11.exe`, not `python3.exe`); `None` for nothing (or a directory).
 #[cfg(not(unix))]
-fn executable(path: PathBuf, _cwd: &std::path::Path) -> Option<Candidate> {
+fn executable(path: PathBuf, _cwd: &std::path::Path, _report_refusals: bool) -> Option<Candidate> {
 	if path.is_file() {
 		return Some(Candidate::Runs(path));
 	}
@@ -940,10 +948,8 @@ mod tests {
 		assert!(!is_name(""));
 	}
 
-	/// The lookup refuses a command as `execve` refuses it, before it runs: a
-	/// directory or a file without an execute bit cannot be executed, and, on
-	/// Linux, a script cannot run when its `#!` interpreter is missing or cannot
-	/// be executed itself.
+	/// A caller that reports every refusal gets the same directory,
+	/// execute-bit and Linux interpreter errors as `execve`.
 	#[cfg(unix)]
 	#[test]
 	fn a_command_lookup_fails_as_execve_fails() {
@@ -1001,18 +1007,36 @@ mod tests {
 			]);
 		}
 		for (name, expected) in rows {
-			let outcome = lookup
-				.program(&ShellCommand::new(vec![name.into()]))
-				.map(drop)
-				.map_err(|error| error.kind());
+			let outcome =
+				lookup_outcome(&lookup, ShellCommand::new(vec![name.into()]).refusal_as_error());
 			assert_eq!(outcome, expected, "{name}");
+		}
+		// xargs and both forms of find leave interpreter refusals to the
+		// shell, whether or not they ask to retry lines that are too long.
+		for (name, expected) in [
+			("./d", Err(ErrorKind::NotFound)),
+			("d", Err(ErrorKind::NotFound)),
+			("./noexec", Err(ErrorKind::PermissionDenied)),
+			("./badint", Ok(())),
+			("badint", Ok(())),
+			("./badint2", Ok(())),
+			("./dirint", Ok(())),
+			("./crlf", Ok(())),
+		] {
+			for retry in [false, true] {
+				let mut command = ShellCommand::new(vec![name.into()]);
+				if retry {
+					command = command.too_long_as_error();
+				}
+				assert_eq!(lookup_outcome(&lookup, command), expected, "{name}, retry={retry}");
+			}
 		}
 	}
 
-	/// The lookup's answer for `name`: `Ok(())` where a command runs.
-	fn lookup_outcome(lookup: &Lookup, name: &str) -> Result<(), io::ErrorKind> {
+	/// The lookup's answer for a utility's requested command.
+	fn lookup_outcome(lookup: &Lookup, command: ShellCommand) -> Result<(), io::ErrorKind> {
 		lookup
-			.program(&ShellCommand::new(vec![name.into()]))
+			.program(&command)
 			.map(drop)
 			.map_err(|error| error.kind())
 	}
@@ -1026,12 +1050,15 @@ mod tests {
 			cwd:    dir.path().to_path_buf(),
 			config: ToolConfig::default(),
 		};
-		assert_eq!(lookup_outcome(&lookup, ""), Err(io::ErrorKind::NotFound));
+		assert_eq!(
+			lookup_outcome(&lookup, ShellCommand::new(vec!["".into()])),
+			Err(io::ErrorKind::NotFound)
+		);
 	}
 
-	/// Linux resolves a relative `#!` interpreter from the working directory,
-	/// refuses an empty one with `EACCES`, and runs a file whose `#!` line
-	/// names nothing before its newline with `/bin/sh` (`ENOEXEC`).
+	/// A caller reporting every refusal gets Linux's interpreter lookup:
+	/// relative to cwd, empty refused, and no name before a newline left
+	/// for the shell's `ENOEXEC` fallback.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_shebang_interpreter_is_looked_up_as_the_kernel_does() {
@@ -1064,7 +1091,11 @@ mod tests {
 			("./empty", Err(ErrorKind::PermissionDenied)),
 			("./no-name", Ok(())),
 		] {
-			assert_eq!(lookup_outcome(&lookup, name), expected, "{name}");
+			assert_eq!(
+				lookup_outcome(&lookup, ShellCommand::new(vec![name.into()]).refusal_as_error()),
+				expected,
+				"{name}"
+			);
 		}
 	}
 
@@ -1100,7 +1131,11 @@ mod tests {
 			("sort", Ok(())),
 			("notify", Ok(())),
 		] {
-			assert_eq!(lookup_outcome(&lookup, name), expected, "{name}");
+			assert_eq!(
+				lookup_outcome(&lookup, ShellCommand::new(vec![name.into()])),
+				expected,
+				"{name}"
+			);
 		}
 	}
 
@@ -1137,7 +1172,11 @@ mod tests {
 				cwd:    root.to_path_buf(),
 				config: ToolConfig::default(),
 			};
-			outcomes.push((name, lookup_outcome(&lookup, name), expected));
+			outcomes.push((
+				name,
+				lookup_outcome(&lookup, ShellCommand::new(vec![name.into()])),
+				expected,
+			));
 		}
 		std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
 		if !refused {
@@ -1155,11 +1194,12 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("python3.11.exe"), b"").unwrap();
 		std::fs::write(dir.path().join("python3.exe"), b"").unwrap();
-		let Some(Candidate::Runs(file)) = executable(dir.path().join("python3.11"), dir.path())
+		let Some(Candidate::Runs(file)) =
+			executable(dir.path().join("python3.11"), dir.path(), false)
 		else {
 			panic!("python3.11 did not resolve");
 		};
 		assert_eq!(file, dir.path().join("python3.11.exe"));
-		assert!(executable(dir.path().join("missing"), dir.path()).is_none());
+		assert!(executable(dir.path().join("missing"), dir.path(), false).is_none());
 	}
 }

@@ -1612,9 +1612,12 @@ async fn a_refused_line_is_split_through_env_and_its_options() {
 	let mut small =
 		session_with(dir.path(), vec![(BString::from("PATH"), BString::from("/usr/bin:/bin"))]);
 	let long_dir = Path::new(&sh).parent().unwrap().display().to_string();
+	// Bare `sh` runs in-engine and has no exec limit. Use another name
+	// for the external shell while still presenting `sh` through `-a`.
+	std::os::unix::fs::symlink("/bin/sh", Path::new(&long_dir).join("longsh")).unwrap();
 	for (command, trace) in [
 		(format!("env -i {sh} {SHOW_ARGS}"), "env -i".to_owned()),
-		(format!("env -a sh PATH={long_dir} sh {SHOW_ARGS}"), "env -a sh PATH=".to_owned()),
+		(format!("env -a sh PATH={long_dir} longsh {SHOW_ARGS}"), "env -a sh PATH=".to_owned()),
 	] {
 		assert_split_through(&mut small, &command, &trace, &words).await;
 		assert_refused_alone_through(&mut small, &command).await;
