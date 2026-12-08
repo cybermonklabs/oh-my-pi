@@ -1,4 +1,5 @@
 # Independent harness for .github/sami/release-candidate.sh (the PR #232 reviewer's), with a stub gh. run.sh runs it.
+# shellcheck shell=bash
 set -u
 # The script's path, made absolute before any cd, so a relative one works.
 [ -f "${1:-}" ] || { echo "release-candidate.sh harness: no script at [${1:-}]"; echo "release-candidate.sh harness: 0 passed, 1 failed"; exit 2; }
@@ -27,6 +28,8 @@ if [ "$1" = attestation ] && [ "$2" = verify ]; then
   case " ${STUB_SPLIT2:-} " in *" $b "*) printf '[%s,%s]\n' "$(att o/r "$run" workflow_dispatch release-candidate)" "$(att o/r 999 push other)"; exit 0;; esac
   case " ${STUB_SPLIT3:-} " in *" $b "*) printf '[%s,%s]\n' "$(att o/r "$run" push other)" "$(att o/r 999 workflow_dispatch release-candidate)"; exit 0;; esac
   printf '[%s]\n' "$(att "$repo" "$run" "$trigger" "$ref")"
+  # Mutate after reporting success, before verify resumes.
+  case " ${STUB_MUTATE:-} " in *" $b "*) printf 'changed after verification\n' >> "$f";; esac
   exit 0
 fi
 if [ "$1" = api ]; then cat "$STUB_RUNS"; exit 0; fi
@@ -48,7 +51,7 @@ setup() { # fresh candidate dir
   printf 'Previous release: v18.18.6-sami.20261123-024918 (%s).\n\nnotes body\n' "${PREVC:0:12}" > "$RUNNER_TEMP/candidate/release-notes/carry-notes.md"
   export GITHUB_OUTPUT="$W/out"; : > "$GITHUB_OUTPUT"; export GITHUB_STEP_SUMMARY="$W/sum"; : > "$GITHUB_STEP_SUMMARY"
   export GITHUB_REPOSITORY=o/r GITHUB_SHA="$SHA" CANDIDATE_BRANCH=release-candidate RUN_ID=4242 RELEASE_TARGETS="linux-x64 darwin-arm64"
-  unset STUB_REFUSE STUB_OTHER STUB_PLANT STUB_RUN STUB_FOREIGN STUB_DISPATCH STUB_SIGNER_REF STUB_EMPTY STUB_GARBLED STUB_TWO STUB_SPLIT STUB_SPLIT2 STUB_SPLIT3; : > "$STUB_LOG"
+  unset STUB_REFUSE STUB_OTHER STUB_PLANT STUB_RUN STUB_FOREIGN STUB_DISPATCH STUB_SIGNER_REF STUB_EMPTY STUB_GARBLED STUB_TWO STUB_SPLIT STUB_SPLIT2 STUB_SPLIT3 STUB_MUTATE; : > "$STUB_LOG"
 }
 case_() { # name want(0|1) msg-regex  -- runs verify in the repo
   local name="$1" want="$2" msg="$3" out rc ok=1
@@ -78,13 +81,17 @@ setup; export STUB_OTHER="omp-$TAG-linux-x64.tar.gz"; case_ V4-archive-attested-
 setup; export STUB_OTHER="carry-notes.md"; case_ V4b-notes-attested-by-another-run 1 'carry-notes.md: it has no attestation that run 4242 made'
 setup; export STUB_REFUSE="omp-$TAG-darwin-arm64.tar.gz.sha256"; case_ V5-sidecar-refused 1 'sha256: gh attestation verify refused it'
 setup; printf 'Previous release: v18.18.6-sami.20261122-091943 (abc).\n' > "$RUNNER_TEMP/candidate/release-notes/carry-notes.md"; case_ V6-stale-notes 1 'compared it with the release in'
-setup; d="$RUNNER_TEMP/candidate/mise-darwin-arm64"; rm "$d"/*; a="omp-v18.18.7-sami.20261123-090001-darwin-arm64.tar.gz"; head -c 99 /dev/urandom > "$d/$a"; (cd "$d" && sha256sum "$a" > "$a.sha256"); case_ V7-tags-differ 1 'name different tags'
+setup; d="$RUNNER_TEMP/candidate/mise-darwin-arm64"; rm "${d:?}"/*; a="omp-v18.18.7-sami.20261123-090001-darwin-arm64.tar.gz"; head -c 99 /dev/urandom > "$d/$a"; (cd "$d" && sha256sum "$a" > "$a.sha256"); case_ V7-tags-differ 1 'name different tags'
 setup; d="$RUNNER_TEMP/candidate/mise-linux-x64"; a="omp-$TAG-linux-x64.tar.gz"; mv "$d/$a" "$W/real.tgz"; ln -s "$W/real.tgz" "$d/$a"; case_ V8-symlinked-archive 1 'must hold exactly one'
 setup
+# body_path must name the verified copy, with the entire Markdown unchanged:
+# multiline text, shell characters, non-ASCII and trailing blank lines.
 # shellcheck disable=SC2016 # literal shell metacharacters in the notes fixture
-printf 'Previous release: v18.18.6-sami.20261123-024918 (%s).\nx $(id) `id` "q" \\\\ end\n' "${PREVC:0:12}" > "$RUNNER_TEMP/candidate/release-notes/carry-notes.md"
-case_ V9-notes-shell-chars-stripped 0 'Verified'
-if grep -q '[$`"\\]' <(sed -n '/^notes<</,/^CARRY_NOTES/p' "$GITHUB_OUTPUT" | sed '1d;$d'); then echo "FAIL V9-notes-output-clean"; failn=$((failn+1)); else echo "PASS V9-notes-output-clean"; fi
+printf 'Previous release: v18.18.6-sami.20261123-024918 (%s).\n\n| x | $(id) `id` "q" \\ $HOME |\n\ncafé — ü\n\n' "${PREVC:0:12}" > "$W/want-notes"
+cp "$W/want-notes" "$RUNNER_TEMP/candidate/release-notes/carry-notes.md"
+case_ V9-notes-with-shell-characters 0 'Verified'
+p="$(sed -n 's/^notes_path=//p' "$GITHUB_OUTPUT")"
+if [ "$p" = "$RUNNER_TEMP/candidate/publish/carry-notes.md" ] && cmp -s "$W/want-notes" "$p" && [ "$(grep -c '^notes' "$GITHUB_OUTPUT")" = 1 ]; then echo "PASS V9-notes-path-exact-bytes"; else echo "FAIL V9-notes-path-exact-bytes"; failn=$((failn+1)); fi
 setup; d="$RUNNER_TEMP/candidate/mise-linux-x64"; a="omp-$TAG-linux-x64.tar.gz"; echo "extra line" >> "$d/$a.sha256"; case_ V10-sidecar-two-lines 1 'is not exactly one line'
 setup; rm -r "$RUNNER_TEMP/candidate/mise-darwin-arm64"; case_ V11-missing-target 1 'has no mise-darwin-arm64 artifact'
 setup; d="$RUNNER_TEMP/candidate/mise-linux-x64"; for f in "$d"/*; do mv "$f" "${f/$TAG/v18.18.7-bad}"; done; d="$RUNNER_TEMP/candidate/mise-darwin-arm64"; for f in "$d"/*; do mv "$f" "${f/$TAG/v18.18.7-bad}"; done; (cd "$RUNNER_TEMP/candidate/mise-linux-x64" && sha256sum -- *.tar.gz > "$(ls -- *.tar.gz).sha256"); (cd "$RUNNER_TEMP/candidate/mise-darwin-arm64" && sha256sum -- *.tar.gz > "$(ls -- *.tar.gz).sha256"); case_ V12-bad-tag-shape 1 'is not v<version>-sami'
@@ -104,6 +111,9 @@ setup; export STUB_SPLIT="carry-notes.md"; case_ V20-fields-split-run-alone 1 'c
 setup; export STUB_SPLIT2="omp-$TAG-linux-x64.tar.gz.sha256"; case_ V20b-fields-split-trigger-alone 1 'linux-x64.tar.gz.sha256: it has no attestation that run 4242 made'
 setup; export STUB_SPLIT3="omp-$TAG-darwin-arm64.tar.gz"; case_ V20c-fields-split-signer-alone 1 'darwin-arm64.tar.gz: it has no attestation that run 4242 made'
 setup; export STUB_GARBLED="carry-notes.md"; case_ V21-answer-jq-cannot-read 1 'carry-notes.md: gh printed an answer jq cannot read'
+# The notes change after gh verify accepted them: the copy that would be the
+# release body no longer has the digest of the verified bytes.
+setup; export STUB_MUTATE="carry-notes.md"; case_ V22-notes-changed-after-attestation 1 'the copy of carry-notes.md has sha256 [0-9a-f]{64}, not [0-9a-f]{64}'
 # find
 fcase() { # name want msg json
   local name="$1" want="$2" msg="$3" out rc ok=1; printf '%s' "$4" > "$W/runs.json"; export STUB_RUNS="$W/runs.json"

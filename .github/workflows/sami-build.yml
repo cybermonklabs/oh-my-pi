@@ -10,8 +10,9 @@ name: Build sami branch
 #      does not wait for them or read them.
 #   2. Wait for that run of this workflow to go green.
 #   3. Fast-forward sami to exactly that commit.
-#   4. The push to sami runs only publish, which publishes that run's
-#      attested archives. It never rebuilds.
+#   4. The push to sami runs only publish; it never rebuilds. Releases use
+#      that run's attested archives and complete attested notes, unchanged.
+#      See publish's shared-action limitation and manual procedure below.
 # For a pushed sami commit that carries this file and
 # .github/sami/release-candidate.sh as they are here: with no green
 # release-candidate run of that commit, publish fails and publishes nothing. An
@@ -460,7 +461,7 @@ jobs:
             echo "::warning title=Release build cache::CACHES UNKNOWN: no entry of $GITHUB_REF has a key that starts with $prefix, so nothing was pruned; the key format may have changed"
             exit 0
           fi
-          if cut -f5 caches.tsv | grep -qx UNGROUPED; then
+          if cut -f5 caches.tsv | grep -x UNGROUPED >/dev/null; then
             echo "::warning title=Release build cache::CACHES UNKNOWN: an entry of $GITHUB_REF has a key without the -<lock hash>-<commit> end, so it is not pruned; the key format may have changed"
           fi
           # Newest first: each entry after the first of its group is superseded.
@@ -498,6 +499,28 @@ jobs:
     # run, the Rust tests among it, is not read. The checkout has the tags:
     # the check names the newest release, which the candidate's notes must
     # name.
+    # The complete UTF-8 release body is the verified carry-notes.md file:
+    # Previous release first, then Automated build and Commit information,
+    # carry findings and disclosures. No prefix or suffix may be added.
+    # Automatic publication requires the shared action at the ref below to
+    # support both tag-first creation and body_path without shell interpolation.
+    # Until both are available, use the approved manual procedure:
+    # 1. Download the same candidate run's artifacts and run the checks above
+    #    on the exact built commit. Use the two archives and carry-notes.md
+    #    copied into candidate/publish/ by release-candidate.sh verify.
+    # 2. Compare the release tag's peeled commit with that exact built commit.
+    #    If the tag exists elsewhere, stop; never move an existing tag. If it
+    #    is absent, create it at that exact commit before creating the release.
+    # 3. Use a token authorized for workflow-changing releases. With $tag from
+    #    verify's tag output and $pub the directory of its notes_path output:
+    #    gh release create "$tag" "$pub/"*.tar.gz --verify-tag \
+    #      --title "sami build $tag" --notes-file "$pub/carry-notes.md"
+    # 4. If the job published a wrong body, record that ORIGINAL body's SHA256
+    #    BEFORE replacing it with:
+    #    gh release edit "$tag" --notes-file "$pub/carry-notes.md"
+    #    Then record the final body's SHA256 and the attested file's SHA256;
+    #    they must match. Body hashes cover the exact UTF-8 text returned by
+    #    the releases API, decoded without JSON quoting or an added newline.
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/sami' }}
     runs-on: ubuntu-22.04
     # One publish at a time: a second push to sami waits for the first, and
@@ -552,9 +575,4 @@ jobs:
         with:
           tag: ${{ steps.verify.outputs.tag }}
           files: ${{ steps.verify.outputs.files }}
-          body: |
-            Automated build from the sami branch.
-
-            Commit: ${{ github.sha }}
-
-            ${{ steps.verify.outputs.notes }}
+          body_path: ${{ steps.verify.outputs.notes_path }}

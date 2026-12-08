@@ -11,6 +11,8 @@
 #   - rust-test-tmpdir.sh.
 #   - release-candidate.sh, publish's checks, by release-candidate-harness.sh
 #     with a stub in place of gh (cases RC-*).
+#   - carry-check.sh, against committed Git fixtures (cases CC-*); includes
+#     partial-content disclosure, previous-release binding and legacy gates.
 #   - sami-build.yml and .github/actions/bun-install: only release_binary
 #     may use the GitHub Actions cache, only release_cache_prune may hold
 #     actions: write and only attest id-token: write, and neither runs
@@ -998,6 +1000,226 @@ $got"
 		done
 	fi
 fi
+
+# --- carry-check.sh -------------------------------------------------------------
+# Upstream has the line A in source; the previous release adds B and C in one
+# commit. The default candidate removes only B, keeps C, and keeps the previous
+# release as an ancestor, so no finding sees the drop. The notes must disclose
+# it from the committed content-drops.md. This is disclosure, not a proof that
+# each hunk is carried.
+# cc_case <dir> <expected exit> <fixture>: one case, in a subshell that stops
+# at its first failed command, a failed assertion included.
+cc_case() (
+	set -e
+	w="$1" want="$2" mode="$3"
+	case "$mode" in
+	partial | no-final-newline | no-input | dirty-input | other-head | \
+	valid-without-notes | inherited | changed-header | stale-header | \
+	wrong-header | malformed-header | uppercase-header | empty-input | \
+	empty-body | blank-body | missing-without-content | inverse-without-content | \
+	named-revert-without-content | missing-with-content | inverse-with-content | \
+	named-revert-with-content | allowed-missing | allowed-inverse | \
+	patch-equivalent | bad-allow) ;;
+	*) echo "unknown carry fixture: $mode" >&2; exit 2 ;;
+	esac
+	export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 TMPDIR="$w/tmp"
+	cd "$w/repo"
+	git -c init.defaultBranch=main init -q
+	git config user.email h@example.invalid
+	git config user.name harness
+	printf 'A\n' >source
+	git add source
+	git commit -qm upstream
+	upstream="$(git rev-parse HEAD)"
+	printf 'A\nB\nC\n' >source
+	git commit -qam 'Add B and C'
+	previous="$(git rev-parse HEAD)"
+	original_previous="$previous"
+	: >"$w/allow"
+	case "$mode" in
+	missing-* | allowed-missing)
+		git checkout -q --detach "$upstream"
+		printf 'A\nD\n' >source
+		git commit -qam 'Add D instead'
+		;;
+	inverse-* | allowed-inverse)
+		# An inverse patch id, without a revert message.
+		printf 'A\n' >source
+		git commit -qam 'Remove B and C'
+		;;
+	named-revert-*)
+		# A revert message, without an inverse patch.
+		printf 'A\nC\n' >source
+		git add source
+		git commit -qm 'Remove B' -m "This reverts commit $previous."
+		;;
+	patch-equivalent)
+		git checkout -q --detach "$upstream"
+		echo 'upstream movement' >base
+		git add base
+		git commit -qm 'Move upstream base'
+		printf 'A\nB\nC\n' >source
+		git commit -qam 'Add B and C again'
+		;;
+	*)
+		# The reproduction: B goes, C stays, and the previous release is
+		# still an ancestor.
+		printf 'A\nC\n' >source
+		git commit -qam 'Remove only B'
+		git merge-base --is-ancestor "$previous" HEAD
+		cmp -s source <(printf 'A\nC\n')
+		;;
+	esac
+	{
+		printf 'Old commit: %s\n\n' "$previous"
+		printf '%s  reviewed disclosure only, not carry authorization\n\n' "$previous"
+		cat <<'BODY'
+| Hunk | Reason | Consequence |
+| --- | --- | --- |
+| source: B | Approved fixture: remove B while preserving C. | B is unavailable; A and C remain. |
+
+Literal Markdown: `B`, "$B", \B, $(not-a-command), café.
+
+BODY
+	} >"$w/body"
+	if [ "$mode" = no-final-newline ]; then printf 'Final disposition without a newline.' >>"$w/body"; fi
+	content=.github/sami/content-drops.md
+	emit_body=1
+	write_content() { { printf 'Previous release commit: %s\n' "$1"; cat "$w/body"; } >"$content"; }
+	case "$mode" in
+	no-input | patch-equivalent | *-without-content | bad-allow)
+		emit_body=0
+		;;
+	*)
+		write_content "$previous"
+		case "$mode" in
+		wrong-header) write_content "$upstream" ;;
+		malformed-header) printf 'Previous release commit: %s\nDisposition.\n' "${previous:0:12}" >"$content" ;;
+		uppercase-header) printf 'Previous release commit: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nDisposition.\n' >"$content" ;;
+		empty-input) : >"$content" ;;
+		empty-body) printf 'Previous release commit: %s\n' "$previous" >"$content" ;;
+		blank-body) printf 'Previous release commit: %s\n \t\n\n' "$previous" >"$content" ;;
+		esac
+		git add "$content"
+		git commit -qm 'Record content dispositions'
+		case "$mode" in
+		inherited | changed-header | stale-header)
+			# The commit just made is the next previous release.
+			previous="$(git rev-parse HEAD)"
+			if [ "$mode" = inherited ]; then
+				echo 'later release' >later
+				git add later
+				emit_body=0
+			elif [ "$mode" = changed-header ]; then
+				# Only the first line changes: the same prose in a new blob
+				# goes in the notes again.
+				write_content "$previous"
+				git add "$content"
+			else
+				echo 'Later reviewed consequence.' >>"$w/body"
+				write_content "$original_previous"
+				git add "$content"
+			fi
+			git commit -qm 'Next release'
+			;;
+		esac
+		;;
+	esac
+	candidate="$(git rev-parse HEAD)"
+	# Neither an untracked or dirty file nor a later commit is --new.
+	if [ "$mode" = no-input ] || [ "$mode" = dirty-input ]; then echo 'not a valid committed header' >"$content"; fi
+	if [ "$mode" = other-head ]; then
+		echo 'not the selected revision' >"$content"
+		git add "$content"
+		git commit -qm 'Change only the checked-out notes'
+	fi
+	case "$mode" in
+	partial)
+		printf '%s  legacy partial-drop reason, not a whole-commit finding\n' "$original_previous" >"$w/allow"
+		;;
+	allowed-missing | allowed-inverse)
+		printf '%s  approved whole-commit fixture drop\n' "$original_previous" >"$w/allow"
+		;;
+	bad-allow) printf '%s\n' "$original_previous" >"$w/allow" ;;
+	esac
+	note_args=(--notes "$w/notes")
+	# Input validation does not depend on --notes.
+	if [ "$want" = 2 ] || [ "$mode" = valid-without-notes ]; then note_args=(); fi
+	if bash "$repo/.github/sami/carry-check.sh" --prev "$previous" --new "$candidate" --upstream "$upstream" --allow "$w/allow" ${note_args[@]+"${note_args[@]}"} >"$w/check.log" 2>&1; then
+		got=0
+	else
+		got=$?
+	fi
+	cat "$w/check.log"
+	[ "$got" = "$want" ] || { echo "expected exit $want, got $got"; exit 1; }
+	case "$mode" in
+	wrong-header | stale-header | malformed-header | uppercase-header | empty-input | empty-body | blank-body)
+		grep -qF "$content" "$w/check.log"
+		;;
+	bad-allow) grep -qF "$w/allow" "$w/check.log" ;;
+	missing-*) grep -qE "FAIL +missing +${original_previous:0:12} " "$w/check.log" ;;
+	inverse-* | named-revert-*) grep -qE "FAIL +reverted +${original_previous:0:12} " "$w/check.log" ;;
+	allowed-missing | allowed-inverse) grep -qF 'approved whole-commit fixture drop' "$w/notes" ;;
+	partial)
+		# The allow-list line for the previous commit matches no finding;
+		# the notes disclose the drop though no finding is made.
+		if grep -qE '^  (allowed|FAIL) ' "$w/check.log"; then echo 'unexpected whole-commit finding'; exit 1; fi
+		;;
+	esac
+	if [ "${#note_args[@]}" -gt 0 ]; then
+		[ "$(head -n 1 "$w/notes")" = "Previous release: $previous (${previous:0:12})." ]
+		# The build information is attested too and names --new even
+		# when the checkout has moved on to another commit.
+		grep -qxF "Commit: $candidate" "$w/notes"
+		if [ "$emit_body" = 1 ]; then
+			# The notes end with the whole body, byte for byte, its final
+			# newlines (or none) included, and hold it once.
+			tail -c "$(($(wc -c <"$w/body")))" "$w/notes" >"$w/actual-body"
+			cmp "$w/body" "$w/actual-body"
+			[ "$(grep -cF 'Old commit:' "$w/notes")" = 1 ]
+		elif grep -qF 'Old commit:' "$w/notes"; then
+			echo 'the notes hold a body that is not new in the --new commit'
+			exit 1
+		fi
+	fi
+)
+# ccrun <name> <expected exit> <fixture>: carry-check.sh's CLI in a fresh
+# fixture repository that reads no user or system Git config.
+ccrun() {
+	local name="$1" want="$2" mode="$3" w out rc
+	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	w="$(mktemp -d "$scratch/carry.XXXXXX")"
+	mkdir -p "$w/repo/.github/sami" "$w/tmp"
+	out="$(cc_case "$w" "$want" "$mode" 2>&1)"
+	rc=$?
+	verdict "$name" 0 "$rc" '' "$out"
+	if [ "$rc" != 0 ]; then printf '%s\n' "$out" | sed 's/^/    | /'; fi
+}
+ccrun CC-partial-ancestry-disposition 0 partial
+ccrun CC-body-without-final-newline 0 no-final-newline
+ccrun CC-untracked-input-ignored 0 no-input
+ccrun CC-dirty-input-ignored 0 dirty-input
+ccrun CC-selected-revision-not-checkout 0 other-head
+ccrun CC-valid-input-without-notes 0 valid-without-notes
+ccrun CC-identical-published-blob-not-repeated 0 inherited
+ccrun CC-changed-input-bound-to-next-previous 0 changed-header
+ccrun CC-changed-input-stale-header-without-notes 2 stale-header
+ccrun CC-wrong-previous-without-notes 2 wrong-header
+ccrun CC-short-header-without-notes 2 malformed-header
+ccrun CC-uppercase-header-without-notes 2 uppercase-header
+ccrun CC-empty-input-without-notes 2 empty-input
+ccrun CC-empty-body-without-notes 2 empty-body
+ccrun CC-blank-body-without-notes 2 blank-body
+ccrun CC-missing-still-fails-without-content 1 missing-without-content
+ccrun CC-inverse-still-fails-without-content 1 inverse-without-content
+ccrun CC-named-revert-still-fails-without-content 1 named-revert-without-content
+ccrun CC-content-does-not-allow-missing 1 missing-with-content
+ccrun CC-content-does-not-allow-inverse 1 inverse-with-content
+ccrun CC-content-does-not-allow-named-revert 1 named-revert-with-content
+ccrun CC-legacy-allow-missing-still-works 0 allowed-missing
+ccrun CC-legacy-allow-inverse-still-works 0 allowed-inverse
+ccrun CC-legacy-patch-equivalence-still-works 0 patch-equivalent
+ccrun CC-legacy-reason-required 2 bad-allow
 
 # --- the jobs' caches -------------------------------------------------------------
 # cache_lint <workflow> <bun-install action> <bazel-cache action> <jobs>:

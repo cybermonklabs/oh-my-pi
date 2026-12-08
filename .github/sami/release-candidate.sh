@@ -20,8 +20,12 @@
 #           line, which carry-check.sh writes, names the newest v*-sami.* tag
 #           not on this commit: a release published after the candidate's
 #           carry check was not compared with it. Then it copies the archives
-#           to $RUNNER_TEMP/candidate/publish/ and writes tag, files and notes
-#           to $GITHUB_OUTPUT. It reads the tags of the checkout it runs in.
+#           and notes to $RUNNER_TEMP/candidate/publish/, checks each copy's
+#           sha256, and writes tag, files (the archives) and notes_path (the
+#           copied notes) to $GITHUB_OUTPUT. No step output carries body
+#           text. See sami-build.yml's publish comment for automatic
+#           publication limits and the manual procedure. It reads the tags
+#           of the checkout it runs in.
 # Each failure writes ::error lines and a step summary and exits 1, so the
 # job publishes nothing.
 set -euo pipefail
@@ -139,7 +143,7 @@ previous_line() {
 verify() {
 	need GITHUB_REPOSITORY GITHUB_SHA CANDIDATE_BRANCH RUN_ID RELEASE_TARGETS RUNNER_TEMP GITHUB_OUTPUT
 	[[ "$RUN_ID" =~ ^[0-9]+$ ]] || fail "RUN_ID is not a run id: $RUN_ID"
-	local dir="$RUNNER_TEMP/candidate" t d x known base listing archive sidecar want got tag i notes noted prev pub delim
+	local dir="$RUNNER_TEMP/candidate" t d x known base listing archive sidecar want got tag i notes noted prev pub notes_sum
 	local -a errors=() entries=() archives=() sums=() tags=()
 	echo "::group::$(gh --version | sed -n 1p): gh attestation verify --help"
 	gh attestation verify --help
@@ -210,14 +214,19 @@ verify() {
 	notes="$dir/release-notes/carry-notes.md"
 	if [ ! -f "$notes" ] || [ -L "$notes" ]; then
 		errors+=("the candidate run's release-notes artifact holds no carry-notes.md")
-	elif ! attested "$notes"; then
-		errors+=("release-notes/carry-notes.md: $why")
-	elif ! prev="$(previous_line)"; then
-		errors+=("UNKNOWN: the checkout has no v*-sami.* tag, so the release the candidate must carry is not known")
 	else
-		noted="$(sed -n 1p -- "$notes")"
-		[ "$noted" = "$prev" ] ||
-			errors+=("the candidate's carry check compared it with the release in [$noted], and the newest release is now [$prev]: push the candidate to $CANDIDATE_BRANCH again, so that carry compares it with that release")
+		# Hash before verification so the copy must match the bytes
+		# presented to the attester, not bytes changed after it returns.
+		notes_sum="$(sha256sum -- "$notes" | cut -d ' ' -f 1)"
+		if ! attested "$notes"; then
+			errors+=("release-notes/carry-notes.md: $why")
+		elif ! prev="$(previous_line)"; then
+			errors+=("UNKNOWN: the checkout has no v*-sami.* tag, so the release the candidate must carry is not known")
+		else
+			noted="$(sed -n 1p -- "$notes")"
+			[ "$noted" = "$prev" ] ||
+				errors+=("the candidate's carry check compared it with the release in [$noted], and the newest release is now [$prev]: push the candidate to $CANDIDATE_BRANCH again, so that carry compares it with that release")
+		fi
 	fi
 	[ "${#errors[@]}" = 0 ] || fail "${errors[@]}"
 
@@ -229,15 +238,13 @@ verify() {
 		got="$(sha256sum -- "$pub/${archives[$i]##*/}" | cut -d ' ' -f 1)"
 		[ "$got" = "${sums[$i]}" ] || fail "the copy of ${archives[$i]##*/} has sha256 $got, not ${sums[$i]}"
 	done
-	# sami-release pastes its body into a double-quoted shell echo, so the
-	# notes must not carry quotes, backquotes, dollars or backslashes.
-	delim="CARRY_NOTES_$(od -An -N 16 -t x1 /dev/urandom | tr -d ' \n')"
+	cp -- "$notes" "$pub/carry-notes.md"
+	got="$(sha256sum -- "$pub/carry-notes.md" | cut -d ' ' -f 1)"
+	[ "$got" = "$notes_sum" ] || fail "the copy of carry-notes.md has sha256 $got, not $notes_sum"
 	{
 		echo "tag=${tags[0]}"
 		echo "files=$pub/*.tar.gz"
-		echo "notes<<$delim"
-		printf '%s\n' "$(tr -d '\\"`$' <"$notes")"
-		echo "$delim"
+		echo "notes_path=$pub/carry-notes.md"
 	} >>"$GITHUB_OUTPUT"
 
 	{
