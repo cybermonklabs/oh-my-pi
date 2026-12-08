@@ -53,7 +53,6 @@ interface Hello {
 	reloadProtocol?: number;
 	extensionId?: string;
 	attachedTabIds?: number[];
-	tabs?: TabSnapshot[];
 }
 
 function hello(bridge: RelayBridge, socket: FakeExtSocket, opts: Hello = {}): void {
@@ -63,7 +62,6 @@ function hello(bridge: RelayBridge, socket: FakeExtSocket, opts: Hello = {}): vo
 		reloadProtocol = 1,
 		extensionId = EXTENSION_ID,
 		attachedTabIds = [],
-		tabs = [tab(1)],
 	} = opts;
 	bridge.extConnected(socket, extensionId || undefined);
 	bridge.extMessage(
@@ -76,8 +74,28 @@ function hello(bridge: RelayBridge, socket: FakeExtSocket, opts: Hello = {}): vo
 			discardedTabsProtocol: 1,
 			ompVersion,
 			reloadProtocol,
-			tabs,
+			tabs: [tab(1)],
 			attachedTabIds,
+		}),
+	);
+}
+
+/** {@link hello} with the default options and `tabs`, as two events: the connect, a drain, then the hello frame. */
+async function helloTabs(bridge: RelayBridge, socket: FakeExtSocket, tabs: TabSnapshot[]): Promise<void> {
+	bridge.extConnected(socket, EXTENSION_ID);
+	await flushMicrotasks();
+	bridge.extMessage(
+		socket,
+		JSON.stringify({
+			t: "hello",
+			instanceId: "chrome",
+			userAgent: "test",
+			browserVersion: "Chrome/155.0.0.0",
+			discardedTabsProtocol: 1,
+			ompVersion: OLD,
+			reloadProtocol: 1,
+			tabs,
+			attachedTabIds: [],
 		}),
 	);
 }
@@ -397,8 +415,9 @@ describe("relay extension update waits for keyed cleanup", () => {
 				},
 				close() {},
 			});
+			await flushMicrotasks();
 			const socket = new FakeExtSocket();
-			hello(bridge, socket, { tabs: [tab(1), tab(2)] });
+			await helloTabs(bridge, socket, [tab(1), tab(2)]);
 			await flushMicrotasks();
 			bridge.cdpMessage(
 				conn,
@@ -425,7 +444,7 @@ describe("relay extension update waits for keyed cleanup", () => {
 				bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: reset.id, ok: true, result: {} }));
 				await flushMicrotasks();
 			}
-			hello(bridge, socket, { tabs: [tab(1)] });
+			await helloTabs(bridge, socket, [tab(1)]);
 			await flushMicrotasks();
 			expect(calls).toEqual([]);
 			if (phase === "switch-wait") {
@@ -452,9 +471,11 @@ describe("relay extension update waits for keyed cleanup", () => {
 			},
 			close() {},
 		});
+		await flushMicrotasks();
 		const observer = bridge.cdpConnected(FAKE_CDP);
+		await flushMicrotasks();
 		const socket = new FakeExtSocket();
-		hello(bridge, socket, { tabs: [tab(1), tab(2)] });
+		await helloTabs(bridge, socket, [tab(1), tab(2)]);
 		await flushMicrotasks();
 		bridge.cdpMessage(
 			observer,
@@ -470,7 +491,7 @@ describe("relay extension update waits for keyed cleanup", () => {
 		bridge.extMessage(socket, JSON.stringify({ t: "rpcResult", id: first.id, ok: true, result: {} }));
 		await flushMicrotasks();
 		const back = new FakeExtSocket();
-		hello(bridge, back, { tabs: [tab(1), tab(2)] });
+		await helloTabs(bridge, back, [tab(1), tab(2)]);
 		await flushMicrotasks();
 		const attach = rpcFrames(back).filter(message => message.op === "attach");
 		expect(attach).toHaveLength(1);
@@ -508,14 +529,16 @@ describe("relay extension update waits for keyed cleanup", () => {
 		let conn: number;
 		if (order === "forward") {
 			conn = bridge.cdpConnected(client);
-			hello(bridge, socket, { tabs: [tab(2)] });
+			await flushMicrotasks();
+			await helloTabs(bridge, socket, [tab(2)]);
 			await flushMicrotasks();
 			expect(calls).toEqual([]);
 		} else {
-			hello(bridge, socket, { tabs: [tab(2)] });
+			await helloTabs(bridge, socket, [tab(2)]);
 			await flushMicrotasks();
 			expect(calls).toEqual([EXTENSION_ID]);
 			conn = bridge.cdpConnected(client);
+			await flushMicrotasks();
 		}
 		if (pair === "R/U") {
 			bridge.cdpMessage(
