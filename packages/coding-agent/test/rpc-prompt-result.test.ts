@@ -437,6 +437,7 @@ describe("reportPromptResult with a real AgentSession", () => {
 		await flushFrames();
 
 		expect(mock.calls).toHaveLength(1);
+		expect(session.queuedMessageCount).toBe(0);
 		expect(watched.frames).toEqual([
 			{ type: "response", id: "P" },
 			expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: true }),
