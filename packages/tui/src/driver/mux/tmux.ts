@@ -8,6 +8,7 @@
  */
 import * as fs from "node:fs";
 import { logger } from "@oh-my-pi/pi-utils";
+import { terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import type { Env, MultiplexerId } from "./detect";
 
 /** Runs `tmux <args>` and returns stdout, or null on failure/timeout. */
@@ -158,9 +159,10 @@ export function parseTmuxAttachmentReport(report: string, ownsTty: (paneTty: str
 	return counts.length === 0 ? undefined : counts.some(count => count > 0);
 }
 
-function stdoutIsPaneTty(paneTty: string): boolean {
+function paneIsOwnTerminal(paneTty: string): boolean {
 	try {
-		return fs.statSync(paneTty).rdev === fs.fstatSync(1).rdev;
+		// The driver keeps its terminal here while fd 1 is redirected to the log.
+		return fs.statSync(paneTty).rdev === fs.fstatSync(terminalOutputFd() ?? 1).rdev;
 	} catch {
 		return false;
 	}
@@ -183,7 +185,7 @@ export async function tmuxSessionHasAttachedClients(env: Env): Promise<boolean |
 		child.unref();
 		const [text] = await Promise.all([new Response(child.stdout).text(), child.exited]);
 		if (child.exitCode !== 0) return undefined;
-		return parseTmuxAttachmentReport(text.trimEnd(), stdoutIsPaneTty);
+		return parseTmuxAttachmentReport(text.trimEnd(), paneIsOwnTerminal);
 	} catch {
 		return undefined;
 	}
