@@ -273,10 +273,10 @@ export interface SessionStorageBackend {
 	updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void>;
 	truncate(path: string, mtimeMs: number): Promise<void>;
 	/**
-	 * Remove `paths` and, with `dir` (a key prefix ending in `/`), the rows
-	 * under it when the removal takes its locks, including rows another
-	 * client committed after this store last refreshed. A row committed
-	 * after those locks is kept whole, with its parts, id row and references.
+	 * Remove `paths`. With `dir` (a key prefix ending in `/`), SQL backends
+	 * and Redis with a done path index also remove rows found under it when
+	 * the removal takes its locks. Redis without a done index removes only
+	 * `paths`. A later row is kept whole, with its parts, id row and references.
 	 */
 	remove(paths: string[], dir?: string): Promise<void>;
 	/**
@@ -1926,9 +1926,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		const sessionPaths = (): string[] => [sessionPath, ...this.#keysWithPrefix(prefix)];
 		// The session and the artifacts indexed now take their places at once.
 		await this.#inAsyncWriteOrder(sessionPaths(), async () => {
-			// The refresh brings rows committed so far into this view, and the backend
-			// also removes rows under the directory that it finds when it takes its
-			// locks. A row committed after those locks is kept whole.
+			// The refresh captures rows committed so far. SQL, and Redis with a done
+			// path index, also remove directory rows found when deletion takes its
+			// locks. Redis without a done index removes only the captured paths.
 			await this.refresh({ prefixes: [prefix], paths: [sessionPath] });
 			const sessionEntry = this.#index.get(sessionPath);
 			if (!sessionEntry) throw enoent(sessionPath);
