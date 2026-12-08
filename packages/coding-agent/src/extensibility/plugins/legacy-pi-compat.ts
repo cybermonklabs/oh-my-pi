@@ -61,6 +61,126 @@ interface ExtensionSpecifierReference {
 	readonly specifier: string;
 	readonly start: number;
 	readonly end: number;
+	/**
+	 * The `type` import attribute that the source spells for an import, where
+	 * it names an interpretation by which Bun runs no code of the file
+	 * ({@link NATIVE_ASSET_TYPES}): a native asset reach, which no walk follows
+	 * as an edge, and whose rewrite gives Bun the file under a key that no
+	 * source hook serves ({@link nativeAssetSpecifier}).
+	 */
+	readonly assetType?: string;
+	/**
+	 * An `import()` whose options only run time reads: the call chooses whether
+	 * Bun runs the file or reads it as an asset ({@link importWithRuntimeOptions}).
+	 */
+	readonly runtimeImport?: RuntimeImportSpans;
+}
+
+/** The spans of an `import()` call and of its options argument. */
+interface RuntimeImportSpans {
+	readonly call: SourceSpan;
+	readonly options: SourceSpan;
+}
+
+/**
+ * The `type` import attribute values whose interpretation by Bun runs no code
+ * of the file: its asset loaders, and `napi`, which Bun's `import()` refuses
+ * with its own error. Any other value (`bytes`, `js`, one Bun does not know)
+ * leaves the import a code import.
+ */
+const NATIVE_ASSET_TYPES: ReadonlySet<string> = new Set([
+	"json",
+	"jsonc",
+	"toml",
+	"yaml",
+	"xml",
+	"md",
+	"text",
+	"file",
+	"sqlite",
+	"css",
+	"html",
+	"wasm",
+	"napi",
+]);
+
+/** A specifier of a builtin module, which no import attribute makes a file. */
+function isBuiltinSpecifier(specifier: string): boolean {
+	return isBuiltin(specifier) || specifier.startsWith("bun:");
+}
+
+/**
+ * The native asset type that an import of `source` whose `type` attribute is
+ * `type` reads its file as ({@link NATIVE_ASSET_TYPES}); none for code, and
+ * none for a builtin, which an attribute leaves the module it is.
+ */
+function nativeAssetType(type: string | undefined, source: StructuralAstNode | null): string | undefined {
+	return type !== undefined &&
+		NATIVE_ASSET_TYPES.has(type) &&
+		source?.type === "StringLiteral" &&
+		typeof source.value === "string" &&
+		!isBuiltinSpecifier(source.value)
+		? type
+		: undefined;
+}
+
+/** The native asset type of an import declaration or an `export … from` (`with { type: "text" }`). */
+function declarationAssetType(node: StructuralAstNode): string | undefined {
+	for (const value of nodeArray(node, "attributes") ?? nodeArray(node, "assertions") ?? []) {
+		const attribute = asAstNode(value);
+		const attributeValue = asAstNode(attribute?.value);
+		if (
+			moduleExportName(asAstNode(attribute?.key)) === "type" &&
+			attributeValue?.type === "StringLiteral" &&
+			typeof attributeValue.value === "string"
+		) {
+			return nativeAssetType(attributeValue.value, asAstNode(node.source));
+		}
+	}
+	return undefined;
+}
+
+/**
+ * The properties of an object literal by key, where the source fixes what a
+ * read of each gives: each a plain `key: value` whose key is an identifier or
+ * a string other than `__proto__`, with no spread, method, accessor or
+ * computed key. Null where run time decides.
+ */
+function literalProperties(node: StructuralAstNode | null): Map<string, StructuralAstNode> | null {
+	if (node?.type !== "ObjectExpression") return null;
+	const properties = new Map<string, StructuralAstNode>();
+	for (const value of nodeArray(node, "properties") ?? []) {
+		const property = asAstNode(value);
+		const key =
+			property?.type === "ObjectProperty" && property.computed !== true
+				? moduleExportName(asAstNode(property.key))
+				: null;
+		const propertyValue = asAstNode(property?.value);
+		if (key === null || key === "__proto__" || !propertyValue) return null;
+		properties.set(key, propertyValue);
+	}
+	return properties;
+}
+
+/**
+ * The `type` attribute of an `import()` whose options the source spells as
+ * literals ({@link literalProperties}) with string attribute values:
+ * undefined where they give none, and null where only run time can tell (an
+ * identifier, a spread, a getter, a value that is no string literal).
+ */
+function literalImportType(options: StructuralAstNode): string | undefined | null {
+	const properties = literalProperties(options);
+	if (!properties) return null;
+	const attributesNode = properties.get("with");
+	if (!attributesNode) return undefined;
+	const attributes = literalProperties(attributesNode);
+	if (!attributes) return null;
+	let type: string | undefined;
+	for (const [key, value] of attributes) {
+		if (value.type !== "StringLiteral" || typeof value.value !== "string") return null;
+		if (key === "type") type = value.value;
+	}
+	return type;
 }
 
 function parseExtensionSource(source: string, importerPath: string): ParseResult {
@@ -823,6 +943,8 @@ class RequireSources {
 			case "ImportDeclaration": {
 				const source = asAstNode(node.source);
 				if (source?.type !== "StringLiteral" || typeof source.value !== "string") return;
+				// A native asset import binds the file's value, never a function of it.
+				if (declarationAssetType(node) !== undefined) return;
 				const fromNodeModule = isNodeModuleSpecifier(source);
 				for (const value of nodeArray(node, "specifiers") ?? []) {
 					const specifier = asAstNode(value);
@@ -1252,7 +1374,12 @@ function collectExtensionSpecifierReferences(
 	// The local name of each specifier of an `export … from`, which names an
 	// export of that other module, not a binding of this one.
 	const reexportedLocals = new Set<StructuralAstNode>();
-	const record = (kind: ExtensionSpecifierReference["kind"], literal: unknown): boolean => {
+	const record = (
+		kind: ExtensionSpecifierReference["kind"],
+		literal: unknown,
+		assetType?: string,
+		runtimeImport?: RuntimeImportSpans,
+	): boolean => {
 		const node = asAstNode(literal);
 		if (
 			node?.type === "StringLiteral" &&
@@ -1260,10 +1387,43 @@ function collectExtensionSpecifierReferences(
 			typeof node.start === "number" &&
 			typeof node.end === "number"
 		) {
-			references.push({ kind, specifier: node.value, start: node.start, end: node.end });
+			references.push({
+				kind,
+				specifier: node.value,
+				start: node.start,
+				end: node.end,
+				...(assetType === undefined ? {} : { assetType }),
+				...(runtimeImport ? { runtimeImport } : {}),
+			});
 			return true;
 		}
 		return false;
+	};
+	// An `import()`: literal options fix its mode; options that only run time
+	// reads leave a code reference of a file, whose mode the call chooses.
+	const recordImportCall = (
+		call: StructuralAstNode,
+		source: StructuralAstNode | null,
+		options: StructuralAstNode | null,
+	): void => {
+		const type = options ? literalImportType(options) : undefined;
+		if (type !== null) {
+			record("import", source, nativeAssetType(type, source));
+			return;
+		}
+		const namesFile =
+			source?.type === "StringLiteral" && typeof source.value === "string" && !isBuiltinSpecifier(source.value);
+		const spans =
+			namesFile &&
+			options !== null &&
+			options.type !== "SpreadElement" &&
+			typeof call.start === "number" &&
+			typeof call.end === "number" &&
+			typeof options.start === "number" &&
+			typeof options.end === "number"
+				? { call: { start: call.start, end: call.end }, options: { start: options.start, end: options.end } }
+				: undefined;
+		record("import", source, undefined, spans);
 	};
 	const nodes = collectScopedAstNodes(ast, isSpecifierAnalysisNode, true);
 	// Discovery and the rewrite read the file as Babel binds it: an ambient
@@ -1280,7 +1440,9 @@ function collectExtensionSpecifierReferences(
 	for (const { node, scope } of nodes) {
 		switch (node.type) {
 			case "ExportNamedDeclaration": {
-				record("import", node.source);
+				// A native asset re-export exports the file's value, never a `require` of it.
+				const assetType = declarationAssetType(node);
+				record("import", node.source, assetType);
 				const from = asAstNode(node.source);
 				if (isNodeModuleSpecifier(from)) leavesNodeModule = true;
 				if (from?.type === "StringLiteral" && typeof from.value === "string") {
@@ -1292,7 +1454,12 @@ function collectExtensionSpecifierReferences(
 						const name = moduleExportName(asAstNode(specifier?.exported));
 						const imported = moduleExportName(local);
 						if (name === null) continue;
-						if (specifier?.type === "ExportSpecifier" && imported !== null && isGraphFileSpecifier(from.value)) {
+						if (
+							specifier?.type === "ExportSpecifier" &&
+							imported !== null &&
+							assetType === undefined &&
+							isGraphFileSpecifier(from.value)
+						) {
 							reexports.push({ name, source: from.value, imported });
 						} else {
 							localExports.push(name);
@@ -1346,13 +1513,15 @@ function collectExtensionSpecifierReferences(
 				break;
 			}
 			case "ExportAllDeclaration": {
-				record("import", node.source);
+				const assetType = declarationAssetType(node);
+				record("import", node.source, assetType);
 				const from = asAstNode(node.source);
 				if (isNodeModuleSpecifier(from)) leavesNodeModule = true;
 				const name = moduleExportName(asAstNode(node.exported));
 				if (name !== null) {
 					localExports.push(name);
 				} else if (
+					assetType === undefined &&
 					from?.type === "StringLiteral" &&
 					typeof from.value === "string" &&
 					isGraphFileSpecifier(from.value)
@@ -1365,10 +1534,12 @@ function collectExtensionSpecifierReferences(
 				declaresRequire = scope.valueNames?.has("require") === true;
 				break;
 			case "ImportDeclaration":
-				record("import", node.source);
+				record("import", node.source, declarationAssetType(node));
 				break;
 			case "ImportExpression":
-				record("import", node.source);
+				// `import.source()` and `import.defer()` take no import attributes.
+				if (node.phase) record("import", node.source);
+				else recordImportCall(node, asAstNode(node.source), asAstNode(node.options));
 				if (isNodeModuleSpecifier(asAstNode(node.source))) leavesNodeModule = true;
 				break;
 			case "TSImportEqualsDeclaration": {
@@ -1381,7 +1552,7 @@ function collectExtensionSpecifierReferences(
 			case "CallExpression":
 			case "OptionalCallExpression": {
 				if (asAstNode(node.callee)?.type === "Import") {
-					record("import", nodeArgument(node, 0));
+					recordImportCall(node, nodeArgument(node, 0), nodeArgument(node, 1));
 					if (isNodeModuleSpecifier(nodeArgument(node, 0))) leavesNodeModule = true;
 					break;
 				}
@@ -1525,7 +1696,7 @@ const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
 // version, it keeps the table, its columns and the rows that other omp
 // versions sharing the cache still read under their own keys. The
 // `references` column stores every field of {@link ExtensionSourceReferences}.
-const EXTENSION_SOURCE_ANALYSIS_REVISION = 6;
+const EXTENSION_SOURCE_ANALYSIS_REVISION = 7;
 const CREATE_EXTENSION_PARSE_CACHE_TABLE =
 	"CREATE TABLE IF NOT EXISTS extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)";
 const EXTENSION_PARSE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
@@ -1651,7 +1822,13 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 				reference =>
 					isSpan(reference) &&
 					(reference.kind === "import" || reference.kind === "require") &&
-					typeof reference.specifier === "string",
+					typeof reference.specifier === "string" &&
+					(reference.assetType === undefined ||
+						(typeof reference.assetType === "string" && NATIVE_ASSET_TYPES.has(reference.assetType))) &&
+					(reference.runtimeImport === undefined ||
+						(isRecord(reference.runtimeImport) &&
+							isSpan(reference.runtimeImport.call) &&
+							isSpan(reference.runtimeImport.options))),
 			) ||
 			!Array.isArray(createRequireCallees) ||
 			!createRequireCallees.every(callee => isSpan(callee) && typeof callee.foreignBase === "boolean") ||
@@ -1784,7 +1961,8 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 /**
  * An edit of extension source: `text` in place of `start`–`end`, or, when the
  * span is empty, inserted at `start`. A replacement only ever stands for a
- * string literal or an `import.meta.require` read, which hold no other edit; a
+ * string literal, an `import.meta.require` read, or an `import()` up to its
+ * options argument ({@link runtimeImportEdits}), which hold no other edit; a
  * wrap is two insertions ({@link wrapEdits}), so each edit inside the span it
  * wraps still applies there.
  */
@@ -2270,6 +2448,64 @@ function withLoadTag(value: string, tag: string | null, mark?: ExtensionModuleKi
 }
 
 /**
+ * The query of a native asset key ({@link nativeAssetSpecifier}). No source
+ * hook's filter takes it ({@link installExtensionGraphHook}), so Bun reads the
+ * file as the import's `type` attribute says, as it reads a file that no hook
+ * serves.
+ */
+const NATIVE_ASSET_QUERY = "omp-native-import";
+
+/**
+ * The key by which a native asset reach of `resolvedPath` imports it as
+ * `assetType`: the raw path, whose query Bun keeps (a `file:` URL loses it),
+ * with the asset query of that type and the importer's load tag, so that a
+ * later load reads the file as it is then.
+ */
+function nativeAssetSpecifier(resolvedPath: string, assetType: string, tag: string | null): string {
+	const query = `${NATIVE_ASSET_QUERY}=${assetType}${tag ? `&mtime=${tag}` : ""}`;
+	return `${stripWindowsExtendedLengthPathPrefix(resolvedPath)}?${query}`;
+}
+
+/** Whether a native asset key reaches `resolvedPath`: a source file, which a source hook can serve, and no bundled virtual module. */
+function isNativeAssetTarget(resolvedPath: string): boolean {
+	return hasSourceModuleExtension(resolvedPath) && !isBundledVirtualSpecifier(resolvedPath);
+}
+
+/** The file that a native asset key of a literal import specifier reaches ({@link isNativeAssetTarget}), if any. */
+function nativeAssetTarget(specifier: string, importerPath: string): string | null {
+	try {
+		const resolved = resolveGraphImport(specifier, importerPath);
+		return resolved && isNativeAssetTarget(resolved) ? resolved : null;
+	} catch {
+		// Unresolvable here: Bun reports it when the import runs.
+		return null;
+	}
+}
+
+/**
+ * The text that replaces an `import()` whose options only run time reads, up
+ * to its options argument, which stays in place with its own edits
+ * ({@link runtimeImportEdits}): a call of {@link importWithRuntimeOptions}
+ * with the code specifier that the rewrite gives the import, the file, the
+ * importer's load tag, and a function whose `import()` stays in the module,
+ * so that Bun resolves the code specifier from the module.
+ */
+function runtimeImportPrefix(codeSpecifier: string, assetPath: string, tag: string | null): string {
+	const args = [codeSpecifier, stripWindowsExtendedLengthPathPrefix(assetPath), tag].map(value =>
+		JSON.stringify(value),
+	);
+	return `globalThis.${IMPORT_WITH_OPTIONS_GLOBAL}(${args.join(", ")}, (specifier, options) => import(specifier, options), (`;
+}
+
+/** The edits that write `prefix` ({@link runtimeImportPrefix}) in place of an `import()` up to its options argument, and close the call after it. */
+function runtimeImportEdits({ call, options }: RuntimeImportSpans, prefix: string): SourceEdit[] {
+	return [
+		{ start: call.start, end: options.start, text: prefix },
+		{ start: options.end, end: call.end, text: "))" },
+	];
+}
+
+/**
  * Split a served graph path or a pinned specifier into its path, the `?mtime=`
  * tag of the load it is for, and the kind that its untagged marker names, if
  * it carries one.
@@ -2576,6 +2812,15 @@ function rewriteLegacyExtensionSource(
 		if (reference.kind !== "import") continue;
 
 		const specifier = reference.specifier;
+		// A native asset reach takes a key that no source hook serves, so that
+		// Bun reads the file as its attribute says.
+		if (reference.assetType !== undefined && !isHostServedSpecifier(specifier)) {
+			const assetPath = nativeAssetTarget(specifier, importerPath);
+			if (assetPath) {
+				edits.push(specifierEdit(reference, nativeAssetSpecifier(assetPath, reference.assetType, tags.relative)));
+				continue;
+			}
+		}
 		let replacement: string | null = null;
 		const remappedSpecifier = remapLegacyPiSpecifier(specifier);
 		if (remappedSpecifier) {
@@ -2645,7 +2890,14 @@ function rewriteLegacyExtensionSource(
 				if (targetTag || targetMark) replacement = toGraphImportSpecifier(resolved, targetTag, targetMark);
 			}
 		}
-		if (replacement && replacement !== specifier) {
+		const runtimeAssetPath =
+			reference.runtimeImport && !isHostServedSpecifier(specifier)
+				? nativeAssetTarget(specifier, importerPath)
+				: null;
+		if (reference.runtimeImport && runtimeAssetPath) {
+			const prefix = runtimeImportPrefix(replacement ?? specifier, runtimeAssetPath, tags.relative);
+			edits.push(...runtimeImportEdits(reference.runtimeImport, prefix));
+		} else if (replacement && replacement !== specifier) {
 			edits.push(specifierEdit(reference, replacement));
 		}
 	}
@@ -2653,7 +2905,7 @@ function rewriteLegacyExtensionSource(
 	// import-rewritten text: the rewrite embeds a per-load `?mtime=` tag, which
 	// would give every load a fresh parse-cache key and force a Babel reparse.
 	for (const pin of pinSpecifiers(resolveExtensionSpecifierTargets(analysis, importerPath, false, sources), tags)) {
-		edits.push(specifierEdit(pin, pin.replacement));
+		edits.push(...pin.edits);
 	}
 	edits.push(...bindFactories(source, importerPath, analysis, factoryBindingTag(tags)));
 	if (tags.load !== undefined) edits.push(...bindModuleRequire(source, importerPath, tags.load, analysis));
@@ -3724,33 +3976,62 @@ function resolveExtensionSpecifierTargets(
 }
 
 /**
- * The replacements that pin resolved references, each tagged as `tags` tags
- * its target, so a `require()` gets the module record of the importer's load's
- * imports of the file; an untagged one of a CommonJS file of a load's graph,
- * or of a file that the walk of that graph counts as an extension's own,
- * carries the untagged marker of its kind ({@link GraphSpecifierTags.marks}).
- * Literal absolute imports and `require()` calls, and `file:` URL imports,
- * stay as written unless the rewrite tags or marks their target.
+ * The pins of resolved references, each tagged as `tags` tags its target, so
+ * a `require()` gets the module record of the importer's load's imports of
+ * the file; an untagged one of a CommonJS file of a load's graph, or of a file
+ * that the walk of that graph counts as an extension's own, carries the
+ * untagged marker of its kind ({@link GraphSpecifierTags.marks}). Literal
+ * absolute imports and `require()` calls, and `file:` URL imports, stay as
+ * written unless the rewrite tags or marks their target. A native asset reach
+ * of a source file takes its native asset key ({@link nativeAssetSpecifier}),
+ * and an `import()` of one whose options only run time reads chooses its key
+ * when it runs ({@link runtimeImportPrefix}).
  */
-function pinSpecifiers(
-	references: readonly ResolvedSpecifierReference[],
-	tags: GraphSpecifierTags,
-): Array<ExtensionSpecifierReference & { replacement: string }> {
-	const pins: Array<ExtensionSpecifierReference & { replacement: string }> = [];
+function pinSpecifiers(references: readonly ResolvedSpecifierReference[], tags: GraphSpecifierTags): SpecifierPin[] {
+	const pins: SpecifierPin[] = [];
 	for (const reference of references) {
-		const tag = tags.resolved(reference.kind, reference.resolved);
-		const mark = tags.marks?.(reference.resolved);
-		if (isAbsoluteOrFileUrlSpecifier(reference.specifier) && !tag && !mark) {
+		const assetPath = isNativeAssetTarget(reference.resolved) ? reference.resolved : null;
+		if (reference.assetType !== undefined && assetPath) {
+			const replacement = nativeAssetSpecifier(assetPath, reference.assetType, tags.relative);
+			pins.push({ key: specifierTargetKey(reference), replacement, edits: [specifierEdit(reference, replacement)] });
 			continue;
 		}
-		pins.push({ ...reference, replacement: toGraphRequireSpecifier(reference.resolved, tag, mark) });
+		const tag = tags.resolved(reference.kind, reference.resolved);
+		const mark = tags.marks?.(reference.resolved);
+		const keepsSpecifier = isAbsoluteOrFileUrlSpecifier(reference.specifier) && !tag && !mark;
+		const code = keepsSpecifier ? reference.specifier : toGraphRequireSpecifier(reference.resolved, tag, mark);
+		if (reference.runtimeImport && assetPath) {
+			const replacement = runtimeImportPrefix(code, assetPath, tags.relative);
+			pins.push({
+				key: specifierTargetKey(reference, RUNTIME_IMPORT_MODE),
+				replacement,
+				edits: runtimeImportEdits(reference.runtimeImport, replacement),
+			});
+		} else if (!keepsSpecifier) {
+			pins.push({ key: specifierTargetKey(reference), replacement: code, edits: [specifierEdit(reference, code)] });
+		}
 	}
 	return pins;
 }
 
-/** The key of a specifier in a CommonJS module's `specifierTargets`. */
-function specifierTargetKey(reference: ExtensionSpecifierReference): string {
-	return `${reference.kind}\0${reference.specifier}`;
+/** A pinned reference: its edits, and the replacement that its `specifierTargets` key keeps for a rebuild ({@link specifierTargetKey}). */
+interface SpecifierPin {
+	readonly key: string;
+	readonly replacement: string;
+	readonly edits: readonly SourceEdit[];
+}
+
+/** The mode of an `import()` whose pin chooses its key at run time ({@link runtimeImportPrefix}); no asset type is spelled so. */
+const RUNTIME_IMPORT_MODE = "runtime";
+
+/**
+ * The key of a reference in a CommonJS module's `specifierTargets`: its kind,
+ * its mode (a native asset type, {@link RUNTIME_IMPORT_MODE}, or none for
+ * code) and its specifier, so that each mode of one specifier keeps its own
+ * target.
+ */
+function specifierTargetKey(reference: ExtensionSpecifierReference, mode = reference.assetType ?? ""): string {
+	return `${reference.kind}\0${mode}\0${reference.specifier}`;
 }
 
 /** A graph-owned CommonJS module's executable source, with its specifiers pinned. */
@@ -3771,13 +4052,13 @@ function pinGraphCommonJsSource(
 	bindings: FactoryBindings,
 	tags: GraphSpecifierTags,
 ): PinnedCommonJsSource {
-	const replacements = pinSpecifiers(references, tags);
+	const pins = pinSpecifiers(references, tags);
 	return {
 		source: applySourceEdits(source, [
-			...replacements.map(pin => specifierEdit(pin, pin.replacement)),
+			...pins.flatMap(pin => pin.edits),
 			...bindFactories(source, modulePath, bindings, factoryBindingTag(tags)),
 		]),
-		specifierTargets: new Map(replacements.map(reference => [specifierTargetKey(reference), reference.replacement])),
+		specifierTargets: new Map(pins.map(pin => [pin.key, pin.replacement])),
 	};
 }
 
@@ -3795,6 +4076,13 @@ function rewriteExtensionSpecifiersFromCache(
 	const analysis = getExtensionSourceAnalysis(source, importerPath);
 	const edits = bindFactories(source, importerPath, analysis, tag);
 	for (const reference of analysis.references) {
+		const runtimeImport = reference.runtimeImport;
+		const wrapped =
+			runtimeImport && metadata.specifierTargets.get(specifierTargetKey(reference, RUNTIME_IMPORT_MODE));
+		if (runtimeImport && wrapped) {
+			edits.push(...runtimeImportEdits(runtimeImport, wrapped));
+			continue;
+		}
 		const replacement = metadata.specifierTargets.get(specifierTargetKey(reference));
 		if (replacement) {
 			edits.push(specifierEdit(reference, replacement));
@@ -3854,6 +4142,7 @@ const COMMONJS_REQUIRE_GLOBAL = "__ompLegacyPiRequireGraphModule";
 const BIND_CREATE_REQUIRE_GLOBAL = "__ompLegacyPiBindCreateRequire";
 const LOAD_REQUIRE_GLOBAL = "__ompLegacyPiLoadRequire";
 const BIND_NODE_MODULE_GLOBAL = "__ompLegacyPiBindNodeModule";
+const IMPORT_WITH_OPTIONS_GLOBAL = "__ompLegacyPiImportWithOptions";
 
 interface CommonJsDefinition {
 	readonly source: string;
@@ -4693,11 +4982,57 @@ function loadBoundRequire(modulePath: string, tag: string | null, ...forwarders:
 }
 
 /**
+ * An `import()` of a graph module whose options only run time reads
+ * ({@link ExtensionSpecifierReference.runtimeImport}). It reads the options
+ * once, as Bun's `import()` does: their `with`, then its own keys, the
+ * descriptor of each string key, and each enumerable key's value in order up
+ * to the first that is no string. It then imports through the module's own
+ * `import()` (`load`), with a copy of what it read: the native asset key of
+ * `assetPath` ({@link nativeAssetSpecifier}) for a `type` that
+ * {@link NATIVE_ASSET_TYPES} holds, else `codeSpecifier`, so that code keeps
+ * the record of the module's other imports of the file. Bun checks the copy
+ * as it checks options, so it refuses invalid options with its own error, and
+ * no getter of the options runs twice.
+ */
+function importWithRuntimeOptions(
+	codeSpecifier: string,
+	assetPath: string,
+	tag: string | null,
+	load: (specifier: string, options?: unknown) => Promise<unknown>,
+	options: unknown,
+): Promise<unknown> {
+	try {
+		// Bun reads nothing of options that are no object, and refuses all but `undefined`.
+		if (!isObjectValue(options)) return load(codeSpecifier, options);
+		const attributes: unknown = Reflect.get(options, "with");
+		if (attributes === undefined) return load(codeSpecifier);
+		if (!isObjectValue(attributes)) return load(codeSpecifier, { with: attributes });
+		const keys = Reflect.ownKeys(attributes).filter(
+			(key): key is string =>
+				typeof key === "string" && Reflect.getOwnPropertyDescriptor(attributes, key)?.enumerable === true,
+		);
+		const read: Record<string, unknown> = Object.create(null);
+		for (const key of keys) {
+			const value: unknown = Reflect.get(attributes, key);
+			read[key] = value;
+			if (typeof value !== "string") return load(codeSpecifier, { with: read });
+		}
+		const type = read.type;
+		return typeof type === "string" && NATIVE_ASSET_TYPES.has(type)
+			? load(nativeAssetSpecifier(assetPath, type, tag), { with: read })
+			: load(codeSpecifier, { with: read });
+	} catch (error) {
+		return Promise.reject(error);
+	}
+}
+
+/**
  * Register {@link evaluateGraphCommonJsByPath} as the graph-owned CommonJS require
  * bridge, {@link bindGraphCreateRequire} for rewritten `createRequire` calls
- * and values, {@link bindNodeModule} for rewritten `node:module` values, and
- * {@link loadBoundRequire} for an ES module's own `require`, on `globalThis`,
- * first-wins.
+ * and values, {@link bindNodeModule} for rewritten `node:module` values,
+ * {@link loadBoundRequire} for an ES module's own `require`, and
+ * {@link importWithRuntimeOptions} for an `import()` whose options only run
+ * time reads, on `globalThis`, first-wins.
  *
  * On source-link installs the `@(scope)/pi-coding-agent` root shim is served
  * from `src/`, so an extension import can evaluate a second instance of this
@@ -4713,6 +5048,7 @@ export function ensureGraphCommonJsRequireRegistered(): void {
 		[BIND_CREATE_REQUIRE_GLOBAL, bindGraphCreateRequire],
 		[LOAD_REQUIRE_GLOBAL, loadBoundRequire],
 		[BIND_NODE_MODULE_GLOBAL, bindNodeModule],
+		[IMPORT_WITH_OPTIONS_GLOBAL, importWithRuntimeOptions],
 	];
 	for (const [key, bridge] of bridges) {
 		if (!Reflect.get(globalThis, key)) Reflect.set(globalThis, key, bridge);
@@ -5067,6 +5403,11 @@ async function commonJsFilesReachingGraph(
  * ({@link extensionOwnModules}), the graph's own set
  * ({@link GraphFiles.own}), fixed before any rewrite of the graph
  * is written.
+ * A native asset reach ({@link ExtensionSpecifierReference.assetType}) runs
+ * no code of its file, so it adds no edge. A file that only `import()` calls
+ * whose options run time reads reach, and whose syntax the parser refuses,
+ * stays out of the graph: such a call may read it as an asset, and one that
+ * asks for code gets Bun's own refusal.
  */
 async function collectExtensionModules(entryRealPath: string): Promise<ExtensionModuleGraph> {
 	const modules = new Map<string, string>();
@@ -5080,6 +5421,9 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	const queuedCacheBustResolvedImports = new Map<string, boolean>([[entryRealPath, true]]);
 	const queuedModuleKinds = new Map<string, ExtensionModuleKind>([[entryRealPath, "esm"]]);
 	const queuedEsmBranchPaths = new Set<string>();
+	// Whether only `import()` calls whose options run time reads reach each
+	// queued file ({@link ExtensionSpecifierReference.runtimeImport}).
+	const queuedRuntimeImportOnly = new Map<string, boolean>([[entryRealPath, false]]);
 	const sources = new ExtensionGraphSources();
 	// CommonJS packages that ESM modules of the graph require, which the walk
 	// does not own yet, with the cache-bust flag their requirers would pass on.
@@ -5111,6 +5455,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				(queuedCacheBustResolvedImports.get(packageEntry) ?? false) || cacheBust,
 			);
 			queuedModuleKinds.set(packageEntry, "commonjs");
+			queuedRuntimeImportOnly.set(packageEntry, false);
 			queue.push({ file: packageEntry, cacheBustResolvedImports: cacheBust, moduleKind: "commonjs" });
 			queued = true;
 		}
@@ -5134,11 +5479,26 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		} catch {
 			continue;
 		}
+		let analysis: ExtensionSourceAnalysis;
+		try {
+			analysis = await sources.analyze(file);
+		} catch (error) {
+			// Only run time chooses whether Bun runs the file or reads it as an
+			// asset: it stays out of the graph, and Bun refuses its syntax itself
+			// when a call asks for code. The parser's refusal is an `Error` whose
+			// cause is its `SyntaxError` ({@link parseExtensionSource}).
+			if (
+				queuedRuntimeImportOnly.get(file) !== true ||
+				!(error instanceof Error && error.cause instanceof SyntaxError)
+			) {
+				throw error;
+			}
+			continue;
+		}
 		modules.set(file, source);
 		// A file walked again (its kind changed) records its references afresh.
 		const outgoing: ExtensionGraphEdge[] = [];
 		edges.set(file, outgoing);
-		const analysis = await sources.analyze(file);
 		if (analysis.escapesRequire) escapingRequires.add(file);
 		const sourceIsCommonJs = await isGraphOwnedCommonJsModule(
 			sources,
@@ -5166,6 +5526,8 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		}
 		for (const specifier of analysis.hostRequires) await primeLegacyPiRequire(specifier);
 		for (const reference of references) {
+			// A native asset reach runs no code of its file.
+			if (reference.assetType !== undefined) continue;
 			const specifier = reference.specifier;
 			// A call through another file's `require` resolves from that file.
 			const base = reference.base ?? file;
@@ -5343,6 +5705,10 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 					const queuedCacheBust = queuedCacheBustResolvedImports.get(resolved) ?? false;
 					const mergedCacheBust = queuedCacheBust || nextCacheBustResolvedImports;
 					queuedCacheBustResolvedImports.set(resolved, mergedCacheBust);
+					queuedRuntimeImportOnly.set(
+						resolved,
+						(queuedRuntimeImportOnly.get(resolved) ?? true) && reference.runtimeImport !== undefined,
+					);
 					const queuedModuleKind = queuedModuleKinds.get(resolved);
 					const mergedEsmBranch = queuedEsmBranchPaths.has(resolved) || resolvedEsmBranch;
 					const mergedModuleKind =
