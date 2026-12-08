@@ -232,13 +232,21 @@ pub(crate) fn load_index_at(
 	}
 }
 
+/// How `GIT_CONFIG_GLOBAL` selects the user's configuration.
+#[derive(Debug, PartialEq, Eq)]
+enum GlobalConfigOverride {
+	Absent,
+	Disabled,
+	File(PathBuf),
+}
+
 /// Apply git's global/system config overrides without admitting unrelated
 /// `GIT_*` location or pathspec overrides on ordinary read handles.
 #[derive(Debug, PartialEq, Eq)]
 struct ConfigScopes {
 	system:          bool,
 	/// Unset reads the home defaults; set-empty reads no global configuration.
-	global_override: Option<Option<PathBuf>>,
+	global_override: GlobalConfigOverride,
 }
 
 impl ConfigScopes {
@@ -249,7 +257,11 @@ impl ConfigScopes {
 		};
 		Ok(Self {
 			system:          !nosystem,
-			global_override: global.map(|path| (!path.is_empty()).then(|| PathBuf::from(path))),
+			global_override: match global {
+				None => GlobalConfigOverride::Absent,
+				Some(path) if path.is_empty() => GlobalConfigOverride::Disabled,
+				Some(path) => GlobalConfigOverride::File(PathBuf::from(path)),
+			},
 		})
 	}
 
@@ -257,14 +269,14 @@ impl ConfigScopes {
 		let system_file = if self.system { system_file() } else { None };
 		let config = &mut options.permissions.config;
 		config.system = system_file.is_some();
-		if self.global_override.is_some() {
+		if !matches!(&self.global_override, GlobalConfigOverride::Absent) {
 			config.git = false;
 			config.user = false;
 		}
-		match (self.global_override.flatten(), system_file) {
+		match (self.global_override, system_file) {
 			// gix has no global-path setter. Its system slot follows installation
 			// config and precedes repository config, preserving git's scope order.
-			(Some(global_file), system_file) => {
+			(GlobalConfigOverride::File(global_file), system_file) => {
 				config.system = true;
 				if let Some(system_file) = system_file {
 					config.git_binary = true;
@@ -272,8 +284,10 @@ impl ConfigScopes {
 				}
 				options.system_config_path(global_file)
 			},
-			(None, Some(system_file)) => options.system_config_path(system_file),
-			(None, None) => options,
+			(GlobalConfigOverride::Absent | GlobalConfigOverride::Disabled, Some(system_file)) => {
+				options.system_config_path(system_file)
+			},
+			(GlobalConfigOverride::Absent | GlobalConfigOverride::Disabled, None) => options,
 		}
 	}
 }
@@ -296,7 +310,7 @@ fn git_env_bool(name: &str, value: &OsStr) -> Result<bool> {
 	})
 }
 
-/// Match git_parse_int: strtoimax's whitespace/sign/radix, binary units, and
+/// Match `git_parse_int`: strtoimax's whitespace/sign/radix, binary units, and
 /// int bounds.
 fn git_parse_int(value: &str) -> Option<i64> {
 	let unsigned = value.trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
@@ -344,21 +358,26 @@ fn git_parse_int(value: &str) -> Option<i64> {
 mod tests {
 	use std::{collections::BTreeSet, ffi::OsString, fs, path::PathBuf, process::Command};
 
-	use super::{ConfigScopes, Permission, git_env_bool, open_options_with, permissions};
+	use super::{
+		ConfigScopes, GlobalConfigOverride, Permission, git_env_bool, open_options_with, permissions,
+	};
 
 	#[test]
 	fn config_scopes_read_the_variables_as_git_does() {
 		let scopes = |global: Option<&str>, nosystem: Option<&str>| {
 			ConfigScopes::from_env(global.map(OsString::from), nosystem.map(OsString::from)).unwrap()
 		};
-		assert_eq!(scopes(None, None), ConfigScopes { system: true, global_override: None });
+		assert_eq!(scopes(None, None), ConfigScopes {
+			system:          true,
+			global_override: GlobalConfigOverride::Absent,
+		});
 		assert_eq!(scopes(Some("/global"), None), ConfigScopes {
 			system:          true,
-			global_override: Some(Some("/global".into())),
+			global_override: GlobalConfigOverride::File("/global".into()),
 		});
 		assert_eq!(scopes(Some(""), None), ConfigScopes {
 			system:          true,
-			global_override: Some(None),
+			global_override: GlobalConfigOverride::Disabled,
 		});
 		assert!(!scopes(None, Some("1")).system);
 		assert!(scopes(None, Some("0")).system);
@@ -467,11 +486,17 @@ mod tests {
 				.config
 		};
 		assert_eq!(
-			read(ConfigScopes { system: true, global_override: None }),
+			read(ConfigScopes {
+				system:          true,
+				global_override: GlobalConfigOverride::Absent,
+			}),
 			permissions::Config::all()
 		);
 		assert_eq!(
-			read(ConfigScopes { system: false, global_override: None }),
+			read(ConfigScopes {
+				system:          false,
+				global_override: GlobalConfigOverride::Absent,
+			}),
 			permissions::Config { system: false, ..permissions::Config::all() }
 		);
 	}
@@ -508,7 +533,9 @@ mod tests {
 		fs::write(&local, config).expect("write local config");
 
 		let scopes = match global {
-			Some(name) => ConfigScopes { global_override: Some(Some(root.join(name))), ..scopes },
+			Some(name) => {
+				ConfigScopes { global_override: GlobalConfigOverride::File(root.join(name)), ..scopes }
+			},
 			None => scopes,
 		};
 		let repo = scopes
@@ -536,7 +563,8 @@ mod tests {
 
 	#[test]
 	fn global_file_replaces_the_home_files_between_system_and_repository() {
-		let set = ConfigScopes { system: true, global_override: None };
+		let set =
+			ConfigScopes { system: true, global_override: GlobalConfigOverride::Absent };
 		let (values, read) = read_scopes(set, Some("global-gitconfig"));
 		assert_eq!(values, [
 			Some("Global".into()),
@@ -548,7 +576,8 @@ mod tests {
 
 	#[test]
 	fn nosystem_skips_the_system_file_beside_a_global_file() {
-		let set = ConfigScopes { system: false, global_override: None };
+		let set =
+			ConfigScopes { system: false, global_override: GlobalConfigOverride::Absent };
 		let (values, read) = read_scopes(set, Some("global-gitconfig"));
 		assert_eq!(values, [Some("Global".into()), Some("local@example.com".into()), None]);
 		assert_eq!(read, files(&["global-gitconfig", "repo/.git/config"]));
@@ -556,8 +585,10 @@ mod tests {
 
 	#[test]
 	fn empty_global_reads_no_global_file() {
-		let (values, read) =
-			read_scopes(ConfigScopes { system: true, global_override: Some(None) }, None);
+		let (values, read) = read_scopes(
+			ConfigScopes { system: true, global_override: GlobalConfigOverride::Disabled },
+			None,
+		);
 		assert_eq!(values, [
 			Some("System".into()),
 			Some("local@example.com".into()),
@@ -565,8 +596,10 @@ mod tests {
 		]);
 		assert_eq!(read, files(&["system-gitconfig", "repo/.git/config"]));
 
-		let (values, read) =
-			read_scopes(ConfigScopes { system: false, global_override: Some(None) }, None);
+		let (values, read) = read_scopes(
+			ConfigScopes { system: false, global_override: GlobalConfigOverride::Disabled },
+			None,
+		);
 		assert_eq!(values, [None, Some("local@example.com".into()), None]);
 		assert_eq!(read, files(&["repo/.git/config"]));
 	}

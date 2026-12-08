@@ -486,7 +486,7 @@ fn user_config(paths: &[PathBuf]) -> StackedConfig {
 	config
 }
 
-/// JJ_CONFIG replaces home configuration even when empty; multiple paths use
+/// `JJ_CONFIG` replaces home configuration even when empty; multiple paths use
 /// the OS separator.
 fn user_config_paths(
 	jj_config: Option<OsString>,
