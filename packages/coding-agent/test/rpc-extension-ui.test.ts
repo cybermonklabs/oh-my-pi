@@ -227,7 +227,8 @@ describe("RPC extension UI over a live process", () => {
 			if (!isRecord(frame)) continue;
 			if (frame.type === "extension_ui_request" && frame.method === "form") {
 				formId = frame.id;
-				// Enable the ask dialog before the prompt; the form stays pending until s3 answers.
+				// Negotiate v2 and enable the ask dialog before the prompt; the form stays pending until s3 answers.
+				child.stdin.write(`${JSON.stringify({ id: "np", type: "negotiate_protocol", protocolVersion: 2 })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "ask", type: "set_ask_dialog", enabled: true })}\n`);
 				for (const id of ["s1", "s2"]) child.stdin.write(`${JSON.stringify({ id, type: "get_state" })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "p", type: "prompt", message: "/probe" })}\n`);
@@ -240,7 +241,7 @@ describe("RPC extension UI over a live process", () => {
 				// Both notifies seen: nothing is left to answer, so end stdin and drain stdout to its end.
 				// Ending it earlier would reject the dialog startup awaits, which the test below covers.
 				if (seen.includes('{"trust":"yes"}') && seen.includes("askDialog:function")) child.stdin.end();
-			} else if (frame.type === "response" && typeof frame.id === "string" && /^(s\d|p)$/.test(frame.id)) {
+			} else if (frame.type === "response" && typeof frame.id === "string" && /^(np|s\d|p)$/.test(frame.id)) {
 				seen.push(`${frame.id}:${frame.success}`);
 				// Answer the dialog only now: every frame answered above was answered while startup waited.
 				if (frame.id === "s3") {
@@ -255,11 +256,11 @@ describe("RPC extension UI over a live process", () => {
 		await child.exited;
 		// The prompt's own response races the later state responses; every other frame's order is
 		// fixed. The startup hold covers `prompt`, so the probe runs only once startup finishes and
-		// its notify arrives after the confirm's.
+		// its notify arrives after the form's.
 		expect(
 			seen.filter(entry => entry !== "p:true"),
 			await stderr,
-		).toEqual(["ask", "s1:true", "s2:true", "s3:true", '{"trust":"yes"}', "askDialog:function"]);
+		).toEqual(["np:true", "ask", "s1:true", "s2:true", "s3:true", '{"trust":"yes"}', "askDialog:function"]);
 	}, 30_000);
 
 	it("holds a session change sent while startup waits, and the command behind it, until startup finishes", async () => {

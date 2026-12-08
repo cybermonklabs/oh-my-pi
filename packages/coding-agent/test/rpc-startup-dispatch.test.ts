@@ -212,10 +212,16 @@ describe("RPC startup input dispatch", () => {
 			let heldAnswer: Record<string, unknown> | undefined;
 			let afterAnswer: Record<string, unknown> | undefined;
 			let afterSent = false;
+			const startupOrder: string[] = [];
 			const answered = Promise.withResolvers<void>();
 			void (async () => {
 				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
 					if (!isRecord(frame)) continue;
+					if (frame.type === "available_commands_update" && !startupOrder.includes("commands")) {
+						startupOrder.push("commands");
+					} else if (frame.type === "goal_updated") {
+						startupOrder.push("goal_updated");
+					}
 					if (frame.type === "ready") {
 						readyAt = Date.now();
 						// The held frame waits: the hold reads the command type, because each held type
@@ -238,6 +244,7 @@ describe("RPC startup input dispatch", () => {
 					if (frame.id === "held") {
 						heldAt = Date.now();
 						heldAnswer = frame;
+						startupOrder.push("held");
 					}
 					// Sent only now: the answer it follows means startup is over, so this reads what the
 					// frames sent during startup left behind instead of racing them.
@@ -272,6 +279,7 @@ describe("RPC startup input dispatch", () => {
 				state: stateAnswer,
 				held: heldAnswer,
 				after: afterAnswer,
+				startupOrder,
 			};
 		} finally {
 			child.kill();
@@ -338,6 +346,9 @@ describe("RPC startup input dispatch", () => {
 		// that fails, naming that type and the milliseconds by which its answer beat the handler's
 		// return.
 		expect(timings.filter(timing => timing.msFromStartupReturnToHeld <= 0)).toEqual([]);
+		// Observe goal creation itself, before its tool-set work and response. A new_session response
+		// cannot establish this boundary because that command publishes its own commands update.
+		expect(goal.startupOrder).toEqual(["commands", "goal_updated", "held"]);
 		// What the hold is for, in the one row with state to show for it: the goal the host created
 		// during startup is active when the host reads it back. The hold puts `goal create` after the
 		// startup reattach (`goalController.reconcile()`), so no part of startup runs over it.
