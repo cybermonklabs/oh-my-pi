@@ -2315,9 +2315,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.debug("IRC wake turn parked while pooled");
 					return;
 				}
-				if (this.agent.state.isStreaming || this.#clientBridge?.deferAgentInitiatedTurns) {
+				if (this.agent.state.isStreaming) {
 					this.#irc.queueAside(records);
-					logger.debug("IRC wake turn deferred behind the running or client-owned turn");
+					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
 				if (preparation.commit() === undefined) {

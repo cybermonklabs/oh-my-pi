@@ -156,7 +156,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			const manager = session.asyncJobManager;
 			if (!manager) throw new Error("Expected the session's job manager");
 			manager.register("bash", "build", async () => "build passed", { id: "job-1", ownerId: MAIN_AGENT_ID });
-			await session.settleAsyncWork();
+			await manager.waitForOwnerJobs(MAIN_AGENT_ID, { excludeSuppressed: true });
+			await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
+			await session.waitForRunEnd();
 			// The rebuilt base leaves the job run's override behind, so only the wake's own preparation adds the block.
 			await session.refreshBaseSystemPrompt();
 			const woken = nextRequest();
