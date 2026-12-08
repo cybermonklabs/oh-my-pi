@@ -17,14 +17,16 @@
  * the file would not do: every copy of it starts at zero. A load's evaluations
  * are the entries the array gained while that load ran.
  */
+import type { BunFile } from "bun";
 import { afterAll, describe, expect, it } from "bun:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as url from "node:url";
 import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { isRecord, isStringList, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { isRecord, ptree, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const tempRoots: string[] = [];
 
@@ -85,7 +87,7 @@ function esmFileUnderTest(fixtureId: string, version = "v1"): string {
 function evaluations(fixtureId: string): string[] {
 	const log: unknown = Reflect.get(globalThis, Symbol.for(EVALUATION_LOG));
 	const entries = isRecord(log) ? log[fixtureId] : undefined;
-	return isStringList(entries) ? [...entries] : [];
+	return Array.isArray(entries) && entries.every(item => typeof item === "string") ? [...entries] : [];
 }
 
 /** Run `load`; return its result and the evaluations of `fixtureId` that the log gained meanwhile. */
@@ -101,9 +103,14 @@ async function loadRecord(entry: string): Promise<Record<string, unknown>> {
 	return loaded;
 }
 
-/** The `?mtime=` tag of a module URL: the load that evaluated it, or null for an untagged record. */
-function loadTag(moduleUrl: string): string | null {
-	return new URL(moduleUrl).searchParams.get("mtime");
+/** Decode a code record's load rank separately from the family of its key. Plain records have neither. */
+function codeKey(moduleUrl: string): { rank: string | null; family: "mtime" | "omp-context" | "other" | null } {
+	const query = new URL(moduleUrl).searchParams;
+	const taggedRank = query.get("mtime");
+	if (taggedRank !== null) return { rank: taggedRank, family: "mtime" };
+	const contextRank = query.get("omp-context");
+	if (contextRank !== null) return { rank: contextRank, family: "omp-context" };
+	return { rank: null, family: query.size ? "other" : null };
 }
 
 interface Reaches {
@@ -1437,7 +1444,7 @@ interface UntaggedReachFirstRow {
 	readonly ownedRequire: string;
 	/** second.ts's require of the file, as the messages name it. */
 	readonly taggedRequire: string;
-	/** Host code must keep the first load's plain-path record instead of the tagging load's record. Defaults to false. */
+	/** Host code gets an independent owner-free package plain record. Defaults to false. */
 	readonly hostUsesPlainPath?: boolean;
 }
 
@@ -1524,16 +1531,32 @@ async function expectUntaggedReachBeforeTaggingLoad(row: UntaggedReachFirstRow):
 		addedByOwnedDuring,
 		`${ownedRecord}: the owned require calls while second.ts's load was in flight evaluated ${file} again`,
 	).toEqual([]);
-	expect(
-		addedByHostDuring,
-		`${noThirdRecord}: host code's require of ${file} while second.ts's load was in flight evaluated it; ${observed}`,
-	).toEqual([]);
-	expect(
-		hostDuring.obj,
-		row.hostUsesPlainPath
-			? `${packageDependency}: while second.ts's load held, host code's require of ${file} must get ${firstLoad}'s plain-path record, not second.ts's tagged record; ${observed}`
-			: `${unownedTagger}: host code's require of ${file} while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
-	).toBe(row.hostUsesPlainPath ? untagged : held.pending.direct);
+	if (row.hostUsesPlainPath) {
+		expect(
+			addedByHostDuring,
+			`${packageDependency}: the first host reach evaluates its plain record once; ${observed}`,
+		).toHaveLength(1);
+		expect(
+			hostDuring.obj,
+			`${packageDependency}: the plain record is not the first context's record; ${observed}`,
+		).not.toBe(untagged);
+		expect(
+			hostDuring.obj,
+			`${packageDependency}: the plain record is not the tagged context's record; ${observed}`,
+		).not.toBe(held.pending.direct);
+		expect(untagged, `${oneRecord}: the two contexts keep separate records; ${observed}`).not.toBe(
+			held.pending.direct,
+		);
+	} else {
+		expect(
+			addedByHostDuring,
+			`${noThirdRecord}: host code's require of ${file} while second.ts's load was in flight evaluated it; ${observed}`,
+		).toEqual([]);
+		expect(
+			hostDuring.obj,
+			`${unownedTagger}: host code's require of ${file} while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
+		).toBe(held.pending.direct);
+	}
 	expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 		held.pending.direct,
 	);
@@ -1555,16 +1578,23 @@ async function expectUntaggedReachBeforeTaggingLoad(row: UntaggedReachFirstRow):
 	).toEqual([]);
 	expect(
 		row.hostUsesPlainPath
-			? hostAfter.obj === untagged
+			? hostAfter.obj === hostDuring.obj
 			: hostAfter.obj === untagged || hostAfter.obj === held.pending.direct,
 		row.hostUsesPlainPath
 			? `${packageDependency}: after second.ts's load settled, host code's require of ${file} must keep the same plain-path record; ${observed}`
 			: `${noThirdRecord}: host code's require of ${file} after second.ts's load settled got the ${file} object of neither load; ${observed}`,
 	).toBe(true);
-	expect(
-		evaluations(fixtureId).slice(start),
-		`${noThirdRecord}: the two loads must evaluate ${file} once each, and no other reach may evaluate it; ${observed}`,
-	).toHaveLength(2);
+	if (row.hostUsesPlainPath) {
+		expect(
+			evaluations(fixtureId).slice(start),
+			`Only the two contextual evaluations and the one plain evaluation occur; ${observed}`,
+		).toEqual([...firstAdded, ...addedBySecond, ...addedByHostDuring]);
+	} else {
+		expect(
+			evaluations(fixtureId).slice(start),
+			`${noThirdRecord}: the two loads must evaluate ${file} once each, and no other reach may evaluate it; ${observed}`,
+		).toHaveLength(2);
+	}
 }
 
 /**
@@ -2042,8 +2072,8 @@ function expectLateReachOwnRecord(
 
 /**
  * pkg-m/index.ts, an ES module that imports pkg-f/index.ts, the ES module
- * under test, by package name, and that two `reload: false` loads share as a
- * package dependency. index.ts reaches pkg-f only by package name, so that its
+ * under test, by package name, and that two `reload: false` loads reach as a
+ * package dependency in separate records. index.ts reaches pkg-f only by package name, so that its
  * walk counts the file as a package dependency: by a static import when
  * `directFirst`, else by importF, its `import("pkg-f")`; and it reaches pkg-m
  * by importM, its `import("pkg-m")`. It calls neither during its load.
@@ -2058,7 +2088,11 @@ function sharedPackageDependencyFiles(fixtureId: string, directFirst: boolean): 
 		"node_modules/pkg-f/package.json": packageJson("pkg-f", { ".": "./index.ts" }),
 		"node_modules/pkg-f/index.ts": esmFileUnderTest(fixtureId),
 		"node_modules/pkg-m/package.json": packageJson("pkg-m", { ".": "./index.ts" }),
-		"node_modules/pkg-m/index.ts": ['import { obj } from "pkg-f";', "export const objFromF = obj;"].join("\n"),
+		"node_modules/pkg-m/index.ts": [
+			'import { obj } from "pkg-f";',
+			"export const objFromF = obj;",
+			"export const moduleObj = {};",
+		].join("\n"),
 		"index.ts": [
 			...(directFirst
 				? ['import { obj } from "pkg-f";', "export const direct = obj;"]
@@ -2068,9 +2102,10 @@ function sharedPackageDependencyFiles(fixtureId: string, directFirst: boolean): 
 		].join("\n"),
 		"second.ts": [
 			'import { obj } from "./node_modules/pkg-f/index.ts";',
-			'import { objFromF } from "pkg-m";',
+			'import { objFromF, moduleObj } from "pkg-m";',
 			"export const direct = obj;",
 			"export const viaM = objFromF;",
+			"export const mObj = moduleObj;",
 			ENTRY_DEFAULT_EXPORT,
 		].join("\n"),
 	};
@@ -2106,8 +2141,8 @@ interface SharedModuleSteps {
 /**
  * The checks of the first three steps of a row of
  * {@link sharedPackageDependencyFiles}: index.ts's load evaluates pkg-f once;
- * host code's import() of pkg-m adds one evaluation at most; second.ts's load
- * evaluates it once at most, gets an object that is not index.ts's load's,
+ * host code's import() of pkg-m adds its plain evaluation; second.ts's load
+ * evaluates its own record once, gets an object that is not index.ts's load's,
  * and gets that one object through pkg-m too.
  */
 function expectSharedModuleSteps(steps: SharedModuleSteps, observed: string): void {
@@ -2126,12 +2161,12 @@ function expectSharedModuleSteps(steps: SharedModuleSteps, observed: string): vo
 		`${oneRecord}: second.ts's reload: false load got index.ts's load's pkg-f/index.ts object; ${observed}`,
 	).not.toBe(first.direct);
 	expect(
-		bySecond.length,
-		`${oneRecord}: second.ts's reload: false load evaluated pkg-f/index.ts more than once; ${observed}`,
-	).toBeLessThanOrEqual(1);
+		bySecond,
+		`${oneRecord}: second.ts's context evaluates pkg-f/index.ts once, independently of the plain record; ${observed}`,
+	).toHaveLength(1);
 	expect(
 		second.viaM,
-		`${oneRecord}: second.ts's reload: false load got another pkg-f/index.ts object through pkg-m, the untagged module that host code's import() made under index.ts's walk, than by its relative import; ${observed}`,
+		`${oneRecord}: second.ts's contextual pkg-m import got another F object than its direct relative import; ${observed}`,
 	).toBe(second.direct);
 }
 
@@ -2680,12 +2715,13 @@ function esmFileWithDefault(fixtureId: string, version: string, hasDefault: bool
  * {@link heldEntry}: it publishes `{ obj }` first, so that {@link holdLoad}
  * of a load or an import that evaluates it returns once it holds.
  */
-function heldTargetFile(fixtureId: string, hasDefault: boolean): string {
+function heldTargetFile(fixtureId: string, hasDefault: boolean, publishesOwnRequire = false): string {
 	return [
 		esmFileWithDefault(fixtureId, "v1", hasDefault),
+		...(publishesOwnRequire ? ['function requireTarget() { return require(["./index", "ts"].join(".")); }'] : []),
 		"const held = Promise.withResolvers();",
 		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.release.${fixtureId}`)})] = held.resolve;`,
-		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.held.${fixtureId}`)})] = { obj };`,
+		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.held.${fixtureId}`)})] = { ${publishesOwnRequire ? "obj, requireTarget" : "obj"} };`,
 		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.started.${fixtureId}`)})]();`,
 		"await held.promise;",
 	].join("\n");
@@ -2738,7 +2774,7 @@ function heldPackageTargetFiles(fixtureId: string, hasDefault: boolean): Record<
 	return {
 		"package.json": rootPackageJson("held-package-target"),
 		"node_modules/pkg-f/package.json": packageJson("pkg-f", { ".": "./index.ts" }),
-		"node_modules/pkg-f/index.ts": heldTargetFile(fixtureId, hasDefault),
+		"node_modules/pkg-f/index.ts": heldTargetFile(fixtureId, hasDefault, true),
 		"index.ts": ['import "pkg-f";', ENTRY_DEFAULT_EXPORT].join("\n"),
 		"second.ts": heldEntry(
 			`${fixtureId}-second`,
@@ -3038,22 +3074,28 @@ describe("one legacy extension load evaluates each source file once", () => {
 			);
 
 			const log = JSON.stringify(added);
-			const tags = loads.map(mod => loadTag(String(mod.entryUrl)));
+			const keys = loads.map(mod => codeKey(String(mod.entryUrl)));
 			for (const [index, mod] of loads.entries()) {
 				const name = entryNames[index];
 				expect(
-					tags[index],
-					`${name}'s import.meta.url carries its load's ?mtime= tag: ${String(mod.entryUrl)}`,
-				).not.toBeNull();
+					keys[index]?.rank,
+					`${name}'s entry URL carries a numeric load rank: ${String(mod.entryUrl)}`,
+				).toMatch(/^\d+$/);
+				expect(keys[index]?.family, `${name}'s default entry uses the tagged key family`).toBe("mtime");
 				expect(
-					added.filter(url => loadTag(url) === tags[index]),
+					added.filter(url => codeKey(url).rank === keys[index]?.rank),
 					`expected one evaluation of pkg-a/a.ts under the tag of ${name}'s load. Evaluations in the two loads: ${log}`,
 				).toHaveLength(1);
 			}
 			expect(
-				added.filter(url => !tags.includes(loadTag(url))),
+				added.filter(url => !keys.some(key => codeKey(url).rank === key.rank)),
 				`pkg-s's package-name import "pkg-a/a" made a module record of pkg-a/a.ts under no load's tag. Evaluations in the two loads: ${log}`,
 			).toEqual([]);
+			for (const moduleUrl of added) {
+				expect(codeKey(moduleUrl).family, "Both reaches of the tagged target keep its tagged key family").toBe(
+					"mtime",
+				);
+			}
 			for (const [index, mod] of loads.entries()) {
 				const name = entryNames[index];
 				expect(
@@ -3065,7 +3107,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 		it("loads the JSON, createRequire and node: imports of a dependency file that relatively imports a file the entry imports", async () => {
 			const dir = await writePackage({
-				"package.json": rootPackageJson("third-party-file-imports"),
+				"package.json": rootPackageJson("package-dependency-file-imports"),
 				"node_modules/pkg-d/package.json": packageJson("pkg-d", { "./a": "./a.ts", "./d": "./d.ts" }),
 				"node_modules/pkg-d/a.ts": "export const obj = {};",
 				"node_modules/pkg-d/data.json": JSON.stringify({ value: "json-ok" }),
@@ -5242,10 +5284,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// R1's package-dependency exception keeps host code on the plain-path record.
-		// Predicted at the member head: passes; both loads keep their own records and host code keeps the plain-path record.
-		// Predicted at 2d2c3e339550: fails; second.ts's pending require gets the plain-path record, not its tagged import.
-		// Predicted at d23523483a7a: passes; its untagged ES-module path already keeps the plain-path record.
+		// The package exception creates an owner-free plain record, separate from both contexts.
+		// Source-derived H0 prediction: the first host require evaluates nothing, not the required plain evaluation.
 		it("gives an untagged ES module's import and owned require one record, and an unowned require the package dependency's plain-path record, before, while and after another load that tags the file is in flight", async () => {
 			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I81")));
 
@@ -5263,10 +5303,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// R1's package-dependency exception keeps host code on the plain-path record.
-		// Predicted at the member head: passes; both loads keep their own records and host code keeps the plain-path record.
-		// Predicted at 2d2c3e339550: fails; second.ts's first pending require makes a plain-path record, not its tagged import.
-		// Predicted at d23523483a7a: passes; its untagged ES-module path already keeps the plain-path record.
+		// The package exception creates an owner-free plain record while the earlier tagger holds.
+		// Source-derived H0 prediction: host code shares A's package record instead.
 		it("gives an untagged ES module's import and owned require one record, and an unowned require the package dependency's plain-path record, when the load first reaches the file while another load that tags it is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I82")));
@@ -5321,7 +5359,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			// What host code got, and every evaluation of pkg-e, for the messages of its checks.
 			const named = {
 				"second.ts's object": held.pending.direct,
-				"index.ts's untagged record, which pkg-q's plain-path import got": first.direct,
+				"index.ts's contextual package record": first.direct,
 			};
 			const observed = `host code got ${observedObject(hostDuring.obj, named)} while second.ts's load held and ${observedObject(hostAfter.obj, named)} after it settled; evaluations of pkg-e/index.ts: ${JSON.stringify(evaluations("I82").slice(start))}`;
 			expect(
@@ -5354,12 +5392,15 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toEqual([]);
 			expect(
 				addedByHostDuring,
-				`${noThirdRecord}: host code's require of pkg-e/index.ts while second.ts's load was in flight evaluated it; ${observed}`,
-			).toEqual([]);
-			expect(
-				hostDuring.obj,
-				`${packageDependency}: while second.ts's load held, host code's require of pkg-e/index.ts must get index.ts's load's plain-path record, not second.ts's tagged record; ${observed}`,
-			).toBe(first.direct);
+				`${packageDependency}: the first host require evaluates its independent plain record once; ${observed}`,
+			).toHaveLength(1);
+			expect(hostDuring.obj, `The plain record must not belong to index.ts's context; ${observed}`).not.toBe(
+				first.direct,
+			);
+			expect(hostDuring.obj, `The plain record must not belong to second.ts's context; ${observed}`).not.toBe(
+				held.pending.direct,
+			);
+			expect(first.direct, `The two contexts must keep separate records; ${observed}`).not.toBe(held.pending.direct);
 			expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 				held.pending.direct,
 			);
@@ -5382,12 +5423,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 			expect(
 				hostAfter.obj,
 				`${packageDependency}: after second.ts's load settled, host code's require of pkg-e/index.ts must keep the same plain-path record; ${observed}`,
-			).toBe(first.direct);
-			const all = evaluations("I82").slice(start);
+			).toBe(hostDuring.obj);
+			expect(addedByFirst, `index.ts's context evaluates pkg-e once; ${observed}`).toHaveLength(1);
+			expect(addedByLoadE, `Its owned require reuses that context's record; ${observed}`).toEqual([]);
 			expect(
-				all.length,
-				`${noThirdRecord}: the two loads may evaluate pkg-e/index.ts once each at most, and no other reach may evaluate it: ${JSON.stringify(all)}; ${observed}`,
-			).toBeLessThanOrEqual(2);
+				evaluations("I82").slice(start),
+				`Only the two contextual evaluations and the one plain evaluation occur; ${observed}`,
+			).toEqual([...addedBySecond, ...addedByFirst, ...addedByHostDuring]);
 		});
 
 		// "With one load in flight, it shares that load's evaluation, as it does at
@@ -5676,16 +5718,34 @@ describe("one legacy extension load evaluates each source file once", () => {
 					Object.fromEntries(CLASSIFIED_FILES.map(({ file }) => [file, logged[file]?.length])),
 					`index.ts's reload: false load, whose entry ${order}, must evaluate each file once: ${JSON.stringify(logged)}`,
 				).toEqual(Object.fromEntries(CLASSIFIED_FILES.map(({ file }) => [file, 1])));
-				// An own file's untagged reach carries the untagged marker; a package-dependency file's keeps its plain path.
-				const classified = Object.fromEntries(
-					CLASSIFIED_FILES.map(({ file }) => [
-						file,
-						new URL(String(logged[file]?.[0])).search === "?omp-untagged" ? "own" : "package-dependency",
-					]),
-				);
+				const rank = codeKey(String(logged["own.ts"]?.[0])).rank;
+				expect(rank, "The load has a numeric start rank").toMatch(/^\d+$/);
+				const classified: Record<string, string> = {};
+				for (const { key, file } of CLASSIFIED_FILES) {
+					const evaluatedUrl = String(logged[file]?.[0]);
+					expect(codeKey(evaluatedUrl), `${file} keeps this load's context key, independent of ownership`).toEqual(
+						{
+							rank,
+							family: "omp-context",
+						},
+					);
+					const contextual = await hostImport(`${path.join(dir, file)}${new URL(evaluatedUrl).search}`);
+					const plain = hostRequire(path.join(dir, file));
+					classified[file] = plain.obj === contextual.obj ? "own" : "package-dependency";
+					expect(
+						evaluations(`${fixtureId}.${key}`).filter(item => codeKey(item).rank === rank),
+						`${file} evaluates once in the context, even after host reaches`,
+					).toEqual(logged[file]);
+				}
+				for (const { key, file, expected: kind } of CLASSIFIED_FILES) {
+					expect(
+						evaluations(`${fixtureId}.${key}`).filter(item => codeKey(item).family === null),
+						`${file}: only a package dependency gets one independent owner-free plain evaluation`,
+					).toHaveLength(kind === "package-dependency" ? 1 : 0);
+				}
 				expect(
 					classified,
-					`index.ts's reload: false load, whose entry ${order}, classified the files by the URLs they evaluated under: ${JSON.stringify(logged)}`,
+					`index.ts's reload: false load, whose entry ${order}, keeps own host reaches contextual and package host reaches independent: ${JSON.stringify(logged)}`,
 				).toEqual(expected);
 			}
 		});
@@ -5878,17 +5938,14 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a package-dependency file whose plain path an earlier load reaches, which host code requires while a later load that counts the file as the extension's own is in flight", () => {
-		// R1's package-dependency exception keeps the plain key that the earlier load holds.
-		// Predicted at the member head: passes; host code keeps index.ts's load's plain-path record without evaluating again.
-		// Predicted at 2d2c3e339550: fails; second.ts's pending require gets index.ts's plain-path record, not its tagged import.
-		// Predicted at d23523483a7a: passes; it keeps the earlier plain-path record and each load's own tagged record.
-		it("gives host code's require of an ES module's plain path the record that an earlier package-dependency load holds, without another evaluation, while and after a later load that tags the file is in flight", async () => {
+		// Each load keeps its contextual record; the package exception reserves an owner-free plain record.
+		it("gives host code an independent package plain record while both contexts keep their owned records before and after settlement (I90)", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldLaterOwnPackageDependencyFiles("I90")));
 			const target = path.join(dir, "node_modules/pkg-f/index.ts");
 			const start = evaluations("I90").length;
 
-			// index.ts's walk counts pkg-f/index.ts as a package dependency: its load reaches the file only by package name, by its plain path.
+			// index.ts's walk counts pkg-f/index.ts as a package dependency reached only by package name.
 			const { result: first, added: addedByFirst } = await counting("I90", () =>
 				loadRecord(path.join(dir, "index.ts")),
 			);
@@ -5946,12 +6003,14 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toEqual([]);
 			expect(
 				addedByHostDuring,
-				`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path while second.ts's load was in flight evaluated it; ${observed}`,
-			).toEqual([]);
-			expect(
-				hostDuring.obj,
-				`${packageDependency}: while second.ts's load held, host code's require of pkg-f/index.ts must get index.ts's load's plain-path record, not second.ts's tagged record; ${observed}`,
-			).toBe(first.direct);
+				`${packageDependency}: the first host require evaluates the owner-free plain record once; ${observed}`,
+			).toHaveLength(1);
+			expect(hostDuring.obj, `The plain record is not index.ts's contextual record; ${observed}`).not.toBe(
+				first.direct,
+			);
+			expect(hostDuring.obj, `The plain record is not second.ts's contextual record; ${observed}`).not.toBe(
+				held.pending.direct,
+			);
 			expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 				held.pending.direct,
 			);
@@ -5970,21 +6029,19 @@ describe("one legacy extension load evaluates each source file once", () => {
 			expect(
 				hostAfter.obj,
 				`${packageDependency}: after second.ts's load settled, host code's require of pkg-f/index.ts must keep the same plain-path record; ${observed}`,
-			).toBe(first.direct);
-			expect(
-				all,
-				`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-f/index.ts once each, and no other reach may evaluate it; ${observed}`,
-			).toHaveLength(2);
+			).toBe(hostDuring.obj);
+			expect(all, `Only A's evaluation, T's evaluation and the plain evaluation occur; ${observed}`).toEqual([
+				...addedByFirst,
+				...addedBySecond,
+				...addedByHostDuring,
+			]);
 		});
 	});
 
-	describe("a file whose plain-path record the loader drops when a walk first counts the file as the extension's own", () => {
-		// "Only a call through an excluded, unowned function uses the record of the
-		// one load that tags its target, or of the load that started first. It
-		// makes no third record." "A call through an owned function always uses its
-		// own load's record for a known graph target."
-		it("gives host code's require and import() of an own ES module's plain path no new evaluation after the loader drops the record host code made before, and keeps every load's records, the plain path that a load reaches included", async () => {
-			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+	describe("a native plain record reserved by a package walk before the first own ES walk", () => {
+		// A package classification preserves the native holder; neither load adopts it.
+		it("keeps the reserved native plain record and each context's separate owned G/H records across settlement (I91)", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(plainPathBeforeOwnFiles("I91")));
 			const target = path.join(dir, "node_modules/pkg-g/index.ts");
 			/** How many evaluations of pkg-g/index.ts (`g`) and of pkg-h/index.ts (`h`) the logs hold. */
@@ -5999,7 +6056,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			// Host code first requires pkg-g/index.ts's plain path while no load's graph holds the file.
 			const hostFirst = hostRequire(target);
 			const byHostFirst = addedSince(start);
-			// index.ts's walk counts both files as package dependencies: its load tags pkg-g/index.ts and reaches pkg-h/index.ts by its plain path.
+			// index.ts counts both files as dependencies and reaches each under its own contextual key.
 			const beforeFirst = logged();
 			const first = await loadRecord(path.join(dir, "index.ts"));
 			const byFirst = addedSince(beforeFirst);
@@ -6019,9 +6076,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const firstBefore = await firstReaches();
 			const byFirstBefore = addedSince(beforeFirstReaches);
 
-			// second.ts's walk first counts both files as the extension's own: the loader drops host code's
-			// plain-path record of pkg-g/index.ts and keeps the one of pkg-h/index.ts that index.ts's load
-			// reaches. second.ts's load tags both files and holds at its top-level await.
+			// second.ts first counts both files as own, but index.ts's package classification
+			// reserves the existing native G plain record. Both contexts keep separate G/H records.
 			const beforeSecond = logged();
 			const held = await holdLoad("I91", path.join(dir, "second.ts"));
 			const bySecond = addedSince(beforeSecond);
@@ -6033,8 +6089,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let bySecondDuring: { g: string[]; h: string[] };
 			let firstDuring: { importG: unknown; requireG: unknown; importH: unknown; requireH: unknown };
 			let byFirstDuring: { g: string[]; h: string[] };
+			let beforeSecondSettled: { g: number; h: number };
 			try {
-				// Host code's first reach of the plain path after the drop is an import(), then a require.
+				// Host code imports the reserved native plain path, then requires it.
 				const beforeHostImport = logged();
 				hostImportDuring = await hostImport(target);
 				byHostImportDuring = addedSince(beforeHostImport);
@@ -6048,9 +6105,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 				firstDuring = await firstReaches();
 				byFirstDuring = addedSince(beforeFirstDuring);
 			} finally {
+				beforeSecondSettled = logged();
 				held.release();
 			}
 			const second = await held.settled;
+			const bySecondSettled = addedSince(beforeSecondSettled);
 			// After second.ts's load settled: host code's require, then its import(), and each load's reaches again.
 			const beforeHostRequireAfter = logged();
 			const hostRequireAfter = hostRequire(target);
@@ -6067,22 +6126,27 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 			const all = addedSince(start);
 			const named = {
-				"host code's first record": hostFirst.obj,
+				"host code's reserved native record": hostFirst.obj,
 				"index.ts's load's object": first.direct,
 				"second.ts's object": held.pending.direct,
+				"host code's package-dependency plain-path record": hostImportDuring.obj,
 			};
 			const observed = `host code's import() got ${observedObject(hostImportDuring.obj, named)} and its require ${observedObject(hostRequireDuring.obj, named)} while second.ts's load held, and its require ${observedObject(hostRequireAfter.obj, named)} and its import() ${observedObject(hostImportAfter.obj, named)} after it settled; evaluations of pkg-g/index.ts: ${JSON.stringify(all.g)}`;
 			const namedH = {
-				"index.ts's load's record of the plain path": first.directH,
+				"index.ts's contextual record": first.directH,
 				"second.ts's object": held.pending.directH,
 			};
 			const observedH = `pkg-q's import("pkg-h") in index.ts's load got ${observedObject(firstDuring.importH, namedH)} and its require("pkg-h") ${observedObject(firstDuring.requireH, namedH)} while second.ts's load held, and ${observedObject(firstAfter.importH, namedH)} and ${observedObject(firstAfter.requireH, namedH)} after it settled; evaluations of pkg-h/index.ts: ${JSON.stringify(all.h)}`;
 
-			// What the row builds: each load's own records before the drop.
+			// Each context owns its records independently of the native holder.
 			expect(
 				byHostFirst.g,
 				`${noThirdRecord}: host code's first require of pkg-g/index.ts by its plain path, while no load's graph held the file, must evaluate it once; ${observed}`,
 			).toHaveLength(1);
+			expect(
+				byHostFirst.h,
+				`${oneRecord}: host code's initial native require of pkg-g/index.ts must not evaluate pkg-h/index.ts; ${observedH}`,
+			).toEqual([]);
 			expect(
 				byFirst.g,
 				`${taggedOnce}: index.ts's load, which tags pkg-g/index.ts, must evaluate it once, for its own record; ${observed}`,
@@ -6134,21 +6198,33 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 			// While second.ts's load holds.
 			expect(
-				byHostRequireDuring.g,
-				`${noThirdRecord}: check 1, host code's require of pkg-g/index.ts's plain path while second.ts's load held, after the loader dropped host code's first record, evaluated the file; ${observed}`,
-			).toEqual([]);
+				byHostRequireDuring,
+				`${packageDependency}: check 1, host code's require after its post-delete import must reuse that plain-path record and evaluate neither file; ${observed}; ${observedH}`,
+			).toEqual({ g: [], h: [] });
 			expect(
 				hostRequireDuring.obj,
-				`${unownedTagger}: check 1, host code's require of pkg-g/index.ts's plain path while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
-			).toBe(held.pending.direct);
+				`${packageDependency}: check 1, host code's require while second.ts holds must reuse the independent plain-path record that its post-delete import got; ${observed}`,
+			).toBe(hostImportDuring.obj);
 			expect(
 				byHostImportDuring.g,
-				`${noThirdRecord}: check 2, host code's import() of pkg-g/index.ts's plain path while second.ts's load held, its first reach of the path after the loader dropped host code's first record, evaluated the file; ${observed}`,
+				`${packageDependency}: the reserved native plain record adds no new G evaluation; ${observed}`,
 			).toEqual([]);
+			expect(hostImportDuring.obj, `The package exception retains the original native holder; ${observed}`).toBe(
+				hostFirst.obj,
+			);
 			expect(
-				hostImportDuring.obj,
-				`${unownedTagger}: check 2, host code's import() of pkg-g/index.ts's plain path while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
-			).toBe(held.pending.direct);
+				byHostImportDuring.h,
+				`${oneRecord}: host code's import of G must not evaluate contextual H; ${observedH}`,
+			).toEqual([]);
+			for (const [name, obj] of [
+				["index.ts's tagged record", first.direct],
+				["second.ts's tagged record", held.pending.direct],
+			] as const) {
+				expect(
+					hostImportDuring.obj,
+					`${packageDependency}: the reserved native record must not borrow ${name}; ${observed}`,
+				).not.toBe(obj);
+			}
 			expect(
 				secondDuring.g === held.pending.direct && secondDuring.h === held.pending.directH,
 				`${ownedRecord}: check 3, second.ts's pending requires of pkg-g/index.ts and pkg-h/index.ts got other objects than its tagged imports; ${observed}; ${observedH}`,
@@ -6188,21 +6264,21 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${oneRecord}: check 3, second.ts's imports changed objects when its await settled; ${observed}; ${observedH}`,
 			).toBe(true);
 			expect(
-				byHostRequireAfter.g,
-				`${noThirdRecord}: check 1, host code's require of pkg-g/index.ts's plain path after second.ts's load settled evaluated the file; ${observed}`,
-			).toEqual([]);
+				byHostRequireAfter,
+				`${packageDependency}: check 1, host code's require after second.ts settles must reuse its post-delete plain-path record and evaluate neither file; ${observed}; ${observedH}`,
+			).toEqual({ g: [], h: [] });
 			expect(
-				hostRequireAfter.obj === hostFirst.obj || hostRequireAfter.obj === held.pending.direct,
-				`${noThirdRecord}: check 1, host code's require of pkg-g/index.ts's plain path after second.ts's load settled got neither host code's first record nor second.ts's; ${observed}`,
-			).toBe(true);
+				hostRequireAfter.obj,
+				`${packageDependency}: check 1, host code's require after second.ts settles must retain the independent plain-path record from its first post-delete import; ${observed}`,
+			).toBe(hostImportDuring.obj);
 			expect(
-				byHostImportAfter.g,
-				`${noThirdRecord}: check 2, host code's import() of pkg-g/index.ts's plain path after second.ts's load settled evaluated the file; ${observed}`,
-			).toEqual([]);
+				byHostImportAfter,
+				`${packageDependency}: check 2, host code's import after second.ts settles must reuse its post-delete plain-path record and evaluate neither file; ${observed}; ${observedH}`,
+			).toEqual({ g: [], h: [] });
 			expect(
-				hostImportAfter.obj === hostFirst.obj || hostImportAfter.obj === held.pending.direct,
-				`${noThirdRecord}: check 2, host code's import() of pkg-g/index.ts's plain path after second.ts's load settled got neither host code's first record nor second.ts's; ${observed}`,
-			).toBe(true);
+				hostImportAfter.obj,
+				`${packageDependency}: check 2, host code's import after second.ts settles must retain the independent plain-path record from its first post-delete import; ${observed}`,
+			).toBe(hostImportDuring.obj);
 			expect(
 				secondAfter.g === held.pending.direct && secondAfter.h === held.pending.directH,
 				`${ownedRecord}: check 3, second.ts's settled requires of pkg-g/index.ts and pkg-h/index.ts got other objects than its imports; ${observed}; ${observedH}`,
@@ -6228,13 +6304,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${ownedRecord}: checks 3 and 4, index.ts's load's reaches of both files after second.ts's load settled evaluated one again; ${observed}; ${observedH}`,
 			).toEqual({ g: [], h: [] });
 			expect(
-				all.g,
-				`${noThirdRecord}: host code's first require, index.ts's load and second.ts's load must evaluate pkg-g/index.ts once each, and no other reach may evaluate it; ${observed}`,
-			).toHaveLength(3);
+				bySecondSettled,
+				`${ownedRecord}: releasing second.ts's await must not evaluate either file again; ${observed}; ${observedH}`,
+			).toEqual({ g: [], h: [] });
 			expect(
-				all.h,
-				`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-h/index.ts once each, and no other reach may evaluate it; ${observedH}`,
-			).toHaveLength(2);
+				all.g,
+				"G has one native evaluation and one evaluation per context, with no additional plain evaluation",
+			).toEqual([...byHostFirst.g, ...byFirst.g, ...bySecond.g]);
+			expect(all.h, "H has one evaluation per context and no host plain evaluation").toEqual([
+				...byFirst.h,
+				...bySecond.h,
+			]);
 		});
 	});
 
@@ -6244,12 +6324,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// and a `require()`." "A call through an owned function always uses its
 		// own load's record for a known graph target." R1's package-dependency
 		// exception keeps host code's unowned requires on the plain-path record.
-		// Predicted at the member head: passes in both fixtures; host code keeps index.ts's plain-path record.
-		// Predicted at 2d2c3e339550: fails; second.ts's pending require makes a plain-path record, not its tagged import.
-		// Predicted at d23523483a7a: passes in both fixtures; each load and host code keep their records.
+		// Each context keeps its F/D records; host code materializes the independent plain closure once.
 		it("gives a load's first import() and owned require of an ES module that its walk counts as a package dependency the load's own record, while and after another load that counts the file as the extension's own and tags it holds at its top-level await", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
-			/** Whether host code's requires keep index.ts's plain-path object rather than second.ts's tagged object, by fixture. */
+			/** Whether host code keeps an owner-free plain object distinct from both contexts, by fixture. */
 			const hostGotPlainPathObject: Record<string, boolean> = {};
 			const hostObservations: string[] = [];
 			for (const [fixtureId, importsD] of [
@@ -6375,10 +6453,14 @@ describe("one legacy extension load evaluates each source file once", () => {
 						held.pending.directD,
 						`${oneRecord}: second.ts's load got index.ts's load's pkg-d/index.ts object instead of its own record; ${observed}`,
 					).not.toBe(first.directD);
-					expect(
-						all.d,
-						`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-d/index.ts once each, and no other reach may evaluate it; ${observed}`,
-					).toHaveLength(2);
+					expect(byHostDuring.d, `The host plain F closure evaluates plain D once; ${observed}`).toHaveLength(1);
+					expect(hostDuring.dObj, `Plain D must not adopt A's D; ${observed}`).not.toBe(first.directD);
+					expect(hostDuring.dObj, `Plain D must not adopt T's D; ${observed}`).not.toBe(held.pending.directD);
+					expect(all.d, `D has one evaluation per context plus its one plain evaluation; ${observed}`).toEqual([
+						...byFirst.d,
+						...bySecond.d,
+						...byHostDuring.d,
+					]);
 				}
 				expect(
 					second.direct,
@@ -6401,31 +6483,33 @@ describe("one legacy extension load evaluates each source file once", () => {
 					`${ownedRecord}: the owned reaches of pkg-f/index.ts after second.ts's load settled evaluated a file again; ${observed}`,
 				).toEqual({ f: [], d: [] });
 				expect(
-					byHostDuring,
-					`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path while second.ts's load was in flight evaluated a file; ${observed}`,
-				).toEqual({ f: [], d: [] });
+					byHostDuring.f,
+					`The first host require evaluates the independent plain F once; ${observed}`,
+				).toHaveLength(1);
+				if (!importsD) expect(byHostDuring.d, "The leaf fixture has no D evaluation").toEqual([]);
 				expect(
 					byHostAfter,
 					`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path after second.ts's load settled evaluated a file; ${observed}`,
 				).toEqual({ f: [], d: [] });
 				expect(
-					hostAfter.obj === importedDuring.obj || hostAfter.obj === held.pending.direct,
-					`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path after second.ts's load settled got the pkg-f/index.ts object of neither load; ${observed}`,
-				).toBe(true);
-				expect(
-					all.f,
-					`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-f/index.ts once each, and no other reach may evaluate it; ${observed}`,
-				).toHaveLength(2);
+					hostAfter.obj,
+					`${packageDependency}: after settlement host code keeps its owner-free plain record; ${observed}`,
+				).toBe(hostDuring.obj);
+				expect(all.f, `F has one evaluation per context plus its one plain evaluation; ${observed}`).toEqual([
+					...bySecond.f,
+					...byFirstDuring.f,
+					...byHostDuring.f,
+				]);
 				hostGotPlainPathObject[fixtureId] =
 					hostDuring.obj !== held.pending.direct &&
-					hostDuring.obj === importedDuring.obj &&
+					hostDuring.obj !== importedDuring.obj &&
 					hostAfter.obj === hostDuring.obj;
 				hostObservations.push(observed);
 			}
 			// The package-dependency observation, checked once every fixture's checks above passed.
 			expect(
 				hostGotPlainPathObject,
-				`${packageDependency}: host code's requires of pkg-f/index.ts must get index.ts's load's plain-path record, not second.ts's tagged record, both while second.ts's load held and after it settled; ${hostObservations.join("; ")}`,
+				`${packageDependency}: both fixtures keep an owner-free plain F record separate from each context; ${hostObservations.join("; ")}`,
 			).toEqual({ I92: true, "I92-non-leaf": true });
 		});
 	});
@@ -6435,7 +6519,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// these ways, Oh My Pi gives every reach of that file in that load one
 		// module record: an import that gets the load's `?mtime=` tag, an import
 		// that does not, and a `require()`."
-		it("gives a reload: false load's own reach of the file and its reach through the module that another reload: false load shares one record, when the module's untagged record is first served after the other load's walk", async () => {
+		it("keeps direct and through-package reaches identical within each reload: false context, with distinct F/M records across contexts (I93)", async () => {
 			const { oneRecord } = OVERLAP_PROMISES;
 			/** Whether index.ts's reach of pkg-f/index.ts through pkg-m got the object of its own reach, by fixture. */
 			const oneObject: Record<string, boolean> = {};
@@ -6451,16 +6535,18 @@ describe("one legacy extension load evaluates each source file once", () => {
 				const { result: first, added: addedByFirst } = await counting(fixtureId, () =>
 					loadUntaggedRecord(path.join(dir, "index.ts")),
 				);
-				// second.ts's walk counts pkg-f/index.ts as the extension's own; its load serves pkg-m's untagged record first.
-				const second = await loadUntaggedRecord(path.join(dir, "second.ts"));
+				// second.ts counts F as own, and materializes its own contextual M and F.
+				const { result: second, added: bySecond } = await counting(fixtureId, () =>
+					loadUntaggedRecord(path.join(dir, "second.ts")),
+				);
 				// index.ts's load reaches pkg-f/index.ts by its own reach, then through pkg-m.
 				const { result: direct, added: addedByDirect } = await counting(fixtureId, async () =>
 					directFirst ? first.direct : (await callImport(first, "importF")).obj,
 				);
-				const { result: throughM, added: addedByImportM } = await counting(
-					fixtureId,
-					async () => (await callImport(first, "importM")).objFromF,
+				const { result: firstM, added: addedByImportM } = await counting(fixtureId, () =>
+					callImport(first, "importM"),
 				);
+				const throughM = firstM.objFromF;
 
 				/** The URL of the evaluation that allocated `got`, a pkg-f/index.ts object. */
 				const evaluatedAs = (got: unknown): string => (isRecord(got) ? String(got.evaluatedAs) : "no object");
@@ -6469,6 +6555,20 @@ describe("one legacy extension load evaluates each source file once", () => {
 					addedByFirst.length + addedByDirect.length + addedByImportM.length,
 					`${oneRecord}: index.ts's reload: false load and its reaches of pkg-f/index.ts evaluated the file more than once; ${observed}`,
 				).toBeLessThanOrEqual(1);
+				expect(
+					addedByFirst.length + addedByDirect.length + addedByImportM.length,
+					`A evaluates F exactly once; ${observed}`,
+				).toBe(1);
+				expect(bySecond, `X evaluates its own F exactly once; ${observed}`).toHaveLength(1);
+				expect(second.viaM, `X's package and direct reaches agree; ${observed}`).toBe(second.direct);
+				expect(direct, `A and X keep distinct F records; ${observed}`).not.toBe(second.direct);
+				expect(firstM.moduleObj, `A and X keep distinct M records; ${observed}`).not.toBe(second.mObj);
+				expect(
+					evaluations(fixtureId)
+						.slice(start)
+						.filter(item => codeKey(item).family === null),
+					"No host reach requests a plain F evaluation",
+				).toEqual([]);
 				oneObject[fixtureId] = throughM === direct;
 				observations.push(observed);
 			}
@@ -6487,10 +6587,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// uses the record of the one load that tags its target, or of the load
 		// that started first. It makes no third record." The package-dependency
 		// exception: once a load's walk counts the file as a package dependency,
-		// host code's require of its plain path may get the plain-path record,
-		// which that load's reaches share, instead of the in-flight load's.
+		// host code's require gets an owner-free plain-path record, separate
+		// from the contextual record of each load.
 		it("gives a load whose walk counts an ES module as a package dependency one record of it that is not the in-flight tagging load's, and host code the tagging load's record or the plain-path record, whether that walk runs before or after host code's require", async () => {
-			const { oneRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const { oneRecord, taggedOnce, unownedTagger } = OVERLAP_PROMISES;
 			for (const [fixtureId, hostFirst] of [
 				["I94", false],
 				["I94-host-first", true],
@@ -6542,7 +6642,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 				const all = evaluations(fixtureId).slice(start);
 				/** The evaluations of pkg-f/index.ts by its plain path: those whose URL carries no query. */
-				const byPlainPath = all.filter(evaluated => new URL(evaluated).search === "");
+				const byPlainPath = all.filter(evaluated => codeKey(evaluated).family === null);
 				const named = {
 					"second.ts's object": held.pending.direct,
 					"the object of index.ts's first import()": importedDuring.obj,
@@ -6569,26 +6669,27 @@ describe("one legacy extension load evaluates each source file once", () => {
 					).toBe(held.pending.direct);
 				} else {
 					expect(
-						hostFirstRequire.obj !== held.pending.direct && hostFirstRequire.obj === importedDuring.obj,
-						`${noThirdRecord}: the package-dependency exception applies, as index.ts's walk already counted pkg-f/index.ts as a package dependency: host code's first require of its plain path while second.ts's load held must get the plain-path record, which index.ts's load's reaches share, not second.ts's object nor a record of its own; ${observed}`,
+						hostFirstRequire.obj !== held.pending.direct && hostFirstRequire.obj !== importedDuring.obj,
+						`The package exception gives the first host call an independent plain record; ${observed}`,
 					).toBe(true);
 				}
 				expect(
-					hostLaterRequire.obj !== held.pending.direct && hostLaterRequire.obj === importedDuring.obj,
-					`${noThirdRecord}: the package-dependency exception applies, as index.ts's walk counted pkg-f/index.ts as a package dependency: host code's later require of its plain path while second.ts's load held must get the plain-path record, which index.ts's load's reaches share, not second.ts's object nor a record of its own; ${observed}`,
+					hostLaterRequire.obj !== held.pending.direct && hostLaterRequire.obj !== importedDuring.obj,
+					`After package discovery host code gets the independent plain record; ${observed}`,
 				).toBe(true);
+				expect(hostAfter.obj, `After settlement host code keeps its independent plain record; ${observed}`).toBe(
+					hostLaterRequire.obj,
+				);
+				if (!hostFirst)
+					expect(hostLaterRequire.obj, "The first package-exception holder stays bound").toBe(
+						hostFirstRequire.obj,
+					);
+				expect(byPlainPath, `The owner-free plain record evaluates once; ${observed}`).toHaveLength(1);
+				expect(byFirstReaches, `A's first reaches evaluate F once in A; ${observed}`).toHaveLength(1);
 				expect(
-					hostAfter.obj,
-					`${noThirdRecord}: the package-dependency exception applies: host code's require of pkg-f/index.ts's plain path after second.ts's load settled must get the plain-path record, which index.ts's load's reaches share; ${observed}`,
-				).toBe(importedDuring.obj);
-				expect(
-					byPlainPath.length,
-					`${noThirdRecord}: the plain path of pkg-f/index.ts must add at most one evaluation; ${observed}`,
-				).toBeLessThanOrEqual(1);
-				expect(
-					all.length,
-					`${noThirdRecord}: second.ts's load and the plain path must evaluate pkg-f/index.ts at most once each, and no other reach may evaluate it; ${observed}`,
-				).toBeLessThanOrEqual(2);
+					all.filter(item => !bySecond.includes(item) && !byFirstReaches.includes(item)),
+					`Only the plain evaluation occurs outside the two contexts; ${observed}`,
+				).toEqual(byPlainPath);
 			}
 		});
 	});
@@ -6602,16 +6703,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// evaluation.
 		// R1 leaves out a native load, by code outside every extension load, of
 		// an extension's file by its plain path before the loader's hook serves
-		// that file: host code's first import() here. So the row asserts neither
-		// the evaluations of that import() nor the object it got, and records
-		// both in each message. It asserts every later reach, host code's
-		// included, as a walk prepared the file before each of them.
-		// Predicted at the member head: passes. second.ts's walk drops host
-		// code's native record. Host code's require while second.ts's load holds
-		// gets the re-export of second.ts's record, which index.ts's walk drops.
-		// index.ts's import() then evaluates the plain path once, and its require
-		// and host code's later requires share that record: three evaluations,
-		// two after host code's import().
+		// that file: host code's first import() here. Its native evaluation and
+		// holder are counted apart from both contexts and the later plain exception.
 		// Predicted at 2d2c3e339550: fails at the check that host code's require
 		// while second.ts's load holds gets the record of that load, the one in
 		// flight that tags the file: it got host code's first record, the native
@@ -6669,7 +6762,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			/** The evaluations after host code's native import(), which R1 leaves out. */
 			const afterHostFirst = all.slice(byHostFirst.length);
 			/** Those of pkg-f/index.ts by its plain path: their URL carries no query. */
-			const byPlainPath = afterHostFirst.filter(evaluated => new URL(evaluated).search === "");
+			const byPlainPath = afterHostFirst.filter(evaluated => codeKey(evaluated).family === null);
 			const earlier = { "host code's first record": hostFirst.obj, "second.ts's object": held.pending.direct };
 			const named = { ...earlier, "the object of index.ts's first import()": importedDuring.obj };
 			const observed = `host code's native import() of pkg-f/index.ts, while no load's graph held the file, evaluated it ${byHostFirst.length} time(s) and got ${observedObject(hostFirst.obj, { "second.ts's object": held.pending.direct, "the object of index.ts's first import()": importedDuring.obj })}; host code's require while second.ts's load held, before index.ts's walk, got ${observedObject(hostDuring.obj, earlier)}; index.ts's first import("pkg-f") got ${observedObject(importedDuring.obj, earlier)} and its require("pkg-f") ${observedObject(requiredDuring.obj, named)}; host code's later require got ${observedObject(hostLater.obj, named)} while second.ts's load held and ${observedObject(hostAfter.obj, named)} after it settled; evaluations of pkg-f/index.ts: ${JSON.stringify(all)}`;
@@ -6703,26 +6796,31 @@ describe("one legacy extension load evaluates each source file once", () => {
 				second.direct,
 				`${oneRecord}: second.ts's import changed objects when its await settled; ${observed}`,
 			).toBe(held.pending.direct);
+			expect(byHostLater, `The package exception makes one owner-free plain evaluation; ${observed}`).toHaveLength(
+				1,
+			);
+			expect(byHostAfter, `Later host calls reuse the plain record; ${observed}`).toEqual([]);
+			expect(hostLater.obj, `The plain record is not T's contextual record; ${observed}`).not.toBe(
+				held.pending.direct,
+			);
+			expect(hostLater.obj, `The plain record is not A's contextual record; ${observed}`).not.toBe(
+				importedDuring.obj,
+			);
+			expect(hostLater.obj, `The removed native holder is not adopted; ${observed}`).not.toBe(hostFirst.obj);
+			expect(importedDuring.obj, `A does not adopt the native holder; ${observed}`).not.toBe(hostFirst.obj);
+			expect(hostAfter.obj, `Host code keeps the same plain record after settlement; ${observed}`).toBe(
+				hostLater.obj,
+			);
+			expect(byHostFirst, `The native preload evaluates once outside the contexts; ${observed}`).toHaveLength(1);
+			expect(byFirstReaches, `A evaluates F once in its contextual record; ${observed}`).toHaveLength(1);
 			expect(
-				[...byHostLater, ...byHostAfter],
-				`${noThirdRecord}: host code's later requires of pkg-f/index.ts by its plain path evaluated it; ${observed}`,
-			).toEqual([]);
+				byPlainPath,
+				`There is one new plain evaluation, separate from the native preload; ${observed}`,
+			).toEqual(byHostLater);
 			expect(
-				hostLater.obj !== held.pending.direct && hostLater.obj === importedDuring.obj,
-				`${noThirdRecord}: the package-dependency exception applies, as index.ts's walk counted pkg-f/index.ts as a package dependency: host code's later require of its plain path while second.ts's load held must get the plain-path record, which index.ts's load's reaches share, not second.ts's object nor a record of its own; ${observed}`,
-			).toBe(true);
-			expect(
-				hostAfter.obj,
-				`${noThirdRecord}: the package-dependency exception applies: host code's require of pkg-f/index.ts's plain path after second.ts's load settled must get the plain-path record, which index.ts's load's reaches share; ${observed}`,
-			).toBe(importedDuring.obj);
-			expect(
-				byPlainPath.length,
-				`${noThirdRecord}: after host code's native import(), which R1 leaves out, the plain path of pkg-f/index.ts may add one evaluation at most, for index.ts's load's reaches; ${observed}`,
-			).toBeLessThanOrEqual(1);
-			expect(
-				afterHostFirst.length,
-				`${noThirdRecord}: after host code's native import(), which R1 leaves out, second.ts's load and the plain path must evaluate pkg-f/index.ts at most once each, and no other reach may evaluate it; ${observed}`,
-			).toBeLessThanOrEqual(2);
+				afterHostFirst,
+				`Only T, A and the new plain record evaluate after the native preload; ${observed}`,
+			).toEqual([...bySecond, ...byFirstReaches, ...byHostLater]);
 		});
 	});
 
@@ -6732,9 +6830,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// module record: an import that gets the load's `?mtime=` tag, an import
 		// that does not, and a `require()`."
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: passes: every reach gets host code's native record.
-		// Predicted at d23523483a7a: passes: every reach gets host code's native record.
-		it("gives a reload: false load's own reach of the file and its reach through the module that another reload: false load shares one record, when host code's native import made the plain path's record", async () => {
+		// Observed at 2d2c3e339550: fails before its first check: host code's
+		// final require of pkg-f/index.ts throws a TypeError because Bun refuses
+		// to require a module served by an asynchronous load hook.
+		// Source-derived H0 prediction: A adopts the native record and evaluates F zero times instead of once.
+		it("keeps the reserved native holder apart from both reload: false contexts' direct and through-M records (I96)", async () => {
 			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(sharedPackageDependencyFiles("I96", true)));
 			const target = path.join(dir, "node_modules/pkg-f/index.ts");
@@ -6742,19 +6842,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 			// Host code imports pkg-f/index.ts's plain path while no load's graph holds the file: Bun loads it natively, with no hook.
 			const { result: hostFirst, added: byHostFirst } = await counting("I96", () => hostImport(target));
-			// index.ts's reload: false walk counts pkg-f/index.ts and pkg-m/index.ts as package dependencies; its load reaches pkg-f by its plain path.
+			// A's package classification reserves the native plain key without adopting its record.
 			const { result: first, added: byFirst } = await counting("I96", () =>
 				loadUntaggedRecord(path.join(dir, "index.ts")),
 			);
-			// second.ts's reload: false walk counts pkg-f/index.ts as the extension's own; its load reaches the file under the untagged marker, and serves pkg-m's untagged record first.
+			// X counts F as own but has separate contextual F and M records.
 			const { result: second, added: bySecond } = await counting("I96", () =>
 				loadUntaggedRecord(path.join(dir, "second.ts")),
 			);
 			// index.ts's load reaches pkg-f/index.ts through pkg-m.
-			const { result: throughM, added: byImportM } = await counting(
-				"I96",
-				async () => (await callImport(first, "importM")).objFromF,
-			);
+			const { result: firstM, added: byImportM } = await counting("I96", () => callImport(first, "importM"));
+			const throughM = firstM.objFromF;
 			// Host code requires the plain path once more.
 			const { result: hostAfter, added: byHostAfter } = await counting("I96", async () => hostRequire(target));
 
@@ -6765,14 +6863,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				byHostFirst,
 				`${noThirdRecord}: host code's first import() of pkg-f/index.ts by its plain path, while no load's graph held the file, must evaluate it once; ${observed}`,
 			).toHaveLength(1);
-			expect(
-				byFirst.length,
-				`${oneRecord}: index.ts's reload: false load evaluated pkg-f/index.ts more than once; ${observed}`,
-			).toBeLessThanOrEqual(1);
-			expect(
-				bySecond.length,
-				`${oneRecord}: second.ts's reload: false load evaluated pkg-f/index.ts more than once; ${observed}`,
-			).toBeLessThanOrEqual(1);
+			expect(byFirst, `${oneRecord}: index.ts's context evaluates its own F once; ${observed}`).toHaveLength(1);
+			expect(bySecond, `${oneRecord}: second.ts's context evaluates its own F once; ${observed}`).toHaveLength(1);
 			expect(
 				second.viaM,
 				`${oneRecord}: second.ts's reload: false load got another pkg-f/index.ts object through pkg-m than by its relative import; ${observed}`,
@@ -6785,10 +6877,16 @@ describe("one legacy extension load evaluates each source file once", () => {
 				[...byImportM, ...byHostAfter],
 				`${noThirdRecord}: index.ts's import("pkg-m") or host code's later require evaluated pkg-f/index.ts; ${observed}`,
 			).toEqual([]);
-			expect(
-				all.length,
-				`${noThirdRecord}: no load tags pkg-f/index.ts, and its plain path and its key under the untagged marker are one record of a file that a walk counts as the extension's own and a load reaches by its plain path: host code's first import() must be its only evaluation; ${observed}`,
-			).toBeLessThanOrEqual(1);
+			expect(first.direct, "A never adopts the native F holder").not.toBe(hostFirst.obj);
+			expect(second.direct, "X never adopts the native F holder").not.toBe(hostFirst.obj);
+			expect(second.direct, "A and X have distinct F records").not.toBe(first.direct);
+			expect(firstM.moduleObj, "A and X have distinct M records").not.toBe(second.mObj);
+			expect(hostAfter.obj, "The reserved plain key keeps the original native holder").toBe(hostFirst.obj);
+			expect(all, "One native F evaluation and one per context; no new plain evaluation").toEqual([
+				...byHostFirst,
+				...byFirst,
+				...bySecond,
+			]);
 		});
 	});
 
@@ -6797,11 +6895,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// these ways, Oh My Pi gives every reach of that file in that load one
 		// module record: an import that gets the load's `?mtime=` tag, an import
 		// that does not, and a `require()`."
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: passes: every untagged reach gets the one plain-path record.
-		// Predicted at d23523483a7a: passes: every untagged reach gets the one plain-path record.
-		it("gives a reload: false load's own reach of the file and its reach through a shared untagged module one record, when that module's untagged record bound the file's plain path under another walk's classification", async () => {
-			const { noThirdRecord } = OVERLAP_PROMISES;
+		// The host's owner-free package closure and both contexts keep separate records.
+		it("keeps each context's direct and through-M F identical without adopting the host plain closure (I97)", async () => {
 			const dir = await fs.realpath(await writePackage(sharedPackageDependencyFiles("I97", true)));
 			const sharedModule = path.join(dir, "node_modules/pkg-m/index.ts");
 			const start = evaluations("I97").length;
@@ -6823,10 +6918,14 @@ describe("one legacy extension load evaluates each source file once", () => {
 			};
 			const observed = `second.ts's relative import of pkg-f got ${observedObject(second.direct, { "index.ts's load's object": first.direct, "the object of host code's import of pkg-m": hostShared.objFromF })} and its import of pkg-m ${observedObject(second.viaM, named)}; evaluations of pkg-f/index.ts: ${JSON.stringify(all)}`;
 			expectSharedModuleSteps({ first, byFirst, byHostShared, second, bySecond }, observed);
-			expect(
-				all.length,
-				`${noThirdRecord}: index.ts's load evaluates pkg-f/index.ts once, and the untagged reaches of the file, host code's through pkg-m and second.ts's, may add one evaluation at most; ${observed}`,
-			).toBeLessThanOrEqual(2);
+			expect(byHostShared, `The host plain closure evaluates F once; ${observed}`).toHaveLength(1);
+			expect(second.direct, `X never adopts the host's plain F; ${observed}`).not.toBe(hostShared.objFromF);
+			expect(second.mObj, `X never adopts the host's plain M; ${observed}`).not.toBe(hostShared.moduleObj);
+			expect(all, `One evaluation per context and one for the owner-free plain closure; ${observed}`).toEqual([
+				...byFirst,
+				...byHostShared,
+				...bySecond,
+			]);
 		});
 	});
 
@@ -7036,35 +7135,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 		});
 	});
 
-	describe("an own ES module whose package-dependency importer's record host code made natively before any load's graph held either, which a reload: false load shares", () => {
-		// "When one load reaches a source file of the extension in two or more of
-		// these ways, Oh My Pi gives every reach of that file in that load one
-		// module record: an import that gets the load's `?mtime=` tag, an import
-		// that does not, and a `require()`."
-		// R1 leaves out a native load, by code outside every extension load, of
-		// an extension's file by its plain path before the loader's hook serves
-		// that file: host code's import() of pkg-f/index.ts here, which loads
-		// g.ts natively too. index.ts's load shares pkg-f/index.ts's native
-		// record, and every binding of that record, its import of g.ts and its
-		// Bun require, is that native load's, not the loader's: outside R1 too.
-		// So the row asserts neither the evaluations of host code's import() nor
-		// the objects that the record's import and require get, and records them
-		// in each message. It asserts that each load's own reaches of g.ts get
-		// one record of their own, and that pkg-f's require, called once a hook
-		// covers g.ts, evaluates nothing.
-		// Predicted at the member head: passes. index.ts's walk drops g.ts's
-		// native record, and its load evaluates g.ts once, under the untagged
-		// marker; second.ts's load evaluates it once, under its tag. pkg-f's
-		// import keeps the native g.ts, and its require gets the re-export of
-		// second.ts's record, while second.ts's load holds and after: three
-		// evaluations, two after host code's import().
-		// Predicted at 2d2c3e339550: passes: Bun keeps every native record, which
-		// index.ts's reaches share, and second.ts's load evaluates g.ts once: two
-		// evaluations, one after host code's import().
-		// Predicted at d23523483a7a: passes: the loader keeps every native
-		// record, which index.ts's reaches share, and second.ts's load evaluates
-		// g.ts once: two evaluations, one after host code's import().
-		it("gives a reload: false load and a load that tags an own ES module one record each, and a package-dependency file's require of it no evaluation, when the reload: false load shares the native record that host code made of that file", async () => {
+	describe("a native package importer whose static binding stays outside later owned contexts", () => {
+		// The native holder keeps its original static binding as R1's limit.
+		// Its native require remains unowned and adds no evaluation; the answer
+		// follows the same-moment host require rather than a pinned context.
+		// Every rewritten importer/G reach instead keeps its own context's record.
+		it("keeps native importer bindings outside both contexts while each context's owned importer/G reaches agree and requireG evaluates nothing (I100)", async () => {
 			const { oneRecord, taggedOnce, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(nativeSharedRecordFiles("I100")));
 			const importer = path.join(dir, "node_modules/pkg-f/index.ts");
@@ -7072,7 +7148,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 			// Host code imports pkg-f/index.ts while no load's graph holds it: Bun evaluates it and g.ts natively, with no hook.
 			const { result: hostImporter, added: byHost } = await counting("I100", () => hostImport(importer));
-			// index.ts's reload: false walk counts g.ts as the extension's own and pkg-f/index.ts as a package dependency: its load reaches g.ts under the untagged marker, and pkg-f by its plain path.
+			const { result: nativeBefore, added: byNativeBefore } = await counting("I100", async () =>
+				callReach(hostImporter, "requireG"),
+			);
+			// A owns G and has its own contextual package importer, never the preloaded native one.
 			const { result: first, added: byFirst } = await counting("I100", () =>
 				loadUntaggedRecord(path.join(dir, "index.ts")),
 			);
@@ -7082,7 +7161,14 @@ describe("one legacy extension load evaluates each source file once", () => {
 			);
 			let requiredDuring: Record<string, unknown>;
 			let byRequireDuring: string[];
+			let nativeDuring: Record<string, unknown>;
+			let unownedDuring: Record<string, unknown>;
+			let byNativeDuring: string[];
 			try {
+				({ result: nativeDuring, added: byNativeDuring } = await counting("I100", async () =>
+					callReach(hostImporter, "requireG"),
+				));
+				unownedDuring = hostRequire(path.join(dir, "node_modules/pkg-f/g.ts"));
 				// index.ts's load reaches g.ts through pkg-f's require while second.ts's load holds.
 				({ result: requiredDuring, added: byRequireDuring } = await counting("I100", async () =>
 					callReach(first, "requireG"),
@@ -7094,6 +7180,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const { result: requiredAfter, added: byRequireAfter } = await counting("I100", async () =>
 				callReach(first, "requireG"),
 			);
+			const nativeAfter = await counting("I100", async () => callReach(hostImporter, "requireG"));
+			const unownedAfter = hostRequire(path.join(dir, "node_modules/pkg-f/g.ts"));
 
 			const all = evaluations("I100").slice(start);
 			/** The evaluations after host code's native import(), which R1 leaves out. */
@@ -7104,10 +7192,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 				"second.ts's object": held.pending.direct,
 			};
 			const observed = `host code's native import() of pkg-f/index.ts, while no load's graph held either file, evaluated g.ts ${byHost.length} time(s), and that record's import of g.ts got ${observedObject(hostImporter.objFromG, { "index.ts's object": first.direct, "second.ts's object": held.pending.direct })}; index.ts's own import of g.ts got ${observedObject(first.direct, { "host code's first record": hostImporter.objFromG })}, pkg-f's import of g.ts in index.ts's load ${observedObject(first.viaF, named)}, and pkg-f's require of g.ts ${observedObject(requiredDuring.obj, named)} while second.ts's load held and ${observedObject(requiredAfter.obj, named)} after it settled; evaluations of g.ts: ${JSON.stringify(all)}`;
-			expect(
-				byFirst.length,
-				`${oneRecord}: index.ts's reload: false load evaluated g.ts more than once; ${observed}`,
-			).toBeLessThanOrEqual(1);
+			expect(byFirst, `${oneRecord}: A evaluates G once in its contextual record; ${observed}`).toHaveLength(1);
 			expect(
 				bySecond,
 				`${taggedOnce}: second.ts's load, which tags g.ts, must evaluate it once, for its own record; ${observed}`,
@@ -7116,14 +7201,32 @@ describe("one legacy extension load evaluates each source file once", () => {
 				held.pending.direct,
 				`${oneRecord}: second.ts's load got index.ts's g.ts object instead of its own record; ${observed}`,
 			).not.toBe(first.direct);
+			expect(first.direct, `A never adopts native G; ${observed}`).not.toBe(hostImporter.objFromG);
+			expect(held.pending.direct, `T never adopts native G; ${observed}`).not.toBe(hostImporter.objFromG);
+			expect(first.viaF, `A's contextual importer and direct G import agree; ${observed}`).toBe(first.direct);
+			expect(first.requireG, `A never adopts the native importer's capability; ${observed}`).not.toBe(
+				hostImporter.requireG,
+			);
+			expect(requiredDuring.obj, `A's requireG keeps A.G while T holds; ${observed}`).toBe(first.direct);
+			expect(requiredAfter.obj, `A's requireG keeps A.G after T settles; ${observed}`).toBe(first.direct);
+			expect(nativeDuring.obj, "The native importer's require stays unowned while T holds").toBe(unownedDuring.obj);
+			expect(nativeAfter.result.obj, "The native importer's require stays unowned after T settles").toBe(
+				unownedAfter.obj,
+			);
+			expect(
+				[...byNativeBefore, ...byNativeDuring, ...nativeAfter.added],
+				"Native requireG adds no evaluation",
+			).toEqual([]);
+			expect(hostImporter.objFromG, "The native holder keeps its original static G binding").toBe(nativeBefore.obj);
+			expect(byHost, "The native preload evaluates G once outside both contexts").toHaveLength(1);
 			expect(
 				[...byRequireDuring, ...byRequireAfter],
 				`${noThirdRecord}: pkg-f/index.ts's require("./g.ts") in index.ts's load evaluated g.ts; ${observed}`,
 			).toEqual([]);
-			expect(
-				afterHost.length,
-				`${noThirdRecord}: after host code's native import(), which R1 leaves out, index.ts's load and second.ts's load may evaluate g.ts once each at most, and no other reach may evaluate it; ${observed}`,
-			).toBeLessThanOrEqual(2);
+			expect(afterHost, `Only A's and T's own G records evaluate after the native preload; ${observed}`).toEqual([
+				...byFirst,
+				...bySecond,
+			]);
 		});
 	});
 
@@ -7190,37 +7293,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a file that an earlier reload: false load's walk classes as an ES module and a later reload: false load's walk classes as CommonJS, which the later load imports and requires", () => {
-		// "When one load reaches a source file of the extension in two or more of
-		// these ways, Oh My Pi gives every reach of that file in that load one
-		// module record: an import that gets the load's `?mtime=` tag, an import
-		// that does not, and a `require()`." "Only a call through an excluded,
-		// unowned function uses the record of the one load that tags its target,
-		// or of the load that started first. It makes no third record."
-		// The row's paths are its own (splitKindFiles), so esm-user.ts's walk, the
-		// row's first, registers the first hook for shared.js, which serves each
-		// path as the kind that its load or marker gives the file. Each load
-		// evaluates shared.js once:
-		// esm-user.ts's load as an ES module, by its plain path, and cjs-user.ts's
-		// load as CommonJS, as its walk classes it, in the context that the
-		// load's import and helper.cjs's require share; two evaluations in all,
-		// and host code's import() and require of the plain path afterwards add
-		// none.
-		// Predicted at the member head: passes: cjs-user.ts's import carries the
-		// CommonJS untagged marker, which the hook serves as the untagged
-		// CommonJS context that helper.cjs's require gets, as the one hook of a
-		// path serves either kind, and host code's import() and require of the
-		// plain path get esm-user.ts's ES record, which require.cache keeps.
-		// Predicted at 2d2c3e339550: fails at the check that helper.cjs's require
-		// gets the record of cjs-user.ts's import: the import, by the file's
-		// plain path, gets esm-user.ts's ES record, and the require gets the
-		// loader's CommonJS evaluation, the load's one evaluation. The checks
-		// before it pass.
-		// Predicted at d23523483a7a: fails at the check that helper.cjs's require
-		// gets the record of cjs-user.ts's import: the import, by the file's
-		// plain path, gets esm-user.ts's ES record, and the require gets the
-		// untagged CommonJS context, the load's one evaluation. The checks
-		// before it pass.
-		it("gives a reload: false load whose walk classes a file as CommonJS one record of it through its import and its require, when an earlier reload: false load's walk classed the file as an ES module, and evaluates the file once in each load and never a third time", async () => {
+		// Each context keeps the kind from its own walk: ES first, CommonJS second.
+		// The host's later plain import makes an owner-free ES package record,
+		// not an alias of either context. Its namespace must not become CommonJS.
+		it("keeps both reload: false contexts' kinds and owned identity apart from the owner-free ES plain record (I102)", async () => {
 			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(splitKindFiles("I102")));
 			const shared = path.join(dir, "node_modules/dual/shared.js");
@@ -7256,14 +7332,19 @@ describe("one legacy extension load evaluates each source file once", () => {
 				requireRecord,
 				`${oneRecord}: in cjs-user.ts's reload: false load, helper.cjs's require of shared.js got another record than the load's import of it; ${observed}`,
 			).toBe(importRecord);
-			expect(
-				[...byHostImport, ...byHostRequire],
-				`${noThirdRecord}: host code's import() or require of shared.js's plain path, after both loads, evaluated it; ${observed}`,
-			).toEqual([]);
-			expect(
-				all,
-				`${noThirdRecord}: the two reload: false loads must evaluate shared.js once each, and no other reach may evaluate it; ${observed}`,
-			).toHaveLength(2);
+			expect(importRecord, "The two contexts keep separate kinds and records").not.toBe(firstRecord);
+			expect(byHostImport, `The absent owner-free plain ES record evaluates once; ${all}`).toEqual(["es record"]);
+			expect(byHostRequire, `${noThirdRecord}: the later host require reuses that plain record`).toEqual([]);
+			const plainRecord = sharedRecord(hostImported);
+			expect(sharedRecord(hostRequired), "Host import and require keep one plain record").toBe(plainRecord);
+			expect(plainRecord, "The plain record is not the ES context's record").not.toBe(firstRecord);
+			expect(plainRecord, "The plain record is not the CommonJS context's record").not.toBe(importRecord);
+			expect(recordKind(hostImported), "An ES namespace is not an ordinary CommonJS record").toBe("an ES record");
+			expect(all, "One evaluation per context plus the independent plain ES evaluation").toEqual([
+				...byFirst,
+				...bySecond,
+				...byHostImport,
+			]);
 		});
 	});
 
@@ -7418,20 +7499,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		});
 	});
 
-	describe("a file whose plain-path ES record an earlier reload: false load made, which a later tagged load's walk classes as CommonJS, and which host code then imports and requires", () => {
-		// "Only a call through an excluded, unowned function uses the record of the
-		// one load that tags its target, or of the load that started first. It
-		// makes no third record."
-		// The row's paths are its own (splitKindFiles), so esm-user.ts's walk, the
-		// row's first, registers the first hook for shared.js: an ES module hook.
-		// esm.js's import reaches the file by its plain path, so require.cache
-		// lists esm-user.ts's ES record of it under that path.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: passes: no load changes the plain path's
-		// entry, so host code's import() and require get esm-user.ts's record.
-		// Predicted at d23523483a7a: passes: no load changes the plain path's
-		// entry, so host code's import() and require get esm-user.ts's record.
-		it("gives host code's import() and require of a file's plain path the record that an earlier reload: false load made of it, and evaluates nothing, after a tagged load whose walk classes the file as CommonJS", async () => {
+	describe("an ES package context followed by a tagged CommonJS walk and host plain reaches", () => {
+		// An ES namespace is not an ordinary CommonJS cache record. The later
+		// CommonJS walk cannot make the host adopt either context's record.
+		it("gives host import and require an independent owner-free ES plain record after a later tagged CommonJS walk (I105)", async () => {
 			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(splitKindFiles("I105")));
 			const shared = path.join(dir, "node_modules/dual/shared.js");
@@ -7442,7 +7513,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 				loadUntaggedRecord(path.join(dir, "esm-user.ts")),
 			);
 			// cjs-user.ts's walk classes shared.js as CommonJS; its load tags the file, imports it, and requires it through helper.cjs.
-			const { added: bySecond } = await counting("I105", () => loadRecord(path.join(dir, "cjs-user.ts")));
+			const { result: second, added: bySecond } = await counting("I105", () =>
+				loadRecord(path.join(dir, "cjs-user.ts")),
+			);
 			// Host code imports shared.js's plain path, then requires it, while no load is in flight.
 			const { result: hostImported, added: byHostImport } = await counting("I105", () => hostImport(shared));
 			const { result: hostRequired, added: byHostRequire } = await counting("I105", async () => hostRequire(shared));
@@ -7456,18 +7529,26 @@ describe("one legacy extension load evaluates each source file once", () => {
 				byFirst,
 				`${oneRecord}: esm-user.ts's reload: false load, the first to reach shared.js, must evaluate it once; ${observed}`,
 			).toHaveLength(1);
-			expect(
-				[...byHostImport, ...byHostRequire],
-				`${noThirdRecord}: host code's import() or require of shared.js's plain path, while no load was in flight, evaluated it; ${observed}`,
-			).toEqual([]);
-			expect(
-				importRecord,
-				`${noThirdRecord}: host code's import() of shared.js's plain path got another record than the one esm-user.ts's load made of that path; ${observed}`,
-			).toBe(firstRecord);
-			expect(
-				requireRecord,
-				`${noThirdRecord}: host code's require of shared.js's plain path got another record than the one esm-user.ts's load made of that path; ${observed}`,
-			).toBe(firstRecord);
+			expect(bySecond, "The later tagged CommonJS context evaluates once").toEqual(["commonjs context"]);
+			expect(sharedRecord(second.required), "Its owned require agrees with its import").toBe(
+				sharedRecord(second.imported),
+			);
+			expect(sharedRecord(second.imported), "The contexts do not share records across kinds").not.toBe(firstRecord);
+			expect(byHostImport, "The owner-free ES plain record evaluates once").toEqual(["es record"]);
+			expect(byHostRequire, `${noThirdRecord}: the later host require reuses the plain ES record`).toEqual([]);
+			expect(recordKind(hostImported), "The plain ES namespace is not treated as ordinary CommonJS").toBe(
+				"an ES record",
+			);
+			expect(importRecord, "The plain ES record is not the first context's record").not.toBe(firstRecord);
+			expect(importRecord, "The plain ES record is not the tagged CommonJS record").not.toBe(
+				sharedRecord(second.imported),
+			);
+			expect(requireRecord, "Host import and require keep the same plain ES record").toBe(importRecord);
+			expect(all, "Each context evaluates once, and the independent plain ES record evaluates once").toEqual([
+				...byFirst,
+				...bySecond,
+				...byHostImport,
+			]);
 		});
 	});
 
@@ -7636,13 +7717,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// reaches got: one ES and one CommonJS evaluation of the file are all
 		// that there may be, and that import() may evaluate nothing.
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails, in the fixture where
-		// esm-own-user.ts's walk runs first, at the check that helper.cjs's
-		// require in cjs-reach-user.ts's load gets the record of the load's
-		// static import: a reload: false load reaches every file by its plain
-		// path, so the import gets esm-own-user.ts's ES record, which the ES
-		// module hook that the first walk registered made, and the require gets
-		// the loader's CommonJS evaluation. The checks before it pass.
+		// Observed at 2d2c3e339550: fails before its first check in the fixture
+		// where esm-own-user.ts's walk runs first: its requireShared call from
+		// reachAgain, through callReach, throws a TypeError because Bun refuses
+		// to require shared.js through its asynchronous load hook. The reversed
+		// fixture never runs.
 		// Predicted at d23523483a7a: fails, in the fixture where
 		// esm-own-user.ts's walk runs first, at the check that helper.cjs's
 		// require in cjs-reach-user.ts's load gets the record of the load's
@@ -7682,8 +7761,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 				const afterSecond = await walk(second);
 				// tagger.ts's tagged load, whose graph holds only tagger.ts, gives host code a load's tag.
 				const tagger = await loadRecord(path.join(dir, "tagger.ts"));
-				const tag = loadTag(String(tagger.url));
-				assert(tag, `tagger.ts's import.meta.url carries no ?mtime= tag: ${String(tagger.url)}`);
+				const { rank: tag, family } = codeKey(String(tagger.url));
+				expect(family, "tagger.ts's default load uses the tagged key family").toBe("mtime");
+				assert(tag, `tagger.ts's import.meta.url carries no load rank: ${String(tagger.url)}`);
 				// Host code imports shared.js under that tag: a tagged key whose load's graph does not hold the file.
 				const { result: tagged, added: byTagged } = await counting(fixtureId, () =>
 					hostImport(`${shared}?mtime=${tag}`),
@@ -7791,13 +7871,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// first record, the untagged CommonJS one, which the loader may restore,
 		// or held.ts's load's record.
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that esm-own-user.ts's
-		// own require while held.ts's load holds gets that load's record:
-		// held.ts's tagged import goes to cjs-reach-user.ts's CommonJS hook,
-		// whose evaluator reads the file again, and no loader code binds a
-		// load's require, so Bun's require of the plain path that the rewrite
-		// pins gets cjs-reach-user.ts's CommonJS record, which Bun keeps. The
-		// checks before it pass.
+		// Observed at 2d2c3e339550: fails at its first check:
+		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
+		// instead of at most once. Evaluations:
+		// ["commonjs context","commonjs context"].
 		// Predicted at d23523483a7a: fails before its first check: held.ts's load
 		// rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
@@ -7960,17 +8037,15 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// module record"
 		// The row starts as I97 does (heldSharedPackageDependencyFiles):
 		// index.ts's load tags pkg-f/index.ts; host code's import() of pkg-m makes
-		// pkg-m's untagged record under index.ts's walk, which reaches pkg-f by
-		// its plain path; and second.ts's reload: false walk is the first to count
-		// pkg-f as the extension's own. held.ts's load then tags pkg-f and holds,
+		// an owner-free plain M/F closure; second.ts's reload: false context
+		// has its own M/F records and is the first to count F as own.
+		// held.ts's load then tags pkg-f and holds,
 		// and host code requires pkg-f's plain path while it holds and after it
 		// settles. The checks that each load keeps one record and that the file
 		// runs once in each tagged load and once at most for its plain path come
 		// first; the package-dependency check of host code's require while
 		// held.ts's load holds comes last.
-		// Predicted at the member head: passes; host code keeps the plain-path record that its import of pkg-m made.
-		// Predicted at 2d2c3e339550: fails; held.ts's pending require gets the plain-path record, not its tagged import.
-		// Predicted at d23523483a7a: passes; it keeps that plain-path record and each load's own records.
+		// Source-derived H0 prediction: second.ts adopts plain F and evaluates it zero times instead of once.
 		it("gives host code's require of the plain path its existing record, and keeps one record in each load and one evaluation in each tagged load and for the plain path", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldSharedPackageDependencyFiles("I110")));
@@ -8019,6 +8094,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 			};
 			const observed = `host code got ${observedObject(hostDuring.obj, named)} while held.ts's load held and ${observedObject(hostAfter.obj, named)} after it settled; evaluations of pkg-f/index.ts: ${JSON.stringify(all)}`;
 			expectSharedModuleSteps({ first, byFirst, byHostShared, second, bySecond }, observed);
+			expect(byHostShared, `The owner-free M closure evaluates plain F once; ${observed}`).toHaveLength(1);
+			expect(second.direct, `The reload: false context never adopts plain F; ${observed}`).not.toBe(
+				hostShared.objFromF,
+			);
+			expect(second.mObj, `The reload: false context never adopts plain M; ${observed}`).not.toBe(
+				hostShared.moduleObj,
+			);
 			expect(
 				byHeld,
 				`${taggedOnce}: held.ts's load, which tags pkg-f/index.ts, must evaluate it once, for its own record; ${observed}`,
@@ -8055,10 +8137,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 				hostAfter.obj,
 				`${packageDependency}: after held.ts's load settled, host code's require of pkg-f/index.ts must keep the plain-path record that its import of pkg-m made; ${observed}`,
 			).toBe(hostShared.objFromF);
-			expect(
-				all.length,
-				`${noThirdRecord}: index.ts's load and held.ts's load evaluate pkg-f/index.ts once each, and its plain path may add one evaluation at most; ${observed}`,
-			).toBeLessThanOrEqual(3);
+			expect(all, `Each reached context and the owner-free plain closure evaluate once; ${observed}`).toEqual([
+				...byFirst,
+				...byHostShared,
+				...bySecond,
+				...byHeld,
+			]);
 			expect(
 				hostDuring.obj,
 				`${packageDependency}: while held.ts's load held, host code's require of pkg-f/index.ts must get the plain-path record that its import of pkg-m made, not held.ts's tagged record; ${observed}`,
@@ -8076,29 +8160,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// load settles. Then esm-user.ts's reload: false load (splitKindFiles)
 		// runs: its walk reaches shared.js only through the package name "dual"
 		// and dual's esm.js, so it classes the file as an ES module and counts it
-		// as a package dependency, and its load leaves the file untagged. As the
-		// file's kind is open and its plain path keeps host code's CommonJS
-		// record (keptCommonJsPlainPaths), that walk leaves the plain path to
-		// host code (reservesPlainPath): the file does not join
-		// plainPathModules, no loader code deletes the plain path's entry, and
-		// esm-user.ts's load reaches the file by its marked key, as it does a
-		// file that its walk counts as its own. Host code then requires and
-		// imports the plain path again: each may get one of the two records that
-		// host code held, its first record, the untagged CommonJS one, and
-		// held.ts's load's record, and no third. The checks of host code's
-		// unowned require while held.ts's load holds come before those, as they
-		// tell which record is that load's (I109).
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that host code's require
-		// while held.ts's load holds gets a record that no reach got before that
-		// load started: it gets cjs-reach-user.ts's CommonJS record of the plain
-		// path, which Bun keeps. The checks before it pass, the kind check too:
-		// held.ts's tagged import goes to cjs-reach-user.ts's CommonJS hook and
-		// gets a CommonJS record as well.
+		// as a package dependency. Its contextual ES record is separate from
+		// the earlier ES-own context and the retained CommonJS plain holder.
+		// Host code keeps its existing holders across the tagged overlap.
+		// Observed at 2d2c3e339550: fails at its first check:
+		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
+		// instead of at most once. Evaluations:
+		// ["commonjs context","commonjs context"].
 		// Predicted at d23523483a7a: fails before its first check, as I109 does:
 		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
-		it("gives host code's require and import() of the plain path one of the two records that it held, and evaluates the file at most once in each load and never a third time, after a reload: false load whose walk counts the file as a package dependency", async () => {
+		it("keeps the retained host holders while a new package context evaluates its own ES record without sharing earlier contexts (I111)", async () => {
 			const { oneRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldSplitKindOwnFiles("I111")));
 			const shared = path.join(dir, "node_modules/dual/shared.js");
@@ -8112,9 +8184,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 					imported: await callImport(mod, "importShared"),
 					required: callReach(mod, "requireShared"),
 				}));
-				const hostRequired = hostRequire(shared);
-				const hostImported = await hostImport(shared);
-				return { mod, byLoad, reached, byReaches, hostRequired, hostImported };
+				const { result: host, added: byHost } = await counting("I111", async () => ({
+					hostRequired: hostRequire(shared),
+					hostImported: await hostImport(shared),
+				}));
+				return { mod, byLoad, reached, byReaches, byHost, ...host };
 			};
 			// I109's sequence: cjs-reach-user.ts's walk classes shared.js as CommonJS; esm-own-user.ts's walk classes it as an ES module and is the first to count it as the extension's own.
 			const commonJs = await walk("cjs-reach-user.ts");
@@ -8182,17 +8256,41 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${taggedOnce}: held.ts's load, which tags shared.js, must evaluate it once, for its own record; ${observed}`,
 			).toHaveLength(1);
 			expect(
-				byPackageDependencyLoad.length,
-				`${oneRecord}: esm-user.ts's reload: false load, whose walk counts shared.js as a package dependency, evaluated it more than once; ${observed}`,
-			).toBeLessThanOrEqual(1);
+				byPackageDependencyLoad,
+				`${oneRecord}: the new package context evaluates its own ES record once; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				sharedRecord(packageDependencyLoad.imported),
+				"The package context does not share the earlier ES-own record",
+			).not.toBe(sharedRecord(esm.mod.imported));
+			expect(
+				sharedRecord(packageDependencyLoad.imported),
+				"The package context does not adopt the CommonJS plain holder",
+			).not.toBe(hostRecord);
+			expect(sharedRecord(packageDependencyLoad.imported), "The package context does not adopt T's record").not.toBe(
+				sharedRecord(heldRecord),
+			);
 			expect(
 				[...byHostDuring, ...byHostAgain],
 				`${noThirdRecord}: host code's require of shared.js's plain path while held.ts's load held, or its require or import() after esm-user.ts's load, evaluated it; ${observed}`,
 			).toEqual([]);
+			expect([...commonJs.byLoad, ...commonJs.byReaches], "The CommonJS context evaluates once").toHaveLength(1);
+			expect([...esm.byLoad, ...esm.byReaches], "The earlier ES-own context evaluates once").toHaveLength(1);
 			expect(
-				all.length,
-				`${noThirdRecord}: the reload: false loads may evaluate shared.js once for its CommonJS record and once for its ES record, held.ts's load once, and no other reach may evaluate it; ${observed}`,
-			).toBeLessThanOrEqual(3);
+				[...commonJs.byHost, ...esm.byHost],
+				"The earlier host holders add no native or plain evaluation",
+			).toEqual([]);
+			expect(
+				all,
+				"Every context's own evaluation is counted separately; the retained host holder evaluates nothing",
+			).toEqual([
+				...commonJs.byLoad,
+				...commonJs.byReaches,
+				...esm.byLoad,
+				...esm.byReaches,
+				...byHeld,
+				...byPackageDependencyLoad,
+			]);
 			expect(
 				recordKind(hostDuring),
 				`${unownedTagger}: host code's require of shared.js's plain path while held.ts's load, the one in flight that tags it, held at its await got another kind of record than that load's, so another record; ${observed}`,
@@ -8344,17 +8442,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// by its import() and its own require, and host code requires and
 		// imports the plain path again. The load may get no record of held.ts's
 		// load, by object or by kind, and one record through all its reaches;
-		// host code may get one of the two records that it held. Evaluations
-		// stay at three at most: one in the untagged CommonJS context, which
-		// cjs-reach-user.ts's load and host code's first reaches share; one of
-		// the untagged ES record, which esm-own-user.ts's load made and every
-		// reload: false load whose walk classes the file as an ES module shares;
-		// and one by held.ts's load.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that host code's require
-		// while held.ts's load holds gets a record that no reach got before that
-		// load started, as I111 does: it gets cjs-reach-user.ts's CommonJS record
-		// of the plain path, which Bun keeps. The checks before it pass.
+		// host code keeps its earlier holders. The new package entry has a
+		// separate ES record and one evaluation of its own.
+		// Observed at 2d2c3e339550: fails at its first check:
+		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
+		// instead of at most once. Evaluations:
+		// ["commonjs context","commonjs context"].
 		// Predicted at d23523483a7a: fails before its first check, as I109 does:
 		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
@@ -8372,9 +8465,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 					imported: await callImport(mod, "importShared"),
 					required: callReach(mod, "requireShared"),
 				}));
-				const hostRequired = hostRequire(shared);
-				const hostImported = await hostImport(shared);
-				return { mod, byLoad, reached, byReaches, hostRequired, hostImported };
+				const { result: host, added: byHost } = await counting("I113", async () => ({
+					hostRequired: hostRequire(shared),
+					hostImported: await hostImport(shared),
+				}));
+				return { mod, byLoad, reached, byReaches, byHost, ...host };
 			};
 			// I109's sequence: cjs-reach-user.ts's walk classes shared.js as CommonJS; esm-own-user.ts's walk classes it as an ES module and is the first to count it as the extension's own.
 			const commonJs = await walk("cjs-reach-user.ts");
@@ -8458,13 +8553,39 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${oneRecord}: esm-package-user.ts's reload: false load, whose walk counts shared.js as a package dependency, evaluated it more than once; ${observed}`,
 			).toBeLessThanOrEqual(1);
 			expect(
+				[...byPackageUserLoad, ...byPackageUserReaches],
+				"The new package context evaluates its own ES record once",
+			).toHaveLength(1);
+			expect(
+				sharedRecord(packageUserImported),
+				"The package context does not share the earlier ES-own record",
+			).not.toBe(sharedRecord(esm.mod.imported));
+			expect(
+				sharedRecord(packageUserImported),
+				"The package context does not adopt the CommonJS plain holder",
+			).not.toBe(hostRecord);
+			expect(
 				[...byHostDuring, ...byHostAgain],
 				`${noThirdRecord}: host code's require of shared.js's plain path while held.ts's load held, or its require or import() after esm-package-user.ts's load, evaluated it; ${observed}`,
 			).toEqual([]);
+			expect([...commonJs.byLoad, ...commonJs.byReaches], "The CommonJS context evaluates once").toHaveLength(1);
+			expect([...esm.byLoad, ...esm.byReaches], "The ES-own context evaluates once").toHaveLength(1);
 			expect(
-				all.length,
-				`${noThirdRecord}: shared.js may be evaluated once in the untagged CommonJS context, once for the untagged ES record, which every reload: false load whose walk classes it as an ES module shares, and once by held.ts's load, and no other reach may evaluate it; ${observed}`,
-			).toBeLessThanOrEqual(3);
+				[...commonJs.byHost, ...esm.byHost],
+				"The retained host holders add no native or plain evaluation",
+			).toEqual([]);
+			expect(
+				all,
+				"Each context's evaluation is counted separately; the retained host holder evaluates nothing",
+			).toEqual([
+				...commonJs.byLoad,
+				...commonJs.byReaches,
+				...esm.byLoad,
+				...esm.byReaches,
+				...byHeld,
+				...byPackageUserLoad,
+				...byPackageUserReaches,
+			]);
 			expect(
 				recordKind(hostDuring),
 				`${unownedTagger}: host code's require of shared.js's plain path while held.ts's load, the one in flight that tags it, held at its await got another kind of record than that load's, so another record; ${observed}`,
@@ -8502,41 +8623,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a package file with no type that host code required as CommonJS, which an edit turns into an ES module with a package import before one load's walk counts it as the extension's own and another's as a package dependency", () => {
-		// "A reload in the same process still evaluates an edited file again."
-		// "When one load reaches a source file of the extension in two or more of
-		// these ways, Oh My Pi gives every reach of that file in that load one
-		// module record" "It makes no third record."
-		// The row's paths are its own (editedPackageFiles), and every load is
-		// reload: false. cjs-user.ts's walk classes the first version of
-		// pkg-v/index.js as CommonJS, by its module.exports, and counts it as a
-		// package dependency; host code then requires the plain path, and the
-		// hook serves it as CommonJS, as that walk prepared the file last. An
-		// edit gives the file an import of the package pkg-dep and exports, so
-		// that every later walk classes it as an ES module: own-user.ts's walk,
-		// which reaches it by a relative path, is the first to count it as the
-		// extension's own; pkg-user.ts's walk counts it as a package dependency.
-		// Host code then requires and imports the plain path. Each count of R1
-		// is for one version of the file: each load evaluates each version at
-		// most once and gets one object of it through all its reaches; the
-		// untagged loads share one record of each version, so the edit adds one
-		// evaluation; and host code's reaches after the edit's loads get the
-		// edited version, the reload's promise, which is not a third record.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that host code's require
-		// after the edit's loads gets the edited version: host code gets version
-		// 1. cjs-user.ts's walk registers the first hook for the file, a
-		// CommonJS hook, no loader code changes the plain path's entry, and
-		// own-user.ts's and pkg-user.ts's loads reach the file by its plain
-		// path, so every load gets version 1 and version 2 is never evaluated:
-		// evaluations ["v1"]. The checks before it pass.
-		// Predicted at d23523483a7a: fails at the check that host code's require
-		// after the edit's loads gets the edited version: host code gets version
-		// 1. cjs-user.ts's walk registers the first hook for the file, a
-		// CommonJS hook, no loader code changes the plain path's entry, and
-		// own-user.ts's and pkg-user.ts's loads reach the file by its plain
-		// path, so every load gets version 1 and version 2 is never evaluated:
-		// evaluations ["v1"]. The checks before it pass.
-		it("evaluates the edited version once, gives no load two records of either version, and gives host code the edited version, after an edit turns a CommonJS package file that host code required into an ES module", async () => {
+		// Each context keeps its own kind/version and within-context identity.
+		// After the edit, the own and package entries each evaluate v2 once.
+		// Removing the stale CommonJS plain key lets host code make a separate
+		// owner-free v2 record; the earlier CommonJS holder still keeps v1.
+		it("keeps one record per context and a separate edited host plain record after a CommonJS-to-ES edit (I114)", async () => {
 			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(editedPackageFiles("I114")));
 			const target = path.join(dir, "node_modules/pkg-v/index.js");
@@ -8600,16 +8691,24 @@ describe("one legacy extension load evaluates each source file once", () => {
 					).toBe(loaded.mod.direct);
 				}
 			}
-			expect(
-				[...byHostBefore, ...byHost],
-				`${noThirdRecord}: host code's require or import() of pkg-v/index.js's plain path evaluated it; ${observed}`,
-			).toEqual([]);
-			for (const version of ["v1", "v2"]) {
-				expect(
-					all.filter(added => added === version).length,
-					`${noThirdRecord}: the reload: false loads share one record of version ${version} of pkg-v/index.js, so it may be evaluated once at most; ${observed}`,
-				).toBeLessThanOrEqual(1);
-			}
+			expect(byHostBefore, `${noThirdRecord}: the initial host reach adds no evaluation`).toEqual([]);
+			expect(byHost, "After stale CommonJS removal the owner-free edited ES plain record evaluates once").toEqual([
+				"v2",
+			]);
+			expect(commonJs.added, "The initial context evaluates v1 once").toEqual(["v1"]);
+			expect(own.added, "The own context evaluates its own v2 once").toEqual(["v2"]);
+			expect(packageUser.added, "The package context evaluates another v2 once").toEqual(["v2"]);
+			expect(own.mod.direct, "The two edited contexts never share their record").not.toBe(packageUser.mod.direct);
+			expect(hostBefore.version, "The earlier CommonJS holder retains its original version").toBe("v1");
+			expect(host.required.obj, "Host import and require agree on the owner-free edited ES record").toBe(
+				host.imported.obj,
+			);
+			expect(all, "Each context's version and the edited plain record have separate evaluations").toEqual([
+				...commonJs.added,
+				...own.added,
+				...packageUser.added,
+				...byHost,
+			]);
 			for (const [reach, got] of [
 				["require", host.required],
 				["import()", host.imported],
@@ -8620,85 +8719,19 @@ describe("one legacy extension load evaluates each source file once", () => {
 				).toBe("v2");
 				expect(
 					[own.mod.direct, packageUser.mod.direct].includes(got.obj),
-					`${noThirdRecord}: host code's ${reach} of pkg-v/index.js's plain path after the edit's loads got another object of the edited version than the loads' one record of it; ${observed}`,
-				).toBe(true);
+					`The owner-free plain record is not either edited context's record; ${observed}`,
+				).toBe(false);
 			}
 		});
 	});
 
 	describe("a file of a package with no type whose plain path host code reached as CommonJS before a reload: false load's walk first counted it as the extension's own, which an edit gives module syntax before a later reload: false load's walk counts it as a package dependency and a tagged reload reaches it", () => {
-		// "A reload in the same process still evaluates an edited file again."
-		// "When one load reaches a source file of the extension in two or more of
-		// these ways, Oh My Pi gives every reach of that file in that load one
-		// module record" "Only a call through an excluded, unowned function uses
-		// the record of the one load that tags its target, or of the load that
-		// started first. It makes no third record."
-		// The row starts as the fixture of I108 in which cjs-reach-user.ts's walk
-		// runs first (editedSplitKindFiles): after cjs-reach-user.ts's reload:
-		// false walk, which classes shared.js as CommonJS, host code requires and
-		// imports the plain path and gets a CommonJS record of it; then
-		// esm-own-user.ts's reload: false walk, which classes the file as an ES
-		// module, is the first to count it as the extension's own, and host code
-		// reaches the plain path again. The file's kind is open, so the loader
-		// keeps host code's CommonJS record of the plain path
-		// (keptCommonJsPlainPaths). An edit then gives shared.js an import of the
-		// package pkg-dep and exports, so that its own syntax makes it an ES
-		// module, and esm-package-user.ts's reload: false walk counts it as a
-		// package dependency: as the file's kind is no longer open, that walk
-		// drops the kept record, a record of the version before the edit, before
-		// the file joins plainPathModules. Host code then requires and imports
-		// the plain path, and a tagged reload of esm-package-user.ts follows.
-		// A reload: false load is evaluated once per process and shared, so it
-		// does not read an edit of a file whose key already holds a record, and
-		// host code's reach is an unowned call: both may get version 1. Each count
-		// of R1 is for one version of the file. Each load evaluates each version
-		// at most once and gets one record through all its reaches, of the kind
-		// that its walk gives the file; version 1 has two records at most, the
-		// untagged CommonJS one, which cjs-reach-user.ts's load and host code
-		// share, and the untagged ES one, which esm-own-user.ts's load made; host
-		// code's reaches evaluate nothing and get one of those two records; and
-		// the tagged reload, a reload in the same process, evaluates version 2
-		// once, under its own tag, for the record that every reach of it gets,
-		// the one evaluation of version 2.
-		// Predicted at the member head: passes. esm-package-user.ts's reload:
-		// false walk drops host code's CommonJS record and adds the file to
-		// plainPathModules, so the hook serves the plain path as a re-export of
-		// the file's key under the untagged marker (untaggedKeyReexport), as
-		// esm-own-user.ts's load evaluated the file under that key; Bun keeps that
-		// key's record, of version 1, so that load's reaches and host code's
-		// reaches after it get the re-export, an ES record of version 1. The
-		// tagged reload's walk tags shared.js, which its entry reaches by a
-		// package name, and sets no record aside, as the drop forgot the kept
-		// one; the hook serves the new tagged key with the rewrite of the walk's
-		// copy, version 2, whose import of pkg-dep takes pkg-dep's plain path.
-		// Evaluations of shared.js: ["commonjs context","es record",
-		// "v2 file://<dir>/node_modules/dual/shared.js?mtime=<the reload's tag>"].
-		// Without the dropPlainPathRecord call of ensureExtensionGraphHook for a
-		// walk that counts the file as a package dependency, the row fails at the
-		// check that esm-package-user.ts's reload: false load gets an ES record
-		// by its static import: it gets host code's first record, the CommonJS
-		// one of version 1, which Bun keeps under the plain path, as no loader
-		// code deletes it. The checks before it pass. The tagged reload then
-		// evaluates version 2 once under its own tag, as at the member head, and
-		// sets the kept record aside while in flight: evaluations as at the
-		// member head.
-		// Predicted at 2d2c3e339550: fails before its first check: the tagged
-		// reload rejects with a SyntaxError. cjs-reach-user.ts's walk registers
-		// the first hook for shared.js, a CommonJS hook, which serves the
-		// reload's tagged import, and the evaluator, which keeps shared.js as a
-		// graph CommonJS path for the process, reads the edited ES module from
-		// disk and compiles it as a CommonJS function body. The reload: false
-		// loads before it reach the file by its plain path and get the one
-		// CommonJS record of version 1.
-		// Predicted at d23523483a7a: fails before its first check: the tagged
-		// reload rejects with "Missing graph-owned CommonJS definition:
-		// <dir>/node_modules/dual/shared.js". cjs-reach-user.ts's walk registers
-		// the first hook for shared.js, a CommonJS hook, which serves every key of
-		// the path; the reload's walk classes the file as an ES module and
-		// prepares no CommonJS definition of it, and its tagged import goes to
-		// that hook. The reload: false loads before it reach the file by its
-		// plain path and get the one CommonJS record of version 1.
-		it("evaluates each version of the file at most once in each load, gives each load one record of the kind its walk gives, gives host code no third record, and evaluates the edited version once in a tagged reload, after an edit gives module syntax to a file whose CommonJS plain-path record the loader kept", async () => {
+		// The old CommonJS and ES-own contexts keep their v1 records and kinds.
+		// The edit gives the file module syntax, so a new canonical package
+		// entry gets its own contextual v2, and a default reload gets another.
+		// The stale CommonJS plain key goes, while its holder stays unchanged;
+		// host code makes one independent owner-free v2 plain record.
+		it("keeps old kinds and holders while a new package context, its default reload and the host plain record each get edited v2 (I115)", async () => {
 			const { oneRecord, ownedRecord, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(editedSplitKindFiles("I115")));
 			const shared = path.join(dir, "node_modules/dual/shared.js");
@@ -8726,12 +8759,18 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const { result: hostSecond, added: byHostSecond } = await hostReach();
 			// The edit gives shared.js an import of pkg-dep and exports: its own syntax makes it an ES module.
 			await editFile(shared, editedSharedFileV2("I115"));
-			// esm-package-user.ts's walk classes shared.js as an ES module and counts it as a package dependency; its rewrite imports the plain path.
+			// The new package entry classes the edited file as ES and reaches its own contextual record.
 			const packageUser = await load("esm-package-user.ts");
 			// Host code requires, then imports, the plain path again.
 			const { result: host, added: byHost } = await hostReach();
 			// A tagged reload of esm-package-user.ts, under a new ?mtime= tag: its walk tags shared.js, which its entry reaches by a package name.
 			const reload = await load("esm-package-user.ts", loadRecord);
+			const retained = await counting("I115", async () => ({
+				commonJsImported: await callImport(commonJs.mod, "importShared"),
+				commonJsRequired: callReach(commonJs.mod, "requireShared"),
+				esmImported: await callImport(esm.mod, "importShared"),
+				esmRequired: callReach(esm.mod, "requireShared"),
+			}));
 
 			const all = evaluations("I115").slice(start);
 			// The version of shared.js that an evaluation logged: the edited version logs "v2" and its URL (editedSharedFileV2), the first one its context (splitKindFiles).
@@ -8743,6 +8782,21 @@ describe("one legacy extension load evaluates each source file once", () => {
 				Object.prototype.toString.call(got) === "[object Module]" && isRecord(got) && !("default" in got)
 					? "an ES record"
 					: "a CommonJS context's record";
+			expect(retained.added, "Owned reaches of the two old contexts after the edit evaluate nothing").toEqual([]);
+			for (const got of [retained.result.commonJsImported, retained.result.commonJsRequired]) {
+				expect(objectOf(got), "The old CommonJS context keeps its original record after the edit").toBe(
+					objectOf(commonJs.mod.imported),
+				);
+				expect(recordKind(got), "The old CommonJS context keeps its original kind").toBe(
+					"a CommonJS context's record",
+				);
+			}
+			for (const got of [retained.result.esmImported, retained.result.esmRequired]) {
+				expect(objectOf(got), "The old ES context keeps its original record after the edit").toBe(
+					objectOf(esm.mod.imported),
+				);
+				expect(recordKind(got), "The old ES context keeps its original kind").toBe("an ES record");
+			}
 			const hostRecord = objectOf(hostFirst.required);
 			// The records that host code may hold: its first record, the untagged CommonJS one, and the untagged ES record, as the loads whose walks class shared.js as an ES module got it.
 			const hostRecords = {
@@ -8805,10 +8859,28 @@ describe("one legacy extension load evaluates each source file once", () => {
 					).toBe(kind);
 				}
 			}
+			expect([...byHostFirst, ...byHostSecond], `${noThirdRecord}: earlier plain holders add no evaluation`).toEqual(
+				[],
+			);
+			expect(byHost, "The edited owner-free plain record evaluates once").toHaveLength(1);
+			expect(commonJs.added, "The initial CommonJS context evaluates once").toHaveLength(1);
+			expect(esm.added, "The earlier ES-own context evaluates once").toHaveLength(1);
+			expect(packageUser.added, "The new package context evaluates edited v2 once").toHaveLength(1);
 			expect(
-				[...byHostFirst, ...byHostSecond, ...byHost],
-				`${noThirdRecord}: host code's require or import() of shared.js's plain path evaluated it; ${observed}`,
-			).toEqual([]);
+				packageUser.added.map(versionOf),
+				"The new canonical entry reads v2 instead of adopting the earlier ES record",
+			).toEqual(["v2"]);
+			expect(
+				objectOf(packageUser.mod.imported),
+				"The new package context does not adopt the old ES record",
+			).not.toBe(objectOf(esm.mod.imported));
+			expect(
+				objectOf(packageUser.mod.imported),
+				"The new package context does not adopt the native/plain holder",
+			).not.toBe(hostRecord);
+			expect(objectOf(packageUser.mod.imported), "The default reload is another context").not.toBe(
+				objectOf(reload.mod.imported),
+			);
 			for (const [reach, got] of [
 				["its import() of the plain path after cjs-reach-user.ts's walk", hostFirst.imported],
 				["its require of the plain path after esm-own-user.ts's walk", hostSecond.required],
@@ -8819,15 +8891,18 @@ describe("one legacy extension load evaluates each source file once", () => {
 					`${noThirdRecord}: host code must get one record of the first version of shared.js across all its reaches before the edit, but ${reach} got ${described(got)}, not its first record; ${observed}`,
 				).toBe(hostRecord);
 			}
-			for (const [reach, got] of [
-				["require", host.required],
-				["import()", host.imported],
-			] as const) {
+			for (const got of [host.required, host.imported] as const) {
 				expect(
-					Object.values(hostRecords).includes(objectOf(got)),
-					`${noThirdRecord}: after esm-package-user.ts's reload: false load, host code's ${reach} of shared.js's plain path got ${described(got)}, a third record, not one of those that host code may hold (${Object.keys(hostRecords).join("; ")}); ${observed}`,
-				).toBe(true);
+					[...Object.values(hostRecords), objectOf(reload.mod.imported)].includes(objectOf(got)),
+					`The edited owner-free plain record adopts neither an old holder nor any context; ${observed}`,
+				).toBe(false);
+				expect(isRecord(got) ? got.version : undefined, "The first post-edit host reach reads edited v2").toBe(
+					"v2",
+				);
 			}
+			expect(objectOf(host.required), "Both post-edit host reaches keep the same owner-free plain record").toBe(
+				objectOf(host.imported),
+			);
 			const reloadImported = reload.mod.imported;
 			assert(isRecord(reloadImported), "esm-package-user.ts's tagged reload exports no module of shared.js");
 			const reloadUrl = String(reloadImported.url);
@@ -8836,9 +8911,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`R1, a reload in the same process evaluates an edited file again: the tagged reload of esm-package-user.ts must evaluate shared.js once, the edited version, for the record that its static import got; ${observed}`,
 			).toEqual([`v2 ${reloadUrl}`]);
 			expect(
-				loadTag(reloadUrl),
-				`R1, a reload in the same process evaluates an edited file again: the tagged reload's record of shared.js carries no ?mtime= tag, so it is not the reload's own: ${reloadUrl}; ${observed}`,
-			).not.toBeNull();
+				codeKey(reloadUrl).rank,
+				`The edited reload's record carries its load rank: ${reloadUrl}; ${observed}`,
+			).toMatch(/^\d+$/);
+			expect(codeKey(reloadUrl).family, "The edited target remains tagged").toBe("mtime");
 			for (const [reach, got] of [
 				["its static import", reloadImported],
 				["its import()", reload.reached.imported],
@@ -8850,13 +8926,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 				).toBe("v2");
 			}
 			expect(
-				all.filter(added => versionOf(added) === "v1").length,
-				`${noThirdRecord}: version v1 of shared.js may be evaluated twice at most: once in the untagged CommonJS context, which cjs-reach-user.ts's load and host code share, and once for the untagged ES record, which esm-own-user.ts's load made; no other reach may evaluate it; ${observed}`,
-			).toBeLessThanOrEqual(2);
+				all.filter(item => versionOf(item) === "v1"),
+				"Only the two old contexts evaluate v1; retained host holders add no evaluation",
+			).toEqual([...commonJs.added, ...esm.added]);
 			expect(
-				all.filter(added => versionOf(added) === "v2").length,
-				`${noThirdRecord}: version v2 of shared.js must be evaluated once, by the tagged reload of esm-package-user.ts, and no other reach may evaluate it; ${observed}`,
-			).toBe(1);
+				all.filter(item => versionOf(item) === "v2"),
+				"The new package context, owner-free plain record and tagged reload each evaluate their own v2",
+			).toEqual([...packageUser.added, ...byHost, ...reload.added]);
 		});
 	});
 
@@ -9013,25 +9089,20 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a tagged load whose graph holds a barrel that re-exports a name require from another graph file, where it names no require function, and a package-dependency file that no tag rule reaches", () => {
-		// A tagged load tags the files that its tag rules reach, and leaves a
-		// package-dependency file that none reaches on its plain path, whose one
-		// record every load that reaches the file by that path shares; only a
-		// graph file that lets a require function leave the analysis makes the
-		// load tag its whole graph.
+		// A default load tags only the files that its tag rules reach. Every
+		// other code file still has that load's own contextual key and record.
+		// Only an escaping graph-owned require makes it tag the whole graph.
 		// The fixture is that of I81 (untaggedEsmRequirerFiles), in which
 		// index.ts reaches pkg-e only through pkg-p's package-name import of
 		// pkg-q, with an entry that also imports lib/index.ts, a barrel that
 		// re-exports the name require from lib/helper.ts, where it is a local
 		// function. No file lets a require function leave the analysis, so each
-		// of two tagged loads of index.ts reaches pkg-e by its plain path, and
-		// the second shares the record of the first. The analysis reads the
-		// local name of an export specifier as a reference only where the
+		// default load leaves pkg-e untagged but uses its own context key.
+		// The analysis reads the local name of an export specifier only where the
 		// specifier exports a binding of the module itself, not in an
 		// `export … from`, so the barrel's re-export names no require function.
-		// Predicted at the member head: passes: no graph file lets a require function leave the analysis, so neither tagged load tags pkg-e, which keeps its plain path and one record for both loads.
-		// Predicted at 2d2c3e339550: passes; pkg-p's package-name import of pkg-q carries no tag, so pkg-e keeps its plain path and one record for both loads.
-		// Predicted at d23523483a7a: fails at the check that the first load evaluates pkg-e by its plain path: the load tags its whole graph, so pkg-e's import.meta.url carries its ?mtime= tag.
-		it("evaluates once, by its plain path, a package-dependency ES module that no tag rule reaches, and gives two tagged loads its one object, when a barrel of the graph re-exports a name require that names no require function", async () => {
+		// A non-require re-export must not tag E; separate loads still evaluate E in separate contexts.
+		it("gives each default load its own context-keyed package record without inventing an escaping require edge (I118)", async () => {
 			const dir = await writePackage({
 				...untaggedEsmRequirerFiles("I118"),
 				"lib/helper.ts": "export const require = (name: string) => name;",
@@ -9049,18 +9120,16 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const { result: second, added: bySecond } = await counting("I118", () => loadRecord(entry));
 
 			const log = JSON.stringify([...byFirst, ...bySecond]);
-			expect(
-				byFirst.map(url => new URL(url).search),
-				`index.ts's first tagged load must evaluate pkg-e/index.ts once, by its plain path, as no tag rule reaches it and no require function of the graph leaves the analysis. Evaluations in the two loads: ${log}`,
-			).toEqual([""]);
-			expect(
-				bySecond,
-				`index.ts's second tagged load must share the first load's record of pkg-e/index.ts and evaluate it no more. Evaluations in the two loads: ${log}`,
-			).toEqual([]);
-			expect(
-				second.direct,
-				`index.ts's second tagged load got another pkg-e/index.ts object than the first. Evaluations in the two loads: ${log}`,
-			).toBe(first.direct);
+			expect(byFirst, `The first context evaluates E once; ${log}`).toHaveLength(1);
+			expect(bySecond, `The second context evaluates its own E once; ${log}`).toHaveLength(1);
+			const firstKey = codeKey(String(byFirst[0]));
+			const secondKey = codeKey(String(bySecond[0]));
+			expect(firstKey.family, "The non-require barrel creates no tag edge").toBe("omp-context");
+			expect(secondKey.family, "The second load also leaves E untagged").toBe("omp-context");
+			expect(firstKey.rank, "The first context has a numeric rank").toMatch(/^\d+$/);
+			expect(secondKey.rank, "The second context has a numeric rank").toMatch(/^\d+$/);
+			expect(secondKey.rank, "Different default loads have distinct ranks").not.toBe(firstKey.rank);
+			expect(second.direct, "Different default loads have distinct E objects").not.toBe(first.direct);
 		});
 	});
 
@@ -9084,18 +9153,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// imports the plain path, which must link, evaluate nothing, and get
 		// the load's record of version 1 with that record's own default export
 		// or none. Both fixtures run before the one check.
-		// Predicted at the member head: fails at its one check. In I119, host
-		// code's require throws a SyntaxError where the control gets the
-		// refusal of a module that waits: require.cache lists no record of the
-		// load's key while its top-level await waits, so serveReexport reads
-		// the edited file on disk, which has a default export, and writes
-		// `export { default } from` a record that has none. In I119-removed
-		// the require gets the refusal, but the re-export, written from the
-		// edited file, has no default export: host code's import() gets
-		// version 1's record without its default export where Bun keeps that
-		// re-export, or, where Bun drops it, a new record of the edited file
-		// under the untagged marker, as no load that tags the file is in
-		// flight then.
+		// Predicted at the member head: passes. The hook recorded whether
+		// version 1 has a default export when it served the load's key
+		// (servedDefaultExports). require.cache lists no record of that key
+		// while it waits, so serveReexport writes the plain path's re-export
+		// from version 1. The re-export links, and host code's require gets the
+		// refusal of a module that waits, as the control does, and evaluates
+		// nothing. Bun 1.4.4 keeps the plain path's re-export after that
+		// refusal and does not call the hook for the path again. So host code's
+		// import() once the load settled gets that re-export of the load's
+		// record of version 1, with its own default export or none, and
+		// evaluates nothing.
 		// Predicted at 2d2c3e339550: fails at its one check: host code's
 		// import() once the load settled evaluates the edited file again by
 		// its plain path, a record of its own, as no loader code there
@@ -9169,7 +9237,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// extension's own, only by a literal import() that the test calls once
 		// the load settled. The load's walk has queued its copy of lib/e.ts,
 		// version 1, for the load's key of the file: lib/e.ts?mtime=<tag> in
-		// the tagged fixtures, lib/e.ts?omp-untagged in the reload: false
+		// the tagged fixtures, lib/e.ts?omp-context=<rank> in the reload: false
 		// ones. An edit then gives lib/e.ts a default export or takes away the
 		// one it had, and host code requires the file's plain path while
 		// index.ts holds. No reach has served the load's key, and the file has
@@ -9178,15 +9246,15 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// own default export or none, and the load's import() once it settled
 		// must get the same record and evaluate nothing. All four fixtures run
 		// before the one check.
-		// Predicted at the member head: fails at its one check, in both forms
-		// and both directions: serveOwnModulePlainPath re-exports the load's
-		// key, of which require.cache lists no record, so serveReexport reads
-		// the edited file on disk, while the hook serves that key from the
-		// walk's queued copy of version 1 (pendingGraphSources). Where the edit
-		// adds a default export, the require throws a SyntaxError, as the
-		// re-export names a default export that version 1 has not; where it
-		// takes one away, the require links, but its module has no default
-		// export.
+		// Predicted at the member head: passes, in both forms and both
+		// directions: serveOwnModulePlainPath re-exports the load's key, of
+		// which require.cache lists no record and the hook has served none, so
+		// serveReexport writes the re-export from the walk's copy of version 1
+		// queued for that key (pendingGraphSources), the copy that the hook
+		// then serves for that key. The require links, evaluates version 1
+		// once, under the load's key, and gets that copy's own default export
+		// or none; the load's import() once it settled gets the same record
+		// and evaluates nothing.
 		// Predicted at 2d2c3e339550: fails at its one check: the hook that
 		// serves the plain path is asynchronous there, and Bun refuses a
 		// require of what such a hook serves.
@@ -9254,53 +9322,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 		});
 	});
 
-	describe("a package-dependency ES module whose plain-path record waits at the file's own top-level await, which an edit gives or takes away a default export before a later reload: false load's walk first counts the file as the extension's own", () => {
-		// "A call through an owned function always uses its own load's record
-		// for a known graph target." "While a graph target's top-level `await`
-		// has not settled, a call of an owned function to that target gets the
-		// refusal that Bun's native `require` gives, `require() async module …
-		// is unsupported`, and evaluates nothing a second time. Once that
-		// `await` has settled, the call gets the load's record." "A
-		// `reload: false` load is evaluated once per process and shared, so it
-		// does not re-read an edited file whose key already holds a record."
-		// In each fixture (heldPackageTargetFiles), index.ts's reload: false
-		// walk counts pkg-f/index.ts as a package dependency, and its load
-		// evaluates the file's plain path, version 1, which holds at its own
-		// top-level await (heldTargetFile). An edit then gives the file a
-		// default export, in I121, or takes away the one it had, in
-		// I121-removed. second.ts's reload: false walk is then the first to
-		// count the file as the extension's own, through a relative import()
-		// that second.ts never calls, and its load holds at second.ts's own
-		// top-level await, which does not wait for pkg-f/index.ts. second.ts's
-		// owned require of the file goes to the untagged marker, whose key the
-		// hook serves as a re-export of the plain path's record
-		// (untaggedKeyReexport), while that record waits: the require must end
-		// as the control's native require of a module that waits does
-		// (nativePendingRequireOutcome). Once both loads settled, the same
-		// require must get version 1's record, with that record's own default
-		// export or none, and evaluate nothing. Both fixtures run before the
-		// one check.
-		// Predicted at the member head: fails at its one check. In I121, the
-		// pending require throws a SyntaxError where the control gets the
-		// refusal: require.cache lists no record of the plain path while it
-		// waits, so serveReexport reads the edited file on disk, which has a
-		// default export, and writes `export { default } from` a record that
-		// has none. In I121-removed the pending require gets the refusal, and
-		// the require once both loads settled gets the marked key's re-export,
-		// written from the edited file, with no default export, where Bun keeps
-		// that re-export; where Bun drops it, the hook writes the re-export
-		// again from the settled record, and that fixture passes.
-		// Predicted at 2d2c3e339550: fails at its one check: second.ts's
-		// require is Bun's own there, and reaches the plain path's one record,
-		// but the hook that served that record is asynchronous, and Bun refuses
-		// a require of what such a hook serves, also once the record settled.
-		// Predicted at d23523483a7a: passes: the loader there binds the require
-		// of tagged modules only, so second.ts's require is Bun's own, and
-		// reaches the plain path's one record, which a synchronous hook served:
-		// the refusal while the record waits, then version 1's record.
-		it("gives the later load's owned require of the file the outcome that native require gives a module that waits, then the waiting record with that record's own default export or none, evaluating nothing, after an edit adds or removes the file's default export", async () => {
-			const recordObject = "index.ts's load's pkg-f/index.ts object";
-			/** What second.ts's owned require of pkg-f/index.ts got while the plain path's record waited and once both loads settled, and what it must get, by fixture. */
+	describe("a pending package ES record and a later context that discovers the edited file", () => {
+		// A pending target refuses only its own context's require. The second
+		// context first materializes edited v2 while the first context still holds v1.
+		it("keeps the first context's native pending refusal and v1 identity while the second context requires its own edited v2/default shape once (I121)", async () => {
+			const recordObject = "second.ts's load's pkg-f/index.ts object";
+			/** Compare each owned reach with the record and pending state of its own context. */
 			const got: Record<string, unknown> = {};
 			const expected: Record<string, unknown> = {};
 			for (const [fixtureId, firstHasDefault] of [
@@ -9311,13 +9338,15 @@ describe("one legacy extension load evaluates each source file once", () => {
 				const nativePending = await nativePendingRequireOutcome(`${fixtureId}-control`, firstHasDefault);
 				const dir = await fs.realpath(await writePackage(heldPackageTargetFiles(fixtureId, firstHasDefault)));
 				const target = path.join(dir, "node_modules/pkg-f/index.ts");
-				// index.ts's reload: false load evaluates the file's plain path, version 1, which holds at its top-level await.
+				// The first context evaluates v1 and waits at that target's top-level await.
 				const { result: first, added: byFirst } = await counting(fixtureId, () =>
 					holdLoad(fixtureId, path.join(dir, "index.ts"), loadUntaggedRecord),
 				);
 				let bySecond: string[];
 				let pending: string;
 				let byPending: string[];
+				let secondRequired: ReachOutcome;
+				let bySecondRequire: string[];
 				let second: Record<string, unknown>;
 				try {
 					// The edit gives the file the default export that it had not, or takes away the one it had.
@@ -9328,10 +9357,21 @@ describe("one legacy extension load evaluates each source file once", () => {
 					);
 					bySecond = added;
 					try {
-						// second.ts's owned require of the file while the plain path's record waits.
+						// Only the first context owns a pending target, so its require matches the native control.
 						({ result: pending, added: byPending } = await counting(fixtureId, async () =>
-							callOutcome(() => requireTargetAfterLoad(held.pending)),
+							callOutcome(() => requireTargetAfterLoad(first.pending)),
 						));
+						({ result: secondRequired, added: bySecondRequire } = await counting(fixtureId, () =>
+							reachOutcome(() => requireTargetAfterLoad(held.pending)),
+						));
+						const repeat = await counting(fixtureId, () =>
+							reachOutcome(() => requireTargetAfterLoad(held.pending)),
+						);
+						expect(
+							repeat.result.mod?.obj,
+							"A repeated owned require keeps the second context's v2 while v1 is pending",
+						).toBe(secondRequired.mod?.obj);
+						expect(repeat.added, "Repeating v2's require evaluates nothing").toEqual([]);
 					} finally {
 						held.release();
 						second = await held.settled;
@@ -9344,26 +9384,1178 @@ describe("one legacy extension load evaluates each source file once", () => {
 				const { result: required, added: byRequire } = await counting(fixtureId, () =>
 					reachOutcome(() => requireTargetAfterLoad(second)),
 				);
+				const firstRequired = await counting(fixtureId, async () => requireTargetAfterLoad(first.pending));
+				expect(firstRequired.added, "The first context's settled require evaluates nothing").toEqual([]);
+				expect(
+					reachedExports(
+						{ mod: firstRequired.result, error: undefined },
+						{ "first context's object": first.pending.obj },
+					),
+					"The first context keeps its own v1 and default shape",
+				).toEqual(recordExports("first context's object", firstHasDefault));
 				got[fixtureId] = {
 					pendingRequire: pending,
 					evaluations: {
 						firstLoad: byFirst.length,
 						secondLoad: bySecond.length,
 						pendingRequire: byPending.length,
+						secondRequire: bySecondRequire.length,
 						requireAfterSettled: byRequire.length,
 					},
-					requireAfterSettled: reachedExports(required, { [recordObject]: first.pending.obj }),
+					secondRequire: reachedExports(secondRequired, { [recordObject]: required.mod?.obj }),
+					requireAfterSettled: reachedExports(required, { [recordObject]: secondRequired.mod?.obj }),
 				};
 				expected[fixtureId] = {
 					pendingRequire: nativePending,
-					evaluations: { firstLoad: 1, secondLoad: 0, pendingRequire: 0, requireAfterSettled: 0 },
-					requireAfterSettled: recordExports(recordObject, firstHasDefault),
+					evaluations: {
+						firstLoad: 1,
+						secondLoad: 0,
+						pendingRequire: 0,
+						secondRequire: 1,
+						requireAfterSettled: 0,
+					},
+					secondRequire: { ...recordExports(recordObject, !firstHasDefault), version: "v2" },
+					requireAfterSettled: { ...recordExports(recordObject, !firstHasDefault), version: "v2" },
 				};
 			}
 			expect(
 				got,
-				"R1, a load-owned require gets native require's refusal while its target's top-level await waits, and the load's record once it settled: second.ts's owned require of pkg-f/index.ts while index.ts's load's record of it waits must end as native require ends for a module that waits, and once both loads settled must get that record of version 1, with its own default export or none, and evaluate nothing",
+				"Each context owns its pending state and default shape: the first refuses until v1 settles, while the second evaluates v2 once and keeps that separate record",
 			).toEqual(expected);
 		});
+	});
+
+	describe("an untagged load whose factory first requires its own target while a tagged load waits", () => {
+		const rows: {
+			id: string;
+			label: string;
+			acquisition: string[];
+			files: Record<string, string>;
+		}[] = [
+			{
+				id: "I122",
+				label: 'a stored import("node:module") promise',
+				// A static import cannot test a factory obtained from a stored import() promise.
+				acquisition: ['const pending = import("node:module");', "const { createRequire } = await pending;"],
+				files: {},
+			},
+			{
+				id: "I123",
+				label: "a re-exported createRequire factory",
+				acquisition: ['import { createRequire } from "pkg-r";'],
+				files: {
+					"node_modules/pkg-r/package.json": packageJson("pkg-r", { ".": "./index.ts" }),
+					"node_modules/pkg-r/index.ts": 'export { createRequire } from "node:module";',
+				},
+			},
+			{
+				id: "I124",
+				label: "node:module obtained through an ES module's owned require",
+				acquisition: [
+					'const moduleName = ["node:", "module"].join("");',
+					"const { createRequire } = require(moduleName);",
+				],
+				files: {},
+			},
+			{
+				id: "I125",
+				label: "node:module obtained through a CommonJS file's owned require",
+				acquisition: ['import factory from "./factory.cjs";', "const { createRequire } = factory;"],
+				files: {
+					"factory.cjs": [
+						'const moduleName = ["node:", "module"].join("");',
+						"module.exports = { createRequire: require(moduleName).createRequire };",
+					].join("\n"),
+				},
+			},
+		];
+
+		// Predicted at a corrected candidate: all four rows pass.
+		// Predicted at 4ac0c7342291: A's first factory-created require gets B's object.
+		// Predicted at 2d2c3e339550: Bun refuses A's require of the asynchronously served target.
+		// Predicted at d23523483a7a: all four rows pass through A's retained plain-path record.
+		for (const row of rows) {
+			it(`keeps the untagged load's object through ${row.label} while a tagged load waits and after it settles (${row.id})`, async () => {
+				const outsideId = `${row.id}.outside`;
+				const dir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`untagged-factory-${row.id}`),
+						"b.ts": esmFileUnderTest(row.id),
+						"node_modules/outside-pkg/package.json": commonJsPackageJson("outside-pkg"),
+						"node_modules/outside-pkg/index.cjs": outsidePackage(outsideId),
+						...row.files,
+						"index.ts": [
+							'import { obj, version } from "./b.ts";',
+							...row.acquisition,
+							'const name = ["./b", "ts"].join(".");',
+							'const outside = ["outside", "pkg"].join("-");',
+							"export const direct = obj;",
+							"export const directVersion = version;",
+							"export function requireTarget() { return createRequire(import.meta.url)(name); }",
+							"export function requireOutside() { return createRequire(import.meta.url)(outside); }",
+							ENTRY_DEFAULT_EXPORT,
+						].join("\n"),
+						"second.ts": heldEntry(
+							row.id,
+							[
+								'import { obj, version } from "./b.ts";',
+								"export const direct = obj;",
+								"export const directVersion = version;",
+								'const name = ["./b", "ts"].join(".");',
+								"export function requireTarget() { return require(name); }",
+							],
+							"direct, directVersion, requireTarget",
+						),
+					}),
+				);
+				const entry = path.join(dir, "index.ts");
+				const { result: first, added: byFirst } = await counting(row.id, () => loadUntaggedRecord(entry));
+				const { result: held, added: bySecond } = await counting(row.id, () =>
+					holdLoad(row.id, path.join(dir, "second.ts")),
+				);
+				let firstDuring: Record<string, unknown>;
+				let secondDuring: Record<string, unknown>;
+				let outsideDuring: Record<string, unknown>;
+				let byDuring: string[];
+				let second: Record<string, unknown>;
+				try {
+					const before = evaluations(row.id).length;
+					// A first creates and calls its require only after B publishes its barrier.
+					firstDuring = callReach(first, "requireTarget");
+					secondDuring = callReach(held.pending, "requireTarget");
+					outsideDuring = callReach(first, "requireOutside");
+					byDuring = evaluations(row.id).slice(before);
+				} finally {
+					held.release();
+					second = await held.settled;
+				}
+				const { result: after, added: byAfter } = await counting(row.id, async () => ({
+					first: callReach(first, "requireTarget"),
+					second: callReach(second, "requireTarget"),
+					outside: callReach(first, "requireOutside"),
+				}));
+				const native = createRequire(entry);
+				const nativeOutside: unknown = native("outside-pkg");
+
+				expect(byFirst, "A evaluates its known own target once").toHaveLength(1);
+				expect(bySecond, "B evaluates its own tagged target once").toHaveLength(1);
+				expect(held.pending.direct, "B must not reuse A's object").not.toBe(first.direct);
+				expect(firstDuring.obj, "A's first factory-created require must keep A's object while B waits").toBe(
+					first.direct,
+				);
+				expect(after.first.obj, "A's factory must keep A's object after B settles").toBe(first.direct);
+				expect(secondDuring.obj, "B's owned require must keep B's object while B waits").toBe(held.pending.direct);
+				expect(second.direct, "B's import must keep its object when its barrier settles").toBe(held.pending.direct);
+				expect(after.second.obj, "B's owned require must keep B's object after B settles").toBe(second.direct);
+				for (const mod of [first, held.pending, second]) expect(mod.directVersion).toBe("v1");
+				for (const mod of [firstDuring, secondDuring, after.first, after.second]) expect(mod.version).toBe("v1");
+				expect(byDuring, "Neither load's owned reaches may evaluate b.ts again while B waits").toEqual([]);
+				expect(byAfter, "Neither load's owned reaches may evaluate b.ts again after B settles").toEqual([]);
+				expect(evaluations(row.id), "The two loads must make only their two evaluations of b.ts").toHaveLength(2);
+				expect<unknown>(outsideDuring, "A's factory must use native require outside A's graph while B waits").toBe(
+					nativeOutside,
+				);
+				expect<unknown>(
+					after.outside,
+					"A's factory must keep native behavior outside A's graph after B settles",
+				).toBe(nativeOutside);
+				expect(outsideDuring.filename, "A's factory must resolve the outside package from its base").toBe(
+					native.resolve("outside-pkg"),
+				);
+				expect(evaluations(outsideId), "The outside package must have one native evaluation").toEqual([
+					native.resolve("outside-pkg"),
+				]);
+			});
+		}
+	});
+
+	describe("a known own target reached by relative, literal absolute and file URL imports", () => {
+		const reaches: ReachDescriptions = {
+			absoluteStatic: "the literal absolute static import",
+			fileUrlStatic: "the literal file URL static import",
+			relativeDynamic: "the relative import()",
+			absoluteDynamic: "the literal absolute import()",
+			fileUrlDynamic: "the literal file URL import()",
+		};
+
+		async function writeEntry(fixtureId: string): Promise<string> {
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson(`known-target-imports-${fixtureId}`),
+					"b.ts": esmFileUnderTest(fixtureId),
+				}),
+			);
+			const target = path.join(dir, "b.ts");
+			const absolute = JSON.stringify(target);
+			const fileUrl = JSON.stringify(url.pathToFileURL(target).href);
+			// Static imports cannot test the later import() reaches below.
+			const source = [
+				'import { obj, version } from "./b.ts";',
+				`import * as absoluteStatic from ${absolute};`,
+				`import * as fileUrlStatic from ${fileUrl};`,
+				"export const direct = obj;",
+				"export const directVersion = version;",
+				"export async function allReaches() {",
+				"\treturn {",
+				"\t\tabsoluteStatic, fileUrlStatic,",
+				'\t\trelativeDynamic: await import("./b.ts"),',
+				`\t\tabsoluteDynamic: await import(${absolute}),`,
+				`\t\tfileUrlDynamic: await import(${fileUrl}),`,
+				"\t};",
+				"}",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n");
+			const entry = path.join(dir, "index.ts");
+			await Bun.write(entry, source);
+			return entry;
+		}
+
+		async function loadAndReach(entry: string): Promise<Record<string, unknown>> {
+			const mod = await loadRecord(entry);
+			return { ...mod, reached: await callImport(mod, "allReaches") };
+		}
+
+		// Predicted at a corrected candidate: I126 and L27 pass for every spelling.
+		// Predicted at 4ac0c7342291: the second load's absolute and file URL reaches keep the first load's object.
+		// Predicted at 2d2c3e339550 and d23523483a7a: the first load evaluates plain and tagged records.
+		it("gives two successive loads separate objects with one evaluation per load through every import spelling (I126)", async () => {
+			const entry = await writeEntry("I126");
+			const first = await counting("I126", () => loadAndReach(entry));
+			const second = await counting("I126", () => loadAndReach(entry));
+
+			for (const { result: mod, added } of [first, second]) {
+				expectReachesOneModule(added, mod, "b.ts", reaches);
+				expect(mod.directVersion).toBe("v1");
+				for (const key of Object.keys(reaches)) expect(reachedThrough(mod, key).version).toBe("v1");
+			}
+			expect(second.result.direct, "The second load must allocate its own b.ts object").not.toBe(
+				first.result.direct,
+			);
+		});
+
+		it("gives every import spelling the edited target's object and version with one evaluation on reload (L27)", async () => {
+			const entry = await writeEntry("L27");
+			const first = await counting("L27", () => loadAndReach(entry));
+			await editFile(path.join(path.dirname(entry), "b.ts"), esmFileUnderTest("L27", "v2"));
+			const second = await counting("L27", () => loadAndReach(entry));
+
+			expectReachesOneModule(first.added, first.result, "b.ts", reaches);
+			expect(first.result.directVersion).toBe("v1");
+			for (const key of Object.keys(reaches)) expect(reachedThrough(first.result, key).version).toBe("v1");
+			expectReachesEdited(second.added, second.result, "b.ts", reaches);
+			expect(second.result.direct, "The edited target must allocate a new object on reload").not.toBe(
+				first.result.direct,
+			);
+		});
+	});
+
+	describe("a package dependency whose plain path no earlier reach has loaded", () => {
+		// Predicted at a corrected candidate: I127 passes with one independent plain-path evaluation.
+		// Predicted at 4ac0c7342291: the first host require borrows T's tagged record and evaluates nothing.
+		// Predicted at 2d2c3e339550: Bun refuses the first host require of the asynchronously served target.
+		// Predicted at d23523483a7a: I127 passes with a separate plain-path record.
+		it("keeps the first unowned plain-path record separate from a waiting tagged package load and from an own-file load (I127)", async () => {
+			const fixtureId = "I127";
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("package-dependency-first-plain-reach"),
+					"node_modules/pkg-e/package.json": packageJson("pkg-e", { ".": "./index.ts" }),
+					"node_modules/pkg-e/index.ts": esmFileUnderTest(fixtureId),
+					"own.ts": [
+						'import { obj, version } from "./node_modules/pkg-e/index.ts";',
+						'const name = ["./node_modules/pkg-e/index", "ts"].join(".");',
+						"export const direct = obj;",
+						"export const directVersion = version;",
+						"export function requireTarget() { return require(name); }",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+					"tagged.ts": heldEntry(
+						fixtureId,
+						[
+							'import { obj, version } from "pkg-e";',
+							'const name = ["pkg", "e"].join("-");',
+							"export const direct = obj;",
+							"export const directVersion = version;",
+							"export function requireTarget() { return require(name); }",
+						],
+						"direct, directVersion, requireTarget",
+					),
+				}),
+			);
+			const target = path.join(dir, "node_modules/pkg-e/index.ts");
+			const { result: own, added: byOwn } = await counting(fixtureId, () => loadRecord(path.join(dir, "own.ts")));
+			const { result: held, added: byTagged } = await counting(fixtureId, () =>
+				holdLoad(fixtureId, path.join(dir, "tagged.ts")),
+			);
+			let host: Record<string, unknown>;
+			let hostAgain: Record<string, unknown>;
+			let ownDuring: Record<string, unknown>;
+			let taggedDuring: Record<string, unknown>;
+			let byHost: string[];
+			let byRepeated: string[];
+			let tagged: Record<string, unknown>;
+			try {
+				expect(
+					createRequire(import.meta.url).cache[target],
+					"Setup must leave F's plain path unloaded",
+				).toBeUndefined();
+				// Neither setup load reaches F's plain key before this first unowned require.
+				({ result: host, added: byHost } = await counting(fixtureId, async () => hostRequire(target)));
+				({ result: hostAgain, added: byRepeated } = await counting(fixtureId, async () => hostRequire(target)));
+				ownDuring = callReach(own, "requireTarget");
+				taggedDuring = callReach(held.pending, "requireTarget");
+			} finally {
+				held.release();
+				tagged = await held.settled;
+			}
+			const { result: after, added: byAfter } = await counting(fixtureId, async () => ({
+				host: hostRequire(target),
+				own: callReach(own, "requireTarget"),
+				tagged: callReach(tagged, "requireTarget"),
+			}));
+
+			expect(byOwn, "The own-file load evaluates F once").toHaveLength(1);
+			expect(byTagged, "T evaluates its tagged package dependency once").toHaveLength(1);
+			expect(held.pending.direct, "The two loads must retain separate F objects").not.toBe(own.direct);
+			expect(byHost, "The package-dependency exception must make F's missing plain-path record once").toHaveLength(
+				1,
+			);
+			expect(host.obj, "The first host require must not borrow the own-file load's record").not.toBe(own.direct);
+			expect(host.obj, "The first host require must not borrow T's tagged record while T waits").not.toBe(
+				held.pending.direct,
+			);
+			expect(hostAgain, "Repeated host calls while T waits must keep the first plain-path record").toBe(host);
+			expect(after.host, "Host calls after T settles must keep the first plain-path record").toBe(host);
+			expect(ownDuring.obj, "The own-file load must keep its object while T waits").toBe(own.direct);
+			expect(after.own.obj, "The own-file load must keep its object after T settles").toBe(own.direct);
+			expect(taggedDuring.obj, "T's owned require must keep T's object while T waits").toBe(held.pending.direct);
+			expect(tagged.direct, "T's import must keep its object when the barrier settles").toBe(held.pending.direct);
+			expect(after.tagged.obj, "T's owned require must keep T's object after it settles").toBe(tagged.direct);
+			for (const mod of [own, held.pending, tagged]) expect(mod.directVersion).toBe("v1");
+			for (const mod of [host, hostAgain, ownDuring, taggedDuring, after.host, after.own, after.tagged]) {
+				expect(mod.version).toBe("v1");
+			}
+			expect(byRepeated, "A repeated host require while T waits must evaluate nothing").toEqual([]);
+			expect(byAfter, "No reach after T settles may evaluate F again").toEqual([]);
+			expect(
+				evaluations(fixtureId),
+				"F must have one record for each load and one plain-path evaluation",
+			).toHaveLength(3);
+		});
+	});
+
+	describe("an untagged CommonJS definition prepared before its walk publishes its graph", () => {
+		// A discovers factory.cjs without evaluating it, and already holds b.ts.
+		// T tags b.ts and waits. B discovers factory.cjs but not its computed
+		// b.ts target. The discovery queue is LIFO: B's last literal require
+		// visits factory.cjs before linkedom/commonjs/canvas.cjs.
+		// ensureExtensionGraphHook prepares definitions in discovery order.
+		// prepareGraphCommonJsModule's real canvas-shim.cjs text await follows
+		// factory.cjs's definition write and precedes B's graph/own/plain joins.
+		// Source prediction at d1d042a09fdd: A's wrapper require keeps A's b.ts,
+		// but the premature definition's stored import("node:module") embeds
+		// B's scope. Its factory falls back to b.ts's plain path and borrows T.
+		// At 4ac0c7342291 the untagged dynamic factory is native and borrows T
+		// too. Both predictions fail the factory-object assertion, not setup.
+		it("keeps a lazy CommonJS module's wrapper require and dynamically acquired factory on the published owning graph while another walk is still preparing it (I128)", async () => {
+			const fixtureId = "I128";
+			const factoryId = `${fixtureId}.factory`;
+			const preparingId = `${fixtureId}.preparing`;
+			const outsideId = `${fixtureId}.outside`;
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("commonjs-definition-publication"),
+					"b.ts": esmFileUnderTest(fixtureId),
+					"a.cjs": [
+						'const b = require("./b.ts");',
+						"module.exports = {",
+						"\tdirect: b.obj, directVersion: b.version,",
+						'\tloadFactory: () => require("./factory.cjs"),',
+						"};",
+					].join("\n"),
+					"factory.cjs": [
+						recordEvaluation(factoryId, "__filename"),
+						'const pending = import("node:module");',
+						'const name = ["./b", "ts"].join(".");',
+						'const outside = ["outside", "pkg"].join("-");',
+						"module.exports = {",
+						"\trequireTarget: () => require(name),",
+						"\tfactoryTarget: async () => (await pending).createRequire(__filename)(name),",
+						"\trequireOutside: () => require(outside),",
+						"\tfactoryOutside: async () => (await pending).createRequire(__filename)(outside),",
+						"};",
+					].join("\n"),
+					"preparing.cjs": [
+						recordEvaluation(preparingId, "__filename"),
+						// Queue canvas first so factory.cjs is visited and prepared first.
+						'require("linkedom");',
+						'module.exports = { loadFactory: () => require("./factory.cjs") };',
+					].join("\n"),
+					"node_modules/linkedom/package.json": packageJson("linkedom", { ".": "./commonjs/canvas.cjs" }),
+					"node_modules/linkedom/commonjs/canvas.cjs": "module.exports = { native: true };",
+					"node_modules/linkedom/commonjs/canvas-shim.cjs": "module.exports = { fallback: true };",
+					"node_modules/outside-pkg/package.json": commonJsPackageJson("outside-pkg"),
+					"node_modules/outside-pkg/index.cjs": outsidePackage(outsideId),
+					"tagged.ts": heldEntryImporting(fixtureId, "./b.ts"),
+				}),
+			);
+			const entry = path.join(dir, "a.cjs");
+			const preparingEntry = path.join(dir, "preparing.cjs");
+			const factoryPath = path.join(dir, "factory.cjs");
+			const shimPath = path.join(dir, "node_modules/linkedom/commonjs/canvas-shim.cjs");
+			const { result: first, added: byFirst } = await counting(fixtureId, () => loadUntaggedRecord(entry));
+			const { result: held, added: byTagged } = await counting(fixtureId, () =>
+				holdLoad(fixtureId, path.join(dir, "tagged.ts")),
+			);
+			try {
+				const nativeFile = Bun.file;
+				const readStarted = Promise.withResolvers<void>();
+				const resumeRead = Promise.withResolvers<void>();
+				let gatedReads = 0;
+				let preparing: Promise<Record<string, unknown>> | undefined;
+				try {
+					// Return real BunFile objects; hold only this fixture's real shim text read.
+					Bun.file = new Proxy(nativeFile, {
+						apply(target, receiver, args) {
+							const file: BunFile = Reflect.apply(target, receiver, args);
+							if (args[0] !== shimPath) return file;
+							const readText = file.text.bind(file);
+							file.text = async () => {
+								const text = await readText();
+								gatedReads++;
+								readStarted.resolve();
+								await resumeRead.promise;
+								return text;
+							};
+							return file;
+						},
+					});
+					const beforePreparation = evaluations(fixtureId).length;
+					preparing = loadUntaggedRecord(preparingEntry);
+					await Promise.race([readStarted.promise, preparing]);
+					expect(gatedReads, "B must reach the real shim text read during preparation").toBe(1);
+					expect(
+						evaluations(preparingId),
+						"B must not import its entry before the preparation gate opens",
+					).toEqual([]);
+					expect(
+						evaluations(fixtureId).slice(beforePreparation),
+						"B's preparation must not evaluate b.ts",
+					).toEqual([]);
+					expect(evaluations(factoryId), "A and T must leave factory.cjs unevaluated until B is gated").toEqual(
+						[],
+					);
+					const factory = callReach(first, "loadFactory");
+					const { result: during, added: byDuring } = await counting(fixtureId, async () => ({
+						wrapper: callReach(factory, "requireTarget"),
+						factory: await callImport(factory, "factoryTarget"),
+						tagged: callReach(held.pending, "requireTarget"),
+						outsideWrapper: callReach(factory, "requireOutside"),
+						outsideFactory: await callImport(factory, "factoryOutside"),
+					}));
+					const native = createRequire(entry);
+					const outside: unknown = native("outside-pkg");
+
+					expect(byFirst, "A must evaluate its known b.ts once").toHaveLength(1);
+					expect(byTagged, "T must evaluate its tagged b.ts once").toHaveLength(1);
+					expect(held.pending.direct, "T must retain a separate b.ts object").not.toBe(first.direct);
+					expect(evaluations(factoryId), "A must first evaluate factory.cjs once while B is gated").toEqual([
+						factoryPath,
+					]);
+					expect(during.wrapper.obj, "The CommonJS wrapper must use A's already-held b.ts object").toBe(
+						first.direct,
+					);
+					expect(
+						during.factory.obj,
+						"The stored dynamic node:module factory must agree with A's wrapper, not B's unfinished walk",
+					).toBe(first.direct);
+					expect(during.factory.obj, "A's dynamic factory must not borrow held T's tagged object").not.toBe(
+						held.pending.direct,
+					);
+					expect(during.tagged.obj, "T's owned require must retain T's object while B prepares").toBe(
+						held.pending.direct,
+					);
+					expect(first.directVersion).toBe("v1");
+					for (const mod of [during.wrapper, during.factory, during.tagged]) expect(mod.version).toBe("v1");
+					expect(byDuring, "The owned reaches during B's preparation must not evaluate b.ts again").toEqual([]);
+					for (const [name, mod] of [
+						["wrapper", during.outsideWrapper],
+						["dynamic factory", during.outsideFactory],
+					] as const) {
+						expect<unknown>(mod, `A's ${name} must preserve native identity outside its graph`).toBe(outside);
+						expect(mod.filename, `A's ${name} must resolve outside-pkg from its own base`).toBe(
+							native.resolve("outside-pkg"),
+						);
+					}
+					expect(
+						evaluations(outsideId),
+						"Both owned requires must share the outside package's native record",
+					).toEqual([native.resolve("outside-pkg")]);
+				} finally {
+					resumeRead.resolve();
+					Bun.file = nativeFile;
+					if (preparing) await preparing;
+				}
+				expect(evaluations(preparingId), "B must evaluate its entry once after the real read resumes").toEqual([
+					preparingEntry,
+				]);
+			} finally {
+				held.release();
+				await held.settled;
+			}
+		});
+	});
+
+	describe("a target discovered only through literal absolute reaches", () => {
+		// Static imports cannot test the later import() reaches called after the load returns.
+		const rows = [
+			{ id: "I129", reload: "L28", kind: "absoluteImport", label: "literal absolute-path imports" },
+			{ id: "I130", reload: "L29", kind: "fileUrlImport", label: "literal file URL imports" },
+			{ id: "I131", reload: "L30", kind: "absoluteRequire", label: "owned literal absolute-path requires" },
+		] as const;
+
+		// No graph file gives b.ts a relative, #imports or package-name seed.
+		// Each fixture uses only its row's literal spelling, including its later reach.
+		// Absolute-path-only and file-URL-only targets are package dependencies,
+		// not own files: discovery and contextual identity do not imply an own path.
+		// Source prediction at d1d042a09fdd and 4ac0c7342291: b.ts is never
+		// walked or tagged, so a later load keeps its plain native record and
+		// an edited reload keeps v1 instead of evaluating v2.
+		// The exact first failing assertion remains unobserved.
+		// Predicted at a corrected candidate: I129-I131 and L28-L30 pass.
+		for (const row of rows) {
+			describe(row.label, () => {
+				const reaches: ReachDescriptions = {
+					later:
+						row.kind === "absoluteRequire"
+							? "the owned literal absolute-path require called after the load returned"
+							: "the literal import() called after the load returned",
+				};
+
+				async function writeEntry(fixtureId: string): Promise<string> {
+					const dir = await fs.realpath(
+						await writePackage({
+							"package.json": rootPackageJson(`literal-only-discovery-${fixtureId}`),
+							"b.ts": esmFileUnderTest(fixtureId),
+						}),
+					);
+					const target = path.join(dir, "b.ts");
+					const specifier = JSON.stringify(row.kind === "fileUrlImport" ? url.pathToFileURL(target).href : target);
+					const source =
+						row.kind === "absoluteRequire"
+							? [
+									`const { obj, version } = require(${specifier});`,
+									"module.exports = {",
+									"\tdirect: obj, directVersion: version,",
+									`\tallReaches: () => ({ later: require(${specifier}) }),`,
+									"};",
+								].join("\n")
+							: [
+									`import { obj, version } from ${specifier};`,
+									"export const direct = obj;",
+									"export const directVersion = version;",
+									`export async function allReaches() { return { later: await import(${specifier}) }; }`,
+									ENTRY_DEFAULT_EXPORT,
+								].join("\n");
+					const entry = path.join(dir, row.kind === "absoluteRequire" ? "index.cjs" : "index.ts");
+					await Bun.write(entry, source);
+					return entry;
+				}
+
+				async function loadAndReach(entry: string): Promise<Record<string, unknown>> {
+					const mod = await loadRecord(entry);
+					return { ...mod, reached: await callImport(mod, "allReaches") };
+				}
+
+				it(`gives two successive loads separate objects with one evaluation per load (${row.id})`, async () => {
+					const entry = await writeEntry(row.id);
+					const first = await counting(row.id, () => loadAndReach(entry));
+					const second = await counting(row.id, () => loadAndReach(entry));
+
+					for (const { result: mod, added } of [first, second]) {
+						expectReachesOneModule(added, mod, "b.ts", reaches);
+						expect(mod.directVersion).toBe("v1");
+						expect(reachedThrough(mod, "later").version).toBe("v1");
+					}
+					expect(second.result.direct, "The second load must allocate its own b.ts object").not.toBe(
+						first.result.direct,
+					);
+					const plain = await counting(row.id, async () => hostRequire(path.join(path.dirname(entry), "b.ts")));
+					expect(plain.added, "The package exception evaluates one owner-free plain record").toHaveLength(1);
+					expect(
+						codeKey(String(plain.added[0])),
+						"An absolute/file-only dependency has a query-free owner-free record",
+					).toEqual({ rank: null, family: null });
+					expect(plain.result.obj, "The plain record is not the first context's target").not.toBe(
+						first.result.direct,
+					);
+					expect(plain.result.obj, "The plain record is not the second context's target").not.toBe(
+						second.result.direct,
+					);
+				});
+
+				it(`gives every owned reach the edited target's object and version with one evaluation on reload (${row.reload})`, async () => {
+					const entry = await writeEntry(row.reload);
+					const first = await counting(row.reload, () => loadAndReach(entry));
+					await editFile(path.join(path.dirname(entry), "b.ts"), esmFileUnderTest(row.reload, "v2"));
+					const second = await counting(row.reload, () => loadAndReach(entry));
+
+					expectReachesOneModule(first.added, first.result, "b.ts", reaches);
+					expect(first.result.directVersion).toBe("v1");
+					expect(reachedThrough(first.result, "later").version).toBe("v1");
+					expectReachesEdited(second.added, second.result, "b.ts", reaches);
+					expect(second.result.direct, "The edited target must allocate a new object on reload").not.toBe(
+						first.result.direct,
+					);
+					const plain = await counting(row.reload, async () =>
+						hostRequire(path.join(path.dirname(entry), "b.ts")),
+					);
+					expect(plain.added, "The edited package dependency gets one owner-free plain evaluation").toHaveLength(
+						1,
+					);
+					expect(
+						codeKey(String(plain.added[0])),
+						"Absolute/file-only discovery preserves the package plain exception",
+					).toEqual({ rank: null, family: null });
+					expect(plain.result.version, "The first host reach reads the edited dependency").toBe("v2");
+					expect(plain.result.obj, "The owner-free record is not either load's target").not.toBe(
+						first.result.direct,
+					);
+					expect(plain.result.obj, "The owner-free record is not the reload's target").not.toBe(
+						second.result.direct,
+					);
+				});
+			});
+		}
+	});
+
+	describe("a lazy CommonJS definition whose origin a later walk classes as an ES module", () => {
+		// A's reload: false ES entry imports b.ts and helper.cjs, then holds at
+		// its entry TLA so clear() cannot delete its unevaluated shared.js definition.
+		// As in splitKindFiles, dual has no type: A's helper requires shared.js,
+		// while B reaches it through dual's module entry. shared.js stays kind-open:
+		// dynamic import() adds no module declaration, arguments[1] reads the wrapper
+		// require without a global require call, and Reflect.set avoids an exports member.
+		// Its computed target adds no b.ts edge to B's graph.
+		// UNEXECUTED source prediction at 299dd1b0: the first expected failure is
+		// "A's CommonJS wrapper must keep A's already-held b.ts object after B's ESM walk".
+		// evaluateGraphCommonJs reads B's latest graph but A's surviving definition.
+		// The wrapper therefore falls through to b.ts's plain path and borrows held
+		// T's object, while the stored dynamic node:module factory retains A's scope.
+		it("keeps a lazy CommonJS module's wrapper require and stored dynamic factory on A's graph after B classes their origin as ESM while T tags the target (I132)", async () => {
+			const fixtureId = "I132";
+			const ownerId = `${fixtureId}.owner`;
+			const taggedId = `${fixtureId}.tagged`;
+			const sharedId = `${fixtureId}.shared`;
+			const outsideId = `${fixtureId}.outside`;
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("cross-kind-commonjs-ownership"),
+					"b.ts": esmFileUnderTest(fixtureId),
+					"helper.cjs": 'module.exports = { loadShared: () => require("dual/shared.js") };',
+					"owner.ts": heldEntry(
+						ownerId,
+						[
+							'import { obj, version } from "./b.ts";',
+							'import helper from "./helper.cjs";',
+							"export const direct = obj;",
+							"export const directVersion = version;",
+							"export const loadShared = helper.loadShared;",
+						],
+						"direct, directVersion, loadShared",
+					),
+					"tagged.ts": heldEntryImporting(taggedId, "./b.ts"),
+					"node_modules/dual/package.json": JSON.stringify({
+						name: "dual",
+						version: "1.0.0",
+						module: "./esm.js",
+					}),
+					"node_modules/dual/esm.js": ['import * as shared from "./shared.js";', "export { shared };"].join("\n"),
+					"node_modules/dual/shared.js": [
+						recordEvaluation(sharedId, 'typeof arguments === "object" ? "commonjs context" : "es record"'),
+						'if (typeof arguments === "object") {',
+						"\tconst wrapperRequire = arguments[1];",
+						"\tconst filename = arguments[3];",
+						'\tconst pending = import("node:module");',
+						'\tconst name = ["../../b", "ts"].join(".");',
+						'\tconst outside = ["outside", "pkg"].join("-");',
+						'\tReflect.set(arguments[2], "exports", {',
+						"\t\trequireTarget: () => wrapperRequire(name),",
+						"\t\tfactoryTarget: async () => (await pending).createRequire(filename)(name),",
+						"\t\trequireOutside: () => wrapperRequire(outside),",
+						"\t\tfactoryOutside: async () => (await pending).createRequire(filename)(outside),",
+						"\t});",
+						"}",
+					].join("\n"),
+					"esm-user.ts": [
+						'import { shared } from "dual";',
+						"export const imported = shared;",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+					"node_modules/outside-pkg/package.json": commonJsPackageJson("outside-pkg"),
+					"node_modules/outside-pkg/index.cjs": outsidePackage(outsideId),
+				}),
+			);
+			const sharedPath = path.join(dir, "node_modules/dual/shared.js");
+			const { result: owner, added: byOwner } = await counting(fixtureId, () =>
+				holdLoad(ownerId, path.join(dir, "owner.ts"), loadUntaggedRecord),
+			);
+			try {
+				const { result: tagged, added: byTagged } = await counting(fixtureId, () =>
+					holdLoad(taggedId, path.join(dir, "tagged.ts")),
+				);
+				try {
+					expect(byOwner, "A must evaluate its known own b.ts once before holding").toHaveLength(1);
+					expect(byTagged, "T must evaluate its own tagged b.ts once before holding").toHaveLength(1);
+					expect(tagged.pending.direct, "T must hold a different b.ts object from A").not.toBe(
+						owner.pending.direct,
+					);
+					expect(evaluations(sharedId), "A and T must leave shared.js unevaluated").toEqual([]);
+					const beforeB = evaluations(fixtureId).length;
+					const { added: byB } = await counting(sharedId, () => loadUntaggedRecord(path.join(dir, "esm-user.ts")));
+					expect(byB, "B's module-branch walk must evaluate shared.js as an ES record, not CommonJS").toEqual([
+						"es record",
+					]);
+					expect(evaluations(fixtureId).slice(beforeB), "B must not evaluate b.ts").toEqual([]);
+
+					// The first CommonJS evaluation happens only after B's load published its ES graph.
+					const shared = callReach(owner.pending, "loadShared");
+					expect(evaluations(sharedId), "The lazy call must first evaluate A's CommonJS definition once").toEqual([
+						"es record",
+						"commonjs context",
+					]);
+					const { result: during, added: byDuring } = await counting(fixtureId, async () => ({
+						wrapper: callReach(shared, "requireTarget"),
+						factory: await callImport(shared, "factoryTarget"),
+						tagged: callReach(tagged.pending, "requireTarget"),
+						outsideWrapper: callReach(shared, "requireOutside"),
+						outsideFactory: await callImport(shared, "factoryOutside"),
+					}));
+					const native = createRequire(sharedPath);
+					const outside: unknown = native("outside-pkg");
+					const named = { "A's held object": owner.pending.direct, "T's tagged object": tagged.pending.direct };
+					const observed = `wrapper got ${observedObject(during.wrapper.obj, named)}; dynamic factory got ${observedObject(during.factory.obj, named)}; b.ts evaluations: ${JSON.stringify(evaluations(fixtureId))}`;
+
+					expect(
+						during.wrapper.obj,
+						`A's CommonJS wrapper must keep A's already-held b.ts object after B's ESM walk; ${observed}`,
+					).toBe(owner.pending.direct);
+					expect(
+						during.factory.obj,
+						`A's stored dynamic node:module factory must keep A's already-held b.ts object; ${observed}`,
+					).toBe(owner.pending.direct);
+					expect(during.factory.obj, "A's wrapper and dynamic factory must agree").toBe(during.wrapper.obj);
+					for (const [name, mod] of [
+						["wrapper", during.wrapper],
+						["dynamic factory", during.factory],
+					] as const) {
+						expect(mod.obj, `A's ${name} must not borrow held T's tagged b.ts object`).not.toBe(
+							tagged.pending.direct,
+						);
+						expect(mod.version).toBe("v1");
+					}
+					expect(during.tagged.obj, "T's owned require must keep T's tagged b.ts object").toBe(
+						tagged.pending.direct,
+					);
+					expect(owner.pending.directVersion).toBe("v1");
+					expect(during.tagged.version).toBe("v1");
+					expect(byDuring, "Neither owned require may evaluate b.ts again").toEqual([]);
+					expect(evaluations(fixtureId), "Only A and T may evaluate b.ts, once each").toHaveLength(2);
+					for (const [name, mod] of [
+						["wrapper", during.outsideWrapper],
+						["dynamic factory", during.outsideFactory],
+					] as const) {
+						expect<unknown>(mod, `A's ${name} must preserve native identity outside its graph`).toBe(outside);
+						expect(mod.filename, `A's ${name} must resolve outside-pkg from shared.js's base`).toBe(
+							native.resolve("outside-pkg"),
+						);
+					}
+					expect(evaluations(outsideId), "Both outside calls must share one native evaluation").toEqual([
+						native.resolve("outside-pkg"),
+					]);
+					expect(evaluations(sharedId), "Neither owned reach may evaluate shared.js again").toEqual([
+						"es record",
+						"commonjs context",
+					]);
+				} finally {
+					tagged.release();
+					await tagged.settled;
+				}
+			} finally {
+				owner.release();
+				await owner.settled;
+			}
+		});
+	});
+
+	describe("native asset modes of source-looking files", () => {
+		// Native Bun 1.4.5 supports these static and literal dynamic text forms.
+		// Its attributed re-export fails natively with
+		// "SyntaxError: export default cannot be used with export *", so it is not a success case.
+		// UNEXECUTED source prediction: graph discovery ignores text mode and
+		// the source hook serves executable JS. The static load is expected to
+		// fail on the missing default export. The dynamic load is expected to
+		// return no default, failing its exact-source assertion.
+		// Native syntax or fixture setup errors are not intended regressions.
+		const forms = {
+			static: ['import raw from "./asset.js" with { type: "text" };', "export { raw };"],
+			// A static import cannot exercise import()'s literal options argument.
+			dynamic: [
+				'const { default: raw } = await import("./asset.js", { with: { type: "text" } });',
+				"export { raw };",
+			],
+		};
+		for (const [form, lines] of Object.entries(forms)) {
+			it(`returns an export-less JS asset's exact text without executing it through ${form} text mode (I133.${form})`, async () => {
+				const fixtureId = `I133.${form}`;
+				const source = [
+					"// Preserve the indentation and final newline as asset bytes.",
+					`\t${recordEvaluation(fixtureId)}`,
+					'void "JS source with no exports";',
+					"",
+				].join("\n");
+				const dir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`text-only-${form}`),
+						"asset.js": source,
+						"index.ts": [...lines, ENTRY_DEFAULT_EXPORT].join("\n"),
+					}),
+				);
+				const { result: mod, added } = await counting(fixtureId, () => loadRecord(path.join(dir, "index.ts")));
+
+				expect(mod.raw, `${form} text mode must return the exact export-less JS source`).toBe(source);
+				expect(added, `${form} text mode must not execute the asset's top-level side effect`).toEqual([]);
+			});
+		}
+
+		// UNEXECUTED source prediction: the first mixed load gives raw the code
+		// default, so expectMixed's exact-source assertion is the first expected
+		// failure. The later data-only load tests an already-installed source hook;
+		// the edited reload must refresh code and raw bytes without merging them.
+		it("keeps one code token across relative, absolute, file URL and owned require reaches while text stays raw through a later data-only load and an edited reload (I134)", async () => {
+			const fixtureId = "I134";
+			const [original, edited] = ["v1", "v2"].map(version =>
+				[
+					'import "./dependency.js";',
+					esmFileUnderTest(fixtureId, version),
+					`export default ${JSON.stringify(`code-default-${version}`)};`,
+					"",
+				].join("\n"),
+			);
+			assert(typeof original === "string" && typeof edited === "string");
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("mixed-code-and-text"),
+					"shared.js": original,
+					"dependency.js": "export {};",
+					"text-only.ts": [
+						'import raw from "./shared.js" with { type: "text" };',
+						"export { raw };",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+				}),
+			);
+			const target = path.join(dir, "shared.js");
+			const entry = path.join(dir, "index.ts");
+			await Bun.write(
+				entry,
+				[
+					'import codeDefault, { obj, version } from "./shared.js";',
+					`import { obj as absoluteObject, version as absoluteVersion } from ${JSON.stringify(target)};`,
+					`import { obj as fileUrlObject, version as fileUrlVersion } from ${JSON.stringify(url.pathToFileURL(target).href)};`,
+					'import raw from "./shared.js" with { type: "text" };',
+					"export const direct = obj;",
+					"export const directVersion = version;",
+					"export { absoluteObject, absoluteVersion, fileUrlObject, fileUrlVersion, codeDefault, raw };",
+					'export function requireTarget() { return require("./shared.js"); }',
+					ENTRY_DEFAULT_EXPORT,
+				].join("\n"),
+			);
+
+			function expectMixed(
+				mod: Record<string, unknown>,
+				added: readonly string[],
+				source: string,
+				version: string,
+			): void {
+				expect(mod.raw, "Text mode must return original source, including its unrewritten relative import").toBe(
+					source,
+				);
+				expectOneModule(added, mod.direct, mod.viaRequire, {
+					file: "shared.js",
+					tagged: "the relative code import",
+					other: "the load-owned require called after the load returned",
+				});
+				expect(mod.absoluteObject, "The absolute code import must share the relative import's token").toBe(
+					mod.direct,
+				);
+				expect(mod.fileUrlObject, "The file URL code import must share the relative import's token").toBe(
+					mod.direct,
+				);
+				for (const key of ["directVersion", "absoluteVersion", "fileUrlVersion", "viaRequireVersion"]) {
+					expect(mod[key], `${key} must expose the current code version`).toBe(version);
+				}
+				expect(mod.codeDefault, "The ordinary import must retain its code default, not asset bytes").toBe(
+					`code-default-${version}`,
+				);
+			}
+
+			const first = await counting(fixtureId, () => loadAndRequireTarget(entry));
+			expectMixed(first.result, first.added, original, "v1");
+
+			const dataOnly = await counting(fixtureId, () => loadUntaggedRecord(path.join(dir, "text-only.ts")));
+			expect(
+				dataOnly.result.raw,
+				"A later data-only extension must get raw bytes despite the existing source hook",
+			).toBe(original);
+			expect(dataOnly.added, "The later data-only load must not execute shared.js").toEqual([]);
+			const retained = await counting(fixtureId, async () => requireTargetAfterLoad(first.result));
+			expect(retained.result.obj, "A data-only load must not replace the earlier load's code token").toBe(
+				first.result.direct,
+			);
+			expect(retained.added, "The earlier load's owned require must not execute shared.js again").toEqual([]);
+
+			await editFile(target, edited);
+			const second = await counting(fixtureId, () => loadAndRequireTarget(entry));
+			expectMixed(second.result, second.added, edited, "v2");
+			expect(second.result.direct, "The edited reload must allocate its own code token").not.toBe(
+				first.result.direct,
+			);
+			expect(evaluations(fixtureId), "Only the original and edited code loads may execute shared.js").toHaveLength(
+				2,
+			);
+		});
+
+		// UNEXECUTED source prediction: the source hook ignores file mode and
+		// returns the code default instead of a filename. The exact-filename
+		// assertion is the intended first failure, not a parse or setup error.
+		it("returns the resolved absolute filename for a JS file-mode import alongside its code import without another evaluation (I135)", async () => {
+			const fixtureId = "I135";
+			const source = [esmFileUnderTest(fixtureId), 'export default "code-default";', ""].join("\n");
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("mixed-code-and-file"),
+					"asset.js": source,
+					"index.ts": [
+						'import codeDefault, { obj } from "./asset.js";',
+						'import filename from "./asset.js" with { type: "file" };',
+						"export { codeDefault, obj, filename };",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+				}),
+			);
+			const { result: mod, added } = await counting(fixtureId, () => loadRecord(path.join(dir, "index.ts")));
+
+			expect(
+				mod.filename,
+				"File mode must return the resolved absolute filename, not source text or a code export",
+			).toBe(path.join(dir, "asset.js"));
+			expect(mod.codeDefault, "The normal code import must retain the JS default export").toBe("code-default");
+			expect(added, "The code import must evaluate asset.js once; file mode must add no evaluation").toHaveLength(1);
+		});
+
+		// Native text mode returns raw source; empty runtime import() attributes
+		// keep normal code mode. Compare option and attribute access traces to
+		// native import() rather than pinning their order.
+		// UNEXECUTED source prediction: A's import() keeps its identifier options,
+		// so its getter reads match native ones, but the source hook ignores text
+		// mode and serves code. The intended first failure is A's exact-source
+		// assertion. The code and invalid-attribute outcomes remain unobserved.
+		it("dispatches runtime import() options with native getter reads: text stays raw and empty attributes keep the owner's code token while a tagged load waits (I136)", async () => {
+			const fixtureId = "I136";
+			const taggedId = `${fixtureId}.tagged`;
+			const source = `${esmFileUnderTest(fixtureId)}\n`;
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("runtime-import-options"),
+					"shared.js": source,
+					"owner.ts": [
+						'import { obj } from "./shared.js";',
+						"export const direct = obj;",
+						'export function importShared(options) { return import("./shared.js", options); }',
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+					"tagged.ts": heldEntryImporting(taggedId, "./shared.js"),
+				}),
+			);
+			// No extension graph reaches this package, so its same bytes keep native Bun's behaviour.
+			const nativeDir = await fs.realpath(
+				await writePackage({
+					"package.json": rootPackageJson("runtime-import-options-native"),
+					"shared.js": source,
+				}),
+			);
+			const nativeTarget = path.join(nativeDir, "shared.js");
+			// Generated host code passes runtime options to Bun's import() with no load's rewrite.
+			const nativeImport = new Function("specifier", "options", "return import(specifier, options);") as (
+				specifier: string,
+				options: object,
+			) => Promise<unknown>;
+
+			/** Fresh import() options whose `with` object and attributes log each read into `reads`. */
+			function recordingOptions(attributes: Record<string, unknown>, reads: string[]): object {
+				const logged = <T extends object>(name: string, target: T): T =>
+					new Proxy(target, {
+						get(object, key, receiver) {
+							reads.push(`${name}.get:${String(key)}`);
+							return Reflect.get(object, key, receiver);
+						},
+						has(object, key) {
+							reads.push(`${name}.has:${String(key)}`);
+							return Reflect.has(object, key);
+						},
+						ownKeys(object) {
+							reads.push(`${name}.ownKeys`);
+							return Reflect.ownKeys(object);
+						},
+						getOwnPropertyDescriptor(object, key) {
+							reads.push(`${name}.descriptor:${String(key)}`);
+							return Reflect.getOwnPropertyDescriptor(object, key);
+						},
+					});
+				return logged("options", { with: logged("attributes", { ...attributes }) });
+			}
+
+			/** How an import() settled, as native parity compares it: its export names, or the class of what it threw. */
+			function settlement({ mod, error }: ReachOutcome): string {
+				if (mod) return `linked, exporting ${Object.keys(mod).sort().join(", ")}`;
+				return `threw ${error instanceof Error ? error.constructor.name : typeof error}`;
+			}
+
+			const { result: owner, added: byOwner } = await counting(fixtureId, () =>
+				loadRecord(path.join(dir, "owner.ts")),
+			);
+			const importShared = owner.importShared;
+			assert(typeof importShared === "function", "owner.ts exports no importShared");
+			const { result: nativeCode, added: byNativeCode } = await counting(fixtureId, () => hostImport(nativeTarget));
+
+			/** A's runtime-options import() and the native counterpart's, each with fresh logged options and its own evaluations. */
+			// An arrow keeps importShared's function narrowing; a hoisted function declaration would not.
+			const reachBoth = async (attributes: Record<string, unknown>) => {
+				const ownerReads: string[] = [];
+				const nativeReads: string[] = [];
+				const owned = await counting(fixtureId, () =>
+					reachOutcome(async () => {
+						const got: unknown = await importShared(recordingOptions(attributes, ownerReads));
+						assert(isRecord(got), "owner.ts's import() got no module");
+						return got;
+					}),
+				);
+				const native = await counting(fixtureId, () =>
+					reachOutcome(async () => {
+						const got = await nativeImport(nativeTarget, recordingOptions(attributes, nativeReads));
+						assert(isRecord(got), "host code's import() got no module");
+						return got;
+					}),
+				);
+				return { owned, native, ownerReads, nativeReads };
+			};
+
+			const held = await counting(fixtureId, () => holdLoad(taggedId, path.join(dir, "tagged.ts")));
+			try {
+				const named = {
+					"A's code token": owner.direct,
+					"T's tagged token": held.result.pending.direct,
+					"the native counterpart's token": nativeCode.obj,
+				};
+				expect(byOwner, "A must evaluate its code import of shared.js once").toHaveLength(1);
+				expect(byNativeCode, "The native counterpart's code import must evaluate it once").toHaveLength(1);
+				expect(held.added, "T must evaluate its own tagged shared.js once before holding").toHaveLength(1);
+				expect(held.result.pending.direct, "T must hold a code token apart from A's").not.toBe(owner.direct);
+
+				const text = await reachBoth({ type: "text", extra: "kept" });
+				expect(text.native.result.mod?.default, "Native text mode must return the counterpart's exact bytes").toBe(
+					source,
+				);
+				expect(text.native.added, "Native text mode must not execute the counterpart").toEqual([]);
+				expect(
+					text.owned.result.mod?.default,
+					`A's runtime text mode must return shared.js's exact raw source; it ${settlement(text.owned.result)}`,
+				).toBe(source);
+				expect(text.owned.added, "A's runtime text mode must not execute shared.js").toEqual([]);
+				expect(text.ownerReads, "A's runtime text options must be read as native import() reads them").toEqual(
+					text.nativeReads,
+				);
+
+				const code = await reachBoth({});
+				expect(code.native.result.error, "Native import() must accept an empty attributes object").toBeUndefined();
+				expect(
+					code.owned.result.mod?.obj,
+					`Empty attributes must keep A's own code token; it got ${observedObject(code.owned.result.mod?.obj, named)} and ${settlement(code.owned.result)}`,
+				).toBe(owner.direct);
+				expect(code.owned.added, "Empty attributes must not evaluate shared.js into a new record").toEqual([]);
+				expect(code.ownerReads, "A's runtime code options must be read as native import() reads them").toEqual(
+					code.nativeReads,
+				);
+
+				const invalid = await reachBoth({ type: 42, extra: "kept" });
+				expect(
+					settlement(invalid.owned.result),
+					"A's import() with a non-string attribute value must settle as native import() does",
+				).toBe(settlement(invalid.native.result));
+				expect(invalid.owned.added, "A's invalid attribute value must not evaluate shared.js").toEqual([]);
+				expect(invalid.ownerReads, "A's invalid options must be read as native import() reads them").toEqual(
+					invalid.nativeReads,
+				);
+			} finally {
+				held.result.release();
+				await held.result.settled;
+			}
+		});
+
+		// Static and literal dynamic json modes name their mode in the source; the
+		// runtime form's mode is known only when import() reads its options object.
+		// UNEXECUTED source prediction: graph discovery ignores the json type, or
+		// for the runtime form cannot know it, so Babel parses data.js as code.
+		// Each load is expected to reject before its answer assertion. That
+		// rejection is the decoder bug, not a bad fixture:
+		// the unhooked native counterpart first proves the bytes are valid JSON.
+		const jsonForms = {
+			static: ['import data from "./data.js" with { type: "json" };'],
+			// A static import cannot exercise import()'s literal options argument.
+			dynamic: ['const { default: data } = await import("./data.js", { with: { type: "json" } });'],
+			// Discovery cannot read this mode; it must keep code candidates without parsing data.js first.
+			runtime: [
+				'const options = { with: { type: "json" } };',
+				'const { default: data } = await import("./data.js", options);',
+			],
+		};
+		for (const [form, lines] of Object.entries(jsonForms)) {
+			it(`returns JSON from a JS-suffixed file through ${form} json mode while code discovery still tags its sibling (I137.${form})`, async () => {
+				const fixtureId = `I137.${form}`;
+				const data = '{ "answer": 42 }\n';
+				const dataLines = [...lines, "export const answer = data.answer;"];
+				const nativeDir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`json-js-native-${form}`),
+						"data.js": data,
+						"native.ts": dataLines.join("\n"),
+					}),
+				);
+				const dir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`json-js-${form}`),
+						"data.js": data,
+						"b.ts": esmFileUnderTest(fixtureId),
+						"index.ts": [
+							'import { obj } from "./b.ts";',
+							...dataLines,
+							"export const direct = obj;",
+							ENTRY_DEFAULT_EXPORT,
+						].join("\n"),
+					}),
+				);
+				const native = await hostImport(path.join(nativeDir, "native.ts"));
+				expect(native.answer, "Native json mode must parse the JS-suffixed counterpart's bytes").toBe(42);
+
+				const { result: mod, added } = await counting(fixtureId, () => loadRecord(path.join(dir, "index.ts")));
+				expect(mod.answer, `${form} json mode must parse data.js, not compile it as code`).toBe(42);
+				expect(
+					added.map(moduleUrl => codeKey(moduleUrl).family),
+					`Code discovery beside the json import must evaluate b.ts once under the tagged key family: ${JSON.stringify(added)}`,
+				).toEqual(["mtime"]);
+				expect(codeKey(String(added[0])).rank, "The tagged sibling carries a numeric load rank").toMatch(/^\d+$/);
+			});
+		}
 	});
 });
