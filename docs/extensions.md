@@ -1072,6 +1072,12 @@ keep the run blocked. This report belongs to the dialog, so changing the viewed
 agent or rebuilding its transcript does not clear it. Dialog waits are not
 persisted and are not session events on the RPC wire.
 
+`ExtensionUIDialogOptions.waitKind` classifies `select`, `confirm`, `input` and
+`editor` in the TUI. Use `permission` when an ordinary dialog asks to approve an
+operation, or `question` to override a confirmation's default permission status.
+Other ordinary dialogs default to `question`. The classification changes the
+terminal report, not approval policy or the RPC event protocol.
+
 Untimed `ctx.ui.custom` views also hold blocked status while presented. They use
 the label `an extension custom dialog` and default to `question`;
 `ExtensionCustomOptions.waitKind` can declare `permission`. Closing or replacing
@@ -1080,6 +1086,11 @@ the view releases its status hold, but leaves the custom promise pending until
 the hold. A positive `ExtensionCustomOptions.timeout` skips that hold and keeps
 the wait as agent time. This deadline is advisory: the host starts no timer, so the
 factory must still call `done` or abort its signal when its own deadline expires.
+
+The built-in interactive bash console manages its own status through the host's
+internal presenter options: it reports blocked only while its program waits for
+input, not for the lifetime of its custom overlay. This does not change the
+generic hold on extension custom views.
 
 ### Interactive mode (`extension-ui-controller.ts`)
 

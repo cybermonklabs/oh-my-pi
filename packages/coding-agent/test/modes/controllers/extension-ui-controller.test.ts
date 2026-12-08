@@ -1,8 +1,10 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import { type PtyRunResult, PtySession } from "@oh-my-pi/pi-natives";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
+import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -14,10 +16,13 @@ import type {
 	ExtensionUIContext,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
+import { trackUserWaits } from "../../../src/extensibility/extensions/user-wait";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { EventController } from "../../../src/modes/controllers/event-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { presentApproval } from "../../../src/tools/approval";
+import { runInteractiveBashPty } from "../../../src/tools/bash-interactive";
 import type { OverlayHandle } from "../../../src/ui/shell/overlays";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
@@ -870,6 +875,123 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		h.press("escape");
 		expect(await pending).toBeUndefined();
 		expect(writes.at(-1)).toBe(report("state=idle:app=omp"));
+	});
+
+	it.each(["select", "input", "editor"] as const)(
+		"reports an extension's %s permission only while that dialog is presented",
+		async method => {
+			const h = makeHarness();
+			const ui = await h.init();
+			const first = ui.confirm("Review deployment?", "Review", { waitKind: "question" });
+			let permission: Promise<string | undefined>;
+			switch (method) {
+				case "select":
+					permission = ui.select("Deploy production?", ["Approve", "Deny"], { waitKind: "permission" });
+					break;
+				case "input":
+					permission = ui.input("Deploy production?", undefined, { waitKind: "permission" });
+					break;
+				case "editor":
+					permission = ui.editor("Deploy production?", undefined, { waitKind: "permission" });
+					break;
+			}
+			expect(writes).toEqual([blocked("question", "Review deployment? Review")]);
+			setRunStatus({ state: "done" });
+			h.press("enter");
+			expect(await first).toBe(true);
+			expect(writes).toEqual([
+				blocked("question", "Review deployment? Review"),
+				blocked("permission", "Deploy production?"),
+			]);
+			h.press("escape");
+			expect(await permission).toBeUndefined();
+			expect(writes.at(-1)).toBe(report("state=done:app=omp"));
+		},
+	);
+
+	it("keeps an approval answered through an ordinary selector classified as permission until cancellation", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		const answer = presentApproval(
+			{ select: ui.select },
+			{ full: "Deploy production?", compact: "Deploy?" },
+			abort.signal,
+		);
+		try {
+			expect(writes).toEqual([blocked("permission", "Deploy production?")]);
+			setRunStatus({ state: "done" });
+			abort.abort();
+			expect(await answer).toBe("deny");
+			expect(writes).toEqual([blocked("permission", "Deploy production?"), report("state=done:app=omp")]);
+		} finally {
+			abort.abort();
+			await answer;
+		}
+	});
+
+	it("reports a tool console working between input waits and releases its own hold on exit", async () => {
+		if (!isSettingsInitialized()) await Settings.init({ inMemory: true });
+		const h = makeHarness();
+		// Tools receive this same UI through the session's user-wait accounting proxy.
+		const ui = trackUserWaits(await h.init(), dialog => dialog());
+		const started = Promise.withResolvers<void>();
+		const exited = Promise.withResolvers<PtyRunResult>();
+		const result = { exitCode: 0, cancelled: false, timedOut: false };
+		let waiting = false;
+		spyOn(PtySession.prototype, "startArgv").mockImplementation(() => {
+			started.resolve();
+			return exited.promise;
+		});
+		spyOn(PtySession.prototype, "awaitsInput").mockImplementation(() => waiting);
+		spyOn(PtySession.prototype, "write").mockImplementation(() => {
+			waiting = false;
+		});
+		spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
+		vi.useFakeTimers();
+		const running = runInteractiveBashPty(ui, {
+			command: "deploy",
+			application: "deploy",
+			args: [],
+			cwd: h.ctx.sessionManager.getCwd(),
+			env: {},
+		});
+		try {
+			await started.promise;
+			await flushMicrotasks();
+			expect(h.screen()).toContain("Console");
+			vi.advanceTimersByTime(1_000);
+			expect(writes).toEqual([]);
+
+			waiting = true;
+			vi.advanceTimersByTime(500);
+			expect(writes).toEqual([blocked("question", "Console: deploy")]);
+			h.term.type("y");
+			vi.advanceTimersByTime(250);
+			expect(writes.at(-1)).toBe(report("state=working:app=omp"));
+			expect(h.ctx.shell.overlays.open()).toBe(true);
+
+			waiting = true;
+			vi.advanceTimersByTime(500);
+			expect(writes.at(-1)).toBe(blocked("question", "Console: deploy"));
+			setRunStatus({ state: "done" });
+			exited.resolve(result);
+			expect((await running).exitCode).toBe(0);
+			expect(h.ctx.shell.overlays.open()).toBe(false);
+			const expected = [
+				blocked("question", "Console: deploy"),
+				report("state=working:app=omp"),
+				blocked("question", "Console: deploy"),
+				report("state=done:app=omp"),
+			];
+			expect(writes).toEqual(expected);
+			vi.advanceTimersByTime(1_000);
+			expect(writes).toEqual(expected);
+		} finally {
+			exited.resolve(result);
+			vi.useRealTimers();
+			await running;
+		}
 	});
 
 	it.each([

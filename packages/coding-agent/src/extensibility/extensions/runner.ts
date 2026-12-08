@@ -90,6 +90,8 @@ import type {
 	ExtensionCommandContextActions,
 	ExtensionContext,
 	ExtensionContextActions,
+	ExtensionCustomFactory,
+	ExtensionCustomOptions,
 	ExtensionError,
 	ExtensionEvent,
 	ExtensionFlag,
@@ -627,8 +629,15 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 	open: () => Promise.reject(new Error("ctx.annotations is not available in this host.")),
 });
 
-/** Host UI seam for attributing widgets without changing the extension's `setWidget` API. */
+/** Internal presentation options; extensions use `ExtensionCustomOptions`. */
+export interface ExtensionHostCustomOptions extends ExtensionCustomOptions {
+	/** The caller reports its own working/waiting transitions instead of holding blocked while mounted. */
+	managesStatus?: boolean;
+}
+
+/** Host UI seams for presentation and widget ownership without extending the public UI API. */
 export interface ExtensionHostUIContext extends ExtensionUIContext {
+	custom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionHostCustomOptions): Promise<T>;
 	/** Set an editor widget attributed to a resolved extension entry path. */
 	setOwnedWidget?(owner: string, key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
 }

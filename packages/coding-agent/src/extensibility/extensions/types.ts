@@ -245,6 +245,11 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	timeout?: number;
+	/**
+	 * Interactive TUI status for `select`, `confirm`, `input` and `editor`.
+	 * Overrides the method's default: `permission` for `confirm`, `question` for the others.
+	 */
+	waitKind?: BlockedKind;
 	/** Invoked when the UI times out while waiting for a selection/input */
 	onTimeout?: () => void;
 	/** Invoked when the UI-managed timeout countdown starts */

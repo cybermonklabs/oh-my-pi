@@ -281,7 +281,7 @@ export class ExtensionUiController {
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
-			custom: (factory, options) => this.#showCustom(factory, options, true),
+			custom: (factory, options) => this.#showCustom(factory, options, !options?.managesStatus),
 			setEditorText: text => this.ctx.composer.setText(text),
 			pasteToEditor: text => {
 				// Through the composer's paste handling (image paths, large pastes collapsed into a
@@ -590,7 +590,7 @@ export class ExtensionUiController {
 			checkedIndices: dialogOptions?.checkedIndices ? [...dialogOptions.checkedIndices] : undefined,
 			markableCount: dialogOptions?.markableCount,
 			helpText: dialogOptions?.helpText,
-			...(extra?.kind === "permission" ? { approval: true } : {}),
+			...((dialogOptions?.waitKind ?? extra?.kind) === "permission" ? { approval: true } : {}),
 		};
 		return this.#raceCollabDialog(request, dialogOptions?.signal, signal =>
 			this.showHookSelector(title, options, { ...dialogOptions, signal }, extra),
@@ -1496,14 +1496,15 @@ export class ExtensionUiController {
 		return this.ctx.showEditorAreaDialog(view, options);
 	}
 
-	/** Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. */
+	/** Show a selector for hooks; a declared `waitKind` overrides the default question or `extra.kind`. */
 	showHookSelector(
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+		const kind = dialogOptions?.waitKind ?? extra?.kind ?? "question";
+		return this.#presentDialog({ kind, msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
 			// Left/Right report the key, then dismiss the selector.
 			const thenCancel = (key: "onLeft" | "onRight") =>
@@ -1555,7 +1556,8 @@ export class ExtensionUiController {
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+		const kind = dialogOptions?.waitKind ?? "question";
+		return this.#presentDialog({ kind, msg: title }, dialogOptions?.signal, settle => {
 			this.ctx.hookInput = this.#showEditorAreaDialog(
 				() =>
 					HookInput({
@@ -1592,7 +1594,8 @@ export class ExtensionUiController {
 		dialogOptions?: ExtensionUIDialogOptions,
 		editorOptions?: { promptStyle?: boolean },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+		const kind = dialogOptions?.waitKind ?? "question";
+		return this.#presentDialog({ kind, msg: title }, dialogOptions?.signal, settle => {
 			this.ctx.hookEditor = this.#showEditorAreaDialog(
 				() =>
 					HookEditor({
