@@ -626,7 +626,8 @@ interface RelayFixture extends RelayBrowser {
  * `testRefuseRemoves` makes that many `chrome.tabs.remove` calls reject first, and `testRefuseAttach` makes the next
  * `chrome.debugger.attach` reject with that error, as Chrome's refusals do.
  * A row arms a gate (`arm`) to hold the worker's next hello before it reads the tabs (`snapshot`) or once it is built
- * (`hello`), its next debugger attach call (`attach`), or an API answer (`tabsGet`, `tabsCreate`, `attachAnswer`).
+ * (`hello`), its next debugger attach call (`attach`), or an API answer (`tabsGet`, `tabsCreate`, `attachAnswer`);
+ * with `repeat`, it holds every pass until `release`.
  * `held` waits until the step reaches the gate; the create and attach answer gates wait for Chrome's success first.
  * `release` lets it go and returns once the relay has
  * read whatever it sent, which it shows by answering a ping, as it does only on a socket whose hello it has read;
@@ -1060,7 +1061,7 @@ function testSynced(respond) {
 }
 chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 	if (message.op === "arm") {
-		testArm(message.gate);
+		testArm(message.gate, Boolean(message.repeat));
 		respond({});
 	} else if (message.op === "connectAgain") {
 		void connect();
@@ -1156,6 +1157,11 @@ async function activeChromeTabUrl(fixture: RelayFixture): Promise<unknown> {
 	return await fixture.inExtension(
 		"chrome.tabs.query({ active: true, lastFocusedWindow: true }).then(tabs => tabs[0]?.url)",
 	);
+}
+
+/** Sends a test-only op to the fixture's service worker and waits for its answer. */
+function workerOp(fixture: RelayFixture, message: Record<string, unknown>): Promise<unknown> {
+	return fixture.inExtension(`chrome.runtime.sendMessage(${JSON.stringify(message)})`);
 }
 
 const session = {
@@ -1256,8 +1262,129 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 		const human = await fixture.browser.newPage();
 		await human.goto(`${fixture.origin}/human`);
 		await human.bringToFront();
-		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		const bridge = fixture.server.bridge;
+		const originalExtClosed = bridge.extClosed;
+		const originalCdpMessage = bridge.cdpMessage;
+		const extClosedOffline = Promise.withResolvers<void>();
+		const queued: Array<Parameters<RelayBridge["cdpMessage"]>> = [];
+		let gateState: "armed" | "holding" | "done" = "armed";
+		let gatePromise: Promise<void> | null = null;
+		let gateFailed = false;
+		let gateError: unknown = null;
+		const restoreBridge = () => {
+			bridge.cdpMessage = originalCdpMessage;
+			bridge.extClosed = originalExtClosed;
+		};
+		function watchExtClosed(this: RelayBridge, ...args: Parameters<RelayBridge["extClosed"]>): void {
+			originalExtClosed.apply(this, args);
+			if (!bridge.ready) extClosedOffline.resolve();
+		}
+		function gatedCdpMessage(this: RelayBridge, ...args: Parameters<RelayBridge["cdpMessage"]>): void {
+			const [connId, raw] = args;
+			if (connId !== 1 || gateState === "done") {
+				originalCdpMessage.apply(this, args);
+				return;
+			}
+			if (gateState === "holding") {
+				queued.push(args);
+				return;
+			}
+			let isDiscover = false;
+			try {
+				const parsed: unknown = JSON.parse(raw);
+				isDiscover = isRecord(parsed) && parsed.method === "Target.setDiscoverTargets";
+			} catch {}
+			if (!isDiscover) {
+				originalCdpMessage.apply(this, args);
+				return;
+			}
+			gateState = "holding";
+			queued.push(args);
+			gatePromise = (async () => {
+				try {
+					record("cand1-b12.redial.trigger", {
+						connId,
+						ready: bridge.ready,
+						listedTargets: bridge.listTargets().length,
+					});
+					await fixture.inExtension("chrome.storage.local.set({ triggerRedial: 1 })");
+					await Promise.all([extClosedOffline.promise, workerOp(fixture, { op: "held", gate: "hello" })]);
+					record("cand1-b12.offline-discovery.flush", {
+						connId,
+						ready: bridge.ready,
+						listedTargets: bridge.listTargets().length,
+						queuedMessages: queued.length,
+					});
+				} catch (error) {
+					gateFailed = true;
+					gateError = error;
+					record(
+						"cand1-b12.gate.error",
+						error instanceof Error
+							? { name: error.name, message: error.message, stack: error.stack }
+							: { error: String(error) },
+					);
+				} finally {
+					gateState = "done";
+					restoreBridge();
+					for (const callArgs of queued.splice(0)) originalCdpMessage.apply(bridge, callArgs);
+				}
+			})();
+		}
+		try {
+			await workerOp(fixture, { op: "synced" });
+			const beforeRedialTargets = bridge.listTargets();
+			record("cand1-b12.before-redial", {
+				ready: bridge.ready,
+				targetIds: beforeRedialTargets.map(target => target.id),
+				titles: beforeRedialTargets.map(target => target.title),
+				humanListed: beforeRedialTargets.some(target => target.title === "Human sentinel"),
+			});
+			await workerOp(fixture, { op: "arm", gate: "hello", repeat: true });
+			bridge.extClosed = watchExtClosed;
+			bridge.cdpMessage = gatedCdpMessage;
+		} catch (error) {
+			restoreBridge();
+			failure("cand1-b12.setup", error);
+			await fixture.close();
+			throw error;
+		}
+		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() }).catch(
+			async (error: unknown) => {
+				restoreBridge();
+				failure("cand1-b12.acquire", error);
+				await fixture.close();
+				throw error;
+			},
+		);
 		boundary("target.acquired", relay);
+		const relayTargetIds = () =>
+			"browser" in relay ? (relay.browser as unknown as CdpBrowser).targets().map(target => target._targetId) : [];
+		try {
+			await gatePromise;
+			if (gateFailed) throw gateError;
+			if (!gatePromise) throw new Error("cand1-b12 gate did not trigger on connId 1 Target.setDiscoverTargets");
+			record("cand1-b12.before-hello-release", {
+				ready: bridge.ready,
+				relayTargetIds: relayTargetIds(),
+				bridgeTargetIds: bridge.listTargets().map(target => target.id),
+			});
+			await workerOp(fixture, { op: "release", gate: "hello" });
+			const afterHelloTargets = bridge.listTargets();
+			record("cand1-b12.after-hello-release", {
+				ready: bridge.ready,
+				bridgeTargetIds: afterHelloTargets.map(target => target.id),
+				bridgeTitles: afterHelloTargets.map(target => target.title),
+				humanListed: afterHelloTargets.some(target => target.title === "Human sentinel"),
+				relayTargetIds: relayTargetIds(),
+			});
+		} catch (error) {
+			restoreBridge();
+			failure("cand1-b12.release", error);
+			await releaseBrowser(relay, { kill: false }).catch(() => undefined);
+			await fixture.close();
+			throw error;
+		}
 		const names = [
 			`relay-near-human-${process.pid}`,
 			`relay-near-other-${process.pid}`,
@@ -1675,9 +1802,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
-	/** Sends a test-only op to the fixture's service worker and waits for its answer. */
-	const workerOp = (fixture: RelayFixture, message: Record<string, unknown>) =>
-		fixture.inExtension(`chrome.runtime.sendMessage(${JSON.stringify(message)})`);
 	/** Changes a relay setting, which makes the extension drop its socket and dial again. */
 	const redial = (fixture: RelayFixture, token: string) =>
 		fixture.inExtension(`chrome.storage.local.set({ token: ${JSON.stringify(token)} })`);
