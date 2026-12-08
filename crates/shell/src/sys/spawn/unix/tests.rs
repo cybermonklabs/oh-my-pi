@@ -839,13 +839,18 @@ fn abandoning_a_paused_job_still_terminates_it() {
 	until("terminated", || proc::ended(pid));
 }
 
-/// KILLs (and continues) a stray process when a case ends, failed or not.
+/// KILLs (and continues) a stray process, then observes its exit before the
+/// case ends.
 struct KillOnDrop(proc::ProcInfo);
 
 impl Drop for KillOnDrop {
 	fn drop(&mut self) {
 		let _ = proc::signal_pinned(&self.0, Signal::Kill);
 		let _ = proc::signal_pinned(&self.0, Signal::Cont);
+		until("stray process exited", || {
+			proc::info(self.0.pid)
+				.is_none_or(|p| p.start != self.0.start || p.state == ProcState::Zombie)
+		});
 	}
 }
 
@@ -1533,8 +1538,8 @@ fn leftovers_lists_and_kills_processes_that_outlive_their_command() {
 	}
 }
 
-/// A session can outlive its leader's group. Missing its only survivor in
-/// one scan must not make later complete scans forget the session.
+/// A session can outlive its leader's group. Periodic registry sweeps must
+/// retain its survivor through complete and incomplete process scans.
 #[cfg(target_os = "linux")]
 #[test]
 fn leftovers_retain_an_unreadable_session_and_still_kill_readable_members() {
@@ -1545,6 +1550,7 @@ fn leftovers_retain_an_unreadable_session_and_still_kill_readable_members() {
 	            == 0 or die; kill(q(STOP), $$); sleep 600; exit 0; } kill(q(STOP), $$); exit 0'");
 	let mut leader = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let session = leader.pid() as i32;
+	let _leader_cleanup = KillOnDrop(proc::info(session).unwrap());
 	// exec keeps the survivor a direct child of the session leader.
 	let hidden = KillOnDrop(child_of(session));
 	until("survivor stopped in another group and leader stopped", || {
@@ -1557,12 +1563,27 @@ fn leftovers_retain_an_unreadable_session_and_still_kill_readable_members() {
 	drop(leader);
 	assert!(!super::group_alive(session), "the session leader's group is gone");
 
+	let churn = argv(&["/bin/true"]);
+	let sweep = || {
+		// Real spawns cross record()'s threshold, not just leftovers()'s scan.
+		for _ in 0..super::SWEEP {
+			let mut p = s.spawn(spec(&churn, &env, NEW)).unwrap();
+			assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+		}
+	};
+	sweep();
+	let left = s.leftovers().unwrap();
+	assert_eq!(left.len(), 1, "{left:?}");
+	assert_eq!((left[0].pid, left[0].group), (hidden.0.pid as u32, session as u32));
+
 	let a = argv(&["/bin/sleep", "600"]);
 	let mut readable = s.spawn(spec(&a, &env, NEW)).unwrap();
+	let _readable_cleanup = KillOnDrop(proc::info(readable.pid() as i32).unwrap());
 	until("readable member entered its session", || {
 		proc::info(readable.pid() as i32).is_some_and(|p| p.sid == readable.pid() as i32)
 	});
 	let failures = proc::fail_reads(vec![(Some(hidden.0.pid), libc::EACCES)]);
+	sweep();
 	let listed = s.leftovers();
 	let killed = s.kill_leftovers();
 	drop(failures);

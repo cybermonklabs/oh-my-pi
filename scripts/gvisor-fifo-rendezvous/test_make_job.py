@@ -29,11 +29,12 @@ class LoadCleanupTests(unittest.TestCase):
             # package installation, /tmp writes, or FIFO benchmark phases.
             load_functions = generated[generated.index("start_of()"):generated.index("phase()")]
             instrumentation = r'''
-# Give both generated infinite loops a test-owned release, so cleanup
-# never needs an unverified PID signal, even when the regression hangs.
+# Give both generated infinite loops a test-owned release. A failed
+# teardown may remove the directory before a loop observes the release.
+# Neither exit path needs an unverified PID signal.
 :() {
-  if [[ -e "$TEST_DIR/release" ]]; then
-    printf '%s\n' "$BASHPID" > "$TEST_DIR/ended-$BASHPID"
+  if [[ ! -d "$TEST_DIR" || -e "$TEST_DIR/release" ]]; then
+    printf '%s\n' "$BASHPID" 2>/dev/null > "$TEST_DIR/ended-$BASHPID" || return 1
     return 1
   fi
   return 0
@@ -76,8 +77,8 @@ sed() {
                 finally:
                     (directory / "release").touch()
                     process.wait(timeout=5)
-                    # Keep the release file until every observed loop has
-                    # taken it; removing the directory early would restart it.
+                    # Wait for observed loops to acknowledge release before
+                    # normal cleanup; directory removal also stops them.
                     deadline = time.monotonic() + 5
                     for recorded in directory.glob("seen-*"):
                         pid = recorded.name.removeprefix("seen-")

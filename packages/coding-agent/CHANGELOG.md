@@ -23,7 +23,7 @@
 ### Fixed
 
 - Daemons resume inherited services recorded before process start marks were added, and retry stops after an earlier unpinned launch exits.
-- Daemon restarts refuse to replace a process that has not stopped, retaining its pending stop until process pinning recovers.
+- Daemon restarts refuse to replace a process that has not stopped, retaining its pending stop until process pinning recovers; a refused detached-mode change also preserves the current launch and survival policy.
 - Browser cleanup reports termination failures instead of treating a still-running browser as stopped.
 - Bash tool: `env` preserves invalid filename bytes in failure diagnostics and uses C-locale quotes if any named category cannot load; `xargs -I` without a command prints each input line.
 - Bash tool: `timeout` and `nohup` keep C-locale diagnostic quoting when a non-CTYPE category cannot load, even if the command supplies a different `LOCPATH`.

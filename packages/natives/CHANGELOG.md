@@ -9,7 +9,7 @@
 - Fixed embedded-shell `xargs` and `find -exec ... {} +` failing with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, whose gVisor can say `ENAMETOOLONG` instead; or, for `find`, exported shell variables its count leaves out): like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error (`xargs` status 1, with GNU's `can't call exec() due to argument size restrictions`; `find` status 1)
 - Fixed the embedded shell's `cmd > fifo &` with a reader of the FIFO under gVisor (GKE Sandbox) before google/gvisor@d6786915: the shell first tried a non-blocking open for writing, and gVisor counted that failed open (`ENXIO`, no reader yet) as a writer for a moment, so a reader opening the FIFO then returned with no writer and read end of file while the real writer waited for a reader for ever. A FIFO that exists when the open starts now goes to the helper thread at once, before any non-blocking open
 - Shell cancellation still signals pre-pinned roots and readable family members when process-table scans fail, and reports signalable processes whose identity could not be read.
-- Shell leftover cleanup retains sessions after incomplete process scans, so a temporarily unreadable survivor can still be found and killed later.
+- Shell leftover cleanup retains sessions whose survivors moved out of the leader's group, including through periodic registry sweeps and incomplete process scans, so those survivors can still be found and killed later.
 
 ## [19.4.8] - 2026-12-07
 

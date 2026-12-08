@@ -82,7 +82,7 @@ const NSIG: usize = 32;
 /// Waiter and escalation threads only wait and signal.
 const SMALL_STACK: usize = 64 << 10;
 
-/// Registry sweep interval (amortized O(1) per spawn).
+/// Additional scopes between periodic registry sweeps.
 const SWEEP: usize = 64;
 
 /// Waiter threads kept parked between externals (process-wide).
@@ -232,8 +232,9 @@ impl Scope {
 		}
 	}
 
-	/// Whether anything is left in the scope.
-	fn alive(self) -> bool {
+	/// Whether the leader's group or an unreaped process-only scope remains.
+	/// A session may also have survivors in other groups.
+	fn leader_alive(self) -> bool {
 		match self {
 			Self::Group(id) | Self::Session(id) => group_alive(id),
 			// Registered only while unreaped; zombies are filtered by the
@@ -429,7 +430,19 @@ impl State {
 			gs.list.push(s);
 		}
 		if gs.list.len() >= gs.next_sweep {
-			gs.list.retain(|s| s.alive());
+			let mut scan = None;
+			gs.list.retain(|s| {
+				if s.leader_alive() {
+					return true;
+				}
+				if !matches!(s, Scope::Session(_)) {
+					return false;
+				}
+				// Only a complete table can prove a session empty once its
+				// leader's group is gone. Share one scan across this sweep.
+				let (table, complete) = scan.get_or_insert_with(proc::scan);
+				complete.is_err() || table.iter().any(|p| s.contains(p))
+			});
 			gs.next_sweep = gs.list.len() + SWEEP;
 		}
 	}
@@ -2156,7 +2169,7 @@ fn leftover_procs(shared: &Shared) -> (Vec<(Scope, ProcInfo)>, io::Result<()>) {
 	if complete.is_ok() {
 		groups
 			.list
-			.retain(|s| table.iter().any(|p| s.contains(p)) || s.alive());
+			.retain(|s| table.iter().any(|p| s.contains(p)) || s.leader_alive());
 		groups.next_sweep = groups.list.len() + SWEEP;
 	}
 	let left = table

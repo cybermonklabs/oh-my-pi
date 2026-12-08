@@ -505,3 +505,33 @@ it("refuses to restart a live unpinnable generation and completes its pending st
 		expect(signalReaches(pid)).toBe(false);
 	});
 }, 20_000);
+
+it("refuses detached mode without changing a live unpinnable launch and still completes its pending stop", async () => {
+	await withMarklessUnit(false, async (table, _store, pid, _mark, dbPath, failing) => {
+		failing.now = true;
+		const before = await table.describe({ op: "describe", unit: REF });
+		await expect(table.mode({ op: "mode", unit: REF, mode: "detached" })).rejects.toThrow(
+			`Service ${KEY} did not stop`,
+		);
+		const after = await table.describe({ op: "describe", unit: REF });
+		expect(after.proc).toEqual(before.proc);
+		expect(after.unit.policy).toEqual(before.unit.policy);
+		expect(after.unit).toMatchObject({ state: "stopping", generation: before.unit.generation, pids: [pid] });
+		expect(readStoredUnits(dbPath).find(unit => unit.key === KEY)).toMatchObject({
+			proc: before.proc,
+			policy: before.unit.policy,
+			pid,
+			snapshot: { state: "stopping", generation: before.unit.generation, pids: [pid] },
+		});
+		expect(persistedMark(dbPath)).toBeNull();
+		expect(signalReaches(pid)).toBe(true);
+
+		failing.now = false;
+		const stopped = await waitForExit(table);
+		expect(stopped.generation).toBe(before.unit.generation);
+		expect(stopped.policy).toEqual(before.unit.policy);
+		expect(stopped.exitReason).toBe("restarting");
+		expect(stopped.pids).toEqual([]);
+		expect(signalReaches(pid)).toBe(false);
+	});
+}, 20_000);

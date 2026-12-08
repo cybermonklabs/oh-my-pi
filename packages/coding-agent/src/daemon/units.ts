@@ -821,9 +821,7 @@ export class UnitTable {
 			} else if (!proc) {
 				throw new Error(`Unit ${entry.snapshot.key} has no launch command to relaunch detached`);
 			} else {
-				entry.proc = { ...proc, pty: false };
-				entry.snapshot.policy = { ...policy, hold: "detached", survive: "detached" };
-				await this.#restartEntry(entry);
+				await this.#restartEntry(entry, true);
 			}
 		} else {
 			if (policy.hold === "detached" && operation.mode === "session") {
@@ -2624,7 +2622,7 @@ export class UnitTable {
 		}
 	}
 
-	async #restartEntry(entry: UnitEntry): Promise<void> {
+	async #restartEntry(entry: UnitEntry, detached = false): Promise<void> {
 		const moduleRuntime = entry.moduleRuntime;
 		if (moduleRuntime) throw new Error(`Module unit ${entry.snapshot.key} restarts by being opened again`);
 		const runtime = entry.procRuntime;
@@ -2632,6 +2630,11 @@ export class UnitTable {
 		if (!entry.proc) throw new Error(`Service ${entry.snapshot.key} was adopted and has no command to restart`);
 		await this.#stopEntry(entry, 2_000, "restarting");
 		if (!isTerminal(entry.snapshot.state)) throw new Error(`Service ${entry.snapshot.key} did not stop`);
+		if (detached) {
+			// The old launch keeps its I/O and survival policy until it has stopped.
+			entry.proc = { ...entry.proc, pty: false };
+			entry.snapshot.policy = { ...entry.snapshot.policy, hold: "detached", survive: "detached" };
+		}
 		await runtime.log?.close();
 		runtime.log =
 			entry.snapshot.policy.survive === "detached"
