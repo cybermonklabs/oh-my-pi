@@ -302,8 +302,6 @@ interface ResolvedGcOptions {
 	runCompress: boolean;
 	/** Set by `--restore`; it runs alone, since no sweep may race a restore. */
 	restoreTarget?: string;
-	/** Phase flags the caller passed, so `--restore` can refuse to drop them. */
-	explicitPhases: string[];
 	runStrip: boolean;
 	coldArchiveAfterDays: number;
 	retainNewestGlobal: number;
@@ -339,13 +337,19 @@ async function resolveOptions({
 	walBusyTimeoutMs = WAL_CHECKPOINT_BUSY_TIMEOUT_MS,
 }: GcCommandArgs): Promise<ResolvedGcOptions> {
 	const agentDir = path.resolve(flags.agentDir ?? getAgentDir());
-	const selected =
-		flags.blobs === true ||
-		flags.archive === true ||
-		flags.wal === true ||
-		flags.stale === true ||
-		flags.compress === true ||
-		flags.strip === true;
+	const restoreTarget = flags.restore?.trim();
+	if (restoreTarget !== undefined && restoreTarget.length === 0) {
+		throw new Error("--restore requires a non-empty session id or archive path");
+	}
+	const explicitPhases = (["blobs", "archive", "wal", "stale", "compress", "strip"] as const).filter(
+		phase => flags[phase] === true,
+	);
+	if (restoreTarget !== undefined && explicitPhases.length > 0) {
+		// Refuse before loading settings or running maintenance, rather than
+		// reporting success for phase flags the restore would silently skip.
+		throw new Error(`--restore runs alone; drop ${explicitPhases.map(flag => `--${flag}`).join(" ")}`);
+	}
+	const selected = explicitPhases.length > 0;
 	const archiveSelected = selected && flags.archive === true;
 	const staleSelected = selected && flags.stale === true;
 	const compressSelected = selected && flags.compress === true;
@@ -370,10 +374,7 @@ async function resolveOptions({
 		apply: flags.apply === true,
 		json: flags.json === true,
 		agentDir,
-		restoreTarget: flags.restore?.trim() || undefined,
-		explicitPhases: (["blobs", "archive", "wal", "stale", "compress"] as const).filter(
-			phase => flags[phase] === true,
-		),
+		restoreTarget,
 		runBlobs: selected ? flags.blobs === true : read(cfgGcBlobs),
 		runArchive: selected ? flags.archive === true : read(cfgGcArchive),
 		runWal: selected ? flags.wal === true : read(cfgGcWal),
@@ -2151,11 +2152,6 @@ async function writeWarningBeforeDeleting(text: string): Promise<void> {
 export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 	const options = await resolveOptions(args);
 	const archiveRoot = getArchivedSessionsDir(options.agentDir);
-	if (options.restoreTarget !== undefined && options.explicitPhases.length > 0) {
-		// Saying nothing about phases it dropped is how a command reports success
-		// for work it never did.
-		throw new Error(`--restore runs alone; drop ${options.explicitPhases.map(flag => `--${flag}`).join(" ")}`);
-	}
 	// Built outside the lock so a phase that throws after an earlier one
 	// deleted something still has somewhere to say what was done.
 	const next: GcResult = { agentDir: options.agentDir, apply: options.apply, lockPath: "" };

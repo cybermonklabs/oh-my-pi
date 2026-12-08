@@ -2946,6 +2946,11 @@ export class SessionManager {
 		let resolvedSessionFile = requestedFile;
 		if (isArchivedSessionPath(requestedFile)) {
 			resolvedSessionFile = (await restoreArchivedSession(requestedFile)).sessionPath;
+			// `open` may have read the gzip before waiting for the maintenance
+			// lock. Another resume can restore and append while it waits.
+			loadedSession = await loadSessionFile(resolvedSessionFile, this.#storage, {
+				throwIfMissing: options?.throwIfMissing,
+			});
 			// `SessionManager.open` derived the session dir from the archive path.
 			// Follow the transcript home, or /new and /branch would write there.
 			if (this.#sessionDir === path.dirname(requestedFile)) {

@@ -7,12 +7,13 @@
  * phase, which moves the transcript and its artifact tree in two steps.
  *
  * The lock is an exclusively created file holding the owner's pid and start
- * time. A lock whose pid is gone, or whose start time is older than the write
- * grace, is broken under a sidecar `.break` lock so two cleaners cannot break
- * it at once.
+ * time. A lock whose pid is gone, or a pidless lock older than the write grace,
+ * is broken under a sidecar `.break` lock so two cleaners cannot break it at
+ * once.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isPidAlive } from "@oh-my-pi/pi-utils";
 
 const GC_LOCK_BREAKER_SUFFIX = ".break";
 const GC_LOCK_STALE_MS = 5 * 60_000;
@@ -44,17 +45,6 @@ export async function statIfPresent(target: string) {
 function gcLockPid(lockText: string): number | undefined {
 	const pid = Number.parseInt(lockText.split(/\r?\n/, 1)[0] ?? "", 10);
 	return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
-}
-
-function processExists(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		const code = codeOf(error);
-		if (code === "ESRCH" || code === "EINVAL") return false;
-		return true;
-	}
 }
 
 function gcLockStatSnapshot(stat: {
@@ -113,11 +103,11 @@ async function gcLockSnapshotStillCurrent(lockPath: string, snapshot: GcLockSnap
  * age: a long run is still a run, and a clock step or a suspended laptop
  * would otherwise let a second process into the middle of a session move.
  * A lock whose pid was reused by an unrelated process therefore blocks until
- * someone removes the file, which is what the waiter's message says to do.
+ * the file is removed.
  */
 function shouldBreakGcLock(snapshot: GcLockSnapshot): boolean {
 	const pid = gcLockPid(snapshot.text);
-	if (pid) return !processExists(pid);
+	if (pid) return !isPidAlive(pid);
 	const createdAtMs = Date.parse(snapshot.text.split(/\r?\n/, 2)[1] ?? "");
 	const ageFromMs = Number.isFinite(createdAtMs) ? createdAtMs : snapshot.mtimeMs;
 	return Date.now() - ageFromMs > GC_LOCK_STALE_MS;

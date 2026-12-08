@@ -198,7 +198,11 @@ export async function inflateArchivedTranscript(source: string, destination: str
  * entry of a different kind (a directory where the archive holds a file) is
  * not something a restore may resolve, so it is reported instead.
  */
-async function copyEntryDereferenced(source: string, destination: string): Promise<void> {
+async function copyEntryDereferenced(
+	source: string,
+	destination: string,
+	prepareParent?: () => Promise<void>,
+): Promise<void> {
 	const stat = await fs.stat(source).catch(error => {
 		// A link whose target is gone: nothing to carry, nothing to lose.
 		if (isEnoent(error)) return undefined;
@@ -210,12 +214,32 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 		if (existing && !existing.isDirectory()) {
 			throw new Error(`${destination} is not a directory, so ${source} cannot be restored into it`);
 		}
-		await fs.mkdir(destination, { recursive: true });
-		// `mkdir` applies the umask, so a tree deliberately tightened below it
-		// would otherwise come back readable to more than it was.
-		await fs.chmod(destination, stat.mode & 0o7777);
-		for (const entry of await fs.readdir(source)) {
-			await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry));
+		const mode = (existing ?? stat).mode & 0o7777;
+		if (!existing) {
+			await prepareParent?.();
+			await fs.mkdir(destination, { mode: 0o700 });
+		}
+		let restoreMode = !existing;
+		let prepareChild: (() => Promise<void>) | undefined;
+		if (existing && (mode & 0o200) === 0) {
+			prepareChild = async () => {
+				if (restoreMode) return;
+				// An interrupted restore may have tightened this directory.
+				// Add owner write only when a child actually needs creating.
+				await fs.chmod(destination, mode | 0o200);
+				restoreMode = true;
+			};
+		}
+		try {
+			// Populate new directories privately before applying a restrictive
+			// archived mode. `chmod` also restores owner access masked by umask.
+			if (!existing) await fs.chmod(destination, 0o700);
+			for (const entry of await fs.readdir(source)) {
+				await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), prepareChild);
+			}
+		} finally {
+			// Existing live directories keep their own mode, not the archive's.
+			if (restoreMode) await fs.chmod(destination, mode);
 		}
 		return;
 	}
@@ -224,6 +248,7 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 		throw new Error(`${destination} is a directory, so the archived file ${source} cannot be restored over it`);
 	}
 	if (existing) return;
+	await prepareParent?.();
 	// Named so `omp gc` reclaims it: a killed copy leaves it behind, and the
 	// staging sweep already clears a writer's abandoned temps.
 	const tempPath = sessionStagingPath(destination);
@@ -236,10 +261,22 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 	}
 }
 
+/** Only after every artifact is live, allow removal of read-only archive directories. */
+async function makeArchivedDirectoriesRemovable(source: string): Promise<void> {
+	const stat = await fs.lstat(source);
+	// Do not chmod a symlink's target outside the archive.
+	if (!stat.isDirectory()) return;
+	if ((stat.mode & 0o300) !== 0o300) await fs.chmod(source, (stat.mode & 0o7777) | 0o300);
+	for (const entry of await fs.readdir(source, { withFileTypes: true })) {
+		if (entry.isDirectory()) await makeArchivedDirectoriesRemovable(path.join(source, entry.name));
+	}
+}
+
 /** Bring an archived artifact tree home, then drop the archive's copy. */
 async function copyTreeDereferenced(source: string, destination: string): Promise<void> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	await copyEntryDereferenced(source, destination);
+	await makeArchivedDirectoriesRemovable(source);
 	await fs.rm(source, { recursive: true, force: true });
 }
 

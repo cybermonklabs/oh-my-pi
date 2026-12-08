@@ -1,11 +1,14 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
-import { restoreArchivedSession } from "@oh-my-pi/pi-coding-agent/session/session-archive";
+import {
+	restoreArchivedSession,
+	restoreArchivedSessionLocked,
+} from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -171,13 +174,17 @@ test("gc --restore dry run reports the refusal instead of promising a restore", 
 	expect(result.restore?.errors.join("\n")).toContain("already exists");
 });
 
-test("gc --restore refuses to run beside a phase it would silently skip", async () => {
+test.each(["archive", "strip"] as const)("gc --restore refuses to silently skip --%s", async phase => {
 	await archiveEverything();
+	const archived = await fs.readFile(archiveFile);
+	const entriesBefore = (await fs.readdir(root)).sort();
 
 	await expect(
-		runGcCommand({ flags: { agentDir: root, restore: SESSION_ID, archive: true, apply: true, json: true } }),
+		runGcCommand({ flags: { agentDir: root, restore: SESSION_ID, [phase]: true, apply: true, json: true } }),
 	).rejects.toThrow("--restore runs alone");
-	expect(await Bun.file(archiveFile).exists()).toBe(true);
+	expect(await fs.readFile(archiveFile)).toEqual(archived);
+	expect(await Bun.file(sessionFile).exists()).toBe(false);
+	expect((await fs.readdir(root)).sort()).toEqual(entriesBefore);
 });
 
 test("gc --restore leaves a .jsonl.gz outside the archive where its owner put it", async () => {
@@ -340,6 +347,71 @@ test("opening an archived session a second time finds the one already restored",
 	expect(await Bun.file(sessionFile).exists()).toBe(true);
 });
 
+test("an archive resume queued behind maintenance loads turns appended before the lock is released", async () => {
+	await archiveEverything();
+	const queued = Promise.withResolvers<void>();
+	const realOpen = fs.open.bind(fs);
+	const lockPath = path.join(root, "gc.lock");
+	const openSpy = spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+		try {
+			return await realOpen(file, flags, mode);
+		} catch (error) {
+			if (String(file) === lockPath && flags === "wx") queued.resolve();
+			throw error;
+		}
+	});
+	// Whatever the resume opened is closed below, however the test ends.
+	const resume: { opening?: Promise<SessionManager> } = {};
+	try {
+		const queuedResume = await withGcLock(root, async () => {
+			const opening = SessionManager.open(archiveFile, undefined, undefined, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			resume.opening = opening;
+			// Signal on the real failed lock acquisition, after open's archive
+			// reads. No clock delay decides which snapshot the reader sees. A
+			// resume that settles first never queued, so fail instead of
+			// holding the lock for a signal that cannot come.
+			const early = await Promise.race([
+				queued.promise.then(() => undefined),
+				opening.then(
+					() => new Error("resume finished without queueing for gc.lock"),
+					(error: unknown) => new Error("resume failed before queueing for gc.lock", { cause: error }),
+				),
+			]);
+			if (early) throw early;
+			await restoreArchivedSessionLocked(archiveFile, root);
+			await fs.appendFile(
+				sessionFile,
+				`${JSON.stringify({
+					type: "message",
+					id: "m3",
+					parentId: "m2",
+					message: { role: "user", content: "appended while the resume waited" },
+				})}\n`,
+			);
+			// Wrapped: returning the promise itself would make the lock wait
+			// for a resume that is waiting for the lock.
+			return { opening };
+		});
+		const manager = await queuedResume.opening;
+		expect(manager.getEntries().some(entry => entry.id === "m3")).toBe(true);
+		await manager.rewriteEntries();
+		expect(manager.getSessionFile()).toBe(sessionFile);
+		expect(manager.getSessionId()).toBe(SESSION_ID);
+		expect(await Bun.file(sessionFile).text()).toContain("appended while the resume waited");
+	} finally {
+		try {
+			// The lock is released here, so a pending resume can settle.
+			const manager = await resume.opening?.catch(() => undefined);
+			await manager?.close();
+		} finally {
+			openSpy.mockRestore();
+		}
+	}
+});
+
 test("a restore whose artifact tree did not come back can be finished by a retry", async () => {
 	const artifacts = sessionFile.slice(0, -".jsonl".length);
 	await fs.mkdir(artifacts, { recursive: true });
@@ -397,6 +469,65 @@ test("a restore never overwrites a live artifact file with the archived copy", a
 
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toBe("NEWER-LIVE\n");
 });
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a restore populates read-only archived directories before restoring their restrictive modes",
+	async () => {
+		await archiveEverything();
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		const nested = path.join(artifacts, "nested");
+		const archivedNested = path.join(archivedArtifacts, "nested");
+		await Bun.write(path.join(archivedNested, "sub.jsonl"), "READ-ONLY-ARCHIVED-CONTENT\n");
+		await fs.chmod(archivedNested, 0o500);
+		await fs.chmod(archivedArtifacts, 0o555);
+		try {
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			expect(await Bun.file(path.join(nested, "sub.jsonl")).text()).toBe("READ-ONLY-ARCHIVED-CONTENT\n");
+			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o555);
+			expect((await fs.stat(nested)).mode & 0o7777).toBe(0o500);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+			expect(await fs.stat(archivedArtifacts).catch(() => undefined)).toBeUndefined();
+		} finally {
+			for (const dir of [artifacts, nested, archivedArtifacts, archivedNested]) {
+				await fs.chmod(dir, 0o700).catch(() => undefined);
+			}
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a restore completes a read-only live artifact directory without replacing its mode or newer files",
+	async () => {
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(artifacts, "sub.jsonl"), "ARCHIVED\n");
+		await Bun.write(path.join(artifacts, "missing.txt"), "MISSING-ARTIFACT\n");
+		await archiveEverything();
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		await fs.chmod(archivedArtifacts, 0o777);
+		await Bun.write(path.join(artifacts, "sub.jsonl"), "NEWER-LIVE\n");
+		await fs.chmod(artifacts, 0o500);
+		const before = await fs.stat(artifacts);
+		try {
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toBe("NEWER-LIVE\n");
+			expect(await Bun.file(path.join(artifacts, "missing.txt")).text()).toBe("MISSING-ARTIFACT\n");
+			const after = await fs.stat(artifacts);
+			expect(after.mode & 0o7777).toBe(0o500);
+			expect(after.uid).toBe(before.uid);
+			expect(after.gid).toBe(before.gid);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			await fs.chmod(artifacts, 0o700);
+		}
+	},
+);
 
 test("a restore interrupted mid-copy leaves no partial file for the retry to mistake for a finished one", async () => {
 	const artifacts = sessionFile.slice(0, -".jsonl".length);

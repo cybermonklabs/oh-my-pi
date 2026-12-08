@@ -1256,6 +1256,23 @@ describe("runGcCommand blob sweep", () => {
 		expect(await exists(session)).toBe(true);
 	});
 
+	test("a whitespace-only --restore refuses configured destructive maintenance", async () => {
+		const orphan = await writeBlob("keep this orphan");
+		const session = await writeSession("keep-this-session", "complete", { ageDays: 90 });
+		const transcript = await Bun.file(session).text();
+		await writeConfig(root, { ...ARCHIVE_CONFIG, blobs: true });
+
+		await expect(gc({ restore: " \t ", apply: true })).rejects.toThrow("--restore requires a non-empty");
+
+		expect(await Bun.file(orphan.file).text()).toBe("keep this orphan");
+		expect(await Bun.file(session).text()).toBe(transcript);
+		expect(await exists(path.join(archiveDir(), "keep-this-session.jsonl.gz"))).toBe(false);
+		expect(await exists(path.join(root, "agent.db"))).toBe(false);
+		expect(await exists(gcLock())).toBe(false);
+		expect(writes).toEqual([]);
+		expect(stderrWrites).toEqual([]);
+	});
+
 	test("explicit selectors override disabled gc config", async () => {
 		const { file } = await writeBlob("orphan");
 		await writeConfig(root, DISABLED_CONFIG);
