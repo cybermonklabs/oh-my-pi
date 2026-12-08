@@ -82,7 +82,9 @@ const ZLE_SYNC_FIFO: &str = ".zle-sync.fifo";
 /// number, `BEL`.
 const ZLE_SYNC_TAG: &str = "]9999;zle-sync ";
 
-/// The obash binary under test.
+/// The obash binary under test, as an absolute path. Cargo gives one; Bazel
+/// gives one relative to the test's runfiles directory, which a shell started
+/// in another directory ([`Spawn::cwd`]) would not find.
 #[must_use]
 pub fn obash() -> &'static str {
 	executable::obash_path()
