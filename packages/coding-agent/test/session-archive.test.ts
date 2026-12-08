@@ -13,7 +13,7 @@ import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
-import { getAgentDir, getSessionsDir, logger, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getSessionsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4b";
 const PROMPT = "reply with exactly BRIDGE-PROOF-ONE";
@@ -64,25 +64,41 @@ async function archiveEverything(): Promise<GcResult> {
 	});
 }
 
-/** Kill this owned consumer only after it reaches the real artifact-copy boundary. */
-async function killRestoreAtCopy(source: string): Promise<string> {
-	const blocked = Promise.withResolvers<{ pid: number; destination: string }>();
+/** Kill this owned consumer at a real filesystem boundary, or after a native exclusive publish completes. */
+async function killRestoreAtBoundary(trigger: string, boundary?: "copy" | "recovery-open"): Promise<string>;
+async function killRestoreAtBoundary(
+	trigger: string,
+	boundary: "directory-mkdir" | "directory-before-mkdir",
+	forceUnsupported: boolean,
+): Promise<string | undefined>;
+async function killRestoreAtBoundary(
+	trigger: string,
+	boundary: "copy" | "recovery-open" | "directory-mkdir" | "directory-before-mkdir" = "copy",
+	forceUnsupported = false,
+): Promise<string | undefined> {
+	const blocked = Promise.withResolvers<{ pid: number; destination: string } | { pid: number; completed: true }>();
 	const child = Bun.spawn(
-		[process.execPath, path.join(import.meta.dir, "fixtures", "archive-restore-crash.ts"), archiveFile, root, source],
+		[
+			process.execPath,
+			path.join(import.meta.dir, "fixtures", "archive-restore-crash.ts"),
+			archiveFile,
+			root,
+			trigger,
+			boundary,
+			forceUnsupported ? "unsupported" : "native",
+		],
 		{
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "pipe",
 			ipc(message: unknown) {
-				if (
-					message &&
-					typeof message === "object" &&
-					"pid" in message &&
-					typeof message.pid === "number" &&
-					"destination" in message &&
-					typeof message.destination === "string"
-				) {
+				if (!message || typeof message !== "object" || !("pid" in message) || typeof message.pid !== "number") {
+					return;
+				}
+				if ("destination" in message && typeof message.destination === "string") {
 					blocked.resolve({ pid: message.pid, destination: message.destination });
+				} else if ("completed" in message && message.completed === true) {
+					blocked.resolve({ pid: message.pid, completed: true });
 				}
 			},
 		},
@@ -92,7 +108,7 @@ async function killRestoreAtCopy(source: string): Promise<string> {
 		const reached = await Promise.race([
 			blocked.promise,
 			child.exited.then(async code => {
-				throw new Error(`Restore consumer exited before its copy barrier (${code}): ${await stderr}`);
+				throw new Error(`Restore consumer exited before its filesystem barrier (${code}): ${await stderr}`);
 			}),
 		]);
 		expect(reached.pid).toBe(child.pid);
@@ -100,6 +116,11 @@ async function killRestoreAtCopy(source: string): Promise<string> {
 		await child.exited;
 		expect(child.signalCode).toBe("SIGKILL");
 		expect(await stderr).toBe("");
+		if ("completed" in reached) {
+			expect(boundary === "directory-mkdir" || boundary === "directory-before-mkdir").toBe(true);
+			expect(forceUnsupported).toBe(false);
+			return undefined;
+		}
 		return reached.destination;
 	} finally {
 		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -569,9 +590,12 @@ test.each([
 	},
 );
 
-test.each([false, true])(
-	"unsupported directory publication restores complete stages and warns once (arriving directory: %s)",
-	async arriving => {
+test.each([
+	["absent", false],
+	["arriving", true],
+] as const)(
+	"unsupported directory publication merges without replacing entries (arriving directory: %s)",
+	async (_label, arriving) => {
 		const artifacts = sessionFile.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "one", "file.txt"), "ARCHIVED-ONE\n");
 		await Bun.write(path.join(artifacts, "two", "file.txt"), "ARCHIVED-TWO\n");
@@ -584,20 +608,25 @@ test.each([false, true])(
 		await fs.mkdir(artifacts);
 		const stages: string[] = [];
 		let occupant: { dev: number; ino: number; uid: number; gid: number } | undefined;
-		// Exercise the compatibility branch on every test host.
-		// The separate unsupported-filesystem fixture proves the real addon result on 9p.
-		const publishSpy = spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {
+		// Exercise the unsupported branch on every host; the other collision rows use the real addon.
+		const publishSpy = spyOn(fsPublication, "renameNoReplace").mockImplementation(async source => {
 			stages.push(source);
-			if (arriving && destination === one) {
-				await fs.mkdir(one);
+			return { outcome: "unsupported" };
+		});
+		const mkdir = fs.mkdir.bind(fs);
+		const mkdirSpy = spyOn(fs, "mkdir").mockImplementation(async (directory, options): Promise<undefined> => {
+			if (arriving && String(directory) === one) {
+				// Arrive after the durable creation intent, immediately before
+				// the real mkdir returns EEXIST. No replacing rename may follow.
+				await mkdir(one);
 				await fs.chmod(one, 0o750);
 				await Bun.write(path.join(one, "file.txt"), "NEWER-LIVE\n");
 				const { dev, ino, uid, gid } = await fs.stat(one);
 				occupant = { dev, ino, uid, gid };
 			}
-			return { outcome: "unsupported", filesystem: "testfs" };
+			await mkdir(directory, options);
+			return undefined;
 		});
-		const warnings = spyOn(logger, "warn").mockImplementation(() => {});
 		try {
 			const restored = await restoreArchivedSession(archiveFile, root);
 
@@ -613,24 +642,110 @@ test.each([false, true])(
 				const { dev, ino, uid, gid } = await fs.stat(one);
 				expect({ dev, ino, uid, gid }).toEqual(occupant!);
 			}
-			const messages = warnings.mock.calls.filter(([message]) => message.includes("check-then-rename"));
-			expect(messages).toHaveLength(1);
-			expect(messages[0][0]).toContain("an empty directory arriving concurrently can be replaced");
-			const warnedFields: Array<Record<string, unknown> | undefined> = [
-				{ path: one, filesystem: "testfs" },
-				{ path: two, filesystem: "testfs" },
-			];
-			expect(warnedFields).toContainEqual(messages[0][1]);
 			for (const stage of stages) expect(await fs.lstat(stage).catch(() => undefined)).toBeUndefined();
 			const bucket = await fs.readdir(path.dirname(sessionFile));
 			expect(bucket.filter(name => name.startsWith(`${path.basename(sessionFile)}.restore-`))).toEqual([]);
 			expect(await Bun.file(archiveFile).exists()).toBe(false);
 		} finally {
 			publishSpy.mockRestore();
-			warnings.mockRestore();
+			mkdirSpy.mockRestore();
 			for (const dir of [one, two, path.join(archivedArtifacts, "one"), path.join(archivedArtifacts, "two")]) {
 				await fs.chmod(dir, 0o700).catch(() => undefined);
 			}
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
+	["native publication", false],
+	["forced unsupported publication", true],
+] as const)(
+	"a new directory recovers its archived mode after mkdir or completes by exclusive rename (%s)",
+	async (_label, forceUnsupported) => {
+		await archiveEverything();
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		await Bun.write(path.join(archivedArtifacts, "missing.txt"), "COMPLETE-ARCHIVED-ARTIFACT\n");
+		await fs.mkdir(path.join(archivedArtifacts, "shared"), { mode: 0o755 });
+		await fs.chmod(path.join(archivedArtifacts, "shared"), 0o755);
+		await fs.chmod(archivedArtifacts, 0o500);
+		const archived = await fs.readFile(archiveFile);
+		try {
+			const interrupted = await killRestoreAtBoundary(artifacts, "directory-mkdir", forceUnsupported);
+			const created = interrupted === undefined ? undefined : await fs.stat(artifacts);
+			if (created) {
+				expect(interrupted).toBe(artifacts);
+				expect(created.mode & 0o7777).toBe(0o700);
+				expect(await fs.readdir(artifacts)).toEqual([]);
+				expect(await fs.readFile(archiveFile)).toEqual(archived);
+				const records = (await fs.readdir(path.dirname(sessionFile))).filter(name =>
+					name.startsWith(`${path.basename(sessionFile)}.restore-create-`),
+				);
+				expect(records).toHaveLength(1);
+			} else {
+				// Only a real successful exclusive rename may finish instead of
+				// reaching mkdir. Forced unsupported publication must be killed.
+				expect(forceUnsupported).toBe(false);
+				expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o500);
+				expect(await Bun.file(archiveFile).exists()).toBe(false);
+			}
+
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			expect(await Bun.file(path.join(artifacts, "missing.txt")).text()).toBe("COMPLETE-ARCHIVED-ARTIFACT\n");
+			const after = await fs.stat(artifacts);
+			expect(after.mode & 0o7777).toBe(0o500);
+			if (created) expect({ dev: after.dev, ino: after.ino }).toEqual({ dev: created.dev, ino: created.ino });
+			expect((await fs.stat(path.join(artifacts, "shared"))).mode & 0o7777).toBe(0o755);
+			const bucket = await fs.readdir(path.dirname(sessionFile));
+			expect(bucket.filter(name => name.startsWith(`${path.basename(sessionFile)}.restore-`))).toEqual([]);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			await fs.chmod(artifacts, 0o700).catch(() => undefined);
+			await fs.chmod(archivedArtifacts, 0o700).catch(() => undefined);
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"creation intent recovers the archived mode on a directory arriving after a crash before mkdir",
+	async () => {
+		await archiveEverything();
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		await Bun.write(path.join(archivedArtifacts, "newer.txt"), "ARCHIVED\n");
+		await Bun.write(path.join(archivedArtifacts, "missing.txt"), "MISSING-ARTIFACT\n");
+		await fs.chmod(archivedArtifacts, 0o500);
+		try {
+			expect(await killRestoreAtBoundary(artifacts, "directory-before-mkdir", true)).toBe(artifacts);
+			expect(await fs.lstat(artifacts).catch(() => undefined)).toBeUndefined();
+			await fs.mkdir(artifacts, { mode: 0o750 });
+			await fs.chmod(artifacts, 0o750);
+			await Bun.write(path.join(artifacts, "newer.txt"), "NEWER-LIVE\n");
+			const arrived = await fs.stat(artifacts);
+
+			const restored = await restoreArchivedSession(archiveFile, root);
+
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			const after = await fs.stat(artifacts);
+			expect(after.mode & 0o7777).toBe(0o500);
+			expect({ dev: after.dev, ino: after.ino, uid: after.uid, gid: after.gid }).toEqual({
+				dev: arrived.dev,
+				ino: arrived.ino,
+				uid: arrived.uid,
+				gid: arrived.gid,
+			});
+			expect(await Bun.file(path.join(artifacts, "newer.txt")).text()).toBe("NEWER-LIVE\n");
+			expect(await Bun.file(path.join(artifacts, "missing.txt")).text()).toBe("MISSING-ARTIFACT\n");
+			const bucket = await fs.readdir(path.dirname(sessionFile));
+			expect(bucket.filter(name => name.startsWith(`${path.basename(sessionFile)}.restore-`))).toEqual([]);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			await fs.chmod(artifacts, 0o700).catch(() => undefined);
+			await fs.chmod(archivedArtifacts, 0o700).catch(() => undefined);
 		}
 	},
 );
@@ -705,7 +820,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		await fs.chmod(path.join(archivedArtifacts, "shared"), 0o755);
 		await fs.chmod(archivedArtifacts, 0o500);
 		try {
-			const interruptedDestination = await killRestoreAtCopy(path.join(archivedArtifacts, "crash-target.txt"));
+			const interruptedDestination = await killRestoreAtBoundary(path.join(archivedArtifacts, "crash-target.txt"));
 			expect(await fs.lstat(artifacts).catch(() => undefined)).toBeUndefined();
 			expect(await Bun.file(archiveFile).exists()).toBe(true);
 			expect(await Bun.file(path.join(archivedArtifacts, "crash-target.txt")).text()).toBe(
@@ -730,6 +845,58 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 );
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"gc reclaims an interrupted recovery-record write before live directory permissions are lifted",
+	async () => {
+		const artifacts = sessionFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(artifacts, "newer.txt"), "ARCHIVED\n");
+		await Bun.write(path.join(artifacts, "missing.txt"), "MISSING-ARTIFACT\n");
+		await archiveEverything();
+		const archivedArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		const archived = await fs.readFile(archiveFile);
+		await Bun.write(path.join(artifacts, "newer.txt"), "NEWER-LIVE\n");
+		await fs.chmod(artifacts, 0o500);
+		const before = await fs.stat(artifacts);
+		try {
+			const prefix = path.join(path.dirname(sessionFile), `.${path.basename(sessionFile)}.restore-mode-`);
+			const temp = await killRestoreAtBoundary(prefix, "recovery-open");
+			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o500);
+			expect(await Bun.file(path.join(artifacts, "missing.txt")).exists()).toBe(false);
+			expect(await fs.readFile(archiveFile)).toEqual(archived);
+			const old = new Date(Date.now() - 86_400_000);
+			await fs.utimes(temp, old, old);
+
+			const collected = await runGcCommand({
+				flags: { agentDir: root, archive: true, apply: true, json: true, retainNewestGlobal: 99 },
+			});
+
+			expect(collected.archive?.errors).toEqual([]);
+			expect(collected.archive?.deletedTemps).toBe(1);
+			expect(await fs.lstat(temp).catch(() => undefined)).toBeUndefined();
+			expect(await fs.readFile(archiveFile)).toEqual(archived);
+			expect(await Bun.file(path.join(archivedArtifacts, "missing.txt")).text()).toBe("MISSING-ARTIFACT\n");
+			const restored = await restoreArchivedSession(archiveFile, root);
+			expect(restored.artifactsRestored).toBe(true);
+			expect(restored.notRestored).toEqual([]);
+			expect(await Bun.file(path.join(artifacts, "newer.txt")).text()).toBe("NEWER-LIVE\n");
+			expect(await Bun.file(path.join(artifacts, "missing.txt")).text()).toBe("MISSING-ARTIFACT\n");
+			const after = await fs.stat(artifacts);
+			expect(after.mode & 0o7777).toBe(0o500);
+			expect({ dev: after.dev, ino: after.ino, uid: after.uid, gid: after.gid }).toEqual({
+				dev: before.dev,
+				ino: before.ino,
+				uid: before.uid,
+				gid: before.gid,
+			});
+			const bucket = await fs.readdir(path.dirname(sessionFile));
+			expect(bucket.filter(name => name.startsWith(`${path.basename(sessionFile)}.restore-`))).toEqual([]);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			await fs.chmod(artifacts, 0o700).catch(() => undefined);
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 	"a killed restore recovers the same live read-only inode, not a replacement or its symlink target",
 	async () => {
 		const artifacts = sessionFile.slice(0, -".jsonl".length);
@@ -744,7 +911,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		const moved = `${artifacts}.original`;
 		const victim = path.join(root, "not-a-restore-directory");
 		try {
-			await killRestoreAtCopy(path.join(archivedArtifacts, "crash-target.txt"));
+			await killRestoreAtBoundary(path.join(archivedArtifacts, "crash-target.txt"));
 			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o700);
 			const recoveryNames = (await fs.readdir(path.dirname(sessionFile))).filter(name =>
 				name.startsWith(`${path.basename(sessionFile)}.restore-mode-`),
@@ -771,6 +938,20 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			// Recovery must not apply the original inode's mode to a new
 			// directory at the same path, or follow a replacement symlink.
 			await fs.rename(artifacts, moved);
+			// Absence does not prove the original inode's temporary mode was
+			// repaired: it is still writable at its moved location.
+			const absent = await restoreArchivedSession(archiveFile, root);
+			expect(absent.artifactsRestored).toBe(false);
+			expect(absent.notRestored).toHaveLength(1);
+			expect(await fs.lstat(artifacts).catch(() => undefined)).toBeUndefined();
+			expect((await fs.stat(moved)).mode & 0o7777).toBe(0o700);
+			expect(await Bun.file(recoveryFile).text()).toBe(recoveryBytes);
+			expect(await Bun.file(path.join(archivedArtifacts, "crash-target.txt")).text()).toBe("MISSING-ARTIFACT\n");
+			await expect(
+				SessionManager.open(archiveFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
+			).rejects.toThrow(artifacts);
+			expect(await Bun.file(recoveryFile).text()).toBe(recoveryBytes);
+			expect(await Bun.file(archiveFile).exists()).toBe(true);
 			await fs.mkdir(artifacts, { mode: 0o755 });
 			await fs.chmod(artifacts, 0o755);
 			const replacement = await restoreArchivedSession(archiveFile, root);
@@ -845,6 +1026,52 @@ test("a restore reports a live directory standing where an archived artifact fil
 	// Nothing archived is dropped while it has nowhere to go.
 	expect(await Bun.file(archiveFile).exists()).toBe(true);
 	expect(await Bun.file(path.join(archiveFile.slice(0, -".jsonl.gz".length), "sub.jsonl")).text()).toBe("ARCHIVED\n");
+});
+
+test("an incomplete archive resume rejects opening and switching, preserving sources for retry", async () => {
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	const conflict = path.join(artifacts, "sub.jsonl");
+	await Bun.write(conflict, "ARCHIVED-SUBAGENT\n");
+	await archiveEverything();
+	const archived = await fs.readFile(archiveFile);
+	const archivedArtifact = path.join(archiveFile.slice(0, -".jsonl.gz".length), "sub.jsonl");
+	await fs.mkdir(conflict, { recursive: true });
+	const currentId = "01a18630-42ae-7117-ba7c-029b1eee0f4c";
+	const currentFile = await writeSession("2026-01-02T00-00-00-000Z", currentId, "CURRENT-SESSION\n");
+	const currentBytes = await fs.readFile(currentFile);
+	const current = await SessionManager.open(currentFile, undefined, undefined, {
+		suppressBreadcrumb: true,
+		throwIfMissing: true,
+	});
+	try {
+		await expect(current.setSessionFile(archiveFile)).rejects.toThrow(conflict);
+		expect(current.getSessionFile()).toBe(currentFile);
+		expect(current.getSessionId()).toBe(currentId);
+		expect(await fs.readFile(currentFile)).toEqual(currentBytes);
+		await expect(
+			SessionManager.open(archiveFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
+		).rejects.toThrow(archiveFile);
+		expect(await fs.readFile(archiveFile)).toEqual(archived);
+		expect(await Bun.file(archivedArtifact).text()).toBe("ARCHIVED-SUBAGENT\n");
+		expect((await fs.stat(conflict)).isDirectory()).toBe(true);
+		await fs.rmdir(conflict);
+
+		const resumed = await SessionManager.open(archiveFile, undefined, undefined, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		try {
+			expect(resumed.getSessionFile()).toBe(sessionFile);
+			expect(resumed.getSessionId()).toBe(SESSION_ID);
+			expect(await Bun.file(conflict).text()).toBe("ARCHIVED-SUBAGENT\n");
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+			expect(await fs.lstat(archivedArtifact).catch(() => undefined)).toBeUndefined();
+		} finally {
+			await resumed.close();
+		}
+	} finally {
+		await current.close();
+	}
 });
 
 test("gc reclaims the temps a killed restore leaves behind, transcript or not", async () => {

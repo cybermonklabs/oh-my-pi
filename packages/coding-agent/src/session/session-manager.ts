@@ -2945,7 +2945,13 @@ export class SessionManager {
 		const requestedFile = path.resolve(sessionFile);
 		let resolvedSessionFile = requestedFile;
 		if (isArchivedSessionPath(requestedFile)) {
-			resolvedSessionFile = (await restoreArchivedSession(requestedFile)).sessionPath;
+			const restored = await restoreArchivedSession(requestedFile);
+			if (restored.notRestored.length > 0) {
+				throw new Error(
+					`Cannot resume session "${requestedFile}": could not restore ${restored.notRestored.join("; ")}. The archive was kept.`,
+				);
+			}
+			resolvedSessionFile = restored.sessionPath;
 			// `open` may have read the gzip before waiting for the maintenance
 			// lock. Another resume can restore and append while it waits.
 			loadedSession = await loadSessionFile(resolvedSessionFile, this.#storage, {
