@@ -167,8 +167,9 @@
 # that self-skip reads KNOWN. pi-builtins' check_folded_sources tests run in a directory where names
 # fold (host.sh: ext4 casefold; nextest.sh SC_FOLDED). Each `bun test` gets the per-test timeout
 # the tree's own runner gives it (ts.sh: scripts/ci-test-ts.ts and ci.yml's OMP_TEST_TIMEOUT), not
-# bun's 5 s. The browser tests run against the Chrome for Testing build the tree's puppeteer-core
-# pins (bun.sh chrome), not the runner's google-chrome. Skip prints: the skip-forms job fails on a print of the
+# bun's 5 s. ts-small keeps the Chrome for Testing build the tree's puppeteer-core pins (bun.sh
+# chrome). ts-ca preserves an explicit PUPPETEER_EXECUTABLE_PATH, or uses the runner's google-chrome.
+# Skip prints: the skip-forms job fails on a print of the
 # tree that says skip and that the summary's rule does not read; the summary job runs the same check
 # on every line a passing test printed (sc.py skip-lines), and both are units of the row "skip
 # prints the summary reads".
@@ -744,8 +745,18 @@ jobs:
           path: ${{ github.workspace }}/tree/packages/natives/native
       - name: The only addon a workspace load reads
         run: bash tool/.github/sami-checks/bun.sh addon
-      - name: The Chrome the tree's puppeteer-core pins
-        run: bash tool/.github/sami-checks/bun.sh chrome
+      - name: Chrome for normal coding-agent tests
+        run: |
+          exe=${PUPPETEER_EXECUTABLE_PATH:-}
+          if [ -z "$exe" ]; then
+            exe=$(command -v google-chrome) || { echo "::error title=Chrome::google-chrome is not on PATH"; exit 1; }
+          fi
+          [ -x "$exe" ] || { echo "::error title=Chrome::no executable at $exe"; exit 1; }
+          version=$("$exe" --version) || { echo "::error title=Chrome::cannot read version at $exe"; exit 1; }
+          printf 'CHROME normal: %s at %s\n' "$version" "$exe"
+          delimiter=OMP_BROWSER_PATH
+          while [[ "$exe" == *"$delimiter"* ]]; do delimiter+=_; done
+          printf 'PUPPETEER_EXECUTABLE_PATH<<%s\n%s\n%s\n' "$delimiter" "$exe" "$delimiter" >> "$GITHUB_ENV"
       - name: Tests
         run: bash tool/.github/sami-checks/ts.sh ca "${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
