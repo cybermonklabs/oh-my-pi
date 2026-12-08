@@ -14,6 +14,7 @@ import {
 	type AssistantMessage,
 	type Context,
 	clearCustomApis,
+	type completeSimple,
 	type ImageContent,
 	type Message,
 	type Model,
@@ -57,6 +58,7 @@ import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { ImageDescriptions } from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { acpSlash, tuiSlash } from "./helpers/codingagen-29";
@@ -435,6 +437,70 @@ describe("AgentSession message pipeline", () => {
 		expect((await turn).replyText).toBe("A");
 		expect(streams).toBe(1);
 	});
+
+	it.each(["in-flight", "paused"] as const)(
+		"disposal aborts an ephemeral turn's shared image description while %s",
+		async phase => {
+			using artifacts = TempDir.createSync("@ephemeral-image-disposal-");
+			const settings = isolated();
+			const entered = Promise.withResolvers<AbortSignal>();
+			const stopped = Promise.withResolvers<void>();
+			const completeImpl = (async (_model, _context, options) => {
+				const signal = options!.signal!;
+				if (phase === "paused") agentPauseGate.pause();
+				entered.resolve(signal);
+				try {
+					if (phase === "paused") await options!.beforeDispatch?.();
+					signal.throwIfAborted();
+					const aborted = Promise.withResolvers<never>();
+					signal.addEventListener("abort", () => aborted.reject(signal.reason), { once: true });
+					return await aborted.promise;
+				} finally {
+					stopped.resolve();
+				}
+			}) as typeof completeSimple;
+			const descriptions = new ImageDescriptions(() => ({
+				settings,
+				modelRegistry: {
+					...createModelRegistryStub(),
+					getAvailable: () => [MINI],
+					getAvailableForProviders: () => [MINI],
+				},
+				localProtocolOptions: { getArtifactsDir: () => artifacts.path(), getSessionId: () => "test-session" },
+				completeImpl,
+			}));
+			const side = recorder();
+			const caller = new AbortController();
+			const session = makeSession({
+				model: { ...MINI, input: ["text"] },
+				settings,
+				imageDescriptions: descriptions,
+				agentOptions: { transformProviderContext: descriptions.transform },
+				sideStreamFn: side.fn,
+			});
+			const turn = session.runEphemeralTurn({
+				promptText: "Describe the image",
+				promptImages: [
+					{
+						type: "image",
+						mimeType: "image/png",
+						data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+					},
+				],
+				signal: caller.signal,
+			});
+			// Attach before disposal so the expected rejection is never unhandled.
+			const rejected = expect(turn).rejects.toThrow("Session disposed");
+			const signal = await entered.promise;
+			await session.dispose();
+			expect(signal.aborted).toBe(true);
+			expect(caller.signal.aborted).toBe(false);
+			await rejected;
+			await stopped.promise;
+			agentPauseGate.resume();
+			expect(side.contexts).toHaveLength(0);
+		},
+	);
 
 	const sideSecret = "EPHEMERAL_DISPLAY_SECRET";
 	const makeSideObfuscator = () => new SecretObfuscator([{ type: "plain", content: sideSecret }]);

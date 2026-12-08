@@ -584,19 +584,38 @@ class Daemon {
 		this.#scopeTimer = setInterval(() => {
 			void (async () => {
 				if (this.#closing) return;
-				let lost = false;
-				try {
-					const current = await fs.stat(this.#runtimeDir);
-					lost = current.dev !== this.#runtimeIdentity.dev || current.ino !== this.#runtimeIdentity.ino;
-					if (!lost && this.#scopeEndpoint) await fs.stat(this.#scopeEndpoint);
-				} catch (error) {
-					if (!isEnoent(error)) throw error;
-					lost = true;
-				}
-				if (lost && !this.#closing) await this.shutdown();
+				const loss = await this.#scopeLoss();
+				if (!loss || this.#closing) return;
+				logger.warn(`Daemon ${loss}; releasing the scope`, {
+					reason: loss,
+					endpoint: this.#scopeEndpoint ?? this.#server?.endpoint,
+					runtimeDir: this.#runtimeDir,
+				});
+				await this.shutdown();
 			})().catch(error => logger.warn("Daemon scope-loss shutdown failed", { error: errorMessage(error) }));
 		}, 1_000);
 		this.#scopeTimer.unref();
+	}
+
+	/** Why this daemon no longer owns a reachable scope, or `undefined` while it does. */
+	async #scopeLoss(): Promise<string | undefined> {
+		if (this.#scopeEndpoint) {
+			try {
+				await fs.stat(this.#scopeEndpoint);
+			} catch (error) {
+				if (isEnoent(error)) return "socket was deleted";
+				throw error;
+			}
+		}
+		try {
+			const current = await fs.stat(this.#runtimeDir);
+			return current.dev === this.#runtimeIdentity.dev && current.ino === this.#runtimeIdentity.ino
+				? undefined
+				: "runtime dir was replaced";
+		} catch (error) {
+			if (isEnoent(error)) return "runtime dir was deleted";
+			throw error;
+		}
 	}
 }
 

@@ -561,7 +561,12 @@ export function createTerminalDriver(
 			const mark = acceptedBytes;
 			const deadline = performance.now() + 5_000;
 			while (running && !dead && acceptedBytes - stream.pending() < mark) {
-				if (performance.now() >= deadline) return;
+				if (performance.now() >= deadline) {
+					logger.warn("Terminal did not take a frame within the accept span; continuing", {
+						undelivered: mark - (acceptedBytes - stream.pending()),
+					});
+					return;
+				}
 				await Bun.sleep(10);
 			}
 		},

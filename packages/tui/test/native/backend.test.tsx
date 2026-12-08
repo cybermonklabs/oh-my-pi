@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	createSurface,
 	For,
@@ -23,6 +23,7 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
+import { logger } from "@oh-my-pi/pi-utils";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
 
 interface Harness {
@@ -49,6 +50,7 @@ interface Harness {
 
 const harnesses: Harness[] = [];
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const h of harnesses.splice(0)) {
 		// No test leaves the terminal with a frame it refused.
 		expect(h.tern.errors).toEqual([]);
@@ -1519,6 +1521,7 @@ describe("native events", () => {
 
 describe("accepting a dismissal frame", () => {
 	it("waits through credit blocking and the dismissal's acknowledgement", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const shown = signal(true);
 		const body = signal("one");
 		const h = await mount(
@@ -1547,9 +1550,15 @@ describe("accepting a dismissal frame", () => {
 		h.settle();
 		await wait;
 		expect(accepted).toBe(true);
+		h.clock.advance(5_000);
+		expect(warn).not.toHaveBeenCalledWith(
+			expect.stringContaining("terminal did not take a frame"),
+			expect.anything(),
+		);
 	});
 
 	it("ends a dismissal wait after the stall span when no ack arrives", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const shown = signal(true);
 		const h = await mount(() => ({ layer: <Show when={shown}>{() => <text text="Paused" />}</Show> }), {
 			credits: 1,
@@ -1560,6 +1569,11 @@ describe("accepting a dismissal frame", () => {
 		h.clock.advance(5_000);
 		h.settle();
 		await wait;
+		expect(warn).toHaveBeenCalledWith("TSP: terminal did not take a frame within the stall span; continuing", {
+			sf: "s:t",
+			s: h.tern.frames.at(-1)!.s,
+			acked: 0,
+		});
 	});
 
 	it("does not wait for frames sent after the dismissal", async () => {

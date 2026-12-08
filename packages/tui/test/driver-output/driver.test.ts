@@ -9,6 +9,7 @@ import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
+import { logger } from "@oh-my-pi/pi-utils";
 
 import { terminalCapabilities } from "../helpers/Utui1";
 
@@ -556,6 +557,7 @@ describe("accepting a row dismissal", () => {
 
 	it("bounds the acceptance wait when the writer never delivers", async () => {
 		vi.useFakeTimers();
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const { driver } = await setup({}, { pending: () => 1, onDrain: () => {} });
 		try {
 			let accepted = false;
@@ -570,9 +572,14 @@ describe("accepting a row dismissal", () => {
 			vi.advanceTimersByTime(10);
 			await scheduler.yield();
 			await wait;
+			expect(accepted).toBe(true);
+			expect(warn).toHaveBeenCalledWith("Terminal did not take a frame within the accept span; continuing", {
+				undelivered: 1,
+			});
 		} finally {
 			await driver.stop();
 			vi.useRealTimers();
+			warn.mockRestore();
 		}
 	});
 });

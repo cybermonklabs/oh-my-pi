@@ -2964,6 +2964,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#autoTitle = config.autoTitle === true;
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
+		const imageDescriptions = config.imageDescriptions;
+		if (imageDescriptions) this.addDisposer(() => imageDescriptions.dispose());
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		this.#sideStreamFn = (model, context, options) => {
 			const disposed = this.#disposeAbortController.signal;
@@ -15657,7 +15659,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+		const sideContext = await this.agent.buildSideRequestContext(llmMessages, undefined, holdSignal);
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||

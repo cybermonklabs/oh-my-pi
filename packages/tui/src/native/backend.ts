@@ -323,7 +323,14 @@ export class NativeBackend {
 			},
 		};
 		this.#frameWaits.add(wait);
-		const cancel = this.#clock!.setTimeout(wait.finish, STALLED_ACK_MS);
+		const cancel = this.#clock!.setTimeout(() => {
+			logger.warn("TSP: terminal did not take a frame within the stall span; continuing", {
+				sf: this.id,
+				s: this.#seq,
+				acked: this.#acked,
+			});
+			wait.finish();
+		}, STALLED_ACK_MS);
 		this.#settleFrameWaits();
 		return promise;
 	}

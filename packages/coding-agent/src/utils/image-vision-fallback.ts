@@ -362,9 +362,15 @@ interface DescriptionEntry {
 export class ImageDescriptions {
 	readonly #getDeps: () => ImageDescriptionDeps;
 	readonly #entries = new LRUCache<string, DescriptionEntry>({ max: IMAGE_DESCRIPTION_CACHE_MAX_ENTRIES });
+	readonly #lifetime = new AbortController();
 
 	constructor(getDeps: () => ImageDescriptionDeps) {
 		this.#getDeps = getDeps;
+	}
+
+	/** End shared work with its owning session, not with any one caller. */
+	dispose(): void {
+		this.#lifetime.abort(new Error("Session disposed"));
 	}
 
 	/** Whether images sent to `model` must be replaced by their descriptions. */
@@ -389,7 +395,7 @@ export class ImageDescriptions {
 	/**
 	 * Describe the input images of `messages` for `model` when it cannot see them, so
 	 * {@link withDescriptions} can apply the results synchronously. The vision requests are not tied to
-	 * `signal`: an aborted caller leaves them to finish for the next use.
+	 * `signal`: an aborted caller leaves them to finish for the next use, unless the session is disposed.
 	 */
 	async prepare(
 		messages: readonly (Message | AgentMessage)[],
@@ -401,6 +407,7 @@ export class ImageDescriptions {
 
 	async #prepareImages(images: readonly ImageContent[], model: Model<Api>, signal?: AbortSignal): Promise<void> {
 		if (images.length === 0) return;
+		this.#lifetime.signal.throwIfAborted();
 		const { timeoutMs = IMAGE_DESCRIPTION_TIMEOUT_MS, ...baseDeps } = this.#getDeps();
 		const deps: DescribeAttachedImagesDeps = {
 			...baseDeps,
@@ -441,7 +448,8 @@ export class ImageDescriptions {
 		const timer = setTimeout(deadline.resolve, timeoutMs + IMAGE_DESCRIPTION_SETTLE_GRACE_MS);
 		timer.unref?.();
 		try {
-			await untilAborted(signal, Promise.race([Promise.all(waits), deadline.promise]));
+			const lifetime = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
+			await untilAborted(lifetime, Promise.race([Promise.all(waits), deadline.promise]));
 		} finally {
 			clearTimeout(timer);
 		}
@@ -473,6 +481,7 @@ export class ImageDescriptions {
 			let failing = false;
 			const worker = async (): Promise<void> => {
 				for (let item = work[--next]; item; item = work[--next]) {
+					if (this.#lifetime.signal.aborted) return;
 					if (failing) {
 						item.entry.outcome ??= "failed";
 						if (item.entry.outcome === "failed") item.entry.retryAt = Date.now() + FAILED_DESCRIPTION_RETRY_MS;
@@ -497,7 +506,11 @@ export class ImageDescriptions {
 	): Promise<void> {
 		try {
 			const describer = await getDescriber();
-			const result = await describer.describe(image, AbortSignal.timeout(timeoutMs));
+			this.#lifetime.signal.throwIfAborted();
+			const result = await describer.describe(
+				image,
+				AbortSignal.any([this.#lifetime.signal, AbortSignal.timeout(timeoutMs)]),
+			);
 			entry.text = result.text;
 			entry.outcome = result.outcome;
 			entry.retryAt = result.outcome === "failed" ? Date.now() + FAILED_DESCRIPTION_RETRY_MS : undefined;
