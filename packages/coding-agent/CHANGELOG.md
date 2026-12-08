@@ -48,8 +48,11 @@
 - Archived artifact directories restore on filesystems without exclusive rename using non-replacing mkdir and file links, with recorded modes recovered after a killed restore
 - Restoring deeply nested archived artifacts no longer repeats full subtree copies on filesystems without exclusive rename
 - Partially restored sessions open with a visible artifact-recovery notice and retry command while retaining their archive sources
+- Partially restored sessions remain recoverable after title changes, rewrites and moves; retries use verified content lineage and the moved destination while all GC phases retain unfinished sources
+- Explicit archive requests refuse conflicting live sessions without preventing those live sessions from opening normally or clearing the archive's recovery state
 - Readable live sessions remain usable when an unrelated archive directory is inaccessible, with one logged warning naming the original archive error
 - Readable live sessions in execute-only parent directories open with an inspection warning when no recovery record is found; directory-listing errors alone no longer count as unfinished recovery
+- Readable live sessions also remain usable when archive recovery cannot publish local protection and leaves no recovery record; explicit archive requests still fail without that protection
 - `omp gc` protects unfinished restores' archived transcripts, artifacts and blob references from its other maintenance phases
 - `omp gc --blobs` no longer treats an unavailable configured archive symlink as an empty archive when deciding which blobs to reclaim
 - `omp gc --archive` reclaims temporary recovery files left by a killed archive restore

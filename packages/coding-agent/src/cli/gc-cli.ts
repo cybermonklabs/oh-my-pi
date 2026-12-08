@@ -32,11 +32,11 @@ import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../s
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import { sessionArtifactsPath, sqliteNumber } from "../session/session-db-purge";
 import {
-	archivedSessionPathForLive,
 	findArchivedSessionFiles,
 	getArchivedSessionsDir,
 	inflateArchivedBytes,
 	inflateArchivedTranscript,
+	type IncompleteSessionRestore,
 	isArchivedSessionPath,
 	listArchivedSessionFiles,
 	listIncompleteSessionRestores,
@@ -913,28 +913,50 @@ async function restoreReusedBlob(moved: string, canonical: string, result: BlobG
 	}
 }
 
-function isIncompleteRestoreSource(file: string, sessions: readonly string[], agentDir: string): boolean {
-	if (sessions.length === 0) return false;
+function isIncompleteRestoreSource(file: string, restores: readonly IncompleteSessionRestore[]): boolean {
+	if (restores.length === 0) return false;
 	const container =
 		file.endsWith(SESSION_SUFFIX) || isArchivedSessionPath(file)
 			? `${sessionArtifactsPath(file)}${path.sep}`
 			: undefined;
-	return sessions.some(session => {
-		const archive = archivedSessionPathForLive(session, agentDir);
-		return (
-			file === session ||
-			file.startsWith(`${sessionArtifactsPath(session)}${path.sep}`) ||
-			(archive !== undefined &&
-				(file === archive || file.startsWith(`${sessionArtifactsPath(archive)}${path.sep}`))) ||
-			(container !== undefined && (session.startsWith(container) || archive?.startsWith(container) === true))
-		);
-	});
+	for (const restore of restores) {
+		const archiveArtifacts = sessionArtifactsPath(restore.archivePath);
+		if (
+			file === restore.archivePath ||
+			file === archiveArtifacts ||
+			file.startsWith(`${archiveArtifacts}${path.sep}`) ||
+			(container !== undefined && restore.archivePath.startsWith(container))
+		) {
+			return true;
+		}
+		for (const source of restore.sessionPaths) {
+			const artifacts = sessionArtifactsPath(source);
+			if (
+				file === source ||
+				file === artifacts ||
+				file.startsWith(`${artifacts}${path.sep}`) ||
+				(container !== undefined && source.startsWith(container))
+			) {
+				return true;
+			}
+		}
+		for (const stage of restore.stagingPaths) {
+			if (
+				file === stage ||
+				file.startsWith(`${stage}${path.sep}`) ||
+				(container !== undefined && stage.startsWith(container))
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 async function runBlobGc(
 	options: ResolvedGcOptions,
 	archiveSessionsRoot: string,
-	incompleteRestores: readonly string[] | undefined,
+	incompleteRestores: () => Promise<readonly IncompleteSessionRestore[]>,
 ): Promise<BlobGcResult> {
 	const blobDir = getBlobsDir(options.agentDir);
 	const sessionsRoot = getSessionsDir(options.agentDir);
@@ -958,10 +980,10 @@ async function runBlobGc(
 	// nothing held for it — one of the reasons this phase is opt-in.
 	try {
 		try {
-			const pending = incompleteRestores ?? (await listIncompleteSessionRestores(options.agentDir));
-			for (const file of pending) {
+			const pending = await incompleteRestores();
+			for (const restore of pending) {
 				referenced.unresolved.push(
-					`Incomplete archive restore for ${file}; finish recovery before reclaiming blobs`,
+					`Incomplete archive restore for ${restore.sessionPaths.join(", ")}; finish recovery before reclaiming blobs`,
 				);
 			}
 		} catch (error) {
@@ -1112,7 +1134,10 @@ async function collectExpiredFiles(
 	return files.slice(options.staleRetainNewest).filter(entry => entry.mtimeMs < deleteBeforeMs);
 }
 
-async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
+async function runStaleGc(
+	options: ResolvedGcOptions,
+	incompleteRestores: readonly IncompleteSessionRestore[],
+): Promise<StaleGcResult> {
 	const markersDir = getCustomSessionFilesDir(options.agentDir);
 	const breadcrumbDir = getTerminalSessionsDir(options.agentDir);
 	const candidates: StaleCandidate[] = [
@@ -1164,6 +1189,12 @@ async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
 		errors: [],
 	};
 	for (const candidate of options.track.each("Scanning stale entries", candidates)) {
+		if (
+			incompleteRestores.length > 0 &&
+			candidate.paths.some(target => isIncompleteRestoreSource(target, incompleteRestores))
+		) {
+			continue;
+		}
 		const lease = candidate.ownedSession ? await tryAcquireSessionFileLease(candidate.ownedSession) : undefined;
 		if (lease === null) continue;
 		try {
@@ -1532,7 +1563,7 @@ async function sweepSessionStagingFiles(
 	sessionsRoot: string,
 	registeredSessionPaths: string[],
 	result: ArchiveGcResult,
-	incompleteRestores: readonly string[],
+	incompleteRestores: readonly IncompleteSessionRestore[],
 ): Promise<void> {
 	const exactSessionFiles = [
 		...registeredSessionPaths,
@@ -1540,7 +1571,7 @@ async function sweepSessionStagingFiles(
 	];
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 	for (const file of await collectSessionStagingFiles(sessionsRoot, exactSessionFiles)) {
-		if (isIncompleteRestoreSource(file, incompleteRestores, options.agentDir)) continue;
+		if (isIncompleteRestoreSource(file, incompleteRestores)) continue;
 		const stat = await statIfPresent(file);
 		if (!stat?.isFile() || stat.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDeleteTemps += 1;
@@ -1559,7 +1590,7 @@ async function runArchiveGc(
 	options: ResolvedGcOptions,
 	archiveRoot: string,
 	registeredSessionPaths: string[],
-	incompleteRestores: readonly string[],
+	incompleteRestores: readonly IncompleteSessionRestore[],
 ): Promise<ArchiveGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const sessions = await listActiveSessions(sessionsRoot, options.track);
@@ -1584,7 +1615,7 @@ async function runArchiveGc(
 	const archiveBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 
 	for (const session of options.track.each("Scanning sessions to archive", sessions)) {
-		if (isIncompleteRestoreSource(session.path, incompleteRestores, options.agentDir)) {
+		if (isIncompleteRestoreSource(session.path, incompleteRestores)) {
 			result.skippedActive += 1;
 			continue;
 		}
@@ -1748,7 +1779,7 @@ async function tryAcquireArchiveLeases(transcript: string): Promise<FileLockHand
 async function runCompressGc(
 	options: ResolvedGcOptions,
 	archiveRoot: string,
-	incompleteRestores: readonly string[] | undefined,
+	incompleteRestores: () => Promise<readonly IncompleteSessionRestore[]>,
 ): Promise<CompressGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const method = await compressMethod(sessionsRoot);
@@ -1768,9 +1799,9 @@ async function runCompressGc(
 	};
 	if (method === undefined) return result;
 	// Unsupported compression performs no mutation and needs no recovery census.
-	let protectedRestores: readonly string[];
+	let protectedRestores: readonly IncompleteSessionRestore[];
 	try {
-		protectedRestores = incompleteRestores ?? (await listIncompleteSessionRestores(options.agentDir));
+		protectedRestores = await incompleteRestores();
 	} catch (error) {
 		result.errors.push(`Could not inspect local restore state: ${errorMessage(error)}`);
 		return result;
@@ -1801,7 +1832,7 @@ async function runCompressGc(
 	result.scanned = transcripts.length;
 	const cutoffMs = Date.now() - Math.max(options.compressAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	for (const transcript of options.track.each("Scanning sessions to compress", transcripts)) {
-		if (isIncompleteRestoreSource(transcript, protectedRestores, options.agentDir)) {
+		if (isIncompleteRestoreSource(transcript, protectedRestores)) {
 			result.skippedLive += 1;
 			continue;
 		}
@@ -1907,7 +1938,7 @@ async function applyStripPlans(
 async function runStripGc(
 	options: ResolvedGcOptions,
 	archiveRoot: string,
-	incompleteRestores: readonly string[],
+	incompleteRestores: readonly IncompleteSessionRestore[],
 ): Promise<StripGcResult> {
 	const transcripts = await collectTranscriptFiles(getSessionsDir(options.agentDir));
 	const idleBeforeMs = Date.now() - Math.max(options.stripAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
@@ -1929,7 +1960,7 @@ async function runStripGc(
 	};
 	await options.track.pool(`${verb} sessions`, transcripts, pool, async transcript => {
 		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
-		if (isIncompleteRestoreSource(transcript, incompleteRestores, options.agentDir)) {
+		if (isIncompleteRestoreSource(transcript, incompleteRestores)) {
 			result.skippedLive += 1;
 			return;
 		}
@@ -1956,7 +1987,7 @@ async function runStripGc(
 		...(await collectGlobFiles(JSONL_GLOB, archiveRoot)),
 	].filter(file => !isCompressScratchPath(path.relative(archiveRoot, file)));
 	await options.track.pool(`${verb} archive`, archived, pool, async file => {
-		if (isIncompleteRestoreSource(file, incompleteRestores, options.agentDir)) {
+		if (isIncompleteRestoreSource(file, incompleteRestores)) {
 			result.skippedLive += 1;
 			return;
 		}
@@ -2188,6 +2219,7 @@ async function runRestoreGc(options: ResolvedGcOptions, query: string): Promise<
 		result.bytes = restored.bytes;
 		result.artifactsRestored = restored.artifactsRestored;
 		// An artifact tree left behind is a half-restored session, not a note.
+		result.notRestored.push(...restored.notRestored);
 		result.errors.push(...restored.notRestored.map(note => `could not restore ${note}`));
 	} catch (error) {
 		result.errors.push(errorMessage(error));
@@ -2256,12 +2288,19 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 				next.restore = await runRestoreGc(options, options.restoreTarget);
 				return next;
 			}
-			const incompleteRestores =
-				options.runArchive || options.runStrip ? await listIncompleteSessionRestores(options.agentDir) : undefined;
+			// Pending identities and locations share this GC lock with moves.
+			// Cache even a rejection, preserving each phase's error handling.
+			let restoreScan: Promise<readonly IncompleteSessionRestore[]> | undefined;
+			const incompleteRestores = (): Promise<readonly IncompleteSessionRestore[]> =>
+				(restoreScan ??= listIncompleteSessionRestores(options.agentDir));
+			// Archive/strip/stale inspection failures precede all phase mutations.
+			// A compress-only run does not scan on unsupported filesystems.
+			const protectedRestores =
+				options.runArchive || options.runStrip || options.runStale ? await incompleteRestores() : [];
 			// Pruned collab replicas release their blobs to this run's sweep.
-			if (options.runStale) next.stale = await runStaleGc(options);
+			if (options.runStale) next.stale = await runStaleGc(options, protectedRestores);
 			// Before archiving and compressing, which then store the stripped transcripts.
-			if (options.runStrip) next.strip = await runStripGc(options, archiveRoot, incompleteRestores ?? []);
+			if (options.runStrip) next.strip = await runStripGc(options, archiveRoot, protectedRestores);
 			if (options.runBlobs) {
 				// On the result, so the JSON route carries it too: the
 				// renderer held the only copy and `--json` bypasses it.
@@ -2278,7 +2317,7 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 				next.blobs = await runBlobGc(options, archiveRoot, incompleteRestores);
 			}
 			if (options.runArchive) {
-				next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths, incompleteRestores ?? []);
+				next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths, protectedRestores);
 			}
 			if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot, incompleteRestores);
 			if (options.runWal) next.wal = await runWalGc(options);

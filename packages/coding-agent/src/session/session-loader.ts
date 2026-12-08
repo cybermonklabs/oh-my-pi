@@ -29,7 +29,7 @@ import { migrateToCurrentVersion } from "./session-migrations";
 import { isExternalizableImagePosition, isPersistenceTruncatedString } from "./session-persistence";
 import { FileSessionStorage, type SessionStorage } from "./session-storage";
 import { enotdir } from "./session-storage-errors";
-import { readSessionHeaderPrefix } from "./session-header-id";
+import { readSessionHeaderPrefix, SessionContentHasher, type SessionContentSnapshot } from "./session-header-id";
 import {
 	parseTitleSlotFromContent,
 	parseTitleSlotLine,
@@ -127,12 +127,16 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * callers derive the exact snapshot size without re-stating the file.
 	 */
 	onBytesConsumed?: (bytes: number) => void;
+	/** Observe exactly the bytes parsed, before title folding, migrations or blob resolution. */
+	onRawChunk?: (chunk: Uint8Array) => void;
 }
 
 /** Controls how a missing session file is handled. */
 export interface LoadSessionOptions {
 	/** Propagate ENOENT instead of treating the path as a new empty session. */
 	throwIfMissing?: boolean;
+	/** Verify this many raw post-header bytes from the snapshot actually loaded. */
+	contentSnapshotBytes?: number;
 }
 
 /** Parsed session entries plus corruption metadata needed by writable loaders. */
@@ -142,6 +146,7 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
+	contentSnapshot?: SessionContentSnapshot;
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -367,6 +372,7 @@ export async function visitEntriesFromFileStream(
 			unread -= bytesRead;
 			bytesSinceYield += bytesRead;
 			options.onBytesConsumed?.(bytesRead);
+			options.onRawChunk?.(chunk);
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {
@@ -431,11 +437,13 @@ export async function visitEntriesFromFileStream(
 /** Exported for testing — the ≥8MiB streaming path (works on any file size). */
 export async function loadEntriesFromFileStream(
 	filePath: string,
-	options?: Pick<VisitEntriesFromFileStreamOptions, "throwIfMissing">,
+	options?: LoadSessionOptions,
 ): Promise<SessionLoadResult> {
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
+	const fingerprint =
+		options?.contentSnapshotBytes === undefined ? undefined : new SessionContentHasher(options.contentSnapshotBytes);
 	const titleSlot = await visitEntriesFromFileStream(
 		filePath,
 		entry => {
@@ -446,6 +454,7 @@ export async function loadEntriesFromFileStream(
 				malformedRecords++;
 			},
 			throwIfMissing: options?.throwIfMissing,
+			onRawChunk: fingerprint ? chunk => fingerprint.update(chunk) : undefined,
 			onBytesConsumed: bytes => {
 				bytesConsumed += bytes;
 			},
@@ -456,6 +465,7 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
+		contentSnapshot: fingerprint?.finish().snapshot,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
@@ -477,10 +487,13 @@ async function loadWithKnownSize(
 	filePath: string,
 	storage: SessionStorage,
 	size: number,
-	options?: { throwIfMissing?: boolean },
+	options?: LoadSessionOptions,
 ): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
-	if (shouldStreamEntries(storage, filePath, size)) {
-		const loaded = await loadEntriesFromFileStream(filePath, { throwIfMissing: options?.throwIfMissing });
+	if (
+		shouldStreamEntries(storage, filePath, size) ||
+		(options?.contentSnapshotBytes !== undefined && storage instanceof FileSessionStorage)
+	) {
+		const loaded = await loadEntriesFromFileStream(filePath, options);
 		const sourceSize = loaded.sourceSize ?? 0;
 		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
 	}

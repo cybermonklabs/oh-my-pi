@@ -1,25 +1,30 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { appendFileSync } from "node:fs";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
+import * as gcCompress from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
+import { planStrip } from "@oh-my-pi/pi-coding-agent/cli/gc-strip";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
+import { registerRpcPersistenceSurface } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import * as sessionArchive from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import {
 	archiveRestoreCommand,
 	getArchivedSessionsDir,
 	restoreArchivedSession,
 	restoreArchivedSessionLocked,
+	sessionRestoreKey,
 } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager, type SessionStorageNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { registerRpcPersistenceSurface } from "../src/modes/rpc/rpc-mode";
-import { planStrip } from "../src/cli/gc-strip";
+import { MemorySessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as fsPublication from "@oh-my-pi/pi-natives/fs-publication";
-import { __saveDirsForTests, getBlobsDir, getSessionsDir, logger, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getBlobsDir, getSessionsDir, logger, readJsonl, setAgentDir } from "@oh-my-pi/pi-utils";
+import { makeAssistantMessage } from "./session-manager/helpers";
 
 const SESSION_ID = "01a18630-42ae-7117-ba7c-029b1eee0f4b";
 const PROMPT = "reply with exactly BRIDGE-PROOF-ONE";
@@ -37,8 +42,31 @@ function sessionBody(id: string, prompt: string, cwd: string): string {
 	return `${[
 		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-01-01T00:00:00.000Z", cwd }),
 		JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: prompt } }),
-		JSON.stringify({ type: "message", id: "m2", message: { role: "assistant", content: [] } }),
+		JSON.stringify({
+			type: "message",
+			id: "m2",
+			message: { role: "assistant", content: [], usage: makeAssistantMessage().usage },
+		}),
 	].join("\n")}\n`;
+}
+
+function openSession(file: string): Promise<SessionManager> {
+	return SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true });
+}
+
+/** Collect the current archive notice and later notices without copying the live array. */
+function archiveNotices(manager: SessionManager): SessionStorageNotice[] {
+	const notices: SessionStorageNotice[] = [];
+	manager.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+	return notices;
+}
+
+function recoveryKey(id = SESSION_ID): string {
+	return sessionRestoreKey(id, root);
+}
+
+function pendingPath(id = SESSION_ID): string {
+	return `${recoveryKey(id)}.restore-pending.json`;
 }
 
 async function writeSession(stamp: string, id: string, prompt = PROMPT): Promise<string> {
@@ -70,10 +98,24 @@ async function archiveEverything(): Promise<GcResult> {
 	});
 }
 
+type LineageCrashBoundary =
+	| "pending-link"
+	| "pending-linked"
+	| "rewrite-link"
+	| "rewrite-linked"
+	| "rewrite-publish"
+	| "location-link"
+	| "location-linked"
+	| "move-transcript"
+	| "move-artifacts"
+	| "move-header"
+	| "complete-link"
+	| "complete-linked";
+
 /** Kill this owned consumer at a real filesystem boundary, or after a native exclusive publish completes. */
 async function killRestoreAtBoundary(
 	trigger: string,
-	boundary?: "copy" | "recovery-open" | "transcript-publish" | "archive-cleanup",
+	boundary?: "copy" | "recovery-open" | "transcript-publish" | "archive-cleanup" | LineageCrashBoundary,
 ): Promise<string>;
 async function killRestoreAtBoundary(
 	trigger: string,
@@ -87,11 +129,20 @@ async function killRestoreAtBoundary(
 		| "recovery-open"
 		| "transcript-publish"
 		| "archive-cleanup"
+		| LineageCrashBoundary
 		| "directory-mkdir"
 		| "directory-before-mkdir" = "copy",
 	forceUnsupported = false,
 ): Promise<string | undefined> {
 	const blocked = Promise.withResolvers<{ pid: number; destination: string } | { pid: number; completed: true }>();
+	const receive = (message: unknown): void => {
+		if (!message || typeof message !== "object" || !("pid" in message) || typeof message.pid !== "number") return;
+		if ("destination" in message && typeof message.destination === "string") {
+			blocked.resolve({ pid: message.pid, destination: message.destination });
+		} else if ("completed" in message && message.completed === true) {
+			blocked.resolve({ pid: message.pid, completed: true });
+		}
+	};
 	const child = Bun.spawn(
 		[
 			process.execPath,
@@ -104,21 +155,15 @@ async function killRestoreAtBoundary(
 		],
 		{
 			stdin: "ignore",
-			stdout: "ignore",
+			stdout: "pipe",
 			stderr: "pipe",
-			ipc(message: unknown) {
-				if (!message || typeof message !== "object" || !("pid" in message) || typeof message.pid !== "number") {
-					return;
-				}
-				if ("destination" in message && typeof message.destination === "string") {
-					blocked.resolve({ pid: message.pid, destination: message.destination });
-				} else if ("completed" in message && message.completed === true) {
-					blocked.resolve({ pid: message.pid, completed: true });
-				}
-			},
+			ipc: receive,
 		},
 	);
 	const stderr = new Response(child.stderr).text();
+	const signalReader = (async () => {
+		for await (const message of readJsonl<unknown>(child.stdout)) receive(message);
+	})().catch(error => blocked.reject(error));
 	try {
 		const reached = await Promise.race([
 			blocked.promise,
@@ -140,6 +185,7 @@ async function killRestoreAtBoundary(
 	} finally {
 		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 		await child.exited;
+		await signalReader;
 	}
 }
 
@@ -166,10 +212,7 @@ test("a session archived by gc resumes by id and comes back byte for byte", asyn
 	expect(match?.scope).toBe("archive");
 	expect(match?.session.id).toBe(SESSION_ID);
 
-	const manager = await SessionManager.open(match?.session.path ?? "", undefined, undefined, {
-		suppressBreadcrumb: true,
-		throwIfMissing: true,
-	});
+	const manager = await openSession(match?.session.path ?? "");
 	try {
 		expect(manager.getSessionFile()).toBe(sessionFile);
 		expect(await fs.readFile(sessionFile)).toEqual(original);
@@ -407,9 +450,7 @@ test("a damaged archive is reported as unreadable, not as a session that does no
 	expect(match?.scope).toBe("archive");
 	expect(match?.session.path).toBe(archiveFile);
 
-	await expect(
-		SessionManager.open(archiveFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
-	).rejects.toThrow(archiveFile);
+	await expect(openSession(archiveFile)).rejects.toThrow(archiveFile);
 	const dryRun = await runGcCommand({ flags: { agentDir: root, restore: SESSION_ID, json: true } });
 	expect(dryRun.restore?.sessionPath).toBeUndefined();
 	expect(dryRun.restore?.errors.join("\n")).toContain("cannot be read");
@@ -444,10 +485,7 @@ test("an archive resume queued behind maintenance loads turns appended before th
 	const resume: { opening?: Promise<SessionManager> } = {};
 	try {
 		const queuedResume = await withGcLock(root, async () => {
-			const opening = SessionManager.open(archiveFile, undefined, undefined, {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			});
+			const opening = openSession(archiveFile);
 			resume.opening = opening;
 			// Signal on the real failed lock acquisition, after open's archive
 			// reads. No clock delay decides which snapshot the reader sees. A
@@ -508,12 +546,19 @@ test("a restore whose artifact tree did not come back can be finished by a retry
 	expect(await Bun.file(archiveFile).exists()).toBe(false);
 });
 
-test("a restore refuses an archive that is not the session already at that path", async () => {
+test("a same-id content mismatch remains readable but never completes or clears its archived source", async () => {
 	await archiveEverything();
-	await Bun.write(sessionFile, sessionBody(SESSION_ID, "a different conversation", root));
+	const archived = await fs.readFile(archiveFile);
+	const changed = sessionBody(SESSION_ID, "a different conversation", root);
+	await Bun.write(sessionFile, changed);
 
-	await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("different session file");
+	const result = await restoreArchivedSession(archiveFile, root);
+	expect(result.artifactsRestored).toBe(false);
+	expect(result.notRestored.join("\n")).toContain("verified snapshot");
 	expect(await Bun.file(archiveFile).exists()).toBe(true);
+	expect(await fs.readFile(archiveFile)).toEqual(archived);
+	expect(await Bun.file(sessionFile).text()).toBe(changed);
+	expect(await Bun.file(pendingPath()).exists()).toBe(true);
 });
 
 test("a half-restored session that has since been resumed still gets its artifact tree back", async () => {
@@ -693,8 +738,8 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
 				expect(created.mode & 0o7777).toBe(0o700);
 				expect(await fs.readdir(artifacts)).toEqual([]);
 				expect(await fs.readFile(archiveFile)).toEqual(archived);
-				const records = (await fs.readdir(path.dirname(sessionFile))).filter(name =>
-					name.startsWith(`${path.basename(sessionFile)}.restore-create-`),
+				const records = (await fs.readdir(path.dirname(recoveryKey()))).filter(name =>
+					name.startsWith(`${path.basename(recoveryKey())}.restore-create-`),
 				);
 				expect(records).toHaveLength(1);
 			} else {
@@ -872,7 +917,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		await fs.chmod(artifacts, 0o500);
 		const before = await fs.stat(artifacts);
 		try {
-			const prefix = path.join(path.dirname(sessionFile), `.${path.basename(sessionFile)}.restore-mode-`);
+			const prefix = path.join(path.dirname(recoveryKey()), `.${path.basename(recoveryKey())}.restore-mode-`);
 			const temp = await killRestoreAtBoundary(prefix, "recovery-open");
 			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o500);
 			expect(await Bun.file(path.join(artifacts, "missing.txt")).exists()).toBe(false);
@@ -928,24 +973,19 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		try {
 			await killRestoreAtBoundary(path.join(archivedArtifacts, "crash-target.txt"));
 			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o700);
-			expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(true);
-			const recoveryNames = (await fs.readdir(path.dirname(sessionFile))).filter(name =>
-				name.startsWith(`${path.basename(sessionFile)}.restore-mode-`),
+			expect(await Bun.file(pendingPath()).exists()).toBe(true);
+			const recoveryNames = (await fs.readdir(path.dirname(recoveryKey()))).filter(name =>
+				name.startsWith(`${path.basename(recoveryKey())}.restore-mode-`),
 			);
 			expect(recoveryNames).toHaveLength(1);
-			const recoveryFile = path.join(path.dirname(sessionFile), recoveryNames[0]);
+			const recoveryFile = path.join(path.dirname(recoveryKey()), recoveryNames[0]);
 			const recoveryBytes = await Bun.file(recoveryFile).text();
-			// Simulate an older interrupted restore with only its real inode record.
-			await fs.unlink(`${sessionFile}.restore-pending.json`);
+			// A surviving inode journal is still protection even without pending intent.
+			await fs.unlink(pendingPath());
 			const archiveMode = (await fs.stat(archiveFile)).mode & 0o7777;
 			await fs.chmod(archiveFile, 0o000);
 			try {
-				await expect(
-					SessionManager.open(sessionFile, undefined, undefined, {
-						suppressBreadcrumb: true,
-						throwIfMissing: true,
-					}),
-				).rejects.toThrow(archiveRestoreCommand(archiveFile));
+				await expect(openSession(sessionFile)).rejects.toThrow(archiveRestoreCommand(archiveFile));
 				expect(await Bun.file(recoveryFile).text()).toBe(recoveryBytes);
 			} finally {
 				await fs.chmod(archiveFile, archiveMode);
@@ -978,13 +1018,9 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			expect((await fs.stat(moved)).mode & 0o7777).toBe(0o700);
 			expect(await Bun.file(recoveryFile).text()).toBe(recoveryBytes);
 			expect(await Bun.file(path.join(archivedArtifacts, "crash-target.txt")).text()).toBe("MISSING-ARTIFACT\n");
-			const incomplete = await SessionManager.open(archiveFile, undefined, undefined, {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			});
+			const incomplete = await openSession(archiveFile);
 			try {
-				const notices: SessionStorageNotice[] = [];
-				incomplete.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+				const notices = archiveNotices(incomplete);
 				expect(notices).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
 			} finally {
 				await incomplete.close();
@@ -1078,10 +1114,20 @@ test("incomplete restoration opens with notice and log, protects GC sources, the
 				type: "message",
 				id: "replay",
 				parentId: "m2",
-				message: { role: "assistant", content: [], providerPayload: { type: "geminiNativeContent", content: [] } },
+				message: {
+					role: "assistant",
+					content: [],
+					usage: makeAssistantMessage().usage,
+					providerPayload: { type: "geminiNativeContent", content: [] },
+				},
 			},
 			{ type: "message", id: "boundary", parentId: "replay", message: { role: "user", content: "next" } },
-			{ type: "message", id: "latest", parentId: "boundary", message: { role: "assistant", content: [] } },
+			{
+				type: "message",
+				id: "latest",
+				parentId: "boundary",
+				message: { role: "assistant", content: [], usage: makeAssistantMessage().usage },
+			},
 		]
 			.map(entry => JSON.stringify(entry))
 			.join("\n")}\n`,
@@ -1093,10 +1139,7 @@ test("incomplete restoration opens with notice and log, protects GC sources, the
 	const currentId = "01a18630-42ae-7117-ba7c-029b1eee0f4c";
 	const currentFile = await writeSession("2026-01-02T00-00-00-000Z", currentId, "CURRENT-SESSION\n");
 	const currentBytes = await fs.readFile(currentFile);
-	const current = await SessionManager.open(currentFile, undefined, undefined, {
-		suppressBreadcrumb: true,
-		throwIfMissing: true,
-	});
+	const current = await openSession(currentFile);
 	const warnings = spyOn(logger, "warn").mockImplementation(() => {});
 	const stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
 	let unsubscribeRpc: (() => void) | undefined;
@@ -1105,8 +1148,7 @@ test("incomplete restoration opens with notice and log, protects GC sources, the
 		expect(current.getSessionFile()).toBe(sessionFile);
 		expect(current.getSessionId()).toBe(SESSION_ID);
 		expect(await fs.readFile(currentFile)).toEqual(currentBytes);
-		const notices: SessionStorageNotice[] = [];
-		current.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+		const notices = archiveNotices(current);
 		expect(notices).toMatchObject([
 			{
 				reason: "archive-recovery",
@@ -1127,26 +1169,19 @@ test("incomplete restoration opens with notice and log, protects GC sources, the
 		expect(frames).toMatchObject([{ type: "notice", level: "warning", source: "session-archive" }]);
 		expect(JSON.stringify(frames)).toContain(archivedArtifact);
 		expect(JSON.stringify(frames)).toContain("omp gc --restore");
-		const fromArchive = await SessionManager.open(archiveFile, undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
+		const fromArchive = await openSession(archiveFile);
 		try {
 			await fromArchive.newSession();
-			const fresh: SessionStorageNotice[] = [];
-			fromArchive.onPersistenceNotice(notice => fresh.push(notice), { includeArchive: true });
+			const fresh = archiveNotices(fromArchive);
 			expect(fresh).toEqual([]);
-			expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(true);
+			expect(await Bun.file(pendingPath()).exists()).toBe(true);
 		} finally {
 			await fromArchive.close();
 		}
 		expect(await Bun.file(sessionFile).exists()).toBe(true);
 		const match = await resolveResumableSession(SESSION_ID, root, path.dirname(sessionFile));
 		expect(match?.session.path).toBe(sessionFile);
-		const fromId = await SessionManager.open(match?.session.path ?? "", undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
+		const fromId = await openSession(match?.session.path ?? "");
 		await fromId.close();
 		const warningCount = warnings.mock.calls.length;
 		await current.setSessionFile(sessionFile);
@@ -1154,7 +1189,7 @@ test("incomplete restoration opens with notice and log, protects GC sources, the
 		expect(frames).toHaveLength(1);
 		expect(warnings.mock.calls).toHaveLength(warningCount);
 		expect(await fs.readFile(currentFile)).toEqual(currentBytes);
-		const pendingFile = `${sessionFile}.restore-pending.json`;
+		const pendingFile = pendingPath();
 		const pending = await fs.readFile(pendingFile);
 		const old = new Date(Date.now() - 30 * 86_400_000);
 		for (const file of [sessionFile, archiveFile, archivedArtifact, pendingFile]) await fs.utimes(file, old, old);
@@ -1185,9 +1220,7 @@ test("incomplete restoration opens with notice and log, protects GC sources, the
 		// A missing archive mount must not make unseen blob references look
 		// reclaimable. Its local pending record is still available to GC.
 		const blobBytes = "UNRESTORED-BLOB-SOURCE\n";
-		const hash = new Bun.CryptoHasher("sha256").update(blobBytes).digest("hex");
-		const blob = path.join(getBlobsDir(root), hash);
-		await Bun.write(blob, blobBytes);
+		const { path: blob } = await new BlobStore(getBlobsDir(root)).put(Buffer.from(blobBytes));
 		await fs.utimes(blob, old, old);
 		const archiveRoot = getArchivedSessionsDir(root);
 		const offline = `${archiveRoot}.offline`;
@@ -1227,16 +1260,12 @@ test("incomplete restoration opens with notice and log, protects GC sources, the
 		await fs.rmdir(conflict);
 
 		await current.setSessionFile(sessionFile);
-		const replayed: SessionStorageNotice[] = [];
-		current.onPersistenceNotice(notice => replayed.push(notice), { includeArchive: true });
+		const replayed = archiveNotices(current);
 		expect(replayed).toEqual([]);
 		expect(notices).toHaveLength(1);
 		expect(frames).toHaveLength(1);
-		expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(false);
-		const resumed = await SessionManager.open(sessionFile, undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
+		expect(await Bun.file(pendingPath()).exists()).toBe(false);
+		const resumed = await openSession(sessionFile);
 		try {
 			expect(resumed.getSessionFile()).toBe(sessionFile);
 			expect(resumed.getSessionId()).toBe(SESSION_ID);
@@ -1272,7 +1301,7 @@ test.skipIf(process.platform === "win32")(
 		expect(await Bun.file(nestedFile).exists()).toBe(false);
 		const archived = await fs.readFile(nestedArchive);
 		const parent = await fs.readFile(sessionFile);
-		const pendingFile = `${nestedFile}.restore-pending.json`;
+		const pendingFile = pendingPath("nested-source");
 		const pending = await fs.readFile(pendingFile);
 		const old = new Date(Date.now() - 30 * 86_400_000);
 		for (const file of [sessionFile, nestedArchive, source, destination, pendingFile]) {
@@ -1302,15 +1331,11 @@ test.skipIf(process.platform === "win32")(
 		expect(await Bun.file(source).text()).toBe("NESTED-ARCHIVE-SOURCE\n");
 		expect(await fs.readFile(pendingFile)).toEqual(pending);
 		expect((await fs.stat(destination)).isDirectory()).toBe(true);
-		const manager = await SessionManager.open(nestedArchive, undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
+		const manager = await openSession(nestedArchive);
 		try {
 			expect(manager.getSessionFile()).toBe(nestedFile);
 			expect(manager.getSessionId()).toBe("nested-source");
-			const notices: SessionStorageNotice[] = [];
-			manager.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+			const notices = archiveNotices(manager);
 			expect(notices).toMatchObject([{ reason: "archive-recovery", archiveFile: nestedArchive }]);
 			expect(await fs.readFile(nestedArchive)).toEqual(archived);
 		} finally {
@@ -1325,7 +1350,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		const original = await fs.readFile(sessionFile);
 		const bucket = path.dirname(sessionFile);
 		const mode = (await fs.stat(bucket)).mode & 0o7777;
-		const pendingFile = `${sessionFile}.restore-pending.json`;
+		const pendingFile = pendingPath();
 		const prompt = "APPENDED-AFTER-RECOVERY-INSPECTION";
 		const appended = `${JSON.stringify({
 			type: "message",
@@ -1336,22 +1361,18 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		await expect(fs.lstat(archiveFile)).rejects.toMatchObject({ code: "ENOENT" });
 		await fs.chmod(bucket, 0o100);
 		const warnings = spyOn(logger, "warn").mockImplementation(() => {
-			appendFileSync(sessionFile, appended);
+			fsSync.appendFileSync(sessionFile, appended);
 		});
 		try {
 			await expect(fs.readdir(bucket)).rejects.toMatchObject({ code: "EACCES" });
 			await expect(fs.lstat(pendingFile)).rejects.toMatchObject({ code: "ENOENT" });
 			expect(await fs.readFile(sessionFile)).toEqual(original);
-			const manager = await SessionManager.open(sessionFile, undefined, undefined, {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			});
+			const manager = await openSession(sessionFile);
 			try {
 				expect(manager.getSessionFile()).toBe(sessionFile);
 				expect(manager.getSessionId()).toBe(SESSION_ID);
 				expect(JSON.stringify(manager.getEntries())).toContain(prompt);
-				const notices: SessionStorageNotice[] = [];
-				manager.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+				const notices = archiveNotices(manager);
 				expect(notices).toEqual([]);
 				expect(warnings.mock.calls).toHaveLength(1);
 				expect(warnings.mock.calls[0][1]?.path).toBe(bucket);
@@ -1389,9 +1410,7 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
 		try {
 			await expect(fs.readdir(bucket)).rejects.toMatchObject({ code: "EACCES" });
 			expect((await fs.lstat(pendingFile)).isFile()).toBe(true);
-			await expect(
-				SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
-			).rejects.toThrow(archiveRestoreCommand(archiveFile));
+			await expect(openSession(sessionFile)).rejects.toThrow(archiveRestoreCommand(archiveFile));
 			expect(warnings.mock.calls).toHaveLength(0);
 			expect(await fs.readFile(sessionFile)).toEqual(original);
 			expect(await fs.readFile(pendingFile, "utf8")).toBe(record);
@@ -1414,21 +1433,17 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		const warnings = spyOn(logger, "warn").mockImplementation(() => {});
 		try {
 			await expect(fs.access(archiveFile)).rejects.toMatchObject({ code: "EACCES" });
-			const manager = await SessionManager.open(sessionFile, undefined, undefined, {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			});
+			const manager = await openSession(sessionFile);
 			try {
 				expect(manager.getSessionFile()).toBe(sessionFile);
 				expect(manager.getSessionId()).toBe(SESSION_ID);
-				const notices: SessionStorageNotice[] = [];
-				manager.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+				const notices = archiveNotices(manager);
 				expect(notices).toEqual([]);
 				expect(warnings.mock.calls).toHaveLength(1);
 				expect(warnings.mock.calls[0][1]?.path).toBe(archiveFile);
 				expect(String(warnings.mock.calls[0][1]?.error)).toContain("EACCES");
 				expect(await fs.readFile(sessionFile)).toEqual(original);
-				expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(false);
+				expect(await Bun.file(pendingPath()).exists()).toBe(false);
 			} finally {
 				await manager.close();
 			}
@@ -1440,45 +1455,47 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 );
 
 test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-	"a durable incomplete restore holds an unreadable or damaged archive open and preserves a failed switch",
+	"a readable matching session remains available with notice through unreadable or damaged archive sources",
 	async () => {
 		const artifacts = sessionFile.slice(0, -".jsonl".length);
 		await Bun.write(path.join(artifacts, "sub.jsonl"), "ARCHIVED\n");
 		await archiveEverything();
 		await fs.mkdir(path.join(artifacts, "sub.jsonl"), { recursive: true });
-		const partial = await SessionManager.open(archiveFile, undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
+		const partial = await openSession(archiveFile);
 		await partial.close();
-		const pendingFile = `${sessionFile}.restore-pending.json`;
+		const pendingFile = pendingPath();
 		const pending = await fs.readFile(pendingFile);
 		const archived = await fs.readFile(archiveFile);
 		const currentId = "01a18630-42ae-7117-ba7c-029b1eee0f4c";
 		const currentFile = await writeSession("2026-01-02T00-00-00-000Z", currentId);
 		const bytes = await fs.readFile(currentFile);
-		const current = await SessionManager.open(currentFile, undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
+		const current = await openSession(currentFile);
 		try {
 			await fs.chmod(archiveFile, 0o000);
-			await expect(
-				SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
-			).rejects.toThrow(archiveRestoreCommand(archiveFile));
-			await expect(
-				SessionManager.open(archiveFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
-			).rejects.toThrow(archiveRestoreCommand(archiveFile));
-			await expect(current.setSessionFile(sessionFile)).rejects.toThrow("EACCES");
-			expect(current.getSessionFile()).toBe(currentFile);
-			expect(current.getSessionId()).toBe(currentId);
+			for (const file of [sessionFile, archiveFile]) {
+				const readable = await openSession(file);
+				try {
+					expect(readable.getSessionId()).toBe(SESSION_ID);
+					expect(archiveNotices(readable)).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
+				} finally {
+					await readable.close();
+				}
+			}
+			await current.setSessionFile(sessionFile);
+			expect(current.getSessionFile()).toBe(sessionFile);
+			expect(current.getSessionId()).toBe(SESSION_ID);
+			expect(archiveNotices(current)).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
 			expect(await fs.readFile(currentFile)).toEqual(bytes);
 			expect(await fs.readFile(pendingFile)).toEqual(pending);
 			await fs.chmod(archiveFile, 0o600);
 			await Bun.write(archiveFile, "DAMAGED GZIP\n");
-			await expect(
-				SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true }),
-			).rejects.toThrow("damaged");
+			const damaged = await openSession(sessionFile);
+			try {
+				expect(damaged.getSessionId()).toBe(SESSION_ID);
+				expect(JSON.stringify(archiveNotices(damaged))).toContain("damaged");
+			} finally {
+				await damaged.close();
+			}
 			expect(await fs.readFile(pendingFile)).toEqual(pending);
 			expect((await fs.stat(path.join(artifacts, "sub.jsonl"))).isDirectory()).toBe(true);
 			await Bun.write(archiveFile, archived);
@@ -1486,13 +1503,9 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			const offline = `${source}.offline`;
 			await fs.rename(source, offline);
 			try {
-				const readable = await SessionManager.open(sessionFile, undefined, undefined, {
-					suppressBreadcrumb: true,
-					throwIfMissing: true,
-				});
+				const readable = await openSession(sessionFile);
 				try {
-					const notices: SessionStorageNotice[] = [];
-					readable.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+					const notices = archiveNotices(readable);
 					expect(notices).toMatchObject([
 						{
 							reason: "archive-recovery",
@@ -1522,26 +1535,31 @@ test.skipIf(process.platform === "win32")(
 		await archiveEverything();
 		await Bun.write(path.join(archiveFile.slice(0, -".jsonl.gz".length), "kept.txt"), "PENDING-WRITE-ARTIFACT\n");
 		const archived = await fs.readFile(archiveFile);
-		const prefix = path.join(path.dirname(sessionFile), `.${path.basename(sessionFile)}.restore-pending.json.`);
+		const prefix = path.join(path.dirname(recoveryKey()), `.${path.basename(recoveryKey())}.restore-pending.json.`);
 		const temp = await killRestoreAtBoundary(prefix, "recovery-open");
 		expect(await Bun.file(sessionFile).exists()).toBe(false);
-		expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(false);
+		expect(await Bun.file(pendingPath()).exists()).toBe(false);
 		const old = new Date(Date.now() - 86_400_000);
-		const temps = (await fs.readdir(path.dirname(sessionFile))).filter(name => name.endsWith(".tmp"));
-		expect(temps).toContain(path.basename(temp));
-		for (const name of temps) await fs.utimes(path.join(path.dirname(sessionFile), name), old, old);
+		const temps: string[] = [];
+		for (const directory of [path.dirname(sessionFile), path.dirname(recoveryKey())]) {
+			for (const name of await fs.readdir(directory)) {
+				if (name.endsWith(".tmp")) temps.push(path.join(directory, name));
+			}
+		}
+		expect(temps).toContain(temp);
+		for (const file of temps) await fs.utimes(file, old, old);
 		const result = await runGcCommand({
 			flags: { agentDir: root, archive: true, apply: true, json: true, retainNewestGlobal: 99 },
 		});
 		expect(result.archive?.deletedTemps).toBe(temps.length);
-		for (const name of temps) {
-			expect(await fs.lstat(path.join(path.dirname(sessionFile), name)).catch(() => undefined)).toBeUndefined();
+		for (const file of temps) {
+			expect(await fs.lstat(file).catch(() => undefined)).toBeUndefined();
 		}
 		expect(await fs.readFile(archiveFile)).toEqual(archived);
 		const restored = await restoreArchivedSession(archiveFile, root);
 		expect(restored.notRestored).toEqual([]);
 		expect(await Bun.file(sessionFile).text()).toContain(PROMPT);
-		expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(false);
+		expect(await Bun.file(pendingPath()).exists()).toBe(false);
 		expect(await Bun.file(archiveFile).exists()).toBe(false);
 	},
 );
@@ -1580,18 +1598,15 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		const archived = await fs.readFile(archiveFile);
 		try {
 			expect(await killRestoreAtBoundary(archivedArtifacts, "archive-cleanup")).toBe(archivedArtifacts);
-			expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(false);
+			expect(await Bun.file(pendingPath()).exists()).toBe(true);
+			expect(await Bun.file(`${recoveryKey()}.restore-complete.json`).exists()).toBe(true);
 			expect(await fs.readFile(archiveFile)).toEqual(archived);
 			expect(await Bun.file(path.join(archivedArtifacts, "kept.txt")).text()).toBe("COMPLETE-ARTIFACT\n");
 			expect(await Bun.file(path.join(artifacts, "kept.txt")).text()).toBe("COMPLETE-ARTIFACT\n");
 			expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o500);
-			const manager = await SessionManager.open(sessionFile, undefined, undefined, {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			});
+			const manager = await openSession(sessionFile);
 			try {
-				const notices: SessionStorageNotice[] = [];
-				manager.onPersistenceNotice(notice => notices.push(notice), { includeArchive: true });
+				const notices = archiveNotices(manager);
 				expect(notices).toEqual([]);
 				expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o500);
 				expect(await Bun.file(path.join(artifacts, "kept.txt")).text()).toBe("COMPLETE-ARTIFACT\n");
@@ -1618,24 +1633,36 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
 	await Bun.write(sessionFile, Bun.gunzipSync(archived));
 	const live = await fs.readFile(sessionFile);
 	const bucket = path.dirname(sessionFile);
+	if (withArtifacts) {
+		await fs.mkdir(path.dirname(recoveryKey()), { recursive: true, mode: 0o500 });
+		await fs.chmod(path.dirname(recoveryKey()), 0o500);
+	}
 	await fs.chmod(sessionFile, 0o400);
 	await fs.chmod(bucket, 0o500);
+	const warnings = spyOn(logger, "warn").mockImplementation(() => {});
 	try {
 		if (withArtifacts) {
-			await expect(
-				SessionManager.open(sessionFile, undefined, undefined, {
-					suppressBreadcrumb: true,
-					throwIfMissing: true,
-				}),
-			).rejects.toThrow("Cannot durably record archive recovery");
+			const manager = await openSession(sessionFile);
+			try {
+				expect(manager.getSessionId()).toBe(SESSION_ID);
+				expect(archiveNotices(manager)).toEqual([]);
+				expect(warnings.mock.calls).toHaveLength(1);
+				expect(warnings.mock.calls[0][1]?.path).toBe(archiveFile);
+				expect(warnings.mock.calls[0][1]?.error).toMatchObject({
+					name: "ArchiveRestoreStateError",
+					cause: { code: "EACCES" },
+				});
+			} finally {
+				await manager.close();
+			}
+			// An explicit archive request still requires durable intent before
+			// starting any artifact recovery, even without an existing record.
+			await expect(openSession(archiveFile)).rejects.toThrow("Cannot durably record archive recovery");
 			expect(await fs.readFile(archiveFile)).toEqual(archived);
 			expect(await Bun.file(source).text()).toBe("READONLY-ARCHIVE-SOURCE\n");
-			expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(false);
+			expect(await Bun.file(pendingPath()).exists()).toBe(false);
 		} else {
-			const manager = await SessionManager.open(sessionFile, undefined, undefined, {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			});
+			const manager = await openSession(sessionFile);
 			try {
 				expect(manager.getSessionId()).toBe(SESSION_ID);
 				expect(await Bun.file(archiveFile).exists()).toBe(false);
@@ -1647,6 +1674,8 @@ test.skipIf(process.platform === "win32" || process.getuid?.() === 0).each([
 		expect((await fs.stat(sessionFile)).mode & 0o7777).toBe(0o400);
 		expect((await fs.stat(bucket)).mode & 0o7777).toBe(0o500);
 	} finally {
+		warnings.mockRestore();
+		if (withArtifacts) await fs.chmod(path.dirname(recoveryKey()), 0o700);
 		await fs.chmod(bucket, 0o700);
 		await fs.chmod(sessionFile, 0o600);
 	}
@@ -1656,25 +1685,20 @@ test.skipIf(process.platform === "win32")(
 	"a legacy archive hidden behind an unavailable configured symlink cannot make its blobs reclaimable",
 	async () => {
 		const bytes = "LEGACY-ARCHIVE-ONLY-BLOB\n";
-		const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-		const blob = path.join(getBlobsDir(root), hash);
-		await Bun.write(blob, bytes);
+		const { path: blob, ref } = await new BlobStore(getBlobsDir(root)).put(Buffer.from(bytes));
 		const store = path.join(root, "archive-store");
 		const offline = `${store}.offline`;
 		await fs.mkdir(store);
 		await fs.symlink(store, path.join(root, "archive"), "dir");
 		await Bun.write(archiveFile, gzipSync(await fs.readFile(sessionFile)));
 		const archivedArtifact = path.join(archiveFile.slice(0, -".jsonl.gz".length), "sub.jsonl");
-		await Bun.write(archivedArtifact, sessionBody("legacy-subagent", `blob:sha256:${hash}`, root));
+		await Bun.write(archivedArtifact, sessionBody("legacy-subagent", ref, root));
 		const old = new Date(Date.now() - 30 * 86_400_000);
 		await fs.utimes(blob, old, old);
 		await fs.rename(store, offline);
 		try {
-			expect(await Bun.file(`${sessionFile}.restore-pending.json`).exists()).toBe(false);
-			const manager = await SessionManager.open(sessionFile, undefined, undefined, {
-				suppressBreadcrumb: true,
-				throwIfMissing: true,
-			});
+			expect(await Bun.file(pendingPath()).exists()).toBe(false);
+			const manager = await openSession(sessionFile);
 			try {
 				expect(manager.getSessionId()).toBe(SESSION_ID);
 			} finally {
@@ -1687,13 +1711,10 @@ test.skipIf(process.platform === "win32")(
 		} finally {
 			await fs.rename(offline, store);
 		}
-		const recovered = await SessionManager.open(sessionFile, undefined, undefined, {
-			suppressBreadcrumb: true,
-			throwIfMissing: true,
-		});
+		const recovered = await openSession(sessionFile);
 		try {
 			const restoredArtifact = path.join(sessionFile.slice(0, -".jsonl".length), "sub.jsonl");
-			expect(await Bun.file(restoredArtifact).text()).toContain(`blob:sha256:${hash}`);
+			expect(await Bun.file(restoredArtifact).text()).toContain(ref);
 			expect(await Bun.file(blob).text()).toBe(bytes);
 			expect(await Bun.file(archiveFile).exists()).toBe(false);
 		} finally {
@@ -1701,3 +1722,729 @@ test.skipIf(process.platform === "win32")(
 		}
 	},
 );
+
+test("compress-only GC preserves incomplete restore sources and APFS scratch while processing idle sessions", async () => {
+	const filler = "COMPRESSIBLE-SESSION-DATA\n".repeat(4096);
+	await Bun.write(sessionFile, sessionBody(SESSION_ID, filler, root));
+	let artifacts = sessionFile.slice(0, -".jsonl".length);
+	let conflict = path.join(artifacts, "blocked.txt");
+	await Bun.write(conflict, filler);
+	await archiveEverything();
+	await fs.mkdir(conflict, { recursive: true });
+	const partial = await restoreArchivedSession(archiveFile, root);
+	expect(partial.artifactsRestored).toBe(false);
+	expect(partial.unrestoredArtifacts).toContain(path.join(archiveFile.slice(0, -".jsonl.gz".length), "blocked.txt"));
+	const mover = await openSession(sessionFile);
+	try {
+		await mover.moveTo(root, path.join(getSessionsDir(root), "--compress-moved--"));
+		sessionFile = mover.getSessionFile()!;
+		artifacts = sessionFile.slice(0, -".jsonl".length);
+		conflict = path.join(artifacts, "blocked.txt");
+	} finally {
+		await mover.close();
+	}
+	const newer = path.join(artifacts, "newer.txt");
+	await Bun.write(newer, filler);
+	const scratchFiles: string[] = [];
+	for (const tree of [artifacts, archiveFile.slice(0, -".jsonl.gz".length)]) {
+		const scratch = path.join(tree, ".omp-gc-compress-retained");
+		await Bun.write(path.join(scratch, ".omp-gc-compress-owner"), "");
+		const file = path.join(scratch, "kept.txt");
+		await Bun.write(file, "UNFINISHED-RESTORE-SCRATCH\n");
+		scratchFiles.push(file);
+	}
+	const control = await writeSession("2026-01-02T00-00-00-000Z", "01a18630-42ae-7117-ba7c-029b1eee0f4c", filler);
+	const protectedFiles = [
+		sessionFile,
+		newer,
+		archiveFile,
+		path.join(archiveFile.slice(0, -".jsonl.gz".length), "blocked.txt"),
+		pendingPath(),
+		...scratchFiles,
+	];
+	const old = new Date(Date.now() - 30 * 86_400_000);
+	for (const file of [...protectedFiles, control]) await fs.utimes(file, old, old);
+	// Both transcripts are real idle candidates: the unfinished restore, not
+	// size, allocation, recency or a live writer, must exclude the first one.
+	expect(await gcCompress.compressCandidate(sessionFile)).toBeDefined();
+	expect(await gcCompress.compressCandidate(control)).toBeDefined();
+	const before = await Promise.all(
+		protectedFiles.map(async file => ({
+			file,
+			bytes: await fs.readFile(file),
+			stat: await fs.stat(file, { bigint: true }),
+		})),
+	);
+	const controlBefore = await fs.stat(control, { bigint: true });
+	const method = spyOn(gcCompress, "compressMethod").mockResolvedValue("apfs");
+	const probe = spyOn(gcCompress, "compressionWorks").mockResolvedValue(true);
+	// Exercise GC's real selection and leases on Linux too. The backend
+	// physically replaces selected inodes, like APFS copy-and-swap, without
+	// requiring an APFS tool. No assertion relies on its returned file count.
+	const backend = spyOn(gcCompress, "compressFilesInPlace").mockImplementation(async candidates => {
+		for (const candidate of candidates) {
+			const temp = sessionStagingPath(candidate.path);
+			try {
+				await fs.copyFile(candidate.path, temp);
+				await fs.utimes(temp, candidate.mtimeMs / 1000, candidate.mtimeMs / 1000);
+				await fs.rename(temp, candidate.path);
+			} finally {
+				await fs.rm(temp, { force: true });
+			}
+		}
+		return { compressed: candidates.length, allocatedAfter: 0, errors: [] };
+	});
+	try {
+		const result = await runGcCommand({
+			flags: { agentDir: root, compress: true, compressAfterDays: 0, apply: true, json: true },
+		});
+		expect(result.compress).toMatchObject({
+			supported: true,
+			method: "apfs",
+			skippedLive: 1,
+			leftoverScratchDirs: 0,
+			errors: [],
+		});
+		expect((await fs.stat(control, { bigint: true })).ino).not.toBe(controlBefore.ino);
+		expect(await Bun.file(control).text()).toBe(sessionBody("01a18630-42ae-7117-ba7c-029b1eee0f4c", filler, root));
+		for (const { file, bytes, stat } of before) {
+			expect(await fs.readFile(file)).toEqual(bytes);
+			expect(await fs.stat(file, { bigint: true })).toMatchObject({
+				dev: stat.dev,
+				ino: stat.ino,
+				mode: stat.mode,
+				uid: stat.uid,
+				gid: stat.gid,
+				size: stat.size,
+				mtimeNs: stat.mtimeNs,
+			});
+		}
+		expect((await fs.stat(conflict)).isDirectory()).toBe(true);
+	} finally {
+		backend.mockRestore();
+		probe.mockRestore();
+		method.mockRestore();
+	}
+});
+
+async function openIncompleteArchive(): Promise<{
+	manager: SessionManager;
+	conflict: string;
+	source: string;
+	archived: Buffer;
+}> {
+	const conflict = path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt");
+	await Bun.write(conflict, "EXACT-ARCHIVED-ARTIFACT\n");
+	await archiveEverything();
+	const archived = await fs.readFile(archiveFile);
+	const source = path.join(archiveFile.slice(0, -".jsonl.gz".length), "blocked.txt");
+	await fs.mkdir(conflict, { recursive: true });
+	return { manager: await openSession(archiveFile), conflict, source, archived };
+}
+
+test("title rewrites and slot updates survive reopen and artifact retry", async () => {
+	const { manager, conflict, source, archived } = await openIncompleteArchive();
+	const pending = await fs.readFile(pendingPath());
+	try {
+		expect(await manager.setSessionName("first title", "user")).toBe(true);
+		expect(await manager.setSessionName("final title", "user")).toBe(true);
+		expect(manager.getSessionFile()).toBe(sessionFile);
+		expect(manager.getSessionId()).toBe(SESSION_ID);
+		expect(await fs.readFile(pendingPath())).toEqual(pending);
+		expect(await fs.readFile(archiveFile)).toEqual(archived);
+		expect(await Bun.file(source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+	} finally {
+		await manager.close();
+	}
+	const reopened = await openSession(sessionFile);
+	try {
+		expect(reopened.getSessionName()).toBe("final title");
+		expect(archiveNotices(reopened)).toMatchObject([{ reason: "archive-recovery", sessionFile, archiveFile }]);
+		const defaultNotices: SessionStorageNotice[] = [];
+		reopened.onPersistenceNotice(notice => defaultNotices.push(notice));
+		expect(defaultNotices).toEqual([]);
+		expect(JSON.stringify(reopened.getEntries())).toContain(PROMPT);
+	} finally {
+		await reopened.close();
+	}
+	await fs.rmdir(conflict);
+	const result = await runGcCommand({ flags: { agentDir: root, restore: archiveFile, apply: true, json: true } });
+	expect(result.restore).toMatchObject({ sessionPath: sessionFile, artifactsRestored: true, errors: [] });
+	const complete = await openSession(sessionFile);
+	try {
+		expect(complete.getSessionName()).toBe("final title");
+		expect(archiveNotices(complete)).toEqual([]);
+		expect(await Bun.file(conflict).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+		expect(await Bun.file(archiveFile).exists()).toBe(false);
+		expect(await Bun.file(pendingPath()).exists()).toBe(false);
+	} finally {
+		await complete.close();
+	}
+});
+
+test("moved incomplete sessions retain notices and GC sources; retry uses the new path", async () => {
+	const { manager, source, archived } = await openIncompleteArchive();
+	const original = sessionFile;
+	const target = path.join(getSessionsDir(root), "--moved--");
+	const cwd = path.join(root, "moved-project");
+	await fs.mkdir(cwd);
+	try {
+		await manager.setSessionName("moved title", "user");
+		await manager.moveTo(cwd, target);
+		sessionFile = path.join(target, path.basename(original));
+		expect(manager.getSessionFile()).toBe(sessionFile);
+		expect(archiveNotices(manager)).toMatchObject([{ reason: "archive-recovery", sessionFile, archiveFile }]);
+	} finally {
+		await manager.close();
+	}
+	expect(await Bun.file(original).exists()).toBe(false);
+	const conflict = path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt");
+	const temp = sessionStagingPath(path.join(path.dirname(conflict), "unfinished.log"));
+	await Bun.write(temp, "PROTECTED-REWRITE-TEMP\n");
+	const pending = await fs.readFile(pendingPath());
+	const live = await fs.readFile(sessionFile);
+	const { path: blob } = await new BlobStore(getBlobsDir(root)).put(Buffer.from("UNFINISHED-RESTORE-BLOB\n"));
+	const old = new Date(Date.now() - 30 * 86_400_000);
+	for (const file of [sessionFile, archiveFile, source, pendingPath(), temp, blob]) await fs.utimes(file, old, old);
+	for (const requested of [sessionFile, archiveFile]) {
+		const reopened = await openSession(requested);
+		try {
+			expect(reopened.getSessionFile()).toBe(sessionFile);
+			expect(reopened.getSessionName()).toBe("moved title");
+			expect(archiveNotices(reopened)).toMatchObject([{ reason: "archive-recovery", sessionFile, archiveFile }]);
+		} finally {
+			await reopened.close();
+		}
+	}
+	const gc = await runGcCommand({
+		flags: {
+			agentDir: root,
+			archive: true,
+			strip: true,
+			compress: true,
+			blobs: true,
+			apply: true,
+			json: true,
+			coldArchiveAfterDays: 0,
+			retainNewestGlobal: 0,
+			retainNewestPerCwd: 0,
+			stripAfterDays: 0,
+			compressAfterDays: 0,
+		},
+	});
+	expect(gc.archive?.archived).toBe(0);
+	expect(gc.archive?.skippedActive).toBeGreaterThan(0);
+	expect(gc.strip?.stripped).toBe(0);
+	expect(gc.strip?.skippedLive).toBeGreaterThan(0);
+	expect(gc.blobs?.deleted).toBe(0);
+	expect(gc.blobs?.errors.join("\n")).toContain("Incomplete archive restore");
+	expect(await fs.readFile(sessionFile)).toEqual(live);
+	expect(await fs.readFile(archiveFile)).toEqual(archived);
+	expect(await fs.readFile(pendingPath())).toEqual(pending);
+	expect(await Bun.file(temp).text()).toBe("PROTECTED-REWRITE-TEMP\n");
+	expect(await Bun.file(blob).text()).toBe("UNFINISHED-RESTORE-BLOB\n");
+	expect(await Bun.file(source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+	await fs.rmdir(conflict);
+	const retried = await restoreArchivedSession(archiveFile, root);
+	expect(retried).toMatchObject({ sessionPath: sessionFile, artifactsRestored: true, notRestored: [] });
+	expect(await Bun.file(conflict).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+	expect(await Bun.file(original).exists()).toBe(false);
+	expect(await Bun.file(pendingPath()).exists()).toBe(false);
+	expect(await Bun.file(archiveFile).exists()).toBe(false);
+});
+
+test("explicit archived A refuses conflicting B while direct B opens without A's notice or lineage", async () => {
+	const { manager, source, archived } = await openIncompleteArchive();
+	await manager.close();
+	const pending = await fs.readFile(pendingPath());
+	const bId = "different-session-B";
+	const b = sessionBody(bId, "B-MUST-NOT-BE-REPLACED\n", root);
+	await Bun.write(sessionFile, b);
+	const direct = await openSession(sessionFile);
+	try {
+		expect(direct.getSessionId()).toBe(bId);
+		expect(archiveNotices(direct)).toEqual([]);
+		expect(JSON.stringify(direct.getEntries())).toContain("B-MUST-NOT-BE-REPLACED");
+		await expect(direct.setSessionFile(archiveFile)).rejects.toThrow("identity conflict");
+		expect(direct.getSessionFile()).toBe(sessionFile);
+		expect(direct.getSessionId()).toBe(bId);
+		expect(archiveNotices(direct)).toEqual([]);
+	} finally {
+		await direct.close();
+	}
+	await expect(openSession(archiveFile)).rejects.toThrow("identity conflict");
+	const result = await runGcCommand({ flags: { agentDir: root, restore: archiveFile, apply: true, json: true } });
+	expect(result.restore?.errors.join("\n")).toContain("identity conflict");
+	expect(await Bun.file(sessionFile).text()).toBe(b);
+	expect(await fs.readFile(pendingPath())).toEqual(pending);
+	expect(await fs.readFile(archiveFile)).toEqual(archived);
+	expect(await Bun.file(source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+});
+
+test.each(["user", "tool", "header", "beyond-truncation-boundary"] as const)(
+	"same entry ids never verify changed %s contents or let a later title rewrite certify them",
+	async kind => {
+		const marker = kind === "beyond-truncation-boundary" ? `${"x".repeat(500_001)}ORIGINAL-END` : "ORIGINAL-CONTENT";
+		if (kind === "tool") {
+			await fs.appendFile(
+				sessionFile,
+				`${JSON.stringify({
+					type: "message",
+					id: "tool-result",
+					parentId: "m2",
+					message: {
+						role: "toolResult",
+						toolCallId: "call-1",
+						toolName: "read",
+						content: [{ type: "text", text: marker }],
+						isError: false,
+						timestamp: 1,
+					},
+				})}\n`,
+			);
+		} else if (kind === "header") {
+			await Bun.write(
+				sessionFile,
+				sessionBody(SESSION_ID, PROMPT, root).replace(
+					'"type":"session",',
+					`"type":"session","unknownHeaderContent":"${marker}",`,
+				),
+			);
+		} else {
+			await Bun.write(sessionFile, sessionBody(SESSION_ID, marker, root));
+		}
+		const { manager, conflict, source, archived } = await openIncompleteArchive();
+		await manager.close();
+		const pending = await fs.readFile(pendingPath());
+		const original = await Bun.file(sessionFile).text();
+		const changed = original.replace(
+			kind === "beyond-truncation-boundary" ? "ORIGINAL-END" : marker,
+			"CHANGED-CONTENT",
+		);
+		expect(changed).not.toBe(original);
+		await Bun.write(sessionFile, changed);
+		await fs.rmdir(conflict);
+		const retried = await restoreArchivedSession(archiveFile, root);
+		expect(retried.artifactsRestored).toBe(false);
+		expect(retried.notRestored.join("\n")).toContain("verified snapshot");
+		expect(await Bun.file(sessionFile).text()).toBe(changed);
+		for (const file of [sessionFile, archiveFile]) {
+			const readable = await openSession(file);
+			try {
+				expect(readable.getSessionFile()).toBe(sessionFile);
+				expect(readable.getSessionId()).toBe(SESSION_ID);
+				expect(archiveNotices(readable)).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
+				if (kind !== "beyond-truncation-boundary") {
+					expect(await readable.setSessionName("still readable", "user")).toBe(true);
+				}
+			} finally {
+				await readable.close();
+			}
+		}
+		const cli = await runGcCommand({ flags: { agentDir: root, restore: archiveFile, apply: true, json: true } });
+		expect(cli.restore?.artifactsRestored).toBe(false);
+		expect(cli.restore?.notRestored.join("\n")).toContain("verified snapshot");
+		expect(cli.restore?.errors.join("\n")).toContain("verified snapshot");
+		expect(await fs.readFile(archiveFile)).toEqual(archived);
+		expect(await fs.readFile(pendingPath())).toEqual(pending);
+		expect(await Bun.file(source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+		expect(await Bun.file(conflict).exists()).toBe(false);
+	},
+);
+
+test("pre-v3 random-id migration remains recoverable after a verified rewrite", async () => {
+	const legacyEntries = [
+		{ type: "session", version: 1, id: SESSION_ID, timestamp: "2026-01-01T00:00:00.000Z", cwd: root },
+		{ type: "message", message: { role: "user", content: PROMPT } },
+		{ type: "message", message: makeAssistantMessage() },
+	];
+	await Bun.write(sessionFile, `${legacyEntries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	const { manager, conflict, archived } = await openIncompleteArchive();
+	let ids: string[];
+	try {
+		ids = manager.getEntries().map(entry => entry.id);
+		expect(ids.every(id => typeof id === "string" && id.length > 0)).toBe(true);
+		await manager.setSessionName("migrated title", "user");
+		expect(await fs.readFile(archiveFile)).toEqual(archived);
+	} finally {
+		await manager.close();
+	}
+	const reopened = await openSession(sessionFile);
+	try {
+		expect(
+			reopened
+				.getEntries()
+				.slice(0, ids!.length)
+				.map(entry => entry.id),
+		).toEqual(ids!);
+		expect(archiveNotices(reopened)).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
+	} finally {
+		await reopened.close();
+	}
+	await fs.rmdir(conflict);
+	expect(await restoreArchivedSession(archiveFile, root)).toMatchObject({
+		sessionPath: sessionFile,
+		artifactsRestored: true,
+		notRestored: [],
+	});
+	expect(await Bun.file(conflict).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+	expect(await Bun.file(archiveFile).exists()).toBe(false);
+});
+
+test.each([
+	"pending-link",
+	"pending-linked",
+	"rewrite-link",
+	"rewrite-linked",
+	"rewrite-publish",
+	"location-link",
+	"location-linked",
+	"move-transcript",
+	"move-artifacts",
+	"move-header",
+	"complete-link",
+	"complete-linked",
+] as const)("SIGKILL at %s preserves discoverable lineage and original sources for real retry", async boundary => {
+	const original = sessionFile;
+	const moving = boundary.startsWith("move-") || boundary.startsWith("location-");
+	const initial = boundary.startsWith("pending-") || boundary.startsWith("complete-");
+	const source = path.join(archiveFile.slice(0, -".jsonl.gz".length), "blocked.txt");
+	if (initial) {
+		await archiveEverything();
+		await Bun.write(source, "EXACT-ARCHIVED-ARTIFACT\n");
+	} else {
+		const partial = await openIncompleteArchive();
+		await partial.manager.close();
+	}
+	const archived = await fs.readFile(archiveFile);
+	const moved = path.join(root, "moved-sessions", path.basename(original));
+	await fs.mkdir(path.join(root, "moved-project"), { recursive: true });
+	let trigger: string;
+	if (boundary.startsWith("pending-")) {
+		trigger = pendingPath();
+	} else if (boundary.startsWith("location-")) {
+		trigger = `${recoveryKey()}.restore-location-`;
+	} else if (boundary === "rewrite-link" || boundary === "rewrite-linked") {
+		trigger = `${recoveryKey()}.restore-snapshot-`;
+	} else if (boundary === "move-artifacts") {
+		trigger = moved.slice(0, -".jsonl".length);
+	} else if (boundary.startsWith("complete-")) {
+		trigger = `${recoveryKey()}.restore-complete.json`;
+	} else {
+		trigger = moving ? moved : original;
+	}
+	await killRestoreAtBoundary(trigger, boundary);
+	expect(await fs.readFile(archiveFile)).toEqual(archived);
+	expect(await Bun.file(source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+	const pendingExpected = boundary !== "pending-link";
+	expect(await Bun.file(pendingPath()).exists()).toBe(pendingExpected);
+	if (pendingExpected) {
+		const old = new Date(Date.now() - 30 * 86_400_000);
+		await fs.utimes(pendingPath(), old, old);
+		const gc = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true, json: true } });
+		expect(gc.blobs?.deleted).toBe(0);
+		expect(gc.blobs?.errors.join("\n")).toContain("Incomplete archive restore");
+	}
+	const movedTranscript = await Bun.file(moved).exists();
+	const live = movedTranscript ? moved : original;
+	if (!initial) {
+		for (const file of [original, moved]) {
+			const conflict = path.join(file.slice(0, -".jsonl".length), "blocked.txt");
+			const stat = await fs.lstat(conflict).catch(() => undefined);
+			if (stat?.isDirectory()) await fs.rmdir(conflict);
+		}
+	}
+	const restored = await restoreArchivedSession(archiveFile, root);
+	expect(restored).toMatchObject({ sessionPath: live, artifactsRestored: true, notRestored: [] });
+	expect(await Bun.file(path.join(live.slice(0, -".jsonl".length), "blocked.txt")).text()).toBe(
+		"EXACT-ARCHIVED-ARTIFACT\n",
+	);
+	expect(await Bun.file(pendingPath()).exists()).toBe(false);
+	expect(await Bun.file(archiveFile).exists()).toBe(false);
+	if (movedTranscript) expect(await Bun.file(original).exists()).toBe(false);
+	const reopened = await openSession(live);
+	try {
+		expect(reopened.getSessionId()).toBe(SESSION_ID);
+		expect(archiveNotices(reopened)).toEqual([]);
+		if (boundary === "rewrite-publish") expect(reopened.getSessionName()).toBe("crash title");
+	} finally {
+		await reopened.close();
+	}
+});
+
+test.each(["mode", "stage"] as const)(
+	"a move retains a real killed %s journal and retry repairs its bound inode or stage at the recorded location",
+	async kind => {
+		const original = sessionFile;
+		const artifacts = original.slice(0, -".jsonl".length);
+		await Bun.write(path.join(artifacts, "missing.txt"), "RECOVERED-AFTER-MOVE\n");
+		await archiveEverything();
+		const archiveArtifacts = archiveFile.slice(0, -".jsonl.gz".length);
+		await fs.chmod(archiveArtifacts, 0o500);
+		await Bun.write(artifacts, "INITIAL-ARTIFACT-KIND-CONFLICT\n");
+		const manager = await openSession(archiveFile);
+		expect(archiveNotices(manager)).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
+		await fs.unlink(artifacts);
+		if (kind === "mode") {
+			await Bun.write(path.join(artifacts, "newer.txt"), "NEWER-LIVE-BYTES\n");
+			await fs.chmod(artifacts, 0o500);
+		}
+		const originalInode = kind === "mode" ? await fs.stat(artifacts) : undefined;
+		const moved = path.join(getSessionsDir(root), "--journal-moved--", path.basename(original));
+		const movedArtifacts = moved.slice(0, -".jsonl".length);
+		try {
+			const pausedCopy = await killRestoreAtBoundary(path.join(archiveArtifacts, "missing.txt"));
+			const journals = (await fs.readdir(path.dirname(recoveryKey()))).filter(name =>
+				name.startsWith(`${path.basename(recoveryKey())}.restore-${kind}-`),
+			);
+			expect(journals).toHaveLength(1);
+			let journalFile = path.join(path.dirname(recoveryKey()), journals[0]);
+			const legacyJournal = path.join(
+				path.dirname(original),
+				journals[0].replace(path.basename(recoveryKey()), path.basename(original)),
+			);
+			await fs.rename(journalFile, legacyJournal);
+			journalFile = legacyJournal;
+			const journal = await fs.readFile(journalFile);
+			if (kind === "mode") expect((await fs.stat(artifacts)).mode & 0o7777).toBe(0o700);
+			else expect((await fs.stat(path.dirname(pausedCopy))).isDirectory()).toBe(true);
+			await manager.moveTo(root, path.dirname(moved));
+			expect(manager.getSessionFile()).toBe(moved);
+			expect(await fs.readFile(journalFile)).toEqual(journal);
+			await manager.close();
+			const collected = await runGcCommand({
+				flags: {
+					agentDir: root,
+					archive: true,
+					strip: true,
+					blobs: true,
+					apply: true,
+					json: true,
+					coldArchiveAfterDays: 0,
+					retainNewestGlobal: 0,
+					retainNewestPerCwd: 0,
+					stripAfterDays: 0,
+				},
+			});
+			expect(collected.archive?.archived).toBe(0);
+			expect(collected.blobs?.deleted).toBe(0);
+			expect(await fs.readFile(journalFile)).toEqual(journal);
+			const restored = await restoreArchivedSession(archiveFile, root);
+			expect(restored).toMatchObject({ sessionPath: moved, artifactsRestored: true, notRestored: [] });
+			expect(await Bun.file(path.join(movedArtifacts, "missing.txt")).text()).toBe("RECOVERED-AFTER-MOVE\n");
+			expect((await fs.stat(movedArtifacts)).mode & 0o7777).toBe(0o500);
+			if (originalInode) {
+				const current = await fs.stat(movedArtifacts);
+				expect({ dev: current.dev, ino: current.ino, uid: current.uid, gid: current.gid }).toEqual({
+					dev: originalInode.dev,
+					ino: originalInode.ino,
+					uid: originalInode.uid,
+					gid: originalInode.gid,
+				});
+				expect(await Bun.file(path.join(movedArtifacts, "newer.txt")).text()).toBe("NEWER-LIVE-BYTES\n");
+			} else {
+				expect(await fs.lstat(path.dirname(pausedCopy)).catch(() => undefined)).toBeUndefined();
+			}
+			expect(await Bun.file(journalFile).exists()).toBe(false);
+			expect(await Bun.file(original).exists()).toBe(false);
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+		} finally {
+			await manager.close();
+			for (const directory of [artifacts, movedArtifacts, archiveArtifacts]) {
+				await fs.chmod(directory, 0o700).catch(() => undefined);
+			}
+		}
+	},
+);
+
+test("offline archives retain lineage through title changes, moves and source retry", async () => {
+	const partial = await openIncompleteArchive();
+	await partial.manager.close();
+	const original = sessionFile;
+	const offline = `${archiveFile}.offline`;
+	const moved = path.join(getSessionsDir(root), "--offline-moved--", path.basename(original));
+	await fs.rename(archiveFile, offline);
+	try {
+		const readable = await openSession(sessionFile);
+		try {
+			expect(archiveNotices(readable)).toMatchObject([{ reason: "archive-recovery", archiveFile }]);
+			expect(await readable.setSessionName("renamed while offline", "user")).toBe(true);
+			await readable.moveTo(root, path.dirname(moved));
+			expect(readable.getSessionFile()).toBe(moved);
+		} finally {
+			await readable.close();
+		}
+		const explicit = await openSession(archiveFile);
+		try {
+			expect(explicit.getSessionFile()).toBe(moved);
+			expect(explicit.getSessionName()).toBe("renamed while offline");
+			expect(archiveNotices(explicit)).toMatchObject([
+				{ reason: "archive-recovery", sessionFile: moved, archiveFile },
+			]);
+		} finally {
+			await explicit.close();
+		}
+		expect(await fs.readFile(offline)).toEqual(partial.archived);
+		expect(await Bun.file(partial.source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+	} finally {
+		await fs.rename(offline, archiveFile);
+	}
+	await fs.rmdir(path.join(moved.slice(0, -".jsonl".length), "blocked.txt"));
+	expect(await restoreArchivedSession(archiveFile, root)).toMatchObject({
+		sessionPath: moved,
+		artifactsRestored: true,
+		notRestored: [],
+	});
+	expect(await Bun.file(original).exists()).toBe(false);
+	expect(await Bun.file(archiveFile).exists()).toBe(false);
+	expect(await Bun.file(path.join(moved.slice(0, -".jsonl".length), "blocked.txt")).text()).toBe(
+		"EXACT-ARCHIVED-ARTIFACT\n",
+	);
+});
+
+test("parent moves bind nested recovery before relocating their artifact tree", async () => {
+	const parentFile = sessionFile;
+	const nestedId = "nested-move-lineage";
+	const nestedFile = path.join(parentFile.slice(0, -".jsonl".length), "nested.jsonl");
+	const nestedArchive = path.join(
+		getArchivedSessionsDir(root),
+		`${path.relative(getSessionsDir(root), nestedFile)}.gz`,
+	);
+	const nestedSource = path.join(nestedArchive.slice(0, -".jsonl.gz".length), "blocked.txt");
+	await Bun.write(nestedArchive, gzipSync(Buffer.from(sessionBody(nestedId, "NESTED-MOVE-CONTENT\n", root))));
+	await Bun.write(nestedSource, "NESTED-ARCHIVED-ARTIFACT\n");
+	await fs.mkdir(path.join(nestedFile.slice(0, -".jsonl".length), "blocked.txt"), { recursive: true });
+	const nested = await openSession(nestedArchive);
+	try {
+		expect(archiveNotices(nested)).toMatchObject([{ reason: "archive-recovery", archiveFile: nestedArchive }]);
+	} finally {
+		await nested.close();
+	}
+	const pending = await fs.readFile(pendingPath(nestedId));
+	const parent = await openSession(parentFile);
+	const target = path.join(getSessionsDir(root), "--nested-moved--");
+	const movedParent = path.join(target, path.basename(parentFile));
+	const movedNested = path.join(movedParent.slice(0, -".jsonl".length), "nested.jsonl");
+	try {
+		await parent.moveTo(root, target);
+		expect(parent.getSessionFile()).toBe(movedParent);
+	} finally {
+		await parent.close();
+	}
+	expect(await Bun.file(nestedFile).exists()).toBe(false);
+	const readable = await openSession(movedNested);
+	try {
+		expect(readable.getSessionId()).toBe(nestedId);
+		expect(archiveNotices(readable)).toMatchObject([
+			{ reason: "archive-recovery", sessionFile: movedNested, archiveFile: nestedArchive },
+		]);
+	} finally {
+		await readable.close();
+	}
+	const old = new Date(Date.now() - 30 * 86_400_000);
+	await fs.utimes(movedParent, old, old);
+	await fs.utimes(movedNested, old, old);
+	const result = await runGcCommand({
+		flags: {
+			agentDir: root,
+			archive: true,
+			strip: true,
+			apply: true,
+			json: true,
+			coldArchiveAfterDays: 0,
+			retainNewestGlobal: 0,
+			retainNewestPerCwd: 0,
+			stripAfterDays: 0,
+		},
+	});
+	expect(result.archive?.archived).toBe(0);
+	expect(result.archive?.skippedActive).toBeGreaterThan(0);
+	expect(await fs.readFile(pendingPath(nestedId))).toEqual(pending);
+	expect(await Bun.file(nestedSource).text()).toBe("NESTED-ARCHIVED-ARTIFACT\n");
+	await fs.rmdir(path.join(movedNested.slice(0, -".jsonl".length), "blocked.txt"));
+	expect(await restoreArchivedSession(nestedArchive, root)).toMatchObject({
+		sessionPath: movedNested,
+		artifactsRestored: true,
+		notRestored: [],
+	});
+	expect(await Bun.file(nestedFile).exists()).toBe(false);
+	expect(await Bun.file(path.join(movedNested.slice(0, -".jsonl".length), "blocked.txt")).text()).toBe(
+		"NESTED-ARCHIVED-ARTIFACT\n",
+	);
+});
+
+test("a recovery lookup failure without detected intent logs once and refreshes the readable primary", async () => {
+	const original = await Bun.file(sessionFile).text();
+	const appended = `${JSON.stringify({
+		type: "message",
+		id: "lookup-failure-refresh",
+		parentId: "m2",
+		message: { role: "user", content: "REAL-PRIMARY-REFRESH-AFTER-LOOKUP-FAILURE" },
+	})}\n`;
+	const failure = Object.assign(new Error("recovery directory unavailable"), {
+		code: "EACCES",
+		path: path.dirname(recoveryKey()),
+	});
+	const lookup = spyOn(sessionArchive, "archiveForSessionRestore").mockRejectedValue(failure);
+	const warnings = spyOn(logger, "warn").mockImplementation(() => {
+		fsSync.appendFileSync(sessionFile, appended);
+	});
+	try {
+		const manager = await openSession(sessionFile);
+		try {
+			expect(manager.getSessionId()).toBe(SESSION_ID);
+			expect(archiveNotices(manager)).toEqual([]);
+			expect(JSON.stringify(manager.getEntries())).toContain("REAL-PRIMARY-REFRESH-AFTER-LOOKUP-FAILURE");
+			expect(warnings.mock.calls).toHaveLength(1);
+			expect(warnings.mock.calls[0][1]?.error).toBe(failure);
+			expect(await Bun.file(sessionFile).text()).toBe(original + appended);
+			expect(await Bun.file(pendingPath()).exists()).toBe(false);
+		} finally {
+			await manager.close();
+		}
+	} finally {
+		lookup.mockRestore();
+		warnings.mockRestore();
+	}
+});
+
+test("stale-only GC keeps moved recovery sources and removes an unrelated expired replica", async () => {
+	const agentDir = path.join(root, "agent");
+	setAgentDir(agentDir);
+	const original = path.join(getSessionsDir(agentDir), "--work--", `2026-01-01T00-00-00-000Z_${SESSION_ID}.jsonl`);
+	const archived = path.join(
+		getArchivedSessionsDir(agentDir),
+		`${path.relative(getSessionsDir(agentDir), original)}.gz`,
+	);
+	const archiveArtifacts = archived.slice(0, -".jsonl.gz".length);
+	await Bun.write(archived, gzipSync(Buffer.from(sessionBody(SESSION_ID, PROMPT, root))));
+	await Bun.write(path.join(archiveArtifacts, "blocked.txt"), "STALE-MUST-KEEP-SOURCE\n");
+	await fs.mkdir(path.join(original.slice(0, -".jsonl".length), "blocked.txt"), { recursive: true });
+	const manager = await openSession(archived);
+	const collab = path.join(root, "collab");
+	const moved = path.join(collab, path.basename(original));
+	try {
+		await manager.moveTo(root, collab);
+		expect(manager.getSessionFile()).toBe(moved);
+	} finally {
+		await manager.close();
+	}
+	const key = sessionRestoreKey(SESSION_ID, agentDir);
+	const pending = await fs.readFile(`${key}.restore-pending.json`);
+	const live = await fs.readFile(moved);
+	const gzip = await fs.readFile(archived);
+	const control = path.join(collab, "expired-unrelated.jsonl");
+	await Bun.write(control, sessionBody("stale-unrelated", "EXPIRED-CONTROL\n", root));
+	const old = new Date(Date.now() - 30 * 86_400_000);
+	for (const file of [moved, control]) await fs.utimes(file, old, old);
+	const result = await runGcCommand({
+		flags: { agentDir, stale: true, staleRetainNewest: 0, staleRetainDays: 0, apply: true, json: true },
+	});
+	expect(result.stale).toMatchObject({ expiredReplicas: 1, deleted: 1, errors: [] });
+	expect(await Bun.file(control).exists()).toBe(false);
+	expect(await fs.readFile(moved)).toEqual(live);
+	expect(await fs.readFile(archived)).toEqual(gzip);
+	expect(await fs.readFile(`${key}.restore-pending.json`)).toEqual(pending);
+	expect(await Bun.file(path.join(archiveArtifacts, "blocked.txt")).text()).toBe("STALE-MUST-KEEP-SOURCE\n");
+	expect((await fs.stat(path.join(moved.slice(0, -".jsonl".length), "blocked.txt"))).isDirectory()).toBe(true);
+});

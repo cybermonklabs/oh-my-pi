@@ -53,26 +53,23 @@ export async function writeStderrLineFlushed(line: string): Promise<void> {
  * the user may need.
  */
 export function formatPersistenceNotice(notice: SessionStorageNotice): string {
-	if (notice.reason === "archive-recovery") {
-		return replaceTabs(
-			sanitizeText(
-				`Session ${shortenPath(notice.sessionFile)} is open, but these archived artifacts are not restored: ${notice.unrestoredArtifacts.map(file => shortenPath(file)).join(", ")}. ${notice.notRestored.join("; ")}. The archive sources are kept. Retry with \`${notice.restoreCommand}\`.`,
-			),
-		).replace(/[\r\n]+/g, " ");
-	}
-	const from = shortenPath(notice.from);
-	const to = shortenPath(notice.to);
 	let message: string;
-	switch (notice.reason) {
-		case "open-elsewhere":
-			message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
-			break;
-		case "replaced":
-			message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
-			break;
-		case "contested":
-			message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
-			break;
+	if (notice.reason === "archive-recovery") {
+		message = `Session ${shortenPath(notice.sessionFile)} is open, but these archived artifacts are not restored: ${notice.unrestoredArtifacts.map(file => shortenPath(file)).join(", ")}. Could not restore ${notice.notRestored.join("; ")}. The archive sources are kept. Retry with \`${notice.restoreCommand}\`.`;
+	} else {
+		const from = shortenPath(notice.from);
+		const to = shortenPath(notice.to);
+		switch (notice.reason) {
+			case "open-elsewhere":
+				message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
+				break;
+			case "replaced":
+				message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;
+				break;
+			case "contested":
+				message = `Another program kept writing to session ${from}; it is left to that writer and this session now saves to ${to}.`;
+				break;
+		}
 	}
 	return replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ");
 }
@@ -85,7 +82,7 @@ export function formatPersistenceNotice(notice: SessionStorageNotice): string {
 export function formatSessionContinuationNotice(continuation: SessionContinuation): string {
 	const from = shortenPath(continuation.from);
 	const to = shortenPath(continuation.session.path);
-	// A move notice changes the session file, not only when another process holds it.
+	// A session moves off its file for every SessionPersistenceNotice reason, not only another process's hold.
 	let message: string;
 	if (continuation.relation === "earlier") {
 		message = `Session ${to}, which ${from} continues, has the newest turn of their conversation; resuming ${to}.`;

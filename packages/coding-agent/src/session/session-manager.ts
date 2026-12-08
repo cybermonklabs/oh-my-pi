@@ -13,17 +13,15 @@ import {
 	$env,
 	directoryIsEnterable,
 	directoryIsMissing,
+	getAgentDir,
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
-	isEexist,
 	isEnoent,
 	isEnotdir,
-	isEnotempty,
 	isFsError,
 	logger,
 	pathIsWithin,
-	spillIdOfFileName,
 	stringifyJson,
 	toError,
 	withLoopPhase,
@@ -108,7 +106,9 @@ import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import {
-	ArchiveRestoreStateError,
+	type ArchiveRestoreLineage,
+	ArchiveRestoreIdentityError,
+	archiveForSessionRestore,
 	archivedSessionPathForLive,
 	archiveRestoreCommand,
 	inspectSessionRestoreState,
@@ -116,6 +116,8 @@ import {
 	liveSessionPathForArchive,
 	type RestoredSession,
 	restoreArchivedSession,
+	recordSessionRestoreMove,
+	recordSessionRestoreRewrite,
 } from "./session-archive";
 import {
 	findMostRecentNonEmptySession,
@@ -159,6 +161,7 @@ import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
+	relocateArtifactsDirectory,
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -175,6 +178,7 @@ import {
 	recordSessionRecap,
 	recordSessionTitle,
 } from "./session-index";
+import { withGcLock } from "./gc-lock";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
@@ -263,173 +267,6 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 			});
 		}
 	}
-}
-
-/** The spill id a file `prefix + name` of a session directory carries (`local/<id>.log`), if any. */
-function artifactIdOf(name: string, prefix: string): string | undefined {
-	if (prefix !== "local/") return undefined;
-	const id = spillIdOfFileName(name);
-	return id === undefined ? undefined : String(id);
-}
-
-/**
- * Move one directory entry without replacing anything that has appeared at
- * `to` since the caller listed the destination. `link(2)` refuses an existing
- * target where `rename(2)` would silently overwrite it; where hard links are
- * unavailable an exclusive copy keeps the same guarantee. A directory rename
- * only ever replaces an empty directory, which is harmless.
- */
-async function moveEntryWithoutReplacing(from: string, to: string, isDirectory: boolean): Promise<void> {
-	if (isDirectory) {
-		await fs.promises.rename(from, to);
-		return;
-	}
-	try {
-		await fs.promises.link(from, to);
-	} catch (err) {
-		if (isEexist(err)) throw err;
-		await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL);
-	}
-	try {
-		await fs.promises.unlink(from);
-	} catch (err) {
-		// The entry has landed; a second copy left behind is not a failed move.
-		if (!isEnoent(err)) logger.debug("Artifact placed but its source copy could not be removed", { from, to });
-	}
-}
-
-/** What `destination` currently holds: entries by name, and the spill ids (`local/<id>.log`) already in use. */
-async function destinationOccupancy(
-	destination: string,
-	prefix: string,
-): Promise<{ occupants: Map<string, fs.Dirent>; takenIds: Set<string> }> {
-	const present = await fs.promises.readdir(destination, { withFileTypes: true });
-	const occupants = new Map(present.map(entry => [entry.name, entry]));
-	const takenIds = new Set<string>();
-	for (const entry of present) {
-		const id = artifactIdOf(entry.name, prefix);
-		if (id !== undefined) takenIds.add(id);
-	}
-	return { occupants, takenIds };
-}
-
-/**
- * Move `source`'s entries into `destination`, recursing into directories that
- * exist on both sides, then remove `source` once it is empty. Nothing at the
- * destination is ever replaced: an entry whose name — or, for `local/<id>.log`
- * spill files, whose id — is already taken stays at the source, as does one
- * whose move fails. Once moving has begun this never throws, so the caller is
- * never left with a session file rolled back away from artifacts that already
- * moved. Returns the entries left at the source, each with its reason.
- */
-async function mergeDirectoryInto(
-	source: string,
-	destination: string,
-	stranded: string[] = [],
-	prefix = "",
-): Promise<string[]> {
-	let { occupants, takenIds } = await destinationOccupancy(destination, prefix);
-	const strandedBefore = stranded.length;
-	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
-		const from = path.join(source, entry.name);
-		const to = path.join(destination, entry.name);
-		const label = prefix + entry.name;
-		const id = artifactIdOf(entry.name, prefix);
-		try {
-			// A writer can publish another `<id>.*` file while earlier entries move,
-			// and a different file name slips past link(2)'s EEXIST; list again right
-			// before an id-bearing move so the check is one syscall old, not the
-			// whole merge. Inside the boundary: a failed listing strands this entry
-			// like a failed move would, instead of aborting a merge already under way.
-			if (id !== undefined) ({ occupants, takenIds } = await destinationOccupancy(destination, prefix));
-			const occupant = occupants.get(entry.name);
-			if (occupant === undefined && (id === undefined || !takenIds.has(id))) {
-				if (entry.isDirectory()) {
-					try {
-						await moveEntryWithoutReplacing(from, to, true);
-					} catch (err) {
-						if (!isFsError(err) || err.code !== "EXDEV") throw err;
-						await fs.promises.mkdir(to);
-						await mergeDirectoryInto(from, to, stranded, `${label}/`);
-					}
-				} else {
-					await moveEntryWithoutReplacing(from, to, false);
-				}
-			} else if (occupant?.isDirectory() && entry.isDirectory()) {
-				await mergeDirectoryInto(from, to, stranded, `${label}/`);
-			} else {
-				stranded.push(`${label} (${occupant === undefined ? "id" : "name"} taken)`);
-			}
-		} catch (err) {
-			// ENOENT: the entry vanished under us (a writer's temp file); nothing to move.
-			if (!isEnoent(err)) stranded.push(`${label} (${isFsError(err) ? err.code : String(err)})`);
-		}
-	}
-	try {
-		await fs.promises.rmdir(source);
-	} catch (err) {
-		// Still occupied by a collision recorded above, by an entry a writer landed
-		// mid-merge, or held open (EBUSY): the directory stays behind.
-		if (!isEnoent(err) && (stranded.length === strandedBefore || !isEnotempty(err))) {
-			stranded.push(`${prefix || "."} (${isFsError(err) ? err.code : String(err)})`);
-		}
-	}
-	return stranded;
-}
-
-/**
- * Relocate a session's artifacts directory for {@link SessionManager.moveTo}.
- *
- * The destination may already exist: a session moving back into a bucket it
- * lived in before finds its own `<id>/` there whenever a writer that captured
- * the old path — subagents adopt the parent's `ArtifactManager`, eval
- * subprocesses inherit `PI_ARTIFACTS_DIR` — kept writing after the move away.
- * Renaming onto an existing directory fails with a platform-specific code
- * (ENOTEMPTY, EEXIST, EPERM on Windows), so the fallback is decided by what is
- * there, not by the code: an existing directory is merged into.
- *
- * A name or spill id taken on both sides is left at the source rather than
- * resolved: `local://<id>.log` names one file of one directory, so
- * overwriting the destination copy or parking a renamed duplicate beside it
- * would each destroy or misdirect a referenced artifact. The copy already at
- * the destination keeps the id; the session's own copy stays at the source,
- * retained on disk under the path the header's `previousSessionFiles` records
- * but not reachable as a spill — two writers that shared one id
- * space cannot both be.
- */
-async function relocateArtifactsDirectory(source: string, destination: string): Promise<"renamed" | "merged"> {
-	try {
-		await fs.promises.rename(source, destination);
-		return "renamed";
-	} catch (err) {
-		// lstat on both sides: a symlink is never merged through, whichever end it
-		// is on — the destination's target is not this session's directory, and a
-		// symlinked source would have its target's contents moved out from under
-		// it. Only a real directory on each side is a merge.
-		const [occupant, origin] = await Promise.all([
-			fs.promises.lstat(destination).catch((statErr: unknown) => {
-				if (isEnoent(statErr)) return null;
-				throw err;
-			}),
-			fs.promises.lstat(source),
-		]);
-		if (occupant === null && origin.isDirectory() && isFsError(err) && err.code === "EXDEV") {
-			await fs.promises.mkdir(destination);
-		} else if (occupant === null || !occupant.isDirectory() || !origin.isDirectory()) {
-			throw err;
-		}
-	}
-	const stranded = await mergeDirectoryInto(source, destination);
-	if (stranded.length > 0) {
-		logger.warn("Merged session artifacts into an existing directory; some entries left at source", {
-			source,
-			destination,
-			stranded,
-		});
-	} else {
-		logger.info("Merged session artifacts into an existing directory", { source, destination });
-	}
-	return "merged";
 }
 
 /**
@@ -1030,6 +867,7 @@ interface SessionManagerStateSnapshot {
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
 	archiveRestoreNotice?: SessionArchiveRestoreNotice;
+	archiveLineage?: ArchiveRestoreLineage;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
@@ -1200,6 +1038,7 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
+	#archiveLineage: ArchiveRestoreLineage | undefined;
 	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
 	 * the child session exists. Session-scoped and non-persisted: the header
@@ -1443,27 +1282,25 @@ export class SessionManager {
 		for (const [observer] of this.#persistenceNoticeCallbacks) this.#invokePersistenceObserver(observer, notice);
 	}
 
-	#setArchiveRestoreNotice(notice?: SessionArchiveRestoreNotice): void {
-		const previous = this.#persistenceNotices.find(
-			(entry): entry is SessionArchiveRestoreNotice => entry.reason === "archive-recovery",
-		);
-		if (!previous && !notice) return;
-		if (
-			previous &&
-			notice &&
-			previous.sessionFile === notice.sessionFile &&
-			previous.archiveFile === notice.archiveFile &&
-			previous.restoreCommand === notice.restoreCommand &&
-			previous.unrestoredArtifacts.length === notice.unrestoredArtifacts.length &&
-			previous.unrestoredArtifacts.every((file, index) => file === notice.unrestoredArtifacts[index]) &&
-			previous.notRestored.length === notice.notRestored.length &&
-			previous.notRestored.every((reason, index) => reason === notice.notRestored[index])
-		) {
-			return;
+	#archiveRestoreNotice(): SessionArchiveRestoreNotice | undefined {
+		for (const notice of this.#persistenceNotices) {
+			if (notice.reason === "archive-recovery") return notice;
 		}
+		return undefined;
+	}
+
+	/** Replace the current archive notice silently, including during rollback. */
+	#latchArchiveRestoreNotice(notice: SessionArchiveRestoreNotice | undefined): void {
 		this.#persistenceNotices = this.#persistenceNotices.filter(entry => entry.reason !== "archive-recovery");
+		if (notice) this.#persistenceNotices.push(notice);
+	}
+
+	#setArchiveRestoreNotice(notice?: SessionArchiveRestoreNotice): void {
+		const previous = this.#archiveRestoreNotice();
+		if (!previous && !notice) return;
+		if (previous && notice && Bun.deepEquals(previous, notice)) return;
+		this.#latchArchiveRestoreNotice(notice);
 		if (!notice) return;
-		this.#persistenceNotices.push(notice);
 		logger.warn(
 			`Archived artifacts remain unrestored: ${notice.unrestoredArtifacts.join(", ")}. Retry with \`${notice.restoreCommand}\`.`,
 			{ path: notice.archiveFile, notRestored: notice.notRestored },
@@ -1556,6 +1393,9 @@ export class SessionManager {
 	 * session's, and the retried rewrite republishes them with the rest.
 	 */
 	#adoptForeignEntries(foreign: readonly SessionEntry[], diskSize: number): void {
+		// Foreign bytes have not passed the archive's content proof. Preserve
+		// normal conflict recovery, but never mint archive lineage from their ids.
+		this.#archiveLineage = undefined;
 		const leaf = this.#index.leafId();
 		let adopted = 0;
 		for (const entry of foreign) {
@@ -1651,6 +1491,8 @@ export class SessionManager {
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		this.#archiveLineage = undefined;
+		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		// The marker goes before the carried-over fields: the session listing
@@ -1973,13 +1815,34 @@ export class SessionManager {
 		const entries = this.#entries;
 		const lines = [titleLine, headerLine];
 		let bytes = Buffer.byteLength(titleLine, "utf8") + Buffer.byteLength(headerLine, "utf8");
+		const fingerprint = this.#archiveLineage ? new Bun.CryptoHasher("sha256") : undefined;
+		let contentBytes = 0;
 		withLoopPhase("session.rewrite", () => {
 			for (const entry of entries) {
 				const line = this.#lineFor(entry);
-				bytes += Buffer.byteLength(line, "utf8");
+				const lineBytes = Buffer.byteLength(line, "utf8");
+				bytes += lineBytes;
+				if (fingerprint) {
+					fingerprint.update(line);
+					contentBytes += lineBytes;
+				}
 				lines.push(line);
 			}
 		});
+		if (fingerprint && this.#archiveLineage) {
+			try {
+				recordSessionRestoreRewrite(this.#archiveLineage, this.#sessionId, {
+					bytes: contentBytes,
+					digest: fingerprint.digest("hex"),
+					headerDigest: new Bun.CryptoHasher("sha256").update(headerLine).digest("hex"),
+				});
+			} catch (error) {
+				// Metadata failure is not permission to refuse a normal rewrite.
+				// The old durable proof/sources stay; later opens report uncertainty.
+				this.#archiveLineage = undefined;
+				logger.warn("Could not extend archive recovery snapshot; archive sources remain protected", { error });
+			}
+		}
 		const stamp: SessionBodyStamp = {
 			entries,
 			entryCount: entries.length,
@@ -2500,6 +2363,7 @@ export class SessionManager {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
 		this.#expectedDiskSize = null;
+		this.#archiveLineage = undefined;
 		this.#reconcileSessionDirForFallback();
 		if (options?.sessionDir && this.#persist) {
 			this.#sessionDir = path.resolve(options.sessionDir);
@@ -2743,9 +2607,8 @@ export class SessionManager {
 			titleUpdatedAt: this.#titleUpdatedAt,
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
-			archiveRestoreNotice: this.#persistenceNotices.find(
-				(notice): notice is SessionArchiveRestoreNotice => notice.reason === "archive-recovery",
-			),
+			archiveRestoreNotice: this.#archiveRestoreNotice(),
+			archiveLineage: this.#archiveLineage ? { ...this.#archiveLineage } : undefined,
 			expectedDiskSize: this.#expectedDiskSize,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
@@ -2775,6 +2638,7 @@ export class SessionManager {
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#setArchiveRestoreNotice(undefined);
+			clone.#archiveLineage = undefined;
 			clone.#expectedDiskSize = null;
 			clone.#fileIsCurrent = false;
 			clone.#rewriteRequired = false;
@@ -2792,8 +2656,8 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
-		this.#persistenceNotices = this.#persistenceNotices.filter(notice => notice.reason !== "archive-recovery");
-		if (snapshot.archiveRestoreNotice) this.#persistenceNotices.push(snapshot.archiveRestoreNotice);
+		this.#latchArchiveRestoreNotice(snapshot.archiveRestoreNotice);
+		this.#archiveLineage = snapshot.archiveLineage ? { ...snapshot.archiveLineage } : undefined;
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
@@ -2989,9 +2853,13 @@ export class SessionManager {
 		await this.#setSessionFile(sessionFile);
 	}
 
-	async #archiveAccessFailure(archiveFile: string, requestedFile: string, error: unknown): Promise<false> {
-		const live = liveSessionPathForArchive(archiveFile);
-		if (!live) throw error;
+	async #archiveAccessFailure(
+		live: string,
+		archiveFile: string,
+		requestedFile: string,
+		error: unknown,
+	): Promise<false> {
+		if (error instanceof ArchiveRestoreIdentityError && requestedFile !== archiveFile) return false;
 		const inspection = await inspectSessionRestoreState(live);
 		if (inspection.state === "unknown") {
 			logger.warn(`Cannot inspect local archive recovery state: ${toError(inspection.error).message}`, {
@@ -2999,11 +2867,7 @@ export class SessionManager {
 				error: inspection.error,
 			});
 		}
-		if (
-			inspection.state !== "incomplete" &&
-			archiveFile !== requestedFile &&
-			!(error instanceof ArchiveRestoreStateError)
-		) {
+		if (inspection.state !== "incomplete" && archiveFile !== requestedFile) {
 			logger.warn(`Cannot access paired archive; opening the readable live session: ${toError(error).message}`, {
 				path: archiveFile,
 				error,
@@ -3017,7 +2881,7 @@ export class SessionManager {
 	}
 
 	async #finishArchivedPair(archiveFile: string, requestedFile: string): Promise<RestoredSession | false | undefined> {
-		const live = liveSessionPathForArchive(archiveFile);
+		const live = archiveFile === requestedFile ? liveSessionPathForArchive(archiveFile) : requestedFile;
 		if (!live) return restoreArchivedSession(archiveFile);
 		const inspection = await inspectSessionRestoreState(live);
 		if (inspection.state === "unknown") {
@@ -3037,20 +2901,24 @@ export class SessionManager {
 			try {
 				if (!(await this.#storage.exists(archiveFile))) return undefined;
 			} catch (error) {
-				return this.#archiveAccessFailure(archiveFile, requestedFile, error);
+				return this.#archiveAccessFailure(live, archiveFile, requestedFile, error);
 			}
 		}
 		try {
-			return await restoreArchivedSession(archiveFile);
+			return await restoreArchivedSession(
+				archiveFile,
+				undefined,
+				archiveFile === requestedFile ? undefined : requestedFile,
+			);
 		} catch (error) {
-			return this.#archiveAccessFailure(archiveFile, requestedFile, error);
+			return this.#archiveAccessFailure(live, archiveFile, requestedFile, error);
 		}
 	}
 
 	async #setSessionFile(
 		sessionFile: string,
 		loadedSession?: SessionLoadResult,
-		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions },
+		options?: { throwIfMissing?: boolean; newSession?: NewSessionOptions; restoredSession?: RestoredSession },
 	): Promise<void> {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
@@ -3061,13 +2929,38 @@ export class SessionManager {
 		const requestedFile = path.resolve(sessionFile);
 		let resolvedSessionFile = requestedFile;
 		let archiveNotice: SessionArchiveRestoreNotice | undefined;
-		const archiveFile =
-			this.#storage instanceof FileSessionStorage
-				? isArchivedSessionPath(requestedFile)
-					? requestedFile
-					: archivedSessionPathForLive(requestedFile)
-				: undefined;
-		const restored = archiveFile ? await this.#finishArchivedPair(archiveFile, requestedFile) : undefined;
+		let archiveLineage: ArchiveRestoreLineage | undefined;
+		let archiveFile: string | undefined;
+		let archiveLookupFailed = false;
+		if (this.#storage instanceof FileSessionStorage) {
+			if (isArchivedSessionPath(requestedFile)) {
+				archiveFile = requestedFile;
+			} else {
+				const paired = archivedSessionPathForLive(requestedFile);
+				try {
+					archiveFile = (await archiveForSessionRestore(requestedFile)) ?? paired;
+				} catch (error) {
+					const inspection = await inspectSessionRestoreState(requestedFile);
+					if (inspection.state === "incomplete") {
+						throw new Error(
+							`Cannot inspect local archive recovery state for "${requestedFile}": ${toError(error).message}.` +
+								(paired ? ` Retry with \`${archiveRestoreCommand(paired)}\`.` : ""),
+							{ cause: error },
+						);
+					}
+					const failure = inspection.state === "unknown" ? inspection.error : error;
+					logger.warn(
+						`Cannot inspect local archive recovery state; opening the readable live session: ${toError(failure).message}`,
+						{ path: inspection.state === "unknown" ? inspection.path : requestedFile, error: failure },
+					);
+					archiveLookupFailed = true;
+				}
+			}
+		}
+		const restored = archiveLookupFailed
+			? false
+			: (options?.restoredSession ??
+				(archiveFile ? await this.#finishArchivedPair(archiveFile, requestedFile) : undefined));
 		if (restored === false) {
 			// An availability failure can follow a lock wait; adopt a fresh
 			// readable live snapshot, not the one loaded before that wait.
@@ -3091,7 +2984,11 @@ export class SessionManager {
 			// lock. Another resume can restore and append while it waits.
 			loadedSession = await loadSessionFile(resolvedSessionFile, this.#storage, {
 				throwIfMissing: options?.throwIfMissing,
+				contentSnapshotBytes: restored.lineage?.snapshot.bytes,
 			});
+			if (restored.lineage && Bun.deepEquals(loadedSession.contentSnapshot, restored.lineage.snapshot)) {
+				archiveLineage = { ...restored.lineage };
+			}
 			// `SessionManager.open` derived the session dir from the archive path.
 			// Follow the transcript home, or /new and /branch would write there.
 			if (this.#sessionDir === path.dirname(requestedFile)) {
@@ -3117,6 +3014,7 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		this.#sessionFile = resolvedSessionFile;
+		this.#archiveLineage = archiveLineage;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
 
 		const { entries: fileEntries, titleSlot } = loaded;
@@ -3301,6 +3199,8 @@ export class SessionManager {
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		this.#archiveLineage = undefined;
+		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#expectedDiskSize = null;
@@ -3339,6 +3239,14 @@ export class SessionManager {
 
 	/** Move the session to a new working directory. */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
+		if (this.#storage instanceof FileSessionStorage && this.#persist && this.#sessionFile) {
+			await withGcLock(getAgentDir(), () => this.#moveTo(newCwd, targetSessionDir), { waitMs: 30_000 });
+		} else {
+			await this.#moveTo(newCwd, targetSessionDir);
+		}
+	}
+
+	async #moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
 		const resolvedCwd = path.resolve(newCwd);
 		const resolvedTargetDir = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
 		const managedRoot = resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
@@ -3443,6 +3351,9 @@ export class SessionManager {
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
+						if (this.#storage instanceof FileSessionStorage) {
+							await recordSessionRestoreMove(this.#sessionId, oldSessionFile, newSessionFile);
+						}
 						try {
 							await fs.promises.rename(oldSessionFile, newSessionFile);
 						} catch (error) {
@@ -3513,6 +3424,8 @@ export class SessionManager {
 				this.#artifactManagerLocalRoot = null;
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
+				const notice = this.#archiveRestoreNotice();
+				if (notice) this.#setArchiveRestoreNotice({ ...notice, sessionFile: newSessionFile });
 			}
 
 			this.#cwd = resolvedCwd;
@@ -4280,9 +4193,12 @@ export class SessionManager {
 	}
 
 	/**
-	 * Move notices retain their historical replay behavior. Hosts opt into the
-	 * current incomplete-archive notice; successful recovery or a session switch
-	 * clears that latch. A repeated unchanged recovery does not deliver it twice.
+	 * Subscribe to session moves: the session now saves to a new file, not a
+	 * failed write. Each subscriber receives every earlier move notice once.
+	 * Pass `{ includeArchive: true }` to also receive the current incomplete
+	 * archive-recovery notice. It is replayed once to late subscribers, not
+	 * delivered again for an identical retry, and cleared by successful
+	 * recovery or a successful session switch.
 	 */
 	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void;
 	onPersistenceNotice(cb: (notice: SessionStorageNotice) => void, options: { includeArchive: true }): () => void;
@@ -5147,6 +5063,8 @@ export class SessionManager {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
 		this.#sessionId = newSessionId;
+		this.#archiveLineage = undefined;
+		this.#setArchiveRestoreNotice(undefined);
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -5397,13 +5315,18 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 		},
 	): Promise<SessionManager> {
-		const live =
+		// Restore through bounded streams before loading. In particular, a moved
+		// readable session must not first require allocating/reading its old gzip.
+		const restoredSession =
 			storage instanceof FileSessionStorage && isArchivedSessionPath(filePath)
-				? liveSessionPathForArchive(filePath)
+				? await restoreArchivedSession(path.resolve(filePath)).catch((error: unknown) => {
+						throw new Error(
+							`Cannot finish archive recovery for "${filePath}": ${toError(error).message}. Retry with \`${archiveRestoreCommand(filePath)}\`.`,
+							{ cause: error },
+						);
+					})
 				: undefined;
-		const loadPath = live && (await storage.exists(live)) ? live : filePath;
-		// A readable paired transcript must reach the local recovery-state
-		// check even when the requested archive cannot currently be read.
+		const loadPath = restoredSession?.sessionPath ?? filePath;
 		const probed = await loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably
@@ -5432,6 +5355,7 @@ export class SessionManager {
 			: probed;
 		await manager.#setSessionFile(filePath, loaded, {
 			throwIfMissing: options?.throwIfMissing,
+			restoredSession,
 			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
 		});
 		return manager;

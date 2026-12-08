@@ -1771,6 +1771,8 @@ Failures are `success: false` with string `error`.
 - Normal termination occurs on stdin close or extension-triggered shutdown. Output/spool failures and unrecovered session-persistence failures are fatal.
 - A startup resume whose saved model cannot be restored is fatal before `ready`; its `notice` frame has `source: "session-model-restore"` (see [Startup](#startup)).
 - Session-persistence errors emit an unfiltered `{ type: "notice", level: "error", message, source: "session-persistence" }` frame and a stderr mirror. A recovered failure can still shut down normally; a failure still latched during disposal exits with code `1` after draining stdout.
+- Session moves emit `{ type: "notice", level: "warning", message, source: "session-persistence" }` with a stderr mirror; the usable session now saves to another file.
+- A readable transcript with unrestored archived artifacts emits `{ type: "notice", level: "warning", message, source: "session-archive" }` with a stderr mirror. The message names the retained sources and the retry command; it is not a transcript-write failure. RPC receives the manager's current archive notice once on subscription. Identical retries do not emit another frame; successful recovery or a successful session switch clears that notice.
 
 ## Compact Command Flows
 

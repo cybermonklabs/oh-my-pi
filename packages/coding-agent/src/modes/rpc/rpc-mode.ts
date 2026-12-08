@@ -1643,9 +1643,10 @@ export function applyRpcQueueModeCommand(session: AgentSession, command: RpcQueu
 }
 
 /**
- * Report a store failure as an error `notice` frame and a session move as a
- * warning one (each with a stderr mirror) — issue #11493. Frames go straight
- * through the mode's `output` rather than `session.emitNotice`: dispose clears
+ * Report a store failure as an error `notice` frame, and a session move or
+ * incomplete archive recovery as a warning (each with a stderr mirror) —
+ * issue #11493. Frames go straight through the mode's `output` rather than
+ * `session.emitNotice`: dispose clears
  * the session's event listeners before it closes the store (agent-session.ts
  * `#doDispose`), so a failure latched during `close()` would have no subscriber
  * left to forward it and the client would see a nonzero exit with no notice at
