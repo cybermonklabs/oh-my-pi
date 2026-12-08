@@ -17,7 +17,7 @@ import type { TerminalIdentity, TerminalStdinListenerMap } from "./io";
 import { sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
-let restore: (() => Promise<void>) | undefined;
+let restore: (() => void) | undefined;
 let restoreRegistered = false;
 let detected: DetectedTerminal | undefined;
 let stdoutErrorsHandled = false;
@@ -26,7 +26,7 @@ let activeStdinListeners: TerminalStdinListenerMap | null = null;
 /** Record `driver` as the terminal's owner (its `start`). */
 export function claimTerminal(
 	driver: ProcessTerminalDriver,
-	restoreOwner: () => Promise<void>,
+	restoreOwner: () => void,
 	stdinListeners?: TerminalStdinListenerMap,
 ): void {
 	active = driver;
@@ -34,11 +34,9 @@ export function claimTerminal(
 	activeStdinListeners = stdinListeners ?? null;
 	if (restoreRegistered) return;
 	restoreRegistered = true;
-	// Only the actual exit event cannot await replies. Signals and fatal errors
-	// still have an event loop: hand the terminal back before printing the report.
-	postmortem.register("terminal-restore", reason =>
-		reason === postmortem.Reason.EXIT ? emergencyTerminalRestore() : restore?.(),
-	);
+	// Every exit path uses the same synchronous boundary: cleanup deadlines must not
+	// let a signal/fatal exit drop restore bytes still queued for a stalled terminal.
+	postmortem.register("terminal-restore", emergencyTerminalRestore);
 }
 
 /** Release ownership if `driver` holds it (its `stop`). */
@@ -110,14 +108,14 @@ export function notifyTerminal(message: string | TerminalNotification): void {
 }
 
 /**
- * Hand the terminal back from a crash or hard-exit path without awaiting
- * anything: stdout and stderr go back to the terminal (fatal reports must show), and
- * the running driver restores screen, cursor, input modes and raw mode.
+ * Hand the terminal back from a crash or hard-exit path: stdout and stderr go back
+ * to the terminal (fatal reports must show), and the driver restores modes and
+ * synchronously drains output without a deadline, even when releasing raw mode throws.
  * Registered with postmortem once a driver has started.
  */
 export function emergencyTerminalRestore(): void {
 	try {
-		active?.restoreNow();
+		restore?.();
 	} catch {
 		// The terminal may already be gone.
 	} finally {

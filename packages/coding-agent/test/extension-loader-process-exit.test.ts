@@ -269,7 +269,7 @@ const fakeDriver = { stop: () => Promise.resolve() };
 const driverListenerA = () => {};
 const extListenerA = () => {};
 await withHostGuard(async () => {
-	claimTerminal(fakeDriver, async () => {}, { data: driverListenerA });
+	claimTerminal(fakeDriver, () => {}, { data: driverListenerA });
 	process.stdin.on("data", driverListenerA);
 	process.stdin.on("data", extListenerA);
 });
@@ -309,7 +309,7 @@ if (!process.stdin.isPaused()) {
 // (c) null -> fakeDriver -> null: innerListener added during withHostGuard is stripped.
 const innerListener = () => {};
 await withHostGuard(async () => {
-	claimTerminal(fakeDriver, async () => {});
+	claimTerminal(fakeDriver, () => {});
 	releaseTerminal(fakeDriver);
 	process.stdin.on("data", innerListener);
 });
@@ -333,7 +333,7 @@ if (!listeners.data || !listeners.end || !listeners.close || !listeners.error) {
 const extListenerD = () => {};
 try {
 	await withHostGuard(async () => {
-		claimTerminal(fakeDriver, async () => {}, listeners);
+		claimTerminal(fakeDriver, () => {}, listeners);
 		await input.start();
 		process.stdin.on("data", extListenerD);
 	});

@@ -294,7 +294,7 @@ type Renderer = Pick<
 	| "requestFrame"
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
-	stop(): void;
+	stop(flushHistory?: boolean): void;
 };
 
 /**
@@ -313,6 +313,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const native = options.native ?? true;
 	const watchdog = new LoopWatchdog();
 	let stopped = false;
+	let stopping: Promise<void> | undefined;
 	let haltRenderer: (() => void) | undefined;
 	let cancelConfirmation: (() => void) | undefined;
 	const driver = createTerminalDriver(
@@ -526,10 +527,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					backend.start();
 				}
 			},
-			stop() {
-				// Graceful shutdown: the whole transcript goes into terminal history before the terminal is handed back.
+			stop(flushHistory = true) {
+				// Never retire a shutdown transcript behind a backlog that could not drain.
 				try {
-					backend.flush();
+					if (flushHistory) backend.flush();
 				} finally {
 					backend.stop();
 				}
@@ -572,16 +573,25 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		copySelection: () => renderer.copySelection(),
 		extendSelection: motion => renderer.extendSelection(motion),
 		async stop() {
+			if (stopping) return stopping;
 			if (stopped) return driver.stop();
 			stopped = true;
 			watchdog.stop();
 			cancelConfirmation?.();
 			debug?.stop();
-			try {
-				renderer.stop();
-			} finally {
-				await driver.stop();
-			}
+			stopping = (async () => {
+				try {
+					let drained = false;
+					try {
+						drained = await driver.settleOutput();
+					} finally {
+						renderer.stop(drained);
+					}
+				} finally {
+					await driver.stop();
+				}
+			})();
+			return stopping;
 		},
 	};
 	if (!connection && options.clear) driver.resetDisplay();

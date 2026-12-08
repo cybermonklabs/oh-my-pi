@@ -76,16 +76,19 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	setCursorShape(shape: CursorShape): void;
 	/**
 	 * The terminal went away: stdin ended or failed, stdout failed, or output
-	 * stopped draining for good. The driver has already handed the terminal
-	 * back; on the process's own terminal it then ends the process (SIGHUP).
+	 * stopped draining for good. The driver dropped its backlog without output
+	 * and released input; on the process's own terminal it then exits (SIGHUP).
 	 */
 	onDisconnect(listener: (reason: string) => void): () => void;
 	/**
 	 * Hand the terminal back synchronously, for crash paths that cannot await
 	 * {@link TerminalDriver.stop}: leave the alternate screen, show the cursor,
-	 * restore input modes and raw mode. The sink is not flushed.
+	 * restore input modes and raw mode, then drain output without a deadline,
+	 * including when raw-mode restoration throws.
 	 */
 	restoreNow(): void;
+	/** Settle the pre-handoff backlog (up to 1 s); false suppresses shutdown history retirement. */
+	settleOutput(): Promise<boolean>;
 }
 
 const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
@@ -136,6 +139,7 @@ export function createTerminalDriver(
 	const refreshSize = (): void => terminalOutput?._refreshSize();
 	// The sink is built before the input half (which writes through it), so its closures reach the half lazily.
 	const half: { input?: TerminalInput } = {};
+	let dead = false;
 	const onStdoutError = (error: unknown): void => disconnected("stdout failed", error);
 	const stream: StreamSink | undefined = options.sink
 		? "pending" in options.sink
@@ -151,8 +155,10 @@ export function createTerminalDriver(
 	const base: OutputSink = options.sink ?? stream!;
 	// Hosts reset bracketed paste (iTerm2's state toggle, tmux panes): re-assert it with output.
 	const sink: OutputSink = {
-		write: data => base.write(half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data),
-		flush: () => base.flush(),
+		write: data => {
+			if (!dead) base.write(half.input?.rearmsPaste ? `\x1b[?2004h${data}` : data);
+		},
+		flush: () => (dead ? Promise.resolve() : base.flush()),
 	};
 	const port: TerminalPort = { write: data => sink.write(data) };
 	const terminal =
@@ -189,15 +195,17 @@ export function createTerminalDriver(
 	});
 	const tmux = (): boolean => terminal.identity.multiplexer === "tmux";
 	const disconnectListeners = new Set<(reason: string) => void>();
-	let dead = false;
 	const disconnected = (reason: string, error?: unknown): void => {
 		if (dead) return;
 		dead = true;
 		stopStallPoll();
 		if (ownsProcessTerminal) postmortem.declareTerminalDead();
+		const undeliveredBytes = stream?.pending() ?? 0;
+		stream?.discard?.();
 		logger.warn("pi-tui: terminal disconnected; stopping", {
 			reason,
 			error: error === undefined ? undefined : String(error),
+			undeliveredBytes,
 		});
 		try {
 			driver.restoreNow();
@@ -324,10 +332,13 @@ export function createTerminalDriver(
 	let released = false;
 	let sessionEpoch = 0;
 	let stopping: Promise<void> | undefined;
+	let settlingOutput = false;
+	// Once a handoff settle failed, later drops must not discard the title/protocol restores behind it.
+	let handoffStalled = false;
 	const stopWriter = (emergency = false): void => {
 		cancelKittyHold?.();
 		stopStallPoll();
-		writer.stop(emergency);
+		writer.stop(emergency, !handoffStalled && !dead);
 	};
 	const waitBounded = async (ms: number, pending?: Promise<void>): Promise<void> => {
 		const slice = Promise.withResolvers<void>();
@@ -337,6 +348,32 @@ export function createTerminalDriver(
 			await (pending ? Promise.race([pending, slice.promise]) : slice.promise);
 		} finally {
 			clearTimeout(timer);
+		}
+	};
+	const dropBacklog = () => {
+		if (dead) return undefined;
+		const bytes = stream?.pending() ?? 0;
+		const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
+		if (outcome === "dropped" || outcome === "in-flight") {
+			logger.warn("Discarded undelivered terminal output at a terminal handoff", { bytes });
+		}
+		return outcome;
+	};
+	const settleOutput = async (): Promise<boolean> => {
+		if (dead || handoffStalled) return false;
+		if (!stream || stream.pending() === 0) return true;
+		settlingOutput = true;
+		try {
+			await waitBounded(1000, sink.flush());
+			if (dead) return false;
+			if (stream.pending() === 0) return true;
+			const nativeClose = pendingNativeClose;
+			const outcome = dropBacklog();
+			handoffStalled = true;
+			if (outcome === "dropped" && nativeClose) sink.write(nativeClose);
+			return false;
+		} finally {
+			settlingOutput = false;
 		}
 	};
 	const reemitPostStopRestore = (idempotentOnly: boolean, nativeClose: string): void => {
@@ -366,7 +403,7 @@ export function createTerminalDriver(
 			stopWriter(emergency);
 		} finally {
 			try {
-				if (terminal.drainInput) {
+				if (!dead && terminal.drainInput) {
 					let flushed = false;
 					let flushPromise: Promise<void> | undefined;
 					const flush = (): Promise<void> => {
@@ -384,11 +421,11 @@ export function createTerminalDriver(
 					};
 					try {
 						await terminal.drainInput(flush);
-						if (!flushed && !restoredNow) {
+						if (!flushed && !restoredNow && !dead && !handoffStalled) {
 							if (stream?.pending) {
 								let lastPending = stream.pending();
 								let lastProgressAt = performance.now();
-								while (!flushed && !restoredNow) {
+								while (!flushed && !restoredNow && !dead) {
 									await waitBounded(200, flushPromise);
 									if (flushed || restoredNow) break;
 									const currentPending = stream.pending();
@@ -402,10 +439,10 @@ export function createTerminalDriver(
 							} else if (flushPromise) {
 								await waitBounded(1000, flushPromise);
 							}
-							if (!flushed && !restoredNow) {
+							if (!flushed && !restoredNow && !dead) {
 								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
 								const nativeClose = pendingNativeClose;
-								const outcome = stream?.dropQueued ? stream.dropQueued() : stream?.syncWrites?.("drop");
+								const outcome = dropBacklog();
 								if (outcome === "dropped" || outcome === "in-flight") {
 									reemitPostStopRestore(outcome === "in-flight", nativeClose);
 								}
@@ -419,9 +456,8 @@ export function createTerminalDriver(
 						try {
 							release();
 						} finally {
-							// The restore may be queued behind an in-flight write that a discard cannot
-							// interrupt. Do not let the caller print its resume hint or exit ahead of it.
-							if (stream && stream.pending() > 0) await sink.flush();
+							// Neither a later hint nor exit may overtake queued restoration.
+							if (!dead && stream && stream.pending() > 0) await sink.flush();
 						}
 					}
 				} else {
@@ -433,6 +469,7 @@ export function createTerminalDriver(
 				}
 			} finally {
 				handingBack = false;
+				stream?.close?.();
 			}
 		}
 	};
@@ -442,13 +479,6 @@ export function createTerminalDriver(
 		running = false;
 		stopping = handBack(emergency);
 		return stopping;
-	};
-	const restoreOwner = async (): Promise<void> => {
-		try {
-			stopRenderer?.();
-		} finally {
-			await stop(true);
-		}
 	};
 
 	const driver: ProcessTerminalDriver = {
@@ -470,9 +500,10 @@ export function createTerminalDriver(
 			stopping = undefined;
 			running = true;
 			released = false;
-			claimTerminal(driver, restoreOwner, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
+			claimTerminal(driver, driver.restoreNow, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
 			dead = false;
 			restoredNow = false;
+			handoffStalled = false;
 			pendingNativeClose = "";
 			sessionEpoch++;
 			stream?.asyncWrites?.();
@@ -515,6 +546,7 @@ export function createTerminalDriver(
 			}
 		},
 		stop: () => stop(false),
+		settleOutput,
 		restoreNow() {
 			if (!running && !handingBack) return;
 			// A stop in progress already queued its teardown (screen, cursor, input modes) and cannot write it
@@ -526,22 +558,31 @@ export function createTerminalDriver(
 				running = false;
 				try {
 					const nativeClose = pendingNativeClose;
-					if (handingBack) {
+					if (!dead && (handingBack || handoffStalled)) {
 						if (stream?.syncWrites?.("flush") === "in-flight") {
 							reemitPostStopRestore(true, nativeClose);
 						}
-					} else if (stream?.syncWrites?.("drop") === "dropped") {
+					} else if (!dead && dropBacklog() === "dropped") {
 						pendingNativeClose = "";
 						if (nativeClose) sink.write(nativeClose);
 						writer.reemitRestore("leave-alt");
 					}
 					stopWriter(true);
 				} finally {
-					release();
+					try {
+						release();
+					} finally {
+						try {
+							if (!dead) stream?.flushSync?.();
+						} finally {
+							stream?.close?.();
+						}
+					}
 				}
 			}
 		},
 		present: (frame: FramePlan) => {
+			if (dead || !running || settlingOutput || handoffStalled) return undefined;
 			if (!backlogged()) return writer.present(frame);
 			// Skipped for the backlog; the last one is still written when the driver stops (a shutdown flush).
 			writer.hold(frame);
@@ -550,7 +591,7 @@ export function createTerminalDriver(
 		viewportRow: row => writer.viewportRow(row),
 		replaysOnResize: () => writer.replaysOnWidthChange(),
 		writeRaw: (data: string) => {
-			if (!running) return;
+			if (!running || dead) return;
 			writer.writeRaw(data);
 			// A surface close the queue has not drained yet is replayed if teardown drops the queue; register
 			// after the write so an idle queue does not report it drained before it was queued.

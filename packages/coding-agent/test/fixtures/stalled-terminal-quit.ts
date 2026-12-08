@@ -1,11 +1,11 @@
 /**
- * Quits a resumable interactive session through `InteractiveMode.shutdown()`
- * on the terminal it was given (a PTY the test is not reading), with a large
- * backlog queued, as a long session's last output leaves it.
+ * Quits a resumable interactive session, or exits through hard-exit/signal/fatal
+ * cleanup, on a PTY the test is not reading. The final output has a large backlog.
  *
  * Reports progress over IPC without holding anything up: `shutdown` as the
  * quit starts, `exit-cleanup` once it reaches postmortem's exit cleanup.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -17,9 +17,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { pushTerminalTitle } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 
 const dir = process.argv[2];
 if (!dir) throw new Error("usage: stalled-terminal-quit.ts <dir>");
+const exitPath = process.argv[3] ?? "quit";
 
 initTheme();
 await Settings.init({ inMemory: true, cwd: dir });
@@ -54,8 +56,17 @@ sessionManager.appendMessage({
 });
 await sessionManager.ensureOnDisk();
 
+// Registered before the driver, so this report runs only after terminal restoration.
+if (exitPath !== "quit") {
+	postmortem.installProcessHandlers();
+	postmortem.register("report-terminal-handoff", () => {
+		fs.writeSync(2, "\nterminal exit boundary\n");
+	});
+}
+
 const mode = new InteractiveMode(session, "test");
 await mode.shell.start({ theme: currentTheme, native: false });
+pushTerminalTitle();
 mode.shell.host!.driver.writeRaw("x".repeat(4 * 1024 * 1024));
 
 // Registered last, so it runs first in the exit cleanup; it only reports.
@@ -63,4 +74,20 @@ postmortem.register("report-exit-cleanup", () => {
 	process.send?.("exit-cleanup");
 });
 process.send?.("shutdown");
-await mode.shutdown();
+switch (exitPath) {
+	case "quit":
+		await mode.shutdown();
+		break;
+	case "exit":
+		process.exit(0);
+		break;
+	case "signal":
+		process.kill(process.pid, "SIGTERM");
+		await Bun.sleep(60_000);
+		throw new Error("SIGTERM did not exit");
+	case "fatal":
+		await postmortem.fatal(new Error("terminal fatal fixture"));
+		break;
+	default:
+		throw new Error(`unknown exit path: ${exitPath}`);
+}

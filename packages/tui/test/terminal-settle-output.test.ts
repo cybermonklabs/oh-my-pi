@@ -5,11 +5,17 @@ import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
 import { ALT_LEAVE, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { emergencyTerminalRestore, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { startHost } from "@oh-my-pi/pi-tui/host";
+import { UiNode } from "@oh-my-pi/pi-tui/node";
+import { createSurface } from "@oh-my-pi/pi-tui/surface";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { terminalCapabilities } from "./helpers/Utui1";
 import { Vt } from "./driver-output/vt";
 
 const INPUT_RESTORE = "\x1b[?2004l\x1b[?5522l\x1b[<u\x1b[23;0t";
+const TITLE_RESTORE = "\x1b]0;\x07\x1b[23;2t";
 
 /** Input restoration still runs when releasing raw mode fails. */
 class HandoffInput implements TerminalInput {
@@ -28,17 +34,21 @@ class HandoffInput implements TerminalInput {
 	readonly tspExpected = false;
 	readonly rearmsPaste = false;
 	stopped = false;
+	#drained = false;
+	#disconnect: ((reason: string) => void) | undefined;
 	constructor(
 		readonly port: TerminalPort,
 		readonly failStop = false,
 	) {}
 	async start(): Promise<void> {}
 	stop(): void {
+		if (!this.#drained) this.port.write(INPUT_RESTORE);
 		this.stopped = true;
 		this.port.write("<release>");
 		if (this.failStop) throw new Error("raw mode restore failed");
 	}
 	async drainInput(flush: () => Promise<void>): Promise<void> {
+		this.#drained = true;
 		this.port.write(INPUT_RESTORE);
 		void flush();
 	}
@@ -54,8 +64,14 @@ class HandoffInput implements TerminalInput {
 	onCapabilities(): () => void {
 		return () => {};
 	}
-	onDisconnect(): () => void {
-		return () => {};
+	onDisconnect(listener: (reason: string) => void): () => void {
+		this.#disconnect = listener;
+		return () => {
+			this.#disconnect = undefined;
+		};
+	}
+	disconnect(reason: string): void {
+		this.#disconnect?.(reason);
 	}
 	onHelloSettled(): () => void {
 		return () => {};
@@ -83,8 +99,12 @@ class HeldSink implements StreamSink {
 	#queue = "";
 	#gate: PromiseWithResolvers<void> | undefined;
 	#reset = false;
+	#dead = false;
+	syncFlushes = 0;
+	flushCalls = 0;
 	discards = 0;
 	write(data: string): void {
+		if (this.#dead) return;
 		this.#queue += this.#reset ? `${STREAM_RESET}${data}` : data;
 		this.#reset = false;
 	}
@@ -92,6 +112,7 @@ class HeldSink implements StreamSink {
 		return Buffer.byteLength(this.#queue);
 	}
 	async flush(): Promise<void> {
+		this.flushCalls++;
 		if (this.#gate) await this.#gate.promise;
 		if (this.#queue) this.delivered.push(this.#queue);
 		this.#queue = "";
@@ -114,6 +135,24 @@ class HeldSink implements StreamSink {
 		this.dropped.resolve();
 		return "dropped";
 	}
+	flushSync(): void {
+		this.syncFlushes++;
+		if (this.#queue) this.delivered.push(this.#queue);
+		this.#queue = "";
+	}
+	syncWrites(queued: "flush" | "drop"): "flushed" | "dropped" {
+		if (queued === "drop") return this.dropQueued();
+		this.flushSync();
+		return "flushed";
+	}
+	discard(): void {
+		if (this.#dead) return;
+		this.#dead = true;
+		this.#queue = "";
+		this.#reset = false;
+		this.discards++;
+		this.release();
+	}
 }
 
 async function setup(sink: HeldSink, failStop = false) {
@@ -128,7 +167,10 @@ async function setup(sink: HeldSink, failStop = false) {
 	return { driver, input: input! };
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
+});
 
 describe("terminal hand-back output ordering", () => {
 	it("drains a live backlog without discarding the transcript or restore", async () => {
@@ -192,6 +234,135 @@ describe("terminal hand-back output ordering", () => {
 			}
 		},
 	);
+
+	it("preserves the application-owned title pop after one pre-handoff discard", async () => {
+		vi.useFakeTimers();
+		const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const sink = new HeldSink();
+		const { driver } = await setup(sink);
+		sink.stall();
+		driver.writeRaw("x".repeat(100_000));
+		const bytes = sink.pending();
+		const settling = driver.settleOutput();
+		vi.advanceTimersByTime(1000);
+		expect(await settling).toBe(false);
+		writeTerminalSequence(TITLE_RESTORE);
+		const stopping = driver.stop();
+		try {
+			for (let turn = 0; turn < 24; turn++) {
+				vi.advanceTimersByTime(200);
+				await Promise.resolve();
+			}
+			expect(sink.discards).toBe(1);
+			expect(warning).toHaveBeenCalledWith("Discarded undelivered terminal output at a terminal handoff", {
+				bytes,
+			});
+			sink.release();
+			await stopping;
+			const output = sink.delivered.join("");
+			expect(output.split(TITLE_RESTORE)).toHaveLength(2);
+			expect(output.indexOf(STREAM_RESET)).toBeLessThan(output.indexOf(TITLE_RESTORE));
+			expect(output.indexOf(TITLE_RESTORE)).toBeLessThan(output.indexOf(INPUT_RESTORE));
+		} finally {
+			sink.release();
+			await stopping;
+		}
+	});
+
+	it.each([1, 64 * 1024, 64 * 1024 + 1])(
+		"does not retire shutdown history behind a stalled %s-byte pre-stop backlog",
+		async bytes => {
+			vi.useFakeTimers();
+			vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const sink = new HeldSink();
+			const surface = createSurface(() => ({ main: new UiNode("rows", { lines: ["unretired reply"] }) }));
+			const host = await startHost({
+				surface,
+				theme: () => PLAIN_THEME,
+				native: false,
+				driver: { env: {}, sink, input: port => new HandoffInput(port) },
+			});
+			await sink.flush();
+			const node = surface.main()[0]!;
+			expect(host.retired(node)).toBe(false);
+			const acknowledged: string[] = [];
+			host.onFrame(frame => {
+				acknowledged.push(...frame.history);
+			});
+			sink.stall();
+			host.driver.writeRaw("x".repeat(bytes));
+			expect(sink.pending()).toBe(bytes);
+			const stopping = host.stop();
+			const alsoStopping = host.stop();
+			try {
+				for (let turn = 0; turn < 12; turn++) {
+					vi.advanceTimersByTime(200);
+					await Promise.resolve();
+				}
+				expect(host.retired(node)).toBe(false);
+				expect(acknowledged).toEqual([]);
+				sink.release();
+				await Promise.all([stopping, alsoStopping]);
+				expect(host.retired(node)).toBe(false);
+				expect(acknowledged).toEqual([]);
+			} finally {
+				sink.release();
+				await Promise.all([stopping, alsoStopping]);
+				surface.dispose();
+			}
+		},
+	);
+
+	it.each([false, true])("synchronously drains the emergency restore (raw-mode error %s)", async failStop => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const sink = new HeldSink();
+		const { driver, input } = await setup(sink, failStop);
+		sink.stall();
+		driver.present({ viewport: [], cursor: null, fullscreen: ["modal"] });
+		emergencyTerminalRestore();
+		const output = sink.delivered.join("");
+		expect(input.stopped).toBe(true);
+		expect(sink.syncFlushes).toBe(1);
+		expect(sink.pending()).toBe(0);
+		expect(output).toContain(STREAM_RESET);
+		expect(output).toContain(ALT_LEAVE);
+		expect(output).toContain(CURSOR_SHOW);
+		expect(output).toContain(INPUT_RESTORE);
+		expect(output).toContain("<release>");
+		driver.writeRaw("late frame");
+		expect(sink.delivered.join("")).toBe(output);
+		sink.release();
+	});
+
+	it("drops a disconnected backlog once, with no output, synchronous writes, or flush waits", async () => {
+		const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const sink = new HeldSink();
+		const { driver, input } = await setup(sink);
+		sink.stall();
+		driver.writeRaw("undelivered");
+		const before = sink.delivered.join("");
+		const flushCalls = sink.flushCalls;
+		const undeliveredBytes = sink.pending();
+		input.disconnect("stdin ended");
+		input.disconnect("stdin closed");
+		driver.present({ viewport: ["late frame"], cursor: null });
+		driver.writeRaw("late raw output");
+		driver.setTitle("late title");
+		driver.setProgress(true);
+		driver.setMouse("off");
+		driver.restoreNow();
+		await driver.stop();
+		expect(sink.discards).toBe(1);
+		expect(sink.flushCalls).toBe(flushCalls);
+		expect(sink.syncFlushes).toBe(0);
+		expect(sink.pending()).toBe(0);
+		expect(sink.delivered.join("")).toBe(before);
+		expect(warning).toHaveBeenCalledWith("pi-tui: terminal disconnected; stopping", {
+			reason: "stdin ended",
+			error: undefined,
+			undeliveredBytes,
+		});
+	});
 
 	it.skipIf(process.platform === "win32")(
 		"encodes a lone surrogate without swallowing the next character",

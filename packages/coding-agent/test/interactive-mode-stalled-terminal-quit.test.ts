@@ -8,6 +8,7 @@ const FIXTURE = path.join(import.meta.dir, "fixtures", "stalled-terminal-quit.ts
 // Current input-driver restore: bracketed paste and enhanced paste off.
 const STOP_RESTORE = "\x1b[?2004l\x1b[?5522l";
 const HINT = "Resume this session with";
+const TITLE_RESTORE = "\x1b]0;\x07\x1b[23;2t";
 
 /**
  * No pseudo-terminal here (Windows, a libc under another name such as musl's,
@@ -123,8 +124,55 @@ describe.skipIf(!canOpenPty())("quitting while the terminal is not reading", () 
 		const restoreAt = output.indexOf(STOP_RESTORE);
 		expect(restoreAt).toBeGreaterThan(-1);
 		expect(restoreAt).toBeLessThan(hintAt);
+		const titleAt = output.indexOf(TITLE_RESTORE);
+		expect(output).toContain("\x1b[22;2t");
+		expect(titleAt).toBeGreaterThan(-1);
+		expect(titleAt).toBeLessThan(restoreAt);
 		expect(reachedExitCleanup).toBe(true);
 		expect(stillRunning).toBe("timeout");
 		expect(exitCode).toBe(0);
 	}, 180_000);
+
+	it.each([
+		["exit", 0],
+		["signal", 143],
+		["fatal", 1],
+	] as const)(
+		"drains restoration synchronously on %s beyond the cleanup deadline",
+		async (exitPath, expectedCode) => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-stalled-exit-"));
+			cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+			const { master, slave } = openPty();
+			cleanups.push(() => fs.closeSync(master));
+			const shutdownStarted = Promise.withResolvers<true>();
+			const child = Bun.spawn([process.execPath, FIXTURE, dir, exitPath], {
+				cwd: process.cwd(),
+				// Piped stdin prevents tcsetattr(TCSADRAIN) from supplying the drain.
+				env: { PATH: Bun.env.PATH ?? "", HOME: dir, TERM: "xterm-256color", LANG: "C.UTF-8" },
+				stdin: "pipe",
+				stdout: slave,
+				stderr: slave,
+				ipc(message) {
+					if (message === "shutdown") shutdownStarted.resolve(true);
+				},
+			});
+			cleanups.push(() => child.kill());
+			fs.closeSync(slave);
+			const exited = child.exited.then(() => "exited" as const);
+			const started = await within(Promise.race([shutdownStarted.promise, exited]), 60_000);
+			// Longer than postmortem's 10 s pass deadline and fatal forced-exit timer.
+			const stillRunning = await within(exited, 12_000);
+			const output = await readTerminal(master);
+			const code = await child.exited;
+			const restoreAt = output.indexOf(STOP_RESTORE);
+			const reportAt = output.indexOf("terminal exit boundary");
+			expect(started).toBe(true);
+			expect(stillRunning).toBe("timeout");
+			expect(restoreAt).toBeGreaterThan(-1);
+			expect(reportAt).toBeGreaterThan(restoreAt);
+			expect(output.slice(reportAt)).not.toContain("x".repeat(64));
+			expect(code).toBe(expectedCode);
+		},
+		180_000,
+	);
 });

@@ -297,8 +297,9 @@ describe("createTerminalDriver terminal quirks", () => {
 		});
 	});
 
-	it("hands the terminal back once when it goes away, and reports why", async () => {
+	it("releases input once when the terminal goes away, without writing a restore", async () => {
 		const { driver, input, output } = await setup();
+		const before = output();
 
 		const reasons: string[] = [];
 		driver.onDisconnect(reason => reasons.push(reason));
@@ -306,7 +307,7 @@ describe("createTerminalDriver terminal quirks", () => {
 		input.disconnect("stdin closed");
 		expect(reasons).toEqual(["stdin ended"]);
 		expect(input.log).toEqual(["start", "stop"]);
-		expect(output()).toContain("<restore>");
+		expect(output()).toBe(before);
 	});
 
 	const stallingWrites: [string, (driver: TerminalDriver) => void][] = [
@@ -450,7 +451,7 @@ describe("createTerminalDriver terminal quirks", () => {
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame",
+		"emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with a queued >64 KiB frame",
 		async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
 			const outPath = path.join(dir, "restore.bin");

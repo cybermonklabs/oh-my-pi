@@ -6470,6 +6470,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		disposeProgramStatus();
 		if (options?.clearResume) clearProgramResume();
 		else disposeProgramResume();
+		// Settle before the application-owned title pop: stop's backlog drop cannot replay that stack.
+		await this.shell.host?.driver.settleOutput();
 		popTerminalTitle();
 		this.stop();
 		// Also waits out a hand-back an earlier stop() left in flight.

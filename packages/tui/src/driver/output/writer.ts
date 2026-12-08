@@ -537,10 +537,10 @@ export class FrameWriter {
 	 * Hand the terminal back: leave the alternate screen, write the last frame
 	 * a resize or an anchor probe held back (inline, from where the viewport
 	 * starts), put the cursor on the line after the visible content, restore
-	 * autowrap and the cursor. The caller restores input modes and flushes the
-	 * sink.
+	 * autowrap and the cursor. `flushDeferred` is false when a pre-stop backlog could
+	 * not drain: its unwritten history must not retire. The caller restores input modes and flushes.
 	 */
-	stop(emergency = false): void {
+	stop(emergency = false, flushDeferred = true): void {
 		if (!this.#started) return;
 		this.#epoch++;
 		this.#started = false;
@@ -549,7 +549,7 @@ export class FrameWriter {
 		this.#resize?.cancel?.();
 		this.#resize = undefined;
 		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
-		const deferred = emergency && this.#alt ? undefined : this.#deferred;
+		const deferred = !flushDeferred || (emergency && this.#alt) ? undefined : this.#deferred;
 		this.#deferred = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
