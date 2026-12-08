@@ -353,8 +353,8 @@ function resolveBulkDirectives(
  * fails (stale anchors, missing base for `@base`, etc.), that file is
  * left untouched and the error is surfaced. Files that succeed are
  * still written. The result text reports per-file counts so the agent
- * can re-read the failed files and retry. An abort before the first
- * file is written ends the call as aborted; after it, each file not yet
+ * can re-read the failed files and retry. An abort before any file write
+ * begins ends the call as aborted; after a write begins, each file not yet
  * written is left untouched and reported as not written.
  */
 async function resolveAllConflicts(
@@ -404,6 +404,11 @@ async function resolveAllConflicts(
 	const failedFiles: { displayPath: string; count: number; error: string }[] = [];
 	let totalResolvedIds = 0;
 	let totalEchoTrimmed = 0;
+	let writeBegan = false;
+	const beginWrite = () => {
+		writeBegan = true;
+		onWriteBegin?.();
+	};
 
 	for (const [absolutePath, fileEntries] of byFile) {
 		const sample = fileEntries[0]!;
@@ -460,9 +465,9 @@ async function resolveAllConflicts(
 			continue;
 		}
 
-		// Before the first commit, abort the call; afterwards, report each file left unwritten.
+		// Before any write begins, abort the call; afterwards, report each file left unwritten.
 		if (signal?.aborted) {
-			if (succeededFiles.length === 0) throwIfAborted(signal);
+			if (!writeBegan) throwIfAborted(signal);
 			failedFiles.push({
 				displayPath: sample.displayPath,
 				count: fileEntries.length,
@@ -470,7 +475,7 @@ async function resolveAllConflicts(
 			});
 			continue;
 		}
-		const commitFailure = await commitResolution(absolutePath, bom + original, bom + text, signal, onWriteBegin);
+		const commitFailure = await commitResolution(absolutePath, bom + original, bom + text, signal, beginWrite);
 		if (commitFailure) {
 			failedFiles.push({ displayPath: sample.displayPath, count: fileEntries.length, error: commitFailure });
 			continue;

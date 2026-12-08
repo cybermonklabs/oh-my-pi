@@ -6,8 +6,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import * as lspWritethrough from "@oh-my-pi/pi-coding-agent/lsp/writethrough";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { readArchiveEntries, writeArchive } from "@oh-my-pi/pi-utils/ar";
@@ -327,5 +329,48 @@ describe("the write tool and an abort around a conflict:// write", () => {
 		expect(text).toContain("a.ts: 1 conflict");
 		expect(text).toContain("b.ts: 1 conflict (not written: the call was aborted)");
 		expect(text).toContain(ABORT_NOTE);
+	});
+
+	it("a conflict://* write preserves a post-write failure when aborted before the next file", async () => {
+		const first = path.join(tmpDir, "a.ts");
+		const second = path.join(tmpDir, "b.ts");
+		const overwritten = "replaced by another writer\n";
+		await Bun.write(first, TWO_WAY);
+		await Bun.write(second, TWO_WAY);
+		const controller = new AbortController();
+		const session = createSession();
+		const { read, write } = await conflictTools(session);
+		await read.execute("read-a", { path: "a.ts" });
+		await read.execute("read-b", { path: "b.ts" });
+		// Replace the real write before commitResolution verifies it on disk.
+		const commit = lspWritethrough.writethroughNoop;
+		spyOn(lspWritethrough, "writethroughNoop").mockImplementation(async (...args) => {
+			const result = await commit(...args);
+			if (args[0] === first) await Bun.write(first, overwritten);
+			return result;
+		});
+		const exists = fs.exists;
+		spyOn(fs, "exists").mockImplementation(async target => {
+			const found = await exists(target);
+			if (target === second) controller.abort();
+			return found;
+		});
+
+		const settled = await settle(
+			write.execute(
+				"aborted-conflict-after-failure",
+				{ path: "conflict://*", content: "@theirs" },
+				controller.signal,
+			),
+		);
+
+		expect(await Bun.file(first).text()).toBe(overwritten);
+		expect(await Bun.file(second).text()).toBe(TWO_WAY);
+		expect(controller.signal.aborted).toBe(true);
+		expect(settled).toBeInstanceOf(ToolError);
+		const text = (settled as ToolError).message;
+		expect(text).toContain("Failed to resolve 2 files");
+		expect(text).toContain("a.ts: 1 conflict (the file on disk does not hold the resolution after the write");
+		expect(text).toContain("b.ts: 1 conflict (not written: the call was aborted)");
 	});
 });
