@@ -231,9 +231,18 @@ const rewriteCases: RewriteCase[] = [
 				`require(${JSON.stringify(requirePath)});`,
 			].join("\n"),
 	},
-	{
-		name: "createRequire factory invocation pins its bare dependency, leaving relative and non-createRequire calls alone",
-		source: [
+];
+
+describe("legacy Pi Babel AST behavior baseline", () => {
+	test("rewrites exact source bytes with Babel binding semantics", async () => {
+		for (const testCase of rewriteCases) {
+			const actual = await __rewriteLegacyExtensionSourceForTests(testCase.source, rewriteImporter);
+			expect(actual, testCase.name).toBe(testCase.expected(importTarget, requireTarget));
+		}
+	});
+
+	test("pins an own-base dependency without rewriting relative or shadowed calls", async () => {
+		const source = [
 			'import { createRequire as makeNodeRequire } from "node:module";',
 			'import * as nodeModule from "node:module";',
 			'const direct = makeNodeRequire(import.meta.url)("tracked-dep");',
@@ -243,28 +252,22 @@ const rewriteCases: RewriteCase[] = [
 			'const shadowed = createRequire(import.meta.url)("tracked-dep");',
 			'const unrelated = other.createRequire(import.meta.url)("tracked-dep");',
 			'const otherFactory = makeRequire(import.meta.url)("tracked-dep");',
-		].join("\n"),
-		expected: (_importPath, requirePath) =>
-			[
-				'import { createRequire as makeNodeRequire } from "node:module";',
-				'import * as nodeModule from "node:module";',
-				`const direct = makeNodeRequire(import.meta.url)(${JSON.stringify(requirePath)});`,
-				'const viaModule = globalThis.__ompLegacyPiBindCreateRequire(nodeModule.createRequire)("./anchor")("tracked-dep");',
-				'const relative = makeNodeRequire(import.meta.url)("./sibling");',
-				"const createRequire = () => makeRequire;",
-				'const shadowed = createRequire(import.meta.url)("tracked-dep");',
-				'const unrelated = other.createRequire(import.meta.url)("tracked-dep");',
-				'const otherFactory = makeRequire(import.meta.url)("tracked-dep");',
-			].join("\n"),
-	},
-];
+		].join("\n");
+		const lines = (await __rewriteLegacyExtensionSourceForTests(source, rewriteImporter)).split("\n");
 
-describe("legacy Pi Babel AST behavior baseline", () => {
-	test("rewrites exact source bytes with Babel binding semantics", async () => {
-		for (const testCase of rewriteCases) {
-			const actual = await __rewriteLegacyExtensionSourceForTests(testCase.source, rewriteImporter);
-			expect(actual, testCase.name).toBe(testCase.expected(importTarget, requireTarget));
-		}
+		expect(lines.slice(0, 3)).toEqual([
+			'import { createRequire as makeNodeRequire } from "node:module";',
+			'import * as nodeModule from "node:module";',
+			`const direct = makeNodeRequire(import.meta.url)(${JSON.stringify(requireTarget)});`,
+		]);
+		// Runtime acquisition rows cover the foreign-base factory; its helper spelling is not a byte contract.
+		expect(lines.slice(4)).toEqual([
+			'const relative = makeNodeRequire(import.meta.url)("./sibling");',
+			"const createRequire = () => makeRequire;",
+			'const shadowed = createRequire(import.meta.url)("tracked-dep");',
+			'const unrelated = other.createRequire(import.meta.url)("tracked-dep");',
+			'const otherFactory = makeRequire(import.meta.url)("tracked-dep");',
+		]);
 	});
 
 	test("keeps mixed import and require rewrites byte-identical after a cached analysis", async () => {
