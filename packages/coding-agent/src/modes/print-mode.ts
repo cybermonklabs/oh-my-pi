@@ -379,9 +379,10 @@ async function runPrintModeCore(
 		persistenceFailure = error;
 		writeStderrLine(formatPersistenceFailure(error.message));
 	});
-	session.sessionManager.onPersistenceNotice(notice => {
-		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
-	});
+	session.sessionManager.onPersistenceNotice(
+		notice => writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`),
+		{ includeArchive: true },
+	);
 
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {

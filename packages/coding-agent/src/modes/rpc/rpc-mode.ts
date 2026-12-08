@@ -1664,11 +1664,19 @@ export function registerRpcPersistenceSurface(
 		output({ type: "notice", level: "error", message, source: "session-persistence" });
 		process.stderr.write(`${message}\n`);
 	});
-	const unsubscribeNotices = session.sessionManager.onPersistenceNotice(notice => {
-		const message = formatPersistenceNotice(notice);
-		output({ type: "notice", level: "warning", message, source: "session-persistence" });
-		process.stderr.write(`${message}\n`);
-	});
+	const unsubscribeNotices = session.sessionManager.onPersistenceNotice(
+		notice => {
+			const message = formatPersistenceNotice(notice);
+			output({
+				type: "notice",
+				level: "warning",
+				message,
+				source: notice.reason === "archive-recovery" ? "session-archive" : "session-persistence",
+			});
+			process.stderr.write(`${message}\n`);
+		},
+		{ includeArchive: true },
+	);
 	return () => {
 		unsubscribeFailures();
 		unsubscribeNotices();

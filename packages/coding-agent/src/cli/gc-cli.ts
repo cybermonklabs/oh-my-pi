@@ -32,12 +32,14 @@ import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../s
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import { sessionArtifactsPath, sqliteNumber } from "../session/session-db-purge";
 import {
+	archivedSessionPathForLive,
 	findArchivedSessionFiles,
 	getArchivedSessionsDir,
 	inflateArchivedBytes,
 	inflateArchivedTranscript,
 	isArchivedSessionPath,
 	listArchivedSessionFiles,
+	listIncompleteSessionRestores,
 	liveSessionPathForArchive,
 	restoreArchivedSessionLocked,
 } from "../session/session-archive";
@@ -512,7 +514,24 @@ async function sessionTreeCensus(
 ): Promise<{ entries?: Map<string, string>; unresolved?: string }> {
 	try {
 		const names = new Set<string>();
+		const base = path.dirname(getSessionsDir(agentDir));
 		for (const root of sessionRoots) {
+			// An absent unconfigured tree is empty, but a configured symlink
+			// whose target is unavailable must not hide archived blob references.
+			for (let directory = root; directory !== base;) {
+				const entry = await fs.lstat(directory).catch(error => {
+					if (codeOf(error) === "ENOENT") return undefined;
+					throw error;
+				});
+				if (entry) {
+					const stat = entry.isSymbolicLink() ? await fs.stat(directory) : entry;
+					if (!stat.isDirectory()) throw new Error(`The session source "${directory}" is not a directory`);
+					if (directory === root) await fs.access(directory, fsConstants.R_OK | fsConstants.X_OK);
+				}
+				const parent = path.dirname(directory);
+				if (parent === directory) break;
+				directory = parent;
+			}
 			for (const file of [
 				...(await collectGlobFiles(JSONL_GLOB, root)),
 				...(await collectGlobFiles(JSONL_GZ_GLOB, root)),
@@ -894,7 +913,29 @@ async function restoreReusedBlob(moved: string, canonical: string, result: BlobG
 	}
 }
 
-async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string): Promise<BlobGcResult> {
+function isIncompleteRestoreSource(file: string, sessions: readonly string[], agentDir: string): boolean {
+	if (sessions.length === 0) return false;
+	const container =
+		file.endsWith(SESSION_SUFFIX) || isArchivedSessionPath(file)
+			? `${sessionArtifactsPath(file)}${path.sep}`
+			: undefined;
+	return sessions.some(session => {
+		const archive = archivedSessionPathForLive(session, agentDir);
+		return (
+			file === session ||
+			file.startsWith(`${sessionArtifactsPath(session)}${path.sep}`) ||
+			(archive !== undefined &&
+				(file === archive || file.startsWith(`${sessionArtifactsPath(archive)}${path.sep}`))) ||
+			(container !== undefined && (session.startsWith(container) || archive?.startsWith(container) === true))
+		);
+	});
+}
+
+async function runBlobGc(
+	options: ResolvedGcOptions,
+	archiveSessionsRoot: string,
+	incompleteRestores: readonly string[] | undefined,
+): Promise<BlobGcResult> {
 	const blobDir = getBlobsDir(options.agentDir);
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const defaultRoots = [sessionsRoot, archiveSessionsRoot];
@@ -916,6 +957,16 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 	// transcript has no id to lease by, so it is read and counted with
 	// nothing held for it — one of the reasons this phase is opt-in.
 	try {
+		try {
+			const pending = incompleteRestores ?? (await listIncompleteSessionRestores(options.agentDir));
+			for (const file of pending) {
+				referenced.unresolved.push(
+					`Incomplete archive restore for ${file}; finish recovery before reclaiming blobs`,
+				);
+			}
+		} catch (error) {
+			referenced.unresolved.push(`Could not inspect local restore state: ${errorMessage(error)}`);
+		}
 		const { candidates, staging } = await collectBlobCandidates(blobDir, options.track);
 		const result: BlobGcResult = {
 			referenced: referenced.hashes.size,
@@ -1481,6 +1532,7 @@ async function sweepSessionStagingFiles(
 	sessionsRoot: string,
 	registeredSessionPaths: string[],
 	result: ArchiveGcResult,
+	incompleteRestores: readonly string[],
 ): Promise<void> {
 	const exactSessionFiles = [
 		...registeredSessionPaths,
@@ -1488,6 +1540,7 @@ async function sweepSessionStagingFiles(
 	];
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 	for (const file of await collectSessionStagingFiles(sessionsRoot, exactSessionFiles)) {
+		if (isIncompleteRestoreSource(file, incompleteRestores, options.agentDir)) continue;
 		const stat = await statIfPresent(file);
 		if (!stat?.isFile() || stat.mtimeMs > deleteBeforeMs) continue;
 		result.wouldDeleteTemps += 1;
@@ -1506,6 +1559,7 @@ async function runArchiveGc(
 	options: ResolvedGcOptions,
 	archiveRoot: string,
 	registeredSessionPaths: string[],
+	incompleteRestores: readonly string[],
 ): Promise<ArchiveGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const sessions = await listActiveSessions(sessionsRoot, options.track);
@@ -1530,6 +1584,10 @@ async function runArchiveGc(
 	const archiveBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 
 	for (const session of options.track.each("Scanning sessions to archive", sessions)) {
+		if (isIncompleteRestoreSource(session.path, incompleteRestores, options.agentDir)) {
+			result.skippedActive += 1;
+			continue;
+		}
 		if (session.status && ACTIVE_STATUSES.has(session.status)) {
 			result.skippedActive += 1;
 			continue;
@@ -1570,7 +1628,7 @@ async function runArchiveGc(
 	}
 
 	// Before archiving moves transcripts away from the temps staged beside them.
-	await sweepSessionStagingFiles(options, sessionsRoot, registeredSessionPaths, result);
+	await sweepSessionStagingFiles(options, sessionsRoot, registeredSessionPaths, result, incompleteRestores);
 
 	// An archived session keeps every row that describes it. Its prompt-history,
 	// title and recap rows exist nowhere else, and its stats rows are only
@@ -1687,7 +1745,11 @@ async function tryAcquireArchiveLeases(transcript: string): Promise<FileLockHand
  * deleted, so it stays resumable. Leftover scratch directories from a killed
  * run are removed first. A session that fails is reported and skipped.
  */
-async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): Promise<CompressGcResult> {
+async function runCompressGc(
+	options: ResolvedGcOptions,
+	archiveRoot: string,
+	incompleteRestores: readonly string[] | undefined,
+): Promise<CompressGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const method = await compressMethod(sessionsRoot);
 	const result: CompressGcResult = {
@@ -1705,8 +1767,16 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 		errors: [],
 	};
 	if (method === undefined) return result;
+	// Unsupported compression performs no mutation and needs no recovery census.
+	let protectedRestores: readonly string[];
+	try {
+		protectedRestores = incompleteRestores ?? (await listIncompleteSessionRestores(options.agentDir));
+	} catch (error) {
+		result.errors.push(`Could not inspect local restore state: ${errorMessage(error)}`);
+		return result;
+	}
 
-	if (method === "apfs") {
+	if (method === "apfs" && protectedRestores.length === 0) {
 		// Only the APFS copy-and-swap uses scratch directories. Archiving can carry a
 		// leftover inside an artifact tree into the archive root.
 		result.leftoverScratchDirs = await sweepCompressScratch(
@@ -1731,6 +1801,10 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 	result.scanned = transcripts.length;
 	const cutoffMs = Date.now() - Math.max(options.compressAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	for (const transcript of options.track.each("Scanning sessions to compress", transcripts)) {
+		if (isIncompleteRestoreSource(transcript, protectedRestores, options.agentDir)) {
+			result.skippedLive += 1;
+			continue;
+		}
 		let files: string[];
 		try {
 			if (!(await isIdleTranscript(transcript, cutoffMs))) continue;
@@ -1830,7 +1904,11 @@ async function applyStripPlans(
  * Sessions, then archived transcripts, are processed {@link STRIP_CONCURRENCY}
  * at a time.
  */
-async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Promise<StripGcResult> {
+async function runStripGc(
+	options: ResolvedGcOptions,
+	archiveRoot: string,
+	incompleteRestores: readonly string[],
+): Promise<StripGcResult> {
 	const transcripts = await collectTranscriptFiles(getSessionsDir(options.agentDir));
 	const idleBeforeMs = Date.now() - Math.max(options.stripAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	const result: StripGcResult = {
@@ -1851,6 +1929,10 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 	};
 	await options.track.pool(`${verb} sessions`, transcripts, pool, async transcript => {
 		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		if (isIncompleteRestoreSource(transcript, incompleteRestores, options.agentDir)) {
+			result.skippedLive += 1;
+			return;
+		}
 		try {
 			if (!(await isIdleTranscript(transcript, idleBeforeMs))) return;
 			const files = await collectSessionFiles(transcript);
@@ -1874,6 +1956,10 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 		...(await collectGlobFiles(JSONL_GLOB, archiveRoot)),
 	].filter(file => !isCompressScratchPath(path.relative(archiveRoot, file)));
 	await options.track.pool(`${verb} archive`, archived, pool, async file => {
+		if (isIncompleteRestoreSource(file, incompleteRestores, options.agentDir)) {
+			result.skippedLive += 1;
+			return;
+		}
 		const [plan] = await planStrips(
 			[file],
 			idleBeforeMs,
@@ -2170,10 +2256,12 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 				next.restore = await runRestoreGc(options, options.restoreTarget);
 				return next;
 			}
+			const incompleteRestores =
+				options.runArchive || options.runStrip ? await listIncompleteSessionRestores(options.agentDir) : undefined;
 			// Pruned collab replicas release their blobs to this run's sweep.
 			if (options.runStale) next.stale = await runStaleGc(options);
 			// Before archiving and compressing, which then store the stripped transcripts.
-			if (options.runStrip) next.strip = await runStripGc(options, archiveRoot);
+			if (options.runStrip) next.strip = await runStripGc(options, archiveRoot, incompleteRestores ?? []);
 			if (options.runBlobs) {
 				// On the result, so the JSON route carries it too: the
 				// renderer held the only copy and `--json` bypasses it.
@@ -2187,10 +2275,12 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 				// receipt, and the reader who most needs it is the one whose
 				// run then failed.
 				if (options.apply) await writeWarningBeforeDeleting(`warning: blobs: ${GC_BLOBS_WARNING}\n`);
-				next.blobs = await runBlobGc(options, archiveRoot);
+				next.blobs = await runBlobGc(options, archiveRoot, incompleteRestores);
 			}
-			if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
-			if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot);
+			if (options.runArchive) {
+				next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths, incompleteRestores ?? []);
+			}
+			if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot, incompleteRestores);
 			if (options.runWal) next.wal = await runWalGc(options);
 			return next;
 		});

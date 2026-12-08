@@ -107,7 +107,16 @@ import {
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { type SubagentTreeSpend, sessionSpend } from "./session-spend";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
-import { archivedSessionPathForLive, isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
+import {
+	ArchiveRestoreStateError,
+	archivedSessionPathForLive,
+	archiveRestoreCommand,
+	inspectSessionRestoreState,
+	isArchivedSessionPath,
+	liveSessionPathForArchive,
+	type RestoredSession,
+	restoreArchivedSession,
+} from "./session-archive";
 import {
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
@@ -1020,6 +1029,7 @@ interface SessionManagerStateSnapshot {
 	sessionName: string | undefined;
 	titleSource: SessionTitleSource | undefined;
 	sessionFile: string | undefined;
+	archiveRestoreNotice?: SessionArchiveRestoreNotice;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
 	hasTitleSlot: boolean;
@@ -1122,6 +1132,18 @@ export interface SessionPersistenceNotice {
 	/** The fresh sibling it saves to from now on: same directory, a new session id whose `parentSession` is the old one. */
 	to: string;
 }
+
+/** The transcript is readable; these artifact sources remain protected until recovery completes. */
+export interface SessionArchiveRestoreNotice {
+	reason: "archive-recovery";
+	sessionFile: string;
+	archiveFile: string;
+	unrestoredArtifacts: string[];
+	notRestored: string[];
+	restoreCommand: string;
+}
+
+export type SessionStorageNotice = SessionPersistenceNotice | SessionArchiveRestoreNotice;
 
 /**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
@@ -1311,9 +1333,9 @@ export class SessionManager {
 	#sessionNameChangedCallbacks = new Set<() => void>();
 	#locationChangedCallbacks = new Set<() => void>();
 	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
-	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
-	/** Every notice raised so far, replayed to each later subscriber. */
-	#persistenceNotices: SessionPersistenceNotice[] = [];
+	#persistenceNoticeCallbacks = new Map<(notice: SessionStorageNotice) => void, boolean>();
+	/** Move history plus the current incomplete-archive latch, replayed to eligible subscribers. */
+	#persistenceNotices: SessionStorageNotice[] = [];
 	/**
 	 * This process's ownership claim on the session it last wrote (file storage
 	 * only), keyed by session id so every path to the journal meets it.
@@ -1418,7 +1440,37 @@ export class SessionManager {
 	#notifyPersistenceNotice(notice: SessionPersistenceNotice): void {
 		logger.warn("Session moved to a new file", { ...notice });
 		this.#persistenceNotices.push(notice);
-		for (const observer of this.#persistenceNoticeCallbacks) this.#invokePersistenceObserver(observer, notice);
+		for (const [observer] of this.#persistenceNoticeCallbacks) this.#invokePersistenceObserver(observer, notice);
+	}
+
+	#setArchiveRestoreNotice(notice?: SessionArchiveRestoreNotice): void {
+		const previous = this.#persistenceNotices.find(
+			(entry): entry is SessionArchiveRestoreNotice => entry.reason === "archive-recovery",
+		);
+		if (!previous && !notice) return;
+		if (
+			previous &&
+			notice &&
+			previous.sessionFile === notice.sessionFile &&
+			previous.archiveFile === notice.archiveFile &&
+			previous.restoreCommand === notice.restoreCommand &&
+			previous.unrestoredArtifacts.length === notice.unrestoredArtifacts.length &&
+			previous.unrestoredArtifacts.every((file, index) => file === notice.unrestoredArtifacts[index]) &&
+			previous.notRestored.length === notice.notRestored.length &&
+			previous.notRestored.every((reason, index) => reason === notice.notRestored[index])
+		) {
+			return;
+		}
+		this.#persistenceNotices = this.#persistenceNotices.filter(entry => entry.reason !== "archive-recovery");
+		if (!notice) return;
+		this.#persistenceNotices.push(notice);
+		logger.warn(
+			`Archived artifacts remain unrestored: ${notice.unrestoredArtifacts.join(", ")}. Retry with \`${notice.restoreCommand}\`.`,
+			{ path: notice.archiveFile, notRestored: notice.notRestored },
+		);
+		for (const [observer, includeArchive] of this.#persistenceNoticeCallbacks) {
+			if (includeArchive) this.#invokePersistenceObserver(observer, notice);
+		}
 	}
 
 	/**
@@ -2510,6 +2562,7 @@ export class SessionManager {
 			this.#sessionFile = undefined;
 		}
 
+		this.#setArchiveRestoreNotice(undefined);
 		return this.#sessionFile;
 	}
 
@@ -2690,6 +2743,9 @@ export class SessionManager {
 			titleUpdatedAt: this.#titleUpdatedAt,
 			hasTitleSlot: this.#hasTitleSlot,
 			sessionFile: this.#sessionFile,
+			archiveRestoreNotice: this.#persistenceNotices.find(
+				(notice): notice is SessionArchiveRestoreNotice => notice.reason === "archive-recovery",
+			),
 			expectedDiskSize: this.#expectedDiskSize,
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
@@ -2718,6 +2774,7 @@ export class SessionManager {
 		clone.restoreState(this.captureState());
 		if (!persist) {
 			clone.#sessionFile = undefined;
+			clone.#setArchiveRestoreNotice(undefined);
 			clone.#expectedDiskSize = null;
 			clone.#fileIsCurrent = false;
 			clone.#rewriteRequired = false;
@@ -2735,6 +2792,8 @@ export class SessionManager {
 		this.#sessionDir = snapshot.sessionDir;
 		this.#sessionStorageDirs = snapshot.sessionStorageDirs;
 		this.#sessionFile = snapshot.sessionFile;
+		this.#persistenceNotices = this.#persistenceNotices.filter(notice => notice.reason !== "archive-recovery");
+		if (snapshot.archiveRestoreNotice) this.#persistenceNotices.push(snapshot.archiveRestoreNotice);
 		this.#expectedDiskSize = snapshot.expectedDiskSize;
 		this.#fileIsCurrent = snapshot.onDisk;
 		this.#rewriteRequired = snapshot.needsRewrite;
@@ -2930,6 +2989,64 @@ export class SessionManager {
 		await this.#setSessionFile(sessionFile);
 	}
 
+	async #archiveAccessFailure(archiveFile: string, requestedFile: string, error: unknown): Promise<false> {
+		const live = liveSessionPathForArchive(archiveFile);
+		if (!live) throw error;
+		const inspection = await inspectSessionRestoreState(live);
+		if (inspection.state === "unknown") {
+			logger.warn(`Cannot inspect local archive recovery state: ${toError(inspection.error).message}`, {
+				path: inspection.path,
+				error: inspection.error,
+			});
+		}
+		if (
+			inspection.state !== "incomplete" &&
+			archiveFile !== requestedFile &&
+			!(error instanceof ArchiveRestoreStateError)
+		) {
+			logger.warn(`Cannot access paired archive; opening the readable live session: ${toError(error).message}`, {
+				path: archiveFile,
+				error,
+			});
+			return false;
+		}
+		throw new Error(
+			`Cannot finish archive recovery for "${live}": ${toError(error).message}. Retry with \`${archiveRestoreCommand(archiveFile)}\`.`,
+			{ cause: error },
+		);
+	}
+
+	async #finishArchivedPair(archiveFile: string, requestedFile: string): Promise<RestoredSession | false | undefined> {
+		const live = liveSessionPathForArchive(archiveFile);
+		if (!live) return restoreArchivedSession(archiveFile);
+		const inspection = await inspectSessionRestoreState(live);
+		if (inspection.state === "unknown") {
+			if (archiveFile === requestedFile) {
+				throw new Error(
+					`Cannot inspect local archive recovery state for "${live}": ${toError(inspection.error).message}. Retry with \`${archiveRestoreCommand(archiveFile)}\`.`,
+					{ cause: inspection.error },
+				);
+			}
+			logger.warn(
+				`Cannot inspect local archive recovery state; opening the readable live session: ${toError(inspection.error).message}`,
+				{ path: inspection.path, error: inspection.error },
+			);
+			return false;
+		}
+		if (inspection.state !== "incomplete" && archiveFile !== requestedFile) {
+			try {
+				if (!(await this.#storage.exists(archiveFile))) return undefined;
+			} catch (error) {
+				return this.#archiveAccessFailure(archiveFile, requestedFile, error);
+			}
+		}
+		try {
+			return await restoreArchivedSession(archiveFile);
+		} catch (error) {
+			return this.#archiveAccessFailure(archiveFile, requestedFile, error);
+		}
+	}
+
 	async #setSessionFile(
 		sessionFile: string,
 		loadedSession?: SessionLoadResult,
@@ -2943,19 +3060,31 @@ export class SessionManager {
 		// live name; remote backends and unrelated paths have no filesystem pair.
 		const requestedFile = path.resolve(sessionFile);
 		let resolvedSessionFile = requestedFile;
+		let archiveNotice: SessionArchiveRestoreNotice | undefined;
 		const archiveFile =
 			this.#storage instanceof FileSessionStorage
 				? isArchivedSessionPath(requestedFile)
 					? requestedFile
 					: archivedSessionPathForLive(requestedFile)
 				: undefined;
-		if (archiveFile && (archiveFile === requestedFile || (await this.#storage.exists(archiveFile)))) {
-			const restored = await restoreArchivedSession(archiveFile);
+		const restored = archiveFile ? await this.#finishArchivedPair(archiveFile, requestedFile) : undefined;
+		if (restored === false) {
+			// An availability failure can follow a lock wait; adopt a fresh
+			// readable live snapshot, not the one loaded before that wait.
+			loadedSession = await loadSessionFile(requestedFile, this.#storage, {
+				throwIfMissing: options?.throwIfMissing,
+			});
+		}
+		if (restored) {
 			if (restored.notRestored.length > 0) {
-				throw new Error(
-					`Cannot resume session "${requestedFile}": could not restore ${restored.notRestored.join("; ")}. ` +
-						`The archive was kept. Resolve the recovery error, then retry with \`omp gc --restore "${archiveFile}" --apply\`.`,
-				);
+				archiveNotice = {
+					reason: "archive-recovery",
+					sessionFile: restored.sessionPath,
+					archiveFile: restored.archivePath,
+					unrestoredArtifacts: restored.unrestoredArtifacts.sort(),
+					notRestored: restored.notRestored,
+					restoreCommand: archiveRestoreCommand(restored.archivePath),
+				};
 			}
 			resolvedSessionFile = restored.sessionPath;
 			// `open` may have read the gzip before waiting for the maintenance
@@ -3004,6 +3133,7 @@ export class SessionManager {
 			this.#forceFileCreation = true;
 			await this.#rewriteAtomically();
 			this.#fileIsCurrent = true;
+			this.#setArchiveRestoreNotice(archiveNotice);
 			return;
 		}
 
@@ -3048,6 +3178,7 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
+		this.#setArchiveRestoreNotice(archiveNotice);
 	}
 
 	/**
@@ -4149,17 +4280,27 @@ export class SessionManager {
 	}
 
 	/**
-	 * Subscribe to {@link SessionPersistenceNotice}s: this session moved to a new
-	 * file and keeps saving there, which the user should hear about but which is
-	 * not a failure. Every notice raised before this call is replayed to the new
-	 * subscriber, as {@link onPersistenceError} replays a latched failure, so each
-	 * subscriber sees each notice once however late it subscribed.
+	 * Move notices retain their historical replay behavior. Hosts opt into the
+	 * current incomplete-archive notice; successful recovery or a session switch
+	 * clears that latch. A repeated unchanged recovery does not deliver it twice.
 	 */
-	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void {
-		for (const notice of this.#persistenceNotices) this.#invokePersistenceObserver(cb, notice);
-		this.#persistenceNoticeCallbacks.add(cb);
+	onPersistenceNotice(cb: (notice: SessionPersistenceNotice) => void): () => void;
+	onPersistenceNotice(cb: (notice: SessionStorageNotice) => void, options: { includeArchive: true }): () => void;
+	onPersistenceNotice(
+		cb: (notice: SessionPersistenceNotice) => void,
+		options?: { includeArchive?: boolean },
+	): () => void {
+		// The opt-in overload requires the wider callback; default subscribers
+		// receive only move notices, preserving their existing typed contract.
+		const observer = cb as (notice: SessionStorageNotice) => void;
+		for (const notice of this.#persistenceNotices) {
+			if (notice.reason !== "archive-recovery" || options?.includeArchive) {
+				this.#invokePersistenceObserver(observer, notice);
+			}
+		}
+		this.#persistenceNoticeCallbacks.set(observer, options?.includeArchive === true);
 		return () => {
-			this.#persistenceNoticeCallbacks.delete(cb);
+			this.#persistenceNoticeCallbacks.delete(observer);
 		};
 	}
 
@@ -5256,7 +5397,14 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 		},
 	): Promise<SessionManager> {
-		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
+		const live =
+			storage instanceof FileSessionStorage && isArchivedSessionPath(filePath)
+				? liveSessionPathForArchive(filePath)
+				: undefined;
+		const loadPath = live && (await storage.exists(live)) ? live : filePath;
+		// A readable paired transcript must reach the local recovery-state
+		// check even when the requested archive cannot currently be read.
+		const probed = await loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
@@ -5271,7 +5419,7 @@ export class SessionManager {
 			sessionDir ??
 			(recordedCwd && !recordedCwdUsable
 				? await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage)
-				: path.dirname(path.resolve(filePath)));
+				: path.dirname(path.resolve(loadPath)));
 		const manager = new SessionManager(cwd, dir, true, storage, sessionDir === undefined ? [] : undefined);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
@@ -5280,7 +5428,7 @@ export class SessionManager {
 		// closed here (ENOENT / holds-no-entries, without minting) instead of
 		// reviving stale history. Other callers keep the single probe read.
 		const loaded = options?.throwIfMissing
-			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
+			? await loadSessionFile(loadPath, storage, { throwIfMissing: true })
 			: probed;
 		await manager.#setSessionFile(filePath, loaded, {
 			throwIfMissing: options?.throwIfMissing,

@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { gzipSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
@@ -44,11 +45,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { archivedSessionPathForLive, archiveRestoreCommand } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
 	ClientCapabilities,
@@ -538,19 +540,17 @@ function getChunkMessageId(update: SessionUpdate): string | undefined {
 
 const cleanupRoots: string[] = [];
 const harnesses: AgentHarness[] = [];
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
+let restoreDirs: () => void;
+
+beforeEach(() => {
+	restoreDirs = __saveDirsForTests();
+});
 
 afterEach(async () => {
 	vi.useRealTimers();
 	for (const harness of harnesses.splice(0)) harness.abortController.abort();
 	await Bun.sleep(0);
-	if (originalAgentDir) {
-		setAgentDir(originalAgentDir);
-	} else {
-		setAgentDir(fallbackAgentDir);
-		delete process.env.PI_CODING_AGENT_DIR;
-	}
+	restoreDirs();
 	resetSettingsForTest();
 	// Renames index titles in the process-wide `<agentDir>/history.db`; Windows cannot delete it while open.
 	closeSessionIndex();
@@ -1387,6 +1387,46 @@ describe("ACP agent", () => {
 				queue: "steering",
 			});
 		}
+	});
+
+	it("shows one deferred archive-recovery notice for a readable loaded session and keeps its sources", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
+		const file = stored.sessionManager.getSessionFile()!;
+		await stored.sessionManager.close();
+		const archive = archivedSessionPathForLive(file);
+		if (!archive) throw new Error("Expected an owned stored session for the archive regression");
+		await Bun.write(archive, gzipSync(await fs.promises.readFile(file)));
+		await fs.promises.unlink(file);
+		const source = path.join(archive.slice(0, -".jsonl.gz".length), "blocked.txt");
+		const destination = path.join(file.slice(0, -".jsonl".length), "blocked.txt");
+		await Bun.write(source, "ACP-ARCHIVED-ARTIFACT\n");
+		await fs.promises.mkdir(destination, { recursive: true });
+		const partial = await SessionManager.open(archive, undefined, undefined, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		await partial.close();
+		const archiveBytes = await fs.promises.readFile(archive);
+		const command = archiveRestoreCommand(archive);
+		vi.useFakeTimers();
+		await loadSession(harness, stored.sessionId);
+		expect(chunkTexts(harness, stored.sessionId).some(text => text.includes(command))).toBe(false);
+		await advanceBootstrapGuard();
+		const warnings = () => chunkTexts(harness, stored.sessionId).filter(text => text.includes(command));
+		expect(warnings()).toHaveLength(1);
+		expect(warnings()[0]).toContain(source);
+		expectAcpNotifications(harness.updates);
+		const loaded = harness.sessions.at(-1)!;
+		await loaded.sessionManager.setSessionFile(file);
+		expect(warnings()).toHaveLength(1);
+		expect(await fs.promises.readFile(archive)).toEqual(archiveBytes);
+		expect(await Bun.file(source).text()).toBe("ACP-ARCHIVED-ARTIFACT\n");
+		await fs.promises.rmdir(destination);
+		await loaded.sessionManager.setSessionFile(file);
+		expect(await Bun.file(destination).text()).toBe("ACP-ARCHIVED-ARTIFACT\n");
+		expect(await Bun.file(archive).exists()).toBe(false);
+		expect(warnings()).toHaveLength(1);
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {

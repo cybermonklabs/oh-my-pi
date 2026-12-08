@@ -22,6 +22,24 @@ if (boundary === "recovery-open") {
 		}
 		return handle;
 	});
+} else if (boundary === "transcript-publish") {
+	const rename = fs.rename.bind(fs);
+	spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		if (String(destination) === trigger) {
+			process.send!({ pid: process.pid, destination: String(destination) });
+			await Promise.withResolvers<never>().promise;
+		}
+		return rename(source, destination);
+	});
+} else if (boundary === "archive-cleanup") {
+	const rm = fs.rm.bind(fs);
+	spyOn(fs, "rm").mockImplementation(async (target, options) => {
+		if (String(target) === trigger) {
+			process.send!({ pid: process.pid, destination: String(target) });
+			await Promise.withResolvers<never>().promise;
+		}
+		return rm(target, options);
+	});
 } else if (boundary === "directory-mkdir" || boundary === "directory-before-mkdir") {
 	const renameNoReplace = fsPublication.renameNoReplace;
 	spyOn(fsPublication, "renameNoReplace").mockImplementation(async (source, destination) => {

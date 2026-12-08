@@ -118,6 +118,7 @@ import {
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
+import { formatPersistenceNotice } from "../persistence-failure";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
 	cfgMcpAcpServers,
@@ -2091,6 +2092,24 @@ export class AcpAgent implements Agent {
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
+		// Register after the same bootstrap guard as other lifetime updates.
+		// The manager replays its current archive notice, not a stale startup snapshot.
+		const unsubscribeEvents = record.lifetimeUnsubscribe;
+		const unsubscribeNotices = record.session.sessionManager.onPersistenceNotice(
+			notice => {
+				if (notice.reason !== "archive-recovery") return;
+				this.#trackLifetimeDelivery(
+					record,
+					"archive-recovery",
+					this.#emitCommandOutput(record, `Warning: ${formatPersistenceNotice(notice)}`),
+				);
+			},
+			{ includeArchive: true },
+		);
+		record.lifetimeUnsubscribe = () => {
+			unsubscribeEvents?.();
+			unsubscribeNotices();
+		};
 		const pending = record.pendingCompactionNotifications;
 		record.pendingCompactionNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverCompactionNotification(record, notification);

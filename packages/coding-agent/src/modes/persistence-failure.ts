@@ -2,7 +2,7 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
-import type { SessionPersistenceNotice } from "../session/session-manager";
+import type { SessionStorageNotice } from "../session/session-manager";
 
 /**
  * First-failure notice. The store keeps the unlanded entries in memory and
@@ -48,11 +48,18 @@ export async function writeStderrLineFlushed(line: string): Promise<void> {
 }
 
 /**
- * A {@link SessionPersistenceNotice}: saving continues, so this claims no
- * failure. Not truncated, because the notice names the session files the user
- * may need to find.
+ * A {@link SessionStorageNotice} describes a usable transcript, not a failed
+ * transcript write. Not truncated, because it names files and recovery commands
+ * the user may need.
  */
-export function formatPersistenceNotice(notice: SessionPersistenceNotice): string {
+export function formatPersistenceNotice(notice: SessionStorageNotice): string {
+	if (notice.reason === "archive-recovery") {
+		return replaceTabs(
+			sanitizeText(
+				`Session ${shortenPath(notice.sessionFile)} is open, but these archived artifacts are not restored: ${notice.unrestoredArtifacts.map(file => shortenPath(file)).join(", ")}. ${notice.notRestored.join("; ")}. The archive sources are kept. Retry with \`${notice.restoreCommand}\`.`,
+			),
+		).replace(/[\r\n]+/g, " ");
+	}
 	const from = shortenPath(notice.from);
 	const to = shortenPath(notice.to);
 	let message: string;
@@ -78,7 +85,7 @@ export function formatPersistenceNotice(notice: SessionPersistenceNotice): strin
 export function formatSessionContinuationNotice(continuation: SessionContinuation): string {
 	const from = shortenPath(continuation.from);
 	const to = shortenPath(continuation.session.path);
-	// A session moves off its file for every SessionPersistenceNotice reason, not only another process's hold.
+	// A move notice changes the session file, not only when another process holds it.
 	let message: string;
 	if (continuation.relation === "earlier") {
 		message = `Session ${to}, which ${from} continues, has the newest turn of their conversation; resuming ${to}.`;

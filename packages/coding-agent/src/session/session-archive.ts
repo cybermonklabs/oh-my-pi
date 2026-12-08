@@ -23,6 +23,7 @@ import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { renameNoReplace } from "@oh-my-pi/pi-natives/fs-publication";
 import { getAgentDir, getSessionsDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { quotePosixArgument } from "../utils/shell-quote";
 import { withGcLock } from "./gc-lock";
 import { SESSION_STAGING_RE, sessionStagingPath } from "./session-storage";
 
@@ -101,6 +102,17 @@ export async function findArchivedSessionFiles(sessionArg: string, agentDir?: st
 	return matches;
 }
 
+/** Recovery must not begin unless its local protection can be durably published. */
+export class ArchiveRestoreStateError extends Error {
+	constructor(file: string, cause: unknown) {
+		super(
+			`Cannot durably record archive recovery at "${file}": ${cause instanceof Error ? cause.message : String(cause)}`,
+			{ cause },
+		);
+		this.name = "ArchiveRestoreStateError";
+	}
+}
+
 export interface RestoredSession {
 	/** Live path the transcript now occupies. */
 	sessionPath: string;
@@ -111,6 +123,8 @@ export interface RestoredSession {
 	artifactsRestored: boolean;
 	/** What restoring could not bring back, in words a caller can print. */
 	notRestored: string[];
+	/** Archived entries still missing or blocked on the live side. */
+	unrestoredArtifacts: string[];
 }
 
 async function pathExists(target: string): Promise<boolean> {
@@ -131,6 +145,7 @@ async function pathExists(target: string): Promise<boolean> {
  * damaged archive and callers test it with `isEnoent`.
  */
 function archiveReadError(file: string, cause: unknown): unknown {
+	if (cause instanceof ArchiveRestoreStateError) return cause;
 	// zlib failures carry a `Z_`-prefixed code; an errno is the filesystem's.
 	if (cause instanceof Error && "code" in cause && /^E[A-Z]+$/.test(String(cause.code))) return cause;
 	const stem = path.basename(file, ARCHIVED_SESSION_SUFFIX);
@@ -179,13 +194,18 @@ export async function inflateArchivedBytes(file: string): Promise<Uint8Array> {
  * is a rename, which the archive and the sessions tree being on different
  * filesystems would otherwise rule out.
  */
-export async function inflateArchivedTranscript(source: string, destination: string): Promise<number> {
+export async function inflateArchivedTranscript(
+	source: string,
+	destination: string,
+	beforePublish?: () => Promise<void>,
+): Promise<number> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	const tempPath = sessionStagingPath(destination);
 	try {
 		const handle = await fs.open(tempPath, "w");
 		await pipeline(Bun.file(source).stream(), createGunzip(), handle.createWriteStream());
 		const { size } = await fs.stat(tempPath);
+		await beforePublish?.();
 		await fs.rename(tempPath, destination);
 		return size;
 	} catch (error) {
@@ -218,9 +238,65 @@ interface CreatedDirectoryRecovery extends DirectoryRecoveryBase {
 
 type DirectoryRecovery = ExistingDirectoryRecovery | CreatedDirectoryRecovery;
 
-interface SavedDirectoryRecovery {
+interface SavedRestoreRecord {
 	file: string;
 	identity: { dev: number; ino: number };
+}
+
+interface PendingSessionRestore {
+	version: 1;
+	archive: string;
+}
+
+const RESTORE_RECORD_RE = /^(.*\.jsonl)\.restore-(?:pending|(?:mode|stage|create)-.*)\.json$/s;
+const RESTORE_RECORD_GLOB = new Bun.Glob("**/*.jsonl.restore-*.json");
+
+/** Presence is durable evidence; an unlistable legacy-record directory is not. */
+export async function inspectSessionRestoreState(
+	sessionFile: string,
+): Promise<{ state: "incomplete" | "absent" } | { state: "unknown"; path: string; error: unknown }> {
+	const parent = path.dirname(sessionFile);
+	let names: string[];
+	try {
+		names = await fs.readdir(parent);
+	} catch (error) {
+		if (isEnoent(error)) return { state: "absent" };
+		// Search permission can allow lookup of this exact name without
+		// allowing enumeration of the hashed legacy-record names.
+		try {
+			await fs.lstat(`${sessionFile}.restore-pending.json`);
+		} catch {
+			return { state: "unknown", path: parent, error };
+		}
+		return { state: "incomplete" };
+	}
+	const basename = path.basename(sessionFile);
+	return { state: names.some(name => RESTORE_RECORD_RE.exec(name)?.[1] === basename) ? "incomplete" : "absent" };
+}
+
+/** Collect only local restore records, using the same symlink-following glob convention as session GC. */
+export async function listIncompleteSessionRestores(agentDir?: string): Promise<string[]> {
+	const root = getSessionsDir(agentDir);
+	const sessions = new Set<string>();
+	try {
+		for await (const name of RESTORE_RECORD_GLOB.scan({
+			cwd: root,
+			dot: true,
+			followSymlinks: true,
+			onlyFiles: false,
+		})) {
+			const owner = RESTORE_RECORD_RE.exec(path.basename(name))?.[1];
+			if (owner) sessions.add(path.join(root, path.dirname(name), owner));
+		}
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	return [...sessions];
+}
+
+export function archiveRestoreCommand(archiveFile: string): string {
+	const argument = process.platform === "win32" ? JSON.stringify(archiveFile) : quotePosixArgument(archiveFile);
+	return `omp gc --restore ${argument} --apply`;
 }
 
 interface RestoreContext {
@@ -266,7 +342,7 @@ async function openRestoreDirectory(directory: string, identity: { dev: number; 
 	}
 }
 
-async function removeDirectoryRecovery(file: string, identity: { dev: number; ino: number }): Promise<void> {
+async function removeRestoreRecord(file: string, identity: { dev: number; ino: number }): Promise<void> {
 	const current = await fs.lstat(file);
 	if (!current.isFile() || current.dev !== identity.dev || current.ino !== identity.ino) {
 		throw new Error(`Restore directory recovery file was replaced: ${file}`);
@@ -280,14 +356,18 @@ async function removeDirectoryRecovery(file: string, identity: { dev: number; in
  * and its directory entry are synced BEFORE owner write is added, a stage is
  * populated, or a fallback directory is created. Link refuses an occupied name.
  */
-async function saveDirectoryRecovery(sessionPath: string, record: DirectoryRecovery): Promise<SavedDirectoryRecovery> {
+async function saveDirectoryRecovery(sessionPath: string, record: DirectoryRecovery): Promise<SavedRestoreRecord> {
 	const kind = record.create ? "create" : record.stage !== undefined ? "stage" : "mode";
 	const file = directoryRecoveryPath(sessionPath, record.directory, kind);
+	return saveRestoreRecord(file, JSON.stringify(record));
+}
+
+async function saveRestoreRecord(file: string, content: string): Promise<SavedRestoreRecord> {
 	const temp = sessionStagingPath(file);
 	const handle = await fs.open(temp, "wx", 0o600);
 	try {
 		try {
-			await handle.writeFile(JSON.stringify(record), "utf8");
+			await handle.writeFile(content, "utf8");
 			// Correct umask narrowing before syncing and exclusively publishing.
 			await handle.chmod(0o600);
 			await handle.sync();
@@ -303,10 +383,7 @@ async function saveDirectoryRecovery(sessionPath: string, record: DirectoryRecov
 	}
 }
 
-async function readDirectoryRecovery(
-	context: RestoreContext,
-	file: string,
-): Promise<{ record: DirectoryRecovery; identity: { dev: number; ino: number } }> {
+async function readRestoreRecord(file: string): Promise<{ record: unknown; identity: { dev: number; ino: number } }> {
 	const saved = await fs.open(
 		file,
 		process.platform === "win32" ? fs.constants.O_RDONLY : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
@@ -316,47 +393,76 @@ async function readDirectoryRecovery(
 		if (!identity.isFile() || (process.getuid && identity.uid !== process.getuid())) {
 			throw new Error(`Not an owned restore directory recovery file: ${file}`);
 		}
-		const record: DirectoryRecovery = JSON.parse(await saved.readFile("utf8"));
-		if (
-			record?.version !== 1 ||
-			typeof record.directory !== "string" ||
-			typeof record.mode !== "number" ||
-			!Number.isInteger(record.mode) ||
-			record.mode < 0 ||
-			record.mode > 0o7777 ||
-			(record.create === true
-				? record.dev !== undefined || record.ino !== undefined || record.stage !== undefined
-				: record.create !== undefined ||
-					typeof record.dev !== "number" ||
-					!Number.isInteger(record.dev) ||
-					typeof record.ino !== "number" ||
-					!Number.isInteger(record.ino) ||
-					(record.stage !== undefined && typeof record.stage !== "string")) ||
-			directoryRecoveryPath(
-				context.sessionPath,
-				record.directory,
-				record.create ? "create" : record.stage !== undefined ? "stage" : "mode",
-			) !== file
-		) {
-			throw new Error(`Invalid restore directory recovery file: ${file}`);
-		}
-		const directory = path.resolve(context.artifacts, record.directory);
-		const relative = path.relative(context.artifacts, directory);
-		if (
-			relative !== record.directory ||
-			relative === ".." ||
-			relative.startsWith(`..${path.sep}`) ||
-			path.isAbsolute(relative) ||
-			(record.stage !== undefined &&
-				(path.basename(record.stage) !== record.stage ||
-					SESSION_STAGING_RE.exec(record.stage)?.[1] !== path.basename(directory)))
-		) {
-			throw new Error(`Invalid restore directory recovery path: ${file}`);
-		}
-		return { record, identity };
+		return { record: JSON.parse(await saved.readFile("utf8")), identity };
 	} finally {
 		await saved.close();
 	}
+}
+
+async function readPendingRestore(
+	sessionPath: string,
+	archiveFile: string,
+	agentDir?: string,
+): Promise<SavedRestoreRecord | undefined> {
+	const file = `${sessionPath}.restore-pending.json`;
+	const saved = await readRestoreRecord(file).catch(error => {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	});
+	if (!saved) return undefined;
+	const record = saved.record as PendingSessionRestore;
+	if (record?.version !== 1 || record.archive !== path.relative(getArchivedSessionsDir(agentDir), archiveFile)) {
+		throw new Error(`Invalid pending archive restore record: ${file}`);
+	}
+	// A killed publisher may have linked the complete file but not synced its
+	// directory entry yet. Finish that barrier before retrying any effects.
+	await syncDirectory(path.dirname(file));
+	return { file, identity: saved.identity };
+}
+
+async function readDirectoryRecovery(
+	context: RestoreContext,
+	file: string,
+): Promise<{ record: DirectoryRecovery; identity: { dev: number; ino: number } }> {
+	const { record: value, identity } = await readRestoreRecord(file);
+	const record = value as DirectoryRecovery;
+	if (
+		record?.version !== 1 ||
+		typeof record.directory !== "string" ||
+		typeof record.mode !== "number" ||
+		!Number.isInteger(record.mode) ||
+		record.mode < 0 ||
+		record.mode > 0o7777 ||
+		(record.create === true
+			? record.dev !== undefined || record.ino !== undefined || record.stage !== undefined
+			: record.create !== undefined ||
+				typeof record.dev !== "number" ||
+				!Number.isInteger(record.dev) ||
+				typeof record.ino !== "number" ||
+				!Number.isInteger(record.ino) ||
+				(record.stage !== undefined && typeof record.stage !== "string")) ||
+		directoryRecoveryPath(
+			context.sessionPath,
+			record.directory,
+			record.create ? "create" : record.stage !== undefined ? "stage" : "mode",
+		) !== file
+	) {
+		throw new Error(`Invalid restore directory recovery file: ${file}`);
+	}
+	const directory = path.resolve(context.artifacts, record.directory);
+	const relative = path.relative(context.artifacts, directory);
+	if (
+		relative !== record.directory ||
+		relative === ".." ||
+		relative.startsWith(`..${path.sep}`) ||
+		path.isAbsolute(relative) ||
+		(record.stage !== undefined &&
+			(path.basename(record.stage) !== record.stage ||
+				SESSION_STAGING_RE.exec(record.stage)?.[1] !== path.basename(directory)))
+	) {
+		throw new Error(`Invalid restore directory recovery path: ${file}`);
+	}
+	return { record, identity };
 }
 
 /** A retry repairs recorded modes before treating temporary write access as a live mode. */
@@ -378,7 +484,7 @@ async function recoverDirectoryModes(context: RestoreContext): Promise<void> {
 			if (!current) {
 				// No directory needs a mode yet. A later mkdir must publish a
 				// fresh write-ahead intent before it creates this name.
-				await removeDirectoryRecovery(file, identity);
+				await removeRestoreRecord(file, identity);
 				continue;
 			}
 			// Creation intent predates mkdir, so it deliberately has no inode.
@@ -396,7 +502,7 @@ async function recoverDirectoryModes(context: RestoreContext): Promise<void> {
 		} finally {
 			await handle.close();
 		}
-		await removeDirectoryRecovery(file, identity);
+		await removeRestoreRecord(file, identity);
 	}
 }
 
@@ -436,7 +542,7 @@ async function recoverDirectoryStage(
 	}
 	const stage = path.join(path.dirname(destination), saved.record.stage);
 	await removeDirectoryStage(stage, saved.record, prepareParent);
-	await removeDirectoryRecovery(file, saved.identity);
+	await removeRestoreRecord(file, saved.identity);
 }
 
 /**
@@ -471,7 +577,7 @@ async function createAndMergeDirectory(
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		// A completed failed mkdir proves we did not create the occupant.
 		// Drop intent before merging so its live mode remains its own.
-		await removeDirectoryRecovery(recovery.file, recovery.identity);
+		await removeRestoreRecord(recovery.file, recovery.identity);
 		return false;
 	}
 	const handle = await openRestoreDirectory(destination, await fs.lstat(destination));
@@ -485,7 +591,7 @@ async function createAndMergeDirectory(
 			await handle.chmod(mode);
 			await handle.sync();
 			await syncDirectory(path.dirname(destination));
-			await removeDirectoryRecovery(recovery.file, recovery.identity);
+			await removeRestoreRecord(recovery.file, recovery.identity);
 		}
 	} finally {
 		await handle.close();
@@ -563,7 +669,7 @@ async function copyEntryDereferenced(
 			const stage = sessionStagingPath(destination);
 			await fs.mkdir(stage, { mode: 0o700 });
 			const stageIdentity = await fs.lstat(stage);
-			let recovery: SavedDirectoryRecovery | undefined;
+			let recovery: SavedRestoreRecord | undefined;
 			try {
 				recovery = await saveDirectoryRecovery(context.sessionPath, {
 					version: 1,
@@ -589,19 +695,19 @@ async function copyEntryDereferenced(
 					// Keep the arriving entry: drop this stage and its record, then
 					// merge into it as a live directory, newer files first.
 					await removeDirectoryStage(stage, stageIdentity);
-					await removeDirectoryRecovery(recovery.file, recovery.identity);
+					await removeRestoreRecord(recovery.file, recovery.identity);
 					recovery = undefined;
 					await copyEntryDereferenced(source, destination, context, prepareParent);
 				}
 			} finally {
 				await removeDirectoryStage(stage, stageIdentity);
-				if (recovery) await removeDirectoryRecovery(recovery.file, recovery.identity);
+				if (recovery) await removeRestoreRecord(recovery.file, recovery.identity);
 			}
 			return;
 		}
 		const mode = existing.mode & 0o7777;
 		let modeHandle: fs.FileHandle | undefined;
-		let recovery: SavedDirectoryRecovery | undefined;
+		let recovery: SavedRestoreRecord | undefined;
 		const prepareChild =
 			(mode & 0o200) === 0
 				? async () => {
@@ -626,7 +732,7 @@ async function copyEntryDereferenced(
 				if (modeHandle && recovery) {
 					await modeHandle.chmod(mode);
 					await modeHandle.sync();
-					await removeDirectoryRecovery(recovery.file, recovery.identity);
+					await removeRestoreRecord(recovery.file, recovery.identity);
 				}
 			} finally {
 				await modeHandle?.close();
@@ -679,12 +785,10 @@ async function makeArchivedDirectoriesRemovable(source: string): Promise<void> {
 	}
 }
 
-/** Bring an archived artifact tree home, then drop the archive's copy. */
+/** Make artifacts live; the caller commits completion before deleting any archive source. */
 async function copyTreeDereferenced(source: string, destination: string, context: RestoreContext): Promise<void> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	await copyEntryDereferenced(source, destination, context);
-	await makeArchivedDirectoriesRemovable(source);
-	await fs.rm(source, { recursive: true, force: true });
 }
 
 /**
@@ -718,8 +822,8 @@ async function archiveIsPrefixOfLive(archiveFile: string, sessionPath: string): 
 			}
 		});
 		return !mismatch;
-	} catch {
-		return false;
+	} catch (error) {
+		throw archiveReadError(archiveFile, error);
 	} finally {
 		await live.close();
 	}
@@ -743,33 +847,82 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 	}
 	const archiveArtifacts = archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length);
 	const liveArtifacts = sessionPath.slice(0, -SESSION_SUFFIX.length);
+	let pending = await readPendingRestore(sessionPath, archiveFile, agentDir);
+	const inspection = pending ? undefined : await inspectSessionRestoreState(sessionPath);
+	if (inspection?.state === "unknown") throw inspection.error;
+	const legacyIncomplete = inspection?.state === "incomplete";
+	const hasArchive = await pathExists(archiveFile);
+	if (!hasArchive && (pending || legacyIncomplete)) {
+		throw new Error(`The incomplete restore's archive is unavailable: ${archiveFile}`);
+	}
+	let hasArtifacts = false;
+	let artifactProbeError: { cause: unknown } | undefined;
+	try {
+		hasArtifacts = await pathExists(archiveArtifacts);
+	} catch (cause) {
+		artifactProbeError = { cause };
+	}
+	if (!hasArchive) {
+		if (artifactProbeError) throw artifactProbeError.cause;
+		if (hasArtifacts) {
+			throw new Error(`Cannot restore artifact sources without their archived transcript: ${archiveFile}`);
+		}
+	}
+	const expectedArtifacts =
+		pending !== undefined || hasArtifacts || artifactProbeError !== undefined || legacyIncomplete;
+	const recordPending =
+		!pending && hasArchive && expectedArtifacts
+			? async (): Promise<void> => {
+					const file = `${sessionPath}.restore-pending.json`;
+					try {
+						pending = await saveRestoreRecord(
+							file,
+							JSON.stringify({
+								version: 1,
+								archive: path.relative(getArchivedSessionsDir(agentDir), archiveFile),
+							} satisfies PendingSessionRestore),
+						);
+					} catch (cause) {
+						throw new ArchiveRestoreStateError(file, cause);
+					}
+				}
+			: undefined;
 	let bytes: number;
 	if (await pathExists(sessionPath)) {
-		// The transcript is already live. Either another process restored it
-		// while this one waited for the lock, or an earlier attempt moved the
-		// transcript and failed on its artifact tree. Finishing that attempt is
-		// the only way the tree comes home, so a retry resumes rather than
-		// refusing — for this session, carried on or not, never another.
-		if ((await pathExists(archiveFile)) && !(await archiveIsPrefixOfLive(archiveFile, sessionPath))) {
-			throw new Error(
-				`Refusing to restore over a different session file: ${sessionPath}. ` +
-					`Resolve the conflict, then retry with \`omp gc --restore "${archiveFile}" --apply\`.`,
-			);
+		if (hasArchive && !(await archiveIsPrefixOfLive(archiveFile, sessionPath))) {
+			throw new Error(`Refusing to restore over a different session file: ${sessionPath}`);
 		}
+		await recordPending?.();
 		bytes = (await fs.stat(sessionPath)).size;
 	} else {
-		bytes = await inflateArchivedTranscript(archiveFile, sessionPath);
+		bytes = await inflateArchivedTranscript(archiveFile, sessionPath, recordPending);
 	}
 
 	const notRestored: string[] = [];
-	const hasArtifacts = await pathExists(archiveArtifacts);
-	let artifactsRestored = !hasArtifacts && (await pathExists(liveArtifacts));
+	const unrestoredArtifacts: string[] = [];
+	let artifactsRestored = false;
 	const context: RestoreContext = { sessionPath, artifacts: liveArtifacts };
 	try {
 		await recoverDirectoryModes(context);
+		if (artifactProbeError) throw artifactProbeError.cause;
+		if (expectedArtifacts && !hasArtifacts) {
+			throw new Error(`The incomplete restore's artifact source is unavailable: ${archiveArtifacts}`);
+		}
 		if (hasArtifacts) {
 			await copyTreeDereferenced(archiveArtifacts, liveArtifacts, context);
 			artifactsRestored = true;
+		} else {
+			artifactsRestored = await pathExists(liveArtifacts);
+		}
+		const names = await fs.readdir(path.dirname(sessionPath));
+		if (
+			names.some(
+				name =>
+					name !== path.basename(pending?.file ?? "") &&
+					RESTORE_RECORD_RE.exec(name)?.[1] === path.basename(sessionPath),
+			)
+		) {
+			throw new Error("Directory recovery records remain; the archive is retained for recovery");
 		}
 	} catch (error) {
 		artifactsRestored = false;
@@ -778,11 +931,45 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 				error instanceof Error ? error.message : String(error)
 			}`,
 		);
+		try {
+			await listUnrestoredArtifacts(archiveArtifacts, liveArtifacts, unrestoredArtifacts);
+		} catch (listingError) {
+			notRestored.push(`Could not enumerate unrestored artifacts: ${String(listingError)}`);
+		}
+		if (unrestoredArtifacts.length === 0) unrestoredArtifacts.push(archiveArtifacts);
 	}
-	// Keep both source and recovery state on any failure, including a failed
-	// mode recovery after the artifact copy was already removed.
-	if (notRestored.length === 0 && (artifactsRestored || !hasArtifacts)) await fs.rm(archiveFile, { force: true });
-	return { sessionPath, archivePath: archiveFile, bytes, artifactsRestored, notRestored };
+	// Clearing this durable intent commits complete live bytes and modes BEFORE
+	// deleting any archived artifact or gzip. A kill can leave only safe duplicates.
+	if (notRestored.length === 0 && (artifactsRestored || !hasArtifacts)) {
+		if (pending) await removeRestoreRecord(pending.file, pending.identity);
+		if (hasArtifacts) {
+			await makeArchivedDirectoriesRemovable(archiveArtifacts);
+			await fs.rm(archiveArtifacts, { recursive: true, force: true });
+		}
+		await fs.rm(archiveFile, { force: true });
+	}
+	return { sessionPath, archivePath: archiveFile, bytes, artifactsRestored, notRestored, unrestoredArtifacts };
+}
+
+async function listUnrestoredArtifacts(source: string, destination: string, missing: string[]): Promise<void> {
+	const stat = await fs.stat(source).catch(error => {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	});
+	if (!stat) return;
+	const live = await fs.lstat(destination).catch(error => {
+		if (isEnoent(error) || (error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+		throw error;
+	});
+	if (stat.isDirectory()) {
+		const entries = await fs.readdir(source);
+		if (entries.length === 0 && !live?.isDirectory()) missing.push(source);
+		for (const entry of entries) {
+			await listUnrestoredArtifacts(path.join(source, entry), path.join(destination, entry), missing);
+		}
+	} else if (stat.isFile() && (!live || live.isDirectory())) {
+		missing.push(source);
+	}
 }
 
 /**
@@ -797,7 +984,7 @@ export async function restoreArchivedSession(archiveFile: string, agentDir?: str
 	} catch (error) {
 		if (error instanceof Error && error.message.startsWith("GC already running")) {
 			throw new Error(
-				`Cannot open "${archiveFile}": an omp storage maintenance run is holding ${path.join(dir, "gc.lock")}, so the session cannot come out of the archive yet. Retry once it finishes.`,
+				`Cannot finish restoring the transcript or artifacts from "${archiveFile}": storage maintenance is holding ${path.join(dir, "gc.lock")}. Retry once it finishes with \`${archiveRestoreCommand(archiveFile)}\`.`,
 			);
 		}
 		throw error;
