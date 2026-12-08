@@ -125,3 +125,22 @@ rust_test(
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     deps = all_crate_deps(normal_dev = True) + [":shell"],
 )
+
+rust_test(
+    name = "bashpid_test",
+    srcs = ["tests/bashpid.rs"],
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "vpid_ceiling_pty_test",
+    srcs = ["tests/vpid_ceiling_pty.rs", "tests/obash_support/executable.rs"] + glob(["tests/pty_support/**/*.rs"]),
+    crate_root = "tests/vpid_ceiling_pty.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)

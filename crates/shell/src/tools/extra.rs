@@ -226,7 +226,18 @@ impl Extra {
 					} else {
 						api.run_subshell_in(script, lineage)
 					};
-					self.runs.push(Run { id, reply, own, builtin });
+					match id {
+						Some(id) => self.runs.push(Run { id, reply, own, builtin }),
+						// No vpid left: the utility sees its fork fail (EAGAIN).
+						None => {
+							api.release_callout();
+							self.spare.extend(own.map(|(_, label)| label));
+							let _ = reply.send(Err(io::Error::new(
+								io::ErrorKind::WouldBlock,
+								"Resource temporarily unavailable",
+							)));
+						},
+					}
 				},
 				Request::Signal { id, signal } => {
 					// A command that ended already has no tree to signal.
