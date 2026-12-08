@@ -346,6 +346,14 @@ enum DirRepr {
 	Provider(PathBuf),
 }
 
+impl Dir {
+	/// Whether this directory holds an open descriptor or handle (native),
+	/// as opposed to a provider path.
+	pub(crate) const fn holds_descriptor(&self) -> bool {
+		matches!(self.repr, DirRepr::Native(_))
+	}
+}
+
 /// An open regular file, read with [`File::read_into`] or streamed through
 /// [`File::read`]. Closed on drop.
 #[derive(Debug)]
@@ -661,7 +669,7 @@ impl Session {
 	/// Opens the directory at an absolute path, following symlinks.
 	pub async fn open_dir(&mut self, path: &Path) -> io::Result<Dir> {
 		#[cfg(test)]
-		seam::fire(seam::last(path), seam::Open::Path);
+		seam::dir_open(seam::last(path), seam::Open::Path)?;
 		let repr = match &mut self.imp {
 			Imp::Native(s) => DirRepr::Native(native::open_dir(s, path)?),
 			Imp::Provider(fs) => DirRepr::Provider(provider::open_dir(fs, path).await?),
@@ -675,7 +683,7 @@ impl Session {
 	/// that follows it despite `O_NOFOLLOW`. Earlier components are followed.
 	pub async fn open_dir_unlinked(&mut self, path: &Path) -> io::Result<Dir> {
 		#[cfg(test)]
-		seam::fire(seam::last(path), seam::Open::Path);
+		seam::dir_open(seam::last(path), seam::Open::Path)?;
 		let repr = match &mut self.imp {
 			Imp::Native(s) => DirRepr::Native(native::open_dir_unlinked(s, path)?),
 			Imp::Provider(fs) => {
@@ -689,7 +697,7 @@ impl Session {
 	/// that replaced it since `parent` was listed.
 	pub async fn open_child(&mut self, parent: &Dir, name: &[u8]) -> io::Result<Dir> {
 		#[cfg(test)]
-		seam::fire(name, seam::Open::At);
+		seam::dir_open(name, seam::Open::At)?;
 		let repr = match (&mut self.imp, &parent.repr) {
 			(Imp::Native(s), DirRepr::Native(h)) => DirRepr::Native(native::open_child(s, h, name)?),
 			(Imp::Provider(fs), DirRepr::Provider(path)) => {
@@ -698,6 +706,22 @@ impl Session {
 			_ => return Err(foreign_dir()),
 		};
 		Ok(Dir { repr })
+	}
+
+	/// Opens the directory `..` of `child`, which is its parent only while
+	/// `child` has not moved: callers check the identity of what they get.
+	/// Fails with [`io::ErrorKind::Unsupported`] where `..` cannot be opened
+	/// relative to a handle (Windows, providers).
+	pub(crate) fn open_parent(&mut self, child: &Dir) -> io::Result<Dir> {
+		#[cfg(test)]
+		seam::dir_open(b"..", seam::Open::Parent)?;
+		match (&mut self.imp, &child.repr) {
+			(Imp::Native(s), DirRepr::Native(h)) => {
+				Ok(Dir { repr: DirRepr::Native(native::open_parent(s, h)?) })
+			},
+			(Imp::Provider(_), DirRepr::Provider(_)) => Err(io::ErrorKind::Unsupported.into()),
+			_ => Err(foreign_dir()),
+		}
 	}
 
 	/// Lists every entry of `dir` except `.` and `..`, skipping special files
@@ -824,7 +848,7 @@ impl Session {
 	pub async fn open_dir_beneath(&mut self, root: &Dir, rel: &[u8]) -> io::Result<Dir> {
 		check_relative(rel)?;
 		#[cfg(test)]
-		seam::fire(seam::last_of(rel), seam::Open::Beneath);
+		seam::dir_open(seam::last_of(rel), seam::Open::Beneath)?;
 		let repr = match (&mut self.imp, &root.repr) {
 			(Imp::Native(s), DirRepr::Native(h)) => {
 				DirRepr::Native(native::open_dir_beneath(s, h, rel)?)
@@ -1001,7 +1025,14 @@ impl Session {
 	/// on it.
 	pub fn stable_stamps(&mut self, dir: &Dir, stamp: &Stamp) -> bool {
 		match (&self.imp, &dir.repr) {
-			(Imp::Native(_), DirRepr::Native(h)) => native::stable_stamps(h, stamp),
+			(Imp::Native(_), DirRepr::Native(h)) => {
+				let stable = native::stable_stamps(h, stamp);
+				// The real check first: only a filesystem it refuses reaches
+				// the tests' seam ([`seam::trust_stamps`]).
+				#[cfg(test)]
+				let stable = stable || seam::trusts_stamps(stamp.dev);
+				stable
+			},
 			_ => false,
 		}
 	}
@@ -1074,9 +1105,12 @@ async fn list_with(
 /// a closure for an entry name, and the first open (or, registered for it,
 /// stat) of an entry by that name runs it just before the call, so the test
 /// can swap the entry for a symlink exactly there, without a racing writer.
+/// A test can also make every directory open on its own thread fail
+/// ([`fail_opens`]), as a short burst of `EMFILE` would, and have the listing
+/// cache trust the stamps of a filesystem ([`trust_stamps`]).
 #[cfg(test)]
 pub(crate) mod seam {
-	use std::path::Path;
+	use std::{cell::RefCell, io, path::Path};
 
 	use parking_lot::Mutex;
 
@@ -1089,8 +1123,44 @@ pub(crate) mod seam {
 		At,
 		/// An open below the walk root, with no symlink followed on the way.
 		Beneath,
+		/// An open of a directory's `..`.
+		Parent,
 		/// A stat by path; only [`before_stat`] hooks run here.
 		Stat,
+	}
+
+	type Fail = Box<dyn FnMut(Open) -> Option<io::Error>>;
+
+	thread_local! {
+		static FAIL: RefCell<Option<Fail>> = const { RefCell::new(None) };
+	}
+
+	/// Fails each directory open on this thread with the error `fail` returns
+	/// for its kind, if any, instead of making it, until the returned guard
+	/// drops. Thread-local, so tests running beside this one keep their
+	/// opens.
+	#[cfg_attr(not(unix), expect(dead_code, reason = "only the Unix reopen tests fail opens"))]
+	pub(crate) fn fail_opens(fail: impl FnMut(Open) -> Option<io::Error> + 'static) -> Failing {
+		FAIL.with_borrow_mut(|slot| *slot = Some(Box::new(fail)));
+		Failing
+	}
+
+	/// Makes this thread's directory opens again when dropped.
+	pub(crate) struct Failing;
+
+	impl Drop for Failing {
+		fn drop(&mut self) {
+			FAIL.with_borrow_mut(|slot| *slot = None);
+		}
+	}
+
+	/// Runs the hook registered for `name` and this kind of directory open, if
+	/// any, then fails the open when this thread fails such opens.
+	pub(crate) fn dir_open(name: &[u8], open: Open) -> io::Result<()> {
+		fire(name, open);
+		FAIL
+			.with_borrow_mut(|slot| slot.as_mut().and_then(|fail| fail(open)))
+			.map_or(Ok(()), Err)
 	}
 
 	type Hook = Box<dyn FnOnce(Open) + Send>;
@@ -1140,6 +1210,33 @@ pub(crate) mod seam {
 		rel.rsplit(|&b| super::is_rel_separator(b))
 			.next()
 			.unwrap_or(rel)
+	}
+
+	/// Devices whose stamps [`super::Session::stable_stamps`] takes as stable
+	/// when the real check refuses their filesystem ([`trust_stamps`]).
+	static TRUSTED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+	/// Has [`super::Session::stable_stamps`] take the stamps on device `dev`
+	/// as stable when the real check refuses its filesystem, as on one it
+	/// admits, from now on and in the whole process: a walk stores its
+	/// listings on its workers' threads.
+	#[cfg_attr(
+		not(target_os = "linux"),
+		expect(
+			dead_code,
+			reason = "only a Linux test tree lies on a filesystem the cache refuses by design"
+		)
+	)]
+	pub(crate) fn trust_stamps(dev: u64) {
+		let mut trusted = TRUSTED.lock();
+		if !trusted.contains(&dev) {
+			trusted.push(dev);
+		}
+	}
+
+	/// Whether [`trust_stamps`] was called for `dev`.
+	pub(crate) fn trusts_stamps(dev: u64) -> bool {
+		TRUSTED.lock().contains(&dev)
 	}
 }
 

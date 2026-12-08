@@ -15,7 +15,7 @@ impl TempDir {
 	fn new(tag: &str) -> Self {
 		static NEXT: AtomicUsize = AtomicUsize::new(0);
 		let n = NEXT.fetch_add(1, Ordering::Relaxed);
-		let path = std::env::temp_dir()
+		let path = crate::testing::temp_root()
 			.canonicalize()
 			.unwrap()
 			.join(format!("pg-fs-{tag}-{}-{n}", std::process::id()));
@@ -82,7 +82,7 @@ async fn native_listing_reports_names_and_types() {
 	{
 		std::os::unix::fs::symlink("a.txt", tmp.0.join("link")).unwrap();
 		mkfifo(&tmp.0.join("fifo"));
-		let _socket = std::os::unix::net::UnixListener::bind(tmp.0.join("sock")).unwrap();
+		let _socket = bind_socket_in(&tmp.0, "sock");
 	}
 	let fs = Fs::native();
 	let mut s = fs.session();
@@ -100,6 +100,43 @@ async fn native_listing_reports_names_and_types() {
 		"b.txt".to_owned(),
 		FileType::File
 	)]);
+}
+
+/// Binds a Unix socket named `name` in `dir`. A socket address holds a path of
+/// at most 108 bytes (104 on macOS), and a test's directory can be longer:
+/// Bazel's `TEST_TMPDIR` is. So the bind goes through a symlink to `dir` in a
+/// short directory of its own under `/tmp`, removed again once the socket is
+/// made; the socket itself is an entry of `dir`.
+#[cfg(unix)]
+fn bind_socket_in(dir: &Path, name: &str) -> std::os::unix::net::UnixListener {
+	use std::os::unix::ffi::OsStrExt as _;
+	let mut template = *b"/tmp/pw-sock-XXXXXX\0";
+	// SAFETY: `template` is a writable, NUL-terminated template ending in six
+	// `X`s, which `mkdtemp` replaces in place.
+	let made = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+	assert!(!made.is_null(), "mkdtemp: {}", io::Error::last_os_error());
+	let short = PathBuf::from(std::ffi::OsStr::from_bytes(&template[..template.len() - 1]));
+	let link = short.join("d");
+	std::os::unix::fs::symlink(dir, &link).unwrap();
+	let bound = std::os::unix::net::UnixListener::bind(link.join(name));
+	std::fs::remove_file(&link).unwrap();
+	std::fs::remove_dir(&short).unwrap();
+	bound.unwrap_or_else(|err| panic!("bind {name} in {}: {err}", dir.display()))
+}
+
+/// [`bind_socket_in`] makes the socket in a directory whose path, with the
+/// socket's name, is longer than a socket address holds.
+#[cfg(unix)]
+#[test]
+fn a_socket_binds_in_a_directory_too_long_for_its_address() {
+	use std::os::unix::fs::FileTypeExt as _;
+	let tmp = TempDir::new("long-sock");
+	let long = tmp.0.join("d".repeat(120));
+	std::fs::create_dir(&long).unwrap();
+	assert!(long.join("sock").as_os_str().len() > 108, "a socket address would hold the path");
+	let _socket = bind_socket_in(&long, "sock");
+	let entry = std::fs::symlink_metadata(long.join("sock")).unwrap();
+	assert!(entry.file_type().is_socket(), "{:?}", entry.file_type());
 }
 
 /// Full listings carry regular-file sizes and every entry's mtime.
@@ -793,24 +830,60 @@ fn a_size_the_allocator_refuses_fails_with_out_of_memory() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn reading_a_sparse_file_beyond_the_address_space_fails_with_out_of_memory() {
-	let tmp = TempDir::new("huge");
-	tmp.write("small", b"small");
-	let huge = std::fs::File::create(tmp.0.join("huge")).unwrap();
-	if let Err(err) = huge.set_len(1 << 50) {
-		eprintln!(
-			"UNKNOWN: no 1 PiB sparse file on this filesystem ({err}); the read was not checked"
-		);
-		return;
-	}
-	drop(huge);
+	let (_files, dir, huge, small) = sparse_files();
 	let mut s = Fs::native().session();
-	let dir = s.open_dir(&tmp.0).await.unwrap();
-	let (mut file, info) = s.open_file_at(&dir, b"huge", false).await.unwrap();
+	let dir = s.open_dir(&dir).await.unwrap();
+	let (mut file, info) = s.open_file_at(&dir, huge.as_bytes(), true).await.unwrap();
 	assert_eq!(info.size, 1 << 50);
 	let mut buf = Vec::new();
 	let err = file.read_into(&mut buf, u64::MAX).await.unwrap_err();
 	assert_eq!(err.kind(), io::ErrorKind::OutOfMemory, "{err:?}");
-	assert_eq!(read_all(&mut s, &dir, "small", u64::MAX).await.0, b"small");
+	let (mut file, _) = s.open_file_at(&dir, small.as_bytes(), true).await.unwrap();
+	file.read_into(&mut buf, u64::MAX).await.unwrap();
+	assert_eq!(buf, b"small");
+}
+
+/// What keeps a 1 PiB sparse file and a file holding `small`, the directory
+/// they are in, and their names there. On Linux both are memfds, named by
+/// their descriptors in `/proc/self/fd`: a memfd lies on tmpfs, which holds a
+/// 1 PiB file on any machine, and a temporary directory need not. ext4
+/// refuses a file over 16 TiB (`EFBIG`), and a gVisor 9p mount of ext4 takes
+/// the truncation and keeps the size 0.
+#[cfg(target_os = "linux")]
+fn sparse_files() -> (impl Sized, PathBuf, String, String) {
+	use std::{
+		io::Write as _,
+		os::fd::{AsRawFd as _, FromRawFd as _},
+	};
+	let memfd = |name: &std::ffi::CStr| {
+		// SAFETY: `name` is NUL-terminated and outlives the call.
+		let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+		assert!(fd >= 0, "memfd_create: {}", io::Error::last_os_error());
+		// SAFETY: `memfd_create` returned a fresh descriptor owned from here.
+		unsafe { std::fs::File::from_raw_fd(fd) }
+	};
+	let huge = memfd(c"huge");
+	huge
+		.set_len(1 << 50)
+		.expect("tmpfs holds a 1 PiB sparse file");
+	let mut small = memfd(c"small");
+	small.write_all(b"small").unwrap();
+	let names = (huge.as_raw_fd().to_string(), small.as_raw_fd().to_string());
+	([huge, small], PathBuf::from("/proc/self/fd"), names.0, names.1)
+}
+
+/// [`sparse_files`] in a temporary directory, whose filesystem must hold a
+/// 1 PiB sparse file (APFS does).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn sparse_files() -> (impl Sized, PathBuf, String, String) {
+	let tmp = TempDir::new("huge");
+	tmp.write("small", b"small");
+	let huge = std::fs::File::create(tmp.0.join("huge")).unwrap();
+	huge
+		.set_len(1 << 50)
+		.expect("a 1 PiB sparse file in the temporary directory");
+	let dir = tmp.0.clone();
+	(tmp, dir, "huge".to_owned(), "small".to_owned())
 }
 
 /// Pseudo files report size 0 yet have contents.

@@ -1,6 +1,7 @@
 //! Test-only helpers: an in-memory `mem://` provider, so walks and searches
 //! run through a non-native [`Fs`] with URL roots; the symlink-swap tree
-//! ([`SwapTree`]); and [`settle`] for the listing cache.
+//! ([`SwapTree`]); [`settle`] for the listing cache; and [`temp_root`], where
+//! tests make their trees.
 
 use std::{
 	collections::BTreeMap,
@@ -22,6 +23,57 @@ const MEM_DEV: u64 = 7;
 
 /// Symlink hops before resolution fails, like `ELOOP`.
 const MAX_HOPS: usize = 40;
+
+/// Where a test makes its trees: Bazel's per-test `TEST_TMPDIR` when it is
+/// set, else the system's temporary directory. `TEST_TMPDIR` lies below the
+/// test's sandbox directory, which Bazel removes, also after it kills the
+/// test; under the process-wrapper sandbox `/tmp` is the host's, where a
+/// killed test's tree would stay. A Bazel 9.2.0 server that removed a chain
+/// of 1,215 levels left in its sandbox died (exit 37; it survived 1,205), so
+/// every chain a test builds stays far shorter.
+///
+/// A test's temporary directory can lie on a filesystem the listing cache
+/// refuses by design: a container's root filesystem is an overlay, and gVisor
+/// serves every volume from the host as 9p. There a cached-listing test would
+/// walk fresh listings only, and fail or pass without testing the cache. On
+/// those two the cache takes this directory's stamps as stable
+/// ([`crate::fs::seam::trust_stamps`]). What it cannot see there is a change
+/// made outside the machine (in an overlay's lower directory, or by another
+/// writer on gVisor's host); the tests change their trees from inside, and
+/// each such change moves its directory's stamp on those filesystems too.
+/// Every other filesystem is left to the cache's own check, so on ext4, XFS
+/// or tmpfs a check that refused them fails the cached-listing tests.
+pub fn temp_root() -> PathBuf {
+	let root = std::env::var_os("TEST_TMPDIR")
+		.map(PathBuf::from)
+		.filter(|dir| dir.is_dir())
+		.unwrap_or_else(std::env::temp_dir);
+	#[cfg(target_os = "linux")]
+	if refused_by_design(&root) {
+		use std::os::unix::fs::MetadataExt as _;
+		let meta = std::fs::metadata(&root).expect("the temporary directory exists");
+		crate::fs::seam::trust_stamps(meta.dev());
+	}
+	root
+}
+
+/// Whether `dir` lies on overlayfs or 9p, the filesystems [`temp_root`] can be
+/// on that the listing cache refuses by design. Read from `statfs` here, not
+/// from the cache's own check, which the tests are to check.
+#[cfg(target_os = "linux")]
+fn refused_by_design(dir: &Path) -> bool {
+	const OVERLAYFS: u32 = 0x794c_7630;
+	const V9FS: u32 = 0x0102_1997;
+	let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+		.expect("no NUL in the temporary directory");
+	let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+	// SAFETY: `path` is NUL-terminated and `fs` is a valid out-pointer.
+	let done = unsafe { libc::statfs(path.as_ptr(), fs.as_mut_ptr()) };
+	assert_eq!(done, 0, "statfs {}: {}", dir.display(), io::Error::last_os_error());
+	// SAFETY: `statfs` succeeded and filled `fs`.
+	let magic = unsafe { fs.assume_init_ref() }.f_type as u32;
+	matches!(magic, OVERLAYFS | V9FS)
+}
 
 #[derive(Debug)]
 enum Kind {
@@ -345,17 +397,19 @@ pub enum Outside {
 /// removes it.
 #[cfg(unix)]
 pub struct SwapTree {
-	base:           PathBuf,
+	base:             PathBuf,
 	/// The walk root.
-	pub root:       PathBuf,
+	pub root:         PathBuf,
 	/// The directory a swap replaces.
-	pub sub:        PathBuf,
+	pub sub:          PathBuf,
 	/// The final component of `sub`.
-	pub sub_name:   String,
+	pub sub_name:     String,
 	/// The name of the file listed in `sub`.
-	pub decoy_name: String,
-	outside:        PathBuf,
-	opened:         Arc<Mutex<Option<crate::fs::seam::Open>>>,
+	pub decoy_name:   String,
+	/// The name of the file in `outside/` ([`Outside`]).
+	pub outside_name: String,
+	outside:          PathBuf,
+	opened:           Arc<Mutex<Option<crate::fs::seam::Open>>>,
 }
 
 #[cfg(unix)]
@@ -365,7 +419,7 @@ impl SwapTree {
 		static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 		let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 		let tag = format!("{tag}-{}-{n}", std::process::id());
-		let base = std::env::temp_dir()
+		let base = temp_root()
 			.canonicalize()
 			.expect("temp dir canonicalizes")
 			.join(format!("pi-walker-swap-{tag}"));
@@ -386,8 +440,17 @@ impl SwapTree {
 			Outside::OtherName => format!("secret-{tag}.txt"),
 			Outside::SameName => decoy_name.clone(),
 		};
-		std::fs::write(outside_dir.join(outside_name), "needle outside\n").expect("outside file");
-		Self { base, root, sub, sub_name, decoy_name, outside: outside_dir, opened: Arc::default() }
+		std::fs::write(outside_dir.join(&outside_name), "needle outside\n").expect("outside file");
+		Self {
+			base,
+			root,
+			sub,
+			sub_name,
+			decoy_name,
+			outside_name,
+			outside: outside_dir,
+			opened: Arc::default(),
+		}
 	}
 
 	/// Swaps `sub` for a symlink to `outside/` now.
