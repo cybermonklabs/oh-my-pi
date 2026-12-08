@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-runtime";
 import { SessionFocusController } from "@oh-my-pi/pi-coding-agent/modes/controllers/session-focus-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
@@ -17,14 +18,16 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, sessionJournalLiveness } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
 
 /**
  * A session that only records what was delivered to it: these tests are about
@@ -709,6 +712,10 @@ describe("a session this process is running is not a revivable transcript", () =
 		);
 		openManagers.push(manager);
 		manager.claimForWriting();
+		const previousTurn = createAssistantMessage("earlier work");
+		previousTurn.usage.cost.total = 0.5;
+		manager.appendMessage(previousTurn);
+		await manager.flush();
 		const worker = registry.register({
 			id: "Parked",
 			displayName: "Parked",
@@ -717,10 +724,30 @@ describe("a session this process is running is not a revivable transcript", () =
 			session: makeFakeSession().session,
 			sessionFile: tree.parkedFile,
 			status: "running",
+			history: { rootSessionId: "fork-session" },
 		});
 
 		await ensurePersistedRoster(registry, tree.laneFile);
 		await ensurePersistedRoster(registry, tree.laneFile);
+
+		// The roster-only scan repairs a fork's attribution without waiting for history hydration.
+		const rootSessionId = await readSessionHeaderId(tree.rootFile);
+		expect(rootSessionId).toBeString();
+		expect(worker.history?.rootSessionId).toBe(rootSessionId);
+		expect(worker.history?.directCost).toBeUndefined();
+		await registerPersistedSubagents(registry, tree.rootFile);
+		expect(
+			sumSubagentTreeCost({
+				refs: registry.list(),
+				rootSessionFile: undefined,
+				rootSessionId,
+				sessionCosts: new WeakMap(),
+			}).cost,
+		).toBeCloseTo(0.5, 10);
+		expect(worker.history?.directCost).toBeCloseTo(0.5, 10);
+		expect(sessionJournalLiveness(tree.parkedFile)).toBe("here");
+		expect(manager.getSessionFile()).toBe(tree.parkedFile);
+		expect(jsonlFilesIn(path.join(tree.dir, "root"))).toEqual(["Lane.jsonl", "Parked.jsonl"]);
 
 		expect(registry.get("Parked")).toBe(worker);
 		expect(registry.get("Parked")?.status).toBe("running");

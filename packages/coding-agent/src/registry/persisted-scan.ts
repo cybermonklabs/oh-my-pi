@@ -544,6 +544,21 @@ async function registerPersistedSubagentsFromDir(
 			onCopiedRef,
 		);
 	};
+	const recordExistingTranscript = async (ref: AgentRef, sessionFile: string): Promise<void> => {
+		// A fork that copied this tree moved the ref onto its own id; its transcript still names this root.
+		const rootId = await rootSessionId();
+		if (!shouldContinue()) return;
+		if (rootId !== undefined && ref.history?.rootSessionId !== rootId) {
+			registry.setHistory(ref.id, { rootSessionId: rootId }, sessionFile);
+		}
+		owned?.set(ref.id, sessionFile);
+		transcripts.push({
+			id: ref.id,
+			sessionFile,
+			createdAt: ref.createdAt,
+			lastActivity: ref.lastActivity,
+		});
+	};
 	// A journal with a writer is not a parked transcript. Resolve its name to
 	// the local session that runs it, or remember why it cannot be revived.
 	// Its parked children remain restorable in either case.
@@ -561,12 +576,16 @@ async function registerPersistedSubagentsFromDir(
 			}
 		}
 		if (live?.sessionFile) {
-			if (live.id !== id) {
-				const phantom = registry.get(id);
-				if (phantom && !phantom.session && phantom.sessionFile === sessionFile) registry.unregister(id, phantom);
-				registry.bindLiveName(id, live.id, live.sessionFile);
+			if (live.id === id && live.sessionFile === sessionFile) {
+				await recordExistingTranscript(live, sessionFile);
+			} else {
+				if (live.id !== id) {
+					const phantom = registry.get(id);
+					if (phantom && !phantom.session && phantom.sessionFile === sessionFile) registry.unregister(id, phantom);
+					registry.bindLiveName(id, live.id, live.sessionFile);
+				}
+				owned?.set(id, live.sessionFile);
 			}
-			owned?.set(id, live.sessionFile);
 		} else if (liveness === "here") {
 			// An opening revive or a disposing park already owns this transition.
 			logger.debug("Roster scan skipped a journal this process is opening", { id, sessionFile });
@@ -697,19 +716,7 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
-				// A fork that copied this tree moved the live ref onto its own id; its transcript still names this root.
-				const rootId = await rootSessionId();
-				if (!shouldContinue()) return;
-				if (rootId !== undefined && existing.history?.rootSessionId !== rootId) {
-					registry.setHistory(id, { rootSessionId: rootId }, sessionFile);
-				}
-				owned?.set(id, sessionFile);
-				transcripts.push({
-					id,
-					sessionFile,
-					createdAt: existing.createdAt,
-					lastActivity: existing.lastActivity,
-				});
+				await recordExistingTranscript(existing, sessionFile);
 			}
 		} else {
 			const expected = existing ?? null;
