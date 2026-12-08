@@ -1,0 +1,861 @@
+# Add only .github/workflows/f17-windows-reader-proof.yml in a workflow-only child of SOURCE_SHA.
+# Push only the new v3 verification ref; each job checks out its own independent source pin.
+# See README.md for immutable history, validation, approval and evidence requirements.
+name: F17 Windows reader and daemon proof
+run-name: F17 readers and daemon stops at 040407292f22, member 9052 run deadline at 4f2d83491d68
+
+on:
+   push:
+      branches: [verify/infra-8499-f17-windows-reader-proof-v3]
+
+permissions:
+   contents: read
+
+env:
+   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+   SOURCE_SHA: 040407292f2237566bd57b1f41cd6955b4396f26
+   SOURCE_TREE: 1669bafed88ac164591e42da926574d03f399141
+   # Same setup-bun pin and bun-version as the candidate's .github/workflows/ci.yml.
+   BUN_VERSION: "1.4.5"
+   # flake.lock's nixpkgs pin supplies this checkout's cargo-nextest version.
+   NEXTEST_VERSION: "0.9.149"
+   CARGO_TERM_COLOR: never
+   RUST_BACKTRACE: "1"
+
+jobs:
+   windows_reader_proof:
+      name: Windows reader and daemon completeness (F17, x64 MSVC)
+      runs-on: windows-2025
+      timeout-minutes: 170
+      defaults:
+         run:
+            shell: bash
+      steps:
+         - name: Prepare log directory
+           timeout-minutes: 2
+           run: |
+              logs="$(cygpath -m "$RUNNER_TEMP")/windows-reader-proof"
+              mkdir -p "$logs"
+              echo "PROOF_LOGS=$logs" >> "$GITHUB_ENV"
+              git config --global core.longpaths true
+              {
+                echo "event=$GITHUB_EVENT_NAME"
+                echo "ref=$GITHUB_REF"
+              } | tee "$logs/trigger.txt"
+              test "$GITHUB_EVENT_NAME" = push
+              test "$GITHUB_REF" = refs/heads/verify/infra-8499-f17-windows-reader-proof-v3
+
+         - name: Check out the exact candidate, not the workflow ref
+           id: source
+           timeout-minutes: 5
+           uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+           with:
+              repository: cybermonklabs/oh-my-pi
+              ref: 040407292f2237566bd57b1f41cd6955b4396f26
+              persist-credentials: false
+
+         - name: Record and verify source identity
+           id: source_identity
+           timeout-minutes: 2
+           env:
+              WORKFLOW_REF: ${{ github.workflow_ref }}
+              WORKFLOW_SHA: ${{ github.workflow_sha }}
+           run: |
+              actual=$(git rev-parse HEAD)
+              tree=$(git rev-parse 'HEAD^{tree}')
+              status=$(git status --porcelain=v1 --untracked-files=all)
+              {
+                echo "workflow_ref=$WORKFLOW_REF"
+                echo "workflow_sha=$WORKFLOW_SHA"
+                echo "source_repository=cybermonklabs/oh-my-pi"
+                echo "source_sha=$actual"
+                echo "source_tree=$tree"
+                echo "source_status_begin"
+                printf '%s' "$status"
+                echo
+                echo "source_status_end"
+                git log -1 --format='%H %s'
+              } | tee "$PROOF_LOGS/source.txt"
+              test "$actual" = "$SOURCE_SHA"
+              test "$tree" = "$SOURCE_TREE"
+              test -z "$status"
+              test "$SOURCE_SHA" != 958377ec66c24850baff753bb4464fbb4cd2598d
+              test "$WORKFLOW_SHA" != "$SOURCE_SHA"
+              test "$WORKFLOW_REF" = cybermonklabs/oh-my-pi/.github/workflows/f17-windows-reader-proof.yml@refs/heads/verify/infra-8499-f17-windows-reader-proof-v3
+
+         - name: Record native Windows runner
+           id: runner
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              "runner_os=$env:RUNNER_OS runner_arch=$env:RUNNER_ARCH image=$env:ImageOS/$env:ImageVersion" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/runner.txt"
+              Get-CimInstance Win32_OperatingSystem |
+                Select-Object Caption, Version, BuildNumber, OSArchitecture |
+                Format-List | Out-String |
+                Tee-Object -FilePath "$env:PROOF_LOGS/runner.txt" -Append
+              if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+                throw 'This proof requires a native Windows x64 runner'
+              }
+
+         - name: Expose installed x64 MSVC and native build tools
+           id: msvc
+           timeout-minutes: 3
+           shell: pwsh
+           run: |
+              $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+              $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not $installation) { throw 'An installed x64 MSVC toolchain is required' }
+              $devcmd = Join-Path $installation 'Common7/Tools/VsDevCmd.bat'
+              $environment = & $env:ComSpec /d /s /c "call `"$devcmd`" -no_logo -arch=x64 -host_arch=x64 && set"
+              $devcmdExit = $LASTEXITCODE
+              # The captured environment stays in memory: record only the exit code, export only the allowlist below.
+              "vsdevcmd=$devcmd exit=$devcmdExit" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt"
+              if ($devcmdExit -ne 0) { exit $devcmdExit }
+              foreach ($line in $environment) {
+                if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|VCToolsVersion|VCINSTALLDIR|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion|VSCMD_ARG_HOST_ARCH|VSCMD_ARG_TGT_ARCH)=(.*)$') {
+                  [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+                  "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+                }
+              }
+              if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or $env:VSCMD_ARG_HOST_ARCH -ne 'x64') {
+                throw 'The developer environment must use native x64 MSVC tools'
+              }
+              "msvc=$env:VCToolsVersion sdk=$env:WindowsSDKVersion" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              Get-Command cl.exe, link.exe, cmake.exe, ninja.exe -ErrorAction Stop |
+                Select-Object Name, Source | Format-List | Out-String |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              $linkerFile = Get-Item -LiteralPath (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe') -ErrorAction Stop
+              $resolvedLinker = (Get-Command link.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+              if (-not [string]::Equals($resolvedLinker, $linkerFile.FullName, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Expected the installed native x64 MSVC linker, resolved $resolvedLinker"
+              }
+              "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$resolvedLinker" |
+                Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "msvc_linker=$resolvedLinker version=$($linkerFile.VersionInfo.FileVersion)" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              & cmake.exe --version 2>&1 | Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & ninja.exe --version 2>&1 | Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+         - name: Install the checkout's Rust toolchain channel
+           id: rust
+           timeout-minutes: 15
+           run: |
+              channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+              test -n "$channel"
+              test "$channel" = nightly-2026-11-08
+              rustup toolchain install "$channel" --profile minimal --no-self-update 2>&1 | tee "$PROOF_LOGS/rustup-install.log"
+              echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+         - name: Install the fork's pinned nextest
+           timeout-minutes: 10
+           uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+           with:
+              tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+              checksum: "true"
+
+         - name: Record actual toolchain and build environment
+           timeout-minutes: 3
+           run: |
+              {
+                rustup show active-toolchain || exit "$?"
+                rustc -vV || exit "$?"
+                cargo -vV || exit "$?"
+                cargo nextest --version || exit "$?"
+                cat rust-toolchain.toml .cargo/config.toml .config/nextest.toml
+              } 2>&1 | tee "$PROOF_LOGS/toolchain.txt"
+              rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
+              case "$(cargo nextest --version)" in
+                "cargo-nextest $NEXTEST_VERSION" | "cargo-nextest $NEXTEST_VERSION "*) ;;
+                *) echo '::error::Unexpected nextest version'; exit 1 ;;
+              esac
+
+         - name: Build omp-shell and run only the four reader tests
+           timeout-minutes: 120
+           shell: pwsh
+           run: |
+              # Stay in the exported MSVC environment; Bash prepends its own link.exe.
+              $resolvedLinker = (Get-Command link.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+              if (-not [string]::Equals($resolvedLinker, $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Build-shell linker differs from the resolved native x64 MSVC linker: $resolvedLinker"
+              }
+              @(
+                'shell=pwsh'
+                "resolved_linker=$resolvedLinker"
+                "cargo_linker=$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
+                "linker_version=$((Get-Item -LiteralPath $resolvedLinker).VersionInfo.FileVersion)"
+              ) | Tee-Object -FilePath "$env:PROOF_LOGS/linker.txt"
+              # Cargo keeps this checkout's config, default features and normal dev/test profiles.
+              $PSNativeCommandUseErrorActionPreference = $false
+              $nextestExit = 'not_captured'
+              $logExit = 0
+              try {
+                & {
+                  & cargo nextest run --locked -p omp-shell --lib --no-tests=fail --retries=0 --status-level=skip --final-status-level=fail -E 'test(shell::tests::output_completeness::)' 2>&1
+                  $script:nextestExit = $LASTEXITCODE
+                } | Tee-Object -FilePath "$env:PROOF_LOGS/nextest.log" -ErrorAction Stop
+              } catch {
+                $logExit = 1
+                Write-Warning "Build/output pipeline failed: $_"
+              }
+              $result = @("nextest_exit=$nextestExit", "log_exit=$logExit")
+              $result
+              $result | Set-Content -LiteralPath "$env:PROOF_LOGS/result.txt" -ErrorAction Stop
+              if ($nextestExit -eq 'not_captured') { throw 'Native exit status was not captured; this is not proof' }
+              if ($nextestExit -ne 0) { exit $nextestExit }
+              exit $logExit
+
+         - name: Require all four named tests to pass without skips
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              $expected = @(
+                'shell::tests::output_completeness::readers_report_complete_output_at_eof'
+                'shell::tests::output_completeness::a_cancelled_byte_reader_reports_incomplete_before_eof'
+                'shell::tests::output_completeness::a_cancelled_streaming_reader_reports_incomplete_before_eof'
+                'shell::tests::output_completeness::a_cancelled_buffered_reader_reports_incomplete_before_eof'
+              )
+              $selectedSkipped = 0
+              $passed = @(foreach ($line in Get-Content -LiteralPath "$env:PROOF_LOGS/nextest.log") {
+                if ($line -cmatch '^\s*SKIP\s+.*shell::tests::output_completeness::') {
+                  $selectedSkipped++
+                }
+                if ($line -cmatch '^\s*PASS\s+\[[^\]]+\]\s+\(\d+/4\)\s+\S+\s+(\S+)\s*$') {
+                  $Matches[1]
+                }
+              })
+              $passed | Tee-Object -FilePath "$env:PROOF_LOGS/passed-tests.txt"
+              $unexpected = @($passed | Where-Object { $_ -cnotin $expected })
+              $missing = @($expected | Where-Object { $_ -cnotin $passed })
+              $duplicates = $passed.Count - @($passed | Sort-Object -Unique -CaseSensitive).Count
+              "expected=$($expected.Count) passed=$($passed.Count) missing=$($missing.Count) duplicates=$duplicates selected_skipped=$selectedSkipped" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/test-evidence.txt"
+              if ($passed.Count -ne 4 -or $missing.Count -ne 0 -or $duplicates -ne 0 -or $unexpected.Count -ne 0 -or $selectedSkipped -ne 0) {
+                throw 'Require exactly one PASS for each of the four selected tests and zero observed selected SKIPs; missing, skipped, duplicate or extra tests are not proof'
+              }
+
+         - name: Install the repository-pinned Bun
+           id: bun_setup
+           if: ${{ !cancelled() && steps.source_identity.outcome == 'success' && steps.runner.outcome == 'success' }}
+           timeout-minutes: 5
+           uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: ${{ env.BUN_VERSION }}
+
+         - name: Record Bun and prepare native command capture
+           id: bun_record
+           if: ${{ !cancelled() && steps.bun_setup.outcome == 'success' }}
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              $version = & bun --version
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $revision = & bun --revision
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              @(
+                "bun_path=$((Get-Command bun -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source)"
+                "bun_version=$version"
+                "bun_revision=$revision"
+                "package_manager=$((Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json).packageManager)"
+              ) | Tee-Object -FilePath "$env:PROOF_LOGS/bun.txt"
+              if ($version -cne $env:BUN_VERSION) { throw 'Unexpected Bun version' }
+              @'
+              function Invoke-CapturedNative {
+                param([string] $Name, [string] $FilePath, [string[]] $ArgumentList)
+                $PSNativeCommandUseErrorActionPreference = $false
+                $capture = @{ NativeExit = 'not_captured'; LogExit = 0 }
+                try {
+                  & {
+                    & $FilePath @ArgumentList 2>&1
+                    $capture.NativeExit = $LASTEXITCODE
+                  } | Tee-Object -FilePath "$env:PROOF_LOGS/$Name.log" -ErrorAction Stop
+                } catch {
+                  $capture.LogExit = 1
+                  Write-Warning "Native/output pipeline failed: $_"
+                }
+                $result = @("native_exit=$($capture.NativeExit)", "log_exit=$($capture.LogExit)")
+                $result
+                $result | Set-Content -LiteralPath "$env:PROOF_LOGS/$Name-result.txt" -ErrorAction Stop
+                if ($capture.NativeExit -eq 'not_captured') { throw 'Native exit status was not captured; this is not proof' }
+                if ($capture.NativeExit -ne 0) { exit $capture.NativeExit }
+                if ($capture.LogExit -ne 0) { exit $capture.LogExit }
+              }
+              '@ | Set-Content -LiteralPath "$env:PROOF_LOGS/capture-native.ps1" -Encoding utf8 -ErrorAction Stop
+
+         - name: Install candidate dependencies with the frozen Bun lockfile
+           id: bun_install
+           if: ${{ !cancelled() && steps.bun_record.outcome == 'success' }}
+           timeout-minutes: 15
+           shell: pwsh
+           run: |
+              . "$env:PROOF_LOGS/capture-native.ps1"
+              Invoke-CapturedNative -Name bun-install -FilePath bun -ArgumentList @('install', '--frozen-lockfile')
+
+         - name: Build the candidate host addon and record its bytes
+           id: addon
+           if: ${{ !cancelled() && steps.bun_install.outcome == 'success' && steps.msvc.outcome == 'success' && steps.rust.outcome == 'success' }}
+           timeout-minutes: 120
+           shell: pwsh
+           run: |
+              $resolvedLinker = (Get-Command link.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+              if (-not [string]::Equals($resolvedLinker, $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Addon-build linker differs from the resolved native x64 MSVC linker: $resolvedLinker"
+              }
+              @(
+                'shell=pwsh'
+                "resolved_linker=$resolvedLinker"
+                "cargo_linker=$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
+                "linker_version=$((Get-Item -LiteralPath $resolvedLinker).VersionInfo.FileVersion)"
+              ) | Tee-Object -FilePath "$env:PROOF_LOGS/addon-linker.txt"
+              $existing = @(Get-ChildItem -LiteralPath packages/natives/native -File -Filter '*.node' -ErrorAction Stop)
+              if ($existing.Count -ne 0) { throw 'The fresh candidate must contain no prebuilt workspace addon' }
+              . "$env:PROOF_LOGS/capture-native.ps1"
+              # The repository command builds host code, stamps it and performs its real dlopen/version check.
+              Invoke-CapturedNative -Name addon-build -FilePath bun -ArgumentList @('run', 'build:native')
+              $addon = Get-Item -LiteralPath packages/natives/native/pi_natives.win32-x64.node -ErrorAction Stop
+              $sourceSha = & git rev-parse HEAD
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $sourceTree = & git rev-parse 'HEAD^{tree}'
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if ($sourceSha -cne $env:SOURCE_SHA -or $sourceTree -cne $env:SOURCE_TREE) {
+                throw 'The addon build source differs from the approved candidate'
+              }
+              [ordered]@{
+                source_sha = $sourceSha
+                source_tree = $sourceTree
+                addon_path = $addon.FullName
+                addon_bytes = $addon.Length
+                addon_sha256 = (Get-FileHash -LiteralPath $addon.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                package_version = (Get-Content -Raw -LiteralPath packages/natives/package.json | ConvertFrom-Json).version
+                bun_version = $env:BUN_VERSION
+              } | ConvertTo-Json | Tee-Object -FilePath "$env:PROOF_LOGS/addon-built.json"
+              $preload = @'
+              import { createHash } from "node:crypto";
+              import * as fs from "node:fs";
+              import * as path from "node:path";
+              import * as natives from __NATIVE_ENTRY__;
+              import { nativeAddonStatus } from __LOADER_STATE__;
+
+              const root = process.env.GITHUB_WORKSPACE;
+              const logs = process.env.PROOF_LOGS;
+              const consumer = process.env.PROOF_CONSUMER;
+              if (!root || !logs) throw new Error("Missing proof paths");
+              if (!consumer || !/^[a-z-]+$/.test(consumer)) throw new Error("Missing consumer command name");
+              if (process.platform !== "win32" || process.arch !== "x64") {
+                throw new Error("The consumer must run in native Windows x64 Bun");
+              }
+              // scripts/ci-test-ts.ts buildChildEnv's test defaults, which the raw bun test command does not set itself.
+              const testEnv = {
+                PI_TEST_RUNTIME: process.env.PI_TEST_RUNTIME,
+                BUN_JSC_useConcurrentGC: process.env.BUN_JSC_useConcurrentGC,
+                BUN_JSC_numberOfGCMarkers: process.env.BUN_JSC_numberOfGCMarkers,
+              };
+              if (testEnv.PI_TEST_RUNTIME !== "1" || testEnv.BUN_JSC_useConcurrentGC !== "0" ||
+                  testEnv.BUN_JSC_numberOfGCMarkers !== "1") {
+                throw new Error("The consumer must run with the repository test runner's environment defaults");
+              }
+              const built = await Bun.file(path.join(logs, "addon-built.json")).json();
+              const loaded = nativeAddonStatus();
+              const expectedPath = fs.realpathSync(path.join(root, "packages/natives/native/pi_natives.win32-x64.node"));
+              const entry = fs.realpathSync(path.join(root, "packages/natives/native/index.js"));
+              if (fs.realpathSync(Bun.resolveSync("@oh-my-pi/pi-natives", root)) !== entry) {
+                throw new Error("The consumer package does not resolve to the candidate workspace");
+              }
+              if (!loaded || fs.realpathSync(loaded.path) !== expectedPath ||
+                  fs.realpathSync(built.addon_path) !== expectedPath || loaded.stale ||
+                  loaded.version !== built.package_version || loaded.packageVersion !== built.package_version ||
+                  built.source_sha !== process.env.SOURCE_SHA || built.source_tree !== process.env.SOURCE_TREE ||
+                  Bun.version !== built.bun_version) {
+                throw new Error("The consumer did not load the candidate-built addon with the expected identity");
+              }
+              const hash = createHash("sha256");
+              for await (const chunk of fs.createReadStream(expectedPath)) hash.update(chunk);
+              const sha256 = hash.digest("hex");
+              if (sha256 !== built.addon_sha256 || fs.statSync(expectedPath).size !== built.addon_bytes) {
+                throw new Error("The loaded addon bytes differ from the candidate build");
+              }
+              if (typeof natives.Process?.fromPid !== "function" ||
+                  typeof natives.Process?.prototype?.terminate !== "function" ||
+                  typeof natives.FileLock?.isHeld !== "function") {
+                throw new Error("Required real native process/lock exports are absent");
+              }
+              const evidence = {
+                ...built,
+                consumer_name: consumer,
+                test_env: testEnv,
+                loaded,
+                platform: process.platform,
+                arch: process.arch,
+                pid: process.pid,
+                sha256,
+              };
+              await Bun.write(path.join(logs, `addon-consumer-${consumer}.json`), JSON.stringify(evidence, null, 2));
+              console.log("candidate_addon=" + JSON.stringify(evidence));
+              '@
+              $nativeEntry = ([Uri](Join-Path $env:GITHUB_WORKSPACE 'packages/natives/native/index.js')).AbsoluteUri
+              $loaderState = ([Uri](Join-Path $env:GITHUB_WORKSPACE 'packages/natives/native/loader-state.js')).AbsoluteUri
+              $preload = $preload.Replace('__NATIVE_ENTRY__', (ConvertTo-Json -Compress $nativeEntry))
+              $preload = $preload.Replace('__LOADER_STATE__', (ConvertTo-Json -Compress $loaderState))
+              $preload | Set-Content -LiteralPath "$env:PROOF_LOGS/native-proof-preload.ts" -Encoding utf8 -ErrorAction Stop
+
+         - name: Run only the portable daemon-stop consumer file
+           id: daemon_test
+           if: ${{ !cancelled() && steps.addon.outcome == 'success' }}
+           timeout-minutes: 5
+           shell: pwsh
+           env:
+              PI_TEST_RUNTIME: "1"
+              BUN_JSC_useConcurrentGC: "0"
+              BUN_JSC_numberOfGCMarkers: "1"
+              PROOF_CONSUMER: daemon-stop
+           run: |
+              . "$env:PROOF_LOGS/capture-native.ps1"
+              Invoke-CapturedNative -Name daemon-stop -FilePath bun -ArgumentList @(
+                'test'
+                '--timeout=30000'
+                '--preload'
+                "$env:PROOF_LOGS/native-proof-preload.ts"
+                './packages/coding-agent/test/daemon/stop-refused.test.ts'
+                '--reporter=junit'
+                "--reporter-outfile=$env:PROOF_LOGS/daemon-stop.junit.xml"
+              )
+
+         - name: Run only the portable bulk-stop consumer file
+           id: daemon_bulk_test
+           if: ${{ !cancelled() && steps.addon.outcome == 'success' }}
+           timeout-minutes: 5
+           shell: pwsh
+           env:
+              PI_TEST_RUNTIME: "1"
+              BUN_JSC_useConcurrentGC: "0"
+              BUN_JSC_numberOfGCMarkers: "1"
+              PROOF_CONSUMER: daemon-bulk-stop
+           run: |
+              . "$env:PROOF_LOGS/capture-native.ps1"
+              Invoke-CapturedNative -Name daemon-bulk-stop -FilePath bun -ArgumentList @(
+                'test'
+                '--timeout=30000'
+                '--preload'
+                "$env:PROOF_LOGS/native-proof-preload.ts"
+                './packages/coding-agent/test/daemon/bulk-stop-refused.test.ts'
+                '--reporter=junit'
+                "--reporter-outfile=$env:PROOF_LOGS/daemon-bulk-stop.junit.xml"
+              )
+
+         - name: Require five portable passes and five unsupported adopted skips
+           if: always() && (steps.daemon_test.outcome == 'success' || steps.daemon_test.outcome == 'failure')
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              $proofExit = 1
+              try {
+                $expectedPassed = @(
+                  'surfaces a refusal and keeps the live unit in stopping state'
+                  'accepts a partial walk only after the real process has exited'
+                  'rejects a partial walk that leaves the real process alive'
+                  'rejects a native terminate timeout instead of returning a successful live stop'
+                  'retains a recovered live unit after a refused stop and reaps it only after a pinned retry succeeds'
+                )
+                $expectedSkipped = @(
+                  'accepts a partial family walk after the real kill ends the pinned process'
+                  'rejects a partial family walk when no signal reached the live target'
+                  'surfaces a refused family kill without finalizing the unit'
+                  'rejects a successful family call that did not end the pinned target'
+                  'surfaces a refused TERM tree signal instead of swallowing it'
+                )
+                [xml] $report = Get-Content -Raw -LiteralPath "$env:PROOF_LOGS/daemon-stop.junit.xml" -ErrorAction Stop
+                $cases = @($report.SelectNodes('//testcase'))
+                $passed = @()
+                $skipped = @()
+                foreach ($case in $cases) {
+                  if ($case.SelectSingleNode('failure|error')) { continue }
+                  if ($case.SelectSingleNode('skipped')) { $skipped += $case.GetAttribute('name') }
+                  else { $passed += $case.GetAttribute('name') }
+                }
+                $failed = @($report.SelectNodes('//failure|//error')).Count
+                $names = @($cases | ForEach-Object { $_.GetAttribute('name') })
+                $duplicates = $names.Count - @($names | Sort-Object -Unique -CaseSensitive).Count
+                $missing = @($expectedPassed | Where-Object { $_ -cnotin $passed })
+                $missingSkipped = @($expectedSkipped | Where-Object { $_ -cnotin $skipped })
+                $unexpected = @($passed | Where-Object { $_ -cnotin $expectedPassed }) +
+                  @($skipped | Where-Object { $_ -cnotin $expectedSkipped })
+                $passed | Set-Content -LiteralPath "$env:PROOF_LOGS/daemon-passed-tests.txt" -ErrorAction Stop
+                $skipped | Set-Content -LiteralPath "$env:PROOF_LOGS/daemon-unsupported-tests.txt" -ErrorAction Stop
+                "expected_portable=5 passed=$($passed.Count) missing=$($missing.Count) duplicates=$duplicates failed=$failed unsupported_adopted_skipped=$($skipped.Count) missing_unsupported=$($missingSkipped.Count) unexpected=$($unexpected.Count) cases=$($cases.Count)" |
+                  Tee-Object -FilePath "$env:PROOF_LOGS/daemon-test-evidence.txt"
+                $nativeResult = @(Get-Content -LiteralPath "$env:PROOF_LOGS/daemon-stop-result.txt" -ErrorAction Stop)
+                if ($cases.Count -ne 10 -or $passed.Count -ne 5 -or $skipped.Count -ne 5 -or
+                    $missing.Count -ne 0 -or $missingSkipped.Count -ne 0 -or $unexpected.Count -ne 0 -or
+                    $duplicates -ne 0 -or $failed -ne 0 -or $nativeResult.Count -ne 2 -or
+                    $nativeResult[0] -cne 'native_exit=0' -or $nativeResult[1] -cne 'log_exit=0') {
+                  throw 'Require exactly the five portable passes, five named unsupported adopted skips, and successful native/log exits'
+                }
+                $consumer = Get-Content -Raw -LiteralPath "$env:PROOF_LOGS/addon-consumer-daemon-stop.json" -ErrorAction Stop | ConvertFrom-Json
+                if ($consumer.consumer_name -cne 'daemon-stop' -or
+                    $consumer.source_sha -cne $env:SOURCE_SHA -or $consumer.source_tree -cne $env:SOURCE_TREE) {
+                  throw 'Missing final-source consumer addon identity'
+                }
+                $proofExit = 0
+              } finally {
+                "proof_exit=$proofExit" | Tee-Object -FilePath "$env:PROOF_LOGS/daemon-proof-result.txt"
+              }
+
+         - name: Require both portable bulk-stop passes with no skip or failure
+           if: always() && (steps.daemon_bulk_test.outcome == 'success' || steps.daemon_bulk_test.outcome == 'failure')
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              $proofExit = 1
+              try {
+                $expectedPassed = @(
+                  'shutdown stops later units and closes resources after one refusal'
+                  'prepareReexec stops later units and closes resources after one refusal'
+                )
+                [xml] $report = Get-Content -Raw -LiteralPath "$env:PROOF_LOGS/daemon-bulk-stop.junit.xml" -ErrorAction Stop
+                $cases = @($report.SelectNodes('//testcase'))
+                $passed = @()
+                $skipped = @()
+                foreach ($case in $cases) {
+                  if ($case.SelectSingleNode('failure|error')) { continue }
+                  if ($case.SelectSingleNode('skipped')) { $skipped += $case.GetAttribute('name') }
+                  else { $passed += $case.GetAttribute('name') }
+                }
+                $failed = @($report.SelectNodes('//failure|//error')).Count
+                $names = @($cases | ForEach-Object { $_.GetAttribute('name') })
+                $duplicates = $names.Count - @($names | Sort-Object -Unique -CaseSensitive).Count
+                $missing = @($expectedPassed | Where-Object { $_ -cnotin $passed })
+                $unexpected = @($passed | Where-Object { $_ -cnotin $expectedPassed })
+                $passed | Set-Content -LiteralPath "$env:PROOF_LOGS/daemon-bulk-passed-tests.txt" -ErrorAction Stop
+                "expected_portable=2 passed=$($passed.Count) missing=$($missing.Count) duplicates=$duplicates failed=$failed skipped=$($skipped.Count) unexpected=$($unexpected.Count) cases=$($cases.Count)" |
+                  Tee-Object -FilePath "$env:PROOF_LOGS/daemon-bulk-test-evidence.txt"
+                $nativeResult = @(Get-Content -LiteralPath "$env:PROOF_LOGS/daemon-bulk-stop-result.txt" -ErrorAction Stop)
+                if ($cases.Count -ne 2 -or $passed.Count -ne 2 -or $skipped.Count -ne 0 -or
+                    $missing.Count -ne 0 -or $unexpected.Count -ne 0 -or $duplicates -ne 0 -or $failed -ne 0 -or
+                    $nativeResult.Count -ne 2 -or
+                    $nativeResult[0] -cne 'native_exit=0' -or $nativeResult[1] -cne 'log_exit=0') {
+                  throw 'Require exactly the two portable bulk-stop passes, no skip or failure, and successful native/log exits'
+                }
+                $consumer = Get-Content -Raw -LiteralPath "$env:PROOF_LOGS/addon-consumer-daemon-bulk-stop.json" -ErrorAction Stop | ConvertFrom-Json
+                if ($consumer.consumer_name -cne 'daemon-bulk-stop' -or
+                    $consumer.source_sha -cne $env:SOURCE_SHA -or $consumer.source_tree -cne $env:SOURCE_TREE) {
+                  throw 'Missing final-source bulk-stop consumer addon identity'
+                }
+                $proofExit = 0
+              } finally {
+                "proof_exit=$proofExit" | Tee-Object -FilePath "$env:PROOF_LOGS/daemon-bulk-proof-result.txt"
+              }
+
+         - name: Assert the candidate addon bytes remain unchanged
+           if: always() && steps.addon.outcome == 'success'
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              $built = Get-Content -Raw -LiteralPath "$env:PROOF_LOGS/addon-built.json" -ErrorAction Stop | ConvertFrom-Json
+              $hash = (Get-FileHash -LiteralPath $built.addon_path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+              "addon_sha256=$hash" | Tee-Object -FilePath "$env:PROOF_LOGS/final-addon.txt"
+              if ($hash -cne $built.addon_sha256) { throw 'Candidate addon bytes changed after the build' }
+
+         - name: Assert source HEAD tree and clean status remain unchanged
+           if: always() && steps.source.outcome == 'success'
+           timeout-minutes: 2
+           run: |
+              actual=$(git rev-parse HEAD)
+              tree=$(git rev-parse 'HEAD^{tree}')
+              status=$(git status --porcelain=v1 --untracked-files=all)
+              {
+                echo "source_sha=$actual"
+                echo "source_tree=$tree"
+                echo "source_status_begin"
+                printf '%s' "$status"
+                echo
+                echo "source_status_end"
+                git diff --exit-code HEAD -- || exit "$?"
+              } 2>&1 | tee "$PROOF_LOGS/final-source.txt"
+              test "$actual" = "$SOURCE_SHA"
+              test "$tree" = "$SOURCE_TREE"
+              test -z "$status"
+
+         - name: Retain complete proof logs
+           if: always()
+           timeout-minutes: 5
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: windows-reader-proof-${{ github.run_id }}-${{ github.run_attempt }}
+              path: ${{ runner.temp }}/windows-reader-proof/
+              if-no-files-found: error
+              retention-days: 14
+
+   windows_drain_proof:
+      name: Windows output-drain run deadline (member 9052, x64 MSVC)
+      runs-on: windows-2025
+      timeout-minutes: 150
+      env:
+         # Output-drain member 9052 only: its own head, tree and pins. This job never reads F17's
+         # global SOURCE_SHA/SOURCE_TREE except to refuse them as its source.
+         DRAIN_SOURCE_SHA: 4f2d83491d68b4cf9211ad2b15dc3ed64bf32992
+         DRAIN_SOURCE_TREE: 2bbf5217966fd4634061b03cca936b6a7393a243
+         DRAIN_RUST_CHANNEL: nightly-2026-11-08
+         # The member's flake.lock nixpkgs pin supplies this cargo-nextest version.
+         DRAIN_NEXTEST_VERSION: "0.9.149"
+      defaults:
+         run:
+            shell: bash
+      steps:
+         - name: Prepare log directory
+           timeout-minutes: 2
+           run: |
+              logs="$(cygpath -m "$RUNNER_TEMP")/windows-drain-proof"
+              mkdir -p "$logs"
+              echo "PROOF_LOGS=$logs" >> "$GITHUB_ENV"
+              git config --global core.longpaths true
+              {
+                echo "event=$GITHUB_EVENT_NAME"
+                echo "ref=$GITHUB_REF"
+              } | tee "$logs/trigger.txt"
+              test "$GITHUB_EVENT_NAME" = push
+              test "$GITHUB_REF" = refs/heads/verify/infra-8499-f17-windows-reader-proof-v3
+
+         - name: Check out the exact member 9052 source, not the workflow ref
+           id: source
+           timeout-minutes: 5
+           uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+           with:
+              repository: cybermonklabs/oh-my-pi
+              ref: 4f2d83491d68b4cf9211ad2b15dc3ed64bf32992
+              persist-credentials: false
+
+         - name: Record and verify member source identity
+           timeout-minutes: 2
+           env:
+              WORKFLOW_REF: ${{ github.workflow_ref }}
+              WORKFLOW_SHA: ${{ github.workflow_sha }}
+           run: |
+              actual=$(git rev-parse HEAD)
+              tree=$(git rev-parse 'HEAD^{tree}')
+              status=$(git status --porcelain=v1 --untracked-files=all)
+              {
+                echo "member=9052"
+                echo "workflow_ref=$WORKFLOW_REF"
+                echo "workflow_sha=$WORKFLOW_SHA"
+                echo "source_repository=cybermonklabs/oh-my-pi"
+                echo "source_sha=$actual"
+                echo "source_tree=$tree"
+                echo "source_status_begin"
+                printf '%s' "$status"
+                echo
+                echo "source_status_end"
+                git log -1 --format='%H %s'
+              } | tee "$PROOF_LOGS/source.txt"
+              test "$actual" = "$DRAIN_SOURCE_SHA"
+              test "$tree" = "$DRAIN_SOURCE_TREE"
+              test -z "$status"
+              test "$DRAIN_SOURCE_SHA" != "$SOURCE_SHA"
+              test "$DRAIN_SOURCE_TREE" != "$SOURCE_TREE"
+              test "$WORKFLOW_SHA" != "$DRAIN_SOURCE_SHA"
+              test "$WORKFLOW_REF" = cybermonklabs/oh-my-pi/.github/workflows/f17-windows-reader-proof.yml@refs/heads/verify/infra-8499-f17-windows-reader-proof-v3
+
+         - name: Record native Windows runner
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              "runner_os=$env:RUNNER_OS runner_arch=$env:RUNNER_ARCH image=$env:ImageOS/$env:ImageVersion" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/runner.txt"
+              Get-CimInstance Win32_OperatingSystem |
+                Select-Object Caption, Version, BuildNumber, OSArchitecture |
+                Format-List | Out-String |
+                Tee-Object -FilePath "$env:PROOF_LOGS/runner.txt" -Append
+              if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64') {
+                throw 'This proof requires a native Windows x64 runner'
+              }
+
+         - name: Expose installed x64 MSVC and native build tools
+           timeout-minutes: 3
+           shell: pwsh
+           run: |
+              $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+              $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not $installation) { throw 'An installed x64 MSVC toolchain is required' }
+              $devcmd = Join-Path $installation 'Common7/Tools/VsDevCmd.bat'
+              $environment = & $env:ComSpec /d /s /c "call `"$devcmd`" -no_logo -arch=x64 -host_arch=x64 && set"
+              $devcmdExit = $LASTEXITCODE
+              # The captured environment stays in memory: record only the exit code, export only the allowlist below.
+              "vsdevcmd=$devcmd exit=$devcmdExit" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt"
+              if ($devcmdExit -ne 0) { exit $devcmdExit }
+              foreach ($line in $environment) {
+                if ($line -match '^(Path|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|VCToolsVersion|VCINSTALLDIR|VSINSTALLDIR|WindowsSdkDir|WindowsSDKVersion|UniversalCRTSdkDir|UCRTVersion|VSCMD_ARG_HOST_ARCH|VSCMD_ARG_TGT_ARCH)=(.*)$') {
+                  [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+                  "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+                }
+              }
+              if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or $env:VSCMD_ARG_HOST_ARCH -ne 'x64') {
+                throw 'The developer environment must use native x64 MSVC tools'
+              }
+              "msvc=$env:VCToolsVersion sdk=$env:WindowsSDKVersion" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              Get-Command cl.exe, link.exe, cmake.exe, ninja.exe -ErrorAction Stop |
+                Select-Object Name, Source | Format-List | Out-String |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              $linkerFile = Get-Item -LiteralPath (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe') -ErrorAction Stop
+              $resolvedLinker = (Get-Command link.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+              if (-not [string]::Equals($resolvedLinker, $linkerFile.FullName, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Expected the installed native x64 MSVC linker, resolved $resolvedLinker"
+              }
+              "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$resolvedLinker" |
+                Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              "msvc_linker=$resolvedLinker version=$($linkerFile.VersionInfo.FileVersion)" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              & cmake.exe --version 2>&1 | Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & ninja.exe --version 2>&1 | Tee-Object -FilePath "$env:PROOF_LOGS/native-tools.txt" -Append
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+         - name: Install the member checkout's Rust toolchain channel
+           timeout-minutes: 15
+           run: |
+              channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+              test -n "$channel"
+              test "$channel" = "$DRAIN_RUST_CHANNEL"
+              rustup toolchain install "$channel" --profile minimal --no-self-update 2>&1 | tee "$PROOF_LOGS/rustup-install.log"
+              echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+         - name: Install the member's pinned nextest
+           timeout-minutes: 10
+           uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+           with:
+              tool: cargo-nextest@${{ env.DRAIN_NEXTEST_VERSION }}
+              checksum: "true"
+
+         - name: Record actual toolchain and build environment
+           timeout-minutes: 3
+           run: |
+              {
+                rustup show active-toolchain || exit "$?"
+                rustc -vV || exit "$?"
+                cargo -vV || exit "$?"
+                cargo nextest --version || exit "$?"
+                cat rust-toolchain.toml .cargo/config.toml .config/nextest.toml
+              } 2>&1 | tee "$PROOF_LOGS/toolchain.txt"
+              rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
+              case "$(cargo nextest --version)" in
+                "cargo-nextest $DRAIN_NEXTEST_VERSION" | "cargo-nextest $DRAIN_NEXTEST_VERSION "*) ;;
+                *) echo '::error::Unexpected nextest version'; exit 1 ;;
+              esac
+
+         - name: Build omp-shell and run only the run-deadline tests
+           timeout-minutes: 120
+           shell: pwsh
+           run: |
+              # Stay in the exported MSVC environment; Bash prepends its own link.exe.
+              $resolvedLinker = (Get-Command link.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+              if (-not [string]::Equals($resolvedLinker, $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Build-shell linker differs from the resolved native x64 MSVC linker: $resolvedLinker"
+              }
+              @(
+                'shell=pwsh'
+                "resolved_linker=$resolvedLinker"
+                "cargo_linker=$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER"
+                "linker_version=$((Get-Item -LiteralPath $resolvedLinker).VersionInfo.FileVersion)"
+              ) | Tee-Object -FilePath "$env:PROOF_LOGS/linker.txt"
+              # Cargo keeps the member checkout's config, default features and normal dev/test profiles.
+              $PSNativeCommandUseErrorActionPreference = $false
+              $nextestExit = 'not_captured'
+              $logExit = 0
+              try {
+                & {
+                  & cargo nextest run --profile ci --locked -p omp-shell --lib --no-tests=fail --retries=0 --status-level=skip --final-status-level=fail -E 'test(shell::tests::run_deadline::)' 2>&1
+                  $script:nextestExit = $LASTEXITCODE
+                } | Tee-Object -FilePath "$env:PROOF_LOGS/nextest.log" -ErrorAction Stop
+              } catch {
+                $logExit = 1
+                Write-Warning "Build/output pipeline failed: $_"
+              }
+              $result = @("nextest_exit=$nextestExit", "log_exit=$logExit")
+              $result
+              $result | Set-Content -LiteralPath "$env:PROOF_LOGS/result.txt" -ErrorAction Stop
+              if ($nextestExit -eq 'not_captured') { throw 'Native exit status was not captured; this is not proof' }
+              if ($nextestExit -ne 0) { exit $nextestExit }
+              exit $logExit
+
+         - name: Require all five portable run-deadline tests to pass without skips
+           timeout-minutes: 2
+           shell: pwsh
+           run: |
+              $expected = @(
+                'shell::tests::run_deadline::a_slow_consumer_past_the_deadline_keeps_the_status_and_every_chunk'
+                'shell::tests::run_deadline::past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall'
+                'shell::tests::run_deadline::a_progressing_no_deadline_drain_has_a_finite_total_shutdown'
+                'shell::tests::run_deadline::an_explicit_abort_bounds_a_progressing_drain'
+                'shell::tests::run_deadline::an_explicit_abort_bounds_the_drain_and_keeps_its_session'
+              )
+              # cfg(unix) in the member source: not compiled on Windows, so never counted as passes here.
+              $unixOnly = @(
+                'shell::tests::run_deadline::streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_every_chunk'
+                'shell::tests::run_deadline::a_command_running_at_the_deadline_times_out'
+                'shell::tests::run_deadline::a_chain_segment_after_the_deadline_does_not_start'
+                'shell::tests::run_deadline::slow_close::the_deadline_stops_shell_run_while_a_dropped_file_closes'
+                'shell::tests::run_deadline::slow_close::the_deadline_stops_execute_shell_while_a_dropped_file_closes'
+                'shell::tests::run_deadline::slow_close::the_deadline_stops_execute_shell_streams_while_a_dropped_file_closes'
+              )
+              $selectedSkipped = 0
+              $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+              $passed = @(foreach ($line in Get-Content -LiteralPath "$env:PROOF_LOGS/nextest.log") {
+                foreach ($name in [regex]::Matches($line, 'shell::tests::run_deadline::(?:\w+::)*\w+')) {
+                  [void] $seen.Add($name.Value)
+                }
+                if ($line -cmatch '^\s*SKIP\s+.*shell::tests::run_deadline::') {
+                  $selectedSkipped++
+                }
+                if ($line -cmatch '^\s*PASS\s+\[[^\]]+\]\s+\(\d+/5\)\s+\S+\s+(\S+)\s*$') {
+                  $Matches[1]
+                }
+              })
+              $passed | Tee-Object -FilePath "$env:PROOF_LOGS/passed-tests.txt"
+              $unixOnly | Set-Content -LiteralPath "$env:PROOF_LOGS/unix-only-tests.txt" -ErrorAction Stop
+              $unexpected = @($passed | Where-Object { $_ -cnotin $expected })
+              $missing = @($expected | Where-Object { $_ -cnotin $passed })
+              $duplicates = $passed.Count - @($passed | Sort-Object -Unique -CaseSensitive).Count
+              $unixSeen = @($unixOnly | Where-Object { $seen.Contains($_) })
+              $otherSeen = @($seen | Where-Object { $_ -cnotin $expected })
+              "expected=$($expected.Count) passed=$($passed.Count) missing=$($missing.Count) duplicates=$duplicates unexpected=$($unexpected.Count) selected_skipped=$selectedSkipped unix_only_seen=$($unixSeen.Count) other_names_seen=$($otherSeen.Count)" |
+                Tee-Object -FilePath "$env:PROOF_LOGS/test-evidence.txt"
+              if ($passed.Count -ne 5 -or $missing.Count -ne 0 -or $duplicates -ne 0 -or $unexpected.Count -ne 0 -or
+                  $selectedSkipped -ne 0 -or $unixSeen.Count -ne 0 -or $otherSeen.Count -ne 0) {
+                throw 'Require exactly one PASS for each of the five portable run-deadline tests, zero selected SKIPs and no cfg(unix) or other run-deadline name; missing, skipped, duplicate or extra tests are not proof'
+              }
+
+         - name: Assert member source HEAD tree and clean status remain unchanged
+           if: always() && steps.source.outcome == 'success'
+           timeout-minutes: 2
+           run: |
+              actual=$(git rev-parse HEAD)
+              tree=$(git rev-parse 'HEAD^{tree}')
+              status=$(git status --porcelain=v1 --untracked-files=all)
+              {
+                echo "source_sha=$actual"
+                echo "source_tree=$tree"
+                echo "source_status_begin"
+                printf '%s' "$status"
+                echo
+                echo "source_status_end"
+                git diff --exit-code HEAD -- || exit "$?"
+              } 2>&1 | tee "$PROOF_LOGS/final-source.txt"
+              test "$actual" = "$DRAIN_SOURCE_SHA"
+              test "$tree" = "$DRAIN_SOURCE_TREE"
+              test -z "$status"
+
+         - name: Retain complete member proof logs
+           if: always()
+           timeout-minutes: 5
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: windows-drain-proof-${{ github.run_id }}-${{ github.run_attempt }}
+              path: ${{ runner.temp }}/windows-drain-proof/
+              if-no-files-found: error
+              retention-days: 14
