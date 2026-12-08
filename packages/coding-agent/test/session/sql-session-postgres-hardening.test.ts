@@ -264,6 +264,8 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			claims: true,
 			lease: { expiryMs: 2000, heartbeatMs: 20 },
 		});
+		// A store loads no row when it opens; every row, as a store that loaded them when it opened did.
+		await storage.refresh();
 		// A store on tables that lack their columns and the lease index adds them.
 		await SqlSessionStorage.create({ client: recordingPostgres(sent, { empty: true }), claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, file);
@@ -334,6 +336,8 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		const file = `/sessions/p/2026-11-17T00-00-00-000Z_${ID}.jsonl`;
 		const sent: Sent[] = [];
 		const storage = await SqlSessionStorage.create({ client: recordingPostgres(sent, { indexed: [file] }) });
+		// Every row loaded first, so each read below is the read alone, not a load of its path too.
+		await storage.refresh();
 		const reads: Array<[string, () => Promise<unknown>]> = [
 			["readText", () => storage.readText(file)],
 			["readTextSlices", () => storage.readTextSlices(file, 64, 64)],
@@ -714,9 +718,9 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 		await db.open({ wrap: client => recording(client as unknown as SqlSessionStorageClient, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// The session, parts, blob, reference, id and lease tables, the reference and lease tables' indexes, and
-			// the id table's two (on session_id, and on path COLLATE "C").
-			first: { locks: 1, creates: 10 },
+			// The session, parts, blob, reference, id and lease tables, the session table's path index, the reference
+			// and lease tables' indexes, and the id table's two (on session_id, and on path COLLATE "C").
+			first: { locks: 1, creates: 11 },
 			again: { locks: 0, creates: 0 },
 		});
 	});

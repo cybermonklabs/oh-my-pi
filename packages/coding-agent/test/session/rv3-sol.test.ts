@@ -81,6 +81,8 @@ it("full writes, split appends and fill apply JSON.parse's refusal to malformed 
 			expect(() => JSON.parse(body)).toThrow();
 			const paths = [0, 1, 2].map(i => `${P}.${n}.${i}`);
 			await storage.writeText(paths[0], body);
+			// Changed: a store loads no path when it opens, and openWriter is synchronous: load its path first.
+			await storage.load({ paths: [paths[1]] });
 			const writer = storage.openWriter(paths[1]);
 			await writer.append(body.slice(0, -1));
 			await writer.append("\n");
@@ -113,6 +115,8 @@ for (const [levels, row] of [
 			const body = `{"type":"session","id":"${A}","extra":${"[".repeat(levels)}0${"]".repeat(levels)}}\n`;
 			expect(JSON.parse(body).id).toBe(A);
 			await storage.writeText(P, body);
+			// Changed: a store loads no path when it opens, and openWriter is synchronous: load its path first.
+			await storage.load({ paths: [Q] });
 			const writer = storage.openWriter(Q);
 			await writer.append(body.slice(0, -1));
 			await writer.append("\n");

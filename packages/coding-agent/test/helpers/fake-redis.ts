@@ -285,6 +285,15 @@ export function createFakeRedis(): FakeRedis {
 			const text = strings.get(fileKey);
 			return text === undefined ? null : [text, fieldOf(titleKey, path)];
 		},
+		"-- OMP_PATH_ROWS": ([metaKey], [prefix, ...paths]) => {
+			const found: Array<string | number> = [];
+			for (const path of paths) {
+				const key = `${prefix}${path}`;
+				if (!strings.has(key)) continue;
+				found.push(path, byteLength(key), fieldOf(metaKey, path) ?? "");
+			}
+			return found;
+		},
 		"-- OMP_READ_SLICES": ([fileKey, titleKey], [path, prefix, suffix]) => {
 			if (!strings.has(fileKey)) return null;
 			const head = Number(prefix) > 0 ? byteRange(fileKey, 0, Number(prefix) - 1) : "";

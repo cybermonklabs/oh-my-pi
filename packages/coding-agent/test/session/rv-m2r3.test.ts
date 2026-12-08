@@ -1,7 +1,6 @@
 /**
- * Reviewer's checks of member 2 round 3 of the session id table (d0fcf571), run against the head and the
- * round-2 control (e3aab60a). One backend set per run: OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL,
- * OMP_TEST_REDIS_URL. Knobs: RV3_ROUNDS (natural races, default 400), RV3_FUZZ (fuzz bodies, default 3000).
+ * Id-table invariants across SQL and Redis, including refused writes, index variants and races.
+ * RV3_ROUNDS controls natural races (default 400); RV3_FUZZ controls generated bodies (default 3000).
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
@@ -12,7 +11,8 @@ import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient, SQL } from "bun";
 import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
@@ -32,14 +32,15 @@ const turn = (text: string): string =>
 	`${JSON.stringify({ type: "message", id: "m0000000", parentId: null, timestamp: "2026-12-05T00:00:01.000Z", message: { role: "user", content: text, timestamp: 1 } })}\n`;
 const TITLE = serializeTitleSlot({ title: "Titled", source: "user", updatedAt: "2026-12-05T00:00:02.000Z" });
 
-const original = getAgentDir();
+let cleanup: AsyncDisposableStack;
 let agentDir: TempDir | undefined;
 beforeEach(() => {
+	cleanup = new AsyncDisposableStack();
 	agentDir = TempDir.createSync("@rv-m2r3-");
-	setAgentDir(agentDir.path());
+	useAgentDir(cleanup, agentDir.path());
 });
-afterEach(() => {
-	setAgentDir(original);
+afterEach(async () => {
+	await cleanup.disposeAsync();
 	agentDir?.removeSync();
 });
 
@@ -529,6 +530,8 @@ it.skipIf(!PG)(
 				return undefined;
 			});
 			if (!st) {
+				expect(["a C index on path with a predicate", "a C index on an expression of path"]).toContain(name);
+				expect(opened).toContain("on an expression or with a predicate");
 				results.push({ name, opened });
 				continue;
 			}
@@ -565,6 +568,23 @@ it.skipIf(!PG)(
 			} finally {
 				await planner.end();
 			}
+			const range = [
+				"the store's own <table>_ids_cpath",
+				"the shared stores' migration statements",
+				"a two-column C index led by path",
+				"a DESC C index on path",
+				"the path column itself in C",
+			].includes(name);
+			expect(statements.some(query => query.includes('COLLATE "C" >='))).toBe(range);
+			const remaining = (await idRows(db)).map(([file]) => file).sort();
+			expect(remaining).toEqual(
+				[
+					`${stem} x/Kept.jsonl`,
+					`${stem}0/Kept.jsonl`,
+					...(range ? [] : [`${stem}/Gone.jsonl`, `${stem}/deep/Gone.jsonl`]),
+				].sort(),
+			);
+			expect(scans).toEqual([]);
 			results.push({
 				name,
 				opened,
@@ -578,13 +598,13 @@ it.skipIf(!PG)(
 	120_000,
 );
 
-// ---- 5. The PostgreSQL append statement's newline count, replayed in transactions of the reviewer's own -------
+// ---- The append statement's newline count in independent transactions ----
 it.skipIf(!PG)(
 	"XMAX postgres: the append's own newline count under a second append, a savepoint, a key-share lock, a prior row lock, a concurrent update and HOT updates",
 	async () => {
 		await using db = await openLeaseDb("postgres", PG as string);
 		const st = await tapped(db, "a");
-		const captured = st.t.capture(q => /^WITH s AS \(/.test(q));
+		const captured = st.t.capture(q => q.startsWith("WITH s AS ("));
 		const P = sessionPath(7);
 		const hot = async () =>
 			Number(
@@ -800,9 +820,13 @@ it.skipIf(!RD)(
 					const limited = new RedisClient(url.toString());
 					try {
 						const s = await RedisSessionStorage.create({ client: limited, prefix });
+						await s.load({ paths: [P2, P3] });
 						const failed = await op(s).then(
 							() => false,
-							() => true,
+							error => {
+								expect(String(error)).toMatch(/NOPERM|permission|ACL|The user executing the script can't/i);
+								return true;
+							},
 						);
 						await s.drain().catch(() => undefined);
 						tally.cases++;
@@ -880,8 +904,7 @@ function random(seed: number): () => number {
 /** The id row rule as the docs give it, read with JSON.parse on the file's UTF-8 bytes, without the store's code. */
 function reference(head: string): { id: string | undefined } | undefined {
 	const window = Buffer.from(head, "utf8").subarray(0, 64 * 1024);
-	// Changed: the rule gives no row to a line nested more than 1,000 levels deep (cjson's cap), a line that deep
-	// counting as unreadable here, as it is no title slot and names no id.
+	// The id-row rule excludes records nested more than 1,000 levels deep, matching the documented cjson cap.
 	const nesting = (value: unknown): number =>
 		typeof value === "object" && value !== null ? 1 + Math.max(0, ...Object.values(value).map(nesting)) : 0;
 	const parse = (bytes: Buffer): unknown => {
@@ -1120,6 +1143,8 @@ for (const way of ["fill", "append"] as const) {
 					await RedisSessionStorage.create({ client: admin, prefix, scanCount: 200 });
 				} else {
 					const s = await RedisSessionStorage.create({ client: admin, prefix });
+					// Writer creation is synchronous, so load its target directory first.
+					await s.load({ dirs: [DIR] });
 					for (const [index, body] of bodies.entries()) {
 						// Cut before the header line's newline, so the second append completes it (the script's own reading).
 						const firstNl = body.indexOf("\n");

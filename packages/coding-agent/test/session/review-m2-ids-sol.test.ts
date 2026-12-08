@@ -3,7 +3,8 @@ import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const A = "01a1f600-0000-7000-8000-00000000000a";
@@ -38,9 +39,15 @@ async function open(name: string, url: string) {
 	const client = new RedisClient(url);
 	const prefix = `review-sol:${crypto.randomUUID()}:`;
 	const storage = await RedisSessionStorage.create({ client, prefix });
+	// Stores open without loading paths; these cases open writers on P synchronously.
+	await storage.refresh({ paths: [P] });
 	return {
 		storage,
-		another: () => RedisSessionStorage.create({ client, prefix }),
+		another: async () => {
+			const other = await RedisSessionStorage.create({ client, prefix });
+			await other.refresh({ paths: [P] });
+			return other;
+		},
 		rows: async () => Object.entries(await client.hgetall(`${prefix}ids`)).sort(),
 		async [Symbol.asyncDispose]() {
 			await storage.drain().catch(() => {});
@@ -50,14 +57,15 @@ async function open(name: string, url: string) {
 		},
 	};
 }
-const original = getAgentDir();
+let cleanup: AsyncDisposableStack;
 let dir: TempDir;
 beforeEach(() => {
+	cleanup = new AsyncDisposableStack();
 	dir = TempDir.createSync("@id-review-");
-	setAgentDir(dir.path());
+	useAgentDir(cleanup, dir.path());
 });
-afterEach(() => {
-	setAgentDir(original);
+afterEach(async () => {
+	await cleanup.disposeAsync();
 	dir.removeSync();
 });
 
@@ -74,26 +82,23 @@ for (const b of backends)
 			console.log("TITLE_APPEND", b.name, JSON.stringify(await h.rows()));
 			expect(await h.rows()).toEqual([[P, A]]);
 		});
-		it.skipIf(!b.url)("rewriting to an accepted 256-character header id keeps its row", async () => {
+		it.skipIf(!b.url)("a stored 256-character header id has no id row", async () => {
 			await using h = await open(b.name, b.url!);
 			await h.storage.writeText(P, header(A));
 			const id = "a".repeat(256);
 			await h.storage.writeText(P, header(id));
 			expect(JSON.parse((await h.storage.readText(P)).split("\n")[0]).id).toBe(id);
 			console.log("LONG_ID", b.name, JSON.stringify(await h.rows()));
-			// Changed: the store caps an id row's id at 255 characters, a rule of its own on every store (MySQL's
-			// session_id is VARCHAR(255) to hold it), so a 256-character id gives no row, and the A row the first write left
-			// goes with the rewrite.
+			// Id rows cap ids at 255 characters; the rewrite removes the preceding shorter id's row.
 			expect(await h.rows()).toEqual([]);
 		});
-		it.skipIf(!b.url)("a canonical id in a long but valid header gets a row", async () => {
+		it.skipIf(!b.url)("a valid header past the id parser's byte limit has no row", async () => {
 			await using h = await open(b.name, b.url!);
 			const body = header(A, { metadata: "x".repeat(65536) });
 			await h.storage.writeText(P, body);
 			expect(JSON.parse((await h.storage.readText(P)).split("\n")[0]).id).toBe(A);
 			console.log("LONG_HEADER", b.name, JSON.stringify(await h.rows()));
-			// Changed: the header line counts only when it ends within the file's first 64 KiB, the store's window on every
-			// path (a cap the review accepted), so a header line longer than that gives no row.
+			// The stored header is intact, but ends outside the id-row parser's 64 KiB window.
 			expect(await h.rows()).toEqual([]);
 		});
 		it.skipIf(!b.url)("a batch landing at zero after a peer truncate uses the new header", async () => {
@@ -135,6 +140,8 @@ describe("redis script failures", () => {
 			const client = new RedisClient(process.env.OMP_TEST_REDIS_URL!);
 			const prefix = `review-sol:${crypto.randomUUID()}:`;
 			const storage = await RedisSessionStorage.create({ client, prefix });
+			// Load the writer's path before deliberately breaking the metadata key.
+			await storage.refresh({ paths: [P] });
 			try {
 				await client.set(prefix + "meta", "wrong type");
 				const writer = storage.openWriter(P);
@@ -160,7 +167,6 @@ describe("redis script failures", () => {
 			const user = `review_sol_${crypto.randomUUID().replaceAll("-", "")}`;
 			let client: RedisClient | undefined;
 			try {
-				// Changed: a generated password in place of a literal one, which the push's leak check refuses.
 				const secret = crypto.randomUUID();
 				await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-sadd"]);
 				const url = new URL(process.env.OMP_TEST_REDIS_URL!);
@@ -193,7 +199,6 @@ describe("redis script failures", () => {
 			let client: RedisClient | undefined;
 			try {
 				await (await RedisSessionStorage.create({ client: admin, prefix })).writeText(P, header(A));
-				// Changed: a generated password in place of a literal one, which the push's leak check refuses.
 				const secret = crypto.randomUUID();
 				await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-hdel"]);
 				const url = new URL(process.env.OMP_TEST_REDIS_URL!);
@@ -206,7 +211,7 @@ describe("redis script failures", () => {
 				const row = await admin.hget(prefix + "ids", P);
 				console.log("REDIS_DENIED_HDEL", JSON.stringify({ body, row }));
 				const major = Number(/redis_version:(\d+)/.exec(String(await admin.send("INFO", ["server"])))?.[1]);
-				// Redis 6 has no redis.acl_check_cmd: item 2 of the round-2 review of the id table allows an extra id row, never a stored file without its row.
+				// Redis 6 lacks acl_check_cmd: a refused script may leave an extra hint, never a stored file without one.
 				if (major < 7) {
 					if (body) expect(row).toBe(A);
 					else expect((await storage.findPathsById(A))?.map(r => r.path)).toEqual([]);

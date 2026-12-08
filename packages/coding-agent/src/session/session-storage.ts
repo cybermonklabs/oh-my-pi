@@ -449,6 +449,20 @@ export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
 }
 
+/**
+ * What a scoped {@link SessionStorage.refresh} or {@link SessionStorage.load}
+ * reads: each directory of `dirs` with everything under it, at any depth,
+ * each path of `paths`, whether or not the store holds it, and each key
+ * prefix of `prefixes` (`<dir>/__advisor`, say): every path that starts with
+ * it, by one read of the same key range a directory reads, so the files of
+ * a directory that share a name prefix load without the rest of it.
+ */
+export interface SessionStorageScope {
+	readonly dirs?: readonly string[];
+	readonly paths?: readonly string[];
+	readonly prefixes?: readonly string[];
+}
+
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
@@ -528,11 +542,53 @@ export interface SessionStorage {
 	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
-	 * backend since this storage loaded it. Listing and lookup entry points
-	 * call it before they read that view. File and memory backends read the
-	 * live state already and omit it.
+	 * backend since this storage loaded it. Without `scope` it reads every
+	 * path the store holds (the callers that need every session: the
+	 * all-projects picker, {@link listAllSync}'s callers, gc); with one, only
+	 * the paths `scope` names, which the view then holds as loaded. Listing and
+	 * lookup entry points call it before they read that view. File and memory
+	 * backends read the live state already and omit it.
 	 */
-	refresh?(): Promise<void>;
+	refresh?(scope?: SessionStorageScope): Promise<void>;
+	/**
+	 * {@link refresh} of only what `scope` names that the synchronous view has
+	 * not loaded yet: a caller that needs a path or directory loaded, and not
+	 * read again, before a synchronous call on it. File and memory backends
+	 * omit it.
+	 */
+	load?(scope: SessionStorageScope): Promise<void>;
+	/**
+	 * Whether the synchronous calls ({@link existsSync}, {@link statSync}, the
+	 * listings, the synchronous writes) answer for `path`: on a key-indexed
+	 * store, whether it loaded `path`, a key prefix of it, a directory above it, or every path. A
+	 * caller about to make such a call where it cannot wait (a synchronous
+	 * write) asks this first and {@link load}s what is missing before it calls.
+	 * File and memory backends omit it: they answer for every path.
+	 */
+	isLoaded?(path: string): boolean;
+	/**
+	 * Take one hold on what a {@link load} or {@link refresh} of `path` by its key gave: a session that opens
+	 * `path` holds it until it closes, and gives it back with {@link releasePath}. Key-indexed backends implement
+	 * it; file and memory backends, which keep no view, omit it.
+	 */
+	holdPath?(path: string): void;
+	/**
+	 * Give back one hold {@link holdPath} took. Once no session holds `path`, no directory load, key prefix load or
+	 * whole load covers it, no writer is open on it, no write of it is queued or in flight, and no claim of this
+	 * storage holds it, the storage keeps nothing of it: the synchronous calls stop answering for it (a later one
+	 * throws `SessionIndexScopeError` until `path` is loaded again). Wider loaded scopes retain their covered
+	 * metadata for complete listings. Key-indexed backends implement it; file and memory backends omit it.
+	 */
+	releasePath?(path: string): void;
+	/**
+	 * The keys directly inside the directory of `prefix` whose names start
+	 * with its last segment: the files a {@link load} of `prefixes: [prefix]`
+	 * read, visiting only the entries of that directory. `prefix` must be
+	 * loaded, by itself, with its directory or one above it, or whole; else
+	 * it throws `SessionIndexScopeError`. Only key-indexed backends implement
+	 * it; a caller without it lists the directory.
+	 */
+	listPrefixSync?(prefix: string): string[];
 	/**
 	 * Every path the store holds, at any depth and under any root (custom
 	 * `--session` paths included). Only key-indexed backends implement it:

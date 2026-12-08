@@ -1454,6 +1454,13 @@ export async function createSessionManager(
 		deferTransferChecks?: boolean;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	// A key-indexed store (`session.storage: sql`) loads no session when it opens: the role's own session directory
+	// (`--session-dir`, or the cwd's), with everything under it, is loaded once here, before any lookup reads it.
+	if (!parsed.noSession) {
+		await defaultSessionStorage().refresh?.({
+			dirs: [parsed.sessionDir ?? SessionManager.getDefaultSessionDir(cwd)],
+		});
+	}
 	if (parsed.sessionId !== undefined) {
 		return await openOrCreateSessionById(
 			parsed.sessionId,

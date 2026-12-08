@@ -1,0 +1,585 @@
+/**
+ * A key-indexed session store (`session.storage: sql`, Redis) answers its synchronous calls (stats, existence,
+ * listings, synchronous writes, writers) only for the paths and directories it loaded, and throws
+ * `SessionIndexScopeError` for the rest. This file holds:
+ *
+ * Each production path runs on a store loaded at the launch directory. Scope-error instrumentation records
+ * even caught errors, so a missing load fails the exercised behavior rather than a source-text check.
+ * PostgreSQL without its C index intentionally loads every row at that first directory load.
+ * SQLite always; PostgreSQL (with and without the C index), MySQL and Redis when their test URLs are set.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
+import { createAcpSessionFactory, createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { recordScopeErrors } from "../helpers/session-scope";
+import { useAgentDir } from "../helpers/settings-test-state";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageAdapter,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
+import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
+import { RedisClient, SQL } from "bun";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
+
+const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
+const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
+const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
+type Backend = "sqlite" | "postgres" | "postgres-no-c" | "mysql" | "redis";
+const BACKENDS: Backend[] = [
+	"sqlite",
+	...(POSTGRES_URL ? (["postgres", "postgres-no-c"] as const) : []),
+	...(MYSQL_URL ? (["mysql"] as const) : []),
+	...(REDIS_URL ? (["redis"] as const) : []),
+];
+
+const ROLE_ID = "01a1f900-0000-7000-8000-0000000000a1";
+const OTHER_ID = "02b2fa00-0000-7000-8000-0000000000b2";
+const DRAFT_ID = "03c3fb00-0000-7000-8000-0000000000c3";
+const CHILD_ID = "04d4fc00-0000-7000-8000-0000000000d4";
+/** Short lease timings: a heartbeat every half second, an expiry in three. */
+const SHORT_LEASE = { expiryMs: 3000, heartbeatMs: 500 };
+
+function sessionText(id: string, cwd: string, marker: string, turns = true): string {
+	const timestamp = "2026-12-05T00:00:00.500Z";
+	const lines: unknown[] = [{ type: "session", version: 3, id, cwd, timestamp }];
+	if (turns) {
+		lines.push(
+			{
+				type: "message",
+				id: `${marker}u`,
+				parentId: null,
+				timestamp,
+				message: { role: "user", content: marker, timestamp: 1 },
+			},
+			{
+				type: "message",
+				id: `${marker}a`,
+				parentId: `${marker}u`,
+				timestamp,
+				message: {
+					role: "assistant",
+					content: [{ type: "text", text: `${marker} reply` }],
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					api: "anthropic-messages",
+					stopReason: "stop",
+					usage: {
+						input: 1,
+						output: 1,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 2,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					timestamp: 2,
+				},
+			},
+		);
+	}
+	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
+}
+
+function assistant(text: string) {
+	return {
+		role: "assistant" as const,
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		content: [{ type: "text" as const, text }],
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		api: "anthropic-messages" as const,
+		stopReason: "stop" as const,
+		timestamp: Date.now(),
+	};
+}
+
+/** Append a turn to `manager` and wait until storage holds it. */
+async function writeTurn(manager: SessionManager, text: string): Promise<void> {
+	manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+	manager.appendMessage(assistant(`${text} reply`));
+	await manager.flush();
+}
+
+/** A move prompt no path here may reach: every recorded directory exists. */
+async function refuseMovePrompt(): Promise<never> {
+	throw new Error("no session here needs a move");
+}
+
+const authStorage = createInMemoryAuthStorage();
+const modelRegistry = new ModelRegistry(authStorage);
+// A session restores its model only when the model has a key; no path here sends a request.
+authStorage.keys.setRuntime("anthropic", "test-key");
+
+interface World {
+	backend: Backend;
+	home: TempDir;
+	roleCwd: string;
+	otherCwd: string;
+	roleDir: string;
+	otherDir: string;
+	/** A session of the role's own directory, with a subagent transcript. */
+	roleFile: string;
+	/** A session of another project's directory, with a subagent transcript. */
+	otherFile: string;
+	/** A session of another project's directory holding only its header, with a draft. */
+	draftFile: string;
+	/** The default store, loaded at the launch directory (or whole on PostgreSQL without the C index). */
+	storage: SessionStorage;
+	/** Another client's store, to read what the paths stored. */
+	checker(): Promise<SessionStorage>;
+	db: LeaseDb | undefined;
+	/** Each `SessionIndexScopeError` a synchronous call of `storage` threw, caught or not. */
+	scopeErrors: string[];
+	settings: Settings;
+	close(): Promise<void>;
+}
+
+async function openWorld(backend: Backend, options: { claims?: boolean } = {}): Promise<World> {
+	await using setup = new AsyncDisposableStack();
+	const home = TempDir.createSync(`@omp-scope-census-${backend}-`);
+	setup.defer(() => home.removeSync());
+	useAgentDir(setup, home.join("agent"));
+	const previousStorage = defaultSessionStorage();
+	setup.defer(() => setDefaultSessionStorage(previousStorage));
+	const roleCwd = home.join("role-project");
+	const otherCwd = home.join("other-project");
+	fs.mkdirSync(roleCwd, { recursive: true });
+	fs.mkdirSync(otherCwd, { recursive: true });
+	let db: LeaseDb | undefined;
+	let redis: RedisClient | undefined;
+	const prefix = `omp-scope-census:${crypto.randomUUID()}:`;
+	let open: (extra?: { claims?: boolean; lease?: typeof SHORT_LEASE }) => Promise<SessionStorage>;
+	if (backend === "redis") {
+		redis = new RedisClient(REDIS_URL ?? "");
+		setup.defer(async () => {
+			try {
+				const keys = (await redis!.send("KEYS", [`${prefix}*`])) as string[];
+				if (keys.length > 0) await redis!.send("DEL", keys);
+			} finally {
+				redis!.close();
+			}
+		});
+		open = async () => await RedisSessionStorage.create({ client: redis!, prefix });
+	} else {
+		const adapter: SqlSessionStorageAdapter = backend.startsWith("postgres")
+			? "postgres"
+			: backend === "mysql"
+				? "mysql"
+				: "sqlite";
+		db = setup.use(
+			await openLeaseDb(
+				adapter,
+				adapter === "postgres" ? (POSTGRES_URL ?? "") : adapter === "mysql" ? (MYSQL_URL ?? "") : "sqlite",
+			),
+		);
+		open = async extra => await db!.open({ claims: extra?.claims ?? false, lease: extra?.lease, load: false });
+	}
+	const writer = await open();
+	if (backend === "postgres-no-c") await db!.sql(`DROP INDEX IF EXISTS ${db!.table}_cpath`);
+	const roleDir = SessionManager.getDefaultSessionDir(roleCwd, undefined, writer);
+	const otherDir = SessionManager.getDefaultSessionDir(otherCwd, undefined, writer);
+	const roleFile = path.join(roleDir, `2026-12-05T00-00-00-001Z_${ROLE_ID}.jsonl`);
+	const otherFile = path.join(otherDir, `2026-12-05T00-00-00-002Z_${OTHER_ID}.jsonl`);
+	const draftFile = path.join(otherDir, `2026-12-05T00-00-00-003Z_${DRAFT_ID}.jsonl`);
+	await writer.writeText(roleFile, sessionText(ROLE_ID, roleCwd, "role"));
+	await writer.writeText(
+		path.join(roleFile.slice(0, -6), "Worker.jsonl"),
+		sessionText(CHILD_ID, roleCwd, "rolechild"),
+	);
+	await writer.writeText(otherFile, sessionText(OTHER_ID, otherCwd, "other"));
+	await writer.writeText(path.join(otherFile.slice(0, -6), "Worker.jsonl"), sessionText(CHILD_ID, otherCwd, "child"));
+	await writer.writeText(draftFile, sessionText(DRAFT_ID, otherCwd, "draft", false));
+	await writer.writeText(path.join(draftFile.slice(0, -6), "draft.txt"), "unfinished prompt");
+	await writer.drain();
+
+	const storage = await open({
+		claims: options.claims,
+		lease: options.claims ? SHORT_LEASE : undefined,
+	});
+	const scopeErrors: string[] = [];
+	recordScopeErrors(storage, scopeErrors);
+	// Without the C index PostgreSQL falls back to a whole load here.
+	await storage.load?.({ dirs: [roleDir] });
+	setDefaultSessionStorage(storage);
+	const settings = Settings.isolated({
+		"marketplace.autoUpdate": "off",
+		"async.enabled": false,
+		"compaction.enabled": false,
+	});
+	const cleanup = setup.move();
+	return {
+		backend,
+		home,
+		roleCwd,
+		otherCwd,
+		roleDir,
+		otherDir,
+		roleFile,
+		otherFile,
+		draftFile,
+		storage,
+		async checker() {
+			const reader = await open();
+			await reader.refresh?.();
+			return reader;
+		},
+		db,
+		scopeErrors,
+		settings,
+		async close() {
+			try {
+				await storage.drain().catch(() => undefined);
+			} finally {
+				await cleanup.disposeAsync();
+			}
+		},
+	};
+}
+
+function agentOptions(world: World, cwd: string) {
+	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected the bundled anthropic model");
+	return {
+		cwd,
+		agentDir: world.home.join("agent"),
+		authStorage,
+		modelRegistry,
+		settings: world.settings,
+		model,
+		disableExtensionDiscovery: true,
+		skills: [],
+		contextFiles: [],
+		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+		promptTemplates: [],
+		slashCommands: [],
+		enableMCP: false,
+		enableLsp: false,
+	};
+}
+
+for (const backend of BACKENDS) {
+	describe(`each path after the launch-directory load (${backend})`, () => {
+		let world: World;
+		const managers: SessionManager[] = [];
+		const sessions: AgentSession[] = [];
+
+		beforeEach(async () => {
+			world = await openWorld(backend);
+		});
+		afterEach(async () => {
+			for (const session of sessions.splice(0)) await session.dispose().catch(() => undefined);
+			for (const manager of managers.splice(0)) await manager.close().catch(() => undefined);
+			await world.close();
+		});
+
+		async function cli(args: string[]): Promise<SessionManager> {
+			const manager = await createSessionManager(parseArgs(args), world.roleCwd, world.settings, refuseMovePrompt);
+			if (!manager) throw new Error(`omp ${args.join(" ")} selected no session`);
+			managers.push(manager);
+			return manager;
+		}
+
+		async function stored(file: string | undefined, text: string): Promise<boolean> {
+			if (!file) return false;
+			const reader = await world.checker();
+			return (await reader.exists(file)) && (await reader.readText(file)).includes(text);
+		}
+
+		it("a new start", async () => {
+			// No session flag selects none: the launch loads its directory, and the SDK creates the session there.
+			const selected = await createSessionManager(parseArgs([]), world.roleCwd, world.settings, refuseMovePrompt);
+			expect(selected).toBeUndefined();
+			const { session } = await createAgentSession(agentOptions(world, world.roleCwd));
+			sessions.push(session);
+			expect(path.dirname(session.sessionManager.getSessionFile() ?? "")).toBe(world.roleDir);
+			await writeTurn(session.sessionManager, "new start");
+			expect(await stored(session.sessionManager.getSessionFile(), "new start reply")).toBe(true);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("a resume in the role's own directory", async () => {
+			const manager = await cli(["--resume", ROLE_ID]);
+			expect(manager.getSessionFile()).toBe(world.roleFile);
+			await writeTurn(manager, "role resume");
+			expect(await stored(world.roleFile, "role resume reply")).toBe(true);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("a resume in another project's directory", async () => {
+			const manager = await cli(["--resume", OTHER_ID]);
+			expect(manager.getSessionFile()).toBe(world.otherFile);
+			await writeTurn(manager, "other resume");
+			expect(await stored(world.otherFile, "other resume reply")).toBe(true);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("--resume <path>", async () => {
+			const manager = await cli(["--resume", world.otherFile]);
+			expect(manager.getSessionFile()).toBe(world.otherFile);
+			await writeTurn(manager, "path resume");
+			expect(await stored(world.otherFile, "path resume reply")).toBe(true);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("ACP session/load", async () => {
+			const launchSettings = await Settings.loadIsolated({ cwd: world.roleCwd, agentDir: world.home.join("agent") });
+			const options = agentOptions(world, world.roleCwd);
+			const factory = createAcpSessionFactory({
+				baseOptions: { ...options, skipPythonPreflight: true, rules: [] },
+				settings: launchSettings,
+				authStorage,
+				modelRegistry,
+				parsedArgs: { invalidFlagValues: [] } as never,
+				rawArgs: [],
+				createSession: createAgentSession,
+			});
+			const connection = {
+				sessionUpdate: async () => {},
+				extNotification: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const opened: AgentSession[] = [];
+			const acp = new AcpAgent(connection, async (cwd, factoryOptions) => {
+				const created = await factory(cwd, factoryOptions);
+				opened.push(created.session);
+				sessions.push(created.session);
+				return created;
+			});
+			try {
+				await acp.loadSession({ sessionId: OTHER_ID, cwd: world.otherCwd, mcpServers: [] });
+				const session = opened.at(-1);
+				if (!session) throw new Error("session/load opened no session");
+				expect(session.sessionManager.getSessionFile()).toBe(world.otherFile);
+				await writeTurn(session.sessionManager, "acp load");
+				expect(await stored(world.otherFile, "acp load reply")).toBe(true);
+				expect(world.scopeErrors).toEqual([]);
+			} finally {
+				launchSettings.cancelPendingSaves();
+				AgentStorage.close();
+			}
+		});
+
+		it("omp --export, with its subagent transcripts", async () => {
+			const out = world.home.join("export.html");
+			expect(await exportFromFile(world.otherFile, out)).toBe(out);
+			expect(fs.statSync(out).size).toBeGreaterThan(0);
+			const sub = await collectSubSessions(world.otherFile, {
+				includeAdvisors: true,
+				includeCompressed: true,
+				storage: world.storage,
+			});
+			expect(Object.keys(sub)).toEqual(["Worker"]);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("a branch of a session opened from another project's directory", async () => {
+			const manager = await SessionManager.open(world.otherFile, undefined, world.storage, {
+				suppressBreadcrumb: true,
+			});
+			managers.push(manager);
+			const branch = manager.createBranchedSession("otheru", { copyArtifacts: false });
+			await writeTurn(manager, "on the branch");
+			expect(path.dirname(branch ?? "")).toBe(world.otherDir);
+			expect(await stored(branch, "on the branch reply")).toBe(true);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("a draft of a session from another project that holds only its header", async () => {
+			const manager = await SessionManager.open(world.draftFile, undefined, world.storage, {
+				suppressBreadcrumb: true,
+			});
+			managers.push(manager);
+			expect(await manager.consumeDraft()).toBe("unfinished prompt");
+			const reader = await world.checker();
+			expect(await reader.exists(path.join(world.draftFile.slice(0, -6), "draft.txt"))).toBe(false);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("a session of another project that holds only its header, opened and closed without a turn", async () => {
+			// No write and no export: the first synchronous calls are isSessionOnDisk and close's own checks of the file
+			// and of its draft in the session's subdirectory.
+			const manager = await SessionManager.open(world.draftFile, undefined, world.storage, {
+				suppressBreadcrumb: true,
+			});
+			const onDisk = manager.isSessionOnDisk();
+			await manager.close();
+			const reader = await world.checker();
+			expect(onDisk).toBe(true);
+			expect(await reader.exists(world.draftFile)).toBe(true);
+			expect(await reader.exists(path.join(world.draftFile.slice(0, -6), "draft.txt"))).toBe(true);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		for (const fileGone of [false, true]) {
+			it(`a draft saved in a new session where the launch loaded nothing, then closed${fileGone ? " after another store deleted the session file" : ""}`, async () => {
+				// saveDraft writes the header and arms close's cleanup, whose checks of the session file and of the
+				// draft in its own subdirectory then run on a directory the store never loaded.
+				const draftDir = world.home.join("agent", "elsewhere", "sessions");
+				const manager = SessionManager.create(world.otherCwd, draftDir, world.storage);
+				managers.push(manager);
+				await manager.saveDraft("draft text");
+				const sessionFile = manager.getSessionFile()!;
+				const draft = path.join(sessionFile.slice(0, -6), "draft.txt");
+				if (fileGone) {
+					const other = await world.checker();
+					await other.unlink(sessionFile);
+					await other.drain();
+				}
+				await manager.close();
+				const reader = await world.checker();
+				expect(await reader.exists(draft)).toBe(true);
+				if (!fileGone) expect(await reader.exists(sessionFile)).toBe(true);
+				expect(world.scopeErrors).toEqual([]);
+			});
+		}
+
+		it("a security scan's session, created in a directory the launch did not load and passed to the SDK", async () => {
+			// As the security coordinator does: SessionManager.create(cwd, <store.projectDirectory>/sessions).
+			const scanDir = world.home.join("agent", "security", "project-key", "sessions");
+			const manager = SessionManager.create(world.roleCwd, scanDir);
+			const { session } = await createAgentSession({
+				...agentOptions(world, world.roleCwd),
+				sessionManager: manager,
+			});
+			sessions.push(session);
+			await writeTurn(session.sessionManager, "scan");
+			expect(await stored(session.sessionManager.getSessionFile(), "scan reply")).toBe(true);
+			expect(world.scopeErrors).toEqual([]);
+		});
+
+		it("the picker's listings", async () => {
+			const listing = await SessionManager.listForPicker(world.roleCwd, world.roleDir, world.storage, "directory");
+			const folder = (await listing.complete).map(session => session.path);
+			const all = (await SessionManager.listAll(world.storage)).map(session => session.path);
+			expect(folder).toContain(world.roleFile);
+			expect(all).toEqual(expect.arrayContaining([world.roleFile, world.otherFile]));
+			expect(world.scopeErrors).toEqual([]);
+		});
+	});
+}
+
+for (const backend of BACKENDS.filter(candidate => candidate !== "sqlite" && candidate !== "redis")) {
+	describe(`a lease takeover on a store loaded only at the launch directory (${backend})`, () => {
+		it("moves a session of another project's directory to a sibling there, and writes it", async () => {
+			const world = await openWorld(backend, { claims: true });
+			try {
+				const manager = await SessionManager.open(world.otherFile, undefined, world.storage, {
+					suppressBreadcrumb: true,
+				});
+				try {
+					const movedOff = Promise.withResolvers<void>();
+					manager.onPersistenceNotice(notice => {
+						if (notice.reason === "open-elsewhere") movedOff.resolve();
+					});
+					await manager.claimOpenedSession();
+					await writeTurn(manager, "before the takeover");
+					// Another holder takes the lease; the manager's next heartbeat finds it and moves the session off.
+					await world.db!.sql(
+						`UPDATE ${world.db!.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`,
+						[OTHER_ID],
+					);
+					await movedOff.promise;
+					const sibling = manager.getSessionFile();
+					expect(manager.getSessionId()).not.toBe(OTHER_ID);
+					expect(path.dirname(sibling ?? "")).toBe(world.otherDir);
+					await writeTurn(manager, "after the takeover");
+					const reader = await world.checker();
+					expect(await reader.readText(sibling!)).toContain("after the takeover reply");
+					expect(world.scopeErrors).toEqual([]);
+				} finally {
+					await manager.close().catch(() => undefined);
+				}
+			} finally {
+				await world.close();
+			}
+		}, 30_000);
+	});
+}
+
+describe("omp gc --blobs on a store that loaded nothing (sqlite)", () => {
+	let cleanup: AsyncDisposableStack;
+	let home: TempDir;
+	const clients: SQL[] = [];
+	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
+		home = TempDir.createSync("@omp-scope-census-gc-");
+		useAgentDir(cleanup, home.join("agent"));
+		for (const key of ["OMP_SESSION_STORAGE", "OMP_SESSION_SQL_DSN_FILE"]) {
+			const value = process.env[key];
+			cleanup.defer(() => {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			});
+		}
+	});
+	afterEach(async () => {
+		await cleanup.disposeAsync();
+		for (const client of clients.splice(0)) await client.end().catch(() => undefined);
+		home.removeSync();
+	});
+
+	it("keeps the blob a session outside the launch directory names", async () => {
+		const db = home.join("sessions.db");
+		const client = new SQL(`sqlite://${db}`);
+		clients.push(client);
+		const writer = await SqlSessionStorage.create({ client });
+		const kept = Buffer.from("kept blob bytes");
+		const dropped = Buffer.from("unreferenced blob bytes");
+		const keptHash = crypto.createHash("sha256").update(kept).digest("hex");
+		const droppedHash = crypto.createHash("sha256").update(dropped).digest("hex");
+		const blobs = getBlobsDir(home.join("agent"));
+		fs.mkdirSync(blobs, { recursive: true });
+		const old = new Date(Date.now() - 3_600_000);
+		for (const [hash, bytes] of [
+			[keptHash, kept],
+			[droppedHash, dropped],
+		] as const) {
+			fs.writeFileSync(path.join(blobs, hash), bytes);
+			fs.utimesSync(path.join(blobs, hash), old, old);
+		}
+		const otherCwd = home.join("other-project");
+		fs.mkdirSync(otherCwd, { recursive: true });
+		const otherDir = SessionManager.getDefaultSessionDir(otherCwd, undefined, writer);
+		await writer.writeText(
+			path.join(otherDir, `2026-12-05T00-00-00-002Z_${OTHER_ID}.jsonl`),
+			sessionText(OTHER_ID, otherCwd, `see blob:sha256:${keptHash}`),
+		);
+		await writer.drain();
+		const dsnFile = home.join("dsn");
+		fs.writeFileSync(dsnFile, `sqlite://${db}\n`);
+		process.env.OMP_SESSION_STORAGE = "sql";
+		process.env.OMP_SESSION_SQL_DSN_FILE = dsnFile;
+		const gc = await runGcCommand({ flags: { blobs: true, json: true, agentDir: home.join("agent") } });
+		expect({ wouldDelete: gc.blobs?.wouldDelete, errors: gc.blobs?.errors }).toEqual({ wouldDelete: 1, errors: [] });
+		expect(fs.existsSync(path.join(blobs, keptHash))).toBe(true);
+	});
+});

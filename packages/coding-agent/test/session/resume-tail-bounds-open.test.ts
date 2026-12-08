@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
@@ -124,3 +124,73 @@ for (const reason of [
 		}, 180_000);
 	});
 }
+
+// If this regresses, a guest read from its newest compaction's cut on beside a host that holds the session's writer
+// slot moves to a sibling under a new id before it reads the entries before the cut: the whole body the sibling needs
+// then meets the history fence, flush and close reject, and the guest's entries are in no file.
+describe("real bounded open beside a host that holds the session", () => {
+	it("reads the complete history, then moves to a sibling holding every entry, and writes neither file it left", async () => {
+		using dir = TempDir.createSync("@omp-resume-bound-held-");
+		registerFoldedCards();
+		const undo = deterministic();
+		const fixture = await generateEveryKindSession(dir.path());
+		undo();
+		const guestBytes = await Bun.file(fixture.file).bytes();
+		const reference = await SessionManager.open(fixture.file, dir.path(), new FullReadStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const idsAtOpen = reference.getEntries().map(entry => entry.id);
+		await reference.close();
+		const manager = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		expect(manager.isHistoryLoaded()).toBe(false);
+		const guestId = manager.getSessionId();
+		const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+		manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
+		// A host using complete history, on a copy under the same id, holds the session's writer slot from its write on.
+		const hostFile = dir.join("host.jsonl");
+		await Bun.write(hostFile, guestBytes);
+		const host = await SessionManager.open(hostFile, dir.path(), new FullReadStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const reset = deterministic(REOPEN_IDS);
+		let closed = false;
+		try {
+			const id = host.appendCompaction("a later summary the host holds", undefined, fixture.olderRequest, 1000);
+			const hostBytes = await Bun.file(hostFile).bytes();
+			manager.ingestReplicatedEntry(withoutResumeRecord(host.getEntry(id) as CompactionEntry) as CompactionEntry);
+			const request = manager.appendMessage(user("a request while the host holds the session"));
+			await manager.flush();
+			const sibling = manager.getSessionFile()!;
+			// The move came after the entries before the cut were read, and nothing else moved.
+			expect(moves).toEqual([
+				{ notice: { reason: "open-elsewhere", from: fixture.file, to: sibling }, loaded: true },
+			]);
+			expect(manager.getSessionId()).not.toBe(guestId);
+			expect(manager.getHeader()?.parentSession).toBe(guestId);
+			const whole = await SessionManager.open(sibling, dir.path(), new FullReadStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				// The sibling read whole is the guest's session: every entry the guest had at open, then its two.
+				expect(whole.getEntries().map(entry => entry.id)).toEqual([...idsAtOpen, id, request]);
+				expect(JSON.stringify(whole.getEntries())).toBe(JSON.stringify(manager.getEntries()));
+				expect(whole.getSessionId()).toBe(manager.getSessionId());
+				expect(whole.getHeader()?.parentSession).toBe(guestId);
+				expect(whole.getLeafId()).toBe(request);
+				expect(JSON.stringify(whole.buildSessionContext())).toBe(JSON.stringify(manager.buildSessionContext()));
+			} finally {
+				await whole.close();
+			}
+			closed = true;
+			await manager.close();
+			expect(await Bun.file(fixture.file).bytes()).toEqual(guestBytes);
+			expect(await Bun.file(hostFile).bytes()).toEqual(hostBytes);
+		} finally {
+			if (!closed) await manager.close();
+			await host.close();
+			reset();
+		}
+	}, 180_000);
+});

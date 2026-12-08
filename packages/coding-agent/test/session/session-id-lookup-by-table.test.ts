@@ -20,6 +20,7 @@ import {
 	listSessions,
 	resolveResumableSession,
 } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -95,16 +96,26 @@ afterEach(async () => {
 	tempDir = undefined;
 });
 
-/** A store, a store to open beside it on the same tables or keys, and their disposal. */
-async function openStore(
-	store: (typeof STORES)[number] | { kind: "file" },
-): Promise<{ storage: SessionStorage; another(): Promise<SessionStorage>; dispose(): Promise<void> }> {
+/**
+ * A store, another store on the same files, tables or keys, a way to restore a stored file's mtime after a rewrite,
+ * and their disposal. `setMtime` keeps both size and mtime unchanged for the stale-cache cases.
+ */
+async function openStore(store: (typeof STORES)[number] | { kind: "file" }): Promise<{
+	storage: SessionStorage;
+	another(): Promise<SessionStorage>;
+	setMtime(file: string, mtimeMs: number): Promise<void>;
+	dispose(): Promise<void>;
+}> {
 	await using acquired = new AsyncDisposableStack();
 	let storage: SessionStorage;
 	let another: () => Promise<SessionStorage>;
+	let setMtime: (file: string, mtimeMs: number) => Promise<void>;
 	if (store.kind === "file") {
 		storage = new FileSessionStorage();
 		another = async () => new FileSessionStorage();
+		setMtime = async (file, mtimeMs) => {
+			await fs.promises.utimes(file, new Date(mtimeMs), new Date(mtimeMs));
+		};
 	} else if (store.kind === "redis") {
 		const client = new RedisClient(store.url ?? "");
 		const prefix = `omp-test:id-by-table:${crypto.randomUUID()}:`;
@@ -118,6 +129,9 @@ async function openStore(
 		});
 		storage = await RedisSessionStorage.create({ client, prefix });
 		another = () => RedisSessionStorage.create({ client, prefix });
+		setMtime = async (file, mtimeMs) => {
+			await client.send("HSET", [`${prefix}meta`, file, String(mtimeMs)]);
+		};
 	} else {
 		const db: LeaseDb = acquired.use(await openLeaseDb(store.kind, store.url ?? ""));
 		// The first store creates the C index; the test stores observe its presence at open.
@@ -125,9 +139,12 @@ async function openStore(
 		if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
 		storage = await db.open({ claims: false });
 		another = () => db.open({ claims: false });
+		setMtime = async (file, mtimeMs) => {
+			await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
+		};
 	}
 	const resources = acquired.move();
-	return { storage, another, dispose: () => resources.disposeAsync() };
+	return { storage, another, setMtime, dispose: () => resources.disposeAsync() };
 }
 
 describe("a whole session id found by the id table", () => {
@@ -165,13 +182,90 @@ describe("a whole session id found by the id table", () => {
 	}
 });
 
+describe("opening a relative key after another store changed its presence", () => {
+	for (const store of STORES) {
+		it.skipIf(!store.url)(
+			`opens a newly created raw relative key instead of its cached absolute alias, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				await using scope = new AsyncDisposableStack();
+				const { storage: reader, another, dispose } = await openStore(store);
+				scope.defer(dispose);
+				const writer = await another();
+				const cwd = tempDir.join("role");
+				fs.mkdirSync(cwd, { recursive: true });
+				const dir = tempDir.join("sessions");
+				const absolute = path.join(dir, "current.jsonl");
+				const raw = path.relative(process.cwd(), absolute);
+				const aliasText = transcript(Y, cwd);
+				await writer.writeText(absolute, aliasText);
+				await writer.drain();
+				await reader.refresh?.({ paths: [raw, absolute] });
+				expect(await reader.exists(raw)).toBe(false);
+				expect(await reader.exists(absolute)).toBe(true);
+
+				await writer.writeText(raw, transcript(X, cwd));
+				await writer.drain();
+				// The cached absence must not send this open to the other session's absolute key.
+				expect(await reader.exists(raw)).toBe(false);
+				const manager = scope.adopt(
+					await SessionManager.open(raw, dir, reader, { suppressBreadcrumb: true }),
+					manager => manager.close(),
+				);
+				expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual({ id: X, file: raw });
+				expect(await writer.readText(absolute)).toBe(aliasText);
+			},
+			60_000,
+		);
+
+		it.skipIf(!store.url)(
+			`falls back to the absolute key after the cached raw relative key is deleted, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				await using scope = new AsyncDisposableStack();
+				const { storage: reader, another, dispose } = await openStore(store);
+				scope.defer(dispose);
+				const writer = await another();
+				const cwd = tempDir.join("role");
+				fs.mkdirSync(cwd, { recursive: true });
+				const dir = tempDir.join("sessions");
+				const absolute = path.join(dir, "current.jsonl");
+				const raw = path.relative(process.cwd(), absolute);
+				const aliasText = transcript(Y, cwd);
+				await writer.writeText(absolute, aliasText);
+				await writer.writeText(raw, transcript(X, cwd));
+				await writer.drain();
+				await reader.refresh?.({ paths: [raw, absolute] });
+				expect(await reader.exists(raw)).toBe(true);
+				expect(await reader.exists(absolute)).toBe(true);
+
+				await writer.unlink(raw);
+				await writer.drain();
+				// The cached presence must not recreate the deleted key instead of opening the survivor.
+				expect(await reader.exists(raw)).toBe(true);
+				const manager = scope.adopt(
+					await SessionManager.open(raw, dir, reader, { suppressBreadcrumb: true }),
+					manager => manager.close(),
+				);
+				expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual({
+					id: Y,
+					file: absolute,
+				});
+				expect(await reader.exists(raw)).toBe(false);
+				expect(await writer.readText(absolute)).toBe(aliasText);
+			},
+			60_000,
+		);
+	}
+});
+
 describe("a lookup after another store rewrote a file with the same size and mtime", () => {
 	for (const store of STORES) {
 		it.skipIf(!store.url)(
 			`opens the session the file holds now, by its whole id and by an id prefix, on ${store.name}`,
 			async () => {
 				if (!tempDir) throw new Error("no temporary directory");
-				const { storage: byId, another, dispose } = await openStore(store);
+				const { storage: byId, another, setMtime, dispose } = await openStore(store);
 				const realNow = Date.now;
 				try {
 					// Each kind of lookup reads through a store of its own, whose listing cache only that kind
@@ -204,6 +298,7 @@ describe("a lookup after another store rewrote a file with the same size and mti
 					expect(await lookup(byPrefix, X.slice(0, 8))).toBe(`current.jsonl ${X}`);
 					const before = byId.statSync(file);
 					await writeAt(rewriter, Y);
+					await setMtime(file, time);
 					await byId.refresh?.();
 					const after = byId.statSync(file);
 					// The case holds only while a stat cannot tell the two bodies apart.
@@ -239,7 +334,7 @@ describe("a continuation search after another store rewrote a later file with th
 			`follows the continuation the stored bytes record, on ${store.name}`,
 			async () => {
 				if (!tempDir) throw new Error("no temporary directory");
-				const { storage: reader, another, dispose } = await openStore(store);
+				const { storage: reader, another, setMtime, dispose } = await openStore(store);
 				const realNow = Date.now;
 				try {
 					// Each write of a later file comes from a store of its own, opened before any write: a store
@@ -312,6 +407,7 @@ describe("a continuation search after another store rewrote a later file with th
 						const before = await followed();
 						const first = await stat();
 						await writeLater(to);
+						await setMtime(later, at);
 						// The case holds only while a stat cannot tell the two bodies apart.
 						expect(await stat()).toEqual(first);
 						results.push({ name, before, after: await followed() });

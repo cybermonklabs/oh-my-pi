@@ -9,13 +9,15 @@
  *
  * Runs on SQLite always, and on PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as sessionMigrations from "@oh-my-pi/pi-coding-agent/session/session-migrations";
 import { RACED_READ_RETRIES, SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -29,6 +31,9 @@ import { byteSize } from "../helpers/longest-value";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 import {
 	damageOlderLines,
+	deterministic,
+	FIXED_NOW,
+	generateEveryKindSession,
 	generateSession,
 	type GeneratedSession,
 	KiB,
@@ -37,6 +42,8 @@ import {
 	type OpenedSession,
 	pathSince,
 	recordsWithOffsets,
+	REOPEN_IDS,
+	registerFoldedCards,
 	rewriteCompaction,
 	shapeOf,
 } from "./resume-tail-fixture";
@@ -50,7 +57,7 @@ const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string |
 const TIMEOUT = 600_000;
 /** Bytes of each part a long session's appends store. */
 const PART_BYTES = 64 * KiB;
-const FIRST_WINDOW = SESSION_TAIL_FIRST_WINDOW_BYTES;
+const FIRST_WINDOW = sessionLoader.SESSION_TAIL_FIRST_WINDOW_BYTES;
 
 /** Rows, values' bytes and statements a store's client returned while `counting` is on. */
 class Counter {
@@ -274,7 +281,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 					expect(olderSummaryAt).toBeGreaterThanOrEqual(0);
 					expect(Buffer.byteLength(text.slice(0, olderSummaryAt))).toBeLessThan(proofFrom);
 					const summary = JSON.stringify(compaction.entry.summary);
-					expect(window).toBe(SESSION_TAIL_FIRST_WINDOW_BYTES);
+					expect(window).toBe(FIRST_WINDOW);
 					expect(compaction.offset).toBeGreaterThanOrEqual(proofFrom);
 					const at = text.indexOf(compaction.line);
 					expect(Buffer.byteLength(text.slice(0, at))).toBe(compaction.offset);
@@ -521,5 +528,377 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 			},
 			TIMEOUT,
 		);
+	}
+});
+
+let markSeq = 0;
+
+/**
+ * A fresh table on `adapter`'s database, as the review's paired cases store a session there: `seed` writes `text` at
+ * `file`, its first two lines whole and the rest in appends of just over 64 KiB; `open` gives a store of the table, and
+ * `close` drops its tables.
+ */
+async function reviewStore(adapter: SqlSessionStorageAdapter, url: string, root: string) {
+	const table = `omp_m6_marks_${process.pid}_${markSeq++}`;
+	const client = new SQL(adapter === "sqlite" ? `sqlite:${root}/db-${table}.sqlite` : url);
+	const wrapped = new Counter().wrap(client);
+	const open = () => SqlSessionStorage.create({ client: wrapped, table });
+	const holder = await open();
+	const file = `${root}/stored/${table}.jsonl`;
+	const seed = async (text: string): Promise<void> => {
+		const lines = text.split("\n");
+		await holder.writeTextAtomic(file, `${lines.splice(0, 2).join("\n")}\n`);
+		const writer = holder.openWriter(file);
+		let batch = "";
+		for (const line of lines) {
+			if (!line) continue;
+			batch += `${line}\n`;
+			if (Buffer.byteLength(batch) > PART_BYTES) {
+				await writer.append(batch);
+				batch = "";
+			}
+		}
+		if (batch) await writer.append(batch);
+		await writer.close();
+		await holder.drain();
+	};
+	const close = async (): Promise<void> => {
+		await holder.drain();
+		await dropSessionStoreTables(client, table);
+		await client.end();
+	};
+	return { file, open, seed, close };
+}
+
+function digest(value: unknown): string {
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function snapshotOf(manager: SessionManager): unknown {
+	return JSON.parse(
+		JSON.stringify({ header: manager.getHeader(), leaf: manager.getLeafId(), entries: manager.getEntries() }),
+	);
+}
+
+/** The review's paired model driver, shared by whole-text and streamed opens. */
+async function modelAnswers(opened: OpenedSession): Promise<unknown> {
+	const errors: unknown[] = [];
+	await initializeExtensions(opened.session, {
+		reportSendError: (_action, error) => errors.push(error),
+		reportRuntimeError: error => errors.push(error),
+	});
+	expect(errors).toEqual([]);
+	const initial = JSON.parse(
+		JSON.stringify({
+			context: opened.manager.buildSessionContext({ model: opened.session.model }),
+			messages: opened.session.messages,
+			usage: opened.manager.readReducer(usageReducer),
+			totals: opened.manager.getUsageStatistics(),
+		}),
+	);
+	await opened.session.prompt("paired first request");
+	await opened.session.prompt("paired later request");
+	expect(opened.requests).toHaveLength(2);
+	// New replies measure wall-clock latency; those timings differ even between two full opens.
+	const later = opened.session.messages.map((message, index) =>
+		index >= initial.messages.length && message.role === "assistant" ? { ...message, duration: 0, ttft: 0 } : message,
+	);
+	return JSON.parse(JSON.stringify({ initial, requests: opened.requests, later }));
+}
+
+/**
+ * The review's paired cases of a session under 8 MiB with a record whose line starts with a byte-order mark: at the
+ * newest compaction's first kept entry, and at an older label before the cut. A full open parses such a session as
+ * whole text, which skips that record as malformed; a resume from the compaction, and its read of the older entries,
+ * give that open's context, usage, requests and entries. If this regresses, the resume keeps the marked record: its
+ * context holds the 25 messages the compaction keeps where the full open's holds none of them, and its older entries
+ * one more than the full open's.
+ */
+describe("c-resume-reads: a record whose line starts with a byte-order mark", () => {
+	let root: TempDir;
+	let pristine: string;
+	let sourceFile: string;
+	let keptId: string;
+
+	beforeAll(async () => {
+		root = TempDir.createSync("@omp-m6-marks-");
+		registerFoldedCards();
+		const undo = deterministic();
+		try {
+			const generated = await generateEveryKindSession(root.join("generated"));
+			sourceFile = generated.file;
+			pristine = await Bun.file(generated.file).text();
+			const records = await recordsWithOffsets(generated.file);
+			const newest = records.find(record => record.entry.id === generated.newest)!.entry;
+			if (newest.type !== "compaction") throw new Error("missing compaction");
+			keptId = newest.firstKeptEntryId;
+		} finally {
+			undo();
+		}
+	}, TIMEOUT);
+
+	afterAll(() => {
+		root?.removeSync();
+	});
+
+	/** The review's `bom-at-cut` shape: its newest compaction keeps 25 messages, the line of the first one marked. */
+	async function markedAtCut(): Promise<string> {
+		const setup = deterministic();
+		try {
+			const generated = await generateEveryKindSession(root.join("shape-bom-at-cut"), { newest: "keeps" });
+			const text = await Bun.file(generated.file).text();
+			const records = await recordsWithOffsets(generated.file);
+			const compaction = records.find(record => record.entry.id === generated.newest)!.entry;
+			if (compaction.type !== "compaction") throw new Error("missing compaction");
+			const target = records.find(record => record.entry.id === compaction.firstKeptEntryId)!;
+			return text.replace(target.line, `\uFEFF${target.line}`);
+		} finally {
+			setup();
+		}
+	}
+
+	for (const { adapter, url } of BACKENDS) {
+		it.skipIf(!url)(
+			`same model context, usage window, first request and later results: bom-at-cut (${adapter})`,
+			async () => {
+				const d = await reviewStore(adapter, url ?? "", root.path());
+				const text = await markedAtCut();
+				const answers: unknown[] = [];
+				const paths: string[] = [];
+				try {
+					for (const full of [false, true]) {
+						await d.seed(text);
+						const storage = await d.open();
+						if (full) Object.defineProperty(storage, "readChunks", { value: undefined });
+						const undo = deterministic(REOPEN_IDS);
+						const opened = await openAgentSession(d.file, root.path(), storage);
+						try {
+							paths.push(opened.path);
+							answers.push(await modelAnswers(opened));
+						} finally {
+							await opened.close();
+							undo();
+						}
+					}
+					console.log(`PAIR ${adapter} bom-at-cut ${digest(answers[0])} ${digest(answers[1])}`);
+					expect(digest(answers[0])).toBe(digest(answers[1]));
+					// The review's path assertion (review-sol-reader.test.ts:110) expected the bounded open to stay partial;
+					// by the recorded decision (dispatch://INFRA-7923/comment/a0c33402-9a75-4170-8af1-ceba4a3807b9) it reads
+					// whole: the full open skips the cut's marked first entry, which the compaction's record names as its cut.
+					expect(paths).toEqual(["full", "full"]);
+				} finally {
+					await d.close();
+				}
+			},
+			TIMEOUT,
+		);
+
+		for (const mode of ["bom-at-cut", "bom-before-cut"] as const) {
+			it.skipIf(!url)(
+				`same older entries and identity: ${mode} (${adapter})`,
+				async () => {
+					const d = await reviewStore(adapter, url ?? "", root.path());
+					const records = await recordsWithOffsets(sourceFile);
+					const cut = records.find(record => record.entry.id === keptId)!;
+					const old = records.find(record => record.entry.type === "label" && record.entry.label === "label 2")!;
+					const target = mode === "bom-at-cut" ? cut : old;
+					const text = pristine.replace(target.line, `\uFEFF${target.line}`);
+					const answers: unknown[] = [];
+					const partials: boolean[] = [];
+					try {
+						for (const full of [false, true]) {
+							await d.seed(text);
+							const storage = await d.open();
+							if (full) Object.defineProperty(storage, "readChunks", { value: undefined });
+							const undo = deterministic(REOPEN_IDS);
+							const manager = await SessionManager.open(d.file, root.path(), storage, {
+								suppressBreadcrumb: true,
+							});
+							try {
+								const partial = !manager.isHistoryLoaded();
+								partials.push(partial);
+								await manager.loadHistory();
+								answers.push(snapshotOf(manager));
+								console.log(
+									`HISTORY ${adapter} ${mode} ${full ? "full" : "bounded"} partial=${partial} entries=${manager.getEntries().length} hash=${digest(answers.at(-1))}`,
+								);
+							} finally {
+								await manager.close();
+								undo();
+							}
+						}
+						expect(digest(answers[0])).toBe(digest(answers[1]));
+						// A mark before the cut leaves the bounded read bounded; one at the cut is in its window, read whole.
+						expect(partials).toEqual([mode === "bom-before-cut", false]);
+					} finally {
+						await d.close();
+					}
+				},
+				TIMEOUT,
+			);
+		}
+	}
+});
+
+/** The offsets the parts {@link store} writes of `bytes` start at, past the first two lines the session row holds. */
+function partStarts(bytes: Uint8Array): Set<number> {
+	const starts = new Set<number>();
+	let head = 0;
+	for (let lines = 0; lines < 2; lines++) head = bytes.indexOf(0x0a, head) + 1;
+	for (let at = head; at < bytes.length;) {
+		starts.add(at);
+		const newline = bytes.indexOf(0x0a, Math.min(at + PART_BYTES, bytes.length) - 1);
+		at = newline === -1 ? bytes.length : newline + 1;
+	}
+	return starts;
+}
+
+/** Where a case marks a line of the session: after the cut or before it, inside a stored part or at its first line. */
+type MarkPlacement =
+	| "in the tail, inside a part"
+	| "before the cut, at a part's first line"
+	| "before the cut, inside a part";
+
+/**
+ * A session of 10 MiB, which a full open streams, with a record whose line starts with a byte-order mark. Bun's JSONL
+ * parse of bytes drops a mark only at the start of the bytes it is given, so the stream parse reads such a record where
+ * its line starts one of the parse's inputs (the line a chunk of the read ends in) and skips it inside one. A resume
+ * gives the full open's context, usage, requests and entries: a window that holds a marked line is read whole, and a
+ * prefix before the cut that holds one is read from the chunks the full open reads. The reference is the full open of
+ * the same bytes from the same storage: while it opens, the resume's check that it may read the session's tail
+ * (`sessionLoader.canReadSessionTail`) answers no, so the open takes the full load, which streams the session. If this
+ * regresses, a resume keeps a marked record the full open skips, or skips one it reads, and its answers differ.
+ */
+describe("c-resume-reads: a record whose line starts with a byte-order mark, in a session a full load streams", () => {
+	let root: TempDir;
+	let session: GeneratedSession;
+	let text: string;
+	let lines: Record<MarkPlacement, string>;
+	let sourceIds: Set<string>;
+
+	beforeAll(async () => {
+		root = TempDir.createSync("@omp-m6-marks-streamed-");
+		registerFoldedCards();
+		const undo = deterministic();
+		try {
+			session = await generateSession(root.join("generated"), 10 * MiB, { every: 8 * MiB, lastBefore: 300 * KiB });
+		} finally {
+			undo();
+		}
+		const bytes = await Bun.file(session.file).bytes();
+		text = new TextDecoder().decode(bytes);
+		const records = await recordsWithOffsets(session.file);
+		const starts = partStarts(bytes);
+		sourceIds = new Set(records.map(record => record.entry.id));
+		const cut = records.find(record => record.entry.id === session.cut)!.offset;
+		const messages = records.filter(record => record.entry.type === "message");
+		const first = messages.find(record => record.offset >= 4 * MiB && starts.has(record.offset))!;
+		const tail = messages.findLast(record => record.offset > cut && !starts.has(record.offset))!;
+		const inside = messages.find(record => record.offset > first.offset && !starts.has(record.offset))!;
+		lines = {
+			"in the tail, inside a part": tail.line,
+			"before the cut, at a part's first line": first.line,
+			"before the cut, inside a part": inside.line,
+		};
+	}, TIMEOUT);
+
+	afterAll(() => {
+		root?.removeSync();
+	});
+
+	/**
+	 * What a resume opened by `open` gives, as the review's paired cases read it: the path it took, its context, messages,
+	 * usage and totals, the first and later requests and the replies, and every entry once the older ones are read.
+	 */
+	async function resumeAnswers(open: () => Promise<OpenedSession>) {
+		const realGenerateId = sessionMigrations.generateId;
+		let next = REOPEN_IDS;
+		setSystemTime(new Date(FIXED_NOW));
+		// Only entry ids share this counter; cold-store filenames keep their real entropy.
+		const entryIds = vi.spyOn(sessionMigrations, "generateId").mockImplementation(taken => {
+			const uuid = vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
+				next++;
+				return `00000000-0000-4000-8000-${next.toString(16).padStart(12, "0")}` as `${string}-${string}-${string}-${string}-${string}`;
+			});
+			try {
+				return realGenerateId(taken);
+			} finally {
+				uuid.mockRestore();
+			}
+		});
+		let opened: OpenedSession | undefined;
+		try {
+			opened = await open();
+			const answers = await modelAnswers(opened);
+			await opened.manager.loadHistory();
+			const history: unknown = JSON.parse(
+				JSON.stringify({
+					header: opened.manager.getHeader(),
+					leaf: opened.manager.getLeafId(),
+					entries: opened.manager
+						.getEntries()
+						.map(entry =>
+							!sourceIds.has(entry.id) && entry.type === "message" && entry.message.role === "assistant"
+								? { ...entry, message: { ...entry.message, duration: 0, ttft: 0 } }
+								: entry,
+						),
+				}),
+			);
+			return { path: opened.path, answers, history, malformedRecords: opened.manager.loadedMalformedRecords };
+		} finally {
+			try {
+				await opened?.close();
+			} finally {
+				entryIds.mockRestore();
+				setSystemTime();
+			}
+		}
+	}
+
+	const placements: readonly MarkPlacement[] = [
+		"in the tail, inside a part",
+		"before the cut, at a part's first line",
+		"before the cut, inside a part",
+	];
+	for (const { adapter, url } of BACKENDS) {
+		for (const [index, placement] of placements.entries()) {
+			it.skipIf(!url)(
+				`gives the full open's context, usage, requests and entries: ${placement} (${adapter})`,
+				async () => {
+					const db = new Db(adapter, url ?? "");
+					try {
+						const line = lines[placement];
+						const file = root.join(`marked-${index}-${adapter}.jsonl`);
+						await Bun.write(file, text.replace(line, `\uFEFF${line}`));
+						const target = `/sessions/m6/marked-${index}-${adapter}.jsonl`;
+						await store(await db.open(), file, target);
+						const resumed = await resumeAnswers(async () =>
+							openAgentSession(target, root.path(), await db.open()),
+						);
+						// The first driver appends replies; restore the identical bytes and part boundaries for the reference.
+						await store(await db.open(), file, target);
+						const reference = await resumeAnswers(async () => {
+							const storage = await db.open();
+							const tail = vi.spyOn(sessionLoader, "canReadSessionTail").mockReturnValue(false);
+							try {
+								return await openAgentSession(target, root.path(), storage);
+							} finally {
+								tail.mockRestore();
+							}
+						});
+						expect(reference.path).toBe("full");
+						// Context, usage, requests and history must agree with the actual full-stream parser.
+						expect(digest(resumed.answers)).toBe(digest(reference.answers));
+						expect(digest(resumed.history)).toBe(digest(reference.history));
+						expect(resumed.malformedRecords).toBe(reference.malformedRecords);
+						// A marked line in the window reads the session whole; one before the cut leaves the open bounded.
+						expect(resumed.path).toBe(placement === "in the tail, inside a part" ? "full" : "partial");
+					} finally {
+						await db.close();
+					}
+				},
+				TIMEOUT,
+			);
+		}
 	}
 });

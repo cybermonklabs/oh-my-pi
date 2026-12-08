@@ -4,8 +4,11 @@
  * rewrite, a tree, a branch copy and a replication snapshot without them fail with the fence's error and change
  * nothing; after a full rewrite that patched an entry before the cut, the next resume reads the session whole; a
  * collab host sends its guests no record copy of an entry it does not replicate; appends, a compaction and a close
- * after the partial resume write the entries, ids and order the same steps write after a full one; and a new entry
- * id never equals an older entry's. Ids and the clock are fixed, and each open starts from the same bytes.
+ * after the partial resume write the entries, ids and order the same steps write after a full one; a write that
+ * recovers another writer's append reads the older entries first and keeps every entry, and one that meets a file
+ * another writer holds or replaced, when the older entries no longer read, keeps its id, file and entry and writes
+ * nothing; and a new entry id never equals an older entry's. Ids and the clock are fixed, and each open starts from
+ * the same bytes.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -20,7 +23,7 @@ import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import {
 	FileSessionStorage,
@@ -338,6 +341,126 @@ describe("c-resume-guard: features after a partial resume", () => {
 		},
 		120_000,
 	);
+
+	// If this regresses, a write of a session read from its newest compaction's cut on that another writer holds moves
+	// the session to a sibling under a new id before the entries before the cut are read, and that read then fails: the
+	// manager names a session no file holds, and its entry is in no file.
+	it("keeps its id, file and entry when a holder rewrote the entries before the cut it would move off with", async () => {
+		using dir = TempDir.createSync("@omp-resume-held-rewritten-");
+		const f = await fixture(dir.path());
+		const manager = await openManager(f, new FileSessionStorage(), "partial");
+		const identity = manager.getSessionId();
+		const notices: SessionPersistenceNotice[] = [];
+		manager.onPersistenceNotice(notice => notices.push(notice));
+		// A holder with complete history rewrites an entry before the cut, and keeps the session's writer slot.
+		const holder = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
+		try {
+			const note = holder.getEntries().find(entry => entry.type === "custom_message" && entry.content === "note 1");
+			if (!note) throw new Error("Expected the older note");
+			await holder.patchEntries([{ entryId: note.id, entry: { content: "note changed by the holder" } }]);
+			await holder.rewriteEntries();
+			const stored = await Bun.file(f.file).bytes();
+			const names = (await fs.readdir(f.dir)).sort();
+			const appended = manager.appendMessage(user("a request while the holder holds the session"));
+			const rewritten = `The entries before the newest compaction's cut of ${f.file} do not match its resume record: the session was rewritten since it was read.`;
+			for (const write of [() => manager.flush(), () => manager.close()]) {
+				await expect(write()).rejects.toThrow(rewritten);
+				expect(manager.isHistoryLoaded()).toBe(false);
+				expect(manager.getSessionId()).toBe(identity);
+				expect(manager.getSessionFile()).toBe(f.file);
+				expect(manager.getLeafId()).toBe(appended);
+				expect(notices).toEqual([]);
+				expect(await Bun.file(f.file).bytes()).toEqual(stored);
+				expect((await fs.readdir(f.dir)).sort()).toEqual(names);
+			}
+		} finally {
+			await holder.close();
+			await manager.close().catch(() => undefined);
+		}
+	}, 120_000);
+
+	// If this regresses, a session read from its newest compaction's cut on cannot keep an entry another writer appended
+	// without the session's lease: that entry's parent lies before the cut, so the whole rewrite that keeps it meets the
+	// history fence, and flush rejects with the session's own next entry in no file.
+	it("keeps an entry a writer without the lease appended, and its own next one, reading the older entries first", async () => {
+		using dir = TempDir.createSync("@omp-resume-contested-");
+		const f = await fixture(dir.path());
+		const manager = await openManager(f, new FileSessionStorage(), "partial");
+		const identity = manager.getSessionId();
+		const notices: SessionPersistenceNotice[] = [];
+		manager.onPersistenceNotice(notice => notices.push(notice));
+		const records = await recordsWithOffsets(f.file);
+		const last = records.at(-1)!.entry as SessionEntry;
+		// An older build, which claims nothing, appends a turn on a branch from a request before the cut.
+		const foreign = {
+			type: "message",
+			id: "f0e1d2c3",
+			parentId: f.olderRequest,
+			timestamp: last.timestamp,
+			message: user("a turn a writer without the lease appended"),
+		};
+		await fs.appendFile(f.file, `${JSON.stringify(foreign)}\n`);
+		try {
+			const appended = manager.appendMessage(user("the next request after the other writer's"));
+			await manager.flush();
+			expect(notices).toEqual([]);
+			expect(manager.getSessionId()).toBe(identity);
+			expect(manager.getSessionFile()).toBe(f.file);
+			expect(manager.isHistoryLoaded()).toBe(true);
+			const full = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
+			try {
+				expect(full.getEntries().map(entry => entry.id)).toEqual([
+					...records.slice(1).map(record => (record.entry as SessionEntry).id),
+					foreign.id,
+					appended,
+				]);
+				expect(full.getLeafId()).toBe(appended);
+				expect(entriesJson(full)).toBe(entriesJson(manager));
+			} finally {
+				await full.close();
+			}
+		} finally {
+			await manager.close();
+		}
+	}, 120_000);
+
+	// If this regresses, a session read from its newest compaction's cut on whose file another session now holds moves
+	// to a sibling under a new id before it reads the entries before the cut, which that file no longer holds: the
+	// manager names a sibling nothing was written to, and flush reports the fence instead of the replacement.
+	it("keeps its id, file and entry, and the other session's bytes, when another session replaced its file", async () => {
+		using dir = TempDir.createSync("@omp-resume-replaced-");
+		const f = await fixture(dir.path());
+		const manager = await openManager(f, new FileSessionStorage(), "partial");
+		const identity = manager.getSessionId();
+		const notices: SessionPersistenceNotice[] = [];
+		manager.onPersistenceNotice(notice => notices.push(notice));
+		const otherHeader = {
+			type: "session",
+			version: 3,
+			id: "01a2f000-0000-7000-8000-0000000000aa",
+			timestamp: "2026-11-01T00:00:00.000Z",
+			cwd: f.dir,
+		};
+		const other = `${JSON.stringify(otherHeader)}\n`;
+		await Bun.write(f.file, other);
+		const names = (await fs.readdir(f.dir)).sort();
+		try {
+			const appended = manager.appendMessage(user("a request after another session took the file"));
+			const replaced = `The entries before the newest compaction's cut of ${f.file} do not match its resume record: the session was rewritten since it was read.`;
+			for (const write of [() => manager.flush(), () => manager.close()]) {
+				await expect(write()).rejects.toThrow(replaced);
+				expect(manager.isHistoryLoaded()).toBe(false);
+				expect(manager.getSessionId()).toBe(identity);
+				expect(manager.getSessionFile()).toBe(f.file);
+				expect(manager.getLeafId()).toBe(appended);
+				expect(notices).toEqual([]);
+				expect(await Bun.file(f.file).text()).toBe(other);
+				expect((await fs.readdir(f.dir)).sort()).toEqual(names);
+			}
+		} finally {
+			await manager.close().catch(() => undefined);
+		}
+	}, 120_000);
 
 	it("allows a title-slot change and a retained title append without treating either as a header rewrite", async () => {
 		using dir = TempDir.createSync("@omp-resume-recovery-title-");

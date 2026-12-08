@@ -24,6 +24,9 @@ for (const c of [
 				if (way === "full") await storage.writeText(file, body);
 				if (way === "staged") await storage.writeLinesAtomic(file, [body]);
 				if (way === "append") {
+					// Changed: a store loads no path when it opens, and openWriter is synchronous, so the
+					// path is loaded by its key first (on SQL the store this file opens loads its paths; Redis does not).
+					await storage.load?.({ paths: [file] });
 					const w = storage.openWriter(file);
 					try {
 						await w.append(body.slice(0, -1));

@@ -55,7 +55,7 @@ export async function copyTranscriptTree(
 	const copied: TranscriptPlacement[] = [];
 	// A shared store may hold rows another client committed since this one
 	// loaded its view; a tree copy that missed them would drop children.
-	await storage.refresh?.();
+	await storage.refresh?.({ dirs: [fromDir, toDir] });
 	for (const from of listTranscriptTree(storage, fromDir, pattern)) {
 		const to = path.join(toDir, path.relative(fromDir, from));
 		if (await storage.exists(to)) continue;
@@ -81,6 +81,8 @@ export async function copyTranscriptTree(
  */
 export async function copyTranscript(storage: SessionStorage, from: string, to: string): Promise<boolean> {
 	let head: string;
+	// A key-indexed store opens a writer only on a path it loaded: the destination is loaded by its key first.
+	await storage.load?.({ paths: [to] });
 	try {
 		// Each pass removes its partial copy when it fails, so a rerun after a race starts from nothing at `to`.
 		head = await retryRacedRead(() => copyTranscriptPass(storage, from, to));
@@ -154,7 +156,7 @@ export async function moveTranscriptTree(
 	pattern = "*.jsonl",
 ): Promise<TranscriptPlacement[]> {
 	const moved: TranscriptPlacement[] = [];
-	await storage.refresh?.();
+	await storage.refresh?.({ dirs: [fromDir, toDir] });
 	try {
 		for (const from of listTranscriptTree(storage, fromDir, pattern)) {
 			const to = path.join(toDir, path.relative(fromDir, from));
