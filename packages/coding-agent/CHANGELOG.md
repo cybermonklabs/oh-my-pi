@@ -22,7 +22,7 @@
 
 ### Fixed
 
-- Automatic Hindsight recall pauses after a failure for `hindsight.recallCooldownMs` (also `HINDSIGHT_RECALL_COOLDOWN_MS`, default 30 minutes), doubling after further failures. The pause also applies to compaction and resumed sessions; `0` disables the pause without changing an active session's cached prompt.
+- Automatic Hindsight recall pauses after a failure for `hindsight.recallCooldownMs` (also `HINDSIGHT_RECALL_COOLDOWN_MS`, default 1 minute), doubling after further failures up to 30 minutes, or the configured first pause if longer. The pause stays in memory until this session state ends and also applies to compaction; a new process starts without it. A notice says when recall can try again; `0` disables the pause without changing an active session's cached prompt.
 
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))

@@ -350,53 +350,67 @@ describe("queued user delivery policy", () => {
 		expect(requests).toHaveLength(3);
 		for (const request of requests) expect(JSON.stringify(request)).not.toContain("recovered recall");
 
-		setSystemTime(Date.now() + 30 * 60_000 + 1_000);
+		setSystemTime(Date.now() + 60_000 + 1_000);
 		expect(await state.recallForCompaction(messages)).toContain("recovered recall");
 		expect(fx.recalls()).toBe(2);
 		await session.prompt("lookup after the wait");
 		expect(requests.at(-1)?.systemPrompt).toEqual(requests[0]?.systemPrompt);
 	});
 
-	it.each(["resumed", "reset"] as const)(
-		"does not rewrite hindsight prompts after a first turn delivered during a %s pause",
-		async boundary => {
-			const failedAt = Date.now();
-			setSystemTime(failedAt);
-			const fx = await setupMemory("hindsight", attempt => {
-				if (attempt === 1) throw new Error("recall unavailable");
-				return "recovered recall";
-			});
-			await session.prompt("lookup unavailable");
-			const state = session.getHindsightSessionState()!;
-			if (boundary === "resumed") {
-				session.setHindsightSessionState(
-					new HindsightSessionState({
-						sessionId: session.sessionId,
-						session,
-						config: state.config,
-						client: state.client,
-						bankId: state.bankId,
-						banksSet: state.banksSet,
-					}),
-				);
-				state.dispose();
-			} else {
-				expect(await session.newSession()).toBe(true);
-			}
+	it("does not rewrite hindsight prompts after a first turn delivered during a reset's pause", async () => {
+		const failedAt = Date.now();
+		setSystemTime(failedAt);
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		expect(await session.newSession()).toBe(true);
 
-			await session.prompt("first prompt during the pause");
-			expect(fx.recalls()).toBe(1);
-			expect(fx.requests).toHaveLength(2);
-			expect(fx.prompt(1)).not.toContain("recovered recall");
-			const pausedPrompt = fx.requests[1].systemPrompt;
+		await session.prompt("first prompt during the pause");
+		expect(fx.recalls()).toBe(1);
+		expect(fx.requests).toHaveLength(2);
+		expect(fx.prompt(1)).not.toContain("recovered recall");
+		const pausedPrompt = fx.requests[1].systemPrompt;
 
-			setSystemTime(failedAt + 30 * 60_000 + 1_000);
-			await session.prompt("ordinary prompt after the pause");
-			expect(fx.recalls()).toBe(1);
-			expect(fx.requests).toHaveLength(3);
-			expect(fx.requests[2].systemPrompt).toEqual(pausedPrompt);
-		},
-	);
+		setSystemTime(failedAt + 60_000 + 1_000);
+		await session.prompt("ordinary prompt after the pause");
+		expect(fx.recalls()).toBe(1);
+		expect(fx.requests).toHaveLength(3);
+		expect(fx.requests[2].systemPrompt).toEqual(pausedPrompt);
+	});
+
+	it("a replacement hindsight state recalls without inheriting the prior state's pause", async () => {
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		const state = session.getHindsightSessionState()!;
+		session.setHindsightSessionState(
+			new HindsightSessionState({
+				sessionId: session.sessionId,
+				session,
+				config: state.config,
+				client: state.client,
+				bankId: state.bankId,
+				banksSet: state.banksSet,
+			}),
+		);
+		state.dispose();
+
+		await session.prompt("first prompt in the replacement state");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests).toHaveLength(2);
+		expect(fx.prompt(1)).toContain("recovered recall");
+		const recalledPrompt = fx.requests[1].systemPrompt;
+
+		setSystemTime(Date.now() + 60_000 + 1_000);
+		await session.prompt("ordinary prompt after the pause");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests).toHaveLength(3);
+		expect(fx.requests[2].systemPrompt).toEqual(recalledPrompt);
+	});
 
 	it("recalls after the pause when its first paused turn was cancelled before delivery", async () => {
 		const failedAt = Date.now();
@@ -411,7 +425,7 @@ describe("queued user delivery policy", () => {
 		expect(fx.requests).toEqual([]);
 		expect(fx.recalls()).toBe(1);
 
-		setSystemTime(failedAt + 30 * 60_000 + 1_000);
+		setSystemTime(failedAt + 60_000 + 1_000);
 		await session.prompt("deliver after the pause");
 		await session.waitForIdle();
 		expect(fx.recalls()).toBe(2);
@@ -683,17 +697,16 @@ describe("queued user delivery policy", () => {
 		);
 		const normalizeImages = SessionProviderBoundary.prototype.normalizeImagesForModel;
 		let changed = false;
-		vi.spyOn(SessionProviderBoundary.prototype, "normalizeImagesForModel").mockImplementation(async function (
-			this: SessionProviderBoundary,
-			images,
-		) {
-			const normalized = await normalizeImages.call(this, images);
-			if (!changed) {
-				changed = true;
-				await session.setActiveToolsByName(["new_tool"]);
-			}
-			return normalized;
-		});
+		vi.spyOn(SessionProviderBoundary.prototype, "normalizeImagesForModel").mockImplementation(
+			async function (this: SessionProviderBoundary, images) {
+				const normalized = await normalizeImages.call(this, images);
+				if (!changed) {
+					changed = true;
+					await session.setActiveToolsByName(["new_tool"]);
+				}
+				return normalized;
+			},
+		);
 		await session.steer("image policy");
 		await session.waitForIdle();
 		expect(fx.requests.map(request => request.tools?.map(tool => tool.name))).toEqual([["new_tool"]]);
