@@ -265,7 +265,7 @@ export function getNativesDir() {
 
 /**
  * Whether this process was started with a natives-directory handoff, taken or not (an omp
- * worker, its launch broker, an omp daemon), in this thread or in the process's main thread:
+ * worker or shared daemon), in this thread or in the process's main thread:
  * the environment its native shell and its spawns with no `env` start from then holds one,
  * which a command must not carry. Resolves the directory first, if no call has yet.
  * @returns {boolean}

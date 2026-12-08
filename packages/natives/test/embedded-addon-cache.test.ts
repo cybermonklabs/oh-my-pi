@@ -190,9 +190,9 @@ describe("a compiled binary whose cache directory cleanup claims during the star
 		expect(digest).toMatch(/^[0-9a-f]{64}$/);
 		const entry = path.join(root, "entry.ts");
 		// With PROBE_CLAIM set, cleanup in another process claims the cache directory (renames
-		// it to its private name) right after the loader's check found the addon there. With
-		// PROBE_CLAIM=putback, cleanup then renames it back (a start had marked it used) before
-		// the loader next asks whether the file is there.
+		// it to its private name) right after the loader's check found the addon there. The
+		// putback probe restores it after the real dlopen fails, before loadNative catches it.
+		// The other modes check a persistent open failure and an unrelated filesystem error.
 		await Bun.write(
 			entry,
 			[
@@ -202,6 +202,8 @@ describe("a compiled binary whose cache directory cleanup claims during the star
 				`let claimed = null;`,
 				`let dir = null;`,
 				`let putBack = false;`,
+				`let attempts = 0;`,
+				`const failureCodes = [];`,
 				`const io = { ...fs, statSync(target, ...rest) {`,
 				`	const stat = fs.statSync(target, ...rest);`,
 				`	if (process.env.PROBE_CLAIM && !claimed && String(target).endsWith(".node") && stat.isFile()) {`,
@@ -210,16 +212,27 @@ describe("a compiled binary whose cache directory cleanup claims during the star
 				`		fs.renameSync(dir, claimed);`,
 				`	}`,
 				`	return stat;`,
-				`}, existsSync(target) {`,
-				`	if (process.env.PROBE_CLAIM === "putback" && claimed && !putBack && String(target).endsWith(".node")) {`,
-				`		putBack = true;`,
-				`		fs.renameSync(claimed, dir);`,
-				`	}`,
-				`	return fs.existsSync(target);`,
 				`} };`,
+				`const dlopen = process.dlopen;`,
+				`process.dlopen = (addonModule, filename, ...rest) => {`,
+				`	if (!dir || filename !== path.join(dir, ${JSON.stringify(realAddon)})) return dlopen.call(process, addonModule, filename, ...rest);`,
+				`	attempts++;`,
+				`	try {`,
+				`		if (process.env.PROBE_CLAIM === "unrelated") fs.statSync(filename);`,
+				`		if (process.env.PROBE_CLAIM === "persistent" && fs.existsSync(dir)) fs.renameSync(dir, claimed + ".retry");`,
+				`		return dlopen.call(process, addonModule, filename, ...rest);`,
+				`	} catch (err) {`,
+				`		failureCodes.push(err.code);`,
+				`		if (process.env.PROBE_CLAIM === "putback" && !putBack) {`,
+				`			fs.renameSync(claimed, dir);`,
+				`			putBack = true;`,
+				`		}`,
+				`		throw err;`,
+				`	}`,
+				`};`,
 				`__setAddonFileIoForTests(io);`,
-				`try { loadNative(); console.log(JSON.stringify({ loaded: true, claimed, putBack })); }`,
-				`catch (err) { console.log(JSON.stringify({ loaded: false, claimed, error: String(err?.message ?? err).split("\\n").slice(0, 4).join(" | ") })); }`,
+				`try { loadNative(); console.log(JSON.stringify({ loaded: true, claimed, putBack, attempts, failureCodes })); }`,
+				`catch (err) { console.log(JSON.stringify({ loaded: false, claimed, putBack, attempts, failureCodes, error: String(err?.message ?? err).split("\\n").slice(0, 4).join(" | ") })); }`,
 			].join("\n"),
 		);
 		binary = path.join(root, process.platform === "win32" ? "probe.exe" : "probe");
@@ -238,7 +251,7 @@ describe("a compiled binary whose cache directory cleanup claims during the star
 		if (root) await fs.rm(root, { recursive: true, force: true });
 	});
 
-	async function probe(nativesDir: string, claim: "" | "stay" | "putback") {
+	async function probe(nativesDir: string, claim: "" | "stay" | "putback" | "persistent" | "unrelated") {
 		const env: Record<string, string | undefined> = { ...process.env, PI_NATIVES_DIR: nativesDir };
 		if (claim) env.PROBE_CLAIM = claim;
 		else delete env.PROBE_CLAIM;
@@ -249,6 +262,8 @@ describe("a compiled binary whose cache directory cleanup claims during the star
 			loaded: boolean;
 			claimed: string | null;
 			putBack?: boolean;
+			attempts: number;
+			failureCodes: string[];
 			error?: string;
 		};
 	}
@@ -260,7 +275,13 @@ describe("a compiled binary whose cache directory cleanup claims during the star
 		const claimedStart = await probe(nativesDir, "stay");
 
 		expect(claimedStart.claimed).toBeString();
-		expect(claimedStart).toEqual({ loaded: true, claimed: claimedStart.claimed, putBack: false });
+		expect(claimedStart).toEqual({
+			loaded: true,
+			claimed: claimedStart.claimed,
+			putBack: false,
+			attempts: 2,
+			failureCodes: ["ERR_DLOPEN_FAILED"],
+		});
 		const ownDir = path.join(nativesDir, version, `embedded-${digest}`);
 		expect(nodeFs.existsSync(path.join(ownDir, realAddon!))).toBe(true);
 	}, 300_000);
@@ -273,8 +294,39 @@ describe("a compiled binary whose cache directory cleanup claims during the star
 
 		const claimedStart = await probe(nativesDir, "putback");
 
-		expect(claimedStart).toEqual({ loaded: true, claimed: claimedStart.claimed, putBack: true });
+		expect(claimedStart).toEqual({
+			loaded: true,
+			claimed: claimedStart.claimed,
+			putBack: true,
+			attempts: 2,
+			failureCodes: ["ERR_DLOPEN_FAILED"],
+		});
 		expect((await fs.stat(ownAddon)).ino).toBe(ino);
+	}, 300_000);
+
+	it("surfaces a persistent dlopen failure after exactly one owned-cache retry", async () => {
+		const nativesDir = path.join(root, "natives-persistent");
+		expect(await probe(nativesDir, "")).toMatchObject({ loaded: true, claimed: null });
+
+		const failedStart = await probe(nativesDir, "persistent");
+
+		expect(failedStart).toMatchObject({
+			loaded: false,
+			putBack: false,
+			attempts: 2,
+			failureCodes: ["ERR_DLOPEN_FAILED", "ERR_DLOPEN_FAILED"],
+		});
+		expect(failedStart.error).toContain(path.join(nativesDir, version, `embedded-${digest}`, realAddon!));
+	}, 300_000);
+
+	it("does not retry an unrelated filesystem error even when the owned addon is missing", async () => {
+		const nativesDir = path.join(root, "natives-unrelated");
+		expect(await probe(nativesDir, "")).toMatchObject({ loaded: true, claimed: null });
+
+		const failedStart = await probe(nativesDir, "unrelated");
+
+		expect(failedStart).toMatchObject({ loaded: false, attempts: 1, failureCodes: ["ENOENT"] });
+		expect(failedStart.error).toContain("ENOENT");
 	}, 300_000);
 });
 

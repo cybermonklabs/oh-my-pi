@@ -38,10 +38,11 @@ export interface AddonDigestEntry {
 }
 
 /**
- * The identity of a set of addons, computed when a binary or a native npm package
- * is built: SHA-256 over each `<filename>\0<sha256>\n`, in the order given, hex.
- * The loader names the directory it extracts or stages that set into
- * `<natives dir>/<version>-<first 12 hex digits>` and never computes it itself.
+ * The identity of a native npm package's addon set: SHA-256 over each
+ * `<filename>\0<sha256>\n`, in the order given, hex. The loader stages Windows
+ * packages into `<natives dir>/<version>-<first 12 hex digits>` of this digest.
+ * Compiled binaries instead extract their one addon into
+ * `<natives dir>/<version>/embedded-<sha256>`, using that addon's full SHA-256.
  */
 export function addonSetDigest(files: readonly AddonDigestEntry[]): string {
 	return new Bun.CryptoHasher("sha256")

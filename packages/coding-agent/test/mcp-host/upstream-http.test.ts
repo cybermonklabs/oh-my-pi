@@ -550,8 +550,8 @@ describe("x-mcp-header on Streamable HTTP", () => {
 	});
 });
 
-function hostLink(host: LocalMcpHost, spec: McpRemoteSpec, instance = "first"): HostLink {
-	return new HostLink({ name: "fixture", spec, instance, roots: () => [], idleMs: 0, access: host });
+function hostLink(host: LocalMcpHost, spec: McpRemoteSpec, instance = "first", timeout?: number): HostLink {
+	return new HostLink({ name: "fixture", spec, instance, roots: () => [], idleMs: 0, timeout, access: host });
 }
 
 describe("era probe of a remote server", () => {
@@ -1414,4 +1414,104 @@ describe("handshake-era Streamable HTTP GET listener", () => {
 		expect(upstream.connected).toBe(true);
 		expect(methodsOf(seen)).toEqual(["GET", "POST", "POST"]);
 	});
+});
+
+describe("HostLink deadlines through real handshake-era HTTP", () => {
+	it.each(["a JSON body", "delayed SSE headers and body", "a resumed HTTP error body"] as const)(
+		"keeps one session deadline across %s and aborts the fetch without replaying the POST",
+		async phase => {
+			const received = Promise.withResolvers<void>();
+			const sendHeaders = Promise.withResolvers<void>();
+			let accepted = false;
+			const { url, seen } = serveLegacy(
+				async ({ body }) => {
+					if (body.method !== "tools/list") return json(body.id, {});
+					received.resolve();
+					await sendHeaders.promise;
+					accepted = true;
+					if (phase === "a JSON body") {
+						return stalled('{"jsonrpc":"2.0","id":', { headers: { "Content-Type": "application/json" } });
+					}
+					return phase === "a resumed HTTP error body"
+						? new Response("id: stream-1\nretry: 0\ndata:\n\n", SSE)
+						: stalled(": accepted\n\n", SSE);
+				},
+				{
+					listener: () =>
+						accepted && phase === "a resumed HTTP error body"
+							? stalled("unavailable", { status: 503 })
+							: new Response(null, { status: 405 }),
+				},
+			);
+			// The binding has no timeout: only the session's deadline can end the real HTTP read.
+			const spec = { ...httpSpec(url), timeoutMs: 0 };
+			const store = McpStore.memory();
+			store.setEra(mcpPublicIdentity(spec), "legacy");
+			const host = new LocalMcpHost({ store, upstreams: mcpUpstreams });
+			const warm = hostLink(host, spec, "deadline", 0);
+			const link = hostLink(host, spec, "deadline", 50);
+			const savedTimeout = Bun.env.OMP_MCP_TIMEOUT_MS;
+			delete Bun.env.OMP_MCP_TIMEOUT_MS;
+			try {
+				// Start the shared upstream without measuring cold startup against the test deadline.
+				await warm.connect();
+				await warm.request("ping");
+				await link.connect();
+				const fetched = observeFetches();
+				vi.useFakeTimers();
+				let settled = false;
+				const outcome = rejectionOf(link.request("tools/list")).finally(() => {
+					settled = true;
+				});
+				const post = await fetched(0);
+				await received.promise;
+				const spentBeforeHeaders = phase === "a JSON body" ? 0 : 30;
+				vi.advanceTimersByTime(spentBeforeHeaders);
+				sendHeaders.resolve();
+				let reading = post;
+				if (phase === "a JSON body") await post.bodyRead;
+				else {
+					await post.headers;
+					if (phase === "a resumed HTTP error body") {
+						reading = await fetched(1);
+						await reading.bodyRead;
+					} else await nextTask();
+				}
+				const signal = reading.signal;
+				if (!signal) throw new Error("the HTTP read has no cancellation signal");
+				const aborted = Promise.withResolvers<void>();
+				signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+
+				vi.advanceTimersByTime(50 - spentBeforeHeaders - 1);
+				await nextTask();
+				expect(settled).toBe(false);
+				expect(signal.aborted).toBe(false);
+				vi.advanceTimersByTime(1);
+
+				expect(await outcome).toMatchObject({
+					transport: "http",
+					stage: "receive",
+					failure: "timeout",
+					retryable: false,
+					message: "Request timeout after 50ms",
+				});
+				await aborted.promise;
+				expect(signal.aborted).toBe(true);
+				expect(seen.filter(entry => entry.body.method === "tools/list")).toHaveLength(1);
+				if (phase === "a resumed HTTP error body") {
+					expect(seen.find(entry => entry.headers.has("Last-Event-ID"))?.headers.get("Last-Event-ID")).toBe(
+						"stream-1",
+					);
+				}
+			} finally {
+				sendHeaders.resolve();
+				vi.useRealTimers();
+				if (savedTimeout === undefined) delete Bun.env.OMP_MCP_TIMEOUT_MS;
+				else Bun.env.OMP_MCP_TIMEOUT_MS = savedTimeout;
+				await link.close();
+				await warm.close();
+				await host.dispose();
+			}
+		},
+	);
 });
