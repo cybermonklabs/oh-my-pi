@@ -5034,9 +5034,9 @@ export interface ShellRunResult {
   errexit: boolean
   /**
    * The output callback stopped receiving output before the command's
-   * output ended: a forward stalled past the per-chunk deadline or the
-   * callback failed, and later output was discarded so the child could not
-   * wedge. The exit status is still the command's own.
+   * output ended: a reader exceeded its shutdown deadline, a forward
+   * stalled past the per-chunk deadline, or the callback failed. Later
+   * output may be missing. The exit status is still the command's own.
    */
   outputIncomplete: boolean
 }
