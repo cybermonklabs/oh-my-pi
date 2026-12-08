@@ -940,16 +940,21 @@ async fn find_leaves_a_refused_exec_to_the_shell() {
 async fn assert_wrapper_as_coreutils(
 	dir: &Path,
 	wrapper: &str,
-	program: &str,
+	program: impl AsRef<std::ffi::OsStr>,
 	locale: &str,
 	env: &[(&str, &str)],
 	expected: (i32, &str, &str),
 ) {
 	use std::os::unix::process::CommandExt as _;
 
-	let mut vars = vec![("LC_ALL", locale), ("P", program)];
-	vars.extend_from_slice(env);
-	let ran = run(&mut session_in(dir, &vars), &format!("{wrapper} \"$P\"")).await;
+	let program = program.as_ref();
+	let mut vars = env_with(&[("LC_ALL", locale)]);
+	vars.push((BString::from("P"), BString::from(program.as_bytes())));
+	vars.extend(
+		env.iter()
+			.map(|&(name, value)| (BString::from(name), BString::from(value))),
+	);
+	let ran = run(&mut session_with(dir, vars), &format!("{wrapper} \"$P\"")).await;
 	let case = format!("LC_ALL={locale} {env:?} {wrapper} {program:?}");
 	assert_eq!((ran.status, ran.stdout.as_str(), ran.stderr.as_str()), expected, "{case}");
 	let words: Vec<&str> = wrapper.split(' ').collect();
@@ -1189,10 +1194,56 @@ async fn wrappers_quote_a_name_they_cannot_run_as_coreutils() {
 			"nohup: failed to run command 'é': No such file or directory\n",
 		]),
 	];
-	for (locale, name, said) in cases {
+	let byte_cases: [(&str, &[u8], [&str; 3]); 6] = [
+		("C", b"bad\xff", [
+			"env: 'bad\\377': No such file or directory\n",
+			"timeout: failed to run command 'bad\\377': No such file or directory\n",
+			"nohup: failed to run command 'bad'$'\\377': No such file or directory\n",
+		]),
+		(utf8_locale(), b"bad\xff", [
+			"env: ‘bad\\377’: No such file or directory\n",
+			"timeout: failed to run command ‘bad\\377’: No such file or directory\n",
+			"nohup: failed to run command 'bad'$'\\377': No such file or directory\n",
+		]),
+		("C", b"it's\xff", [
+			"env: 'it\\'s\\377': No such file or directory\n",
+			"timeout: failed to run command 'it\\'s\\377': No such file or directory\n",
+			"nohup: failed to run command 'it'\\''s'$'\\377': No such file or directory\n",
+		]),
+		(utf8_locale(), b"it's\xff", [
+			"env: ‘it's\\377’: No such file or directory\n",
+			"timeout: failed to run command ‘it's\\377’: No such file or directory\n",
+			"nohup: failed to run command 'it'\\''s'$'\\377': No such file or directory\n",
+		]),
+		("C", b"pre\xff\xc3\xa9\xfepost", [
+			"env: 'pre\\377\\303\\251\\376post': No such file or directory\n",
+			"timeout: failed to run command 'pre\\377\\303\\251\\376post': No such file or \
+			 directory\n",
+			"nohup: failed to run command 'pre'$'\\377\\303\\251\\376''post': No such file or \
+			 directory\n",
+		]),
+		(utf8_locale(), b"pre\xff\xc3\xa9\xfepost", [
+			"env: ‘pre\\377é\\376post’: No such file or directory\n",
+			"timeout: failed to run command ‘pre\\377é\\376post’: No such file or directory\n",
+			"nohup: failed to run command 'pre'$'\\377''é'$'\\376''post': No such file or directory\n",
+		]),
+	];
+	for (locale, name, said) in cases
+		.into_iter()
+		.map(|(locale, name, said)| (locale, name.as_bytes(), said))
+		.chain(byte_cases)
+	{
 		for (wrapper, stderr) in ["env", "timeout 5", "nohup"].into_iter().zip(said) {
 			let expected = (127, "", stderr);
-			assert_wrapper_as_coreutils(dir.path(), wrapper, name, locale, &[], expected).await;
+			assert_wrapper_as_coreutils(
+				dir.path(),
+				wrapper,
+				std::ffi::OsStr::from_bytes(name),
+				locale,
+				&[],
+				expected,
+			)
+			.await;
 		}
 	}
 }

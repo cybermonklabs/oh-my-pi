@@ -172,7 +172,7 @@ pub fn gnu_quote(utf8: bool, name: &str) -> String {
 
 /// [`gnu_quote`] for OS names that need not be UTF-8. Invalid bytes are octal
 /// escapes, never replacement characters.
-pub(crate) fn gnu_quote_bytes(utf8: bool, name: &[u8]) -> String {
+pub fn gnu_quote_bytes(utf8: bool, name: &[u8]) -> String {
 	let (open, close) = if utf8 { ('‘', '’') } else { ('\'', '\'') };
 	let mut out = String::with_capacity(name.len() + open.len_utf8() + close.len_utf8());
 	out.push(open);
@@ -199,10 +199,19 @@ pub(crate) fn gnu_quote_bytes(utf8: bool, name: &[u8]) -> String {
 /// but `"name"` for a name holding a `'` whose characters are all safe in
 /// both C and shell double quotes (`"it's"`).
 pub fn gnu_quote_shell(utf8: bool, name: &str) -> String {
+	gnu_quote_shell_bytes(utf8, name.as_bytes())
+}
+
+/// [`gnu_quote_shell`] for OS names that need not be UTF-8. Invalid bytes
+/// keep their values inside shell octal escapes.
+pub fn gnu_quote_shell_bytes(utf8: bool, name: &[u8]) -> String {
 	let safe = |c: char| {
 		c.is_ascii_alphanumeric() || "%+,-./:]_@'".contains(c) || (!c.is_ascii() && printable(c, utf8))
 	};
-	if name.contains('\'') && name.chars().all(safe) {
+	if name.contains(&b'\'')
+		&& let Ok(name) = std::str::from_utf8(name)
+		&& name.chars().all(safe)
+	{
 		return format!("\"{name}\"");
 	}
 	let mut out = String::with_capacity(name.len() + 2);
@@ -210,23 +219,32 @@ pub fn gnu_quote_shell(utf8: bool, name: &str) -> String {
 	// Inside a `$'…'` of escapes, closed (and the quotes reopened) at the
 	// next printable character.
 	let mut escaping = false;
-	for c in name.chars() {
-		if printable(c, utf8) {
-			if escaping {
-				out.push_str("''");
-				escaping = false;
-			}
-			if c == '\'' {
-				out.push_str("'\\''");
+	for chunk in name.utf8_chunks() {
+		for c in chunk.valid().chars() {
+			if printable(c, utf8) {
+				if escaping {
+					out.push_str("''");
+					escaping = false;
+				}
+				if c == '\'' {
+					out.push_str("'\\''");
+				} else {
+					out.push(c);
+				}
 			} else {
-				out.push(c);
+				if !escaping {
+					out.push_str("'$'");
+					escaping = true;
+				}
+				escape(&mut out, c);
 			}
-		} else {
+		}
+		if !chunk.invalid().is_empty() {
 			if !escaping {
 				out.push_str("'$'");
 				escaping = true;
 			}
-			escape(&mut out, c);
+			escape_bytes(&mut out, chunk.invalid());
 		}
 	}
 	out.push('\'');

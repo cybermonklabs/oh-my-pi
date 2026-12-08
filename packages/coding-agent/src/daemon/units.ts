@@ -154,11 +154,11 @@ interface ProcRuntime {
 }
 
 /**
- * A kill of a unit process that could not be pinned when it was asked (no
- * descriptor left): never made by the bare pid, which may name another
- * process by the time it is retried. With `reap`, a recovered record is reaped
- * once the process is gone (publishing its completion when `completion`);
- * otherwise (a stop) the record settles as any exited unit does.
+ * A requested kill that could not pin or stop a live unit. It is never made
+ * by the bare pid, which may name another process by the time it is retried.
+ * With `reap`, a recovered record is reaped once the process is gone
+ * (publishing its completion when `completion`); otherwise the stop settles
+ * as any exited unit does.
  */
 interface PendingKill {
 	target: { pid: number; startMark?: string };
@@ -527,36 +527,39 @@ function persistRetryDelay(failures: number): number {
 	return Math.min(PERSIST_RETRY_MAX_MS, DETACHED_POLL_MS * 2 ** Math.max(0, failures - 1));
 }
 
-/**
- * `process.killTree(signal)` of a unit's tree. A walk that could not read the whole tree (no
- * descriptor left) already signalled what it read and the process group the unit leads: it is
- * logged, and the request it serves does not fail on it.
- */
+const PARTLY_SIGNALLED = "but one the walk could not read may not have been";
+
+/** An incomplete walk has signalled the readable tree; an actual signal refusal fails the request. */
 function signalUnitTree(target: Process, signal: number, key: string): void {
 	try {
 		target.killTree(signal);
 	} catch (error) {
+		const message = errorMessage(error);
+		if (!message.includes(PARTLY_SIGNALLED)) throw error;
 		logger.warn("Unit signalled, but part of its process tree could not be read", {
 			key,
-			error: errorMessage(error),
+			error: message,
 		});
 	}
 }
 
-/** `process.terminate` of a unit's tree, going on past a walk it could not finish ({@link signalUnitTree}). */
+/** A refusal fails the stop; an incomplete walk is tolerated only after the pinned root exited. */
 async function terminateUnitTree(target: Process, gracefulMs: number, timeoutMs: number, key: string): Promise<void> {
-	await target.terminate({ group: true, gracefulMs, timeoutMs }).catch(error => {
-		logger.warn("Unit stopped, but part of its process tree could not be read", {
-			key,
-			error: errorMessage(error),
-		});
-	});
+	try {
+		const exited = await target.terminate({ group: true, gracefulMs, timeoutMs });
+		if (!exited || target.status() === "running") throw new Error(`Unit ${key} did not stop`);
+	} catch (error) {
+		const message = errorMessage(error);
+		if (!message.includes(PARTLY_SIGNALLED) || target.status() === "running") throw error;
+		logger.warn("Unit stopped, but part of its process tree could not be read", { key, error: message });
+	}
 }
 
 /**
  * Stop a process the daemon adopted rather than launched: TERM its tree, then SIGKILL its whole
  * family. Its process group is never signalled as such: unlike a launched unit's process it need
- * not lead one, and the group it is in may be its launcher's.
+ * not lead one, and the group it is in may be its launcher's. A partial family walk is tolerated
+ * only after this pinned process exits within `timeoutMs`; a refusal fails the stop.
  */
 async function terminateAdopted(target: Process, timeoutMs: number, key: string): Promise<void> {
 	signalUnitTree(target, os.constants.signals.SIGTERM, key);
@@ -564,11 +567,15 @@ async function terminateAdopted(target: Process, timeoutMs: number, key: string)
 	try {
 		killProcessFamily([target.pid]);
 	} catch (error) {
+		const message = errorMessage(error);
+		if (!message.includes(PARTLY_SIGNALLED) || !(await target.waitForExit({ timeoutMs }))) throw error;
 		logger.warn("Adopted unit stopped, but part of its process family could not be read", {
 			key,
-			error: errorMessage(error),
+			error: message,
 		});
+		return;
 	}
+	if (!(await target.waitForExit({ timeoutMs }))) throw new Error(`Unit ${key} did not stop`);
 }
 function defaultProcPolicy(proc: ProcSpec, hold: UnitPolicy["hold"] | undefined): UnitPolicy {
 	const detached = hold === "detached";
@@ -2785,11 +2792,9 @@ export class UnitTable {
 			);
 			return;
 		}
-		const killLater = wasLive && live.kind === "unpinned";
-		if (killLater && pid !== undefined) {
-			// A unit recovery must kill that runs but cannot be pinned: never killed by
-			// its bare pid, which may be another process's by now. It stays until a
-			// refresh pins it and kills it through the pin (#retryPendingKills).
+		if (wasLive && live.kind !== "gone" && pid !== undefined) {
+			// Recovery keeps the record until an identity-pinned stop succeeds.
+			// A refusal must not escape to start()'s invalid-record deletion.
 			entry.pendingKills.push({
 				target: { pid, startMark: stored.pidStartMark },
 				launch: runtime.launch,
@@ -2798,13 +2803,18 @@ export class UnitTable {
 				timeoutMs: 2_000,
 				reap: { completion: recoverableExit },
 			});
-			this.#monitorProc(entry, runtime.launch);
-			this.#persist(entry);
+			if (live.kind === "pinned") {
+				try {
+					await this.#retryPendingKills(entry);
+				} catch (error) {
+					logger.warn("Failed to stop recovered unit", { id: stored.id, error: errorMessage(error) });
+				}
+			}
+			if (entry.pendingKills.length > 0) {
+				this.#monitorProc(entry, runtime.launch);
+				this.#persist(entry);
+			}
 			return;
-		}
-		if (wasLive && live.kind === "pinned") {
-			if (stored.snapshot.adopted) await terminateAdopted(live.process, 500, entry.snapshot.key);
-			else await terminateUnitTree(live.process, 500, 2_000, entry.snapshot.key);
 		}
 		if (wasLive) {
 			this.#reapRecovered(entry, recoverableExit);

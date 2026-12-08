@@ -18,8 +18,9 @@ use crate::bash::{Platform, Signal};
 /// Makes this thread's reads of `/proc/<pid>/stat` fail with `errno`, for
 /// `pid` (`None`: every pid), until the guard is dropped: `/proc` absent, or
 /// one process's read refused, simulated.
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
 	struct Restore;
 	impl Drop for Restore {
 		fn drop(&mut self) {
@@ -27,6 +28,21 @@ pub(crate) fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
 		}
 	}
 	sys::FAIL_READS.set(fails);
+	Restore
+}
+
+/// Makes this thread's identity-pinned signals to the given pids fail until
+/// the guard is dropped, without changing the process table.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn fail_signals(fails: Vec<(i32, i32)>) -> impl Drop {
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			sys::FAIL_SIGNALS.with_borrow_mut(Vec::clear);
+		}
+	}
+	sys::FAIL_SIGNALS.set(fails);
 	Restore
 }
 
@@ -420,19 +436,22 @@ mod sys {
 		read(pid).ok()
 	}
 
-	#[cfg(test)]
+	#[cfg(any(test, feature = "test-support"))]
 	thread_local! {
 		/// Reads of `/proc/<pid>/stat` on this thread fail with the paired
 		/// `errno`, for that pid (`None`: every pid): `/proc` absent, or one
 		/// process's read refused, without the kernel's help.
 		pub(crate) static FAIL_READS: std::cell::RefCell<Vec<(Option<i32>, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+		/// Refused signals on this thread, independent of table reads.
+		pub(crate) static FAIL_SIGNALS: std::cell::RefCell<Vec<(i32, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
 	}
 
 	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
 	/// parse.
 	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
-		#[cfg(test)]
+		#[cfg(any(test, feature = "test-support"))]
 		if let Some(errno) = FAIL_READS.with_borrow(|fails| {
 			fails
 				.iter()
@@ -481,6 +500,15 @@ mod sys {
 	}
 
 	pub fn signal_pinned(p: &ProcInfo, sig: i32) -> io::Result<bool> {
+		#[cfg(any(test, feature = "test-support"))]
+		if let Some(errno) = FAIL_SIGNALS.with_borrow(|fails| {
+			fails
+				.iter()
+				.find(|(pid, _)| *pid == p.pid)
+				.map(|&(_, errno)| errno)
+		}) {
+			return Err(io::Error::from_raw_os_error(errno));
+		}
 		let pidfd = match pidfd_open(p.pid) {
 			Ok(fd) => Some(fd),
 			Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),

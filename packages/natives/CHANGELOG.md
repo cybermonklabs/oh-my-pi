@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `killProcessFamily` signals readable, identity-pinned members before reporting an incomplete scan, without letting scan errors hide signal refusals; hangup-protected families still require a complete scan.
+- Embedded-shell `timeout` and `nohup` preserve invalid command-name bytes in failure diagnostics instead of replacing them with Unicode replacement characters.
 - Fixed shell runs reporting complete output after reader I/O failures, dropped output receivers, cancellation before EOF on Windows, or backpressured readers exceeding their bounded shutdown deadline ([#18250](https://github.com/can1357/oh-my-pi/issues/18250)).
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 - Fixed embedded-shell `xargs` and `find -exec ... {} +` failing with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, whose gVisor can say `ENAMETOOLONG` instead; or, for `find`, exported shell variables its count leaves out): like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error (`xargs` status 1, with GNU's `can't call exec() due to argument size restrictions`; `find` status 1)

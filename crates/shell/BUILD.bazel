@@ -17,9 +17,7 @@ cargo_build_script(
     deps = all_crate_deps(build = True),
 )
 
-rust_library(
-    name = "shell",
-    lint_config = "//bazel/lints:workspace_lints",
+_SHELL_LIBRARY = dict(
     srcs = glob(
         ["src/**/*.rs"],
         exclude = ["src/bin/**"],
@@ -49,6 +47,39 @@ rust_library(
         "//crates/vcs",
         "//crates/vfs",
     ],
+)
+
+rust_library(
+    name = "shell",
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = _SHELL_LIBRARY["srcs"],
+    aliases = _SHELL_LIBRARY["aliases"],
+    compile_data = _SHELL_LIBRARY["compile_data"],
+    crate_name = _SHELL_LIBRARY["crate_name"],
+    edition = _SHELL_LIBRARY["edition"],
+    proc_macro_deps = _SHELL_LIBRARY["proc_macro_deps"],
+    rustc_flags = _SHELL_LIBRARY["rustc_flags"],
+    version = _SHELL_LIBRARY["version"],
+    deps = _SHELL_LIBRARY["deps"],
+)
+
+# Downstream process API tests inject failures into this same shell instance.
+# This variant must never enter a production dependency graph.
+rust_library(
+    name = "shell_test_support",
+    testonly = True,
+    visibility = ["//crates/natives:__pkg__"],
+    crate_features = ["test-support"],
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = _SHELL_LIBRARY["srcs"],
+    aliases = _SHELL_LIBRARY["aliases"],
+    compile_data = _SHELL_LIBRARY["compile_data"],
+    crate_name = _SHELL_LIBRARY["crate_name"],
+    edition = _SHELL_LIBRARY["edition"],
+    proc_macro_deps = _SHELL_LIBRARY["proc_macro_deps"],
+    rustc_flags = _SHELL_LIBRARY["rustc_flags"],
+    version = _SHELL_LIBRARY["version"],
+    deps = _SHELL_LIBRARY["deps"],
 )
 
 # obash: the engine as a standalone shell, for differential tests and
