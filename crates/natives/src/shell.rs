@@ -724,10 +724,11 @@ pub struct ShellRunResult {
 	/// The command ended with `errexit` (`set -e`) on; the next run starts
 	/// with it off.
 	pub errexit:           bool,
-	/// The output callback stopped receiving output before the command's
-	/// output ended: a reader exceeded its shutdown deadline, a forward
-	/// stalled past the per-chunk deadline, or the callback failed. Later
-	/// output may be missing. The exit status is still the command's own.
+	/// Output may be missing: a reader failed with an I/O error, a sink
+	/// disconnected, a reader was cancelled before EOF without draining,
+	/// a reader exceeded its shutdown deadline, a forward stalled past the
+	/// per-chunk deadline, or the callback failed. The exit status is still
+	/// the command's own.
 	pub output_incomplete: bool,
 }
 

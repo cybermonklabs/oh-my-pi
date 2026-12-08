@@ -15,6 +15,7 @@ use crate::proctree;
 mod builtins;
 mod direnv;
 mod env_cwd;
+mod output_completeness;
 #[cfg(unix)]
 mod output_drain;
 mod process_control;

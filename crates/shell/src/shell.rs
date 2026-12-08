@@ -2131,7 +2131,10 @@ async fn read_output_bytes(
 			tokio::pin!(read_future);
 			match tokio::select! {
 				res = &mut read_future => res,
-				() = cancel_token.cancelled() => break,
+				() = cancel_token.cancelled() => {
+					incomplete = true;
+					break;
+				},
 			} {
 				Ok(0) => break,
 				Ok(n) => n,
@@ -2242,6 +2245,7 @@ async fn read_output(
 				}
 			};
 			let Some(res) = res else {
+				incomplete = true;
 				break;
 			};
 			match res {
@@ -2332,6 +2336,7 @@ async fn read_output_buffered(
 				}
 			};
 			let Some(res) = res else {
+				incomplete = true;
 				break;
 			};
 			match res {

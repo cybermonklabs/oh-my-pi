@@ -2151,11 +2151,14 @@ fn leftover_procs(shared: &Shared) -> (Vec<(Scope, ProcInfo)>, io::Result<()>) {
 	let mut groups = shared.state.groups.lock();
 	let me = std::process::id() as i32;
 	let (table, complete) = proc::scan();
-	// A scope whose members were not read stays while `alive` says so.
-	groups
-		.list
-		.retain(|s| table.iter().any(|p| s.contains(p)) || s.alive());
-	groups.next_sweep = groups.list.len() + SWEEP;
+	// An incomplete scan cannot prove a scope empty: a session's surviving
+	// members may have moved out of its leader's process group.
+	if complete.is_ok() {
+		groups
+			.list
+			.retain(|s| table.iter().any(|p| s.contains(p)) || s.alive());
+		groups.next_sweep = groups.list.len() + SWEEP;
+	}
 	let left = table
 		.into_iter()
 		.filter(|p| p.pid != me && p.state != ProcState::Zombie)

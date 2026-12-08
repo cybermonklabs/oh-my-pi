@@ -2631,6 +2631,7 @@ export class UnitTable {
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} cannot be restarted`);
 		if (!entry.proc) throw new Error(`Service ${entry.snapshot.key} was adopted and has no command to restart`);
 		await this.#stopEntry(entry, 2_000, "restarting");
+		if (!isTerminal(entry.snapshot.state)) throw new Error(`Service ${entry.snapshot.key} did not stop`);
 		await runtime.log?.close();
 		runtime.log =
 			entry.snapshot.policy.survive === "detached"

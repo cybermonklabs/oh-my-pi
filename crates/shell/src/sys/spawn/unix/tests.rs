@@ -1533,6 +1533,57 @@ fn leftovers_lists_and_kills_processes_that_outlive_their_command() {
 	}
 }
 
+/// A session can outlive its leader's group. Missing its only survivor in
+/// one scan must not make later complete scans forget the session.
+#[cfg(target_os = "linux")]
+#[test]
+fn leftovers_retain_an_unreadable_session_and_still_kill_readable_members() {
+	let env = EnvView::default();
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let a = sh("exec /usr/bin/perl -e '$SIG{HUP} = $SIG{TERM} = q(IGNORE); use POSIX (); my \
+	            $child = fork(); defined($child) or die; if ($child == 0) { POSIX::setpgid(0, 0) \
+	            == 0 or die; kill(q(STOP), $$); sleep 600; exit 0; } kill(q(STOP), $$); exit 0'");
+	let mut leader = s.spawn(spec(&a, &env, NEW)).unwrap();
+	let session = leader.pid() as i32;
+	// exec keeps the survivor a direct child of the session leader.
+	let hidden = KillOnDrop(child_of(session));
+	until("survivor stopped in another group and leader stopped", || {
+		proc::info(hidden.0.pid)
+			.is_some_and(|p| p.state == ProcState::Stopped && p.sid == session && p.pgid == p.pid)
+			&& proc::info(session).is_some_and(|p| p.state == ProcState::Stopped)
+	});
+	leader.signal(Signal::Cont).unwrap();
+	assert_eq!(wait(&mut leader), ExitStatus::Exited(0));
+	drop(leader);
+	assert!(!super::group_alive(session), "the session leader's group is gone");
+
+	let a = argv(&["/bin/sleep", "600"]);
+	let mut readable = s.spawn(spec(&a, &env, NEW)).unwrap();
+	until("readable member entered its session", || {
+		proc::info(readable.pid() as i32).is_some_and(|p| p.sid == readable.pid() as i32)
+	});
+	let failures = proc::fail_reads(vec![(Some(hidden.0.pid), libc::EACCES)]);
+	let listed = s.leftovers();
+	let killed = s.kill_leftovers();
+	drop(failures);
+	assert_eq!(listed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+	assert_eq!(killed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+	assert_eq!(wait(&mut readable), ExitStatus::Signaled(Signal::Kill));
+	drop(readable);
+	assert!(
+		proc::info(hidden.0.pid)
+			.is_some_and(|p| p.start == hidden.0.start && p.state != ProcState::Zombie),
+		"the unreadable survivor was not signalled blindly"
+	);
+
+	let left = s.leftovers().unwrap();
+	assert_eq!(left.len(), 1, "{left:?}");
+	assert_eq!((left[0].pid, left[0].group), (hidden.0.pid as u32, session as u32));
+	assert_eq!(s.kill_leftovers().unwrap(), left);
+	until("session survivor killed", || proc::ended(hidden.0.pid));
+	assert!(s.leftovers().unwrap().is_empty());
+}
+
 /// A spawner whose externals a [`Parker`](crate::sys::Parker) waits for.
 #[cfg(target_os = "linux")]
 fn parked_spawner(grace: Duration) -> NativeSpawner {

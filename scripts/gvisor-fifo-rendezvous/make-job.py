@@ -64,14 +64,21 @@ load_on() {{
   for i in $(seq 1 {load}); do ( while :; do :; done ) & p=$!; PIDS+=("$p"); STARTS+=("$(start_of "$p")"); done
 }}
 load_off() {{
-  local i
+  local i current failed=0
   for i in "${{!PIDS[@]}}"; do
-    if [ -n "${{STARTS[$i]:-}}" ] && [ "$(start_of "${{PIDS[$i]}}")" = "${{STARTS[$i]}}" ]; then
-      kill -KILL "${{PIDS[$i]}}" 2> /dev/null || :
+    if [ -n "${{STARTS[$i]:-}}" ] && current=$(start_of "${{PIDS[$i]}}") && [ "$current" = "${{STARTS[$i]}}" ]; then
+      if kill -KILL "${{PIDS[$i]}}" 2> /dev/null; then
+        wait "${{PIDS[$i]}}" 2> /dev/null || :
+      else
+        failed=1
+      fi
+    else
+      echo "Error: cannot verify load job ${{PIDS[$i]}}; leaving it unsignalled" >&2
+      failed=1
     fi
-    wait "${{PIDS[$i]}}" 2> /dev/null || :
   done
   PIDS=(); STARTS=()
+  return "$failed"
 }}
 trap load_off EXIT
 trap 'exit 130' INT

@@ -486,3 +486,22 @@ it("can stop a restarted unit after an earlier unpinned stop ended by the child'
 		expect(signalReaches(nextPid)).toBe(false);
 	});
 }, 20_000);
+
+it("refuses to restart a live unpinnable generation and completes its pending stop after pin recovery", async () => {
+	await withMarklessUnit(false, async (table, _store, pid, _mark, _dbPath, failing) => {
+		failing.now = true;
+		const before = await snapshotOf(table);
+		await expect(table.restart({ op: "restart", unit: REF })).rejects.toThrow(`Service ${KEY} did not stop`);
+		const after = await snapshotOf(table);
+		expect(after.state).toBe("stopping");
+		expect(after.generation).toBe(before.generation);
+		expect(after.pids).toEqual([pid]);
+		expect(signalReaches(pid)).toBe(true);
+
+		failing.now = false;
+		const stopped = await waitForExit(table);
+		expect(stopped.generation).toBe(before.generation);
+		expect(stopped.pids).toEqual([]);
+		expect(signalReaches(pid)).toBe(false);
+	});
+}, 20_000);
