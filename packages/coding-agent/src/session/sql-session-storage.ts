@@ -3061,7 +3061,11 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/**
 	 * A sweep of the expired lease rows, which the heartbeat of a store that claims runs once an hour
 	 * (see `SqlSessionStorageBackend.sweepExpiredLeases`): the session ids it deleted, or `undefined`
-	 * when another store of the database swept within the hour, or this store claims nothing.
+	 * when another store of the database swept within the hour, or this store claims nothing. On MySQL
+	 * and MariaDB, the marker transaction retries deadlock-victim rollbacks and MariaDB snapshot conflicts,
+	 * up to five attempts. If all five fail with such conflicts, it rejects with the last error unchanged.
+	 * Before MariaDB 10.6 only the marker transaction retries. A conflict in the later candidate read or
+	 * per-row transactions answers `undefined`.
 	 */
 	sweepExpiredLeases(): Promise<string[] | undefined> {
 		return this.#backend.sweepExpiredLeases();
@@ -4328,9 +4332,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * MariaDB before 10.6 has no `SKIP LOCKED`: there the marker is taken in a transaction of its own, and
 	 * each row then in one of its own, locked `FOR UPDATE NOWAIT` (a refused lock leaves the row, and ends
 	 * only that transaction, as a refused `NOWAIT` read ends the whole transaction there) and deleted when it
-	 * is still that old. Answers the session ids it deleted, or `undefined` when it did not sweep:
-	 * another store swept within the interval or sweeps now, or the store claims nothing. The heartbeat runs
-	 * it once an interval, the first an interval after the store opened.
+	 * is still that old. On MySQL and MariaDB the marker transaction retries deadlock-victim rollbacks and
+	 * MariaDB snapshot conflicts, up to {@link WRITE_ATTEMPTS} attempts. Each attempt uses a new transaction
+	 * and read view. From MySQL 8 and MariaDB 10.6 that transaction also deletes the rows with `SKIP LOCKED`.
+	 * If all attempts abort with such conflicts, the sweep rejects with the last error unchanged. Each aborted
+	 * attempt rolls back its marker and deletes. Before MariaDB 10.6 the later candidate read and per-row
+	 * transactions do not retry. A conflict there answers `undefined` and keeps the committed marker and any
+	 * earlier deletes. Otherwise the sweep answers the session ids it deleted, or `undefined` when another
+	 * store swept within the interval or sweeps now, or the store claims nothing. The heartbeat runs it once
+	 * an interval, the first an interval after the store opened.
 	 */
 	async sweepExpiredLeases(): Promise<string[] | undefined> {
 		const lease = this.#q.lease;
@@ -4344,6 +4354,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			host: os.hostname(),
 			pid: process.pid,
 		};
+		let retryingSweepTransaction = false;
 		try {
 			if (this.#adapter === "postgres") {
 				const { sweep } = lease;
@@ -4358,6 +4369,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!sweepCandidates || !sweepLock || !sweepRowLock || !sweepDelete) return undefined;
 			const skipsLocked = mysqlSkipsLocked(this.#mysqlVersion);
 			let swept: string[] | undefined;
+			retryingSweepTransaction = true;
 			await this.#transaction("leaseSweep", async transaction => {
 				swept = undefined;
 				const [marker] = (await run(transaction, lease.sweepMarker, values)) as SweepMarkerRow[];
@@ -4377,6 +4389,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				swept = deleted;
 			});
+			retryingSweepTransaction = false;
 			if (swept === undefined || skipsLocked) return swept;
 			const deleted: string[] = [];
 			for (const sessionId of sessionIds(await run(this.#client, sweepCandidates, values))) {
@@ -4395,9 +4408,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			return deleted;
 		} catch (err) {
-			// MySQL exhausted its transaction retries: an abort does not mean another store swept.
-			if (this.#adapter === "mysql" && isRetryableConflict(err)) throw err;
-			// Another store's sweep holds the marker, inserted it first, or met it in a deadlock: that store sweeps.
+			// Only this transaction exhausted retries; older MariaDB's later stages never used that bound.
+			if (retryingSweepTransaction && isRetryableConflict(err)) throw err;
+			// A marker refusal, or a conflict in older MariaDB's later stages, keeps its existing no-sweep answer.
 			if (isLockTimeoutError(err) || isPrimaryKeyViolation(err) || isRetryableConflict(err)) return undefined;
 			throw err;
 		}
