@@ -907,8 +907,9 @@ async function loadAndRequireTarget(entry: string): Promise<Record<string, unkno
 }
 
 /**
- * The deep chain to ESM pkg-e ({@link deepChainFiles}), whose entry requires
- * pkg-e only inside the string of a direct eval, which the analysis does not
+ * The deep chain to ESM pkg-e ({@link deepChainFiles}), whose entry captures
+ * the require Bun provides as `localRequire` outside a direct eval, and
+ * requires pkg-e only inside the eval string, which the analysis does not
  * read: no other use of a require function in the graph leaves the analysis.
  */
 function evalDeepChainFiles(fixtureId: string): Record<string, string> {
@@ -916,9 +917,10 @@ function evalDeepChainFiles(fixtureId: string): Record<string, string> {
 		...deepChainFiles(fixtureId, "pkg-e"),
 		"index.ts": [
 			'import { objFromTarget, versionFromTarget } from "pkg-p";',
+			"const localRequire = require;",
 			"export const direct = objFromTarget;",
 			"export const directVersion = versionFromTarget;",
-			`export function requireTarget() { return eval('require("pkg-e")'); }`,
+			`export function requireTarget() { return eval('localRequire("pkg-e")'); }`,
 			ENTRY_DEFAULT_EXPORT,
 		].join("\n"),
 	};
@@ -4742,7 +4744,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 			expectOneEditedModule(added, second, {
 				...deepChainReaches("pkg-e"),
-				other: `the entry's requireTarget(), a direct eval('require("pkg-e")'), called after the load returned`,
+				other: `the entry's requireTarget(), a direct eval('localRequire("pkg-e")') of the require the entry captures, called after the load returned`,
 			});
 		});
 	});
