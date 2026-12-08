@@ -629,15 +629,27 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						if (!deadline.expired) onUpdate(partialResult);
 					}
 				: onUpdate;
-		const executeContext: AgentToolContext | undefined =
-			deadline && context?.addAdditionalContext
-				? {
-						...context,
-						addAdditionalContext: additional => {
-							if (!deadline.expired) context.addAdditionalContext?.(additional);
-						},
-					}
-				: context;
+		let executeContext = context;
+		if (deadline && context && (context.addAdditionalContext || context.toolCall?.earlierSettled)) {
+			executeContext = { ...context };
+			if (context.addAdditionalContext) {
+				executeContext.addAdditionalContext = additional => {
+					if (!deadline.expired) context.addAdditionalContext?.(additional);
+				};
+			}
+			const inheritedToolCall = context.toolCall;
+			if (inheritedToolCall?.earlierSettled) {
+				executeContext.toolCall = {
+					...inheritedToolCall,
+					earlierSettled: matches => {
+						// A nested dispatch must pause its own clock as well as the inherited loop clock.
+						const earlier = inheritedToolCall.earlierSettled?.(matches);
+						if (!earlier) return earlier;
+						return earlier.finally(deadline.hold());
+					},
+				};
+			}
+		}
 
 		try {
 			deadline?.start();
