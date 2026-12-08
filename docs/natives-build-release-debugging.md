@@ -309,7 +309,7 @@ In compiled mode (`PI_COMPILED`, Bun embedded URL markers, or populated embedded
 2. If the embedded manifest matches platform and version, the loader selects its one `file`. It decompresses a missing or wrong-sized addon from its embedded `<addon>.node.zst` frame into the hash-named directory. It checks the decompressed bytes against that file's SHA-256 before publication.
 3. Runtime candidate order includes:
    - extracted versioned cache path, if available,
-   - versioned cache dir,
+   - flat versioned-cache paths, only when no matching addon is embedded,
    - legacy compiled-binary dir (`%LOCALAPPDATA%/omp` on Windows, `~/.local/bin` elsewhere),
    - package/executable directories.
 4. The first successfully loaded addon that passes release validation (including legacy identity/compatibility rules) is returned.
