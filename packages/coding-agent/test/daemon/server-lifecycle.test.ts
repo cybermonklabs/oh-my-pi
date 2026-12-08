@@ -9,7 +9,7 @@ import { FileLock, IpcServer, Process, TouchBroker } from "@oh-my-pi/pi-natives"
 import * as utils from "@oh-my-pi/pi-utils";
 import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { isSameProcess, processStartTime } from "../../src/daemon/children";
-import { daemonDbPath, daemonEndpoint, daemonLockPath, daemonTouchEndpoint } from "../../src/daemon/paths";
+import { daemonDbPath, daemonEndpoint, daemonTouchEndpoint } from "../../src/daemon/paths";
 import {
 	DAEMON_DIR_ENV,
 	DAEMON_IDLE_EXIT_GRACE_ENV,
@@ -47,6 +47,7 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 	let shutdown: (() => Promise<void>) | undefined;
 	let bound: PromiseWithResolvers<void>;
 	let afterBind: (() => Promise<void>) | undefined;
+	let scopeLeasePath: string | undefined;
 	let onRelease: (() => void) | undefined;
 	let closedAtRelease: boolean | undefined;
 	const transports: Array<IpcServer | TouchBroker> = [];
@@ -78,6 +79,7 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 		running = undefined;
 		shutdown = undefined;
 		afterBind = undefined;
+		scopeLeasePath = undefined;
 		onRelease = undefined;
 		closedAtRelease = undefined;
 		bound = Promise.withResolvers<void>();
@@ -97,12 +99,13 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 			}
 			return register(id, cleanup, options);
 		});
-		let capturedLock = false;
+		// Record the first acquired native lock in or beside this scope, not a fixed lease filename.
+		const scope = path.resolve(runtimeDir);
 		const acquire = FileLock.tryAcquire.bind(FileLock);
 		vi.spyOn(FileLock, "tryAcquire").mockImplementation(lockPath => {
 			const lock = acquire(lockPath);
-			if (capturedLock || lockPath !== daemonLockPath() || !lock.acquired) return lock;
-			capturedLock = true;
+			if (scopeLeasePath !== undefined || !lockPath.startsWith(scope) || !lock.acquired) return lock;
+			scopeLeasePath = lockPath;
 			const release = lock.release.bind(lock);
 			vi.spyOn(lock, "release").mockImplementation(() => {
 				closedAtRelease = liveTransports.size === 0;
@@ -167,14 +170,27 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 		return connection;
 	}
 
+	function recordedLeasePath(): string {
+		if (scopeLeasePath === undefined) throw new Error("the daemon took no scope lease");
+		return scopeLeasePath;
+	}
+
 	function expectLockReleased(): void {
-		const lock = FileLock.tryAcquire(daemonLockPath());
+		const lock = FileLock.tryAcquire(recordedLeasePath());
 		try {
 			expect(lock.acquired).toBe(true);
 		} finally {
 			lock.release();
 		}
 	}
+
+	it("releases its scope lease when an empty token makes startup fail before the daemon runs", async () => {
+		await Bun.write(path.join(runtimeDir, "token"), "");
+
+		expect(await start()).toMatchObject({ name: "DaemonStartError", cause: { code: "EEXIST" } });
+		expect(transports).toHaveLength(0);
+		expectLockReleased();
+	}, 15_000);
 
 	it("closes both endpoints and releases its lock when the runtime dir disappears during bind", async () => {
 		const endpoint = daemonEndpoint();
@@ -245,7 +261,7 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 		await bound.promise;
 
 		const stopped = shutdown!();
-		expect(FileLock.isHeld(daemonLockPath())).toBe(true);
+		expect(FileLock.isHeld(recordedLeasePath())).toBe(true);
 		expect(closedAtRelease).toBeUndefined();
 		await expect(DaemonConn.connect(daemonEndpoint(), TOKEN, () => {})).rejects.toThrow();
 		returnBind.resolve();
