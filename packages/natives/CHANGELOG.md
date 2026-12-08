@@ -16,6 +16,11 @@
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 - A walk of a host directory that does not follow symlinks (`grep()`, `grep -r`, `rg`, `find -delete` without `-L`, `ast-grep` and `astGrep`/`astEdit` without following links) no longer reads, rewrites or deletes a file through a symlink swapped in after the walk listed it: the file is reached below the walk's own open root, and a swapped directory makes that file's read, write or removal fail instead of reaching outside the tree
 - `find -delete` reports a failed removal as GNU find does (`find: cannot delete 'path': reason`, exit status 1), and `find . -delete` keeps `.` without an error
+- Under gVisor releases before 20261109.0 (GKE Sandbox among them), which follow a symlink to a directory despite `O_NOFOLLOW` when `O_DIRECTORY` is set, such a walk and `readFileBeneath()` no longer enter a directory swapped for a symlink, or a symlink on the way to the file: unless the kernel was seen refusing such a link (probed once per process on `/proc/self`), each directory the walk opens is opened with `O_NOFOLLOW` and without `O_DIRECTORY`, which gVisor honours, and refused unless `fstat` shows a directory
+- Under those gVisor releases, the bash tool's `rm -r` no longer deletes files outside the tree it removes through a directory swapped for a symlink while it runs: it enters, and lists for `-i`, only the directory it found at the name, by device and inode, and reports any other as `Not a directory`
+- `find` without `-L` or `-H` no longer walks, or deletes below, a symlink put in place of its starting point after find checked it, on any kernel: the starting point opens without following a symlink there
+- The bash tool's `rm -r` no longer empties the target of a symlink put in place of its operand after rm checked it, on any kernel: the operand opens without following a symlink, as the directory `lstat` found, and any other is reported as `Not a directory`
+- Under gVisor releases before 20261109.0, `mv` of a directory across filesystems no longer deletes files outside the moved tree through a directory swapped for a symlink: it removes the copied source, and a directory it replaces, with `rm -r`'s walk
 
 ## [19.4.8] - 2026-12-07
 

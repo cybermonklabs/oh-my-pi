@@ -94,6 +94,16 @@ Three search-related builtins are worth calling out:
 
 Walks rooted on a local filesystem (`find`, `fd`, `rg`, `grep -r`, and the `grep`/`glob` natives) list network mounts below the root (NFS, SMB, autofs, sshfs, …; read from the mount table in `crates/xfs/src/fs/mounts.rs`) but do not descend into them; name the mount as the search root to walk it. ovnfs mounts are always walked. The ordered traversal behind `find` lists the next directories ahead on the blocking pool while listings are slow (network filesystems, cold caches) and stays serial while they are fast.
 
+Symlinks swapped in during a walk:
+
+- `grep -r`, `rg`, `fd` and `find` walk with `omp-xfs`. A walk that does not follow symlinks opens each directory relative to its parent, without following a symlink there. `find` without `-L` or `-H` checks its starting point with `lstat`, and opens it the same way. `grep -r`, `rg` and `fd` follow a starting point that is a symlink, as GNU grep, ripgrep and fd do.
+- `rm -r`, and `mv` of a directory across filesystems, remove with `rm`'s descriptor walk. It opens each directory, the operand included, only as the directory that `lstat` found.
+- `chmod -R` walks by path, so it follows a directory that is swapped for a symlink at any depth.
+- `du` walks by path, so it follows a directory that is swapped for a symlink at any depth.
+- `cp -r` walks its source and destination by path, so it follows a directory that is swapped for a symlink at any depth.
+- `ls -R` walks by path, so it follows a directory that is swapped for a symlink at any depth.
+- `diff -r` walks both trees by path, so it follows a directory that is swapped for a symlink at any depth.
+
 Each builtin runs inside the shell process (no `fork`/`exec`) against the `omp-builtins` `Host` view of the shell (`src/host.rs`): stdio routes through the command's (possibly piped/redirected) file descriptors, path operands resolve against the shell working directory, the shell's exported environment is visible, and abort/timeout cancellation is honored. Because these builtins shadow system binaries, registration is gated (`ExtrasGate` in `crates/shell/src/extras.rs`, built in `crates/shell/src/tools/mod.rs`):
 
 - `PI_DISABLE_UUTILS_BUILTINS` disables the whole utility set (bare names resolve to system binaries again),
