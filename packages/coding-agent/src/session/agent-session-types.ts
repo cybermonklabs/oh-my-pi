@@ -30,6 +30,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { AnySetting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import type { MemoryPublicationStamp } from "../memory-backend/publication";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import type { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
@@ -528,6 +529,8 @@ export interface AgentSessionConfig {
 	advisorContextPrompt?: string;
 	/** Memory backend developer instructions rendered for advisor sessions. */
 	advisorMemoryPrompt?: string;
+	/** Clear generation read before the SDK's first memory instruction/recall read. */
+	memoryPublication?: MemoryPublicationStamp;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
 	/** Config problems collected during WATCHDOG.yml discovery. */

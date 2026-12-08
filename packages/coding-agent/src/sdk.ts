@@ -192,6 +192,7 @@ import {
 	withoutDeliveredRecall,
 } from "./memory-backend/recall-entry";
 import { cfgMemoryBackend } from "./memory-backend/settings";
+import { isPublishedMemoryCurrent, memoryPublicationStamp } from "./memory-backend/publication";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import { shutdownMnemopiEmbedClient } from "./mnemopi/embed-client";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -4596,6 +4597,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
+		const memoryOwner = { sessionManager };
 		const renderSystemPrompt: SystemPromptRebuilder = async (toolNames, tools, xdev, listedSkills) => {
 			const promptCwd = sessionManager.getCwd();
 			// The settings this build renders from: the session's, or inside a settings frame (`ToolSession.settings`:
@@ -4660,6 +4662,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
+			const memoryStamp = memoryPublicationStamp(memoryOwner);
 			const backendInstructions = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
 						taskDepth,
@@ -4670,7 +4673,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// hindsight instructions) wrapped as shared background knowledge; the
 			// tool-availability caveat lives in the wrapper template. It goes out with
 			// this build's commit, never for a build the session refuses or keeps out.
-			const advisorMemory = { prompt: formatAdvisorMemoryPrompt(backendInstructions) };
+			const advisorMemory = {
+				prompt: isPublishedMemoryCurrent(memoryOwner, memoryStamp)
+					? formatAdvisorMemoryPrompt(backendInstructions)
+					: undefined,
+				stamp: memoryStamp,
+			};
 			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings);
 			// Unset only during the initial build; the agent is constructed with them. The request switches follow
 			// the settings the requests read, so a switch changes with the prompt that describes it.
@@ -5361,6 +5369,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
+				const memoryReady = session.capturePublishedMemoryRequest(streamOptions?.signal);
 				mainRequest = undefined;
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
@@ -5415,11 +5424,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					loopHold?.onDispatch?.();
 				};
 				const beforeDispatch: DispatchHold = loopHold
-					? Object.assign(() => loopHold(), {
-							...(loopHold.isClosed ? { isClosed: () => loopHold.isClosed?.() === true } : {}),
-							onDispatch: markDispatched,
-						})
-					: Object.assign(() => {}, { onDispatch: markDispatched });
+					? Object.assign(
+							async () => {
+								await loopHold();
+								memoryReady();
+							},
+							{
+								...(loopHold.isClosed ? { isClosed: () => loopHold.isClosed?.() === true } : {}),
+								onDispatch: markDispatched,
+							},
+						)
+					: Object.assign(memoryReady, { onDispatch: markDispatched });
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
@@ -5679,6 +5694,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
 			advisorMemoryPrompt: advisorMemory?.prompt,
+			memoryPublication: advisorMemory?.stamp,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
 			advisorConfigs: discoveredAdvisors.advisors,

@@ -17,18 +17,12 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { startMemoryStartupTask } from "@oh-my-pi/pi-coding-agent/memories";
 import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDbPath, logger, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 interface SessionLike {
-	sessionManager: {
-		getSessionFile: () => string;
-		getSessionDir: () => string;
-		getSessionId: () => string;
-		getCwd: () => string;
-		getStorage: () => SessionStorage;
-	};
+	sessionManager: SessionManager;
 	settings: Settings;
 	model: Model;
 	modelRegistry: ModelRegistryLike;
@@ -110,15 +104,10 @@ describe("issue #846: phase1 stage1 failures must be logged", () => {
 		});
 		const model = createModel();
 		const modelRegistry = createModelRegistry(model);
+		const sessionManager = await SessionManager.open(sessionFile, sessionDir);
+		await sessionManager.close();
 		const session: SessionLike = {
-			sessionManager: {
-				getSessionFile: () => sessionFile,
-				getSessionDir: () => sessionDir,
-				getSessionId: () => "current-thread",
-				getCwd: () => agentDir,
-				// Memories read past sessions, and each claimed rollout, through the session's storage.
-				getStorage: () => new FileSessionStorage(),
-			},
+			sessionManager,
 			settings,
 			model,
 			modelRegistry,

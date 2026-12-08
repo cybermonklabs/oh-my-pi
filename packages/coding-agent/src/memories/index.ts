@@ -27,6 +27,13 @@ import {
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import {
+	beginMemoryClear,
+	invalidateMemoryPublication,
+	memoryClearsStarted,
+	type MemoryClearSession,
+	memoryReadGeneration,
+} from "../memory-backend/publication";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
 import type { MemoryBackendSaveInput, MemoryBackendSaveResult } from "../memory-backend/types";
 import consolidationTemplate from "../prompts/memories/consolidation.md" with { type: "text" };
@@ -213,6 +220,7 @@ function memoryConversationStarted(session: MemoryInstructionSession): boolean {
 /** The consolidated memory a prompt build read from one memory root ({@link buildMemoryToolDeveloperInstructions}). */
 interface CachedMemoryToolDeveloperInstructions {
 	root: string;
+	generation: number;
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
 }
 
@@ -227,20 +235,16 @@ interface LocalMemoryState {
 	entry: CachedMemoryToolDeveloperInstructions | undefined;
 	/** A startup's summary, for the session it read it for, while the rebuild that may publish it renders. */
 	candidate: (CachedMemoryToolDeveloperInstructions & { sessionId: string }) | undefined;
-	/** Clears of the session's memory started ({@link clearMemoryToolDeveloperInstructionsCache}). */
-	clears: number;
-	/** Clears still removing the memory files ({@link clearMemoryData}). */
-	clearing: number;
 	/** Transcripts the session moved to: each new one, and the one a failed session switch puts back. */
 	transcripts: number;
 }
 
-const localMemoryBySessionManager = new WeakMap<MemoryInstructionSession["sessionManager"], LocalMemoryState>();
+const localMemoryBySessionManager = new WeakMap<object, LocalMemoryState>();
 
 function localMemoryState(session: MemoryInstructionSession): LocalMemoryState {
 	let state = localMemoryBySessionManager.get(session.sessionManager);
 	if (!state) {
-		state = { entry: undefined, candidate: undefined, clears: 0, clearing: 0, transcripts: 0 };
+		state = { entry: undefined, candidate: undefined, transcripts: 0 };
 		localMemoryBySessionManager.set(session.sessionManager, state);
 	}
 	return state;
@@ -256,12 +260,13 @@ interface MemoryReadStart {
  * The start of a read of the memory files: undefined while a clear runs, whose removal of the files the read may see
  * half done. A read keeps what it read only while no clear and no other transcript came since it started.
  */
-function memoryReadStart(state: LocalMemoryState): MemoryReadStart | undefined {
-	return state.clearing > 0 ? undefined : { clears: state.clears, transcripts: state.transcripts };
+function memoryReadStart(session: MemoryInstructionSession, state: LocalMemoryState): MemoryReadStart | undefined {
+	const generation = memoryReadGeneration(session);
+	return generation === undefined ? undefined : { clears: generation, transcripts: state.transcripts };
 }
 
-function memoryReadKept(state: LocalMemoryState, start: MemoryReadStart): boolean {
-	return state.clears === start.clears && state.transcripts === start.transcripts;
+function memoryReadKept(session: MemoryInstructionSession, state: LocalMemoryState, start: MemoryReadStart): boolean {
+	return memoryReadGeneration(session) === start.clears && state.transcripts === start.transcripts;
 }
 
 async function readMemoryToolDeveloperInstructionsSnapshot(
@@ -314,18 +319,24 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
  * in flight cannot refill it from the old files; {@link clearMemoryData} also excludes reads started during its
  * asynchronous file removal.
  */
-export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
+export function clearMemoryToolDeveloperInstructionsCache(
+	session:
+		| {
+				sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile">;
+				invalidatePublishedMemory?(): void;
+			}
+		| undefined,
+): void {
 	if (!session) return;
-	const state = localMemoryState(session);
-	state.clears++;
-	state.entry = undefined;
-	state.candidate = undefined;
+	invalidateMemoryPublication(session);
+	session.invalidatePublishedMemory?.();
+	localMemoryBySessionManager.delete(session.sessionManager);
 }
 
 /** What a transcript leaves in its session's local memory ({@link localMemoryConversationTracking}). */
 export interface LocalMemoryConversationTracking {
 	readonly entry: CachedMemoryToolDeveloperInstructions | undefined;
-	readonly clears: number;
+	readonly clears: number | undefined;
 }
 
 /**
@@ -334,7 +345,7 @@ export interface LocalMemoryConversationTracking {
  */
 export function localMemoryConversationTracking(session: MemoryInstructionSession): LocalMemoryConversationTracking {
 	const state = localMemoryBySessionManager.get(session.sessionManager);
-	return { entry: state?.entry, clears: state?.clears ?? 0 };
+	return { entry: state?.entry, clears: memoryReadGeneration(session) };
 }
 
 /**
@@ -350,10 +361,10 @@ export function restoreLocalMemoryConversationTracking(
 	// A session whose builds never read its local memory has none to put back, no read or candidate in flight, and no
 	// clear: a clear creates the state.
 	const state = localMemoryBySessionManager.get(session.sessionManager);
-	if (!state) return true;
+	if (!state) return tracking.clears !== undefined && memoryClearsStarted(session) === tracking.clears;
 	state.transcripts++;
 	state.candidate = undefined;
-	const kept = state.clears === tracking.clears;
+	const kept = tracking.clears !== undefined && memoryClearsStarted(session) === tracking.clears;
 	state.entry = kept ? tracking.entry : undefined;
 	return kept;
 }
@@ -391,11 +402,11 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
-	isActive: () => boolean,
+	isActive: () => boolean = () => true,
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
 	const state = localMemoryState(session);
-	const start = memoryReadStart(state);
+	const start = memoryReadStart(session, state);
 	if (!start) return;
 	const owner = session.sessionManager;
 	const sessionId = owner.getSessionId();
@@ -408,7 +419,7 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 		session.sessionManager === owner &&
 		owner.getSessionId() === sessionId &&
 		getMemoryRoot(agentDir, owner.getCwd()) === root &&
-		memoryReadKept(state, start) &&
+		memoryReadKept(session, state, start) &&
 		isActive() &&
 		!session.isStreaming &&
 		!session.withholdsPromptChange &&
@@ -416,12 +427,12 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	await session.runToolRegistryMutation(async () => {
 		if (!adoptable()) return;
 		const learned = state.entry?.root === root ? (state.entry.snapshot?.learned ?? "") : "";
-		const candidate = { sessionId, root, snapshot: current && { summary: current.summary, learned } };
+		const candidate = { sessionId, root, generation: start.clears, snapshot: current && { summary: current.summary, learned } };
 		state.candidate = candidate;
 		try {
 			await session.refreshBaseSystemPrompt(() => state.candidate === candidate && adoptable(), {
 				onPublished: () => {
-					state.entry = { root, snapshot: candidate.snapshot };
+					state.entry = { root, snapshot: candidate.snapshot, generation: start.clears };
 				},
 			});
 		} finally {
@@ -459,14 +470,20 @@ export async function buildMemoryToolDeveloperInstructions(
 
 	const state = localMemoryState(session);
 	const candidate = state.candidate;
-	if (candidate?.root === root && candidate.sessionId === session.sessionManager.getSessionId()) {
+	if (
+		candidate?.root === root &&
+		candidate.sessionId === session.sessionManager.getSessionId() &&
+		candidate.generation === memoryReadGeneration(session)
+	) {
 		return renderMemoryToolDeveloperInstructionsSnapshot(candidate.snapshot, settings);
 	}
-	if (state.entry?.root === root) return renderMemoryToolDeveloperInstructionsSnapshot(state.entry.snapshot, settings);
+	if (state.entry?.root === root && state.entry.generation === memoryReadGeneration(session)) {
+		return renderMemoryToolDeveloperInstructionsSnapshot(state.entry.snapshot, settings);
+	}
 
-	const start = memoryReadStart(state);
+	const start = memoryReadStart(session, state);
 	const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (start && memoryReadKept(state, start)) state.entry = { root, snapshot };
+	if (start && memoryReadKept(session, state, start)) state.entry = { root, snapshot, generation: start.clears };
 	return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 }
 
@@ -478,11 +495,10 @@ export async function buildMemoryToolDeveloperInstructions(
 export async function clearMemoryData(
 	agentDir: string,
 	cwd: string,
-	session?: MemoryInstructionSession,
+	session?: MemoryClearSession,
 ): Promise<void> {
-	const state = session && localMemoryState(session);
-	clearMemoryToolDeveloperInstructionsCache(session);
-	if (state) state.clearing++;
+	const finishClear = beginMemoryClear(session);
+	if (session) localMemoryBySessionManager.delete(session.sessionManager);
 	try {
 		const db = openMemoryDb(getAgentDbPath(agentDir));
 		try {
@@ -492,7 +508,7 @@ export async function clearMemoryData(
 		}
 		await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
 	} finally {
-		if (state) state.clearing--;
+		finishClear();
 	}
 }
 

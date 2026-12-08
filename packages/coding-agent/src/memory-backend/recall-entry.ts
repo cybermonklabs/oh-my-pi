@@ -12,6 +12,7 @@
 import { once } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
+import { MEMORY_CLEAR_ENTRY_TYPE } from "./publication";
 import type { MemoryBackendId } from "./types";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
@@ -100,6 +101,11 @@ function isRecalledMemories(value: unknown): value is RecalledMemory[] {
 	);
 }
 
+/** A clear ends recall reuse on this selected branch without rewriting its history. */
+function resetsMemoryRecall(entry: SessionEntry): boolean {
+	return entry.type === "reset_boundary" || (entry.type === "custom" && entry.customType === MEMORY_CLEAR_ENTRY_TYPE);
+}
+
 function isMemoryRecallEntryData(data: unknown): data is MemoryRecallEntryData {
 	return (
 		typeof data === "object" &&
@@ -146,7 +152,7 @@ function newestRecordedRecall(
 ): MemoryRecallEntryData | undefined {
 	for (let index = from; index >= 0; index--) {
 		const entry = branch[index];
-		if (entry.type === "reset_boundary") return undefined;
+		if (resetsMemoryRecall(entry)) return undefined;
 		const recall = recordedRecall(entry);
 		if (recall?.text === text) return recall;
 	}
@@ -194,7 +200,7 @@ export function findPersistedRecall(
 	let reported: RecalledMemory[] | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
-		if (entry.type === "reset_boundary") return undefined;
+		if (resetsMemoryRecall(entry)) return undefined;
 		if (entry.type === "message") {
 			turnFollowed = true;
 		} else if (entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
@@ -234,7 +240,7 @@ export function findDeliveredRecall(
 ): string | undefined {
 	const live = scope && once(scope);
 	for (let index = branch.length - 1; index >= 0; index--) {
-		if (branch[index].type === "reset_boundary") return undefined;
+		if (resetsMemoryRecall(branch[index])) return undefined;
 		const hidden = hiddenRecallOf(branch, index, live);
 		if (hidden !== undefined) return hidden;
 	}
@@ -276,7 +282,7 @@ export function findConversationRecall(
 	let turnFollowed = false;
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index];
-		if (entry.type === "reset_boundary") return undefined;
+		if (resetsMemoryRecall(entry)) return undefined;
 		if (entry.type === "message") {
 			turnFollowed = true;
 			continue;
@@ -302,7 +308,7 @@ export function findDeliveredRecallChanges(
 	const live = once(scope);
 	const start =
 		branch.findLastIndex(entry => {
-			if (entry.type === "reset_boundary") return true;
+			if (resetsMemoryRecall(entry)) return true;
 			const recall = recordedRecall(entry);
 			return recall !== undefined && recall.scope === live();
 		}) + 1;

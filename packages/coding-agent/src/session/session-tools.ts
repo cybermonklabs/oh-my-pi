@@ -58,6 +58,14 @@ import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { sameItems } from "@oh-my-pi/pi-tui/native/memo";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import {
+	type AdvisorMemoryBuild,
+	isPublishedMemoryCurrent,
+	MEMORY_CLEAR_ENTRY_TYPE,
+	MemoryPublicationError,
+	type MemoryPublicationStamp,
+	memoryReadGeneration,
+} from "../memory-backend/publication";
+import {
 	appendRecallBlock,
 	type ConversationRecall,
 	findDeliveredRecall,
@@ -128,7 +136,7 @@ import {
 	SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE,
 	systemPromptDigest,
 } from "./append-only-system-prompt";
-import type { CustomMessage } from "./messages";
+import { assistantTurnProducedOutput, type CustomMessage } from "./messages";
 import {
 	changedSections,
 	isPromptSectionKind,
@@ -158,6 +166,7 @@ import {
 export interface TurnSystemPromptSnapshot {
 	override: string[] | undefined;
 	lastOverride: { prompt: string[]; base: string[] } | undefined;
+	memoryPublication: MemoryPublicationStamp | undefined;
 	prepared: boolean;
 	agentPrompt: string[];
 }
@@ -231,7 +240,7 @@ export interface SessionToolsHost {
 	 * Sets the memory block the session's advisors read from then on: what a build carried ({@link
 	 * SystemPromptRebuilder}) once a commit made that build the base prompt.
 	 */
-	setAdvisorMemoryPrompt(memoryPrompt: string | undefined): void;
+	setAdvisorMemoryPrompt?(memoryPrompt: string | undefined): void;
 	/**
 	 * Records what the recall the memory backend adopted leaves the conversation carrying: `recall`, as a hidden
 	 * `memory-recall` message or as the system prompt's own last block (undefined when the backend adopted none), and
@@ -312,6 +321,8 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	 * carries forward a base another rebuild published. With it, the rebuild commits its render or nothing.
 	 */
 	onPublished?: () => void;
+	/** A clear repair must publish its render, including an unchanged empty prompt. */
+	memoryRepair?: boolean;
 }
 
 /**
@@ -343,7 +354,7 @@ export type SystemPromptRebuilder = (
 	 * commit that makes this build the base prompt publishes it to the advisors, so a build whose commit is refused, or
 	 * that keeps another base in place of it, never reaches them.
 	 */
-	advisorMemory?: { prompt: string | undefined };
+	advisorMemory?: AdvisorMemoryBuild;
 }>;
 
 interface SessionToolsOptions {
@@ -372,6 +383,7 @@ interface SessionToolsOptions {
 	xdev?: XdevState;
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
+	memoryPublication?: MemoryPublicationStamp;
 	/** Each setting the build of {@link baseSystemPrompt} read, with the value it read ({@link SystemPromptRebuilder}). */
 	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/**
@@ -1793,6 +1805,7 @@ interface KeptModelLine {
  */
 export interface SessionToolsSnapshot {
 	readonly systemPrompt: string[];
+	readonly memoryPublication: MemoryPublicationStamp | undefined;
 	readonly listing: PromptListing;
 	readonly roster: PromptRoster | undefined;
 	readonly rosterHeld: boolean;
@@ -1946,6 +1959,8 @@ export class SessionTools {
 	#presentationPinnedToolNames: ReadonlySet<string> | undefined;
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
+	#memoryPublication: MemoryPublicationStamp | undefined;
+	#turnMemoryPublication: MemoryPublicationStamp | undefined;
 	/**
 	 * Each setting the build of {@link #baseSystemPrompt} read, with the value it read: the startup build's for the
 	 * prompt the session was created with or restored, then each committed rebuild's. A bound prompt holds a change of
@@ -2133,6 +2148,7 @@ export class SessionTools {
 		if (this.#xdev) this.#xdev.decorateExecution = tool => this.#callableAsDeclared(tool);
 		this.#setActiveToolNames = options.setActiveToolNames;
 		this.#baseSystemPrompt = options.baseSystemPrompt;
+		this.#memoryPublication = options.memoryPublication ?? { generation: 0 };
 		this.#promptSettingsRead = options.baseSettingsRead ?? NO_SETTINGS;
 		this.#operatorPromptDigest = options.operatorPromptDigest;
 		this.#storedPromptOperatorDigest = options.storedPromptOperatorDigest ?? options.operatorPromptDigest;
@@ -2182,6 +2198,16 @@ export class SessionTools {
 		return this.#baseSystemPrompt;
 	}
 
+	get memoryPublication(): MemoryPublicationStamp | undefined {
+		return this.#memoryPublication;
+	}
+
+	/** An installed override must belong to the same live memory generation as the canonical base. */
+	get requestMemoryPublication(): MemoryPublicationStamp | undefined {
+		if (this.#turnSystemPromptOverride && !isPublishedMemoryCurrent(this.#host, this.#turnMemoryPublication)) return;
+		return this.#memoryPublication;
+	}
+
 	/** Replaces the controller-owned base prompt without applying it to the agent. */
 	setBaseSystemPrompt(prompt: string[]): void {
 		this.#baseSystemPrompt = prompt;
@@ -2191,6 +2217,7 @@ export class SessionTools {
 	get basePromptState(): SessionToolsSnapshot {
 		return {
 			systemPrompt: this.#baseSystemPrompt,
+			memoryPublication: this.#memoryPublication,
 			listing: this.#basePromptListing,
 			roster: this.#basePromptRoster,
 			rosterHeld: this.#promptRosterHeld,
@@ -2230,6 +2257,7 @@ export class SessionTools {
 	 */
 	restoreBasePromptState(state: SessionToolsSnapshot): void {
 		this.#baseSystemPrompt = state.systemPrompt;
+		this.#memoryPublication = state.memoryPublication;
 		this.#basePromptListing = state.listing;
 		this.#basePromptRoster = state.roster;
 		this.#promptRosterHeld = state.rosterHeld;
@@ -2282,6 +2310,7 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
+		this.#turnMemoryPublication = this.#memoryPublication;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
 		this.#turnPromptPrepared = true;
 		this.#host.agent.setSystemPrompt(prompt);
@@ -2309,19 +2338,28 @@ export class SessionTools {
 	 * ({@link absorbHeldSettingsRebuild}), puts this process's own build in its place at a request after the run's
 	 * preparation built the override, and that request must carry the new base. Where the override holds the blocks
 	 * of `replaced` as exactly one contiguous run (a hook that adds blocks before or after the base), that run gives
-	 * way to the new base's blocks. An override that rewrote, dropped, or duplicated the base goes out as the
-	 * extension returned it until the next run's preparation: the handlers are not run again here, which would
-	 * change their contract.
+	 * way to the new base's blocks. Ordinary rebuilds leave opaque overrides as the extension returned them until
+	 * the next run's preparation. A dirty-memory repair supplies a new base with `strict: true` and refuses an
+	 * override it cannot safely rebase. Handlers are not run again here, which would change their contract.
 	 */
-	#rebaseTurnOverride(replaced: readonly string[]): void {
+	#rebaseTurnOverride(
+		replaced: readonly string[] | undefined,
+		options?: { base?: string[]; strict?: boolean },
+	): void {
 		const override = this.#turnSystemPromptOverride;
 		const last = this.#lastTurnSystemPromptOverride;
-		const base = this.#baseSystemPrompt;
-		if (!override || last?.prompt !== override || sameItems(base, replaced) || !sameItems(last.base, replaced)) {
+		const base = options?.base ?? this.#baseSystemPrompt;
+		if (!override) return;
+		if (!last || last.prompt !== override || !replaced || !sameItems(last.base, replaced)) {
+			if (options?.strict) throw new MemoryPublicationError();
 			return;
 		}
+		if (sameItems(base, replaced)) return;
 		const start = blockRunIndex(override, replaced);
-		if (start < 0 || blockRunIndex(override, replaced, start + 1) >= 0) return;
+		if (start < 0 || blockRunIndex(override, replaced, start + 1) >= 0) {
+			if (options?.strict) throw new MemoryPublicationError();
+			return;
+		}
 		this.setTurnSystemPromptOverride(
 			[...override.slice(0, start), ...base, ...override.slice(start + replaced.length)],
 			base,
@@ -2346,6 +2384,7 @@ export class SessionTools {
 		return {
 			override: this.#turnSystemPromptOverride,
 			lastOverride: this.#lastTurnSystemPromptOverride,
+			memoryPublication: this.#turnMemoryPublication,
 			prepared: this.#turnPromptPrepared,
 			agentPrompt: this.#host.agent.state.systemPrompt,
 		};
@@ -2355,6 +2394,7 @@ export class SessionTools {
 	restoreTurnSystemPrompt(snapshot: TurnSystemPromptSnapshot): void {
 		this.#turnSystemPromptOverride = snapshot.override;
 		this.#lastTurnSystemPromptOverride = snapshot.lastOverride;
+		this.#turnMemoryPublication = snapshot.memoryPublication;
 		this.#turnPromptPrepared = snapshot.prepared;
 		this.#host.agent.setSystemPrompt(snapshot.agentPrompt);
 	}
@@ -3626,7 +3666,7 @@ export class SessionTools {
 		let implicitRebuildSignature: string | undefined;
 		let rebuiltXdevCatalogNames: readonly string[] | undefined;
 		let rebuiltSettingsRead: ReadonlyMap<AnySetting, unknown> | undefined;
-		let rebuiltAdvisorMemory: { prompt: string | undefined } | undefined;
+		let rebuiltAdvisorMemory: AdvisorMemoryBuild | undefined;
 		let candidateSurface: PromptSurface | undefined;
 		// The model the render started on, which the commit records the prompt as rendered for.
 		let renderedFor: Model | undefined;
@@ -3738,6 +3778,10 @@ export class SessionTools {
 					frozenSignature = implicitRebuildSignature;
 				}
 			}
+			if (rebuiltAdvisorMemory?.stamp && !isPublishedMemoryCurrent(this.#host, rebuiltAdvisorMemory.stamp)) {
+				rebuiltSystemPrompt = undefined;
+				this.#host.setAdvisorMemoryPrompt?.(undefined);
+			}
 			if (rebuiltSystemPrompt && rebuiltSignature) {
 				// The restored transcript was sent with this prompt under the inherited cache key. A prompt
 				// restored from the branch was too, so replacing it with another drops the key.
@@ -3778,9 +3822,13 @@ export class SessionTools {
 	 * The build's array is what counts, not a change of the base: a render that gives the base's own array again (a
 	 * caller's fixed prompt) is published as any other.
 	 */
-	#publishBuild(systemPrompt: string[], advisorMemory: { prompt: string | undefined } | undefined): boolean {
+	#publishBuild(systemPrompt: string[], advisorMemory: AdvisorMemoryBuild | undefined): boolean {
 		if (this.#baseSystemPrompt !== systemPrompt) return false;
-		if (advisorMemory) this.#host.setAdvisorMemoryPrompt(advisorMemory.prompt);
+		if (advisorMemory) {
+			const current = !advisorMemory.stamp || isPublishedMemoryCurrent(this.#host, advisorMemory.stamp);
+			if (current && advisorMemory.stamp) this.#memoryPublication = advisorMemory.stamp;
+			this.#host.setAdvisorMemoryPrompt?.(current ? advisorMemory.prompt : undefined);
+		}
 		return true;
 	}
 
@@ -4428,6 +4476,13 @@ export class SessionTools {
 	#restoreTranscriptPrompt(): void {
 		// Append-only requests read their leading items from the branch without replacing the live build.
 		if (isAppendOnlyModel(this.#host.model())) return;
+		// A clear after the last reply supersedes its stored prompt, but does not remove historical branch entries.
+		const branch = this.#host.sessionManager.getBranchView();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type === "message" && entry.message.role === "assistant" && assistantTurnProducedOutput(entry.message)) break;
+			if (entry.type === "custom" && entry.customType === MEMORY_CLEAR_ENTRY_TYPE) return;
+		}
 		const restored = this.#restoredTranscript;
 		const promptDigest = restored?.promptDigest;
 		// The operator inputs the stored prompt must have been built from: this process's own, or a `/tan` clone's
@@ -6380,6 +6435,7 @@ export class SessionTools {
 				keepsToldSections: onPublished === undefined,
 				preserveHeldSettings,
 				onPublished,
+				memoryRepair: options?.memoryRepair,
 			});
 			if (commitIf?.() === false) return;
 			if (
@@ -6389,7 +6445,7 @@ export class SessionTools {
 				!sameItems(prepared.systemPrompt, base)
 			) {
 				await this.#absorbHeldSettingsRebuild(commitIf);
-				prepared = await this.#prepareBaseSystemPrompt(commitIf, { onPublished });
+				prepared = await this.#prepareBaseSystemPrompt(commitIf, { onPublished, memoryRepair: options?.memoryRepair });
 			}
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
@@ -7303,7 +7359,8 @@ export class SessionTools {
 			keepsToldSections = false,
 			preserveHeldSettings = false,
 			onPublished,
-		}: { keepsToldSections?: boolean; preserveHeldSettings?: boolean; onPublished?: () => void } = {},
+			memoryRepair = false,
+		}: { keepsToldSections?: boolean; preserveHeldSettings?: boolean; onPublished?: () => void; memoryRepair?: boolean } = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
@@ -7317,7 +7374,7 @@ export class SessionTools {
 		const held = preserveHeldSettings ? this.#heldSettingsRebuild : undefined;
 		const heldRoster =
 			this.#promptRosterHeld && this.#implicitRebuildBinding() !== "free" ? this.#basePromptRoster : undefined;
-		if (heldRoster && !held) {
+		if (heldRoster && !held && !memoryRepair) {
 			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent);
 			if (kept) return kept;
 		}
@@ -7352,7 +7409,7 @@ export class SessionTools {
 		// process's state, as its own build's would, but for `eval`'s tool names while the base is the kept restored
 		// transcript prompt ({@link #committedSurface}).
 		const standIn = this.#baseStandIn;
-		if (standIn?.base === previousBaseSystemPrompt && this.#host.model()?.thinking?.prefixBinding === true) {
+		if (!memoryRepair && standIn?.base === previousBaseSystemPrompt && this.#host.model()?.thinking?.prefixBinding === true) {
 			if (sameItems(built.systemPrompt, standIn.build)) {
 				if (this.#heldSettingsRebuild) {
 					return {
@@ -7374,6 +7431,7 @@ export class SessionTools {
 		}
 		if (
 			keepsToldSections &&
+			!memoryRepair &&
 			this.#promptBound &&
 			!isAppendOnlyModel(this.#host.model()) &&
 			!this.withholdsPromptChange &&
@@ -7403,8 +7461,21 @@ export class SessionTools {
 				// awaiting its final commit: its own lifecycle published its own
 				// snapshot, so only carry the prompt forward.
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
-				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
+				if (built.advisorMemory?.stamp && !isPublishedMemoryCurrent(this.#host, built.advisorMemory.stamp)) {
+					this.#host.setAdvisorMemoryPrompt?.(undefined);
+					return false;
+				}
+				if (memoryRepair) {
+					this.#rebaseTurnOverride(this.#lastTurnSystemPromptOverride?.base, {
+						base: built.systemPrompt,
+						strict: true,
+					});
+				}
+				this.#baseSystemPrompt = memoryRepair
+					? built.systemPrompt
+					: this.#committedBase(built.systemPrompt, built.settingsRead);
 				const published = this.#publishBuild(built.systemPrompt, built.advisorMemory);
+				if (memoryRepair) this.#turnMemoryPublication = this.#memoryPublication;
 				if (held && standIn?.base === previousBaseSystemPrompt) {
 					this.#baseStandIn = { ...standIn, base: this.#baseSystemPrompt };
 				}
@@ -7490,6 +7561,9 @@ export class SessionTools {
 		signal?: AbortSignal,
 		staged = false,
 	): Promise<SystemPromptPreparation> {
+		const turnIsCurrent = isCurrent;
+		const memoryStamp = { generation: memoryReadGeneration(this.#host) };
+		isCurrent = () => turnIsCurrent() && isPublishedMemoryCurrent(this.#host, memoryStamp);
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 

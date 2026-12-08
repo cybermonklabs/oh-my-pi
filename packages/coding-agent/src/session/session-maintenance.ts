@@ -503,6 +503,7 @@ export interface SessionMaintenanceHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
@@ -4067,6 +4068,7 @@ export class SessionMaintenance {
 		options?: SummaryOptions,
 		precomputedCandidates?: Model[],
 	): Promise<CompactionResult> {
+		const memoryReady = await this.#host.prepareMemoryRequest(signal);
 		const candidates =
 			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
@@ -4106,6 +4108,7 @@ export class SessionMaintenance {
 					signal,
 					{
 						...options,
+						remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 						metadata: this.#host.agent.metadataForProvider(candidate.provider),
 						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 						buildProviderContext: (summarized, retained, signal, model) =>
@@ -4135,7 +4138,7 @@ export class SessionMaintenance {
 						// The remote and provider-native requests fetch on their own
 						// and never reach `completeImpl`, so `/pause` holds every
 						// request this compaction sends here.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						beforeDispatch: agentPauseGate.dispatchHold(signal, memoryReady),
 						completeImpl: this.#completeOnSideStream,
 					},
 				);
@@ -6328,6 +6331,7 @@ export class SessionMaintenance {
 					let attempt = 0;
 					while (true) {
 						try {
+							const memoryReady = await this.#host.prepareMemoryRequest(autoCompactionSignal);
 							compactResult = await compact(
 								this.#host.obfuscatePreparationForProvider(preparation),
 								candidate,
@@ -6365,7 +6369,7 @@ export class SessionMaintenance {
 									codexCompaction,
 									// See the manual callsite: every request this pass sends,
 									// remote and provider-native included, waits out `/pause`.
-									beforeDispatch: agentPauseGate.dispatchHold(autoCompactionSignal),
+									beforeDispatch: agentPauseGate.dispatchHold(autoCompactionSignal, memoryReady),
 									// This loop already retries the whole compaction attempt on
 									// transient errors, so the summarization oneshots must not
 									// retry too — the budgets would multiply and each outer

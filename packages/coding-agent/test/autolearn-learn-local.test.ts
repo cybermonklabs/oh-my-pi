@@ -154,22 +154,21 @@ describe("learned-lesson storage (local backend)", () => {
 describe("learned-lesson read-back", () => {
 	let tmp: string;
 	let agentDir: string;
+	const memorySessions: SessionManager[] = [];
 
 	beforeEach(async () => {
 		tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omp-learned-read-"));
 		agentDir = path.join(tmp, "agent");
 	});
 	afterEach(async () => {
+		for (const manager of memorySessions.splice(0)) await manager.close();
 		await removeWithRetries(tmp);
 	});
 
 	function sessionWithFile(sessionFile: string) {
-		return {
-			sessionManager: {
-				getSessionId: () => sessionFile,
-				getCwd: getProjectDir,
-			},
-		};
+		const sessionManager = SessionManager.create(getProjectDir(), path.join(tmp, sessionFile));
+		memorySessions.push(sessionManager);
+		return { sessionManager };
 	}
 
 	/**
@@ -221,15 +220,16 @@ describe("learned-lesson read-back", () => {
 	it("keeps a transcript's memory across a file move in the same conversation and reads afresh for a new one", async () => {
 		const settings = Settings.isolated({ "memory.backend": "local" });
 		const cwd = settings.getCwd();
-		let sessionId = "session-before-move";
-		const context = { sessionManager: { getSessionId: () => sessionId, getCwd: () => cwd } };
+		const context = sessionWithFile("session-before-move.jsonl");
+		const beforeMove = context.sessionManager.getSessionFile();
 		await saveLearnedLesson(agentDir, cwd, { content: "Lesson of the transcript" });
 		expect(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, context)).toContain(
 			"Lesson of the transcript",
 		);
 		await saveLearnedLesson(agentDir, cwd, { content: "Lesson for the next transcript" });
 
-		sessionId = "session-after-move";
+		await context.sessionManager.moveTo(cwd, path.join(tmp, "moved"));
+		expect(context.sessionManager.getSessionFile()).not.toBe(beforeMove);
 		expect(await buildMemoryToolDeveloperInstructions(agentDir, cwd, settings, context)).not.toContain(
 			"Lesson for the next transcript",
 		);

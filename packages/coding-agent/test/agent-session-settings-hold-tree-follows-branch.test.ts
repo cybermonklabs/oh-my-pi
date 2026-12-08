@@ -4,6 +4,15 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
+import {
+	buildMemoryToolDeveloperInstructions,
+	getMemoryRoot,
+	refreshMemoryToolDeveloperInstructionsCacheAfterStartup,
+	saveLearnedLesson,
+} from "@oh-my-pi/pi-coding-agent/memories";
+import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
+import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createInMemoryAuthStorage, reloadOverlay } from "./helpers/agent-session-setup";
 import {
 	answer,
@@ -87,5 +96,87 @@ describe("a settings change held on one branch, then /tree to a reply sent with 
 		// conversation again, where the first request's definitions read the entry its reply left.
 		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(first.system));
 		expect(withoutCacheControl(third.tools)).toBe(withoutCacheControl(first.tools));
+	}, 60_000);
+
+	it("keeps startup memory out of a held settings prompt through /tree to an empty root and primary capture", async () => {
+		using dir = TempDir.createSync("@pi-held-memory-empty-tree-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const overlay = dir.join("overlay.yml");
+		const local = `${LONG_ENTRIES}memory:\n  backend: local\n`;
+		await Bun.write(overlay, `${local}personality: default\n`);
+		await saveLearnedLesson(dir.path(), dir.path(), { content: "FIRST-BRANCH-LESSON" });
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const settings = await Settings.loadIsolated({ cwd: dir.path(), agentDir: dir.path(), configFiles: [overlay] });
+		const gateway = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
+		const authStorage = createInMemoryAuthStorage();
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway model");
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings,
+			model,
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+		});
+		const release = Promise.withResolvers<void>();
+		let turn: Promise<unknown> | undefined;
+		let detach: (() => void) | undefined;
+		try {
+			await session.prompt("first");
+			const firstPrompt = [...session.agent.state.systemPrompt];
+			const user = session.sessionManager.getBranchView().find(entry => entry.type === "message" && entry.message.role === "user");
+			if (!user) throw new Error("Expected the first real user turn");
+			await reloadOverlay({ session, settings, overlay }, `${local}personality: pragmatic\n`);
+			expect(cfgPersonality.get(settings)).toBe("pragmatic");
+			expect(session.agent.state.systemPrompt).toEqual(firstPrompt);
+			await session.navigateTree(user.id, { summarize: false });
+			expect(session.sessionManager.getLeafId()).toBeNull();
+			expect(session.agent.state.systemPrompt).toEqual(firstPrompt);
+			await buildMemoryToolDeveloperInstructions(dir.path(), dir.path(), settings, session);
+			await saveLearnedLesson(dir.path(), dir.path(), { content: "NEXT-TRANSCRIPT-LESSON" });
+			await Bun.write(path.join(getMemoryRoot(dir.path(), dir.path()), "memory_summary.md"), "REJECTED-HELD-STARTUP");
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, dir.path(), dir.path(), settings, () => true);
+			const view = await buildMemoryToolDeveloperInstructions(dir.path(), dir.path(), settings, session);
+			expect(view).toContain("FIRST-BRANCH-LESSON");
+			expect(view).not.toContain("NEXT-TRANSCRIPT-LESSON");
+			expect(view).not.toContain("REJECTED-HELD-STARTUP");
+			const entered = Promise.withResolvers<void>();
+			detach = session.agent.addBeforeModelCallHook(async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			turn = session.prompt("after tree");
+			await Promise.race([
+				entered.promise,
+				turn.then(() => { throw new Error("The primary request did not reach its capture checkpoint"); }),
+			]);
+			expect(session.agent.state.systemPrompt).toEqual(firstPrompt);
+			expect(gateway.requests).toHaveLength(1);
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, dir.path(), dir.path(), settings, () => true);
+			expect(session.agent.state.systemPrompt.join("\n")).not.toContain("REJECTED-HELD-STARTUP");
+			release.resolve();
+			detach();
+			detach = undefined;
+			await turn;
+			const request = gateway.requests.at(-1);
+			expect(withoutCacheControl(request?.system)).toContain("FIRST-BRANCH-LESSON");
+			expect(withoutCacheControl(request?.system)).not.toContain("NEXT-TRANSCRIPT-LESSON");
+			expect(withoutCacheControl(request?.system)).not.toContain("REJECTED-HELD-STARTUP");
+		} finally {
+			release.resolve();
+			detach?.();
+			try {
+				await turn;
+			} finally {
+				await session.dispose();
+				authStorage.close();
+				gateway.restore();
+			}
+		}
 	}, 60_000);
 });

@@ -1,7 +1,7 @@
 /** Session memory backend lifecycle and transcript resets. */
 
 import type { Agent, AgentTool } from "@oh-my-pi/pi-agent-core";
-import { logger, once } from "@oh-my-pi/pi-utils";
+import { logger, once, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	type AnySetting,
@@ -28,6 +28,12 @@ import {
 } from "../memory-backend/recall-entry";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendId, MemoryBackendStartOptions } from "../memory-backend/types";
+import {
+	isPublishedMemoryCurrent,
+	MemoryPublicationError,
+	type MemoryPublicationStamp,
+	waitForMemoryClears,
+} from "../memory-backend/publication";
 import { loadMnemopiBankConfig } from "../mnemopi/config";
 import { getMnemopiRecallScope, type MnemopiConversationTracking, type MnemopiSessionState } from "../mnemopi/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
@@ -123,6 +129,8 @@ export interface SessionMemoryHost {
 	 * holds the rebuild (`SessionTools.refreshBaseSystemPrompt`).
 	 */
 	refreshBaseSystemPrompt(options?: SettingsChangeOptions): Promise<void>;
+	memoryPublication(): MemoryPublicationStamp | undefined;
+	repairMemoryPublication(): Promise<void>;
 	/** Swaps the memory tools; with `settingsChange` a bound prompt holds the swap (`SessionTools.replaceMemoryTools`). */
 	replaceMemoryTools(tools: AgentTool[], options?: SettingsChangeOptions): Promise<void>;
 }
@@ -283,6 +291,45 @@ export class SessionMemory {
 		return this.#memoryBackendTransition;
 	}
 
+	/**
+	 * Admit every prompt consumer against the canonical publication, not a refresh promise's completion.
+	 * Clear waits happen here, outside both lifecycle queues. A render gets one attempt, never a stale fallback.
+	 */
+	async ensurePublishedMemory(signal?: AbortSignal): Promise<void> {
+		await untilAborted(signal, this.transition);
+		const session = this.#host.memoryBackendSession();
+		if (isPublishedMemoryCurrent(session, this.#host.memoryPublication())) return;
+		await waitForMemoryClears(session, signal);
+		try {
+			await untilAborted(signal, () => this.#host.repairMemoryPublication());
+		} catch (cause) {
+			signal?.throwIfAborted();
+			throw new MemoryPublicationError(undefined, { cause });
+		}
+		if (!isPublishedMemoryCurrent(session, this.#host.memoryPublication())) throw new MemoryPublicationError();
+	}
+
+	/** Capture admission before reading an installed prompt, then reject clears during asynchronous request building. */
+	async prepareMemoryRequest(signal?: AbortSignal): Promise<() => void> {
+		await this.ensurePublishedMemory(signal);
+		return this.capturePublishedMemoryRequest(signal);
+	}
+
+	/** Synchronous final check for a request whose prompt has already been captured. */
+	capturePublishedMemoryRequest(signal?: AbortSignal): () => void {
+		const session = this.#host.memoryBackendSession();
+		const stamp = this.#host.memoryPublication();
+		const ready = () => {
+			signal?.throwIfAborted();
+			const current = this.#host.memoryPublication();
+			if (current?.generation !== stamp?.generation || !isPublishedMemoryCurrent(session, stamp)) {
+				throw new MemoryPublicationError();
+			}
+		};
+		ready();
+		return ready;
+	}
+
 	/** Clears the per-turn memory promotion after a canonical prompt rebuild. */
 	clearPromotionSnapshot(): void {
 		this.#baseSystemPromptBeforeMemoryPromotion = undefined;
@@ -401,11 +448,13 @@ export class SessionMemory {
 	 * no clear of the session's memory started since ({@link restoreLocalMemoryConversationTracking}).
 	 */
 	restoreConversationTracking(tracking: ConversationTracking): boolean {
-		this.#baseSystemPromptBeforeMemoryPromotion = tracking.promotionSnapshot;
-		this.adoptRecall(tracking.recall, tracking.recallChanges);
 		const kept = restoreLocalMemoryConversationTracking(this.#host.memoryBackendSession(), tracking.localMemory);
-		if (tracking.hindsight) this.#host.getHindsightSessionState()?.restoreConversationTracking(tracking.hindsight);
-		if (tracking.mnemopi) this.#host.getMnemopiSessionState()?.restoreConversationTracking(tracking.mnemopi);
+		this.#baseSystemPromptBeforeMemoryPromotion = kept ? tracking.promotionSnapshot : undefined;
+		this.adoptRecall(kept ? tracking.recall : undefined, kept ? tracking.recallChanges : []);
+		if (kept) {
+			if (tracking.hindsight) this.#host.getHindsightSessionState()?.restoreConversationTracking(tracking.hindsight);
+			if (tracking.mnemopi) this.#host.getMnemopiSessionState()?.restoreConversationTracking(tracking.mnemopi);
+		}
 		return kept;
 	}
 

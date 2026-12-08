@@ -37,6 +37,7 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
 	/**
 	 * The route a side request of the session's conversation goes to: the router's choice from the session's
 	 * requested model (not the route that served the last run), made before the request is built (it waits within
@@ -143,6 +144,7 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
+			const memoryReady = await this.#host.prepareMemoryRequest(handoffSignal);
 			const history = this.#host.agent.state.messages;
 			const handoffSnapshot: AgentMessage[] = [
 				...history,
@@ -159,6 +161,7 @@ export class SessionHandoff {
 			// live turn sent, so the request reads the turn's cached system prompt and conversation; built for the
 			// route chosen above.
 			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model });
+			memoryReady();
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
@@ -173,6 +176,7 @@ export class SessionHandoff {
 					disableReasoning: this.#host.agent.state.disableReasoning,
 					initiatorOverride: "agent",
 					signal: handoffSignal,
+					beforeDispatch: memoryReady,
 				},
 				model.provider,
 			);
@@ -182,6 +186,7 @@ export class SessionHandoff {
 				{
 					streamOptions: handoffStreamOptions,
 					completeImpl: async (requestModel, requestContext, requestOptions) => {
+						memoryReady();
 						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 						return stream.result();
 					},

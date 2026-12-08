@@ -12,6 +12,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage, setClock } from "./helpers/agent-session-setup";
 import {
@@ -61,6 +63,7 @@ describe("a resumed session under the pods' Hindsight memory that reuses its fir
 		dir: TempDir,
 		sessionFile: string | undefined,
 		steps: (session: AgentSession) => Promise<void>,
+		recallResults: unknown[] = [{ id: "m1", text: MEMORY, type: "world" }],
 	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
 		const overlay = dir.join("memory.yml");
 		await Bun.write(overlay, POD_MEMORY);
@@ -75,7 +78,7 @@ describe("a resumed session under the pods' Hindsight memory that reuses its fir
 				}
 				if (url.origin !== HINDSIGHT_URL) throw new Error(`Unexpected request to ${url.href}`);
 				if (url.pathname.endsWith("/memories/recall")) {
-					return Response.json({ results: [{ id: "m1", text: MEMORY, type: "world" }] });
+					return Response.json({ results: recallResults });
 				}
 				const bank = /^\/v1\/default\/banks\/([^/]+)$/.exec(url.pathname);
 				if (bank) return Response.json({ bank_id: decodeURIComponent(bank[1]) });
@@ -140,5 +143,40 @@ describe("a resumed session under the pods' Hindsight memory that reuses its fir
 		// Nothing changed since: the request six minutes on reads the whole cached prompt.
 		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(second.system));
 		expect(continuesCachedPrompt(second, third)).toBe(true);
+	}, 60_000);
+
+	it("does not restore a cleared Hindsight prompt after failed-switch and blocked-request records, including after reopen", async () => {
+		using dir = TempDir.createSync("@pi-clear-recall-reopen-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const live = await runProcess(dir, undefined, async session => {
+			await session.prompt("first");
+			const target = SessionManager.create(dir.path(), dir.join("sessions"));
+			target.appendMessage({ role: "user", content: "Another task.", timestamp: Date.now() });
+			await target.flush();
+			const targetFile = target.getSessionFile();
+			if (!targetFile) throw new Error("Expected a real target transcript");
+			await target.close();
+			let clearing: Promise<void> | undefined;
+			vi.spyOn(SessionAdvisors.prototype, "restoreCost").mockImplementationOnce(() => {
+				clearing = hindsightBackend.clear(dir.path(), dir.path(), session);
+				throw new Error("forced Hindsight switch failure");
+			});
+			await expect(session.switchSession(targetFile)).rejects.toThrow("forced Hindsight switch failure");
+			await clearing;
+			const render = vi.spyOn(hindsightBackend, "buildDeveloperInstructions").mockRejectedValue(new Error("clear refresh failed"));
+			try {
+				await session.prompt("must not send the cleared prompt").catch(() => {});
+			} finally {
+				render.mockRestore();
+			}
+		});
+		expect(live.requests).toHaveLength(1);
+		expect(withoutCacheControl(live.requests[0].system)).toContain(MEMORY);
+		const reopened = await runProcess(dir, live.sessionFile, async session => {
+			await session.prompt("continue after reopening");
+		}, []);
+		expect(reopened.requests).toHaveLength(1);
+		expect(withoutCacheControl(reopened.requests[0].system)).not.toContain(MEMORY);
+		expect(withoutCacheControl(reopened.requests[0].messages)).not.toContain(MEMORY);
 	}, 60_000);
 });
