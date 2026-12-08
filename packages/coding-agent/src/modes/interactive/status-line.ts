@@ -830,6 +830,9 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	async #readVcs(cwd: string, wantsPr: boolean): Promise<void> {
+		const previousReadAt = this.#vcsReadAt;
+		const owed = this.#vcsOwed || this.#vcsStale;
+		const settling = this.#vcsTimer !== undefined || this.#vcsStale;
 		this.#vcsInFlight = true;
 		this.#vcsStale = false;
 		this.#vcsReadAt = Date.now();
@@ -843,10 +846,18 @@ export class SessionStatusLine implements StatusLineModel {
 			const active = statusLineHost.resolveActiveRepo(cwd);
 			const gitCwd = active?.repoRoot ?? cwd;
 			const repository = vcs.repoForDisplay(gitCwd) ?? vcs.repo(gitCwd);
+			const git = repository?.asGit();
+			const cached = git && this.#gitStatusCwd === gitCwd ? this.#vcs.peek() : undefined;
+			const reuseStatus = cached?.cwd === cwd && Date.now() < this.#gitStatusReadAfter;
+			// A newly visible PR can resolve now without repeating a slow status or clearing an owed refresh.
+			if (reuseStatus) {
+				this.#vcsReadAt = previousReadAt;
+				this.#vcsOwed = owed;
+				if (settling) this.#settleVcs();
+			}
 			if (!repository) {
 				next = { cwd, branch: null, status: null, pr: null };
 			} else {
-				const git = repository.asGit();
 				const headBranch = (head: ReturnType<NonNullable<typeof git>["headSync"]> | undefined) =>
 					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
 				const branch = git ? headBranch(git.headSync()) : ((await repository.label()) ?? null);
@@ -859,23 +870,26 @@ export class SessionStatusLine implements StatusLineModel {
 					this.#gitStatusReadAfter = 0;
 					this.#gitStatusSlowLogged = false;
 				}
-				const startedAt = Date.now();
-				const status = (await repository.statusSummary().catch(() => null)) ?? null;
-				const elapsedMs = Date.now() - startedAt;
-				if (git && !this.#disposed && generation === this.#vcsGeneration) {
-					const sustainedMs = Math.min(elapsedMs, this.#gitStatusPrevElapsedMs);
-					this.#gitStatusPrevElapsedMs = elapsedMs;
-					this.#gitStatusReadAfter = Date.now() + sustainedMs * GIT_STATUS_BACKOFF_FACTOR;
-					if (elapsedMs >= GIT_STATUS_SLOW_LOG_MS && !this.#gitStatusSlowLogged) {
-						this.#gitStatusSlowLogged = true;
-						logger.warn("status-line.git-status-slow", {
-							cwd: gitCwd,
-							elapsedMs,
-							nextRefreshMs: Math.max(
-								0,
-								Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter) - Date.now(),
-							),
-						});
+				let status = reuseStatus ? cached.status : null;
+				if (!reuseStatus) {
+					const startedAt = Date.now();
+					status = (await repository.statusSummary().catch(() => null)) ?? null;
+					const elapsedMs = Date.now() - startedAt;
+					if (git && !this.#disposed && generation === this.#vcsGeneration) {
+						const sustainedMs = Math.min(elapsedMs, this.#gitStatusPrevElapsedMs);
+						this.#gitStatusPrevElapsedMs = elapsedMs;
+						this.#gitStatusReadAfter = Date.now() + sustainedMs * GIT_STATUS_BACKOFF_FACTOR;
+						if (elapsedMs >= GIT_STATUS_SLOW_LOG_MS && !this.#gitStatusSlowLogged) {
+							this.#gitStatusSlowLogged = true;
+							logger.warn("status-line.git-status-slow", {
+								cwd: gitCwd,
+								elapsedMs,
+								nextRefreshMs: Math.max(
+									0,
+									Math.max(this.#vcsReadAt + VCS_READ_INTERVAL_MS, this.#gitStatusReadAfter) - Date.now(),
+								),
+							});
+						}
 					}
 				}
 				const worktree = linkedWorktreeNames(git?.linkedWorktree());

@@ -6,10 +6,21 @@
  * repository's facts.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
 import type { VcsRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import * as utils from "@oh-my-pi/pi-utils";
 import { disposeStatusLines, flushStatus, lineText, statusLine, statusSession } from "./helpers/session-status-line";
-import { bar, type GitStatus, gitRepo, mockRepos, paint, refHead, useInMemorySettings } from "./helpers/ucodingagen13";
+import {
+	bar,
+	type GitStatus,
+	gitRepo,
+	mockRepos,
+	paint,
+	PR_7,
+	refHead,
+	useInMemorySettings,
+} from "./helpers/ucodingagen13";
 
 /** The status line's least time between two git/jj reads (`VCS_READ_INTERVAL_MS`). */
 const READ_INTERVAL_MS = 5_000;
@@ -181,12 +192,15 @@ describe("status line git-status refresh backs off on sustained cost", () => {
 		now += 999;
 		await expectCached();
 		now += 2;
-		await runSlowCall(4_000);
+		await runSlowCall(5_000);
 
-		// Two 4 s calls defer further status work until 20 s after the second completes.
+		// Unequal 4 s and 5 s calls defer status work for 20 s, not the latest sample's 25 s.
 		now += 15_000;
 		await expectCached();
 		now += 5_001;
+		await runSlowCall(4_000);
+		now += 20_001;
+		// The 5 s then 4 s pair must also use 20 s, not the preceding sample's 25 s.
 		await runSlowCall(4_000);
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(warn).toHaveBeenCalledWith("status-line.git-status-slow", {
@@ -201,5 +215,55 @@ describe("status line git-status refresh backs off on sustained cost", () => {
 		now += 1_001;
 		await runSlowCall(0);
 		expect(warn).toHaveBeenCalledTimes(1);
+	});
+
+	it("shows a newly visible PR during slow-status backoff without losing the owed status refresh", async () => {
+		vi.useFakeTimers({ now: 10_000_000 });
+		vi.spyOn(utils.logger, "warn").mockImplementation(() => {});
+		const first = Promise.withResolvers<GitStatus | null>();
+		const second = Promise.withResolvers<GitStatus | null>();
+		const statusSummary = vi
+			.fn<() => Promise<GitStatus | null>>()
+			.mockReturnValueOnce(first.promise)
+			.mockReturnValueOnce(second.promise)
+			.mockResolvedValue({ staged: 0, unstaged: 0, untracked: 3 });
+		const { line, emit } = gitLine("/repo/slow-pr", "feature/slow", statusSummary);
+		const repo = gitRepo("/repo/slow-pr", () => refHead("feature/slow"), statusSummary, {
+			defaultBranch: async () => "main",
+		});
+		vi.spyOn(vcs, "git").mockReturnValue(repo.asGit());
+		const lookup = vi.spyOn(statusLineHost, "lookupPullRequest").mockResolvedValue(PR_7);
+
+		await paint(line);
+		vi.advanceTimersByTime(4_000);
+		first.resolve({ staged: 2, unstaged: 0, untracked: 0 });
+		await flushStatus();
+		vi.advanceTimersByTime(1_001);
+		await emit("turn_end");
+		vi.advanceTimersByTime(4_000);
+		second.resolve({ staged: 0, unstaged: 7, untracked: 0 });
+		await flushStatus();
+		expect(statusSummary).toHaveBeenCalledTimes(2);
+		expect(lookup).not.toHaveBeenCalled();
+
+		// A yielded run already owes fresh counts at the 20 s adaptive deadline.
+		await emit("turn_end");
+		await emit("agent_end");
+		line.previewSettings(bar(["git", "pr"]));
+		const withPr = await paint(line);
+		expect(lookup).toHaveBeenCalledTimes(1);
+		expect(withPr).toContain("#7");
+		expect(withPr).toContain("*7");
+		expect(statusSummary).toHaveBeenCalledTimes(2);
+
+		vi.advanceTimersByTime(19_999);
+		expect(await paint(line)).toContain("*7");
+		expect(statusSummary).toHaveBeenCalledTimes(2);
+		vi.advanceTimersByTime(1);
+		const refreshed = await paint(line);
+		expect(refreshed).toContain("?3");
+		expect(refreshed).toContain("#7");
+		expect(statusSummary).toHaveBeenCalledTimes(3);
+		expect(lookup).toHaveBeenCalledTimes(1);
 	});
 });
