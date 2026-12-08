@@ -2,25 +2,85 @@
 // Fail its store-write boundary deterministically: chmod does not revoke an
 // already-open SQLite WAL and does not reject writes as root. Reads still use
 // the real on-disk database. Real timers exercise retry backoff across clock steps.
+// Every spy belongs to the embedded daemon: reject a different scope holder
+// before polling, and assert that shutdown leaves the single-instance lock free.
+// Fake timers cannot drive the daemon's socket traffic or OS process exits.
 import { expect, it, spyOn, vi } from "bun:test";
-import { Process } from "@oh-my-pi/pi-natives";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { probeDaemon } from "../../src/daemon/client";
 import { daemonDbPath } from "../../src/daemon/paths";
 import type { DaemonClient, UnitSnapshot } from "../../src/daemon/protocol";
 import { startDaemonFromEnvironment } from "../../src/daemon/server";
 import { DaemonStore, readStoredUnits, type StoredUnit } from "../../src/daemon/store";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { daemonLockHeld, IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
 const NAME = "persist-backoff";
 
 async function startDaemon(): Promise<{ client: DaemonClient; finished: Promise<void> }> {
 	const finished = startDaemonFromEnvironment();
-	const client = await waitFor(probeDaemon, "in-process daemon to listen");
+	let ended = false;
+	let failure: unknown;
+	void finished.then(
+		() => {
+			ended = true;
+		},
+		error => {
+			ended = true;
+			failure = error;
+		},
+	);
+	const client = await waitFor(async () => {
+		// A probe never spawns or reconnects to a replacement daemon.
+		const client = await probeDaemon();
+		if (!ended && client?.welcome.daemon.pid === process.pid) return client;
+		// A holder may have acquired the lock before its listener is ready.
+		if (!client && (!ended || daemonLockHeld())) return undefined;
+		const holder = client?.welcome.daemon.pid;
+		const other = holder !== undefined && holder !== process.pid ? Process.fromPid(holder) : null;
+		try {
+			if (holder !== undefined && holder !== process.pid) {
+				await client?.request({ op: "shutdown" }).catch(() => undefined);
+			}
+		} finally {
+			client?.close();
+		}
+		await waitFor(
+			() => !daemonLockHeld() && other?.status() !== ProcessStatus.Running,
+			`refused daemon's scope and process ${holder ?? "none"} to end`,
+			5_000,
+		);
+		throw failure ?? new Error(`In-process daemon did not claim its scope: process ${holder ?? "none"} held it`);
+	}, "in-process daemon to listen");
 	return { client, finished };
 }
 
+async function expectOwnDaemon(): Promise<void> {
+	// A hello checks ownership without refreshing units or retrying their writes.
+	const client = await probeDaemon();
+	try {
+		const pid = client?.welcome.daemon.pid;
+		if (pid !== process.pid) {
+			throw new Error(
+				`Daemon process ${pid ?? "none"}, not this test's (${process.pid}), owns the scope; its spies differ`,
+			);
+		}
+	} finally {
+		client?.close();
+	}
+}
+
+/** The runner bounds the wait; a different daemon must not make a spy wait forever. */
+async function untilOwnDaemon(done: () => boolean): Promise<void> {
+	for (;;) {
+		await expectOwnDaemon();
+		if (done()) return;
+		await Bun.sleep(20);
+	}
+}
+
 async function stateOf(client: DaemonClient): Promise<string | undefined> {
+	await expectOwnDaemon();
 	const { units } = await client.request({ op: "list" });
 	return units.find(unit => unit.key === NAME)?.state;
 }
@@ -71,15 +131,17 @@ async function withDaemon(recovered: boolean, body: (fixture: Fixture) => Promis
 	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
 	let daemon: Daemon | undefined;
-	let active = await startDaemon();
+	let active: { client: DaemonClient; finished: Promise<void> } | undefined;
 	const io = { writable: true, writes: 0 };
 	const warned = { failed: 0, again: 0 };
 	try {
+		active = await startDaemon();
 		if (recovered) {
 			daemon = await startSleep(active.client, isolated.dir, true);
 			await active.client.request({ op: "shutdown" });
 			active.client.close();
 			await active.finished;
+			expect(daemonLockHeld()).toBe(false);
 			const store = DaemonStore.open(daemonDbPath());
 			try {
 				const unit = store.loadUnits().find(unit => unit.key === NAME);
@@ -107,12 +169,18 @@ async function withDaemon(recovered: boolean, body: (fixture: Fixture) => Promis
 	} finally {
 		vi.restoreAllMocks();
 		killDaemon(daemon, "SIGKILL");
-		await active.client.request({ op: "stop", unit: NAME, timeoutMs: 2_000 }).catch(() => undefined);
-		await active.client.request({ op: "shutdown" }).catch(() => undefined);
-		active.client.close();
-		await active.finished;
-		process.title = previousTitle;
-		await isolated.dispose();
+		try {
+			if (active) {
+				await active.client.request({ op: "stop", unit: NAME, timeoutMs: 2_000 }).catch(() => undefined);
+				await active.client.request({ op: "shutdown" }).catch(() => undefined);
+				active.client.close();
+				await active.finished;
+				expect(daemonLockHeld()).toBe(false);
+			}
+		} finally {
+			process.title = previousTitle;
+			await isolated.dispose();
+		}
 	}
 }
 
@@ -140,7 +208,7 @@ it("backs off a write that keeps failing, warns once, and writes once the disk t
 		expect(warned).toEqual({ failed: 1, again: 0 });
 
 		io.writable = true;
-		while (diskState() !== "stopping" || warned.again === 0) await Bun.sleep(20);
+		await untilOwnDaemon(() => diskState() === "stopping" && warned.again > 0);
 		expect(warned).toEqual({ failed: 1, again: 1 });
 	});
 }, 30_000);
@@ -157,7 +225,10 @@ it("times the backoff on the monotonic clock: a backward step of the wall clock 
 		try {
 			io.writable = true;
 			const from = performance.now();
-			while (diskState() !== "stopping" && performance.now() - from < 15_000) await Bun.sleep(20);
+			while (diskState() !== "stopping" && performance.now() - from < 15_000) {
+				await expectOwnDaemon();
+				await Bun.sleep(20);
+			}
 			expect(diskState()).toBe("stopping");
 		} finally {
 			clock.mockRestore();
@@ -234,10 +305,10 @@ for (const kind of ["exit", "ready", "logs"] as const) {
 						finished = true;
 					},
 				);
-				while (io.writes === beforeWait) await Bun.sleep(20);
+				await untilOwnDaemon(() => io.writes > beforeWait);
 				const failedWrites = io.writes;
 				io.writable = true;
-				while (warned.again === 0) await Bun.sleep(20);
+				await untilOwnDaemon(() => warned.again > 0);
 				expect(io.writes).toBeGreaterThan(failedWrites);
 				expect(warned).toEqual({ failed: 1, again: 1 });
 				expect(finished).toBe(false);

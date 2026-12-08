@@ -6,20 +6,36 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { FileLock, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import type { DaemonCompletionEvent, DaemonEvent, DaemonNotifyEvent, DaemonOp } from "../../src/daemon/protocol";
 import { type DaemonConn, pidAlive, rejection, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
 let daemon: TestDaemon | undefined;
 
 afterEach(async () => {
-	await daemon?.dispose();
+	const current = daemon;
 	daemon = undefined;
+	if (!current) return;
+	try {
+		if (current.running) {
+			const client = await current.connect();
+			try {
+				await client.request({ op: "shutdown" });
+			} finally {
+				await client.close();
+			}
+			await until(() => (current.running ? undefined : true), "daemon process to exit after shutdown", 5_000);
+		}
+		expect(FileLock.isHeld(path.join(current.dir, "daemon.lock"))).toBe(false);
+	} finally {
+		await current.dispose();
+	}
 });
 
 async function startDaemon(): Promise<{ daemon: TestDaemon; conn: DaemonConn; root: string }> {
 	const started = await TestDaemon.start();
 	daemon = started.daemon;
+	expect((await started.conn.request({ op: "ping" })).pid).toBe(started.daemon.pid);
 	return { ...started, root: started.daemon.root };
 }
 

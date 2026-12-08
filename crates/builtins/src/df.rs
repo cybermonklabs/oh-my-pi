@@ -1727,8 +1727,8 @@ mod tests {
 
 	use super::*;
 
-	/// Runs `df` with `args` and exported `env`, from the repository's
-	/// crate directory. Returns `(status, stdout, stderr)`.
+	/// Runs `df` with `args` and exported `env`, from the test's current
+	/// directory. Returns `(status, stdout, stderr)`.
 	fn run(env: &[(&str, &str)], args: &[&str]) -> (i32, String, String) {
 		run_in(&std::env::current_dir().expect("test cwd"), env, args)
 	}
@@ -1758,7 +1758,7 @@ mod tests {
 	}
 
 	/// Mount point printed for the `/` operand: the root, or on Windows the
-	/// drive root holding the crate directory.
+	/// drive root holding the test's current directory.
 	fn root_target() -> String {
 		root_of(&std::env::current_dir().expect("test cwd"))
 	}
