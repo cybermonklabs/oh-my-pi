@@ -4408,9 +4408,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			return deleted;
 		} catch (err) {
-			// Only this transaction exhausted retries; older MariaDB's later stages never used that bound.
+			// Once the marker transaction exhausts its conflict retries, the sweep rejects with the last error.
+			// Before MariaDB 10.6 the later per-row stage runs outside that retry boundary.
 			if (retryingSweepTransaction && isRetryableConflict(err)) throw err;
-			// A marker refusal, or a conflict in older MariaDB's later stages, keeps its existing no-sweep answer.
+			// Marker lock or insert conflicts, and conflicts in that later stage, answer `undefined` as documented.
 			if (isLockTimeoutError(err) || isPrimaryKeyViolation(err) || isRetryableConflict(err)) return undefined;
 			throw err;
 		}
