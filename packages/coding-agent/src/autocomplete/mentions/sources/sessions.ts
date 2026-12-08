@@ -14,7 +14,7 @@ import {
 	type SessionInfo,
 } from "../../../session/session-listing";
 import { sessionDirForCwd } from "../../../session/session-paths";
-import { FileSessionStorage } from "../../../session/session-storage";
+import { defaultSessionStorage, FileSessionStorage } from "../../../session/session-storage";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
 import { splitCardTitle } from "../../../utils/title-card";
 import {
@@ -141,6 +141,8 @@ export class HistoryMentions implements MentionPart {
 
 	/** Publish indexed titles only; do not queue transcript reads before a query. */
 	async warm(): Promise<void> {
+		// Only file storage has the local title index; other stores load on the first query.
+		if (!(defaultSessionStorage() instanceof FileSessionStorage)) return;
 		const cwd = this.#host.getCwd();
 		if (this.#snapshot?.cwd === cwd || this.#inflight?.cwd === cwd) return;
 		const infos = await listIndexedSessions(sessionDirForCwd(cwd)).catch(() => undefined);
@@ -154,6 +156,7 @@ export class HistoryMentions implements MentionPart {
 		if (snap?.cwd !== cwd || snap.loadedAt === undefined) return false;
 		const age = Date.now() - snap.loadedAt;
 		if (age < CACHE_TTL_MS) return true;
+		if (!(defaultSessionStorage() instanceof FileSessionStorage)) return false;
 		return (
 			age < UNCHANGED_DIR_TTL_MS &&
 			snap.dirMtimeMs !== undefined &&
@@ -169,8 +172,9 @@ export class HistoryMentions implements MentionPart {
 			try {
 				const dir = sessionDirForCwd(cwd);
 				// Read before listing: a session created mid-listing must still count as a change.
-				const mtime = dirMtimeMs(dir);
-				const listing = await listSessionsForPicker(dir, new FileSessionStorage(), new Set());
+				const storage = defaultSessionStorage();
+				const mtime = storage instanceof FileSessionStorage ? dirMtimeMs(dir) : undefined;
+				const listing = await listSessionsForPicker(dir, storage, new Set());
 				if (listing.sessions.length > 0 && this.#inflight?.promise === promise) {
 					this.#snapshot = { cwd, entries: toSummaries(listing.sessions) };
 				}

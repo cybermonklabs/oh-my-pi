@@ -15,10 +15,15 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
+import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
+import { KITTY } from "./ui/transcript/figures/harness";
 
 const TS = new Date().toISOString();
 const HEADER = `${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: "adv", timestamp: TS, cwd: "/tmp" })}\n`;
@@ -49,6 +54,32 @@ function assistantLine(id: string, text: string, usage?: { input: number; output
 const LONG = `${HEADER}${userLine("u0", "PROMPTMARKER")}${Array.from({ length: 40 }, (_, i) =>
 	assistantLine(`a${i}`, `Reviewing step ${i}.`),
 ).join("")}`;
+
+function buildImageJsonl(): string {
+	const call = entry("image-call", {
+		role: "assistant",
+		content: [{ type: "toolCall", id: "image-tool", name: "image_tool", arguments: {} }],
+		model: "qq",
+		provider: "qq",
+		stopReason: "toolUse",
+		timestamp: 0,
+	});
+	const result = entry("image-result", {
+		role: "toolResult",
+		toolCallId: "image-tool",
+		toolName: "image_tool",
+		content: [
+			{
+				type: "image",
+				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+				mimeType: "image/png",
+			},
+		],
+		isError: false,
+		timestamp: 0,
+	});
+	return HEADER + call + result;
+}
 
 const cleanups: (() => void)[] = [];
 let reads: Mock<typeof agentTranscriptSource.readFrom>;
@@ -183,6 +214,24 @@ describe("AgentTranscriptViewer", () => {
 		viewer.handleInput("\x0f");
 		scrollTop(viewer);
 		expect(text(viewer)).toContain("SYNTHBODYMARKER");
+	});
+
+	it("renders tool-result images through the shared Kitty placeholder budget", async () => {
+		const file = localFile(buildImageJsonl());
+		const viewer = openViewer(file);
+		await settleReads();
+		expect(reads.mock.calls.some(([target]) => target === file)).toBe(true);
+		const capabilities = () => KITTY;
+		const images = new TerminalImages({ capabilities, placeholders: () => true, budget: 8 });
+		const env = staticEnvironment(currentTheme(), { images: driverImages(images, capabilities) });
+		const node = viewer.term.surface.layer()[0]!;
+		const rendered = paintNode(env, node, 80, 24).rows.join("\n");
+		images.settle();
+		// The shared store now queues virtual placements beside transmits, rather than in the painted rows.
+		const sequences = images.takeSequences();
+		expect(sequences).toContain("a=p,U=1");
+		expect(rendered).toContain("\u{10eeee}");
+		expect(sequences).toContain("a=t");
 	});
 
 	it("scrolls the visible window with g", async () => {

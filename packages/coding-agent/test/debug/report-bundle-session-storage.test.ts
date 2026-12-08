@@ -153,21 +153,25 @@ describe("debug report bundle over the session storage", () => {
 				path.join(artifactsDir, "1.bash.log"),
 				path.join(artifactsDir, "Sub", "2.read.log"),
 				path.join(artifactsDir, "gone", "3.bash.log"),
+				path.join(recentArtifactsDir, "5.bash.log"),
 			];
 			for (const artifact of oldArtifacts) await Bun.write(artifact, "old tool output");
-			// Everything in the stale session, directories included, was last touched 40 days ago.
+			// Backdate the spills independently of the transcripts' later use.
 			for (const entry of await fs.readdir(sessionsDir, { recursive: true })) {
 				await fs.utimes(path.join(sessionsDir, entry), fortyDaysAgo, fortyDaysAgo);
 			}
-			const recentArtifact = path.join(recentArtifactsDir, "4.edit.log");
+			const recentArtifact = path.join(artifactsDir, "4.edit.log");
 			await Bun.write(recentArtifact, "recent tool output");
+			const now = new Date();
+			await fs.utimes(recentArtifactsDir, now, now);
+			if (name === "file") await fs.utimes(recentSessionFile, now, now);
 
-			const stats = await getArtifactCacheStats(sessionsDir);
-			expect(stats.count).toBe(oldArtifacts.length + 1);
-			expect(stats.totalSize).toBe(oldArtifacts.length * "old tool output".length + "recent tool output".length);
+			const stats = await getArtifactCacheStats(sessionsDir, 30);
+			expect(stats.count).toBe(oldArtifacts.length);
+			expect(stats.totalSize).toBe(oldArtifacts.length * "old tool output".length);
 			const removed = await clearArtifactCache(sessionsDir, 30);
 
-			expect(removed).toEqual({ removed: oldArtifacts.length });
+			expect(removed).toEqual({ removed: stats.count });
 			for (const [file, content] of transcripts) expect(await storage.readText(file)).toBe(content);
 			for (const sidecar of sidecars) expect(await Bun.file(sidecar).text()).toBe("sidecar");
 			expect(await Bun.file(recentArtifact).text()).toBe("recent tool output");

@@ -406,11 +406,9 @@ export async function createDebugLogSource(): Promise<DebugLogSource> {
 	};
 }
 
-/** One session artifact directory, `<sessions>/<project>/<session>/`, and when its session was last used. */
+/** One session artifact directory, `<sessions>/<project>/<session>/`. */
 interface ArtifactDir {
 	path: string;
-	/** Newer of the directory's and its transcript's (`<session>.jsonl`) mtime; a resumed session stays fresh. */
-	lastUsed: Date;
 	expectedPath: string;
 }
 
@@ -429,7 +427,7 @@ async function subdirectories(dir: string): Promise<string[]> {
  * (`<project>/<session>.jsonl`), each with its artifact directory beside it (`<project>/<session>/`);
  * project folders and transcripts are never artifacts.
  */
-async function listArtifactDirs(sessionsDir: string, storage: SessionStorage): Promise<ArtifactDir[]> {
+async function listArtifactDirs(sessionsDir: string): Promise<ArtifactDir[]> {
 	const dirs: ArtifactDir[] = [];
 	let realRoot: string;
 	try {
@@ -441,20 +439,7 @@ async function listArtifactDirs(sessionsDir: string, storage: SessionStorage): P
 		const projectDir = path.join(sessionsDir, project);
 		for (const session of await subdirectories(projectDir)) {
 			const dirPath = path.join(projectDir, session);
-			let lastUsed: Date;
-			try {
-				if (!(await fs.lstat(dirPath)).isDirectory()) continue;
-				lastUsed = (await fs.stat(dirPath)).mtime;
-			} catch {
-				continue;
-			}
-			try {
-				const transcriptMtime = storage.statSync(`${dirPath}.jsonl`).mtime;
-				if (transcriptMtime > lastUsed) lastUsed = transcriptMtime;
-			} catch {
-				// Orphaned artifacts: the transcript is gone, so the directory's own mtime decides.
-			}
-			dirs.push({ path: dirPath, lastUsed, expectedPath: path.join(realRoot, path.relative(sessionsDir, dirPath)) });
+			dirs.push({ path: dirPath, expectedPath: path.join(realRoot, path.relative(sessionsDir, dirPath)) });
 		}
 	}
 	return dirs;
@@ -478,16 +463,10 @@ interface SpillDir {
 	expectedPath: string;
 }
 
-/** State one session's walk fills: its last use. */
-interface SessionWalk {
-	lastUsed: Date;
-}
-
 /**
  * The session folder is a spill root, and so is each child directory beside a regular transcript that subagent
  * discovery reads (`isSubSessionTranscriptName` with the default scope): an advisor transcript or a transcript
  * whose name holds `.bak` makes no spill root.
- * Every regular `.jsonl` file directly in a spill root can raise the session's last-use date.
  * Compare names exactly: only a child named exactly `LOCAL_ROOT_DIR` (`local`) has the local role. No child
  * with that name, in any case, is a spill root: a clone with that id, or a clone folder on a case-insensitive
  * volume, can share the folder with the session's `local://` root.
@@ -500,7 +479,7 @@ async function* sessionSpillDirs(
 	pruneBoundary: string,
 	expectedPath: string,
 	storage: SessionStorage,
-	walk: SessionWalk,
+	cutoff: Date,
 	isSpillRoot: boolean,
 	isSpillLocal = false,
 ): AsyncGenerator<SpillDir> {
@@ -520,16 +499,12 @@ async function* sessionSpillDirs(
 			if (isSubSessionTranscriptName(entry.name)) {
 				(transcriptStems ??= new Set()).add(entry.name.slice(0, -JSONL_SUFFIX.length));
 			}
-			const mtime = (await fs.stat(path.join(directory, entry.name)).catch(() => undefined))?.mtime;
-			if (mtime && mtime > walk.lastUsed) walk.lastUsed = mtime;
 		}
 		if (!(storage instanceof FileSessionStorage)) {
 			for (const file of storage.listFilesSync(directory, "*.jsonl")) {
 				const name = path.basename(file);
 				if (isSubSessionTranscriptName(name))
 					(transcriptStems ??= new Set()).add(name.slice(0, -JSONL_SUFFIX.length));
-				const mtime = storage.statSync(file).mtime;
-				if (mtime > walk.lastUsed) walk.lastUsed = mtime;
 			}
 		}
 	}
@@ -546,7 +521,7 @@ async function* sessionSpillDirs(
 					pruneBoundary,
 					path.join(expectedPath, name),
 					storage,
-					walk,
+					cutoff,
 					isRoot,
 					isLocal,
 				);
@@ -556,93 +531,74 @@ async function* sessionSpillDirs(
 			if ((isSpillRoot && LEGACY_SPILL_NAME.test(name)) || (isSpillLocal && spillIdOfFileName(name) !== undefined)) {
 				const file = path.join(directory, entry.name);
 				const stat = await fs.lstat(file).catch(() => undefined);
-				if (stat?.isFile()) (spills ??= []).push({ path: file, stat });
+				if (stat?.isFile() && stat.mtime < cutoff) (spills ??= []).push({ path: file, stat });
 			}
 		}
 	}
 	if (spills) yield { directory, spills, pruneBoundary, expectedPath };
 }
 
-/** One session's spill directories in its folder, and its last use. */
-interface SpillGroup {
-	spillDirs: SpillDir[];
-	lastUsed: Date;
-}
-
-/** Walk one session's folder whole: its spill directories, and its last use with every transcript in its spill roots. */
-async function walkSession(dir: ArtifactDir, storage: SessionStorage): Promise<SpillGroup> {
-	const walk: SessionWalk = { lastUsed: dir.lastUsed };
-	const spillDirs = await Array.fromAsync(sessionSpillDirs(dir.path, dir.path, dir.expectedPath, storage, walk, true));
-	return { spillDirs, lastUsed: walk.lastUsed };
-}
-
-/** Walk the folder of every session in the sessions folder: one group per session, with its spills and its last use. */
-async function collectSpillGroups(sessionsDir: string, storage: SessionStorage): Promise<SpillGroup[]> {
-	const groups: SpillGroup[] = [];
+/** Walk each session's spill directories, selecting files older than `cutoff`. */
+async function collectSpillGroups(sessionsDir: string, storage: SessionStorage, cutoff: Date): Promise<SpillDir[][]> {
+	const groups: SpillDir[][] = [];
 	await storage.refresh?.();
-	for (const dir of await listArtifactDirs(sessionsDir, storage)) groups.push(await walkSession(dir, storage));
+	for (const dir of await listArtifactDirs(sessionsDir)) {
+		groups.push(await Array.fromAsync(sessionSpillDirs(dir.path, dir.path, dir.expectedPath, storage, cutoff, true)));
+	}
 	return groups;
 }
 
-/** Remove `directory`, then each parent that it leaves empty, up to and including the session folder (`pruneBoundary`). */
+/** Remove empty spill directories below, but never including, the session folder (`pruneBoundary`). */
 async function pruneEmptySpillDirs(directory: string, pruneBoundary: string): Promise<void> {
-	for (let dir = directory; ; dir = path.dirname(dir)) {
+	for (let dir = directory; dir !== pruneBoundary; dir = path.dirname(dir)) {
 		try {
 			await fs.rmdir(dir);
 		} catch {
 			return;
 		}
-		if (dir === pruneBoundary) return;
 	}
 }
 
 /**
- * Count and size spills of any age in the folders of sessions in the sessions folder. The oldest date is the
- * earliest last use among sessions with spills. A session's last use is its newest mtime from its folder, its
- * transcript, or a regular transcript directly in a spill root.
+ * Count and size the spills {@link clearArtifactCache} would remove for the same `daysOld`.
+ * The oldest date is the earliest modification time among those spills.
  * Read only the folders of sessions in the sessions folder: read no transcript header and nothing outside the
  * sessions folder. Saved tool outputs in a Windows `%TEMP%/omp-local/<session id>` folder stay: neither counted
  * nor removed.
  */
 export async function getArtifactCacheStats(
 	sessionsDir: string,
+	daysOld: number,
 ): Promise<{ count: number; totalSize: number; oldestDate: Date | null }> {
+	const cutoff = new Date();
+	cutoff.setDate(cutoff.getDate() - daysOld);
 	let count = 0;
 	let totalSize = 0;
 	let oldestDate: Date | null = null;
-	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir, defaultSessionStorage())) {
-		const previousCount = count;
+	for (const spillDirs of await collectSpillGroups(sessionsDir, defaultSessionStorage(), cutoff)) {
 		for (const { spills } of spillDirs) {
-			for (const spill of spills) {
-				try {
-					const stat = await fs.lstat(spill.path);
-					if (!stat.isFile()) continue;
-					count++;
-					totalSize += stat.size;
-				} catch {
-					// Skip files removed or made inaccessible during the scan.
-				}
+			for (const { stat } of spills) {
+				count++;
+				totalSize += stat.size;
+				if (!oldestDate || stat.mtime < oldestDate) oldestDate = stat.mtime;
 			}
 		}
-		if (count > previousCount && (!oldestDate || lastUsed < oldestDate)) oldestDate = lastUsed;
 	}
 	return { count, totalSize, oldestDate };
 }
 
 /**
- * Remove and count spills of sessions whose last use is more than `daysOld` days old. A session's last use is
- * the newest mtime of its folder, its transcript, and regular transcripts directly in its spill roots.
+ * Remove and count spills last modified more than `daysOld` days ago, regardless of session use.
  * Read only the folders of sessions in the sessions folder: read no transcript header and nothing outside the
  * sessions folder. Saved tool outputs in a Windows `%TEMP%/omp-local/<session id>` folder stay: neither counted
  * nor removed.
- * Keep other files. Remove only directories the clear leaves empty, up to the session folder.
+ * Keep other files. Remove only directories the clear leaves empty, never session or project folders.
  */
-export async function clearArtifactCache(sessionsDir: string, daysOld: number = 30): Promise<{ removed: number }> {
+export async function clearArtifactCache(sessionsDir: string, daysOld: number): Promise<{ removed: number }> {
 	const cutoff = new Date();
 	cutoff.setDate(cutoff.getDate() - daysOld);
 	let removed = 0;
-	for (const { spillDirs, lastUsed } of await collectSpillGroups(sessionsDir, defaultSessionStorage())) {
-		if (lastUsed >= cutoff) continue;
+	for (const spillDirs of await collectSpillGroups(sessionsDir, defaultSessionStorage(), cutoff)) {
 		const changedDirs: Pick<SpillDir, "directory" | "pruneBoundary">[] = [];
 		for (const { directory, spills, pruneBoundary, expectedPath } of spillDirs) {
 			const previousCount = removed;
@@ -655,7 +611,8 @@ export async function clearArtifactCache(sessionsDir: string, daysOld: number = 
 						!now.isFile() ||
 						now.dev !== spill.stat.dev ||
 						now.ino !== spill.stat.ino ||
-						now.mtimeMs !== spill.stat.mtimeMs
+						now.mtimeMs !== spill.stat.mtimeMs ||
+						now.mtime >= cutoff
 					)
 						continue;
 					await fs.unlink(spill.path);
