@@ -38,12 +38,16 @@ import {
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isPromptCachePrewarmSupported } from "@oh-my-pi/pi-catalog/compat/prompt-cache-prewarm";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../extensibility/shared-events";
 
 export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult };
+
+/** Why the warmer stopped: a replay would send content OpenAI refused for cyber policy again. */
+const CYBER_POLICY_STOP_REASON = "OpenAI refused the cached request's content (cyber_policy)";
 
 /** Warming mode: "off" disables it, "streaming" protects active runs, "idle" also covers gaps between runs. */
 export type CacheWarmingMode = "off" | "streaming" | "idle";
@@ -496,6 +500,11 @@ export interface CacheWarmerDeps {
 	decide?: (event: CacheWarmingDecisionEvent) => Promise<CacheWarmingAction>;
 	/** Bridge compaction; without it a streaming wait is only rented or left to expire. */
 	bridge?: CacheBridgeCompactor;
+	/**
+	 * Whether a request to `model` must not be sent now: a cyber-policy refusal holds its route closed.
+	 * A replay sends the refused request's content again, so the warmer stops instead.
+	 */
+	isRouteClosed?: (model: Model<Api>) => boolean;
 }
 
 /** A decision and, when it stops warming, why. */
@@ -713,6 +722,16 @@ export class CacheWarmer {
 			}
 		}
 		const run = this.#run;
+		// A replay of a request OpenAI refused for cyber policy is the refused content sent again.
+		if (
+			run &&
+			message.stopReason === "error" &&
+			AIError.isCyberPolicyRefusal(message) &&
+			answers(message, run.model)
+		) {
+			this.#stop(CYBER_POLICY_STOP_REASON);
+			return;
+		}
 		if (!run || run.timer === undefined) return;
 		if (!answers(message, run.model)) return;
 		if (observed === undefined || observed === run.tier) return;
@@ -876,6 +895,10 @@ export class CacheWarmer {
 		run.decisions++;
 		const action = await this.#decide(evaluation);
 		if (!this.#validateRun(run)) return;
+		if (this.#deps.isRouteClosed?.(run.model)) {
+			this.#stop(CYBER_POLICY_STOP_REASON);
+			return;
+		}
 		const extensionOverride = action !== decision.action;
 		if (action === "stop") {
 			this.#stop(extensionOverride ? "stopped by extension" : stopReason, { decision, extensionOverride });

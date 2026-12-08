@@ -181,7 +181,9 @@ class FakeAgentSession {
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
-	customMessageOptions: Array<{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string } | undefined> = [];
+	customMessageOptions: Array<
+		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" } | undefined
+	> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
@@ -255,7 +257,7 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
+		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" },
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -420,7 +422,12 @@ class FakeAgentSession {
 	async reload(): Promise<void> {}
 	async sendCustomMessage(_message: string, _options?: unknown): Promise<void> {}
 	async sendUserMessage(_content: string, _options?: unknown): Promise<void> {}
-	async compact(_instructions?: string, _options?: unknown): Promise<void> {}
+	/** Each compaction the session was asked for: its instructions and options. */
+	compactCalls: Array<[string | undefined, unknown]> = [];
+
+	async compact(instructions?: string, options?: unknown): Promise<void> {
+		this.compactCalls.push([instructions, options]);
+	}
 }
 
 /** Replaces `prompt` with one that runs `turn` synchronously inside a streaming window. */
@@ -1917,7 +1924,7 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
@@ -2356,6 +2363,15 @@ describe("ACP agent", () => {
 		await promptText(harness, sessionId, "/force read inspect package.json");
 		expect(session.forcedToolChoice).toBe("read");
 		expect(session.promptCalls).toEqual(["inspect package.json"]);
+	});
+
+	// An ACP client's built-in command is input from outside the session: the runtime the ACP agent builds for
+	// it carries `origin: "outside"`, so the client's `/compact` ends a cyber-policy hold as a person's does.
+	it("runs an ACP client's /compact with the origin of input from outside", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await promptText(harness, sessionId, "/compact");
+
+		expect(session.compactCalls).toEqual([[undefined, { origin: "outside", signal: expect.any(AbortSignal) }]]);
 	});
 
 	it("settles the prompt turn when a force residual prompt resolves locally (#9206)", async () => {

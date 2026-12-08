@@ -163,7 +163,7 @@ describe("interactive native input ingress", () => {
 		expect(h.prompt.mock.calls).toEqual([
 			[
 				"changed [Image #1] final",
-				expect.objectContaining({ streamingBehavior: "followUp", images: [transformedImage] }),
+				expect.objectContaining({ streamingBehavior: "followUp", images: [transformedImage], origin: "outside" }),
 			],
 		]);
 		expect(h.editor.pendingImages).toEqual([transformedImage]);
@@ -236,7 +236,7 @@ describe("interactive native input ingress", () => {
 				[
 					'inspect <IMG id="1" path="local://original.png"/>',
 					[originalImage],
-					{ richText: ["inspect ", { type: "image", n: 1, link: "local://original.png" }] },
+					{ richText: ["inspect ", { type: "image", n: 1, link: "local://original.png" }], origin: "outside" },
 				],
 			]);
 			expect(h.editor.expandedText()).toBe(
@@ -265,9 +265,9 @@ describe("interactive native input ingress", () => {
 			[
 				'first <IMG id="1" path="local://original.png"/>',
 				[originalImage],
-				{ richText: ["first ", { type: "image", n: 1, link: "local://original.png" }] },
+				{ richText: ["first ", { type: "image", n: 1, link: "local://original.png" }], origin: "outside" },
 			],
-			["second", undefined, { richText: ["second"] }],
+			["second", undefined, { richText: ["second"], origin: "outside" }],
 		]);
 		expect(h.editor.expandedText()).toBe('=> second\n\nnewer <IMG id="1" path="local://newer.jpg"/>');
 		expect(h.editor.pendingImages).toEqual([newerImage]);
@@ -279,7 +279,9 @@ describe("interactive native input ingress", () => {
 		const h = await createHarness(holdInput(g));
 		h.editor.setText("/queue inspect the result");
 		await h.submitDuring(FOLLOW_UP, g, () => h.draftWithImage("newer [Image #1]"));
-		expect(h.session.followUp.mock.calls).toEqual([["inspect the result", undefined, { richText: undefined }]]);
+		expect(h.session.followUp.mock.calls).toEqual([
+			["inspect the result", undefined, { richText: undefined, origin: "outside" }],
+		]);
 		expect(h.editor.expandedText()).toBe('newer <IMG id="1" path="local://original.png"/>');
 		expect(h.draft()).toEqual(ORIGINAL);
 	});
@@ -422,6 +424,7 @@ describe("interactive native input ingress", () => {
 				streamingBehavior: "steer",
 				images: [newerImage],
 				richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+				origin: "outside",
 			});
 		},
 	);
@@ -489,6 +492,7 @@ describe("interactive native input ingress", () => {
 			streamingBehavior: "steer",
 			images: [newerImage],
 			richText: ["newer ", { type: "image", n: 1, link: "local://newer.jpg" }],
+			origin: "outside",
 		});
 	});
 
@@ -565,6 +569,7 @@ describe("interactive native input ingress", () => {
 						streamingBehavior: key === ENTER ? "steer" : "followUp",
 						images: undefined,
 						richText: ["focused chat"],
+						origin: "outside",
 					},
 				],
 			]);
@@ -589,7 +594,7 @@ describe("interactive native input ingress", () => {
 		await h.pressSubmit(FOLLOW_UP);
 		expect(h.prompt.mock.calls[1]).toEqual([
 			"text only",
-			expect.objectContaining({ streamingBehavior: "followUp", images: [] }),
+			expect.objectContaining({ streamingBehavior: "followUp", images: [], origin: "outside" }),
 		]);
 		expect(h.editor.expandedText()).toBe("text only");
 		expect(h.draft()).toEqual({ images: [], links: [] });
@@ -607,7 +612,7 @@ describe("interactive native input ingress", () => {
 		await h.pressSubmit(ENTER);
 		expect(seen).toEqual([{ type: "input", source: "interactive", text: "original", images: undefined }]);
 		expect(h.prompt.mock.calls).toEqual([
-			["transformed", expect.objectContaining({ streamingBehavior: "steer", images: undefined })],
+			["transformed", expect.objectContaining({ streamingBehavior: "steer", images: undefined, origin: "outside" })],
 		]);
 
 		const callback = vi.fn();

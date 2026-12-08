@@ -7,7 +7,7 @@ import {
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
 import { stripRetryAfterHint } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
+import { addFlag, classify, classifyMessage, Flag, isCyberPolicyRefusal, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
@@ -81,6 +81,11 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		blankUsageLimit = cause === withoutDump && isUsageLimitOutcome(currentStatus, cause);
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
 		message = `${description}${message.slice(cause.length)}`;
+	}
+	// The stream driver and the session's recovery read the refusal from this text alone, and a
+	// provider's own wording (Codex, Azure) can leave the `cyber_policy` code out of it.
+	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) {
+		message = `${message} (code=cyber_policy)`;
 	}
 
 	// A captured status is transport context for the original error. Put it at

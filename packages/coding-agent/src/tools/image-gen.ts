@@ -326,7 +326,8 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 					const started = performance.now();
 					const result = await generateImage(withRegistryHeaders(model, registry), request, {
 						apiKey: registry.resolver(carrier ?? model, sessionId),
-						fetch: pauseHeldFetch(ctx.fetch ?? fetch),
+						// A refusal recorded while `/pause` holds must still stop the model POST.
+						fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
 						signal: requestSignal,
 						carrier: carrier && withRegistryHeaders(carrier, registry),
 						sessionId,

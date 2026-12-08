@@ -36,6 +36,7 @@ import {
 import { classifyJsonPrefix } from "@oh-my-pi/pi-utils/json-parse";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as AIError from "../error";
+import { assertModelCallAllowed } from "../model-call-guard";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import type {
@@ -1130,12 +1131,22 @@ function streamCursorWithWireMode(
 				// The HTTP/1 transport holds in the transport fetch it was given
 				// instead, once per request. The parked time is ours, not Cursor's:
 				// the stream watchdog skips it.
+				//
+				// Each request (the first, the stream retry after its backoff, the HTTP/1 and wire-model
+				// fallbacks) reads the model-call guards in that same step, after the `onPayload` hooks, the
+				// proxy tunnel and the hold. A held request fails like any other send error and ends with the
+				// output streamed so far.
 				runTransport = await stream.trackLocalWork(
-					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () =>
-						wrapHttp2RunTransport(client.request(requestHeaders)),
-					),
+					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
+						assertModelCallAllowed(model);
+						return wrapHttp2RunTransport(client.request(requestHeaders));
+					}),
 				);
 			} else {
+				// The model-call guards' read before the request is built (see the HTTP/2 branch above). The
+				// transport fetch holds the request (the dispatch hold) and reads them again in the same step as
+				// its send.
+				assertModelCallAllowed(model);
 				runTransport = createHttp1RunTransport({
 					baseUrl,
 					headers: requestHeaders,
@@ -1710,9 +1721,13 @@ function streamCursorWithWireMode(
 			}
 			// A stream that dies mid-turn leaves blocks open, and this is the path it takes: `settleH2` rejects when the
 			// transport closes without `turnEnded`, so the success-path flush above never runs.
-			if (openBlockState) {
-				endTextBlocks(output, stream, openBlockState);
-				flushOpenToolCalls(output, stream, openBlockState);
+			// A resend that fails before its state is built (a model-call hold right before it opens) still owns
+			// the blocks the earlier request left open: they arrive in `retryContext.blockState`. Undefined only on
+			// a first request that failed before its state was built, when no block was ever opened.
+			const blocksToClose = openBlockState ?? retryContext?.blockState;
+			if (blocksToClose) {
+				endTextBlocks(output, stream, blocksToClose);
+				flushOpenToolCalls(output, stream, blocksToClose);
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal });
 			// #8345/#15830: a server-side per-conversation rejection (a bare resource_exhausted, or PROVIDER_ERROR after a

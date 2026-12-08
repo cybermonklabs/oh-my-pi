@@ -100,7 +100,11 @@ describe("InputController skill queue chip metadata", () => {
 			const t = createStub({ isStreaming });
 			await t[via](SKILL_INPUT);
 			expect(t.promptCustomMessage).toHaveBeenCalledTimes(1);
-			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({ streamingBehavior, queueChipText: SKILL_INPUT });
+			expect(t.promptCustomMessage.mock.calls[0]?.[1]).toEqual({
+				streamingBehavior,
+				queueChipText: SKILL_INPUT,
+				origin: "outside",
+			});
 			expect(t.promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
 			if (isStreaming && via === "submit") expect(t.ctx.updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
 		},
@@ -257,12 +261,14 @@ describe("compaction skill re-invocation", () => {
 		expect(text.text).toContain("arg1 arg2");
 		expect(attached).toEqual(image);
 		expect(message.details).toMatchObject({ name: "test-skill", args: "arg1 arg2", lineCount: 1 });
-		// The flush passes its own admission callbacks; the skill prompt is sent, not queue-only.
+		// The flush also passes its own admission callbacks; the skill prompt is sent, not queue-only, and as a
+		// person typed it, from outside the session.
 		expect(options).toEqual({
 			streamingBehavior: "followUp",
 			queueChipText: SKILL_INPUT,
 			onPromptQueued: expect.any(Function),
 			onPromptAdmitted: expect.any(Function),
+			origin: "outside",
 		});
 		for (const other of [session.prompt, session.steer, session.followUp]) expect(other).not.toHaveBeenCalled();
 	});

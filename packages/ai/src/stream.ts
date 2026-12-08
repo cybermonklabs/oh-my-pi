@@ -23,6 +23,7 @@ import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import type { OAuthRequestIdentity } from "./auth/types";
+import { guardModelCall, heldModelCall } from "./model-call-guard";
 import {
 	type ApiKeyResolution,
 	createAuthRetryKeyState,
@@ -355,7 +356,12 @@ function withProviderInFlightLimit<
 	// have been awaited after it.
 	const hold = options?.beforeDispatch;
 	const credential = resolvedCredentialOf(options);
-	if (limit === undefined && !hold && !credential) return healLeakedThinking(model, dispatch(false, options));
+	if (limit === undefined && !hold && !credential) {
+		// The guards' second read: a hold that began while this call waited (a key, its headers) holds it.
+		const held = heldModelCall(model);
+		if (held) return held;
+		return healLeakedThinking(model, dispatch(false, options));
+	}
 
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
@@ -380,6 +386,12 @@ function withProviderInFlightLimit<
 				hold,
 				options?.signal,
 				() => {
+					// The guards' second read, in the same step as the dispatch: a hold that began while
+					// this call waited (its slot, its key, the dispatch hold) holds it. A held call ends on
+					// the hold's error message, as on the fast path above; nothing is sent, its key is not
+					// marked sent, and the slot is released once that message is read.
+					const held = heldModelCall(model);
+					if (held) return held;
 					let dispatched = options;
 					if (credential && options) {
 						dispatched = withCurrentCredential(options, credential);
@@ -557,10 +569,15 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: OptionsForApi<TApi>,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts));
+	return guardModelCall(model, () =>
+		withThinkingLoopGuard(model, context, options, (ctx, opts) => streamUnguarded(model, ctx, opts)),
+	);
 }
 
-/** {@link stream} without the loop guard; {@link streamSimple} guards the whole request itself. */
+/**
+ * {@link stream} without the loop guard and the model-call guard's first read; {@link streamSimple} guards
+ * the whole request itself.
+ */
 function streamUnguarded<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
@@ -809,8 +826,7 @@ function isRetryableUpstreamError(
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may
-	// not share it). Explicit account-scoped policy errors such as Codex
-	// `cyber_policy` are likewise rotatable. A denial of only the requested
+	// not share it). A denial of only the requested
 	// model (Codex ChatGPT account, Cursor plan, Anthropic model-not-found 404,
 	// agy `Unknown model ID`, Gemini per-user quota model refusal) is rotatable
 	// when its provider and requested model match.
@@ -910,12 +926,14 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
-		streamSimpleAttempt(model, ctx, opts),
+	return guardModelCall(model, () =>
+		withThinkingLoopGuard(model, context, withInferenceSessionId(options), (ctx, opts) =>
+			streamSimpleAttempt(model, ctx, opts),
+		),
 	);
 }
 
-/** One {@link streamSimple} request, inside the loop guard that wraps it. */
+/** One {@link streamSimple} request, inside the loop guard and the model-call guard that wrap it. */
 function streamSimpleAttempt<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,

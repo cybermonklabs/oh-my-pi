@@ -48,10 +48,12 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 		const before = runtime.session.getContextUsage?.()?.tokens;
 		try {
 			const { mode, instructions } = parsed;
-			await runtime.session.compact(
-				instructions,
-				runtime.signal ? { mode, signal: runtime.signal } : mode ? { mode } : undefined,
-			);
+			// The host marks a person's or client's command; automatic compactions leave origin unset.
+			await runtime.session.compact(instructions, {
+				...(mode ? { mode } : {}),
+				...(runtime.signal ? { signal: runtime.signal } : {}),
+				origin: runtime.origin,
+			});
 		} catch (err) {
 			// Don't append an out-of-turn notice after the host already reported its interrupt.
 			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
@@ -102,7 +104,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	}
 	if (parsed.mode && findCompactMode(parsed.mode)?.background) {
 		// Background compaction doesn't hold the submission slot or its follow-ups.
-		void ctx.handleCompactCommand(parsed.instructions, parsed.mode);
+		void ctx.handleCompactCommand(parsed.instructions, parsed.mode, undefined, { origin: "outside" });
 	} else if (origin && ctx.session.isStreaming) {
 		ctx.yieldCompaction = {
 			...origin,
@@ -115,7 +117,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 		ctx.showStatus("Queued compaction for when the agent yields");
 		ctx.runYieldCompaction();
 	} else {
-		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
+		await ctx.handleCompactCommand(parsed.instructions, parsed.mode, undefined, { origin: "outside" });
 	}
 }
 

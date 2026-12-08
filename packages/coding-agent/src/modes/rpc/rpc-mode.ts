@@ -64,7 +64,7 @@ import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { InputOrigin, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
@@ -315,6 +315,7 @@ export async function runRpcSkillCommand(
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
+	origin?: InputOrigin,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
@@ -323,6 +324,7 @@ export async function runRpcSkillCommand(
 		onPromptAdmitted,
 		onPromptQueued,
 		throwOnDrop: true,
+		origin,
 	});
 }
 
@@ -372,6 +374,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				onPromptAdmitted,
 				input.images,
 				queued => input.results.queued(input.ticket, queued),
+				"outside",
 			),
 		results: input.results,
 		onError: input.onError,
@@ -388,7 +391,8 @@ export async function tryRunRpcSkillCommand(
 ): Promise<RpcSkillCommandResult | false> {
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
-	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images);
+	// An RPC client's command: input from outside the session.
+	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images, undefined, "outside");
 	return { agentInvoked: true };
 }
 
@@ -887,7 +891,7 @@ export async function handleRpcSteerSubagent(
 	const unsubscribe = session.subscribe(event => {
 		if (event.type === "agent_start") accepted.resolve();
 	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
+	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true, origin: "outside" }).then(
 		() => accepted.resolve(),
 		err => {
 			accepted.reject(err);
@@ -2245,12 +2249,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
+			// An RPC client's prompt, steer or follow-up is input from outside the session.
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, { origin: "outside" });
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, { origin: "outside" });
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -2298,6 +2303,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}
 							: undefined,
 						signal: builtinAbort.signal,
+						// An RPC client's command: input from outside the session.
+						origin: "outside",
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -2346,6 +2353,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						onPromptAdmitted,
 						onPromptQueued: queued => promptResults.queued(ticket, queued),
 						throwOnDrop: true,
+						origin: "outside",
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
@@ -2467,7 +2475,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await inputGate.enqueue(async () => {
 					if (!(await isCurrentInput(command)) || shutdownState.requested) return;
 					const admitted = Promise.withResolvers<void>();
-					const resuming = session.resume({ onAdmitted: admitted.resolve });
+					const resuming = session.resume({ onAdmitted: admitted.resolve, origin: "outside" });
 					await Promise.race([resuming, admitted.promise]);
 					resuming.catch(onPromptError(id, "resume"));
 				});
@@ -2599,6 +2607,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							allowAskReopen: true,
 							// Rechecked after the summary: work may have started while it ran.
 							requireIdle: true,
+							origin: "outside",
 						});
 					} catch (err) {
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
@@ -3028,7 +3037,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "compact": {
-				const result = await session.compact(command.customInstructions);
+				const result = await session.compact(command.customInstructions, { origin: "outside" });
 				return success(id, "compact", result);
 			}
 
@@ -3130,7 +3139,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "handoff": {
-				await session.compact(command.customInstructions, { mode: "handoff" });
+				await session.compact(command.customInstructions, { mode: "handoff", origin: "outside" });
 				return success(id, "handoff", {});
 			}
 

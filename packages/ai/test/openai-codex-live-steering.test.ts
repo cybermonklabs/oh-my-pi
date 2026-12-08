@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { planSteeredRequest } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import {
 	type OpenAICodexResponsesOptions,
@@ -246,6 +247,60 @@ describe("codex live steering", () => {
 		expect(sockets).toHaveLength(1);
 	});
 
+	// A steer is a send into the response in flight, so it reads the model-call guards first. A hold that begins
+	// while the response streams (another call of the tree meets a refusal) hands the steer back (rejected): it goes
+	// with the next request, which the guard holds; nothing reaches the socket. The test above is the control: with
+	// no hold, the steer is sent.
+	it("hands a steer back while a model-call hold stands on the model", async () => {
+		let socketRef: MockWebSocket | undefined;
+		let held = false;
+		installSocket((frame, socket) => {
+			socketRef = socket;
+			if (frame.type !== "response.create") return;
+			// The request is out; the hold begins while its response streams.
+			held = true;
+			// Stream part of an answer and wait: the response ends once the steer is settled.
+			emit(socket, created("resp_1"), ...messageFrames("msg_1", "Plan"));
+		});
+		let outcome: "accepted" | "rejected" | undefined;
+		let claimed = false;
+		const source: LiveSteering = {
+			// After its one claim the source idles until the pump stops.
+			wait: async signal => {
+				if (!claimed || signal.aborted) return;
+				const { promise, resolve } = Promise.withResolvers<void>();
+				signal.addEventListener("abort", () => resolve(), { once: true });
+				await promise;
+			},
+			claim: async (): Promise<LiveSteerClaim | undefined> => {
+				if (claimed) return undefined;
+				claimed = true;
+				return {
+					messages: [user("use tabs")],
+					accept: () => {
+						outcome = "accepted";
+					},
+					reject: () => {
+						outcome = "rejected";
+						if (socketRef) emit(socketRef, completed("resp_1"));
+					},
+				};
+			},
+		};
+		const removeGuard = addModelCallGuard({
+			refuse: candidate => (held && candidate.id === MODEL.id ? "held: cyber_policy" : undefined),
+		});
+		try {
+			const result = await turn(new Map(), [user("Draft a plan")], { liveSteering: source });
+
+			expect(outcome).toBe("rejected");
+			expect(steers()).toEqual([]);
+			expect(result.stopReason).toBe("stop");
+		} finally {
+			removeGuard();
+		}
+	});
+
 	it("returns pending tool output to the request that wins the socket; an overlapping one falls back to SSE", async () => {
 		const winnerSent = Promise.withResolvers<void>();
 		let finishWinner = () => {};
@@ -434,6 +489,119 @@ describe("codex live steering", () => {
 			steerInput("Hello"),
 			steerInput("one more thing"),
 		]);
+	});
+});
+
+// A transient server error on the Codex WebSocket is retried by reopening the stream after a wait. Each WebSocket
+// request reads the model-call guards first: a hold that begins while the first request is out (another call of the
+// tree meets a refusal) holds the reopened one, and nothing goes to the SSE fallback either.
+describe("codex WebSocket reopen under a model-call hold", () => {
+	it.each([
+		["holds the reopened request when a hold begins during the first", true, 1],
+		["reopens and answers when no hold begins (control)", false, 2],
+	])("%s", async (_name, holdDuringFirst, expected) => {
+		let held = false;
+		installSocket((frame, socket) => {
+			if (frame.type !== "response.create") return;
+			if (creates().length === 1) {
+				held = holdDuringFirst;
+				emit(socket, created("resp_1"), {
+					type: "error",
+					code: "server_error",
+					message: "The server is temporarily unavailable.",
+				});
+				return;
+			}
+			emit(socket, ...answer("resp_2", "Recovered"));
+		});
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		const sseFetch = vi.fn(noSse);
+		try {
+			const result = await turn(new Map(), [user("Draft a plan")], { fetch: sseFetch });
+
+			expect(creates()).toHaveLength(expected);
+			expect(sseFetch).not.toHaveBeenCalled();
+			expect(result.stopReason).toBe(holdDuringFirst ? "error" : "stop");
+		} finally {
+			removeGuard();
+		}
+	});
+});
+
+// The WebSocket request reads the model-call guards right before the frame goes out, after its waits: the
+// attestation, the connection and the extensions' `onPayload` hooks. A hold that begins during the hook holds
+// the request; nothing reaches the socket or the SSE fallback.
+describe("codex WebSocket request read after its waits", () => {
+	it.each([
+		["holds the request when a hold begins during the onPayload hook", true, 0],
+		["sends the request when no hold begins (control)", false, 1],
+	])("%s", async (_name, holdInHook, expected) => {
+		let held = false;
+		installSocket((frame, socket) => {
+			if (frame.type !== "response.create") return;
+			emit(socket, ...answer("resp_1", "Done"));
+		});
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		const sseFetch = vi.fn(noSse);
+		try {
+			const result = await turn(new Map(), [user("Draft a plan")], {
+				fetch: sseFetch,
+				// Only the WebSocket frame (`type: "response.create"`) starts the hold.
+				onPayload: async (payload: unknown) => {
+					if (
+						typeof payload === "object" &&
+						payload !== null &&
+						"type" in payload &&
+						payload.type === "response.create"
+					) {
+						held = holdInHook;
+					}
+					return undefined;
+				},
+			});
+
+			expect(creates()).toHaveLength(expected);
+			expect(sseFetch).not.toHaveBeenCalled();
+			if (holdInHook) expect(result.errorMessage).toContain("held: cyber_policy");
+			else expect(result.stopReason).toBe("stop");
+		} finally {
+			removeGuard();
+		}
+	});
+});
+
+// A reopen the guards hold throws out of the stream's recovery. The turn still settles its steering, as a
+// failed recovery does: a socket that accepted steering is closed, so no successor response it may still
+// produce streams into a later request.
+describe("codex held reopen settles steering", () => {
+	it("closes the socket that accepted steering when the reopen is held", async () => {
+		let held = false;
+		installSocket((frame, socket) => {
+			if (frame.type === "response.create") {
+				emit(socket, created(`resp_${creates().length}`));
+				return;
+			}
+			if (frame.type !== "response.steer") return;
+			// The steer is accepted; another call of the tree then meets a refusal (the hold begins), and the
+			// response fails with a transient server error, which the stream recovers by reopening.
+			held = true;
+			emit(socket, ACCEPTED, {
+				type: "error",
+				code: "server_error",
+				message: "The server is temporarily unavailable.",
+			});
+		});
+		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
+		try {
+			const { first, settled } = await steeredTurn("Draft a plan", "use tabs");
+
+			expect(settled).toBe("accepted");
+			expect(creates()).toHaveLength(1);
+			expect(first.errorMessage).toContain("held: cyber_policy");
+			expect(sockets[0]?.readyState).toBe(WebSocket.CLOSED);
+		} finally {
+			removeGuard();
+		}
 	});
 });
 

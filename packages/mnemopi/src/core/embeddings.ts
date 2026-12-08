@@ -2,7 +2,8 @@ import { mkdirSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-pi/pi-ai";
-import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isCyberPolicyRefusal, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -17,6 +18,7 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel } from "fastembed";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
+import { configuredModel, configuredRequestError, retryUnlessCyberPolicy } from "./guard-model";
 import { fetchBehindHold } from "./remote-dispatch";
 import {
 	activeDispatchHold,
@@ -561,79 +563,104 @@ async function embedApiBatch(
 		return null;
 	}
 
+	const modelName = defaultModel();
 	const body = JSON.stringify({
-		model: defaultModel(),
+		model: modelName,
 		input: texts,
 		...(sendInputType() ? { input_type: role === "query" ? "query" : "passage" } : {}),
 	});
+	// The request goes out by raw fetch, past pi-ai's dispatch functions, so it meets the model-call guards
+	// itself. `guardModelRequest` holds it before it starts and reports a `cyber_policy` refusal it meets to
+	// the guards before the catch below sees it; the URL reads them again before each attempt, and
+	// `fetchBehindHold` once more in the step of each send after the dispatch hold, so a held attempt sends
+	// nothing, unretried. A `cyber_policy` refusal is never retried, and never comes back as an input
+	// rejection that `embedApiFitted` would split and send again. Every failure still returns null for the
+	// batch, and is logged.
+	const model = configuredModel(modelName, baseUrl);
+	const url = guardedRequestUrl(model, `${baseUrl.replace(/\/+$/, "")}/embeddings`);
 	const hold = activeDispatchHold();
 	// A refusal is the host's policy, not a network failure: aborting the
 	// request ends fetchWithRetry at once instead of retrying it with backoff.
 	const refused = new AbortController();
-	const fetchImpl = fetchBehindHold((input, init) => {
-		if (allowRemote?.(baseUrl) === false) {
-			const error = new Error("Remote embedding provider is not allowed");
-			refused.abort(error);
-			throw error;
-		}
-		return fetch(input, init);
-	}, hold);
+	const fetchImpl = fetchBehindHold(
+		(input, init) => {
+			if (allowRemote?.(baseUrl) === false) {
+				const error = new Error("Remote embedding provider is not allowed");
+				refused.abort(error);
+				throw error;
+			}
+			return fetch(input, init);
+		},
+		hold,
+		model,
+	);
 	try {
-		// withAuth re-resolves the key on 401 (force-refresh, then sibling
-		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
-		// the attempt via fetchWithRetry. An empty static key attempts without
-		// an Authorization header (local/proxy setups).
-		const response = await withAuth(apiKey, async key => {
-			// Held before the deadline is armed, like a remote completion; the
-			// send itself is gated by `fetchImpl`, in the same step as the fetch.
-			await holdBeforeDispatch(hold, signal);
-			const headers: Record<string, string> = {
-				"Content-Type": "application/json",
-				...getOpenRouterHeaders(),
-			};
-			if (key !== "") {
-				headers.Authorization = `Bearer ${key}`;
-			}
-			const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR);
-			const res = await fetchWithRetry(`${baseUrl.replace(/\/+$/, "")}/embeddings`, {
-				method: "POST",
-				headers,
-				body,
-				signal: AbortSignal.any(signal ? [signal, refused.signal, timeout] : [refused.signal, timeout]),
-				maxAttempts: 3,
-				defaultDelayMs: attempt => 2 ** attempt * 1000,
-				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
-				fetch: fetchImpl,
-			});
-			if (res.status === 401) {
-				// Keep the provider's denial text: the log can only show what the error carries.
-				const detail = (await res.text().catch(() => "")).trim();
-				throw new ProviderHttpError(detail || "mnemopi embedding request unauthorized (401)", 401, {
-					headers: res.headers,
+		return await guardModelRequest(model, async () => {
+			// withAuth re-resolves the key on 401 (force-refresh, then sibling
+			// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
+			// the attempt via fetchWithRetry. An empty static key attempts without
+			// an Authorization header (local/proxy setups).
+			const response = await withAuth(apiKey, async key => {
+				// Held before the deadline is armed, like a remote completion; the
+				// send itself is gated by `fetchImpl`, in the same step as the fetch.
+				await holdBeforeDispatch(hold, signal);
+				const headers: Record<string, string> = {
+					"Content-Type": "application/json",
+					...getOpenRouterHeaders(),
+				};
+				if (key !== "") {
+					headers.Authorization = `Bearer ${key}`;
+				}
+				const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR);
+				const res = await fetchWithRetry(url, {
+					method: "POST",
+					headers,
+					body,
+					signal: AbortSignal.any(signal ? [signal, refused.signal, timeout] : [refused.signal, timeout]),
+					maxAttempts: 3,
+					defaultDelayMs: attempt => 2 ** attempt * 1000,
+					shouldRetryResponse: (response, detail) =>
+						!OVERSIZE_INPUT_PATTERN.test(detail) && retryUnlessCyberPolicy(response, detail),
+					fetch: fetchImpl,
 				});
-			}
-			return res;
-		});
-		if (!response.ok) {
-			const detail = await response.text().catch(() => "");
-			logEmbeddingRejection(response.status, detail);
-			const oversize = OVERSIZE_INPUT_PATTERN.test(detail);
-			if (oversize || INPUT_REJECTION_STATUSES.has(response.status)) {
-				return { status: response.status, detail, oversize };
-			}
-			reportRequestFailure(baseUrl, response.status, detail);
-			return null;
-		}
-		const data = (await response.json()) as { data?: Array<{ embedding: number[] }> };
-		return withLoopPhase("mnemopi.embed", () => {
-			const { data: rows } = data;
-			// A short or long matrix would stamp vectors onto the wrong memories.
-			if (rows === undefined || rows.length !== texts.length) {
-				reportRequestFailure(baseUrl, undefined, "the response did not carry one embedding per input");
+				if (res.status === 401) {
+					// Keep the provider's denial text: the log can only show what the error carries.
+					const detail = (await res.text().catch(() => "")).trim();
+					throw new ProviderHttpError(detail || "mnemopi embedding request unauthorized (401)", 401, {
+						headers: res.headers,
+					});
+				}
+				return res;
+			});
+			if (!response.ok) {
+				// A relayed `cyber_policy` refusal is thrown with its decoded body, so the guards see it; its text
+				// is the error's message, so the rejection log below shows it, as before.
+				const detail = await response
+					.clone()
+					.text()
+					.catch(() => "");
+				if (isCyberPolicyRefusal(detail)) {
+					throw await configuredRequestError("mnemopi embedding request failed", response);
+				}
+				logEmbeddingRejection(response.status, detail);
+				const oversize = OVERSIZE_INPUT_PATTERN.test(detail);
+				if (oversize || INPUT_REJECTION_STATUSES.has(response.status)) {
+					return { status: response.status, detail, oversize };
+				}
+				reportRequestFailure(baseUrl, response.status, detail);
 				return null;
 			}
-			apiCallCount += 1;
-			return rows.map(row => new Float32Array(row.embedding));
+			const data = (await response.json()) as { data?: Array<{ embedding: number[] }> };
+			return withLoopPhase("mnemopi.embed", () => {
+				const { data: rows } = data;
+				// A short or long matrix would stamp vectors onto the wrong memories.
+				if (rows === undefined || rows.length !== texts.length) {
+					reportRequestFailure(baseUrl, undefined, "the response did not carry one embedding per input");
+					return null;
+				}
+				apiCallCount += 1;
+				return rows.map(row => new Float32Array(row.embedding));
+			});
 		});
 	} catch (error) {
 		const status = extractHttpStatusFromError(error);

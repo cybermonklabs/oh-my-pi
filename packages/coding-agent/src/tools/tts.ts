@@ -170,7 +170,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				},
 				{
 					apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
-					fetch: pauseHeldFetch(ctx.fetch ?? fetch),
+					// Read the guards again after `/pause`, in the step of the model POST.
+					fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
 					signal,
 				},
 			);
