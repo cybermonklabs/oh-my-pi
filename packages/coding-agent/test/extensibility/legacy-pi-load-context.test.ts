@@ -10,7 +10,7 @@ import * as url from "node:url";
 import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 
-// INFRA-8096 plan v50, spec v23 / Verification v22. The v18 group names are
+// The v18 group names are
 // frozen external selectors. Only the public loader is used, including at the
 // before-controls. Each parameterized title identifies a real fixture execution.
 const roots: string[] = [];
