@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Daemon persistence and proc-unit regression tests now check daemon ownership, process exit and scope-lock release before removing their fixtures; cleanup assertions no longer replace persistence-test body failures.
 - Daemon services can be stopped after an earlier unpinned launch exits and is restarted; managed children remain killable after a failed wait without signalling a reaped child's recycled PID.
 - Browser cleanup reports termination refusals instead of treating them as successful stops.
 - Bash tool: `timeout` and `nohup` keep C-locale diagnostic quoting when a non-CTYPE category cannot load, even if the command supplies a different `LOCPATH`.

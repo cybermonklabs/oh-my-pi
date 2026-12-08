@@ -448,9 +448,10 @@ mod platform {
 	#[cfg(test)]
 	thread_local! {
 		/// Listing the threads of the paired pid on this thread fails with
-		/// the paired `errno` while the process is still there, as gVisor
-		/// answers `ENOENT` once the process's leader thread has exited,
-		/// which Linux does only once the process is reaped.
+		/// the paired `errno`. Models both permission failures (`EACCES`)
+		/// and gVisor's `ENOENT` once the process's leader thread has exited
+		/// while the process still runs; Linux gives that answer only once
+		/// the process is reaped.
 		pub static FAIL_THREAD_LISTS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
 

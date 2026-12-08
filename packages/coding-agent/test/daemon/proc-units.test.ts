@@ -20,6 +20,12 @@ afterEach(async () => {
 		if (current.running) {
 			const client = await current.connect();
 			try {
+				// Stop detached units too, before shutdown leaves them for a later daemon.
+				const { units } = await client.request({ op: "list" });
+				for (const unit of units) {
+					if (unit.state === "exited" || unit.state === "failed") continue;
+					await stop(client, unit.id);
+				}
 				await client.request({ op: "shutdown" });
 			} finally {
 				await client.close();

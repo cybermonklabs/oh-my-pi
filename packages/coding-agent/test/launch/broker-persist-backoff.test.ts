@@ -135,52 +135,53 @@ async function withDaemon(recovered: boolean, body: (fixture: Fixture) => Promis
 	const io = { writable: true, writes: 0 };
 	const warned = { failed: 0, again: 0 };
 	try {
-		active = await startDaemon();
-		if (recovered) {
-			daemon = await startSleep(active.client, isolated.dir, true);
-			await active.client.request({ op: "shutdown" });
-			active.client.close();
-			await active.finished;
-			expect(daemonLockHeld()).toBe(false);
-			const store = DaemonStore.open(daemonDbPath());
-			try {
-				const unit = store.loadUnits().find(unit => unit.key === NAME);
-				if (!unit) throw new Error("service record missing");
-				delete unit.snapshot.processStart;
-				store.saveUnit(unit);
-			} finally {
-				store.close();
-			}
-			active = await startDaemon();
-		}
-		const save = DaemonStore.prototype.saveUnit;
-		spyOn(DaemonStore.prototype, "saveUnit").mockImplementation(function (this: DaemonStore, unit: StoredUnit) {
-			if (unit.key === NAME) {
-				io.writes++;
-				if (!io.writable) throw new Error("attempt to write a readonly database");
-			}
-			save.call(this, unit);
-		});
-		spyOn(logger, "warn").mockImplementation(((message: string) => {
-			if (message.startsWith("Failed to persist daemon unit")) warned.failed++;
-			if (message.startsWith("Persisted daemon unit again")) warned.again++;
-		}) as typeof logger.warn);
-		await body({ client: active.client, projectDir: isolated.dir, io, warned });
-	} finally {
-		vi.restoreAllMocks();
-		killDaemon(daemon, "SIGKILL");
 		try {
+			active = await startDaemon();
+			if (recovered) {
+				daemon = await startSleep(active.client, isolated.dir, true);
+				await active.client.request({ op: "shutdown" });
+				active.client.close();
+				await active.finished;
+				expect(daemonLockHeld()).toBe(false);
+				const store = DaemonStore.open(daemonDbPath());
+				try {
+					const unit = store.loadUnits().find(unit => unit.key === NAME);
+					if (!unit) throw new Error("service record missing");
+					delete unit.snapshot.processStart;
+					store.saveUnit(unit);
+				} finally {
+					store.close();
+				}
+				active = await startDaemon();
+			}
+			const save = DaemonStore.prototype.saveUnit;
+			spyOn(DaemonStore.prototype, "saveUnit").mockImplementation(function (this: DaemonStore, unit: StoredUnit) {
+				if (unit.key === NAME) {
+					io.writes++;
+					if (!io.writable) throw new Error("attempt to write a readonly database");
+				}
+				save.call(this, unit);
+			});
+			spyOn(logger, "warn").mockImplementation(((message: string) => {
+				if (message.startsWith("Failed to persist daemon unit")) warned.failed++;
+				if (message.startsWith("Persisted daemon unit again")) warned.again++;
+			}) as typeof logger.warn);
+			await body({ client: active.client, projectDir: isolated.dir, io, warned });
+		} finally {
+			vi.restoreAllMocks();
+			killDaemon(daemon, "SIGKILL");
 			if (active) {
 				await active.client.request({ op: "stop", unit: NAME, timeoutMs: 2_000 }).catch(() => undefined);
 				await active.client.request({ op: "shutdown" }).catch(() => undefined);
 				active.client.close();
 				await active.finished;
-				expect(daemonLockHeld()).toBe(false);
 			}
-		} finally {
-			process.title = previousTitle;
-			await isolated.dispose();
 		}
+		// A teardown assertion must not replace the test body's failure.
+		expect(daemonLockHeld()).toBe(false);
+	} finally {
+		process.title = previousTitle;
+		await isolated.dispose();
 	}
 }
 

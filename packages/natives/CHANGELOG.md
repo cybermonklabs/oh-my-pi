@@ -11,7 +11,6 @@
 - Embedded-shell `env` preserves invalid filename bytes in failure diagnostics; `env` and `find` use C-locale quotes when any locale category cannot load.
 - Process-tree cleanup reports unreadable signalable processes and pinned-signal failures, while leftover cleanup still signals processes from partial scans.
 - FIFO opens report metadata errors instead of treating failed probes as regular files.
-- Process-tree cleanup on gVisor falls back to parent-PID lookup only when the same process remains readable; unreadable thread lists still fail cleanup.
 
 ## [19.4.8] - 2026-12-07
 
