@@ -8,7 +8,7 @@
 #     later, so sami itself is not tested again).
 #   - A dispatch tests any pushed commit, given as a full 40-character id:
 #       gh workflow run sami-checks.yml --repo cybermonklabs/oh-my-pi --ref <branch with this file> \
-#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|builtins-lint|bazel-lock] [-f previous=<run id>]
+#         -f commit=<sha> [-f rows=<row>,<row>...] [-f silent=<job name>] [-f plant=docs|changelog|rustfmt|membench|builtins-lint|bazel-lock] [-f previous=<run id>] [-f a1prime=both]
 #     `rows` selects the rows the run runs: all (the default), or a comma list of the summary's row
 #     names (sc.py ROW_KEYS): set-runner, set-root, lib4, builtins, workspace, ts-small, ts-ca,
 #     checkts, macos, windows, clippy, skipforms, gv-set-uid1000, gv-set-root, gv-lib4-uid1000,
@@ -40,6 +40,18 @@
 #     seen at this cut): a run id. Empty, the default, takes the newest completed run on a push of
 #     release-candidate before this one, of another commit. A run with no sc-report to read (none,
 #     or one past its 30 days) makes first seen read UNKNOWN, and the summary says why.
+#     `a1prime` is INFRA-8093's A1-prime browser diagnostic, which no row reads: `both`, or empty, the
+#     default, which runs none of it: every job and step then runs as without the input. One dispatch
+#     runs both arms, in coding-agent leg 6 after its own shard: the six browser files that hold the 22
+#     G1/G2 cases, as a shard runs them, pinned against the Chrome for Testing below and runner against
+#     the runner's google-chrome; five of them with a call-through launch observer preloaded, and
+#     browser-role-ax.test.ts in a run of its own without it. It records the host, read-only, before the
+#     arms and after each (ts.sh a1prime), and uploads it all as sc-a1prime. An arm is never repeated by
+#     dispatching again or by re-running the job: a runner fault that ends the leg is read from its log
+#     and reported to INFRA-8093's architect before any second dispatch. The branch that carries this
+#     input is a diagnostic member and is never offered for composition
+#     into a sami release; a fix that follows from the arms is a member of its own, with its own review
+#     and reading.
 #   GitHub dispatches only a workflow it has seen run, and this file is not on the default branch
 #   (main); the pushes of release-candidate run it.
 #
@@ -168,7 +180,8 @@
 # fold (host.sh: ext4 casefold; nextest.sh SC_FOLDED). Each `bun test` gets the per-test timeout
 # the tree's own runner gives it (ts.sh: scripts/ci-test-ts.ts and ci.yml's OMP_TEST_TIMEOUT), not
 # bun's 5 s. The browser tests run against the Chrome for Testing build the tree's puppeteer-core
-# pins (bun.sh chrome), not the runner's google-chrome. Skip prints: the skip-forms job fails on a print of the
+# pins (bun.sh chrome), not the runner's google-chrome (but in a1prime's runner arm). Skip prints:
+# the skip-forms job fails on a print of the
 # tree that says skip and that the summary's rule does not read; the summary job runs the same check
 # on every line a passing test printed (sc.py skip-lines), and both are units of the row "skip
 # prints the summary reads".
@@ -213,7 +226,7 @@
 name: sami checks
 
 run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && format('sami checks {0}{1}{2}{3}', inputs.commit, inputs.rows != 'all' && format(' (rows: {0})', inputs.rows) || '', inputs.silent != '' && format(' (control: silent={0})', inputs.silent) || '', inputs.plant != '' && format(' (control: plant={0})', inputs.plant) || '')
+  ${{ github.event_name == 'workflow_dispatch' && format('sami checks {0}{1}{2}{3}{4}', inputs.commit, inputs.rows != 'all' && format(' (rows: {0})', inputs.rows) || '', inputs.silent != '' && format(' (control: silent={0})', inputs.silent) || '', inputs.plant != '' && format(' (control: plant={0})', inputs.plant) || '', inputs.a1prime != '' && format(' (a1prime={0})', inputs.a1prime) || '')
   || github.ref == 'refs/heads/release-candidate' && format('sami checks {0} (release-candidate)', github.sha) }}
 
 on:
@@ -248,6 +261,11 @@ on:
         type: string
       previous:
         description: "The run whose sc-report the summary compares this run's failures with (first seen at this cut): a run id, or empty for the newest completed push of release-candidate before this run"
+        required: false
+        default: ""
+        type: string
+      a1prime:
+        description: "Diagnostic (INFRA-8093 A1-prime): both, or empty (the default) for none: coding-agent leg 6 also runs the six browser files that hold the G1/G2 cases, both arms in this one dispatch"
         required: false
         default: ""
         type: string
@@ -754,6 +772,23 @@ jobs:
           name: sc-res-${{ matrix.name }}
           path: ${{ github.workspace }}/sc/res/
           retention-days: 14
+      # The dispatch input a1prime (empty on a push): after its own shard, leg 6 runs the A1-prime arms
+      # (ts.sh a1prime) and uploads what they read as sc-a1prime, which no row reads. Its result is not
+      # the leg's: the step may fail without failing the job.
+      - name: A1-prime browser arms (a diagnostic)
+        if: ${{ !cancelled() && inputs.a1prime != '' && matrix.shard == 6 }}
+        continue-on-error: true
+        timeout-minutes: 65
+        env:
+          SC_A1PRIME: ${{ inputs.a1prime }}
+        run: bash tool/.github/sami-checks/ts.sh a1prime "$SC_A1PRIME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && inputs.a1prime != '' && matrix.shard == 6 }}
+        with:
+          name: sc-a1prime
+          path: ${{ github.workspace }}/sc/a1prime/
+          retention-days: 14
+          if-no-files-found: error
 
   checkts:
     name: check:ts
