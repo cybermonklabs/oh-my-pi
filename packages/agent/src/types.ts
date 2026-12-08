@@ -766,7 +766,7 @@ export interface ToolCallContext {
 	 * tool with nothing to wait for stays synchronous. The calls of one message start together, so a tool whose
 	 * result depends on an earlier call's effect waits here, e.g. a read for the shell commands before it
 	 * (`effectWaitsFor` in `@oh-my-pi/pi-ai` is the shared rule). Never rejects; race it against the call's abort
-	 * signal.
+	 * signal. Waiting here does not consume this call's execution deadline.
 	 */
 	earlierSettled?(matches: (call: EarlierToolCall) => boolean): Promise<void> | undefined;
 	/**

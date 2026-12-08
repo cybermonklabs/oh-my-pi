@@ -3849,7 +3849,13 @@ async function executeToolCalls(
 					index,
 					total: toolCalls.length,
 					toolCalls: toolCallInfos,
-					earlierSettled: matches => earlierSettled(index, matches),
+					earlierSettled: matches => {
+						const earlier = earlierSettled(index, matches);
+						if (!earlier || !deadline) return earlier;
+						// Tool-selected queue waits are outside this call's execution allowance.
+						const resume = deadline.hold();
+						return earlier.finally(resume);
+					},
 					steeringSignal: steeringSoftController.signal,
 					providerMetadata: toolCall.providerMetadata,
 					addAdditionalContext: context => {
