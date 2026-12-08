@@ -57,8 +57,8 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 			);
 			code = replaceOne(
 				code,
-				"\t\t\thead: probed.head,\n\t\t});\n\t\treturn manager;\n\t}",
-				"\t\t\thead: probed.head,\n\t\t});\n\t\tbindResumeHostManager(manager, filePath);\n\t\treturn manager;\n\t}",
+				"\t\t\t\thead: probed.head,\n\t\t\t});\n\t\t} catch (error) {\n\t\t\tmanager.#releaseHeldPaths();\n\t\t\tthrow error;\n\t\t}\n\t\treturn manager;\n\t}",
+				"\t\t\t\thead: probed.head,\n\t\t\t});\n\t\t} catch (error) {\n\t\t\tmanager.#releaseHeldPaths();\n\t\t\tthrow error;\n\t\t}\n\t\tbindResumeHostManager(manager, filePath);\n\t\treturn manager;\n\t}",
 				file,
 			);
 			const imports = ["instrumentResumeHostStorage", "bindResumeHostManager", "installResumeHostManager"];
@@ -191,13 +191,14 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 	const transforms = new Map(
 		Object.entries(files).map(([file, transform]) => [path.join(packageRoot, "src", file), transform]),
 	);
+	// Match only the transformed sources: Bun's runtime plugin rejects an onLoad that declines a matched module.
+	const filter = new RegExp(`^(?:${[...transforms.keys()].map(file => RegExp.escape(file)).join("|")})$`);
 	return {
 		name: lateAdmission ? "resume-host-late-admission-control" : "resume-host-real-operations",
 		target: "bun",
 		setup(build) {
-			build.onLoad({ filter: /\.ts$/ }, async args => {
-				const transform = transforms.get(args.path);
-				if (!transform) return undefined;
+			build.onLoad({ filter }, async args => {
+				const transform = transforms.get(args.path)!;
 				return { contents: transform(await Bun.file(args.path).text(), args.path), loader: "ts" };
 			});
 		},
