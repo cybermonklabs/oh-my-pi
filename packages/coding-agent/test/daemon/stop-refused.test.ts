@@ -313,14 +313,15 @@ it("retains a recovered live unit after a refused stop and reaps it only after a
 		});
 		const fromPid = Process.fromPid.bind(Process);
 		let refusals = 0;
-		let monitorAfter: number | undefined;
+		// No threshold until the monitor-only window below sets one; no refusal count reaches infinity.
+		let monitorAfter = Number.POSITIVE_INFINITY;
 		const monitorRetried = Promise.withResolvers<void>();
 		const pin = spyOn(Process, "fromPid").mockImplementation(candidate => {
 			const target = fromPid(candidate);
 			if (target && candidate === child.pid) {
 				spyOn(target, "terminate").mockImplementation(() => {
 					refusals++;
-					if (monitorAfter !== undefined && refusals >= monitorAfter) monitorRetried.resolve();
+					if (refusals >= monitorAfter) monitorRetried.resolve();
 					return Promise.reject(new Error("recovered stop refused"));
 				});
 			}

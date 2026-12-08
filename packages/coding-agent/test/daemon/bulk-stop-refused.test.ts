@@ -74,6 +74,23 @@ for (const operation of ["shutdown", "prepareReexec"] as const) {
 			units.push(opened.unit);
 			return opened.unit;
 		}
+		/** Lifts the refusal and ends every unit's real process, then releases the table, store and fixture. */
+		async function cleanUp(): Promise<void> {
+			mock.restore();
+			const killed = await Promise.allSettled(
+				units
+					.flatMap(unit => unit.pids)
+					.map(pid => fromPid(pid)?.terminate({ group: true, gracefulMs: 0, timeoutMs: 2_000 })),
+			);
+			try {
+				await table.shutdown();
+			} finally {
+				await resource.close();
+				store.close();
+				await isolated.dispose();
+			}
+			for (const result of killed) if (result.status === "rejected") throw result.reason;
+		}
 		try {
 			await table.start();
 			const first = await launch("first-refused", "none");
@@ -128,21 +145,11 @@ for (const operation of ["shutdown", "prepareReexec"] as const) {
 			await expect(resource.stat()).rejects.toMatchObject({ code: "EBADF" });
 			if (operation === "shutdown") await expect(log.stat()).rejects.toMatchObject({ code: "EBADF" });
 			else await log.stat(); // releaseLogs only follows a successful re-exec preparation.
-		} finally {
-			mock.restore();
-			const killed = await Promise.allSettled(
-				units
-					.flatMap(unit => unit.pids)
-					.map(pid => fromPid(pid)?.terminate({ group: true, gracefulMs: 0, timeoutMs: 2_000 })),
-			);
-			try {
-				await table.shutdown();
-			} finally {
-				await resource.close();
-				store.close();
-				await isolated.dispose();
-			}
-			for (const result of killed) if (result.status === "rejected") throw result.reason;
+		} catch (error) {
+			// Cleanup still runs, but a cleanup failure must not replace the assertion failure being reported.
+			await cleanUp().catch(() => undefined);
+			throw error;
 		}
+		await cleanUp();
 	}, 20_000);
 }
