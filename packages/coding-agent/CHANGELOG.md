@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Anthropic refusal fallback now uses an otherwise eligible non-target when no permitted credit target in the current fallback walk can serve.
 - The `/pause` screen now leaves the terminal as soon as you resume, waiting until the terminal has taken the frame that removes it before agents run again, and a failed teardown no longer leaves the session paused with no screen to release it ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - `/pause` now stops automatic session titles, composer predictions and idle recaps too; a held title is written once you resume ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
 - `/pause` now also holds the main turn when the pause lands while its credential resolves, and ending a session no longer leaves a held side request to be paid for on resume ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))

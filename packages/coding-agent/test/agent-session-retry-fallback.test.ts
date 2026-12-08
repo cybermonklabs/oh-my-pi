@@ -2422,6 +2422,199 @@ describe("AgentSession retry fallback", () => {
 		},
 	);
 
+	describe("signed-thinking refusal credit requires a target admitted by the current walk", () => {
+		const primary = "anthropic/claude-fable-5";
+		const target = "anthropic/claude-opus-4-8";
+		const nonTarget = "anthropic/claude-opus-5-5";
+
+		function signedCreditFallback(setup: FallbackSetup = {}, refusalThinking = "Fable thinking before refusal.") {
+			const primaryModel = bundled(primary);
+			const anthropicMock = createMockModel({ provider: primaryModel.provider, id: primaryModel.id });
+			const script: MockResponse[] = [
+				SIGNED_SEED,
+				cyberRefusal("Classifier declined this turn.", {
+					content: [{ type: "thinking", thinking: refusalThinking, thinkingSignature: "fable-signature" }],
+					fallbackCreditHandle: {
+						token: "fct_admission_test",
+						prefillClaim: true,
+						params: {
+							model: primaryModel.id,
+							messages: [{ role: "user", content: "Test prompt" }],
+							max_tokens: 1024,
+							stream: true,
+						},
+						betas: ["fallback-credit-2026-06-01"],
+						expiresAt: Date.now() + 60_000,
+					},
+				}),
+				{ content: ["Recovered on the admitted fallback"] },
+			];
+			const redemptions: (AnthropicFallbackCreditHandle | undefined)[] = [];
+			const run: FallbackRun = h.fallback({
+				model: primaryModel,
+				chains: [nonTarget, target],
+				settings: { "retry.maxRetries": 1 },
+				...setup,
+				respond: (model, { context }) => {
+					if (sel(model) !== primary) {
+						redemptions.push(run.session.consumeActiveFallbackCreditRedemption(model));
+					}
+					anthropicMock.push(script[run.requested.length - 1]);
+					return anthropicMock.stream(model, context);
+				},
+			});
+			return { ...run, redemptions };
+		}
+
+		async function seedSignedCreditFallback(run: FallbackRun): Promise<void> {
+			await turn(run.session, "Seed signed thinking");
+			restampLastAssistant(run.agent, bundled(primary));
+		}
+
+		it.each<{
+			rejection: "absent" | "before-current" | "suppression" | "context" | "effort" | "key" | "pool" | "key-error";
+		}>([
+			{ rejection: "absent" },
+			{ rejection: "before-current" },
+			{ rejection: "suppression" },
+			{ rejection: "context" },
+			{ rejection: "effort" },
+			{ rejection: "key" },
+			{ rejection: "pool" },
+			{ rejection: "key-error" },
+		])(
+			"runs the usable non-target without redemption when target admission fails: $rejection",
+			async ({ rejection }) => {
+				let targetModel = bundled(target);
+				if (rejection === "context") targetModel = { ...targetModel, contextWindow: 4000 };
+				if (rejection === "effort") {
+					targetModel = {
+						...targetModel,
+						reasoning: true,
+						thinking: { mode: "anthropic-adaptive", efforts: [Effort.High] },
+					};
+				}
+				vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(primary), bundled(nonTarget), targetModel]);
+				if (rejection === "suppression") h.registry.suppressSelector(target, Date.now() + 60_000);
+				if (rejection === "key" || rejection === "pool" || rejection === "key-error") {
+					const getApiKey = h.registry.getApiKey.bind(h.registry);
+					vi.spyOn(h.registry, "getApiKey").mockImplementation((model, sessionId, options) => {
+						if (sel(model) !== target) return getApiKey(model, sessionId, options);
+						if (rejection === "pool") {
+							return Promise.reject(
+								new AIError.MissingApiKeyError(
+									model.provider,
+									"No available account in the session's OAuth pool",
+								),
+							);
+						}
+						if (rejection === "key-error") return Promise.reject(new Error("Target credential lookup failed"));
+						return Promise.resolve(undefined);
+					});
+				}
+				const chains =
+					rejection === "absent"
+						? [nonTarget]
+						: rejection === "before-current"
+							? [target, primary, nonTarget]
+							: rejection === "pool"
+								? [target, nonTarget]
+								: [nonTarget, target];
+				const run = signedCreditFallback({
+					chains,
+					...(rejection === "before-current" ? { roles: { default: SONNET } } : {}),
+					session: {
+						thinkingLevelCeiling: model =>
+							rejection === "effort" && model?.id === targetModel.id ? Effort.Low : undefined,
+					},
+				});
+				await seedSignedCreditFallback(run);
+
+				await turn(run.session, rejection === "context" ? BIG_TEXT : "Recover from the signed refusal");
+
+				expect(run.requested).toEqual([primary, primary, nonTarget]);
+				expect(run.events("retry_fallback_applied").map(event => event.to)).toEqual([nonTarget]);
+				expect(lastAssistant(run.session).content).toEqual([
+					{ type: "text", text: "Recovered on the admitted fallback" },
+				]);
+				expect(run.redemptions).toEqual([undefined]);
+				expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
+			},
+		);
+
+		it("releases the non-target hold if credit expires during the target credential probe", async () => {
+			const advance = frozenClock();
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) => {
+				if (sel(model) === target) advance(60_001);
+				return getApiKey(model, ...rest);
+			});
+			const run = signedCreditFallback();
+			await seedSignedCreditFallback(run);
+
+			await turn(run.session, "Recover after the target probe outlives the credit");
+
+			expect(run.requested).toEqual([primary, primary, nonTarget]);
+			expect(run.events("retry_fallback_applied").map(event => event.to)).toEqual([nonTarget]);
+			expect(run.redemptions).toEqual([undefined]);
+			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
+		});
+
+		it("admits a target whose context fits after the failed signed-thinking turn is removed", async () => {
+			const targetModel = { ...bundled(target), contextWindow: 4000 };
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(primary), bundled(nonTarget), targetModel]);
+			const run = signedCreditFallback({}, BIG_TEXT);
+			await seedSignedCreditFallback(run);
+
+			await turn(run.session, "Remove the refused thinking before checking context fit");
+
+			expect(run.requested).toEqual([primary, primary, target]);
+			expect(run.redemptions).toEqual([expect.objectContaining({ token: "fct_admission_test" })]);
+			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
+		});
+
+		it("records a context-fit rejection only in the real walk, not its credit probe", async () => {
+			const targetModel = { ...bundled(target), contextWindow: 4000 };
+			vi.spyOn(h.registry, "getAvailable").mockReturnValue([bundled(primary), targetModel]);
+			const run = signedCreditFallback({ chains: [target], settings: { "retry.maxRetries": 0 } });
+			await seedSignedCreditFallback(run);
+
+			await turn(run.session, BIG_TEXT);
+
+			expect(run.requested).toEqual([primary, primary]);
+			expect(run.events("auto_retry_end")).toMatchObject([
+				{
+					success: false,
+					finalError: expect.stringContaining(`Fallback skipped for context fit: ${target}.`),
+				},
+			]);
+			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
+		});
+
+		it("surfaces a credential error when the real walk reaches the target", async () => {
+			const getApiKey = h.registry.getApiKey.bind(h.registry);
+			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, ...rest) =>
+				sel(model) === target
+					? Promise.reject(new Error("Target credential lookup failed"))
+					: getApiKey(model, ...rest),
+			);
+			const run = signedCreditFallback({ chains: [target, nonTarget] });
+			await seedSignedCreditFallback(run);
+
+			await turn(run.session, "Surface a real selection credential failure");
+
+			expect(run.requested).toEqual([primary, primary]);
+			expect(run.events("retry_fallback_applied")).toEqual([]);
+			expect(run.events("notice")).toContainEqual(
+				expect.objectContaining({
+					source: "agent-end",
+					message: expect.stringContaining("Target credential lookup failed"),
+				}),
+			);
+			expect(run.session.consumeActiveFallbackCreditRedemption()).toBeUndefined();
+		});
+	});
+
 	it("prunes a classifier refusal from later prompts while reporting it as the settled outcome until the next run", async () => {
 		const declined = "Classifier declined this turn.";
 		const stops: Array<{ requests: number; last?: AssistantMessage }> = [];

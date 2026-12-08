@@ -2576,6 +2576,13 @@ export class TurnRecovery {
 			: this.#host.agent.state.messages.findLast(
 					(message): message is AssistantMessage => message.role === "assistant" && message !== failedMessage,
 				);
+		const hasSignedThinking =
+			latestAssistant?.api === "anthropic-messages" &&
+			latestAssistant.content.some(
+				block =>
+					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+					block.type === "redactedThinking",
+			);
 		// Permitted redemption targets are catalog policy on the refused model.
 		const creditHandle = failedMessage.fallbackCreditHandle;
 		const failedModel = creditHandle
@@ -2599,131 +2606,140 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
-		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
-				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
-				// A refusal walk visits any one model at most once per turn. Without this a
-				// pair of chains naming each other alternates: each hop is a model the walk
-				// has already been refused on, and the budget no longer stops it.
-				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate) continue;
-				if (this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
-				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
-				// A candidate that would leave the request exactly as it is — same
-				// routed model, same effective thinking level — is not a switch, and
-				// must never be applied: `findRetryFallbackCandidates` excludes the
-				// current model by selector STRING, while what gets applied is what
-				// `resolveModelOverride` resolves that string to, clamped. When those
-				// disagree, the swap "succeeds" onto the failing request, the caller
-				// sets `switchedModel`, and the retry budget is reset to 1 on every
-				// failure — an unbounded retry loop against a model that cannot work.
-				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
-				if (options?.excludeProvider === candidate.provider) continue;
-				// Redeeming Anthropic fallback credit replays the refused request's frozen
-				// body; the server validates thinking blocks across the boundary itself
-				// using the credit token.
-				const canRedeemFallbackCredit =
-					creditHandle !== undefined &&
-					candidate.api === "anthropic-messages" &&
-					candidate.provider === failedMessage.provider &&
-					creditTargets.includes(candidate.id) &&
-					Date.now() < creditHandle.expiresAt;
-				// Anthropic signatures and redacted blocks are model-bound, while the
-				// latest assistant response must remain byte-identical. While another
-				// attempt on the model that signed them is still allowed, prefer it to a
-				// same-provider model switch, which satisfies neither constraint; a later
-				// cross-provider candidate's message transform can demote the foreign
-				// thinking safely. A refusal, an account-policy denial, a non-retryable
-				// error, a wait past `retry.maxDelayMs` or a spent budget makes no such
-				// attempt, and, when `retry.rateLimitWalksChain` is on, a rate limit on
-				// the signer makes only a futile one, so the chain moves to the
-				// candidate.
-				// A classifier refusal is one of those: the source model declines the same
-				// request again, and Anthropic's documented retry for a refusal resends
-				// the history unchanged on another Claude model, which drops the thinking
-				// blocks it cannot read (preserved thinking, "Switching models
-				// mid-conversation").
-				// While the refusal's fallback credit can still be redeemed, only its
-				// targets pass, so an earlier non-target entry cannot forfeit the credit.
-				// An Anthropic-compatible proxy that will not verify a sibling model's
-				// signature is covered by the transport, not by skipping the hop: the
-				// `Invalid signature in thinking block` 400 escalates to a retry that
-				// replays no thinking and succeeds, and the session stops replaying it
-				// afterwards.
-				const creditLive =
-					creditHandle !== undefined && creditTargets.length > 0 && Date.now() < creditHandle.expiresAt;
-				const refusalKeepsCredit = options?.refusalWalk === true && creditLive;
-				if (
-					(signerRetryRemains || refusalKeepsCredit) &&
-					!canRedeemFallbackCredit &&
-					candidate.api === "anthropic-messages" &&
-					latestAssistant?.api === "anthropic-messages" &&
-					latestAssistant.provider === candidate.provider &&
-					latestAssistant.model !== candidate.id &&
-					latestAssistant.content.some(
-						block =>
-							(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
-							block.type === "redactedThinking",
-					)
-				) {
-					continue;
+		let refusalKeepsCredit = false;
+		// Probe the same walk without its credit-dependent thinking hold. Keep all
+		// admission rules here so a target outside this walk cannot hold it back.
+		const walkCandidates = async (probeCredit = false): Promise<boolean> => {
+			for (const role of this.retryFallbackChainKeys(currentSelector)) {
+				for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
+					if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
+					// A refusal walk visits any one model at most once per turn. Without this a
+					// pair of chains naming each other alternates: each hop is a model the walk
+					// has already been refused on, and the budget no longer stops it.
+					if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector)))
+						continue;
+					const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
+					const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
+					if (!candidate) continue;
+					if (this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
+					if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
+					// A candidate that would leave the request exactly as it is — same
+					// routed model, same effective thinking level — is not a switch, and
+					// must never be applied: `findRetryFallbackCandidates` excludes the
+					// current model by selector STRING, while what gets applied is what
+					// `resolveModelOverride` resolves that string to, clamped. When those
+					// disagree, the swap "succeeds" onto the failing request, the caller
+					// sets `switchedModel`, and the retry budget is reset to 1 on every
+					// failure — an unbounded retry loop against a model that cannot work.
+					if (this.#isNoOpRetryFallback(candidate, selector)) continue;
+					if (options?.excludeProvider === candidate.provider) continue;
+					// Credit redemption replays the frozen body; the server validates
+					// thinking across the model boundary using the credit token.
+					const creditLive =
+						creditHandle !== undefined && creditTargets.length > 0 && Date.now() < creditHandle.expiresAt;
+					const redeemsCredit =
+						creditLive &&
+						candidate.api === "anthropic-messages" &&
+						candidate.provider === failedMessage.provider &&
+						creditTargets.includes(candidate.id);
+					if (probeCredit && !redeemsCredit) continue;
+					// Anthropic signatures and redacted blocks are model-bound, while the
+					// latest assistant response must remain byte-identical. While another
+					// attempt on the model that signed them is still allowed, prefer it to a
+					// same-provider model switch, which satisfies neither constraint; a later
+					// cross-provider candidate's message transform can demote the foreign
+					// thinking safely. A refusal, an account-policy denial, a non-retryable
+					// error, a wait past `retry.maxDelayMs` or a spent budget makes no such
+					// attempt, and, when `retry.rateLimitWalksChain` is on, a rate limit on
+					// the signer makes only a futile one, so the chain moves to the
+					// candidate.
+					// A classifier refusal is one of those: the source model declines the same
+					// request again, and Anthropic's documented retry for a refusal resends
+					// the history unchanged on another Claude model, which drops the thinking
+					// blocks it cannot read (preserved thinking, "Switching models
+					// mid-conversation").
+					// A refusal credit holds non-targets back only while a target in this
+					// walk can serve. The probe must not impose the hold it is deciding.
+					// An Anthropic-compatible proxy that will not verify a sibling model's
+					// signature is covered by the transport, not by skipping the hop: the
+					// `Invalid signature in thinking block` 400 escalates to a retry that
+					// replays no thinking and succeeds, and the session stops replaying it
+					// afterwards.
+					if (
+						!probeCredit &&
+						(signerRetryRemains || (refusalKeepsCredit && creditLive)) &&
+						!redeemsCredit &&
+						candidate.api === "anthropic-messages" &&
+						hasSignedThinking &&
+						latestAssistant.provider === candidate.provider &&
+						latestAssistant.model !== candidate.id
+					) {
+						continue;
+					}
+					// A candidate whose effort floor exceeds the per-spawn ceiling would be
+					// clamped UP past the cap by its model floor — skip it entirely.
+					const ceiling = this.#host.thinkingLevelCeiling(candidate);
+					if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
+					// Skip a candidate whose window cannot hold the retry context. The
+					// failed assistant is excluded only when retry removes it; preserved
+					// unexecuted-tool turns remain part of the request (issue #8065).
+					if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
+						if (!probeCredit) this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
+						continue;
+					}
+					// An account-pool miss makes a candidate unavailable. A probe also
+					// treats other key-read failures as unservable; actual selection must
+					// still surface those failures when it reaches the candidate.
+					let apiKey: string | undefined;
+					try {
+						apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+					} catch (error) {
+						if (!probeCredit && !(error instanceof AIError.MissingApiKeyError)) throw error;
+					}
+					if (!apiKey) continue;
+					if (probeCredit) return true;
+					const previousEditMode = this.#host.resolveActiveEditMode();
+					const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
+					const previousTools = [...this.#host.agent.state.tools];
+					const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
+						...options,
+						cause: failedTurnFallbackCause(failedMessage),
+					});
+					// Redemption replays the refused request's frozen `system` and `tools`. If the
+					// swap rebuilt either, the fallback model would be prompted with, and call tools
+					// through, a surface the agent no longer runs: send a fresh request instead.
+					const { systemPrompt, tools } = this.#host.agent.state;
+					const requestSurfaceUnchanged =
+						this.#host.resolveActiveEditMode() === previousEditMode &&
+						Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
+						tools.length === previousTools.length &&
+						tools.every((tool, index) => tool === previousTools[index]);
+					if (
+						applied &&
+						options?.pinFallback === true &&
+						creditHandle !== undefined &&
+						redeemsCredit &&
+						requestSurfaceUnchanged
+					) {
+						this.#activeFallbackCreditRedemption = {
+							targetSelector: `${candidate.provider}/${candidate.id}`,
+							handle: creditHandle,
+						};
+					}
+					return applied;
 				}
-				// A candidate whose effort floor exceeds the per-spawn ceiling would be
-				// clamped UP past the cap by its model floor — skip it entirely.
-				const ceiling = this.#host.thinkingLevelCeiling(candidate);
-				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
-				// Skip a candidate whose window cannot hold the retry context. The
-				// failed assistant is excluded only when retry removes it; preserved
-				// unexecuted-tool turns remain part of the request (issue #8065).
-				if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
-					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
-					continue;
-				}
-				// A session restricted to an OAuth account pool throws for a provider
-				// none of its pooled accounts can serve; that candidate is unavailable,
-				// exactly like one without a credential.
-				let apiKey: string | undefined;
-				try {
-					apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-				} catch (error) {
-					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
-				}
-				if (!apiKey) continue;
-				const previousEditMode = this.#host.resolveActiveEditMode();
-				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
-				const previousTools = [...this.#host.agent.state.tools];
-				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
-					...options,
-					cause: failedTurnFallbackCause(failedMessage),
-				});
-				// Redemption replays the refused request's frozen `system` and `tools`. If the
-				// swap rebuilt either, the fallback model would be prompted with, and call tools
-				// through, a surface the agent no longer runs: send a fresh request instead.
-				const { systemPrompt, tools } = this.#host.agent.state;
-				const requestSurfaceUnchanged =
-					this.#host.resolveActiveEditMode() === previousEditMode &&
-					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
-					tools.length === previousTools.length &&
-					tools.every((tool, index) => tool === previousTools[index]);
-				if (
-					applied &&
-					options?.pinFallback === true &&
-					creditHandle !== undefined &&
-					canRedeemFallbackCredit &&
-					requestSurfaceUnchanged
-				) {
-					this.#activeFallbackCreditRedemption = {
-						targetSelector: `${candidate.provider}/${candidate.id}`,
-						handle: creditHandle,
-					};
-				}
-				return applied;
 			}
-		}
-
-		return false;
+			return false;
+		};
+		// With every target passed over, even a live credit counts as absent.
+		refusalKeepsCredit =
+			hasSignedThinking &&
+			options?.refusalWalk === true &&
+			creditHandle !== undefined &&
+			creditTargets.length > 0 &&
+			Date.now() < creditHandle.expiresAt &&
+			(await walkCandidates(true));
+		return walkCandidates();
 	}
 
 	/** The active model when it is a Fireworks Fast (`-fast`) variant, else undefined. */
