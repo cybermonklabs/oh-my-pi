@@ -12,7 +12,7 @@
 import * as os from "node:os";
 import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
-import { isDarkBackground } from "../caps/color";
+import { isDarkBackground, type Rgb } from "../caps/color";
 import { detectTerminal } from "../caps/detect";
 import { rawBackspaceIsCtrl, synchronizedOutputOverride } from "../caps/env";
 import type { InputEvent, TerminalCapabilities } from "../contract";
@@ -194,6 +194,17 @@ const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 const SCHEME_DEBOUNCE_MS = 100;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
 const WINDOWS_APPEARANCE_POLL_MS = 30_000;
+/**
+ * Keep a surrendered query's position for two more reply deadlines (10 seconds
+ * by default). After that, anonymous claims replace its remaining answers.
+ */
+const BACKGROUND_LATE_REPLY_DEADLINES = 2;
+/**
+ * After any number of unanswered cycles, two good answers may be swallowed and
+ * the third can publish. Beyond two, an old answer may be mistaken for a newer
+ * one; retaining unlimited debt prevents recovery.
+ */
+const BACKGROUND_MAX_CLAIMS = 2;
 const AUDIENCE_PROBE_MIN_INTERVAL_MS = 2_000;
 const AUDIENCE_PROBE_MAX_INTERVAL_MS = 30_000;
 const AUDIENCE_PROBE_DUTY = 100;
@@ -215,9 +226,20 @@ const EMOJI_PROBE_REPORTS = 2;
  */
 const HERDR_INBAND_SETTLE_MS = 500;
 
+/** A retired colour is swallowed; a DA1-completed query can still publish its one forwarded colour. */
+type BackgroundReplyClaim = "retired" | "forwarded";
+
+interface BackgroundCycle {
+	live: boolean;
+	/** A retired claim took this cycle's turn; an unanswered cycle must not renew that debt. */
+	absorbed: boolean;
+}
+
 interface Sentinel {
 	settled: boolean;
-	settle(): void;
+	background?: BackgroundCycle;
+	cancelRetirement?: () => void;
+	settle(expired?: boolean): void;
 }
 
 function sameCapabilities(a: TerminalCapabilities, b: TerminalCapabilities): boolean {
@@ -306,8 +328,13 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** The cursor shape last written; undefined until one is set (and after a stop restored the user's). */
 	#cursorShape: CursorShape | undefined;
 	// Appearance.
-	#backgroundQuery: Sentinel | null = null;
+	#backgroundQuery: BackgroundCycle | null = null;
+	/** Oldest first: owned colours and bounded, anonymous colour-only claims. */
+	#backgroundReplies: (BackgroundCycle | BackgroundReplyClaim)[] = [];
+	#backgroundSentinelClaims = 0;
 	#backgroundQueued = false;
+	#backgroundQueuedCache = false;
+	#backgroundCacheRefresh: (() => void) | null = null;
 	#schemeDebounce: (() => void) | null = null;
 	/** Last CSI ?997 report from a multiplexer that owns the color scheme; it outranks OSC 11 luminance. */
 	#reportedDark: boolean | null = null;
@@ -601,6 +628,10 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#unansweredDa1 = 0;
 		this.#backgroundQuery = null;
 		this.#backgroundQueued = false;
+		this.#backgroundReplies.length = 0;
+		this.#backgroundSentinelClaims = 0;
+		this.#backgroundQueuedCache = false;
+		this.#backgroundCacheRefresh = null;
 		this.#startup = false;
 		this.#emojiProbe = null;
 		if (this.#cpr) {
@@ -717,12 +748,7 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	refreshAppearance(): void {
 		if (!this.#started) return;
-		if (this.#multiplexer === "tmux" && this.#backgroundTrusted) {
-			this.#port.write(wrapPassthrough("\x1b]11;?\x07", "tmux"));
-			this.#schedule(TMUX_BACKGROUND_CACHE_MS, () => void this.#queryBackground());
-			return;
-		}
-		void this.#queryBackground();
+		void this.#queryBackground(this.#multiplexer === "tmux");
 	}
 
 	/** Set the hardware cursor's shape (DECSCUSR); an unchanged shape writes nothing. */
@@ -948,21 +974,36 @@ export class ProcessTerminalInput implements TerminalInput {
 	// ── Probes ────────────────────────────────────────────────────────────
 
 	/** Write `queries` followed by a DA1 sentinel; `onSettle` runs once its answer (or the expiry) arrives. */
-	#probe(queries: string, onSettle: () => void): Promise<void> {
+	#probe(queries: string, onSettle: () => void, background?: BackgroundCycle): Promise<void> {
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const sentinel: Sentinel = {
 			settled: false,
-			settle: () => {
-				if (sentinel.settled) return;
+			background,
+			settle: (expired = false) => {
+				// A surrendered background sentinel remains in this same FIFO.
+				// Its promise is settled, but its late DA1 still removes its slot.
+				const wasSettled = sentinel.settled;
 				sentinel.settled = true;
 				cancelExpiry();
-				const index = this.#sentinels.indexOf(sentinel);
-				if (index >= 0) this.#sentinels.splice(index, 1);
+				if (!wasSettled && expired && background && this.#started) {
+					this.#abandonBackground(sentinel, background);
+				} else {
+					sentinel.cancelRetirement?.();
+					const index = this.#sentinels.indexOf(sentinel);
+					if (index >= 0) this.#sentinels.splice(index, 1);
+					if (background) {
+						// A multiplexer may answer DA1 before forwarding the
+						// queried colour. Settle the gate, not that colour debt.
+						if (!wasSettled && this.#started) this.#claimBackgroundReply(background, "forwarded");
+						else this.#forgetBackgroundCycle(background);
+					}
+				}
+				if (wasSettled) return;
 				if (this.#started) onSettle();
 				resolve();
 			},
 		};
-		const cancelExpiry = this.#schedule(this.#replyTimeoutMs, () => sentinel.settle());
+		const cancelExpiry = this.#schedule(this.#replyTimeoutMs, () => sentinel.settle(true));
 		this.#sentinels.push(sentinel);
 		this.#unansweredDa1++;
 		this.#port.write(queries + DA1);
@@ -1113,21 +1154,112 @@ export class ProcessTerminalInput implements TerminalInput {
 		});
 	}
 
-	#queryBackground(): Promise<void> {
+	#queryBackground(refreshCache = false): Promise<void> {
 		if (!this.#started || !this.#backgroundTrusted) return Promise.resolve();
 		if (this.#backgroundQuery) {
 			this.#backgroundQueued = true;
+			this.#backgroundQueuedCache ||= refreshCache;
 			return Promise.resolve();
 		}
-		const done = this.#probe("\x1b]11;?\x07", () => {
-			this.#backgroundQuery = null;
-			if (this.#backgroundQueued) {
-				this.#backgroundQueued = false;
-				void this.#queryBackground();
-			}
+		const cycle: BackgroundCycle = { live: true, absorbed: false };
+		this.#backgroundQuery = cycle;
+		this.#backgroundReplies.push(cycle);
+		if (refreshCache) {
+			this.#port.write(wrapPassthrough("\x1b]11;?\x07", "tmux"));
+			this.#backgroundCacheRefresh = this.#schedule(TMUX_BACKGROUND_CACHE_MS, () => {
+				this.#backgroundCacheRefresh = null;
+				void this.#startBackgroundProbe(cycle);
+			});
+			return Promise.resolve();
+		}
+		return this.#startBackgroundProbe(cycle);
+	}
+
+	#startBackgroundProbe(cycle: BackgroundCycle): Promise<void> {
+		return this.#probe(
+			"\x1b]11;?\x07",
+			() => {
+				if (this.#backgroundQuery === cycle) this.#backgroundQuery = null;
+				this.#startQueuedBackground();
+			},
+			cycle,
+		);
+	}
+
+	#startQueuedBackground(): void {
+		if (!this.#started || this.#backgroundQuery || !this.#backgroundQueued) return;
+		const refreshCache = this.#backgroundQueuedCache;
+		this.#backgroundQueued = false;
+		this.#backgroundQueuedCache = false;
+		void this.#queryBackground(refreshCache);
+	}
+
+	#forgetBackgroundCycle(cycle: BackgroundCycle): void {
+		const index = this.#backgroundReplies.indexOf(cycle);
+		if (index >= 0) this.#backgroundReplies.splice(index, 1);
+	}
+
+	#claimBackgroundReply(cycle: BackgroundCycle, claim: BackgroundReplyClaim): void {
+		const index = this.#backgroundReplies.indexOf(cycle);
+		if (index < 0) return;
+		let claims = 0;
+		for (const owner of this.#backgroundReplies) {
+			if (typeof owner === "string") claims++;
+		}
+		// Share the existing two-colour cap. Replacing in place keeps colour
+		// obligations ordered even when DA1 and colour arrive in either order.
+		if (claims >= BACKGROUND_MAX_CLAIMS) this.#backgroundReplies.splice(index, 1);
+		else this.#backgroundReplies[index] = claim;
+	}
+
+	#abandonBackground(sentinel: Sentinel, cycle: BackgroundCycle): void {
+		if (cycle.absorbed && this.#backgroundReplies.includes(cycle)) {
+			// A lost reply costs one update, not a new claim on every refresh.
+			this.#forgetBackgroundCycle(cycle);
+			const index = this.#sentinels.indexOf(sentinel);
+			if (index >= 0) this.#sentinels.splice(index, 1);
+			return;
+		}
+		cycle.live = false;
+		sentinel.cancelRetirement = this.#schedule(BACKGROUND_LATE_REPLY_DEADLINES * this.#replyTimeoutMs, () => {
+			sentinel.cancelRetirement = undefined;
+			const owed = this.#backgroundReplies.includes(cycle);
+			if (owed) this.#claimBackgroundReply(cycle, "retired");
+			sentinel.settle();
+			if (!owed) this.#addBackgroundSentinelClaim();
 		});
-		this.#backgroundQuery = this.#sentinels.at(-1) ?? null;
-		return done;
+	}
+
+	#addBackgroundSentinelClaim(): void {
+		this.#backgroundSentinelClaims = Math.min(this.#backgroundSentinelClaims + 1, BACKGROUND_MAX_CLAIMS);
+	}
+
+	/** Paying an older sentinel debt must not make a published cycle a new debtor. */
+	#settleSpentBackgroundSentinel(): void {
+		const sentinel = this.#sentinels.find(owner => owner.background && !owner.settled);
+		if (!sentinel?.background || this.#backgroundReplies.includes(sentinel.background)) return;
+		sentinel.settle();
+	}
+
+	#consumeBackground(rgb: Rgb): void {
+		const owner = this.#backgroundReplies.shift();
+		if (!owner) return;
+		if (owner === "retired") {
+			// A colour is evidence of a following DA1; a wholly silent cycle is not.
+			this.#addBackgroundSentinelClaim();
+			if (this.#backgroundQuery) this.#backgroundQuery.absorbed = true;
+			return;
+		}
+		if (owner !== "forwarded" && !owner.live) return;
+		this.#update({ background: rgb, dark: this.#reportedDark ?? isDarkBackground(rgb) });
+		if (owner !== "forwarded" && this.#backgroundQuery === owner && this.#backgroundCacheRefresh) {
+			// The cache-refresh answer ended the cycle before its direct probe.
+			// Cancel that timer and release the coalesced request now.
+			this.#backgroundCacheRefresh();
+			this.#backgroundCacheRefresh = null;
+			this.#backgroundQuery = null;
+			this.#startQueuedBackground();
+		}
 	}
 
 	#enableKitty(reported: number): void {
@@ -1203,7 +1335,15 @@ export class ProcessTerminalInput implements TerminalInput {
 					this.#sixelAdvertised = true;
 					this.#decideSixel();
 				}
-				this.#sentinels[0]?.settle();
+				if (this.#backgroundSentinelClaims > 0) {
+					this.#backgroundSentinelClaims--;
+					this.#settleSpentBackgroundSentinel();
+					return;
+				}
+				const sentinel = this.#sentinels[0];
+				const abandoned = sentinel?.settled;
+				sentinel?.settle();
+				if (abandoned) this.#settleSpentBackgroundSentinel();
 				return;
 			}
 			case "kittyKeyboard":
@@ -1214,8 +1354,7 @@ export class ProcessTerminalInput implements TerminalInput {
 				return;
 			case "color": {
 				if (reply.index !== 11 || !reply.rgb || !this.#backgroundTrusted) return;
-				// A multiplexer's own CSI ?997 report outranks the host background's luminance.
-				this.#update({ background: reply.rgb, dark: this.#reportedDark ?? isDarkBackground(reply.rgb) });
+				this.#consumeBackground(reply.rgb);
 				return;
 			}
 			case "colorScheme": {
