@@ -6732,7 +6732,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// module record: an import that gets the load's `?mtime=` tag, an import
 		// that does not, and a `require()`."
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: passes: every reach gets host code's native record.
+		// Observed at 2d2c3e339550: fails before its first check: host code's
+		// final require of pkg-f/index.ts throws a TypeError because Bun refuses
+		// to require a module served by an asynchronous load hook.
 		// Predicted at d23523483a7a: passes: every reach gets host code's native record.
 		it("gives a reload: false load's own reach of the file and its reach through the module that another reload: false load shares one record, when host code's native import made the plain path's record", async () => {
 			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
@@ -7210,11 +7212,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// CommonJS context that helper.cjs's require gets, as the one hook of a
 		// path serves either kind, and host code's import() and require of the
 		// plain path get esm-user.ts's ES record, which require.cache keeps.
-		// Predicted at 2d2c3e339550: fails at the check that helper.cjs's require
-		// gets the record of cjs-user.ts's import: the import, by the file's
-		// plain path, gets esm-user.ts's ES record, and the require gets the
-		// loader's CommonJS evaluation, the load's one evaluation. The checks
-		// before it pass.
+		// Observed at 2d2c3e339550: fails before its first check: host code's
+		// final require of shared.js throws a TypeError because Bun refuses to
+		// require a module served by an asynchronous load hook.
 		// Predicted at d23523483a7a: fails at the check that helper.cjs's require
 		// gets the record of cjs-user.ts's import: the import, by the file's
 		// plain path, gets esm-user.ts's ES record, and the require gets the
@@ -7427,8 +7427,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// esm.js's import reaches the file by its plain path, so require.cache
 		// lists esm-user.ts's ES record of it under that path.
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: passes: no load changes the plain path's
-		// entry, so host code's import() and require get esm-user.ts's record.
+		// Observed at 2d2c3e339550: fails before its first check: host code's
+		// final require of shared.js throws a TypeError because Bun refuses to
+		// require a module served by an asynchronous load hook.
 		// Predicted at d23523483a7a: passes: no load changes the plain path's
 		// entry, so host code's import() and require get esm-user.ts's record.
 		it("gives host code's import() and require of a file's plain path the record that an earlier reload: false load made of it, and evaluates nothing, after a tagged load whose walk classes the file as CommonJS", async () => {
@@ -7636,13 +7637,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// reaches got: one ES and one CommonJS evaluation of the file are all
 		// that there may be, and that import() may evaluate nothing.
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails, in the fixture where
-		// esm-own-user.ts's walk runs first, at the check that helper.cjs's
-		// require in cjs-reach-user.ts's load gets the record of the load's
-		// static import: a reload: false load reaches every file by its plain
-		// path, so the import gets esm-own-user.ts's ES record, which the ES
-		// module hook that the first walk registered made, and the require gets
-		// the loader's CommonJS evaluation. The checks before it pass.
+		// Observed at 2d2c3e339550: fails before its first check in the fixture
+		// where esm-own-user.ts's walk runs first: its requireShared call from
+		// reachAgain, through callReach, throws a TypeError because Bun refuses
+		// to require shared.js through its asynchronous load hook. The reversed
+		// fixture never runs.
 		// Predicted at d23523483a7a: fails, in the fixture where
 		// esm-own-user.ts's walk runs first, at the check that helper.cjs's
 		// require in cjs-reach-user.ts's load gets the record of the load's
@@ -7791,13 +7790,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// first record, the untagged CommonJS one, which the loader may restore,
 		// or held.ts's load's record.
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that esm-own-user.ts's
-		// own require while held.ts's load holds gets that load's record:
-		// held.ts's tagged import goes to cjs-reach-user.ts's CommonJS hook,
-		// whose evaluator reads the file again, and no loader code binds a
-		// load's require, so Bun's require of the plain path that the rewrite
-		// pins gets cjs-reach-user.ts's CommonJS record, which Bun keeps. The
-		// checks before it pass.
+		// Observed at 2d2c3e339550: fails at its first check:
+		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
+		// instead of at most once. Evaluations:
+		// ["commonjs context","commonjs context"].
 		// Predicted at d23523483a7a: fails before its first check: held.ts's load
 		// rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
@@ -8089,12 +8085,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// unowned require while held.ts's load holds come before those, as they
 		// tell which record is that load's (I109).
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that host code's require
-		// while held.ts's load holds gets a record that no reach got before that
-		// load started: it gets cjs-reach-user.ts's CommonJS record of the plain
-		// path, which Bun keeps. The checks before it pass, the kind check too:
-		// held.ts's tagged import goes to cjs-reach-user.ts's CommonJS hook and
-		// gets a CommonJS record as well.
+		// Observed at 2d2c3e339550: fails at its first check:
+		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
+		// instead of at most once. Evaluations:
+		// ["commonjs context","commonjs context"].
 		// Predicted at d23523483a7a: fails before its first check, as I109 does:
 		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
@@ -8351,10 +8345,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// reload: false load whose walk classes the file as an ES module shares;
 		// and one by held.ts's load.
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that host code's require
-		// while held.ts's load holds gets a record that no reach got before that
-		// load started, as I111 does: it gets cjs-reach-user.ts's CommonJS record
-		// of the plain path, which Bun keeps. The checks before it pass.
+		// Observed at 2d2c3e339550: fails at its first check:
+		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
+		// instead of at most once. Evaluations:
+		// ["commonjs context","commonjs context"].
 		// Predicted at d23523483a7a: fails before its first check, as I109 does:
 		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
@@ -8522,13 +8516,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// evaluation; and host code's reaches after the edit's loads get the
 		// edited version, the reload's promise, which is not a third record.
 		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that host code's require
-		// after the edit's loads gets the edited version: host code gets version
-		// 1. cjs-user.ts's walk registers the first hook for the file, a
-		// CommonJS hook, no loader code changes the plain path's entry, and
-		// own-user.ts's and pkg-user.ts's loads reach the file by its plain
-		// path, so every load gets version 1 and version 2 is never evaluated:
-		// evaluations ["v1"]. The checks before it pass.
+		// Observed at 2d2c3e339550: fails at its first check:
+		// cjs-user.ts's reload: false load evaluates version 1 of pkg-v/index.js
+		// twice instead of at most once. Evaluations: ["v1","v1"]. Version 2 is
+		// never evaluated.
 		// Predicted at d23523483a7a: fails at the check that host code's require
 		// after the edit's loads gets the edited version: host code gets version
 		// 1. cjs-user.ts's walk registers the first hook for the file, a
@@ -8682,14 +8673,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// evaluates version 2 once under its own tag, as at the member head, and
 		// sets the kept record aside while in flight: evaluations as at the
 		// member head.
-		// Predicted at 2d2c3e339550: fails before its first check: the tagged
-		// reload rejects with a SyntaxError. cjs-reach-user.ts's walk registers
-		// the first hook for shared.js, a CommonJS hook, which serves the
-		// reload's tagged import, and the evaluator, which keeps shared.js as a
-		// graph CommonJS path for the process, reads the edited ES module from
-		// disk and compiles it as a CommonJS function body. The reload: false
-		// loads before it reach the file by its plain path and get the one
-		// CommonJS record of version 1.
+		// Observed at 2d2c3e339550: the tagged reload completes, then the first
+		// check fails: cjs-reach-user.ts's reload: false load evaluates version 1
+		// of shared.js twice instead of at most once. Evaluations:
+		// ["commonjs context","commonjs context"]. Version 2 is never evaluated.
 		// Predicted at d23523483a7a: fails before its first check: the tagged
 		// reload rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js". cjs-reach-user.ts's walk registers
