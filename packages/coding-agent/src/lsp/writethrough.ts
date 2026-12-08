@@ -448,21 +448,13 @@ async function runLspWritethrough(
 		if (onCommitted) await (committed ??= onCommitted(finalContent));
 	};
 	let writeNotified = false;
-	const notifyWriteCommitted = async (notifySignal: AbortSignal | undefined = signal) => {
+	// Every call follows a commit, and the notice is bounded by its own timeout
+	// rather than by the caller's abort or the operation budget: the change is
+	// on disk either way.
+	const notifyWriteCommitted = async () => {
 		if (writeNotified) return;
 		writeNotified = true;
-		try {
-			await notifyWorkspaceWatchedFiles(cwd, [{ filePath: documentPath, type: changeType }], notifySignal);
-		} catch (error) {
-			if (notifySignal?.aborted && !signal?.aborted) {
-				// The operation budget died mid-notify while the caller is still
-				// live: allow the post-write retry below to re-announce with the
-				// caller's signal (didChangeWatchedFiles is idempotent).
-				writeNotified = false;
-				return;
-			}
-			throw error;
-		}
+		await notifyWorkspaceWatchedFiles(cwd, [{ filePath: documentPath, type: changeType }]);
 	};
 	if (!enableFormat && !enableDiagnostics) {
 		await commitFinalWrite();
@@ -537,7 +529,7 @@ async function runLspWritethrough(
 					formatter = finalContent !== content ? FileFormatResult.FORMATTED : FileFormatResult.UNCHANGED;
 				}
 				await commitFinalWrite();
-				await notifyWriteCommitted(operationSignal);
+				await notifyWriteCommitted();
 				if (changeType === FileChangeType.Created) {
 					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal, {
 						createMissing: enableDiagnostics,
@@ -551,7 +543,7 @@ async function runLspWritethrough(
 				// dependent's cached missing-module resolution indefinitely.
 				if (changeType === FileChangeType.Created) {
 					await commitWrite();
-					await notifyWriteCommitted(operationSignal);
+					await notifyWriteCommitted();
 					await reloadTypeScriptProjectsAfterCreate(cwd, lspServers, operationSignal);
 				}
 
@@ -579,7 +571,7 @@ async function runLspWritethrough(
 				// 4. Write to disk. A formatter-altered body is the only thing left to
 				// commit when the create already landed above; the hook runs either way.
 				await commitFinalWrite();
-				await notifyWriteCommitted(operationSignal);
+				await notifyWriteCommitted();
 			}
 
 			if (enableDiagnostics) {
@@ -617,9 +609,8 @@ async function runLspWritethrough(
 				});
 			}
 		}
-		// The write above committed even though the operation budget elapsed:
-		// announce it on the caller's signal — the dead `operationSignal` would
-		// abort the notify before it ever reaches the server.
+		// The write above committed even though the operation stopped early:
+		// announce it, unless the step that stopped came after the notice.
 		await notifyWriteCommitted();
 	} finally {
 		endPendingDiskWrite(documentPath);
