@@ -28,7 +28,7 @@
 - A SQL session row with no `byte_len` is no longer measured at start: only the start that adds the column fills it, and a row left without one is refused, naming its path, by the read that takes its length
 - ACP `_omp/sessions/listAll` reports `total` as the number of session files, and `_omp/projects/list` groups by project directory: each directory's newest session (its heads read newest first until one is a session) gives its project, time and title, and each of its non-empty files counts toward that project; `session/list` cursors take a new form (an earlier build's cursor still pages on)
 - A marked `omp gc --blobs` keeps a local blob file the session database's blob table does not hold
-- Redis directory deletes declare every file key they change. Only a done path index discovers additional children in the deleting script; disabled and filling prefixes delete captured paths only. Six consecutive indexed discovery replies fail without deleting anything. No deleting script runs `SCAN`; the public delete's disabled/filling refresh still uses the base's client-side `SCAN`. Base-key-only deleters remain disabled-prefix-only.
+- Redis directory deletes declare every file key they change. Without a done path index, including while it fills, a child renamed in after the public refresh now survives the delete. With a done index, the deleting script discovers and deletes it. Six consecutive indexed discovery replies fail without deleting anything. No deleting script runs `SCAN`. The public delete's disabled/filling refresh still uses client-side `SCAN`. Base-key-only deleters remain disabled-prefix-only.
 
 ### Added
 
