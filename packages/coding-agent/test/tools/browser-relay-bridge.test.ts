@@ -1777,13 +1777,8 @@ describe("RelayBridge multiple extension instances", () => {
 					for (const frame of frames) await deliverFrame(bridge, back, frame);
 					bridge.extMessage(back, hello([current], [1]));
 					await flush();
-					expect(notices(d, "Page.loadEventFired").map(message => message.sessionId)).toEqual([
-						first,
-						disabled,
-					]);
-					expect(notices(d, "Runtime.executionContextCreated").map(message => message.sessionId)).toEqual([
-						first,
-					]);
+					expect(notices(d, "Page.loadEventFired").map(message => message.sessionId)).toEqual([first, disabled]);
+					expect(notices(d, "Runtime.executionContextCreated").map(message => message.sessionId)).toEqual([first]);
 					await deliverFrame(bridge, back, frames[1]!);
 					expect(notices(d, "Runtime.executionContextCreated")).toHaveLength(1);
 					expect(notices(d, "Page.frameNavigated")).toMatchObject([{ sessionId: "inventory-child" }]);
@@ -2089,7 +2084,10 @@ describe("RelayBridge multiple extension instances", () => {
 					await flush();
 					const attach = ext.pending("attach")[0];
 					if (!attach) throw new Error("explicit attach started no RPC");
-					await answerCapturedRpc(bridge, ext, attach, { ok: false, error: "Host access is restricted by policy." });
+					await answerCapturedRpc(bridge, ext, attach, {
+						ok: false,
+						error: "Host access is restricted by policy.",
+					});
 					expectOneErrorReply(d, command);
 					expect(d.attachedSessions()).toEqual([]);
 					expect(bridge.listTargets()).toEqual([]);
@@ -2335,10 +2333,7 @@ describe("RelayBridge multiple extension instances", () => {
 				await deliverFrame(bridge, back, countedHello);
 				const delivered = notices(cdp, "Page.frameNavigated");
 				expect(delivered).toEqual([{ method: "Page.frameNavigated", params, sessionId }]);
-				const retired = [
-					...notices(cdp, "Target.detachedFromTarget"),
-					...notices(cdp, "Target.targetDestroyed"),
-				];
+				const retired = [...notices(cdp, "Target.detachedFromTarget"), ...notices(cdp, "Target.targetDestroyed")];
 				expect(notices(cdp, "Target.detachedFromTarget")).toHaveLength(2);
 				expect(notices(cdp, "Target.targetDestroyed")).toHaveLength(2);
 				for (const message of retired) {
@@ -3257,7 +3252,12 @@ describe("RelayBridge multiple extension instances", () => {
 				params: { targetInfo: { targetId: tabTarget, url: replacement.url, title: replacement.title } },
 			});
 			const params = attached[0]!.params;
-			if (!params || typeof params !== "object" || !("sessionId" in params) || typeof params.sessionId !== "string") {
+			if (
+				!params ||
+				typeof params !== "object" ||
+				!("sessionId" in params) ||
+				typeof params.sessionId !== "string"
+			) {
 				throw new Error("replacement tab attachment produced no session");
 			}
 			const tabSession = params.sessionId;
