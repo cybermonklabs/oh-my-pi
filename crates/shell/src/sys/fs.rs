@@ -778,6 +778,8 @@ mod fifo {
 	use super::{StdFile, host_path, options};
 	use crate::bash::{File, FsPending, OpenFlags};
 
+	type PendingFile = Box<dyn FsPending<Box<dyn File>>>;
+
 	/// Result slot shared with the helper thread.
 	#[derive(Default)]
 	struct Slot {
@@ -798,11 +800,7 @@ mod fifo {
 
 	/// `Some` when `path` is a FIFO opened for reading only or writing only
 	/// (`O_RDWR` never blocks on a FIFO).
-	pub fn pending(
-		path: &BStr,
-		flags: OpenFlags,
-		mode: u32,
-	) -> io::Result<Option<Box<dyn FsPending<Box<dyn File>>>>> {
+	pub fn pending(path: &BStr, flags: OpenFlags, mode: u32) -> io::Result<Option<PendingFile>> {
 		let write = flags.contains(OpenFlags::WRITE);
 		if flags.contains(OpenFlags::READ) == write {
 			return Ok(None);

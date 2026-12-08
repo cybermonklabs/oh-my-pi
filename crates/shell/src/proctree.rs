@@ -1688,7 +1688,10 @@ impl TerminationTargets {
 					&& process.status() == ProcessStatus::Running
 					&& !process.signal(signal)
 				{
-					complete = complete.and(Err(io::Error::last_os_error()));
+					let err = io::Error::last_os_error();
+					if complete.is_ok() {
+						complete = Err(err);
+					}
 				}
 			}
 		}
