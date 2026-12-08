@@ -523,12 +523,137 @@ describe("getOrFetchView (concurrent lookups)", () => {
 		const [aborted, ...rest] = await Promise.allSettled(calls);
 
 		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(false);
 		expect(aborted?.status).toBe("rejected");
 		expect((aborted as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
 		expect(rest).toHaveLength(49);
 		for (const outcome of rest) {
 			expect(outcome.status === "fulfilled" && outcome.value.rendered).toBe("shared diff");
 		}
+	});
+
+	it("an already aborted call starts no fetch", async () => {
+		const fetchFresh = vi.fn(async () => diffResult("live-diff"));
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 112,
+			includeComments: false,
+			fetchFresh,
+		};
+
+		await expect(getOrFetchView({ ...options, signal: AbortSignal.abort() })).rejects.toThrow(ToolAbortError);
+		expect(fetchFresh).not.toHaveBeenCalled();
+
+		expect(await getOrFetchView(options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+	});
+
+	it("two aborted waiters abort the shared fetch, store nothing, and the next call fetches again", async () => {
+		const gate = Promise.withResolvers<FreshResult<unknown>>();
+		// This fetcher ignores its signal and answers when the gate opens.
+		const fetchFresh = vi.fn((_signal?: AbortSignal) => gate.promise);
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 111,
+			includeComments: false,
+			fetchFresh,
+		};
+		const controllers = [new AbortController(), new AbortController()];
+		const calls = controllers.map(controller => getOrFetchView({ ...options, signal: controller.signal }));
+		for (const controller of controllers) controller.abort();
+		for (const result of await Promise.allSettled(calls)) {
+			expect(result.status).toBe("rejected");
+			expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
+		}
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(true);
+
+		// The cache is already awaiting this promise, so its continuation runs before this test resumes.
+		gate.resolve(diffResult("live-diff"));
+		await gate.promise;
+		expect(getCached(TEST_REPO, "pr-diff", 111, false, TEST_AUTH_KEY)).toBeNull();
+
+		expect(await getOrFetchView(options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+	});
+
+	it("an abandoned fetch cannot evict a replacement lookup when it settles", async () => {
+		const abandoned = Promise.withResolvers<FreshResult<unknown>>();
+		const replacement = Promise.withResolvers<FreshResult<unknown>>();
+		const fetchFresh = vi
+			.fn<(_signal?: AbortSignal) => Promise<FreshResult<unknown>>>()
+			.mockImplementationOnce(() => abandoned.promise)
+			.mockImplementation(() => replacement.promise);
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 113,
+			includeComments: false,
+			fetchFresh,
+		};
+		const controller = new AbortController();
+		const first = getOrFetchView({ ...options, signal: controller.signal });
+		controller.abort();
+		await expect(first).rejects.toThrow(ToolAbortError);
+
+		const next = getOrFetchView(options);
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+		abandoned.resolve(diffResult("abandoned diff"));
+		await abandoned.promise;
+		// Let the fetch's settlement handler run before another caller joins the replacement.
+		await Promise.resolve();
+		expect(getCached(TEST_REPO, "pr-diff", 113, false, TEST_AUTH_KEY)).toBeNull();
+		const joined = getOrFetchView(options);
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
+
+		replacement.resolve(diffResult("replacement diff"));
+		for (const result of await Promise.all([next, joined])) {
+			expect(result).toMatchObject({ status: "miss", rendered: "replacement diff" });
+		}
+		expect(getCached(TEST_REPO, "pr-diff", 113, false, TEST_AUTH_KEY)?.rendered).toBe("replacement diff");
+	});
+
+	it("aborting the last waiter during the closing revision probe aborts it and stores nothing", async () => {
+		const closingProbe = Promise.withResolvers<string | undefined>();
+		const probing = Promise.withResolvers<void>();
+		const fetchRevision = vi
+			.fn<(_signal?: AbortSignal) => Promise<string | undefined>>()
+			.mockResolvedValueOnce("base-a/head-a")
+			.mockImplementation(() => {
+				probing.resolve();
+				return closingProbe.promise;
+			});
+		const fetchFresh = vi.fn(async (_signal?: AbortSignal) => diffResult("abandoned diff"));
+		const controller = new AbortController();
+		const lookup = getOrFetchView({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 114,
+			includeComments: false,
+			fetchRevision,
+			fetchFresh,
+			signal: controller.signal,
+		});
+		await probing.promise;
+		const sharedSignal = fetchFresh.mock.calls[0]?.[0];
+		expect(sharedSignal).toBeDefined();
+		expect(sharedSignal).not.toBe(controller.signal);
+		expect(fetchRevision.mock.calls[1]?.[0]).toBe(sharedSignal);
+
+		controller.abort();
+		await expect(lookup).rejects.toThrow(ToolAbortError);
+		expect(sharedSignal?.aborted).toBe(true);
+		closingProbe.resolve("base-a/head-a");
+		await closingProbe.promise;
+		// The probe resumes first; let fetchAndStore consume its result before inspecting the cache.
+		await Promise.resolve();
+		expect(getCached(TEST_REPO, "pr-diff", 114, false, TEST_AUTH_KEY)).toBeNull();
 	});
 
 	it("a failed shared fetch fails every waiter, and the next call fetches again", async () => {

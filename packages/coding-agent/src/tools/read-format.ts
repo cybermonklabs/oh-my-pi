@@ -2,6 +2,7 @@ import { type ElidedRange, formatSingleLine } from "./details/read";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { countNewlines } from "@oh-my-pi/pi-utils";
+import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
 import { getEditStore } from "../edit/store";
 import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
@@ -195,14 +196,10 @@ const SHARED_LINES_MIN_LENGTH = 1024 * 1024;
 /**
  * The addressable lines of each large in-memory text that a read holds, by the text itself.
  * Concurrent reads of one large resource (a pull request's whole diff) get the same text; they
- * share one split of it instead of each holding its own array of every line. The `WeakRef` keeps
- * no lines alive, and an entry leaves once its lines are collected, so the map keeps no text
- * alive past the reads that hold its lines.
+ * share one split of it instead of each holding its own array of every line. The map keeps no
+ * lines alive and drops the key text once its array is collected.
  */
-const sharedTextLines = new Map<string, WeakRef<readonly string[]>>();
-const sharedTextLinesCleanup = new FinalizationRegistry<{ text: string; ref: WeakRef<readonly string[]> }>(entry => {
-	if (sharedTextLines.get(entry.text) === entry.ref) sharedTextLines.delete(entry.text);
-});
+const sharedTextLines = new WeakValueMap<string, readonly string[]>();
 
 /**
  * A text's addressable lines, as `splitAddressableFileLines` gives them. A large text's lines are
@@ -211,15 +208,10 @@ const sharedTextLinesCleanup = new FinalizationRegistry<{ text: string; ref: Wea
  */
 function addressableLines(text: string): readonly string[] {
 	if (text.length < SHARED_LINES_MIN_LENGTH) return splitAddressableFileLines(text);
-	const entry = sharedTextLines.get(text);
-	const held = entry?.deref();
+	const held = sharedTextLines.get(text);
 	if (held) return held;
-	// `set` on a key that is still there keeps the old key string; drop the collected entry first.
-	if (entry) sharedTextLines.delete(text);
 	const lines: readonly string[] = splitAddressableFileLines(text);
-	const ref = new WeakRef(lines);
-	sharedTextLines.set(text, ref);
-	sharedTextLinesCleanup.register(lines, { text, ref });
+	sharedTextLines.set(text, lines);
 	return lines;
 }
 

@@ -5,6 +5,7 @@
 ### Added
 
 - Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+- Added `WeakValueMap`, a map that holds its values weakly, so holders of one large derived value share one copy and the map keeps none alive ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

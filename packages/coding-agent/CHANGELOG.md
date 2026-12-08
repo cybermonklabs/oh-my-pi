@@ -47,6 +47,7 @@
 - Fixed `asyncio.run(...)` failing inside Python eval cells with "cannot be called from a running event loop" ([#21967](https://github.com/can1357/oh-my-pi/pull/21967) by [@abilliontokens](https://github.com/abilliontokens))
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 - Concurrent `pr://…/diff` reads and greps of one pull request share one GitHub fetch and one copy of the diff, instead of each fetching and holding the whole diff (50 at once held over 3 GiB)
+- Shared forge fetches now stop when their last reader cancels; canceling one reader leaves the fetch running for the others.
 
 ## [19.4.8] - 2026-12-07
 
