@@ -452,13 +452,8 @@ export async function startService(
 		? { hold: "persist", restart: "no", survive: "exec" }
 		: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" };
 	const ref = { kind: SERVICE_KIND, scope, key: params.name };
-	// The ready wait's time is counted from the launch, on monotonic clocks, as
-	// the daemon's own `awaitReady` wait counts it: the daemon says how long ago
-	// it launched the process (`launchedMsAgo`), and the time since its answer is
-	// added here. The daemon's `startedAt` is a wall-clock time, which a step of
-	// the clock would move. An older daemon that does not say counts from the
-	// request, which also spends the time a daemon spawn or a replaced service's
-	// stop takes.
+	// Replacement can spend time stopping the previous generation before this
+	// launch. Count readiness from the launch, not from the open request.
 	const requestedAt = performance.now();
 	const opened = await request(
 		session,
@@ -493,9 +488,11 @@ export async function startService(
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
 	if (!readyInterrupt || !readyPending(launched))
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
+	// Bound a legacy daemon's wall-clock launch age by the monotonic request duration.
+	// A backward clock step clamps the age to zero; a forward one cannot exceed that duration.
 	const sinceLaunch =
 		opened.launchedMsAgo === undefined
-			? performance.now() - requestedAt
+			? Math.min(Math.max(0, Date.now() - launched.startedAt), performance.now() - requestedAt)
 			: opened.launchedMsAgo + (performance.now() - answeredAt);
 	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - sinceLaunch);
 	try {

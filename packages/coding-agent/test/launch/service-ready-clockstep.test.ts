@@ -96,45 +96,60 @@ async function replaceTakes(
 }
 
 describe("service ready wait on the monotonic clock", () => {
-	it("times a service's ready wait on the monotonic clock: a backward step of the wall clock does not hold it", async () => {
-		await withDaemon(async (session, client) => {
-			const realNow = Date.now.bind(Date);
-			let clockSpy: { mockRestore(): void } | undefined;
-			const realRequest = client.request.bind(client);
-			const reqSpy = spyOn(client, "request").mockImplementation((async (
-				operation: DaemonOp,
-				signal?: AbortSignal,
-			) => {
-				const result = await realRequest(operation, signal);
-				// The wall clock steps back 60 s once the daemon has launched the service.
-				if (operation.op === "open") {
-					clockSpy = spyOn(Date, "now").mockImplementation(() => realNow() - 60_000);
-				}
-				return result;
-			}) as typeof client.request);
-			try {
-				const neverInterrupted = new AbortController();
-				const started = startService(
-					session,
-					{ name: NAME, command: "sleep 600", ready: { log: "never printed", timeout: 1 } },
-					undefined,
-					neverInterrupted.signal,
-				);
-				// The wait ends at the spec's 1 s timeout; one measured from the daemon's wall-clock start would wait
-				// 60 s more. The bound is timed on the monotonic clock, which the step does not move.
-				const held = Bun.sleep(15_000).then(() => "held" as const);
-				const outcome = await Promise.race([started, held]);
-				if (outcome === "held") throw new Error("the ready wait did not end");
-				expect({ readyTimedOut: outcome.readyTimedOut, interrupted: outcome.readyInterrupted }).toEqual({
-					readyTimedOut: true,
-					interrupted: false,
+	for (const [stepMs, released] of [
+		[-60_000, false],
+		[-60_000, true],
+		[60_000, true],
+	] as const) {
+		const title = released
+			? `does not ${stepMs < 0 ? "hold" : "cut"} a service's ready wait across a ${stepMs < 0 ? "backward" : "forward"} step with a daemon that does not say when it launched`
+			: "times a service's ready wait on the monotonic clock: a backward step of the wall clock does not hold it";
+		it(
+			title,
+			async () => {
+				await withDaemon(async (session, client) => {
+					const realNow = Date.now.bind(Date);
+					let clockSpy: { mockRestore(): void } | undefined;
+					const realRequest = client.request.bind(client);
+					const reqSpy = spyOn(client, "request").mockImplementation((async (
+						operation: DaemonOp,
+						signal?: AbortSignal,
+					) => {
+						const result = await realRequest(operation, signal);
+						// Step after launch; legacy replies omit the daemon's monotonic age.
+						if (operation.op === "open") {
+							clockSpy = spyOn(Date, "now").mockImplementation(() => realNow() + stepMs);
+							if (released) delete (result as OpenResult).launchedMsAgo;
+						}
+						return result;
+					}) as typeof client.request);
+					try {
+						const neverInterrupted = new AbortController();
+						const requested = performance.now();
+						const started = startService(
+							session,
+							{ name: NAME, command: "sleep 600", ready: { log: "never printed", timeout: 1 } },
+							undefined,
+							neverInterrupted.signal,
+						);
+						// A backward step must not hold the wait; a forward one must not consume it.
+						const held = Bun.sleep(15_000).then(() => "held" as const);
+						const outcome = await Promise.race([started, held]);
+						if (outcome === "held") throw new Error("the ready wait did not end");
+						expect({ readyTimedOut: outcome.readyTimedOut, interrupted: outcome.readyInterrupted }).toEqual({
+							readyTimedOut: true,
+							interrupted: false,
+						});
+						expect(performance.now() - requested).toBeGreaterThanOrEqual(1_000 - 50);
+					} finally {
+						reqSpy.mockRestore();
+						clockSpy?.mockRestore();
+					}
 				});
-			} finally {
-				reqSpy.mockRestore();
-				clockSpy?.mockRestore();
-			}
-		});
-	}, 30_000);
+			},
+			30_000,
+		);
+	}
 
 	// Windows has no SIGSTOP; Process::kill terminates it whatever the signal.
 	// Portable delayed-open controls below cover the same launch-relative deadline there.
