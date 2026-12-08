@@ -508,15 +508,18 @@ fn wait(wake: RawFd, watched: &[Watched]) -> (bool, Vec<u64>) {
 
 #[cfg(test)]
 mod tests {
-	use std::{sync::Arc, task::Wake, time::Duration};
+	use std::{
+		sync::{Arc, mpsc},
+		task::Wake,
+	};
 
 	use super::*;
 
-	struct Unpark(thread::Thread);
+	struct Notify(mpsc::Sender<()>);
 
-	impl Wake for Unpark {
+	impl Wake for Notify {
 		fn wake(self: Arc<Self>) {
-			self.0.unpark();
+			self.0.send(()).unwrap();
 		}
 	}
 
@@ -525,16 +528,16 @@ mod tests {
 		let (r, mut w) = io::pipe().unwrap();
 		assert!(!now(r.as_raw_fd(), READ).unwrap());
 		assert!(now(w.as_raw_fd(), WRITE).unwrap());
-		let waker = Waker::from(Arc::new(Unpark(thread::current())));
+		let (woken, wake) = mpsc::channel();
+		let waker = Waker::from(Arc::new(Notify(woken)));
 		let _watch = watch(r.as_raw_fd(), READ, &waker).unwrap();
 		let writer = thread::spawn(move || {
-			thread::sleep(Duration::from_millis(50));
+			// The callback, not periodic readiness polling, must release the test.
 			w.write_all(b"x").unwrap();
 			w
 		});
-		while !now(r.as_raw_fd(), READ).unwrap() {
-			thread::park_timeout(Duration::from_millis(100));
-		}
+		wake.recv().unwrap();
+		assert!(now(r.as_raw_fd(), READ).unwrap(), "the callback reports readable data");
 		drop(writer.join().unwrap());
 		assert!(now(r.as_raw_fd(), READ).unwrap(), "hang-up also counts as ready");
 	}

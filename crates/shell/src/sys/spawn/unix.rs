@@ -1891,29 +1891,37 @@ impl UnixProc {
 	/// groups and sessions included ([`proc::family`]), seeded also with the
 	/// family taken at an earlier TERM or KILL (members its parent's death
 	/// left to init). Empty for a process-only scope (`Sessions::Inherit`:
-	/// termination reaches the pid alone, as in bash) or when the process
-	/// table cannot be read. Only while the process is unreaped, so its pid
-	/// names it.
+	/// termination reaches the pid alone, as in bash). A partial scan keeps
+	/// readable members and previously captured identities. Only while the
+	/// process is unreaped, so its pid names it.
 	fn family(&self) -> Vec<ProcInfo> {
 		if matches!(self.scope, Scope::Process { .. }) {
 			return Vec::new();
 		}
-		let Ok(table) = proc::list() else {
-			return Vec::new();
-		};
+		let (table, complete) = proc::scan();
 		let mut roots: Vec<ProcInfo> = table
 			.iter()
 			.filter(|p| p.pid == self.pid)
 			.cloned()
 			.collect();
 		roots.extend(self.family.iter().cloned());
-		proc::family(&table, &roots)
+		let mut family = proc::family(&table, &roots);
+		if complete.is_err() {
+			family.extend(
+				self
+					.family
+					.iter()
+					.filter(|old| !table.iter().any(|p| p.pid == old.pid))
+					.cloned(),
+			);
+		}
+		family
 	}
 
 	/// TERM (and continue) the members of `family` the scope's TERM did not
 	/// reach: those that moved to a group or session of their own.
 	fn term_outside_scope(&self, family: &[ProcInfo]) {
-		proc::signal_each(family.iter().filter(|p| !self.scope.contains(p)), libc::SIGTERM);
+		let _ = proc::signal_each(family.iter().filter(|p| !self.scope.contains(p)), libc::SIGTERM);
 	}
 }
 

@@ -2334,7 +2334,10 @@ export class UnitTable {
 
 	async #attemptPendingKill(entry: UnitEntry, pending: PendingKill): Promise<boolean> {
 		const runtime = entry.procRuntime!;
-		if (pending.launch !== runtime.launch || entry.removedByDetach) return false;
+		if (pending.launch !== runtime.launch || entry.removedByDetach) {
+			if (runtime.pendingKill === pending) runtime.pendingKill = undefined;
+			return false;
+		}
 		const pin = pinDaemon(pending.target);
 		if (pin.kind === "unpinned") return true;
 		if (pin.kind === "pinned") {
@@ -2422,6 +2425,7 @@ export class UnitTable {
 		runtime.child = undefined;
 		runtime.pty = undefined;
 		runtime.detached = undefined;
+		runtime.pendingKill = undefined;
 		const snapshot = entry.snapshot;
 		snapshot.pids = [];
 		snapshot.processStart = undefined;

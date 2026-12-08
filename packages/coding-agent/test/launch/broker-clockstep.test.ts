@@ -1,6 +1,7 @@
 // Real platform-clock integration tests: fake timers cannot reproduce a wall-clock
 // step while native processes, daemon IPC and monotonic deadlines keep running.
 import { describe, expect, it, spyOn } from "bun:test";
+import * as natives from "@oh-my-pi/pi-natives";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonClient, probeDaemon } from "../../src/daemon/client";
 import type { DaemonClient, UnitSnapshot } from "../../src/daemon/protocol";
@@ -203,14 +204,23 @@ describe("daemon and client after a backward step of the wall clock", () => {
 	it("times the client's wait for the daemon it started on the monotonic clock: the step does not hold it", async () => {
 		const isolated = await IsolatedDaemon.create();
 		const realSpawn = Bun.spawn;
+		const realBreakaway = natives.spawnBreakaway;
 		let stepped: { undo(): void } | undefined;
 		let stepTimer: NodeJS.Timeout | undefined;
+		const scheduleStep = (): void => {
+			if (stepTimer) return;
+			stepTimer = setTimeout(() => {
+				stepped = stepTheWallClock(-60_000);
+			}, 200);
+		};
+		// Windows uses the native breakaway seam; Unix uses Bun.spawn.
+		// Both replacements bind no endpoint and keep the real 10 s dial deadline.
+		const breakawaySpy = spyOn(natives, "spawnBreakaway").mockImplementation(options => {
+			scheduleStep();
+			return realBreakaway({ ...options, application: process.execPath, args: ["-e", ""] });
+		});
 		const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
-			// A replacement process binds no endpoint; keep the real 10 s dial deadline.
-			if (!stepTimer)
-				stepTimer = setTimeout(() => {
-					stepped = stepTheWallClock(-60_000);
-				}, 200);
+			scheduleStep();
 			return realSpawn([process.execPath, "-e", ""], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
 		}) as unknown as typeof Bun.spawn);
 		try {
@@ -224,6 +234,7 @@ describe("daemon and client after a backward step of the wall clock", () => {
 			expect(await withTimeout(failed, 25_000, "held")).toStartWith("The omp daemon did not answer");
 		} finally {
 			spawnSpy.mockRestore();
+			breakawaySpy.mockRestore();
 			clearTimeout(stepTimer);
 			stepped?.undo();
 			await isolated.dispose();

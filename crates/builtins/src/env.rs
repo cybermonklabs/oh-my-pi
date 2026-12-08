@@ -46,7 +46,7 @@ use crate::{
 		Host, ShellCommand, Utility, command_line_too_long, format_usage, line_bytes, os_bytes_lossy,
 		strip_errno,
 	},
-	locale::{self, gnu_quote},
+	locale::{self, gnu_quote_bytes},
 	quoting_style::quoting_style_by_name,
 };
 
@@ -163,7 +163,8 @@ impl Utility for Env {
 
 	fn run(self, host: &mut Host) -> i32 {
 		let utf8 = locale::ctype_is_utf8(host);
-		let mut run = Run { host, utf8, debug: false };
+		let diagnostic_utf8 = locale::locale_is_utf8(host);
+		let mut run = Run { host, utf8, diagnostic_utf8, debug: false };
 		let matches = match self.parsed {
 			Parsed::Matches(matches) => Ok(matches),
 			Parsed::SplitString(argv) => run.expand_split_strings(argv),
@@ -415,6 +416,8 @@ struct Run<'h> {
 	/// Whether the shell's `LC_CTYPE` is UTF-8, which decides whether
 	/// non-ASCII characters print as-is.
 	utf8:  bool,
+	/// Diagnostic quotes follow whole-locale initialization, not just character rules.
+	diagnostic_utf8: bool,
 	debug: bool,
 }
 
@@ -585,7 +588,7 @@ impl Run<'_> {
 					},
 					_ => (EXIT_CANNOT_INVOKE, strip_errno(&error)),
 				};
-				let name = gnu_quote(self.utf8, &String::from_utf8_lossy(&program));
+				let name = gnu_quote_bytes(self.diagnostic_utf8, &program);
 				self.error(&format!("{name}: {text}"));
 				if code == EXIT_ENOENT && program.iter().any(|byte| C_ISSPACE_CHARS.contains(byte)) {
 					self.error("use -[v]S to pass options in shebang lines");
@@ -1416,6 +1419,19 @@ mod tests {
 		let mut exported = vec![("LC_ALL", "C")];
 		exported.extend_from_slice(vars);
 		run_extra(&argv, "", cwd, &exported).await
+	}
+
+	/// Diagnostic quoting falls back as a whole when a non-CTYPE locale fails.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn diagnostics_stay_in_c_when_another_category_does_not_load() {
+		let dir = tempfile::tempdir().unwrap();
+		let result = env_in(
+			dir.path(),
+			&["it's"],
+			&[("LC_ALL", ""), ("LC_CTYPE", crate::locale::utf8_locale()), ("LC_TIME", "xx_YY.UTF-8")],
+		).await;
+		assert_eq!(result, (127, String::new(), "env: 'it\\'s': No such file or directory\n".to_owned()));
 	}
 
 	#[tokio::test]

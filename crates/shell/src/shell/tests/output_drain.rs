@@ -154,3 +154,50 @@ fn a_streams_run_ends_when_its_consumer_stops_reading() {
 	assert!(!result.timed_out);
 	assert!(result.output_incomplete, "aborting the parked byte reader must report missing output");
 }
+
+/// A disconnected byte consumer loses output even when the reader ends
+/// normally.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streams_run_reports_a_dropped_output_sink() {
+	let (tx, rx) = flume::unbounded::<Bytes>();
+	drop(rx);
+	let options = ShellExecuteOptions { command: "echo lost".to_owned(), ..Default::default() };
+	let result = execute_shell_streams(
+		options,
+		StreamSinks { stdout: Some(tx), stderr: None },
+		CancelToken::default(),
+	)
+	.await
+	.expect("execute should succeed");
+	assert!(result.output_incomplete, "a dropped sink must report missing output");
+	assert!(!result.cancelled);
+	assert!(!result.timed_out);
+}
+
+/// A descriptor that cannot supply pipe bytes reports failure rather than a
+/// clean EOF.
+#[tokio::test(flavor = "current_thread")]
+async fn output_readers_report_io_failure() {
+	let dir = tempfile::tempdir().unwrap();
+	let cancel = CancellationToken::new();
+	cancel.cancel();
+	let (activity, _seen) = flume::bounded::<()>(1);
+	let reader = || fs::File::open(dir.path()).unwrap();
+	assert!(read_output_bytes(reader(), None, cancel.clone(), activity.clone()).await);
+	assert!(read_output(reader(), None, cancel.clone(), activity.clone()).await);
+	let output = read_output_buffered(reader(), None, cancel, activity, 1 << 20).await;
+	assert!(output.incomplete, "a buffered reader must report its I/O failure");
+}
+
+/// The text API also reports chunks rejected by a disconnected callback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_reports_a_dropped_output_callback() {
+	let (tx, rx) = flume::unbounded::<String>();
+	drop(rx);
+	let options = ShellExecuteOptions { command: "echo lost".to_owned(), ..Default::default() };
+	let result = execute_shell(options, Some(tx), CancelToken::default())
+		.await
+		.unwrap();
+	assert!(result.output_incomplete, "a dropped callback must report missing output");
+	assert_eq!(result.exit_code, Some(0));
+}

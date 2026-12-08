@@ -89,6 +89,15 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 		expect(managed.running).toBe(false);
 		expect(settled).toBe(false);
 		recycled = true;
+		const lookups = pinSpy.mock.calls.length;
+		const killSpy = spyOn(process, "kill");
+		try {
+			managed.kill("SIGKILL");
+			expect(killSpy).not.toHaveBeenCalled();
+			expect(pinSpy).toHaveBeenCalledTimes(lookups);
+		} finally {
+			killSpy.mockRestore();
+		}
 		await table.list({ op: "list" });
 		expect(store.loadUnits().find(unit => unit.key === ref.key)?.snapshot.processStart).toBeUndefined();
 		await expect(table.send({ op: "send", unit: ref, signal: "SIGTERM" })).rejects.toThrow("cannot be pinned");
@@ -107,5 +116,32 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 		neighbor.kill("SIGKILL");
 		await neighbor.exited;
 		await isolated.dispose();
+	}
+}, 30_000);
+
+it("can still kill a live managed child after its native wait fails", async () => {
+	const realReap = natives.reapChild;
+	const reapSpy = spyOn(natives, "reapChild").mockRejectedValue(new Error("wait failed"));
+	const child = children.spawnManagedChild({
+		application: process.execPath,
+		args: ["-e", 'Bun.serve({ port: 0, fetch() { return new Response("ok"); } });'],
+		env: {},
+		cwd: process.cwd(),
+	});
+	const pinned = natives.Process.fromPid(child.pid);
+	try {
+		if (!pinned) throw new Error("the child could not be pinned");
+		// The rejected native wait's continuation was queued before this one.
+		await Promise.resolve();
+		expect(child.running).toBe(false);
+		expect(pinned.status()).toBe(natives.ProcessStatus.Running);
+		child.kill("SIGKILL");
+		expect(await pinned.waitForExit()).toBe(true);
+		await child.exited;
+	} finally {
+		reapSpy.mockRestore();
+		if (pinned) pinned.signal(9);
+		else process.kill(child.pid, "SIGKILL");
+		await realReap(child.pid);
 	}
 }, 30_000);

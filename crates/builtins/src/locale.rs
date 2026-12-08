@@ -138,7 +138,7 @@ fn named_categories_load<'v>(_: impl Fn(&str) -> Option<&'v str>) -> bool {
 
 /// Whether a GNU utility started with the environment `var` reads would run
 /// with a UTF-8 `LC_CTYPE`, for a caller with no [`Host`] (pi-shell's
-/// `timeout` and `nohup`; a caller with one asks [`ctype_is_utf8`]).
+/// `timeout` and `nohup`; a caller with one asks [`locale_is_utf8`]).
 ///
 /// The utility's `setlocale(LC_ALL, "")` takes each category from `LC_ALL`,
 /// then the category's own variable, then `LANG`, and fails as a whole when
@@ -165,7 +165,7 @@ pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 
 /// `name` quoted for a diagnostic as GNU's `quote` (quotearg's
 /// `locale_quoting_style`) quotes it, `utf8` being whether the utility's
-/// `LC_CTYPE` is UTF-8 ([`ctype_is_utf8`] for a caller with a [`Host`],
+/// locale is UTF-8 ([`locale_is_utf8`] for a caller with a [`Host`],
 /// [`ctype_is_utf8_in`] for one with an environment), as coreutils' `env`
 /// and `timeout` and findutils' `find` print a command they could not run:
 /// `‘name’` in UTF-8, `'name'` otherwise (the C locale, where a `'` in the
@@ -173,15 +173,28 @@ pub fn ctype_is_utf8_in<'v>(var: impl Fn(&str) -> Option<&'v str>) -> bool {
 /// the locale is a C escape (`\t`, `\n`, …) or the octal escapes of its
 /// bytes (`\303\251` for `é` in the C locale).
 pub fn gnu_quote(utf8: bool, name: &str) -> String {
+	gnu_quote_bytes(utf8, name.as_bytes())
+}
+
+/// [`gnu_quote`] for a Unix filename that may contain invalid UTF-8:
+/// each invalid byte keeps its value as an octal escape.
+pub fn gnu_quote_bytes(utf8: bool, name: &[u8]) -> String {
+	use std::fmt::Write as _;
+
 	let (open, close) = if utf8 { ('‘', '’') } else { ('\'', '\'') };
-	let mut out = String::with_capacity(name.len() + 2);
+	let mut out = String::with_capacity(name.len() + open.len_utf8() + close.len_utf8());
 	out.push(open);
-	for c in name.chars() {
-		match c {
-			'\\' => out.push_str("\\\\"),
-			'\'' if !utf8 => out.push_str("\\'"),
-			c if printable(c, utf8) => out.push(c),
-			c => escape(&mut out, c),
+	for chunk in name.utf8_chunks() {
+		for c in chunk.valid().chars() {
+			match c {
+				'\\' => out.push_str("\\\\"),
+				'\'' if !utf8 => out.push_str("\\'"),
+				c if printable(c, utf8) => out.push(c),
+				c => escape(&mut out, c),
+			}
+		}
+		for byte in chunk.invalid() {
+			let _ = write!(out, "\\{byte:03o}");
 		}
 	}
 	out.push(close);
@@ -459,9 +472,18 @@ mod tests {
 	}
 }
 
+/// A UTF-8 locale available on the test platform.
+#[cfg(test)]
+pub(crate) fn utf8_locale() -> &'static str {
+	let name = if cfg!(target_os = "linux") { "C.UTF-8" } else { "en_US.UTF-8" };
+	#[cfg(unix)]
+	assert!(locale_loadable(name, libc::LC_ALL_MASK), "{name} must be installed for locale tests");
+	name
+}
+
 #[cfg(all(test, unix))]
 mod diagnostic_tests {
-	use super::{ctype_is_utf8_in, gnu_quote, gnu_quote_shell};
+	use super::{ctype_is_utf8_in, gnu_quote, gnu_quote_shell, utf8_locale};
 
 	/// `quote` and `quoteaf` as coreutils 9.4 prints a command it could not
 	/// run, measured with `/usr/bin/timeout 5 NAME` and `/usr/bin/nohup NAME`
@@ -504,14 +526,15 @@ mod diagnostic_tests {
 	#[test]
 	fn a_category_that_does_not_load_leaves_the_c_locale() {
 		const MISSING: &str = "xx_YY.UTF-8";
+		let utf8 = utf8_locale();
 		let cases: [(&[(&str, &str)], bool); 7] = [
-			(&[("LC_CTYPE", "C.UTF-8")], true),
-			(&[("LC_ALL", "C.UTF-8"), ("LC_TIME", MISSING)], true),
-			(&[("LC_CTYPE", "C.UTF-8"), ("LC_TIME", MISSING)], false),
-			(&[("LC_CTYPE", "C.UTF-8"), ("LC_MESSAGES", MISSING)], false),
-			(&[("LANG", "C.UTF-8"), ("LC_COLLATE", MISSING)], false),
-			(&[("LANG", MISSING), ("LC_CTYPE", "C.UTF-8")], false),
-			(&[("LC_ALL", ""), ("LC_CTYPE", "C.UTF-8"), ("LC_TIME", "C")], true),
+			(&[("LC_CTYPE", utf8)], true),
+			(&[("LC_ALL", utf8), ("LC_TIME", MISSING)], true),
+			(&[("LC_CTYPE", utf8), ("LC_TIME", MISSING)], false),
+			(&[("LC_CTYPE", utf8), ("LC_MESSAGES", MISSING)], false),
+			(&[("LANG", utf8), ("LC_COLLATE", MISSING)], false),
+			(&[("LANG", MISSING), ("LC_CTYPE", utf8)], false),
+			(&[("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "C")], true),
 		];
 		for (env, utf8) in cases {
 			let var = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
@@ -525,7 +548,7 @@ mod diagnostic_tests {
 	#[test]
 	fn hostless_category_validation_does_not_skip_a_different_locpath() {
 		const MISSING: &str = "xx_YY.UTF-8";
-		assert!(super::locale_loadable("C.UTF-8", libc::LC_ALL_MASK));
+		let utf8 = utf8_locale();
 		let dir = tempfile::tempdir().unwrap();
 		let locpath = dir.path().to_str().unwrap();
 		assert_ne!(std::env::var_os("LOCPATH").as_deref(), Some(dir.path().as_os_str()));
@@ -534,10 +557,10 @@ mod diagnostic_tests {
 				continue;
 			}
 			assert!(!super::locale_loadable(MISSING, mask), "{category}");
-			let env = [("LC_CTYPE", "C.UTF-8"), (category, MISSING), ("LOCPATH", locpath)];
+			let env = [("LC_CTYPE", utf8), (category, MISSING), ("LOCPATH", locpath)];
 			let var = |key: &str| env.iter().find(|(name, _)| *name == key).map(|(_, value)| *value);
 			assert!(!ctype_is_utf8_in(var), "{category}");
-			assert!(ctype_is_utf8_in(|key| if key == "LC_ALL" { Some("C.UTF-8") } else { var(key) }));
+			assert!(ctype_is_utf8_in(|key| if key == "LC_ALL" { Some(utf8) } else { var(key) }));
 
 			let (mut host, _) = crate::host::Host::for_test("probe", "", "/");
 			for (key, value) in env {

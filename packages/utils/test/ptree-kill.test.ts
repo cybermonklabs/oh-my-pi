@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import { Process } from "@oh-my-pi/pi-natives";
-import { type ChildProcess, spawn } from "@oh-my-pi/pi-utils/ptree";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import { AbortError, type ChildProcess, spawn } from "@oh-my-pi/pi-utils/ptree";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -110,3 +110,85 @@ describe.skipIf(process.platform !== "linux")("ptree subreaper kill without a us
 		}
 	});
 });
+
+it.skipIf(process.platform === "win32")(
+	"escalates an owned group after its TERM-handling leader exits",
+	async () => {
+		const descendant = [
+			'process.on("SIGTERM", () => {});',
+			"console.log(process.pid);",
+			'Bun.serve({ port: 0, fetch() { return new Response("ok"); } });',
+		].join("\n");
+		const leader = [
+			'process.on("SIGTERM", () => process.exit(0));',
+			`Bun.spawn([process.execPath, "-e", ${JSON.stringify(descendant)}], { stdout: "inherit", stderr: "inherit" });`,
+			'Bun.serve({ port: 0, fetch() { return new Response("ok"); } });',
+		].join("\n");
+		const child = spawn([process.execPath, "-e", leader], { detached: true });
+		let descendantPid: number | undefined;
+		try {
+			const reader = child.stdout.getReader();
+			try {
+				const ready = await reader.read();
+				descendantPid = Number(new TextDecoder().decode(ready.value).trim());
+			} finally {
+				reader.releaseLock();
+			}
+			if (!descendantPid) throw new Error("the descendant did not report its pid");
+			const descendantProcess = Process.fromPid(descendantPid);
+			if (!descendantProcess) throw new Error("the descendant could not be pinned");
+			spyOn(Process, "fromPid").mockImplementation(throwingLookup);
+			child.kill(new AbortError(new Error("stop"), ""), 50);
+			const result = await child.wait({ allowAbort: true });
+			expect(result.exitError).toBeInstanceOf(AbortError);
+			expect(child.proc.exitCode).toBe(0);
+			await descendantProcess.waitForExit();
+			expect(descendantProcess.status()).toBe(ProcessStatus.Exited);
+		} finally {
+			vi.restoreAllMocks();
+			if (descendantPid) Process.fromPid(descendantPid)?.killTree(9);
+			child.proc.kill("SIGKILL");
+			await child.proc.exited;
+		}
+	},
+	30_000,
+);
+
+it.skipIf(process.platform !== "win32")(
+	"reports an unusable retained root handle when descendants still hold its pipes",
+	async () => {
+		const controller = new AbortController();
+		const child = spawn([process.execPath, `${import.meta.dir}/fixtures/ptree-dead-root-probe.ts`], {
+			signal: controller.signal,
+		});
+		let descendantPid: number | undefined;
+		try {
+			const reader = child.stdout.getReader();
+			try {
+				const ready = await reader.read();
+				descendantPid = Number(new TextDecoder().decode(ready.value).trim());
+			} finally {
+				reader.releaseLock();
+			}
+			if (!descendantPid) throw new Error("the descendant did not report its pid");
+			await child.proc.exited;
+			const failure = notAProcess();
+			const realStatus = Process.prototype.status;
+			spyOn(Process.prototype, "killTree").mockImplementation(() => {
+				throw failure;
+			});
+			spyOn(Process.prototype, "status").mockImplementation(function (this: Process) {
+				if (this.pid === child.pid) throw failure;
+				return realStatus.call(this);
+			});
+			controller.abort("stop the pipe-holding descendant");
+			await expect(child.wait({ allowAbort: true })).rejects.toBe(failure);
+		} finally {
+			vi.restoreAllMocks();
+			if (descendantPid) Process.fromPid(descendantPid)?.killTree(9);
+			child.proc.kill("SIGKILL");
+			await child.proc.exited;
+		}
+	},
+	30_000,
+);

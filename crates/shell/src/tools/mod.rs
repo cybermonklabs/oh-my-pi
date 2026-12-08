@@ -363,9 +363,7 @@ impl SpawnLog {
 		if spawns.is_empty() {
 			return;
 		}
-		let Ok(table) = proc::list() else {
-			return;
-		};
+		let (table, _) = proc::scan();
 		let me = std::process::id() as i32;
 		let scope = |id: i32| {
 			table
@@ -386,7 +384,7 @@ impl SpawnLog {
 		}
 		doomed.sort_unstable_by_key(|p| p.pid);
 		doomed.dedup_by_key(|p| p.pid);
-		proc::signal_each(doomed, libc::SIGKILL);
+		let _ = proc::signal_each(doomed, libc::SIGKILL);
 	}
 
 	/// Off Unix externals are not watched ([`running`]).
@@ -1040,10 +1038,12 @@ mod tests {
 	#[test]
 	fn the_live_externals_include_a_running_one_that_cannot_be_read() {
 		use crate::sys::proc::short_of_descriptors;
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.unwrap();
+		let mut child = crate::testkit::child::dies_with_this_process(
+			std::process::Command::new("sleep")
+				.arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
+		)
+		.spawn()
+		.unwrap();
 		let pid = child.id();
 		let log = SpawnLog::default();
 		log.0.lock().spawns.push(Spawn {
@@ -1094,5 +1094,31 @@ mod tests {
 			[pid as u32],
 			"the running sleep {pid} is not live when it cannot be read"
 		);
+	}
+
+	/// One unreadable unrelated process must not spare a readable leftover.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn leftover_sweep_uses_the_readable_part_of_a_scan() {
+		let mut child = crate::testkit::child::dies_with_this_process(
+			std::process::Command::new("sleep")
+				.arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
+		)
+		.spawn()
+		.unwrap();
+		let pid = child.id();
+		let log = SpawnLog::default();
+		log.0.lock().spawns.push(Spawn {
+			label: 7,
+			pid,
+			group: None,
+			detached: false,
+			released: None,
+		});
+		let _failure =
+			crate::sys::proc::fail_reads(vec![(Some(std::process::id() as i32), libc::EIO)]);
+		log.sweep(&[7]);
+		use std::os::unix::process::ExitStatusExt as _;
+		assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
 	}
 }

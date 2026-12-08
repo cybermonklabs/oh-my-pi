@@ -243,9 +243,10 @@ async fn timeout_waits_for_the_signal_handler() {
 	for (i, suffix) in ["", " & wait"].into_iter().enumerate() {
 		let file = dir.path().join(format!("done{i}"));
 		let command = format!(
-			"timeout 0.2 /bin/sh -c 'trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep 30 & \
+			"timeout 0.2 /bin/sh -c 'trap \"sleep 1.5; echo done > {}; exit 0\" TERM; sleep {} & \
 			 wait'{suffix}",
-			file.display()
+			file.display(),
+			crate::testkit::child::LIFETIME.as_secs()
 		);
 		let r = run(&mut s, &command).await;
 		let status = if suffix.is_empty() { 124 } else { 0 };
@@ -262,10 +263,12 @@ async fn timeout_waits_for_the_signal_handler() {
 async fn timeout_kills_what_its_command_leaves_running() {
 	let mut s = session();
 	let dir = tempfile::tempdir().unwrap();
+	let sleep = crate::testkit::child::on_path("sleep");
+	let lifetime = crate::testkit::child::LIFETIME.as_secs();
 	for (i, command) in [
-		"timeout 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
-		"f(){ /bin/sleep 30 & echo $! > PIDFILE; }; timeout 5 f",
-		"timeout 5 env /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		format!("timeout 5 /bin/sh -c '{sleep} {lifetime} & echo $! > PIDFILE'"),
+		format!("f(){{ {sleep} {lifetime} & echo $! > PIDFILE; }}; timeout 5 f"),
+		format!("timeout 5 env /bin/sh -c '{sleep} {lifetime} & echo $! > PIDFILE'"),
 	]
 	.into_iter()
 	.enumerate()
@@ -286,9 +289,11 @@ async fn timeout_kills_what_its_command_leaves_running() {
 async fn timeout_spares_nohup_and_foreground_leftovers() {
 	let mut s = session();
 	let dir = tempfile::tempdir().unwrap();
+	let sleep = crate::testkit::child::on_path("sleep");
+	let lifetime = crate::testkit::child::LIFETIME.as_secs();
 	for (i, command) in [
-		"timeout 5 sh -c 'nohup /bin/sleep 30 >/dev/null 2>&1 & echo $! > PIDFILE'",
-		"timeout --foreground 5 /bin/sh -c '/bin/sleep 30 & echo $! > PIDFILE'",
+		format!("timeout 5 sh -c 'nohup {sleep} {lifetime} >/dev/null 2>&1 & echo $! > PIDFILE'"),
+		format!("timeout --foreground 5 /bin/sh -c '{sleep} {lifetime} & echo $! > PIDFILE'"),
 	]
 	.into_iter()
 	.enumerate()
@@ -478,7 +483,8 @@ async fn kill_refuses_pi_and_its_ancestors() {
 	assert!(r.stderr.contains("refusing to signal the shell process"), "{}", r.stderr);
 
 	let mut child = crate::testkit::child::dies_with_this_process(
-		std::process::Command::new("/bin/sleep").arg("600"),
+		std::process::Command::new(crate::testkit::child::on_path("sleep"))
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
 	)
 	.spawn()
 	.unwrap();

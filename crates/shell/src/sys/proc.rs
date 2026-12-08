@@ -72,9 +72,9 @@ pub enum ProcState {
 /// reason that can hide one of the caller's own: no descriptor or memory
 /// left, an I/O error, a `stat` line that does not parse. A scan that leaves
 /// out a running process reports it gone (a leak check finds no leftover).
-/// A process that exited meanwhile (`ENOENT`, `ESRCH`) is left out, and so,
-/// deliberately, is one the system will not show the caller (`EACCES`,
-/// `EPERM`: another user's, under `hidepid`), which is never the caller's.
+/// A process that exited meanwhile (`ESRCH`) is left out. A refused read
+/// (`ENOENT`, `EACCES`, `EPERM`) is left out only when `kill(pid, 0)`
+/// confirms that the caller cannot signal the process.
 pub fn list() -> io::Result<Vec<ProcInfo>> {
 	let (procs, complete) = scan();
 	complete.map(|()| procs)
@@ -85,12 +85,6 @@ pub fn list() -> io::Result<Vec<ProcInfo>> {
 /// it: it signals what it read, and reports the failure after.
 pub fn scan() -> (Vec<ProcInfo>, io::Result<()>) {
 	sys::scan()
-}
-
-/// Whether a failure to read a process proves only that the process
-/// exited, or that it is another user's (see [`list`]).
-fn gone_or_foreign(error: &io::Error) -> bool {
-	matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH | libc::EACCES | libc::EPERM))
 }
 
 /// The process `pid`, if it exists.
@@ -298,23 +292,31 @@ pub fn family(table: &[ProcInfo], roots: &[ProcInfo]) -> Vec<ProcInfo> {
 }
 
 /// Send signal number `sig` to each of `procs` that still is the process
-/// scanned; returns the number of processes signalled.
+/// scanned; returns the number signalled and the first failure, if any.
 ///
 /// Zombies are skipped. Each stopped one then gets `SIGCONT`: a stopped
 /// process acts on `TERM` only once continued, and one whose tracer is gone
 /// stays stopped forever. A process that refuses (`EPERM`, a setuid member)
 /// does not spare the rest.
-pub fn signal_each<'a>(procs: impl IntoIterator<Item = &'a ProcInfo>, sig: i32) -> usize {
+pub fn signal_each<'a>(
+	procs: impl IntoIterator<Item = &'a ProcInfo>,
+	sig: i32,
+) -> (usize, io::Result<()>) {
 	let mut sent = 0;
+	let mut complete = Ok(());
 	for p in procs.into_iter().filter(|p| p.state != ProcState::Zombie) {
-		if matches!(sys::signal_pinned(p, sig), Ok(true)) {
-			sent += 1;
-			if p.state == ProcState::Stopped {
-				let _ = sys::signal_pinned(p, libc::SIGCONT);
-			}
+		match sys::signal_pinned(p, sig) {
+			Ok(true) => {
+				sent += 1;
+				if p.state == ProcState::Stopped {
+					complete = complete.and(sys::signal_pinned(p, libc::SIGCONT).map(|_| ()));
+				}
+			},
+			Ok(false) => {},
+			Err(error) => complete = complete.and(Err(error)),
 		}
 	}
-	sent
+	(sent, complete)
 }
 
 /// Split a Linux `/proc/<pid>/stat` line into `(comm, fields after comm)`.
@@ -374,7 +376,7 @@ mod sys {
 		os::fd::{AsRawFd, FromRawFd, OwnedFd},
 	};
 
-	use super::{ProcInfo, gone_or_foreign, parse_stat};
+	use super::{ProcInfo, out_of_reach, parse_stat};
 
 	pub fn scan() -> (Vec<ProcInfo>, io::Result<()>) {
 		let mut out = Vec::new();
@@ -401,7 +403,7 @@ mod sys {
 			match read(pid) {
 				Ok(p) => out.push(p),
 				// It exited between readdir and the read, or is another user's.
-				Err(error) if gone_or_foreign(&error) => {},
+				Err(error) if out_of_reach(pid, &error) => {},
 				Err(error) => complete = complete.and(Err(error)),
 			}
 		}
@@ -488,7 +490,7 @@ mod sys {
 		match read(p.pid) {
 			Ok(now) if now.start == p.start => {},
 			Ok(_) => return Ok(false),
-			Err(error) if gone_or_foreign(&error) => return Ok(false),
+			Err(error) if out_of_reach(p.pid, &error) => return Ok(false),
 			Err(error) => return Err(error),
 		}
 		let rc = match &pidfd {
@@ -524,7 +526,7 @@ mod sys {
 
 	use bstr::BString;
 
-	use super::{ProcInfo, ProcState, gone_or_foreign};
+	use super::{ProcInfo, ProcState, out_of_reach};
 
 	pub fn scan() -> (Vec<ProcInfo>, io::Result<()>) {
 		let pids = match all_pids() {
@@ -537,7 +539,7 @@ mod sys {
 			match read(pid) {
 				Ok(p) => out.push(p),
 				// It exited since the listing, or is not ours to read.
-				Err(error) if gone_or_foreign(&error) => {},
+				Err(error) if out_of_reach(pid, &error) => {},
 				Err(error) => complete = complete.and(Err(error)),
 			}
 		}
@@ -635,7 +637,7 @@ mod sys {
 		match read(p.pid) {
 			Ok(now) if now.start == p.start => {},
 			Ok(_) => return Ok(false),
-			Err(error) if gone_or_foreign(&error) => return Ok(false),
+			Err(error) if out_of_reach(p.pid, &error) => return Ok(false),
 			Err(error) => return Err(error),
 		}
 		// SAFETY: plain syscall without pointer arguments.
@@ -654,6 +656,13 @@ mod sys {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn sleep_command() -> std::process::Command {
+		let mut command = std::process::Command::new("sleep");
+		command.arg(crate::testkit::child::LIFETIME.as_secs().to_string());
+		crate::testkit::child::dies_with_this_process(&mut command);
+		command
+	}
 
 	#[test]
 	fn stat_lines_with_hostile_command_names_parse() {
@@ -687,10 +696,7 @@ mod tests {
 		assert!(me.start <= since, "an existing process started before now()");
 		// Linux start times have clock-tick (10 ms) resolution.
 		std::thread::sleep(std::time::Duration::from_millis(30));
-		let mut child = std::process::Command::new("/bin/sleep")
-			.arg("5")
-			.spawn()
-			.unwrap();
+		let mut child = sleep_command().spawn().unwrap();
 		let start = info(child.id() as i32).unwrap().start;
 		child.kill().unwrap();
 		child.wait().unwrap();
@@ -700,10 +706,7 @@ mod tests {
 
 	#[test]
 	fn pinned_signal_skips_a_process_whose_start_time_changed() {
-		let mut child = std::process::Command::new("/bin/sleep")
-			.arg("5")
-			.spawn()
-			.unwrap();
+		let mut child = sleep_command().spawn().unwrap();
 		let pid = child.id() as i32;
 		let mut p = info(pid).unwrap();
 		p.start = p.start.wrapping_add(1);
@@ -721,10 +724,7 @@ mod tests {
 	/// killed command stays a zombie, which `kill(pid, 0)` still finds.
 	#[test]
 	fn ended_counts_a_zombie_and_not_a_running_process() {
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.unwrap();
+		let mut child = sleep_command().spawn().unwrap();
 		let pid = child.id() as i32;
 		let running_ended = ended(pid);
 		// SAFETY: plain syscall; the test's own child.
@@ -750,10 +750,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn ended_does_not_count_a_process_it_cannot_read() {
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.unwrap();
+		let mut child = sleep_command().spawn().unwrap();
 		let probed =
 			short_of_descriptors::run("sys::proc::tests::ended_with_no_descriptor_left", child.id());
 		let _ = child.kill();
@@ -782,10 +779,7 @@ mod tests {
 	/// descriptor left) a running process it cannot read are not.
 	#[test]
 	fn running_needs_a_read_that_shows_the_process_running() {
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.unwrap();
+		let mut child = sleep_command().spawn().unwrap();
 		let pid = child.id() as i32;
 		let was_running = running(pid);
 		#[cfg(target_os = "linux")]
@@ -829,11 +823,7 @@ mod tests {
 	#[test]
 	fn a_scan_fails_when_it_cannot_read_a_process() {
 		use std::os::unix::process::CommandExt as _;
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.process_group(0)
-			.spawn()
-			.unwrap();
+		let mut child = sleep_command().process_group(0).spawn().unwrap();
 		let probed =
 			short_of_descriptors::run("sys::proc::tests::scan_with_one_descriptor_left", child.id());
 		let _ = child.kill();
@@ -878,10 +868,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_pinned_signal_fails_when_it_cannot_read_the_process() {
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.unwrap();
+		let mut child = sleep_command().spawn().unwrap();
 		let probed = short_of_descriptors::run(
 			"sys::proc::tests::pinned_signal_with_one_descriptor_left",
 			child.id(),
@@ -911,6 +898,26 @@ mod tests {
 		let failed = sent.expect_err("the pinned signal went out to a sleep it could not read");
 		assert_eq!(failed.raw_os_error(), Some(libc::EMFILE), "{failed}");
 		assert!(running(pid), "the sleep {pid} was signalled");
+	}
+
+	/// A refused read cannot omit a process we can signal, nor report a
+	/// successful pinned wave that never reached it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_signalable_process_with_a_refused_read_is_not_silently_skipped() {
+		let me = info(std::process::id() as i32).unwrap();
+		for errno in [libc::ENOENT, libc::EACCES, libc::EPERM] {
+			let _failure = fail_reads(vec![(Some(me.pid), errno)]);
+			assert_eq!(read(me.pid).unwrap_err().raw_os_error(), Some(errno));
+			let (table, complete) = scan();
+			assert!(!table.iter().any(|p| p.pid == me.pid));
+			assert_eq!(complete.unwrap_err().raw_os_error(), Some(errno));
+			assert_eq!(sys::signal_pinned(&me, 0).unwrap_err().raw_os_error(), Some(errno));
+			let (sent, complete) = signal_each([&me], 0);
+			assert_eq!(sent, 0);
+			assert_eq!(complete.unwrap_err().raw_os_error(), Some(errno));
+		}
+		assert!(sys::signal_pinned(&me, 0).unwrap());
 	}
 }
 

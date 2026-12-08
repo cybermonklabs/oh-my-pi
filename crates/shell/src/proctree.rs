@@ -1671,11 +1671,11 @@ impl TerminationTargets {
 	///
 	/// # Errors
 	///
-	/// Returns the first process-table read failure after signalling all known
-	/// targets.
+	/// Returns the first process-table read or pinned-signal failure after
+	/// signalling all known targets.
 	pub fn signal(&mut self, signal: i32) -> io::Result<()> {
 		#[cfg(unix)]
-		let complete = self.refresh_family();
+		let mut complete = self.refresh_family();
 		#[cfg(not(unix))]
 		let mut complete = Ok(());
 		for &pgid in &self.pgids {
@@ -1683,10 +1683,11 @@ impl TerminationTargets {
 		}
 		#[cfg(unix)]
 		{
-			crate::sys::proc::signal_each(
+			let (_, signalled) = crate::sys::proc::signal_each(
 				self.family.iter().filter(|p| !self.pgids.contains(&p.pgid)),
 				signal,
 			);
+			complete = complete.and(signalled);
 			// Pinned roots remain signalable even when the scan failed.
 			let protected = host_protected_pids();
 			for process in self
@@ -1772,10 +1773,11 @@ mod tests {
 	fn signal_tree_spares_protected_pids() {
 		use std::{process::Command, thread, time::Duration};
 
-		let mut child = Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.expect("spawn sleep");
+		let mut child = crate::testkit::child::dies_with_this_process(
+			Command::new("sleep").arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
+		)
+		.spawn()
+		.expect("spawn sleep");
 		let child_pid = i32::try_from(child.id()).expect("child pid fits in i32");
 		let root = Process::from_pid(child_pid).expect("pin child");
 
@@ -1846,7 +1848,7 @@ mod tests {
 
 		let spawn = || {
 			Command::new("ping")
-				.args(["-n", "30", "127.0.0.1"])
+				.args(["-n", &crate::testkit::child::LIFETIME.as_secs().to_string(), "127.0.0.1"])
 				.stdout(std::process::Stdio::null())
 				.spawn()
 				.expect("spawn sleeper")
@@ -1904,7 +1906,7 @@ mod tests {
 	#[test]
 	fn open_tells_a_process_that_is_gone_from_a_live_one() {
 		let mut child = std::process::Command::new("ping")
-			.args(["-n", "30", "127.0.0.1"])
+			.args(["-n", &crate::testkit::child::LIFETIME.as_secs().to_string(), "127.0.0.1"])
 			.stdout(std::process::Stdio::null())
 			.spawn()
 			.expect("spawn sleeper");
@@ -2022,13 +2024,14 @@ mod tests {
 		use std::process::Command;
 
 		#[cfg(unix)]
-		let mut child = Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.expect("spawn sleep");
+		let mut child = crate::testkit::child::dies_with_this_process(
+			Command::new("sleep").arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
+		)
+		.spawn()
+		.expect("spawn sleep");
 		#[cfg(windows)]
 		let mut child = Command::new("ping")
-			.args(["-n", "30", "127.0.0.1"])
+			.args(["-n", &crate::testkit::child::LIFETIME.as_secs().to_string(), "127.0.0.1"])
 			.stdout(std::process::Stdio::null())
 			.spawn()
 			.expect("spawn sleeper");
@@ -2408,9 +2411,9 @@ mod tests {
 
 	/// Run in a child process by
 	/// [`a_thread_that_left_before_its_children_were_read_loses_no_child`]:
-	/// a second thread forks a `sleep 30`, prints its own thread id and the
-	/// sleep's pid, and waits for the sleep; the first thread waits a
-	/// minute, unless the process is killed first.
+	/// a second thread forks a long-lived sleep, prints its own thread id
+	/// and the sleep's pid, and waits for the sleep; the first thread waits
+	/// past the runner's bound, unless the process is killed first.
 	#[cfg(target_os = "linux")]
 	#[test]
 	#[ignore = "spawned by a_thread_that_left_before_its_children_were_read_loses_no_child"]
@@ -2420,7 +2423,7 @@ mod tests {
 		}
 		std::thread::spawn(|| {
 			let mut sleep = std::process::Command::new("sleep")
-				.arg("30")
+				.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
 				.stdout(std::process::Stdio::null())
 				.spawn()
 				.unwrap();
@@ -2429,6 +2432,6 @@ mod tests {
 			println!("FORKED {tid} {}", sleep.id());
 			let _ = sleep.wait();
 		});
-		std::thread::sleep(Duration::from_secs(60));
+		std::thread::sleep(crate::testkit::child::LIFETIME);
 	}
 }

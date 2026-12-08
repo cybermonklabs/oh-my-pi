@@ -3,6 +3,8 @@
 // and real timers/processes are required because native pidfd/startMark seams are exercised.
 import { describe, expect, it, spyOn } from "bun:test";
 import { Process } from "@oh-my-pi/pi-natives";
+import * as children from "../../src/daemon/children";
+import type { ManagedChild } from "../../src/daemon/module";
 import { probeDaemon } from "../../src/daemon/client";
 import { daemonDbPath } from "../../src/daemon/paths";
 import type { DaemonClient, UnitPolicy, UnitSnapshot } from "../../src/daemon/protocol";
@@ -248,7 +250,7 @@ async function withMarklessDaemon(
 			key: NAME,
 			proc: {
 				application: process.execPath,
-				args: ["-e", "setInterval(() => {}, 60_000);"],
+				args: ["-e", "process.stdin.once('data', () => process.exit(0)); setInterval(() => {}, 60_000);"],
 				env: {},
 				cwd: isolated.dir,
 				pty: false,
@@ -502,4 +504,43 @@ it("recovers its own pipe child's missing mark while an exit wait is pending wit
 			await expect(waiting).rejects.toThrow(/abort|cancel/i);
 		}
 	});
+}, 20_000);
+
+it("retries an unpinned stop after the previous unpinned launch exited and was restarted", async () => {
+	const realSpawn = children.spawnManagedChild;
+	let child: ManagedChild | undefined;
+	const spawnSpy = spyOn(children, "spawnManagedChild").mockImplementation(spec => {
+		child = realSpawn(spec);
+		return child;
+	});
+	try {
+		await withMarklessDaemon(false, async (client, _pid, _mark, _io, failing) => {
+			failing.now = true;
+			try {
+				const firstStop = await client.request({ op: "stop", unit: NAME, timeoutMs: 200 });
+				expect(firstStop.unit.state).toBe("stopping");
+				if (!child) throw new Error("the pipe child was not spawned");
+				expect(child.write("exit\n")).toBe(true);
+				expect((await waitForExit(client)).state).toBe("exited");
+
+				const restarted = await client.request({ op: "restart", unit: NAME });
+				const nextPid = restarted.unit.pids[0];
+				if (nextPid === undefined) throw new Error("the restarted service has no pid");
+				expect(restarted.unit.generation).not.toBe(firstStop.unit.generation);
+				const secondStop = await client.request({ op: "stop", unit: NAME, timeoutMs: 200 });
+				expect(secondStop.unit.state).toBe("stopping");
+				expect(signalReaches(nextPid)).toBe(true);
+
+				failing.now = false;
+				const settled = await waitForExit(client);
+				expect(["exited", "failed"]).toContain(settled.state);
+				expect(settled.pids).toEqual([]);
+				await untilNotRunning(nextPid);
+			} finally {
+				failing.now = false;
+			}
+		});
+	} finally {
+		spawnSpy.mockRestore();
+	}
 }, 20_000);

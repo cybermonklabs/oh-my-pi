@@ -744,7 +744,7 @@ pub mod matchers {
 		/// find quotes it.
 		fn too_long_alone(matcher_io: &mut MatcherIO<'_>, executable: &str, error: &std::io::Error) {
 			let host = matcher_io.host();
-			let name = crate::locale::gnu_quote(crate::locale::ctype_is_utf8(host), executable);
+			let name = crate::locale::gnu_quote(crate::locale::locale_is_utf8(host), executable);
 			let text = crate::host::run_strerror(error);
 			let _ = writeln!(&mut host.stderr, "find: {name}: {text}");
 		}
@@ -4970,7 +4970,7 @@ pub mod matchers {
 									parse_date_str_to_timestamps(time, &now.to_zoned(shell_time_zone(host)))
 								});
 								let Some(comparable_time) = comparable_time else {
-									let utf8 = crate::locale::ctype_is_utf8(host);
+									let utf8 = crate::locale::locale_is_utf8(host);
 									let quoted = crate::locale::gnu_quote(utf8, args[i + 1]);
 									return Err(From::from(format!(
 										"find: I cannot figure out how to interpret {quoted} as a date or time"
@@ -6089,18 +6089,23 @@ mod tests {
 		let (_dir, root) = fixture();
 		fs::create_dir(root.join("one")).unwrap();
 		fs::write(root.join("one/1"), b"").unwrap();
-		for (locale, open, close) in [("C", "'", "'"), ("C.UTF-8", "‘", "’")] {
+		let utf8 = crate::locale::utf8_locale();
+		let cases: &[(&[(&str, &str)], &str, &str)] = &[
+			(&[("LC_ALL", "C")], "'", "'"),
+			(&[("LC_ALL", utf8)], "‘", "’"),
+			(&[("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")], "'", "'"),
+		];
+		for &(env, open, close) in cases {
 			let (runner, _) = crate::host::Refusing::new(1, 0, libc::E2BIG);
 			let argv = ["find", "one", "-type", "f", "-exec", "true", "{}", "+"];
-			let env = [("LC_ALL", locale)];
 			let (code, _, err) =
-				crate::host::run_extra_with(&argv, "", &root, &env, |_, _, _, _| Box::new(runner)).await;
+				crate::host::run_extra_with(&argv, "", &root, env, |_, _, _, _| Box::new(runner)).await;
 			let said = format!("find: {open}true{close}: Argument list too long\n");
-			assert_eq!((code, err), (1, said), "LC_ALL={locale}");
+			assert_eq!((code, err), (1, said), "{env:?}");
 			let (code, _, err) =
-				crate::host::run_extra(&["find", "one", "-newermt", "no-date"], "", &root, &env).await;
+				crate::host::run_extra(&["find", "one", "-newermt", "no-date"], "", &root, env).await;
 			let said = format!("interpret {open}no-date{close} as a date or time");
-			assert!(code != 0 && err.contains(&said), "LC_ALL={locale}: {code} {err}");
+			assert!(code != 0 && err.contains(&said), "{env:?}: {code} {err}");
 		}
 	}
 

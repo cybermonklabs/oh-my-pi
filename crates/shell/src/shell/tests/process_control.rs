@@ -615,14 +615,20 @@ async fn builtins_upstream_of_closed_pipe_are_silent_and_exit_141() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
-	let mut first = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("first sleep");
-	let mut second = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("second sleep");
+	let mut first = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("first sleep");
+	let mut second = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("second sleep");
 	let first_pid = first.id().expect("first pid");
 	let second_pid = second.id().expect("second pid");
 	let (mut session, stdio) = kill_test_context().await;
@@ -640,8 +646,7 @@ async fn kill_builtin_accepts_numeric_signal_for_multiple_processes() {
 		assert_eq!(code, 0, "numeric multi-process kill should succeed");
 	}
 
-	// Each ends either of the KILL or at its own end, 30 s on: the signal
-	// tells which.
+	// The fixture outlives the runner; only the signal can end either wait.
 	let (first_status, second_status) = tokio::join!(first.wait(), second.wait());
 	assert_eq!(first_status.expect("first wait").signal(), Some(libc::SIGKILL));
 	assert_eq!(second_status.expect("second wait").signal(), Some(libc::SIGKILL));
@@ -1065,7 +1070,10 @@ async fn wait_reports_a_stop_that_precedes_the_wait() {
 		.run_test(
 			format!(
 				"set -m; /bin/sh -c {} sh {} &",
-				quote_arg("echo $$ > \"$1\"; exec sleep 30"),
+				quote_arg(&format!(
+					"echo $$ > \"$1\"; exec sleep {}",
+					crate::testkit::child::LIFETIME.as_secs()
+				)),
 				quote_arg(pidfile.to_str().expect("utf8 pidfile")),
 			),
 			&stdio,
@@ -1212,14 +1220,20 @@ async fn wait_for_pidfile(pidfile: &std::path::Path) -> i32 {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_builtin_continues_after_target_failure() {
-	let mut first = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("first sleep");
-	let mut second = Command::new("sleep")
-		.arg("30")
-		.spawn()
-		.expect("second sleep");
+	let mut first = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("first sleep");
+	let mut second = crate::testkit::child::tokio_dies_with_this_process(
+		Command::new("sleep")
+			.arg(crate::testkit::child::LIFETIME.as_secs().to_string())
+			.kill_on_drop(true),
+	)
+	.spawn()
+	.expect("second sleep");
 	let mut stale = Command::new("true").spawn().expect("stale process");
 	let first_pid = first.id().expect("first pid");
 	let second_pid = second.id().expect("second pid");
@@ -1233,8 +1247,7 @@ async fn kill_builtin_continues_after_target_failure() {
 		.expect("kill command");
 	let code = exit_code(&result);
 
-	// Each ends either of the KILL or at its own end, 30 s on: the signal
-	// tells which.
+	// The fixture outlives the runner; only the signal can end either wait.
 	let (first_status, second_status) = tokio::join!(first.wait(), second.wait());
 	assert_ne!(code, 0, "a failed target should make kill return non-zero");
 	assert_eq!(first_status.expect("first wait").signal(), Some(libc::SIGKILL));

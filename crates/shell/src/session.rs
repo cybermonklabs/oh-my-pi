@@ -1909,7 +1909,12 @@ mod tests {
 	#[tokio::test(flavor = "multi_thread")]
 	async fn trace_cancelled_run_detaches_its_observer_before_the_next_call() {
 		let mut session = session();
-		let trace = Arc::new(crate::bash::trace::RunTrace::new("/bin/sleep 30"));
+		let command = format!(
+			"{} {}",
+			crate::testkit::child::on_path("sleep"),
+			crate::testkit::child::LIFETIME.as_secs()
+		);
+		let trace = Arc::new(crate::bash::trace::RunTrace::new(command.clone()));
 		let cancel = CancellationToken::new();
 		let trigger = cancel.clone();
 		let children = session.children();
@@ -1919,7 +1924,7 @@ mod tests {
 			}
 			trigger.cancel();
 		};
-		let options = RunOptions { events: Some(trace.clone()), ..RunOptions::new("/bin/sleep 30") };
+		let options = RunOptions { events: Some(trace.clone()), ..RunOptions::new(command) };
 		let (outcome, ()) =
 			tokio::join!(session.run_with(options, RunStdio::default(), cancel), cancellation,);
 		assert!(outcome.unwrap().cancelled);
@@ -2143,7 +2148,12 @@ mod tests {
 		// The sleep writes elsewhere: holding the captured pipes, as an
 		// external started in the background does, it would keep `capture`
 		// reading until it exits.
-		let started = sh(&mut s, "/bin/sleep 30 >/dev/null 2>&1 & { :; } &").await;
+		let command = format!(
+			"{} {} >/dev/null 2>&1 & {{ :; }} &",
+			crate::testkit::child::on_path("sleep"),
+			crate::testkit::child::LIFETIME.as_secs()
+		);
+		let started = sh(&mut s, &command).await;
 		assert_eq!(started.outcome.status, 0);
 		assert_eq!(s.live_external_jobs().await.unwrap(), 1);
 		assert_eq!(sh(&mut s, "kill %1; wait %1").await.outcome.status, 143);
@@ -2321,10 +2331,12 @@ mod tests {
 	#[test]
 	fn signals_are_refused_while_the_ancestors_cannot_be_read() {
 		use crate::{host::check_signal_target, sys::proc::short_of_descriptors};
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.unwrap();
+		let mut child = crate::testkit::child::dies_with_this_process(
+			std::process::Command::new("sleep")
+				.arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
+		)
+		.spawn()
+		.unwrap();
 		let pid = child.id();
 		// SAFETY: getppid has no preconditions.
 		let parent = unsafe { libc::getppid() };
@@ -2433,10 +2445,12 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn a_failed_read_proves_a_process_out_of_reach_only_when_no_signal_reaches_it() {
-		let mut child = std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.unwrap();
+		let mut child = crate::testkit::child::dies_with_this_process(
+			std::process::Command::new("sleep")
+				.arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
+		)
+		.spawn()
+		.unwrap();
 		let pid = i32::try_from(child.id()).unwrap();
 		let running = crate::sys::proc::read(pid);
 		let reach = |errno| crate::sys::proc::out_of_reach(pid, &io::Error::from_raw_os_error(errno));

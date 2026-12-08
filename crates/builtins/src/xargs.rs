@@ -2050,6 +2050,13 @@ mod tests {
 		assert_eq!(out, "hello world !\n");
 	}
 
+	/// With no explicit command, `-I` echoes each whole input line.
+	#[tokio::test]
+	async fn replace_without_a_command_echoes_the_input_line() {
+		let result = run_simple(&["-I", "{}"], "hi there\nliteral {} text\n").await;
+		assert_eq!(result, (0, "hi there\nliteral {} text\n".to_owned(), String::new()));
+	}
+
 	#[tokio::test]
 	async fn failing_child_yields_123() {
 		let (code, out, _) = run_simple(&["false"], "x\n").await;

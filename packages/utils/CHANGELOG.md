@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Process-tree cancellation escalates owned Unix groups after their leader exits and reports unusable Windows handles when descendants still hold output pipes.
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.8] - 2026-12-07
