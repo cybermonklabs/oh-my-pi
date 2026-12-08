@@ -2071,13 +2071,12 @@ async fn run_shell_command_streams_in_filesystem(
 		if finished {
 			continue;
 		}
-		match time::timeout_at(deadline, &mut *handle).await {
-			Ok(result) => output_incomplete |= result.is_err(),
-			Err(_) => {
-				output_incomplete = true;
-				handle.abort();
-				let _ = handle.await;
-			},
+		if let Ok(result) = time::timeout_at(deadline, &mut *handle).await {
+			output_incomplete |= result.is_err();
+		} else {
+			output_incomplete = true;
+			handle.abort();
+			let _ = handle.await;
 		}
 	}
 	cancel_bridge.abort();
