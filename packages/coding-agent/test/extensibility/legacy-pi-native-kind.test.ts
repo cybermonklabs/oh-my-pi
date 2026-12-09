@@ -377,14 +377,13 @@ function keyRanks(keys: Json | undefined, file: string, family: string): string[
 
 /**
  * Whether a loader record is a successful load of a discovered graph subject, whose observed
- * file must hold the load's contextual key. A preparation or rejected-source load rejects by
- * design, a failed load need publish no record, and a literal `file:` URL require that the
- * table keeps at native parity reaches its file by native `require`, outside the graph.
+ * file must hold the load's contextual key. Preparation, rejected-source and failed loads
+ * need no subject key. An excluded `#imports` target is never the observed subject: an
+ * uncalled reach still loads its subject, while a called or static reach fails the load.
  */
 function isGraphSubjectLoad(cell: NativeCell, record: JsonObject): boolean {
 	const exception = exceptionOf(cell.id);
-	if (exception === "preparation" || exception === "rejected-source" || record.outcome !== "ok") return false;
-	return exception !== undefined || cell.route !== "file" || reachOf(cell) !== "require";
+	return exception !== "preparation" && exception !== "rejected-source" && record.outcome === "ok";
 }
 
 /**
@@ -963,15 +962,24 @@ function neutralView(result: SideResult | undefined, fields: readonly string[]):
 	return { keyed, families: [...new Set(withFamily.match(/\?(?:mtime|omp-context)=<rank>/g) ?? [])].sort() };
 }
 
-/** A loader copy of a cell's real native record with the load's keys added: a record that `verdictOf` accepts. */
-function conformingRecord(cell: NativeCell, root: string, native: JsonObject): JsonObject {
+/** A loader copy of a real native record, or its expected twin, with the load's keys added. */
+function conformingRecord(cell: NativeCell, native: SideResult, expected: SideResult = native): JsonObject {
+	if (!native.record || !expected.record) throw new Error(`failed setup: no native baseline of ${cell.id}`);
+	const source = normalize(expected.record, [[expected.root, native.root]], keyUse());
+	if (!isJsonObject(source)) throw new Error(`failed setup: no native object of ${cell.id}`);
 	const suffix = `?${keyFamilyOf(cell)}=${CONTROL_RANK}`;
-	return {
-		...structuredClone(native),
+	const record: JsonObject = {
+		...native.record,
 		side: "loader",
-		recordKeys: [`${path.join(root, reachedOf(cell))}${suffix}`],
-		entryKeys: [`${path.join(root, entryFileOf(cell, root))}${suffix}`],
+		recordKeys: [`${path.join(native.root, reachedOf(cell))}${suffix}`],
+		entryKeys: [`${path.join(native.root, entryFileOf(cell, native.root))}${suffix}`],
 	};
+	// Keep the original file hashes and configuration even when the expected values come from a twin.
+	for (const name of COMPARED) {
+		delete record[name];
+		if (source[name] !== undefined) record[name] = source[name];
+	}
+	return withFixtureReads(record, native.record);
 }
 
 /** One planted change of a baseline loader record, and the text of a difference that rejects it. */
@@ -1014,9 +1022,9 @@ function keyPlants(cell: NativeCell, root: string, baseline: JsonObject): Plant[
 }
 
 /**
- * Changes of a parity record: no execution, another completion count, the other kind's
+ * Changes of a captured record: no execution, another completion count, the other kind's
  * `typeof arguments`, another namespace name, default presence or value, the other identity,
- * another error or outcome, and each compared observable removed.
+ * another error or outcome, and each populated compared observable removed.
  */
 function observablePlants(baseline: JsonObject): Plant[] {
 	const completions = Number(baseline.completeCount) + 1;
@@ -1257,48 +1265,91 @@ describe("NK-ORACLE production-hook neutrality against the empty-body twin", () 
 });
 
 describe("native-kind comparator negative controls", () => {
-	/** Cells whose real records the plants start from: the native record made conforming, or the loader record. */
-	const CONTROLS: readonly (readonly [string, Side])[] = [
-		["NK-EXT/neutral/mjs/none/E", "native"],
-		["NK-EXT/cjs/cjs/none/R", "native"],
-		["NK-EXT/neutral/mjs/none/entry", "native"],
-		["NK-STRICT/W2-native/cjs/typeless/E", "native"],
-		["RF-PREP/called/mjs/typeless/entry", "loader"],
-		["RF-PARSER/duplicate-default/js/typeless/entry", "loader"],
+	/** Each row names the compared fields its captured baseline must populate before any plant runs. */
+	const CONTROLS: readonly (readonly [string, Side | "native-twin", readonly (typeof COMPARED)[number][]])[] = [
+		[
+			"NK-EXT/neutral/mjs/none/E",
+			"native",
+			["outcome", "events", "bodyCount", "completeCount", "entry", "value", "identity", "extra", "unhandled"],
+		],
+		["NK-EXT/cjs/cjs/none/R", "native", ["entry", "value", "identity"]],
+		["NK-EXT/neutral/mjs/none/entry", "native", ["entry", "value", "identity"]],
+		["NK-STRICT/W2-native/cjs/typeless/E", "native", ["error"]],
+		["NK-ES/pending-settled/js/typeless/entry", "native", ["pendingRequire", "settledRequire"]],
+		["RF-DEFAULT/add-default/mjs/typeless/E", "native", ["lazy"]],
+		["RF-NONMEMBER/bom-target-True/mjs/typeless/E", "native", ["nonmemberInvoked"]],
+		["RF-MANIFEST/module-repaired/js/module/E-jsonc", "native", ["repaired", "manifestRead", "jsonc"]],
+		["RF-WORKSPACE/nul-ancestor/mjs/typeless/E", "native", ["workspaceScan"]],
+		["NK-ORACLE-ADDITIONAL/import-first-observation/js/typeless/entry", "native-twin", ["first", "second"]],
+		["RF-PREP/called/mjs/typeless/entry", "loader", []],
+		["RF-PARSER/duplicate-default/js/typeless/entry", "loader", []],
 	];
-	for (const [id, base] of CONTROLS) {
-		const from = base === "native" ? "a conforming copy of its native record" : "its loader record";
+	it("plants every compared observable", () => {
+		const covered = new Set(CONTROLS.flatMap(([, base, fields]) => (base === "loader" ? [] : fields)));
+		expect(
+			COMPARED.filter(name => !covered.has(name)),
+			"compared fields without a planted control",
+		).toEqual([]);
+	});
+	for (const [id, base, fields] of CONTROLS) {
+		const from = base === "loader" ? "its loader record" : `a conforming copy of its ${base} record`;
 		it(
 			`verdictOf rejects each planted observable of ${from} for ${id}`,
 			async () => {
 				const run = await nativeKindRun();
 				const cell = cellById.get(id);
 				const native = run.native.get(id);
-				const side = run[base].get(id);
+				const side = run[base === "loader" ? "loader" : "native"].get(id);
 				if (!cell || !native?.record || !side?.record) throw new Error(`failed setup: no record of ${id}`);
-				const baseline = base === "native" ? conformingRecord(cell, side.root, native.record) : side.record;
-				const control = (record: JsonObject): Verdict => {
-					const loader = new Map<string, SideResult>([[id, { ...side, record }]]);
-					return verdictOf(cell, { native: run.native, loader, children: run.children });
+				const expected = base === "native-twin" ? run.native.get(`${id}${TWIN_SUFFIX}`) : native;
+				if (!expected?.record) throw new Error(`failed setup: no expected record of ${id}`);
+				const baseline = base === "loader" ? side.record : conformingRecord(cell, native, expected);
+				for (const name of fields) expect(baseline[name], `${id} populates ${name}`).not.toBeUndefined();
+				const loader = new Map<string, SideResult>([[id, { ...side, record: baseline }]]);
+				if (base === "native-twin") {
+					// Both walk orders start from native twins, not from a possibly wrong loader companion.
+					const other = otherOrder(cell);
+					const otherNative = run.native.get(other.id);
+					const otherTwin = run.native.get(`${id}${TWIN_SUFFIX}${OTHER_ORDER_SUFFIX}`);
+					if (!otherNative?.record || !otherTwin?.record) {
+						throw new Error(`failed setup: no other-order native records of ${id}`);
+					}
+					loader.set(`${id}${OTHER_ORDER_SUFFIX}`, {
+						...otherNative,
+						record: conformingRecord(other, otherNative, otherTwin),
+					});
+				}
+				const control = (target: string, record: JsonObject): Verdict => {
+					const mutated = new Map(loader);
+					const original = mutated.get(target);
+					if (!original) throw new Error(`failed setup: no control record of ${target}`);
+					mutated.set(target, { ...original, record });
+					return verdictOf(cell, { native: run.native, loader: mutated, children: run.children });
 				};
-				const clean = control(baseline);
+				const clean = control(id, baseline);
 				expect(clean.setup, `failed setup, not a control: ${clean.setup.join("; ")}`).toEqual([]);
 				expect(clean.differences, `unplanted: ${clean.differences.join("; ")}`).toEqual([]);
-				const plants =
-					base === "native"
-						? [...keyPlants(cell, side.root, baseline), ...observablePlants(baseline)]
-						: preparationPlants(cell, baseline);
-				const escaped: string[] = [];
-				for (const { label, names, plant } of plants) {
-					// A setup refusal is never the planted failure.
-					const result = control(plant(structuredClone(baseline)));
-					if (result.setup.length > 0) escaped.push(`${label}: failed setup (${result.setup.join("; ")})`);
-					else if (!result.differences.some(difference => difference.includes(names))) {
-						escaped.push(`${label}: no difference names ${names}: ${brief(result.differences)}`);
+				for (const [target, captured] of loader) {
+					const record = captured.record;
+					if (!record) throw new Error(`failed setup: no control record of ${target}`);
+					const plants =
+						base === "loader"
+							? preparationPlants(cell, record)
+							: [...keyPlants(cell, captured.root, record), ...observablePlants(record)];
+					const escaped: string[] = [];
+					for (const { label, names, plant } of plants) {
+						// A setup refusal is never the planted failure.
+						const result = control(target, plant(structuredClone(record)));
+						if (result.setup.length > 0) escaped.push(`${label}: failed setup (${result.setup.join("; ")})`);
+						else if (!result.differences.some(difference => difference.includes(names))) {
+							escaped.push(`${label}: no difference names ${names}: ${brief(result.differences)}`);
+						}
 					}
+					expect(plants.length, `${target} has planted observables`).toBeGreaterThan(0);
+					expect(escaped, `${escaped.length} of ${plants.length} plants of ${target} passed verdictOf`).toEqual(
+						[],
+					);
 				}
-				expect(plants.length, `${id} has planted observables`).toBeGreaterThan(0);
-				expect(escaped, `${escaped.length} of ${plants.length} plants of ${id} passed verdictOf`).toEqual([]);
 			},
 			RUN_TIMEOUT_MS,
 		);
