@@ -388,12 +388,17 @@ def parse_rows(text):
 
 
 def parse_control_files(text):
-    """The coding-agent test files the dispatch input `control_files` names (INFRA-8685's control, of
-    branch legion/INFRA-8685-browser-control-tool only): a comma list of paths relative to
-    packages/coding-agent, each a test file under test/, none twice. An empty input names none."""
-    files = [f for f in (n.strip() for n in text.split(",")) if f]
-    if text.strip() and not files:
-        sys.exit(f"::error::the control_files input names no file: '{text}'")
+    """The coding-agent test files the dispatch input `control_files` names (INFRA-8685's control
+    only): a comma list of paths relative to packages/coding-agent, each a test file under test/,
+    none empty, none twice. Only an empty input names none."""
+    if text == "":
+        return []
+    entries = text.split(",")
+    files = [e.strip() for e in entries]
+    for i, f in enumerate(files):
+        if not f:
+            sys.exit(f"::error::the control_files input has an empty entry, number {i + 1} of {len(files)}: "
+                     f"'{entries[i]}' (in '{text}')")
     for f in files:
         if not re.fullmatch(r"test/[A-Za-z0-9_./-]+\.test\.tsx?", f) or ".." in f.split("/"):
             sys.exit(f"::error::the control_files input names no coding-agent test file: '{f}' (each is test/<path>.test.ts "

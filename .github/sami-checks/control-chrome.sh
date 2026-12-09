@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control-only (INFRA-8685, branch legion/INFRA-8685-browser-control-tool): this script never enters
+# Control-only (INFRA-8685): this script never enters
 # `sami`, a release or an upstream pull request.
 # control-chrome.sh install   puts a wrapper in front of the coding-agent job's Chrome, the
 #                             PUPPETEER_EXECUTABLE_PATH the step "Chrome for normal coding-agent
