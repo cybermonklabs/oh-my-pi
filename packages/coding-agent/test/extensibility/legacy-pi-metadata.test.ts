@@ -623,15 +623,19 @@ function addDifference(result: FixtureComparison, where: string, native: Json | 
 }
 
 /**
- * Kind from the subject's own evidence; a copied label is not evidence. Native Bun gives
- * `typeof this === "object"` at the top level of an ES module, so `thisType` decides no
- * kind; it stays in the evidence that native and loader records must share.
+ * Kind from the subject's own evidence; a copied label is not evidence. Top-level `this`
+ * decides no kind: native Bun gives `typeof this === "object"` at the top level of an ES
+ * module, and gives a CommonJS file that contains `import.meta` a top-level `this` other
+ * than `exports`, because such a file has ES module syntax. So CommonJS is the three wrapper
+ * bindings present, and ES is all three absent with `this` not `exports`. `thisType` and
+ * `thisIsExports` stay in the evidence that native and loader records must share, so a loader
+ * whose top-level `this` differs from native is still a reported difference.
  */
 function deriveKind(evidence: Json | undefined): ModuleKind | "unknown" {
 	if (
-		at(evidence, "thisIsExports") === true &&
 		at(evidence, "argumentsType") === "object" &&
-		at(evidence, "moduleType") === "object"
+		at(evidence, "moduleType") === "object" &&
+		at(evidence, "exportsType") === "object"
 	) {
 		return "cjs";
 	}
