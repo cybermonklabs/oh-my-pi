@@ -55,6 +55,11 @@ function isSectionChange(value: unknown): value is PromptSectionChange {
 	);
 }
 
+/** Whether `entry` starts an epoch: a compaction or a reset (`/clear`), past which no older prompt record is read. */
+function startsEpoch(entry: SessionEntry): boolean {
+	return entry.type === "compaction" || entry.type === "reset_boundary";
+}
+
 interface BranchScan {
 	branch: readonly SessionEntry[];
 	scanned: number;
@@ -79,12 +84,15 @@ export class AppendOnlySystemPrompt {
 		const branch = this.session.getBranchView();
 		let scan = this.#scan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, epoch: "", leading: new Map(), legacy: new Map() };
+			// From the last compaction or reset, which drops all the loop below read before it: no older record is
+			// read, so their bodies stay in the store.
+			const start = branch.findLastIndex(startsEpoch);
+			scan = { branch, scanned: Math.max(start, 0), epoch: "", leading: new Map(), legacy: new Map() };
 			this.#scan = scan;
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
 			const entry = branch[scan.scanned];
-			if (entry.type === "compaction" || entry.type === "reset_boundary") {
+			if (startsEpoch(entry)) {
 				scan.epoch = entry.id;
 				scan.leading.clear();
 				scan.legacy.clear();

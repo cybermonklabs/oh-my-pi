@@ -199,13 +199,9 @@ async function sendCoworkRequest(
 	const abort = (): void => {
 		const reason = signal?.reason;
 		const error = reason instanceof Error ? reason : new DOMException("The operation was aborted.", "AbortError");
-		request?.destroy(error);
+		request.destroy(error);
 	};
-	if (signal?.aborted) {
-		release();
-		signal.throwIfAborted();
-	}
-	signal?.addEventListener("abort", abort, { once: true });
+	signal?.throwIfAborted();
 	const request = https.request(
 		{
 			protocol: url.protocol,
@@ -241,6 +237,10 @@ async function sendCoworkRequest(
 			}
 		},
 	);
+	// Added only once `request` exists: `https.request` throws synchronously on a bad header name or value, and a
+	// request that was never created emits neither the 'close' nor the 'error' that runs `release()`. Nothing can abort
+	// between the two statements: they are synchronous.
+	signal?.addEventListener("abort", abort, { once: true });
 	request.once("error", error => {
 		release();
 		result.reject(error);

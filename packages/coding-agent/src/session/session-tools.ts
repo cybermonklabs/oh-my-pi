@@ -142,6 +142,14 @@ import {
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import {
+	type HeldSettingRecord,
+	isHeldSettingRecords,
+	isListedSkill,
+	type StoredSystemPrompt,
+	storedPromptDigestOf,
+	storedPromptOfEntry,
+} from "./stored-system-prompt";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
 import { cfgExternalThinking, cfgIncludeModelInPrompt, cfgInlineToolDescriptors, cfgSkillful } from "./settings";
@@ -530,33 +538,6 @@ interface ModelCallDigests {
 	readonly tools: string;
 }
 
-/** Data of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} entry: a prompt a resumed process may send again. */
-interface StoredSystemPrompt {
-	/** Digest of {@link blocks}, as {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} records it. */
-	digest: string;
-	/** Base prompt blocks, before a per-turn hook override. */
-	blocks: string[];
-	/** The top-level tools the blocks list ({@link PromptListing.toolNames}). */
-	toolNames: string[];
-	/** The `xd://` devices the blocks list ({@link PromptListing.xdevNames}). */
-	xdevNames: string[];
-	/** The skills the blocks list, each with the description they give ({@link PromptListing.skills}). */
-	skills: Array<{ name: string; description: string }>;
-	/** {@link SessionToolsOptions.operatorPromptDigest} of the process that stored them. */
-	operatorDigest: string;
-	/**
-	 * {@link SessionToolsOptions.operatorFrameDigest} of the process that stored them: a resumed process under the
-	 * same one sends them again though the appended text changed. Absent from records written before it was added.
-	 */
-	operatorFrameDigest?: string;
-	/**
-	 * Each setting the build of the blocks read, with the value it read ({@link heldSettingRecord}: a credential by id
-	 * only, an unset setting without a value): the values a resumed process that sends the blocks again names as the
-	 * ones they were built with. Absent from records written before it was added.
-	 */
-	settingsRead?: HeldSettingRecord[];
-}
-
 /**
  * Custom entry recording that the base prompt a {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record names withholds a
  * change from the model, and since when: a settings rebuild held on it, or a resumed process's own build it was
@@ -602,17 +583,6 @@ interface SystemPromptHoldEnd {
  * this one.
  */
 const SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE = "system-prompt-held-settings";
-
-/**
- * A setting a {@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE} entry names, or a settings notice gives
- * ({@link SettingsNoticeDetails.values}), with its value.
- */
-interface HeldSettingRecord {
-	/** The setting's id. */
-	id: string;
-	/** The value; absent when the setting is unset, and for a credential, whose value is never recorded. */
-	value?: unknown;
-}
 
 /** Data of a {@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE} entry. */
 interface SystemPromptHeldSettings {
@@ -1063,37 +1033,6 @@ export function customMessagesOf(byType: CustomMessagesByType, customType: strin
 	return byType.get(customType) ?? NO_CUSTOM_MESSAGES;
 }
 
-/** Whether `value` is a skill listed by name with its description, as a {@link StoredSystemPrompt} stores each. */
-function isListedSkill(value: unknown): value is StoredSystemPrompt["skills"][number] {
-	return isRecord(value) && typeof value.name === "string" && typeof value.description === "string";
-}
-
-/** Whether `value` lists skills by name, each with a description, as a {@link StoredSystemPrompt} stores them. */
-function isListedSkills(value: unknown): value is StoredSystemPrompt["skills"] {
-	return Array.isArray(value) && value.every(isListedSkill);
-}
-
-/**
- * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one: one without the
- * devices and skills it lists cannot tell the `xd://` and skill notices what the model holds. A record whose
- * {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is
- * read without it.
- */
-function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
-	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
-		return undefined;
-	}
-	const { digest, blocks, toolNames, xdevNames, skills, operatorDigest, operatorFrameDigest, settingsRead } =
-		entry.data;
-	if (entry.data.modelKey !== undefined) return undefined;
-	if (typeof digest !== "string" || typeof operatorDigest !== "string" || !isListedSkills(skills)) return undefined;
-	if (!isStringList(blocks) || !isStringList(toolNames) || !isStringList(xdevNames)) return undefined;
-	const stored: StoredSystemPrompt = { digest, blocks, toolNames, xdevNames, skills, operatorDigest };
-	if (typeof operatorFrameDigest === "string") stored.operatorFrameDigest = operatorFrameDigest;
-	if (isHeldSettingRecords(settingsRead)) stored.settingsRead = settingsRead;
-	return stored;
-}
-
 /** The change a branch entry records as withheld, or `undefined` when it is no such record or a malformed one. */
 function promptHoldOfEntry(entry: SessionEntry): SystemPromptHold | undefined {
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_HOLD_CUSTOM_TYPE || !isRecord(entry.data)) {
@@ -1111,16 +1050,6 @@ function promptHoldEndOfEntry(entry: SessionEntry): string | undefined {
 	}
 	const { digest } = entry.data;
 	return typeof digest === "string" ? digest : undefined;
-}
-
-/** Whether `value` names a setting with its value, as a {@link HeldSettingRecord} does. */
-function isHeldSettingRecord(value: unknown): value is HeldSettingRecord {
-	return isRecord(value) && typeof value.id === "string";
-}
-
-/** Whether `value` lists settings with their values, as {@link HeldSettingRecord}s. */
-function isHeldSettingRecords(value: unknown): value is HeldSettingRecord[] {
-	return Array.isArray(value) && value.every(isHeldSettingRecord);
 }
 
 /** The held settings a branch entry names, or `undefined` when it is no such record or a malformed one. */
@@ -1905,11 +1834,12 @@ export class SessionTools {
 	 * ({@link #prepareBaseSystemPrompt}).
 	 */
 	#baseStandIn: BaseStandIn | undefined;
-	/** Newest prompt a branch view stores for each digest, and how much of it was scanned (as {@link #recordedDigestScans}). */
-	#storedPromptScans = new WeakMap<
-		readonly SessionEntry[],
-		{ scanned: number; prompts: Map<string, StoredSystemPrompt> }
-	>();
+	/**
+	 * The newest valid prompt record a branch view stores for each digest, and how much of it was scanned (as
+	 * {@link #recordedDigestScans}). It holds the entry, which the view holds too, not its prompt: a record that went
+	 * cold keeps its blocks in the store, and {@link #storedPrompt} reads them from the entry when asked.
+	 */
+	#storedPromptScans = new WeakMap<readonly SessionEntry[], { scanned: number; entries: Map<string, SessionEntry> }>();
 	/**
 	 * Newest definition a branch view stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}), and how much of
 	 * it was scanned (as {@link #storedPromptScans}).
@@ -4124,7 +4054,7 @@ export class SessionTools {
 		const operatorDigest = this.#operatorPromptDigest;
 		const model = this.#host.model();
 		if (operatorDigest === undefined || model?.thinking?.prefixBinding !== true || isAppendOnlyModel(model)) return;
-		if (this.#storedPrompt(digest) !== undefined || digest !== this.currentPromptDigest()) return;
+		if (this.#storedPromptEntry(digest) !== undefined || digest !== this.currentPromptDigest()) return;
 		const stored: StoredSystemPrompt = {
 			digest,
 			blocks: [...this.baseOfSystemPrompt(this.#host.agent.state.systemPrompt)],
@@ -4138,19 +4068,29 @@ export class SessionTools {
 		this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, stored);
 	}
 
-	/** The newest prompt the current branch stores for `digest`. */
+	/** The newest prompt the current branch stores for `digest`, read from its record ({@link #storedPromptEntry}). */
 	#storedPrompt(digest: string): StoredSystemPrompt | undefined {
+		const entry = this.#storedPromptEntry(digest);
+		return entry === undefined ? undefined : storedPromptOfEntry(entry);
+	}
+
+	/**
+	 * The newest valid prompt record the current branch stores for `digest`. A cold record tells its digest from its
+	 * mark ({@link storedPromptDigestOf}), so the scan reads no record back from the store.
+	 */
+	#storedPromptEntry(digest: string): SessionEntry | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
 		let scan = this.#storedPromptScans.get(branch);
 		if (!scan) {
-			scan = { scanned: 0, prompts: new Map() };
+			scan = { scanned: 0, entries: new Map() };
 			this.#storedPromptScans.set(branch, scan);
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
-			const stored = storedPromptOfEntry(branch[scan.scanned]);
-			if (stored) scan.prompts.set(stored.digest, stored);
+			const entry = branch[scan.scanned];
+			const stored = storedPromptDigestOf(entry);
+			if (stored !== undefined) scan.entries.set(stored, entry);
 		}
-		return scan.prompts.get(digest);
+		return scan.entries.get(digest);
 	}
 
 	/**
