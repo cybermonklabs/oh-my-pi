@@ -28,7 +28,8 @@ import type { AsyncJobManagerApi } from "../async";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { ModelRegistry } from "../config/model-registry";
-import type { OverlayLayers, Settings } from "../config/settings";
+import { type OverlayLayers, Settings } from "../config/settings";
+import type { EvalToolDescriptor } from "../eval/types";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
@@ -45,6 +46,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueuedMessageTarget,
 	ResolvedRoleModel,
 	RestoredQueuedMessage,
 	RoleModelCycleResult,
@@ -55,9 +57,10 @@ import type { IdleMaintenanceOptions } from "../session/idle-maintenance";
 import type { CustomMessage } from "../session/messages";
 import type { ServingModel } from "../session/retry-fallback-chains";
 import type { ModelUsageEntry, SessionEntry, UsageStatistics } from "../session/session-entries";
+import type { SubagentParentInputs } from "../task/persisted-revive";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
-import type { RemoteObject, RpcMethod } from "./rpc";
+import { isRpcProxy, type RemoteObject, type RpcMethod } from "./rpc";
 
 /** Data a session homed on another thread exposes synchronously. */
 export interface SessionMirrorState {
@@ -69,7 +72,10 @@ export interface SessionMirrorState {
 	isPaused: boolean;
 	streamMessage: AgentMessage | null;
 	pendingToolCalls: string[];
+	/** The route serving the session's runs (`AgentSession.model`). */
 	model: Model | undefined;
+	/** The model the session asked for (`AgentSession.requestedModel`). */
+	requestedModel: Model | undefined;
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
@@ -112,6 +118,34 @@ export type SessionEntriesDelta =
 export interface SessionSettingsSource {
 	readonly base: Settings | null;
 	readonly layers: OverlayLayers[];
+}
+
+/** Worker side: the main-side rebuild recipe of `settings` (see {@link SessionSettingsSource}). */
+export function sessionSettingsSource(settings: Settings): SessionSettingsSource {
+	const layers: OverlayLayers[] = [];
+	let current: Settings | undefined = settings;
+	while (current && !isRpcProxy(current)) {
+		layers.push(current.overlayLayers());
+		current = current.overlayParent();
+	}
+	layers.reverse();
+	return { base: current ?? null, layers };
+}
+
+/** Main side: the main instance the worker-local layers of `source` apply over; an isolated one where it names none. */
+export function settingsSourceBase(source: SessionSettingsSource): Settings {
+	return source.base ?? Settings.isolated();
+}
+
+/**
+ * Main side: the settings `source` describes, each worker-local layer restored over its main base.
+ *
+ * @throws Error where a layer fails the check `restoreOverlay` makes.
+ */
+export function settingsFromSource(source: SessionSettingsSource): Settings {
+	let settings = settingsSourceBase(source);
+	for (const layers of source.layers) settings = settings.restoreOverlay(layers);
+	return settings;
 }
 
 /** Queue chips of a session (see `AgentSession.getQueuedMessages`). */
@@ -225,6 +259,8 @@ export interface SessionOpened {
 export interface SessionAbortOptions {
 	goalReason?: "interrupted" | "internal";
 	reason?: string;
+	/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+	cutOff?: boolean;
 	preserveCompaction?: boolean;
 	deliverQueuedMessages?: boolean;
 }
@@ -237,6 +273,7 @@ export interface SessionAbortOptions {
 export type SessionHostProtocol = {
 	prompt: RpcMethod<[text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[text: string, images?: ImageContent[], options?: SteerOptions], void>;
+	removeQueuedMessage: RpcMethod<[target: QueuedMessageTarget, queue: "steering" | "followUp"], boolean>;
 	abort: RpcMethod<[options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], "injected" | "woken">;
@@ -288,6 +325,15 @@ export type SessionHostProtocol = {
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;
 	refreshIdleMaintenance: RpcMethod<[], void>;
+	/**
+	 * A cold revive of subagent `id`, a child of this live session: the inputs it takes from this
+	 * session, with the tools of `descriptors` this session's kernels define now; null when the session
+	 * holds no tool session.
+	 */
+	subagentParentInputs: RpcMethod<
+		[id: string, descriptors: readonly EvalToolDescriptor[]],
+		SubagentParentInputs | null
+	>;
 };
 
 /**
@@ -323,6 +369,10 @@ export type SessionBridgeProtocol = {
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
 	steer: RpcMethod<[session: AgentSessionHandle, text: string, images?: ImageContent[], options?: SteerOptions], void>;
+	removeQueuedMessage: RpcMethod<
+		[session: AgentSessionHandle, target: QueuedMessageTarget, queue: "steering" | "followUp"],
+		boolean
+	>;
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], "injected" | "woken">;
@@ -347,6 +397,7 @@ export const SESSION_STATE_READERS: {
 	streamMessage: session => toWireData(session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],
 	model: session => toWireData(session.model),
+	requestedModel: session => toWireData(session.requestedModel),
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,

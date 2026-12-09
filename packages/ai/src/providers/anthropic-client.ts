@@ -21,12 +21,14 @@
  *   with up to 25% jitter).
  */
 import { scheduler } from "node:timers/promises";
+import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError } from "../error";
 
 export { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeoutError };
 
 import type { FetchImpl } from "../types";
+import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
 import type { MessageCreateParams } from "./anthropic-wire";
 
@@ -38,6 +40,12 @@ const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_BASE_URL = "https://api.anthropic.com";
 const INITIAL_RETRY_DELAY_S = 0.5;
 const MAX_RETRY_DELAY_S = 8;
+/**
+ * Each request writes the whole conversation, whose tool calls' arguments are any JSON: a body
+ * nested past `JSON.stringify`'s recursion skips the attempt that would run out of stack (1.5 s or
+ * more each time) and goes to the deep writer.
+ */
+const REQUEST_BODY_JSON = { probeDepth: true } as const;
 
 /** Per-request options accepted by {@link AnthropicMessages.create}. */
 export interface AnthropicRequestOptions {
@@ -263,7 +271,7 @@ export class AnthropicHttpClient {
 		const maxRetryDelayMs = options?.maxRetryDelayMs ?? opts.maxRetryDelayMs ?? 60_000;
 		const url = `${this.baseURL}${path}`;
 		const headers = this.#buildHeaders(options?.headers);
-		const body = params === undefined ? undefined : JSON.stringify(params);
+		const body = params === undefined ? undefined : stringifyDeepJson(params, REQUEST_BODY_JSON);
 
 		for (let attempt = 0; ; attempt++) {
 			if (callerSignal?.aborted) throw createAbortError();
@@ -310,28 +318,24 @@ export class AnthropicHttpClient {
 		timeoutMs: number,
 		callerSignal: AbortSignal | undefined,
 	): Promise<Response> {
-		const controller = new AbortController();
-		let timedOut = false;
-		const timer = setTimeout(() => {
-			timedOut = true;
-			controller.abort();
-		}, timeoutMs);
-		const onAbort = () => controller.abort();
-		callerSignal?.addEventListener("abort", onAbort, { once: true });
+		// A stop-the-clock guard rather than a plain timer: the fetch is the
+		// caller's transport, which parks on its dispatch hold and stops this
+		// clock (and any guard already on `callerSignal`) until the request
+		// leaves, so a `/pause` a human releases never reads as a timeout.
+		const watchdog = armPreResponseTimeout(callerSignal, timeoutMs);
 		try {
 			return await fetchFn(url, {
 				...this.#options.fetchOptions,
 				method,
 				headers,
 				body,
-				signal: controller.signal,
+				signal: watchdog.signal,
 			});
 		} catch (error) {
-			if (timedOut && !callerSignal?.aborted) throw new AIError.AnthropicConnectionTimeoutError();
+			if (watchdog.signal?.aborted && !callerSignal?.aborted) throw new AIError.AnthropicConnectionTimeoutError();
 			throw error;
 		} finally {
-			clearTimeout(timer);
-			callerSignal?.removeEventListener("abort", onAbort);
+			watchdog.clear();
 		}
 	}
 
