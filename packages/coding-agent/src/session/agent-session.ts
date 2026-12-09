@@ -172,7 +172,7 @@ import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PythonResult } from "../eval/py/executor";
-import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
+import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, getEvalState, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
@@ -11738,11 +11738,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		// A cold entry's body stays in the store: its mark, or its role and tool name, kept in memory, tell its eval
-		// activity (`isEvalActivityEntry`).
-		const historyHasEval = this.sessionManager
-			.getBranchView()
-			.some(entry => entry.type === "message" && isEvalActivityEntry(entry));
+		// Read only while this process holds no eval state (`formatEvalStateContext`), so a process that ran eval walks
+		// no branch for it. A cold entry's body stays in the store: its mark, or its role and tool name, kept in memory,
+		// tell its eval activity (`isEvalActivityEntry`).
+		const historyHasEval =
+			getEvalState(session) === undefined &&
+			this.sessionManager.getBranchView().some(entry => entry.type === "message" && isEvalActivityEntry(entry));
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {

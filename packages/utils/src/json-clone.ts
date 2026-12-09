@@ -61,7 +61,8 @@ export function cloneJsonTree<T>(value: T): T {
  * met twice is copied once and a cycle through them stays a cycle, and it
  * copies each other object (a `Map`, `Set`, `Date`, class instance, typed
  * array) with a `structuredClone` call of its own, so that object keeps its
- * type but not what it shares with the rest of the value or with another such
+ * type (a class instance becomes a plain object, as under `structuredClone`)
+ * but not what it shares with the rest of the value or with another such
  * object (a buffer two typed arrays view, a plain object both inside a `Map`
  * and beside it, a cycle through a `Map`), and a value nested past
  * `structuredClone`'s reach inside one still throws. A function or symbol
@@ -97,8 +98,9 @@ export function structuredCloneDeep<T>(value: T): T {
  * array or plain object met twice is copied once, so what they share stays
  * shared and a cycle through them stays a cycle. Any other object (a `Map`,
  * `Date`, class instance, typed array) is copied by a `structuredClone` call
- * of its own, which keeps its type and drops its symbol-keyed properties, and
- * a function or symbol under a string key throws its `DataCloneError`.
+ * of its own, which drops its symbol-keyed properties: a `Map`, `Date` or
+ * typed array keeps its type and a class instance becomes a plain object. A
+ * function or symbol under a string key throws its `DataCloneError`.
  */
 export function cloneContainersKeepingSymbolKeys<T>(value: T): T {
 	return structuredCloneIteratively(value, true) as T;
@@ -140,7 +142,9 @@ function structuredCloneIteratively(root: unknown, keepSymbolKeys: boolean): unk
 		if (typeof value !== "object" || value === null) {
 			return typeof value === "function" || typeof value === "symbol" ? structuredClone(value) : value;
 		}
-		if (copies.has(value)) return copies.get(value);
+		// A copy is never `undefined`: an array, a plain object, or what `structuredClone` makes of an object.
+		const known = copies.get(value);
+		if (known !== undefined) return known;
 		let copy: unknown;
 		if (Array.isArray(value)) {
 			// The copy starts at the source's length, so a hole the source leaves stays a hole.

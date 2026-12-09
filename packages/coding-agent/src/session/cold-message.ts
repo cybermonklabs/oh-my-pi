@@ -119,3 +119,47 @@ export function isEvalActivityEntry(entry: SessionMessageEntry): boolean {
 	if (mark !== undefined) return mark;
 	return isEvalActivity(entry.message);
 }
+
+/**
+ * The mark a cold `system-prompt` custom entry carries: the digest the
+ * session's lookup of a stored prompt finds it under, or null when it stores
+ * no prompt a resumed process may send again (an append-only model's record,
+ * which names its model, or a malformed one), decided as the entry went cold
+ * by the lookup's own rule (`storedPromptOfEntry` in
+ * `stored-system-prompt.ts`). The lookup scans each new branch view from its
+ * start, at a resume and at each leaf change, and the digest is in the
+ * entry's `data`, which a cold entry reads back from the store; the mark
+ * answers for it from memory, so only the record the lookup returns is read.
+ * Kept here, as {@link COLD_OWNER} is, so the lookup can read it without
+ * importing the store.
+ */
+export const COLD_STORED_PROMPT_DIGEST = Symbol("omp.coldStoredPromptDigest");
+
+/** The hidden slot of a cold `system-prompt` custom entry. */
+export interface ColdStoredPromptSlots {
+	[COLD_STORED_PROMPT_DIGEST]?: string | null;
+}
+
+/** {@link COLD_STORED_PROMPT_DIGEST} of `entry`; undefined unless it is a cold `system-prompt` custom entry. */
+export function coldStoredPromptDigestMark(entry: object): string | null | undefined {
+	const slots: ColdStoredPromptSlots = entry;
+	return slots[COLD_STORED_PROMPT_DIGEST];
+}
+
+/** The hidden slots of every mark a cold entry can carry ({@link COLD_ENTRY_MARKS}). */
+export type ColdEntryMarkSlots = ColdCustomMessageSlots &
+	ColdModeChangeSlots &
+	ColdAssistantEntrySlots &
+	ColdStoredPromptSlots;
+
+/**
+ * Every mark a cold entry can carry, each set as the entry went cold
+ * (`convertToColdEntry` in `cold-entries.ts`): a copy of the entry takes each
+ * one it has, and an entry made whole again drops them all.
+ */
+export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
+	COLD_ROLLOVER_REQUEST,
+	COLD_APPROVED_PLAN_FILE,
+	COLD_EVAL_CALL,
+	COLD_STORED_PROMPT_DIGEST,
+];

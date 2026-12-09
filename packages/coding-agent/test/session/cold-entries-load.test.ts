@@ -205,8 +205,8 @@ function bundledModel(provider: "anthropic", id: string): Model {
 describe("stored system prompts of a resumed session", () => {
 	it("keeps the prompt records before the cut in the store and reads none back for the current epoch's prompts", async () => {
 		// If this regresses, a long session holds the whole system prompt of every compaction epoch and model in
-		// memory (about 230 KB each for a Legion role), or its first append-only request after a resume reads each of
-		// them back from the store; or a resumed request replays a prompt from before the compaction.
+		// memory (about 230 KB each for a large role prompt), or its first append-only request after a resume reads
+		// each of them back from the store; or a resumed request replays a prompt from before the compaction.
 		using dir = TempDir.createSync("@omp-cold-system-prompt-");
 		const primary = bundledModel("anthropic", "claude-sonnet-4-5");
 		const other = bundledModel("anthropic", "claude-opus-4-5");

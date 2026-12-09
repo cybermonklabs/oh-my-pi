@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -7,6 +8,7 @@ import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AppendOnlySystemPrompt } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import type { ObservedPromptCacheEntry } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-status";
@@ -337,6 +339,44 @@ describe("system prompt of a resumed session", () => {
 		expect(withoutCacheControl(resumed.requests[0]?.system)).toBe(withoutCacheControl(lastBefore.system));
 		// The resumed reply was produced under the recorded prompt, so nothing new is recorded for it.
 		expect(resumed.promptDigests).toEqual(live.promptDigests);
+	}, 30_000);
+
+	// A resumed process finds a stored prompt by its digest on the branch it resumed, whose records before the cut are
+	// cold, an append-only model's among them, which the lookup passes over. If this regresses, the first lookup on
+	// each new branch view (a resume's first committed rebuild, each leaf change) reads every cold prompt record back
+	// from the store: a whole prompt each, the append-only ones only to drop them.
+	it("reads back at a resumed process's first committed rebuild only the stored prompt it commits", async () => {
+		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
+		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
+		const inputs = { agentsMd: "Build with make.", appendSystemPrompt: ROLE };
+		const live = await runProcess(tempDir, inputs, [], undefined, async (session, sessionManager) => {
+			await session.prompt("first");
+			// The prompts the session's earlier requests on two append-only models led with, recorded as they were sent.
+			const appendOnly = new AppendOnlySystemPrompt(sessionManager);
+			for (const id of ["claude-sonnet-4-5", "claude-opus-4-5"]) {
+				const model = getBundledModel("anthropic", id);
+				if (!model) throw new Error(`Expected the bundled anthropic/${id}`);
+				appendOnly.record(model, [`${id} prompt ${"x".repeat(4096)}`]);
+			}
+			await session.prompt("second");
+			compactFromNewestPrompt(session, sessionManager);
+			await session.prompt("after the compaction");
+		});
+		let coldRecords: boolean[] = [];
+		let reads: number | undefined;
+		// The same inputs: this process's own build is the transcript's prompt, so its start restores none, and the
+		// rebuild's lookup of the prompt it commits is the first on the resumed branch.
+		await runProcess(tempDir, inputs, [], live.sessionFile, async (session, sessionManager) => {
+			coldRecords = storedPromptRecords(sessionManager.getBranchView()).map(isColdEntry);
+			const before = sessionManager.coldStoreStats().materializations;
+			await session.refreshBaseSystemPrompt();
+			reads = sessionManager.coldStoreStats().materializations - before;
+		});
+
+		// Precondition: the base prompt's record and the two append-only ones lie before the cut, cold.
+		expect(coldRecords).toEqual([true, true, true]);
+		// The record of the prompt the rebuild committed, read for what that prompt lists, and no other.
+		expect(reads).toBe(1);
 	}, 30_000);
 
 	/**

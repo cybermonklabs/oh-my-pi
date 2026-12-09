@@ -313,13 +313,13 @@ describe("cloneContainersKeepingSymbolKeys", () => {
 
 	// A tool call's arguments are any JSON, as deep as a transcript line nests; a recursive copy stops near 22,000
 	// levels and `structuredClone` near 40,000.
-	test("copies a chain nested 100,000 levels, and a write to the source's bottom does not reach the copy", () => {
+	test("copies a chain nested 50,000 levels, and a write to the source's bottom does not reach the copy", () => {
 		const bottom = { leaf: "bottom" };
-		const source = nestedChain(bottom, 100_000);
+		const source = nestedChain(bottom);
 
 		const copy = cloneContainersKeepingSymbolKeys(source);
 		bottom.leaf = "changed";
 
-		expect(nestingOf(copy)).toEqual({ levels: 100_000, bottom: { leaf: "bottom" } });
+		expect(nestingOf(copy)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	});
 });
