@@ -10,18 +10,17 @@
  * - `kind-open`: a type-less `.js` or `.jsx` file with no original-source fact that decides
  *   its kind takes the retained per-walk rule: a walk that does not own it as its entry
  *   classes it as CommonJS unless it is its package's declared `module` entry. Each listed
- *   cell reaches its file by one relative, `#imports`, absolute, file-URL import, symlink or
- *   package path of such a walk, by an import (E) or by a require (R). A literal `file:` URL
- *   require adds no discovery edge, so native `require` loads its file and its cell is native
- *   parity. `kind-open-ledger.json` records each candidate's facts. A file with a deciding
- *   fact (ES syntax, top-level `await`, `import.meta`, a live ambient-name use, a module-scope
- *   shadow, a strict directive, top-level `this`, a pragma or shebang form, a dead-branch
- *   marker or a manifest `type`) stays pure native parity and is not in this table. The
- *   expected loader result is native Bun's own CommonJS run of the same bytes reached the
- *   same way: for a require, a native twin with the file renamed to `.cjs`, which Bun
- *   requires as CommonJS; for an import, a native twin whose nearest package says
- *   `type: commonjs`. The observer's reads of the fixture's own manifest and workspace come
- *   from the cell's own native record, since a twin's manifest is rewritten.
+ *   cell reaches its file by one relative, `#imports`, absolute, file-URL, symlink or package
+ *   path of such a walk, by an import (E) or by a require (R). `kind-open-ledger.json` records
+ *   each candidate's facts. A file with a deciding fact (ES syntax, top-level `await`,
+ *   `import.meta`, a live ambient-name use, a module-scope shadow, a strict directive,
+ *   top-level `this`, a pragma or shebang form, a dead-branch marker or a manifest `type`)
+ *   stays pure native parity and is not in this table. The expected loader result is native
+ *   Bun's own CommonJS run of the same bytes reached the same way: for a require, a native
+ *   twin with the file renamed to `.cjs`, which Bun requires as CommonJS; for an import, a
+ *   native twin whose nearest package says `type: commonjs`. The observer's reads of the
+ *   fixture's own manifest and workspace come from the cell's own native record, since a
+ *   twin's manifest is rewritten.
  * - `walk-merge`: one walk reaches a kind-open file by an import and by a require. The walk
  *   gives every reach one record of the kind {@link WALK_MERGE_KIND} names, in either walk
  *   order, and the loader runs each cell in both orders. The expected loader result in each
@@ -108,6 +107,7 @@ export const EXCEPTIONS: Readonly<Record<ExceptionKind, Readonly<Record<string, 
 		"NK-HINT-PATH/file/js/typeless/E": ["ok", ["undefined"], 1, 1, [], false, null],
 		"NK-HINT-PATH/file/js/typeless/E-same-mode": ["ok", ["undefined"], 1, 1, [], false, null],
 		"NK-HINT-PATH/file/js/typeless/R": ["ok", ["undefined"], 1, 1, [], false, null],
+		"NK-HINT-PATH/file/js/typeless/R-same-mode": ["ok", ["undefined"], 1, 1, [], false, null],
 		"NK-HINT-PATH/imports/js/typeless/E": ["ok", ["undefined"], 1, 1, ["value"], false, null],
 		"NK-HINT-PATH/imports/js/typeless/E-same-mode": ["ok", ["undefined"], 1, 1, ["value"], false, null],
 		"NK-HINT-PATH/imports/js/typeless/R": ["ok", ["undefined"], 1, 1, ["value"], false, null],
