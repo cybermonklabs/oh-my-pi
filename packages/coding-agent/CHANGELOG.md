@@ -22,7 +22,7 @@
 
 ### Fixed
 
-- Deleting the daemon runtime directory while the daemon runs no longer lets a second daemon start: its persistent lock now lives beside that directory. A new daemon also steps aside while an older build holds the former lock inside the directory.
+- Deleting the daemon runtime directory while the daemon runs no longer lets a second daemon start before the unreachable daemon releases its scope on its next endpoint check. Its empty, persistent lock lives beside that directory and is never removed from shared runtime roots. A new daemon also steps aside while an older build holds the former lock inside the directory, though not when both start at the same moment.
 - Background session compression creates the agent directory before claiming its run.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))

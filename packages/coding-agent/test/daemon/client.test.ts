@@ -3,14 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } fr
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { FileLock, IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "../../src/daemon/build";
-import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient, isolateDaemonForSmokeTest, probeDaemon } from "../../src/daemon/client";
 import {
 	daemonDbPath,
+	daemonDir,
 	daemonEndpoint,
 	daemonLaunchClaimPath,
+	daemonLockPath,
 	daemonStartFailurePath,
 	daemonTokenPath,
 } from "../../src/daemon/paths";
@@ -210,6 +212,40 @@ describe("daemon client upgrade deferral", () => {
 });
 
 describe("daemon client", () => {
+	it("removes an isolated test daemon's sidecar with its private temporary root", async () => {
+		const runtimeDir = harness.dir;
+		const lockPath = daemonLockPath();
+		const lock = FileLock.tryAcquire(lockPath);
+		try {
+			expect(lock.acquired).toBe(true);
+			expect(await Bun.file(lockPath).exists()).toBe(process.platform !== "win32");
+		} finally {
+			lock.release();
+		}
+		await harness.dispose();
+		expect(await Bun.file(lockPath).exists()).toBe(false);
+		await expect(fs.stat(runtimeDir)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("removes a smoke-test daemon's sidecar with its private temporary root", async () => {
+		const cleanup = await isolateDaemonForSmokeTest();
+		const runtimeDir = daemonDir();
+		const lockPath = daemonLockPath();
+		try {
+			const lock = FileLock.tryAcquire(lockPath);
+			try {
+				expect(lock.acquired).toBe(true);
+				expect(await Bun.file(lockPath).exists()).toBe(process.platform !== "win32");
+			} finally {
+				lock.release();
+			}
+		} finally {
+			await cleanup();
+		}
+		expect(await Bun.file(lockPath).exists()).toBe(false);
+		await expect(fs.stat(runtimeDir)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it("talks to the successor when the old daemon disconnects just after welcome", async () => {
 		const daemon = await scriptedDaemon([], { handoverOnWelcome: true });
 		const dial = IpcConnection.connect.bind(IpcConnection);

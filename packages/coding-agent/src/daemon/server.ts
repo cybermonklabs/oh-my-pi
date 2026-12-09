@@ -49,6 +49,8 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
 /** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
+/** A deleted runtime endpoint must not leave an unreachable daemon holding the sidecar lock. */
+const ENDPOINT_CHECK_MS = 5_000;
 
 /** Daemon side of one tunnelled connection. */
 class ConnectionTunnel implements ModuleTunnel {
@@ -180,6 +182,7 @@ class Daemon {
 	#server: IpcServer | undefined;
 	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
+	#endpointTimer: NodeJS.Timeout | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
 	#shutdown: Promise<void> | undefined;
@@ -225,6 +228,7 @@ class Daemon {
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
 			: await IpcServer.listen(daemonEndpoint(), LISTEN_OPTIONS, accept);
+		this.#watchEndpoint(tcp !== undefined || process.platform === "win32" ? daemonTokenPath() : daemonEndpoint());
 		logger.debug("omp daemon listening", { pid: process.pid, build: daemonBuildId(), tcp });
 	}
 
@@ -240,15 +244,23 @@ class Daemon {
 			} catch (error) {
 				logger.error("Daemon unit shutdown failed", { error: errorMessage(error) });
 			}
-			await this.#closeTransport();
-			this.#store.close();
-			this.#lock.release();
-			this.#finished.resolve();
+			try {
+				await this.#closeTransport();
+			} finally {
+				try {
+					this.#store.close();
+				} finally {
+					this.#lock.release();
+					this.#finished.resolve();
+				}
+			}
 		})();
 		return this.#shutdown;
 	}
 
 	async #closeTransport(): Promise<void> {
+		clearInterval(this.#endpointTimer);
+		this.#endpointTimer = undefined;
 		await this.#server?.close();
 		this.#server = undefined;
 		await this.#touch?.close();
@@ -492,6 +504,24 @@ class Daemon {
 		this.#closing = false;
 		await this.#listen();
 		this.#scheduleIdleExit();
+	}
+
+	/** Give up the scope when new clients can no longer reach or authenticate to this daemon. */
+	#watchEndpoint(endpoint: string): void {
+		this.#endpointTimer = setInterval(() => {
+			if (this.#closing) return;
+			void fs
+				.stat(endpoint)
+				.catch(error => {
+					if (!isEnoent(error) || this.#closing) return;
+					logger.warn("Daemon endpoint was deleted; releasing the scope", { endpoint });
+					return this.shutdown();
+				})
+				.catch(error => {
+					logger.error("Daemon shutdown after endpoint loss failed", { error: errorMessage(error) });
+				});
+		}, ENDPOINT_CHECK_MS);
+		this.#endpointTimer.unref();
 	}
 
 	#keepsDaemonAlive(): boolean {

@@ -1296,20 +1296,22 @@ const SMOKE_DAEMON_EXIT_MS = 10_000;
  * Point every daemon use of this process at a fresh private runtime dir (and
  * off any `OMP_DAEMON_TCP`), for the distribution smoke test. The returned
  * cleanup closes the shared client, shuts that daemon down, restores the
- * environment, and removes the dir.
+ * environment, and removes the private root with its runtime dir and sidecar.
  */
 export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-daemon-smoke-"));
+	const runtimeDir = path.join(root, "daemon");
+	await fs.mkdir(runtimeDir);
 	const previousDir = process.env[DAEMON_DIR_ENV];
 	const previousTcp = process.env[DAEMON_TCP_ENV];
 	await closeDaemonClient();
-	process.env[DAEMON_DIR_ENV] = root;
+	process.env[DAEMON_DIR_ENV] = runtimeDir;
 	delete process.env[DAEMON_TCP_ENV];
 	return async () => {
 		await closeDaemonClient();
 		// The probe follows the env: once something else repointed it, the daemon
 		// it would reach is not this one, and shutting that down is never ours to do.
-		if (process.env[DAEMON_DIR_ENV] === root) {
+		if (process.env[DAEMON_DIR_ENV] === runtimeDir) {
 			const probe = await probeDaemon();
 			if (probe) {
 				const { pid } = probe.welcome.daemon;

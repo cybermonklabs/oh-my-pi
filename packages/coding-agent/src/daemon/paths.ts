@@ -30,7 +30,17 @@ export function daemonTokenPath(): string {
 	return path.join(daemonDir(), "token");
 }
 
-/** Persistent single-instance sidecar beside the runtime directory; never unlink it. */
+/**
+ * Empty, persistent single-instance sidecar beside the runtime directory.
+ * Deleting the runtime dir must not let a second daemon start before the
+ * unreachable daemon shuts down and releases its lock.
+ *
+ * Never unlink this file in a shared runtime root, even while holding its lock:
+ * another daemon may already have opened the old inode and lock it after we
+ * release it, while a third daemon creates and locks a new file at this path.
+ * FileLock does not recheck the inode after locking. Private temporary roots
+ * may be removed whole once their daemon has exited and no acquirer remains.
+ */
 export function daemonLockPath(): string {
 	return `${path.resolve(daemonDir())}.lock`;
 }

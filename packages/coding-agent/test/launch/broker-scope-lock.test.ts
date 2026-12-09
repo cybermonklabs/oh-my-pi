@@ -65,6 +65,26 @@ describe.skipIf(process.platform === "win32")("daemon scope lock", () => {
 		}
 	}, 30_000);
 
+	it("releases the sidecar after its runtime dir disappears even with a client connected", async () => {
+		const { daemon, conn } = await TestDaemon.start();
+		const lockPath = `${daemon.dir}.lock`;
+		try {
+			expect((await conn.request({ op: "ping" })).pid).toBe(daemon.pid);
+			expect(FileLock.isHeld(lockPath)).toBe(true);
+			await fs.rm(daemon.dir, { recursive: true, force: true });
+			// A competing start recreates the directory before it discovers the held sidecar.
+			await fs.mkdir(daemon.dir);
+			await waitFor(() => !daemon.running, "the unreachable daemon to exit", 15_000);
+			expect(await daemon.exited).toBe(0);
+			expect(FileLock.isHeld(lockPath)).toBe(false);
+			// Shared sidecars stay on disk: deleting them can split the lock between two inodes.
+			expect(await Bun.file(lockPath).exists()).toBe(true);
+			await attempt(daemon.dir, false);
+		} finally {
+			await daemon.dispose();
+		}
+	}, 30_000);
+
 	it("steps back while an older daemon holds the lock inside its runtime directory", async () => {
 		using tempDir = TempDir.createSync("@omp-daemon-older-");
 		const runtimeDir = tempDir.join("runtime");
