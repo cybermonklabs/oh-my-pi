@@ -5,9 +5,12 @@
  * the clock are fixed, and each open starts from the same bytes.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { Tool } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Tool } from "@oh-my-pi/pi-ai";
+import { RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistant,
@@ -16,6 +19,8 @@ import {
 	type OpenedSession,
 	openAgentSession,
 	REOPEN_IDS,
+	shapeOf,
+	toolResult,
 	user,
 } from "./resume-tail-fixture";
 
@@ -28,16 +33,23 @@ interface Fixture {
 	bytes: Uint8Array<ArrayBuffer>;
 }
 
+/** Appends of {@link generateCompactedSession}, each at its place in the session. */
+interface FixtureSteps {
+	/** Before the compaction's cut. */
+	beforeCut?: (manager: SessionManager) => void;
+	/** After the cut and before the compaction: among the entries the compaction keeps. */
+	kept?: (manager: SessionManager) => void;
+	/** After the compaction. */
+	afterCompaction?: (manager: SessionManager) => void;
+}
+
 /**
  * A compacted session of about 1.2 MB at a new file under `dir`, written through `SessionManager` on file storage
  * while {@link deterministic}: `beforeCut` appends at the start, about 1,200 KiB of requests and replies follow (a
- * resume reads a session of 1 MiB or more from its newest compaction's cut on), then a compaction that keeps the last
- * 25 of them, then `afterCut` appends.
+ * resume reads a session of 1 MiB or more from its newest compaction's cut on), `kept` appends, then a compaction that
+ * keeps the last 25 requests and replies and what `kept` appended, then `afterCompaction` appends.
  */
-async function generateCompactedSession(
-	dir: string,
-	steps: { beforeCut?: (manager: SessionManager) => void; afterCut?: (manager: SessionManager) => void },
-): Promise<Fixture> {
+async function generateCompactedSession(dir: string, steps: FixtureSteps): Promise<Fixture> {
 	const undo = deterministic();
 	try {
 		const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
@@ -52,8 +64,9 @@ async function generateCompactedSession(
 			const text = `message ${n} `.repeat(320);
 			ids.push(manager.appendMessage(n % 2 === 0 ? user(text) : assistant(text, "anthropic")));
 		}
+		steps.kept?.(manager);
 		manager.appendCompaction("summary", undefined, ids.at(-25)!, 1000);
-		steps.afterCut?.(manager);
+		steps.afterCompaction?.(manager);
 		await manager.close();
 		return { dir, file, bytes: await Bun.file(file).bytes() };
 	} finally {
@@ -102,6 +115,139 @@ function definition(name: string, description: string): Tool {
 	return { name, description, parameters: { type: "object", properties: { path: { type: "string" } } } };
 }
 
+/** A reply that failed after it streamed `text`. */
+function failedTurn(text: string): AssistantMessage {
+	return { ...assistant(text, "anthropic"), stopReason: "error", errorMessage: "stream failed" };
+}
+
+/** The wall-clock measures a stored reply carries, which no two runs share. */
+const TIMINGS: Record<string, true> = { duration: true, ttft: true };
+
+/**
+ * What a recovery left of the stored session: the shape of every entry, the newest entries whole but for their
+ * {@link TIMINGS}, and the leaf.
+ */
+function storedOutcome(manager: SessionManager): unknown {
+	const entries = manager.getEntries();
+	const newest = JSON.parse(
+		JSON.stringify(entries.slice(-6), (key, value) => (Object.hasOwn(TIMINGS, key) ? undefined : value)),
+	);
+	return { shape: shapeOf(entries), newest, leaf: manager.getLeafId() };
+}
+
+/**
+ * {@link storedOutcome} and the model requests of a run on an `AgentSession`, as JSON, with each entry id minted after
+ * the reopen ({@link REOPEN_IDS} on) named by its order of first appearance: the two runs mint other ids at other
+ * times (the partial one names a cold store's file when it reads the entries before the cut), which changes no entry.
+ */
+function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): string {
+	const names = new Map<string, string>();
+	return JSON.stringify({ stored: storedOutcome(manager), requests }).replace(/\b001[0-9a-f]{5}\b/g, id => {
+		let name = names.get(id);
+		if (name === undefined) {
+			name = `minted-${names.size + 1}`;
+			names.set(id, name);
+		}
+		return name;
+	});
+}
+
+/**
+ * `feature` on a `SessionManager` over the fixture, once after a partial resume and once after a full one, ids and
+ * clock fixed: each run's result, the partial run's first.
+ */
+async function onBothManagers<T>(f: Fixture, feature: (manager: SessionManager) => Promise<T>): Promise<[T, T]> {
+	const results: T[] = [];
+	for (const [storage, full] of [
+		[new FileSessionStorage(), false],
+		[new FullReadStorage(), true],
+	] as const) {
+		await Bun.write(f.file, f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+		try {
+			expect(manager.isHistoryLoaded()).toBe(full);
+			results.push(await feature(manager));
+		} finally {
+			await manager.close();
+			undo();
+		}
+	}
+	return [results[0]!, results[1]!];
+}
+
+/**
+ * A `TurnRecovery` over `manager` whose agent holds `messages`: the members the recoveries that drop a stored turn
+ * read, every message already persisted.
+ */
+function recoveryOver(manager: SessionManager, messages: AgentMessage[]): TurnRecovery {
+	const host = {
+		agent: {
+			state: { messages },
+			replaceMessages: (next: AgentMessage[]) => messages.splice(0, messages.length, ...next),
+			appendMessage: (message: AgentMessage) => messages.push(message),
+		},
+		sessionManager: manager,
+		waitForSessionMessagePersistence: () => Promise.resolve(),
+		persistedAssistantEntryId: () => undefined,
+		withBashBranchTransition: (operation: () => void) => operation(),
+		runAutoCompaction: () => Promise.resolve({ continuationScheduled: false }),
+	} as unknown as TurnRecoveryHost;
+	return new TurnRecovery(host, { deferFallbackChainValidation: true });
+}
+
+/** The stored message of the entry `id`. */
+function storedMessage(manager: SessionManager, id: string): AgentMessage {
+	const entry = manager.getEntry(id);
+	if (entry?.type !== "message") throw new Error(`No message entry ${id}`);
+	return entry.message;
+}
+
+/** Session tails a Retry acts on, each through another branch of `TurnRecovery.retry`. */
+const RETRY_TAILS: Record<string, (manager: SessionManager) => void> = {
+	// A rebuild carries the failed turn on the request before it: Retry marks it replaced by its entry.
+	"a failed turn the rebuild carries": manager => {
+		manager.appendMessage(user("the last request"));
+		manager.appendMessage(failedTurn("a partial answer"));
+	},
+	// A drop mark leaves the turn out of the live context: Retry reads the stored transcript for it.
+	"a failed turn the live context dropped": manager => {
+		manager.appendMessage(user("the last request"));
+		const failed = manager.appendMessage(failedTurn("a partial answer"));
+		manager.appendCustomEntry(RETRY_REPLACED_TURN_ENTRY_TYPE, { entryId: failed, dropped: true });
+	},
+	// Every call of the last reply failed, then an Esc cut the turn off: Retry moves the branch back to the reply
+	// and runs the calls again.
+	"a failed tool batch": manager => {
+		manager.appendMessage(user("run the probe"));
+		manager.appendMessage({
+			...assistant("", "anthropic"),
+			content: [{ type: "toolCall", id: "call-probe", name: "probe", arguments: {} }],
+			stopReason: "toolUse",
+		});
+		manager.appendMessage({ ...toolResult("probe", undefined), toolCallId: "call-probe", isError: true });
+		manager.appendMessage({ ...assistant("", "anthropic"), content: [], stopReason: "aborted" });
+	},
+};
+
+/** The recoveries that drop a stored failed turn, each called with the turn and the request before it. */
+const DROPS: Record<
+	string,
+	(manager: SessionManager, prompt: AgentMessage, turn: AssistantMessage) => Promise<unknown>
+> = {
+	dropPersistedAssistantTurn: (manager, prompt, turn) =>
+		recoveryOver(manager, [prompt, turn]).dropPersistedAssistantTurn(turn),
+	dropPersistedAssistantTurnDurably: (manager, prompt, turn) =>
+		recoveryOver(manager, [prompt, turn]).dropPersistedAssistantTurnDurably(turn),
+	// The live context no longer holds the turn: the drop is recorded by a mark.
+	recordDroppedTurn: (manager, prompt, turn) => recoveryOver(manager, [prompt]).recordDroppedTurn(turn),
+	// No compaction runs: the turn is taken out, then restored.
+	runRecoveryCompactionWithRollback: (manager, prompt, turn) =>
+		recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
+			autoContinue: false,
+		}),
+};
+
 describe("release readers after a partial resume", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -119,7 +265,7 @@ describe("release readers after a partial resume", () => {
 					definition("lint", "lint"),
 				]);
 			},
-			afterCut: manager => {
+			afterCompaction: manager => {
 				manager.appendCustomEntry("tool-definitions", [definition("probe", "second probe")]);
 				manager.appendMessage(user("the last request"));
 				manager.appendMessage(assistant("the last answer", "anthropic"));
@@ -141,5 +287,71 @@ describe("release readers after a partial resume", () => {
 			probe: definition("probe", "second probe"),
 			lint: definition("lint", "lint"),
 		});
+	}, 120_000);
+
+	// The recoveries find a turn's entry, and the marks that name it, on the whole stored branch, and copy the rows
+	// after a dropped turn, a compaction among them. Each read the history first: a whole-branch walk met the fence.
+	it.each(Object.keys(DROPS))(
+		"%s changes the stored session as after a full resume",
+		async drop => {
+			using dir = TempDir.createSync("@omp-resume-release-drop-");
+			let prompt = "";
+			let failed = "";
+			const f = await generateCompactedSession(dir.path(), {
+				// The failed turn lies among the kept entries, so the rows after it hold the compaction.
+				kept: manager => {
+					prompt = manager.appendMessage(user("the failing request"));
+					failed = manager.appendMessage(failedTurn("a partial answer"));
+				},
+				afterCompaction: manager => {
+					manager.appendMessage(user("a request after the compaction"));
+					manager.appendMessage(assistant("an answer after the compaction", "anthropic"));
+				},
+			});
+			const [partial, full] = await onBothManagers(f, async manager => {
+				const turn = storedMessage(manager, failed) as AssistantMessage;
+				await DROPS[drop]!(manager, storedMessage(manager, prompt), turn);
+				return JSON.stringify(storedOutcome(manager));
+			});
+			expect(partial).toBe(full);
+		},
+		120_000,
+	);
+
+	// Retry finds the failed turn's entry, its marks, or the reply whose calls it runs again, on the whole stored
+	// branch; it reads the history first, as a whole-branch walk met the fence.
+	it.each(Object.keys(RETRY_TAILS))(
+		"retries %s as after a full resume",
+		async tail => {
+			using dir = TempDir.createSync("@omp-resume-release-retry-");
+			const f = await generateCompactedSession(dir.path(), { afterCompaction: RETRY_TAILS[tail] });
+			const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
+				const retried = await session.retry();
+				await session.waitForIdle();
+				return { retried, requests: requests.length, outcome: sessionOutcome(manager, requests) };
+			});
+			expect(partial.result.outcome).toBe(full.result.outcome);
+			expect(partial.result).toMatchObject({ retried: true, requests: 1 });
+		},
+		120_000,
+	);
+
+	// A resume of a turn cut off before any output marks the cut-off turn it drops by its entry, found on the whole
+	// stored branch; it reads the history first, as a whole-branch walk met the fence.
+	it("resumes a cut-off turn as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-cut-off-");
+		const f = await generateCompactedSession(dir.path(), {
+			afterCompaction: manager => {
+				manager.appendMessage(user("the last request"));
+				manager.appendMessage({ ...assistant("", "anthropic"), content: [], stopReason: "aborted" });
+			},
+		});
+		const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
+			await session.resume();
+			await session.waitForIdle();
+			return { requests: requests.length, outcome: sessionOutcome(manager, requests) };
+		});
+		expect(partial.result.outcome).toBe(full.result.outcome);
+		expect(partial.result.requests).toBe(1);
 	}, 120_000);
 });

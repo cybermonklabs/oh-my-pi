@@ -1418,6 +1418,9 @@ export class TurnRecovery {
 	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
 	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
+		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
+		// read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		this.discardAssistantTurn(message);
 	}
 
@@ -1428,6 +1431,9 @@ export class TurnRecovery {
 	 */
 	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
+		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
+		// read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const dropped = this.#takeOutAssistantTurn(message);
 		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
 	}
@@ -2140,6 +2146,9 @@ export class TurnRecovery {
 		assistantMessage: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
+		// The compactions and the turn's entry are read on the whole stored branch: the entries before the newest
+		// compaction's cut are read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		await this.#host.waitForSessionMessagePersistence(assistantMessage);
 		const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
@@ -4906,6 +4915,9 @@ export class TurnRecovery {
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
 	async retry(): Promise<boolean> {
+		// Retry finds the failed turn's entry and its marks on the whole stored branch: the entries before the newest
+		// compaction's cut are read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const messages = this.#host.agent.state.messages;
@@ -5017,6 +5029,9 @@ export class TurnRecovery {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
+		// The turn's entry and its marks are found on the whole stored branch: the entries before the newest
+		// compaction's cut are read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		this.#appendRetryReplacedEntry(message, options);
 	}
 
