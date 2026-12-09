@@ -1,12 +1,21 @@
-import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, setDefaultTimeout, spyOn } from "bun:test";
 
 // Browser globals read inside page.evaluate callbacks; absent from bun-types.
 declare const devicePixelRatio: number;
 declare const window: { open(url: string, target: string, features: string): unknown };
 
+import type { ChildProcess } from "node:child_process";
+import * as fs from "node:fs/promises";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as attach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { findFreeCdpPort, gracefulKillTreeOnce, killTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import {
+	closeLaunchedBrowser,
+	type LaunchHeadlessResult,
+	launchHeadlessBrowser,
+	removeUserDataDir,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import {
 	acquireBrowser,
 	type BrowserHandle,
@@ -25,7 +34,7 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import { errorMessage } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, withTimeout } from "@oh-my-pi/pi-utils";
 import type { Browser, CDPSession } from "puppeteer-core";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
@@ -1392,4 +1401,480 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 			await releaseTab(name, { kill: true });
 		}
 	});
+});
+
+// INFRA-8685 one-off control only. Never merge this block into the member, sami, a release, or an upstream PR.
+// Keep it after the original scenarios. Each arm directly launches its own Chromium, outside the registry cache.
+// Bound each real call/effect/rescue wait; these are control deadlines, never delays or retries.
+const INTERCEPTION_SETTLE_MS = 10_000;
+// Leave room for the real launch and failure rescue without changing any original case's 45-second default.
+const INTERCEPTION_CASE_MS = 120_000;
+// A normal route needs only a few calls. Overflow fails; the log names any omitted calls rather than hiding them.
+const INTERCEPTION_CALL_LIMIT = 16;
+// Fail instead of writing an unbounded per-arm stderr line.
+const INTERCEPTION_LINE_BYTES = 65_536;
+
+type InterceptionSpy = "killTreeOnce" | "gracefulKillTreeOnce" | "process.kill" | "closeLaunchedBrowser";
+type InterceptionWrapper = "browser.close" | "browser.disconnect" | "childProcess.kill";
+type InterceptionArm = "positive" | "no-record";
+
+interface InterceptionRoute {
+	label: string;
+	operation: InterceptionSpy | InterceptionWrapper;
+	kind: CallKind;
+	effect: "terminated" | "disconnected" | "survived";
+	args: (owned: InterceptionBrowser) => CallArgs;
+	run: (owned: InterceptionBrowser) => void | boolean | Promise<void>;
+	returned: JsonScalar;
+}
+
+interface InterceptionBrowser {
+	launched: LaunchHeadlessResult;
+	child: ChildProcess;
+	pid: number;
+	watched: WatchedBrowser;
+}
+
+const interceptionRoutes: readonly InterceptionRoute[] = [
+	{
+		label: "killTreeOnce / termination",
+		operation: "killTreeOnce",
+		kind: "termination",
+		effect: "terminated",
+		args: ({ pid }) => ({ pid }),
+		run: ({ pid }) => killTreeOnce(pid),
+		returned: "undefined",
+	},
+	{
+		label: "gracefulKillTreeOnce / termination",
+		operation: "gracefulKillTreeOnce",
+		kind: "termination",
+		effect: "terminated",
+		args: ({ pid }) => ({ pid, gracePeriodMs: null }),
+		run: ({ pid }) => gracefulKillTreeOnce(pid),
+		returned: "undefined",
+	},
+	{
+		label: "process.kill(SIGKILL) / termination",
+		operation: "process.kill",
+		kind: "termination",
+		effect: "terminated",
+		args: ({ pid }) => ({ pid, signal: "SIGKILL" }),
+		run: ({ pid }) => process.kill(pid, "SIGKILL"),
+		returned: true,
+	},
+	{
+		label: "process.kill(0) / existence",
+		operation: "process.kill",
+		kind: "existence",
+		effect: "survived",
+		args: ({ pid }) => ({ pid, signal: 0 }),
+		run: ({ pid }) => process.kill(pid, 0),
+		returned: true,
+	},
+	{
+		label: "closeLaunchedBrowser / disposal",
+		operation: "closeLaunchedBrowser",
+		kind: "disposal",
+		effect: "terminated",
+		args: ({ pid, launched }) => ({ pid, userDataDir: launched.userDataDir ?? null }),
+		run: ({ launched }) => closeLaunchedBrowser({ browser: launched.browser, userDataDir: launched.userDataDir }),
+		returned: "undefined",
+	},
+	{
+		label: "browser.close / disposal",
+		operation: "browser.close",
+		kind: "disposal",
+		effect: "terminated",
+		args: () => ({}),
+		run: ({ launched }) => launched.browser.close(),
+		returned: "undefined",
+	},
+	{
+		label: "browser.disconnect / disposal",
+		operation: "browser.disconnect",
+		kind: "disposal",
+		effect: "disconnected",
+		args: () => ({}),
+		run: ({ launched }) => launched.browser.disconnect(),
+		returned: "undefined",
+	},
+	{
+		label: "childProcess.kill(SIGKILL) / termination",
+		operation: "childProcess.kill",
+		kind: "termination",
+		effect: "terminated",
+		args: ({ pid }) => ({ pid, signal: "SIGKILL" }),
+		run: ({ child }) => child.kill("SIGKILL"),
+		returned: true,
+	},
+];
+
+// beforeAll owns the first four restorers, in installLossSpies' order, followed by the shared browsers' wrappers.
+// The first control takes those exact spies; subsequent arms install fresh copies using the unchanged recorder.
+// Every arm removes its owned restorers from lossRestores so neither its rescue nor afterAll restores them twice.
+let interceptionTookFixtureSpies = false;
+
+function takeInterceptionSpies(): Map<InterceptionSpy, () => void> {
+	const start = interceptionTookFixtureSpies ? lossRestores.length : 0;
+	if (interceptionTookFixtureSpies) installLossSpies();
+	interceptionTookFixtureSpies = true;
+	const names: InterceptionSpy[] = [
+		"killTreeOnce",
+		"gracefulKillTreeOnce",
+		"process.kill",
+		"closeLaunchedBrowser",
+	];
+	const restores = lossRestores.splice(start, names.length);
+	if (restores.length !== names.length) throw new Error("Expected the fixture's four loss spies");
+	return new Map(names.map((name, index) => [name, restores[index]!]));
+}
+
+/** Remove before calling: even a failed restore is attempted only once, and the remaining owned restores still run. */
+function restoreInterceptionRoute(restores: Map<string, () => void>, operation: string): void {
+	const restore = restores.get(operation);
+	if (!restore) throw new Error(`No owned loss restorer for ${operation}`);
+	restores.delete(operation);
+	restore();
+}
+
+function interceptionExited(child: ChildProcess): boolean {
+	return child.exitCode !== null || child.signalCode !== null;
+}
+
+/** Waiters only; the fixture's existing listeners remain the sole source of recorded exit/disconnect observations. */
+async function waitForInterceptionEffect(
+	browser: Browser,
+	child: ChildProcess,
+	effect: "exit" | "disconnected",
+): Promise<void> {
+	const reached = () => (effect === "exit" ? interceptionExited(child) : !browser.connected);
+	if (reached()) return;
+	const ready = Promise.withResolvers<void>();
+	const listener = () => ready.resolve();
+	if (effect === "exit") child.once("exit", listener);
+	else browser.once("disconnected", listener);
+	try {
+		if (!reached()) {
+			await withTimeout(ready.promise, INTERCEPTION_SETTLE_MS, `Chromium did not reach ${effect}`);
+		}
+	} finally {
+		if (effect === "exit") child.off("exit", listener);
+		else browser.off("disconnected", listener);
+	}
+}
+
+async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm): Promise<void> {
+	const caseName = `${arm}: ${route.label}`;
+	let launched: LaunchHeadlessResult | undefined;
+	let launching: Promise<LaunchHeadlessResult> | undefined;
+	let owned: InterceptionBrowser | undefined;
+	const restores = new Map<string, () => void>();
+	let runFailed = false;
+	let runError: unknown;
+	let cleanupFailed = false;
+	let cleanupError: unknown;
+	let rescuePromise: Promise<void> | undefined;
+	let rescueStarted = false;
+	let profileRemoved = false;
+	let callerOutcome: ObservedCall["outcome"] = null;
+	let callerFailed = false;
+	let callerError: unknown;
+	let callStart: number | null = null;
+	let startedAt: string | null = null;
+	let endedAt: string | null = null;
+	let effectError: string | null = null;
+	let version: string | null = null;
+	let disconnectedProcessExists: boolean | null = null;
+	let measured: object | null = null;
+
+	const cleanupAttempt = async (run: () => void | Promise<void>) => {
+		try {
+			await run();
+		} catch (error) {
+			if (!cleanupFailed) {
+				cleanupFailed = true;
+				cleanupError = error;
+			}
+		}
+	};
+	const rescue = (): Promise<void> => {
+		rescueStarted = true;
+		rescuePromise ??= (async () => {
+			// End all owned interception before rescue. No cleanup API can enter this arm's measured call slice.
+			for (const operation of [...restores.keys()].reverse()) {
+				await cleanupAttempt(() => restoreInterceptionRoute(restores, operation));
+			}
+			if (!launched && launching) {
+				try {
+					launched = await launching;
+				} catch {
+					// launchHeadlessBrowser owns cleanup when its launch fails.
+					return;
+				}
+			}
+			if (!launched) return;
+			const { browser, userDataDir } = launched;
+			const child = browser.process();
+			if (!child) {
+				await cleanupAttempt(async () => {
+					await withTimeout(
+						closeLaunchedBrowser({ browser, userDataDir }),
+						INTERCEPTION_SETTLE_MS,
+						"Chromium close rescue timed out",
+					);
+				});
+			}
+			if (child && !interceptionExited(child)) {
+				await cleanupAttempt(async () => {
+					// A disconnected Browser still owns a live process; do not rely on browser.connected to rescue it.
+					if (child.pid === undefined) throw new Error("Owned Chromium has no pid during rescue");
+					await withTimeout(killTreeOnce(child.pid), INTERCEPTION_SETTLE_MS, "Chromium tree rescue timed out");
+					await waitForInterceptionEffect(browser, child, "exit");
+				});
+				// If tree rescue failed, still try the actual owned child's kill; retain the earlier cleanup failure.
+				if (!interceptionExited(child)) {
+					await cleanupAttempt(async () => {
+						child.kill("SIGKILL");
+						await waitForInterceptionEffect(browser, child, "exit");
+					});
+				}
+			}
+			// These are WebSocket launches: launch.ts documents their separate owned POSIX process group.
+			// Reap surviving descendants even when the measured child.kill already ended the group leader.
+			const groupPid = child?.pid;
+			if (groupPid !== undefined && process.platform !== "win32") {
+				await cleanupAttempt(() => {
+					try {
+						process.kill(-groupPid, "SIGKILL");
+					} catch (error) {
+						if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+					}
+				});
+			}
+			if (browser.connected) {
+				await cleanupAttempt(async () => {
+					await withTimeout(browser.disconnect(), INTERCEPTION_SETTLE_MS, "Chromium disconnect rescue timed out");
+				});
+			}
+			if (userDataDir !== undefined) {
+				await cleanupAttempt(async () => {
+					if (child && !interceptionExited(child)) throw new Error("Cannot remove a live Chromium's profile");
+					await removeUserDataDir(userDataDir);
+					try {
+						await fs.stat(userDataDir);
+					} catch (error) {
+						if (!isEnoent(error)) throw error;
+						profileRemoved = true;
+						return;
+					}
+					throw new Error("Owned Chromium profile remains after rescue");
+				});
+			}
+		})();
+		return rescuePromise;
+	};
+	// Same idempotent rescue covers the normal finally and Bun's test-timeout path.
+	onTestFinished(rescue);
+
+	try {
+		if (!CHROMIUM_AVAILABLE) throw new Error("Interception control requires real Chromium; missing is not a pass");
+		// Reuse browser-launch.test.ts' real WebSocket launch route: disconnect must leave Chromium for rescue,
+		// rather than close its lifetime pipe. Port allocation is setup, never part of the measured window.
+		const port = await findFreeCdpPort();
+		if (rescueStarted) throw new Error("Interception arm ended during port allocation");
+		launching = launchHeadlessBrowser({ headless: true, args: [`--remote-debugging-port=${port}`] });
+		launched = await launching;
+		if (rescueStarted) throw new Error("Interception arm ended during Chromium launch");
+		const { browser, wsEndpoint, userDataDir } = launched;
+		const child = browser.process();
+		if (!child || child.pid === undefined) throw new Error("Expected this launch's real Chromium child and pid");
+		if (browser === sharedHeadless?.browser || watchedByBrowser.has(browser)) {
+			throw new Error("Interception arm did not get a new, unshared browser");
+		}
+		if (userDataDir === undefined) throw new Error("Expected this launch's owned temporary profile");
+		for (const [operation, restore] of takeInterceptionSpies()) restores.set(operation, restore);
+		// Real launch metadata, in the same handle shape as registry.ts; this handle is never cached or shared.
+		const handle: PuppeteerBrowserHandle = {
+			key: `interception:${crypto.randomUUID()}`,
+			kind: { kind: "headless", headless: true },
+			browser,
+			wsEndpoint,
+			pid: child.pid,
+			userDataDir,
+			refCount: 1,
+			stealth: { browserSession: null, override: null },
+		};
+		const wrapperStart = lossRestores.length;
+		try {
+			watchForLoss(handle);
+		} finally {
+			const names: InterceptionWrapper[] = ["browser.close", "browser.disconnect", "childProcess.kill"];
+			for (const [index, restore] of lossRestores.splice(wrapperStart).entries()) {
+				const operation = names[index];
+				if (operation === undefined) throw new Error("Unexpected extra owned browser wrapper");
+				restores.set(operation, restore);
+			}
+		}
+		const watched = watchedByBrowser.get(browser);
+		if (!watched || watchedByPid.get(child.pid) !== watched) throw new Error("Expected this arm's actual loss watch");
+		owned = { launched, child, pid: child.pid, watched };
+		expect(watched.pid).toBe(child.pid);
+		expect(watched.exit).toBeNull();
+		expect(browser.connected).toBe(true);
+		if (arm === "no-record") restoreInterceptionRoute(restores, route.operation);
+
+		// Setup and the applicable negative-arm restore finish before the window. Rescue starts only after it ends.
+		callStart = watched.calls.length;
+		startedAt = new Date().toISOString();
+		let completion: Promise<void>;
+		try {
+			const result = route.run(owned);
+			completion = Promise.resolve(result).then(
+				value => {
+					callerOutcome = { returned: jsonScalar(value) };
+				},
+				(error: unknown) => {
+					callerFailed = true;
+					callerError = error;
+					callerOutcome = { threw: errorMessage(error) };
+				},
+			);
+		} catch (error) {
+			callerFailed = true;
+			callerError = error;
+			callerOutcome = { threw: errorMessage(error) };
+			completion = Promise.resolve();
+		}
+		await withTimeout(completion, INTERCEPTION_SETTLE_MS, `${caseName}: real caller did not settle`);
+		if (callerFailed) throw callerError;
+		try {
+			if (route.effect === "terminated") {
+				await waitForInterceptionEffect(browser, child, "exit");
+				await waitForInterceptionEffect(browser, child, "disconnected");
+			} else if (route.effect === "disconnected") {
+				await waitForInterceptionEffect(browser, child, "disconnected");
+				// This is an effect probe, not the measured disconnect. Keep its separate existence record too.
+				disconnectedProcessExists = process.kill(owned.pid, 0);
+			} else {
+				// A real CDP round trip proves more than a copied pid or a still-null exitCode.
+				version = await withTimeout(browser.version(), INTERCEPTION_SETTLE_MS, "Chromium survival probe timed out");
+			}
+		} catch (error) {
+			effectError = errorMessage(error);
+			throw error;
+		}
+		endedAt = new Date().toISOString();
+		const calls = watched.calls.slice(callStart);
+		const matching = calls.filter(call => call.operation === route.operation);
+		expect(calls.length).toBeLessThanOrEqual(INTERCEPTION_CALL_LIMIT);
+		expect(callerOutcome).toEqual({ returned: route.returned });
+		if (arm === "positive") {
+			expect(matching).toHaveLength(1);
+			const call = matching[0]!;
+			expect(call.kind).toBe(route.kind);
+			expect(call.args).toEqual(route.args(owned));
+			expect(call.outcome).toEqual(callerOutcome);
+			expect(Date.parse(call.at)).toBeGreaterThanOrEqual(Date.parse(startedAt));
+			expect(Date.parse(call.at)).toBeLessThanOrEqual(Date.parse(endedAt));
+			expect(call.stack.length).toBeGreaterThan(0);
+			expect(call.stack.length).toBeLessThanOrEqual(CALL_STACK_FRAMES);
+		} else {
+			// Match the operation, not copied args: any record of it on this owned browser fails the negative arm.
+			expect(matching).toHaveLength(0);
+		}
+		if (route.effect === "terminated") {
+			expect(watched.exit).not.toBeNull();
+			expect(interceptionExited(child)).toBe(true);
+			expect(browser.connected).toBe(false);
+		} else {
+			expect(watched.exit).toBeNull();
+			expect(interceptionExited(child)).toBe(false);
+			expect(browser.connected).toBe(route.effect === "survived");
+			if (route.effect === "disconnected") {
+				expect(watched.disconnectedAt).not.toBeNull();
+				expect(disconnectedProcessExists).toBe(true);
+			} else {
+				expect(watched.disconnectedAt).toBeNull();
+			}
+		}
+	} catch (error) {
+		runFailed = true;
+		runError = error;
+	} finally {
+		endedAt ??= new Date().toISOString();
+		if (owned) {
+			const { watched, child } = owned;
+			const { browser } = owned.launched;
+			const calls = callStart === null ? [] : watched.calls.slice(callStart);
+			// Freeze call/outcome references before rescue; a timed-out call settling later cannot rewrite this window.
+			measured = {
+				startedAt,
+				endedAt,
+				browser: watched.ordinal,
+				pid: watched.pid,
+				callStart,
+				callEnd: watched.calls.length,
+				callCount: calls.length,
+				callsTruncated: Math.max(0, calls.length - INTERCEPTION_CALL_LIMIT),
+				calls: calls.slice(0, INTERCEPTION_CALL_LIMIT).map(call => ({ ...call })),
+				callerOutcome,
+				effectError,
+				version,
+				disconnectedProcessExists,
+				connected: browser.connected,
+				exitCode: child.exitCode,
+				signalCode: child.signalCode,
+				exit: watched.exit,
+				closeAt: watched.closeAt,
+				disconnectedAt: watched.disconnectedAt,
+				refCountAtDisconnect: watched.refCountAtDisconnect,
+				stderrTail: watched.stderrTail?.toString("utf8") ?? null,
+				events: [...watched.events],
+			};
+		}
+		await rescue();
+		// The fixture's existing JSON-on-stderr style, not a second recorder. Its ordinary loss lines stay unchanged.
+		await cleanupAttempt(() => {
+			const rescuedChild = launched?.browser.process();
+			const record = {
+				control: "interception",
+				case: caseName,
+				arm,
+				operation: route.operation,
+				kind: route.kind,
+				expectedEffect: route.effect,
+				expectedArgs: owned ? route.args(owned) : null,
+				expectedOutcome: { returned: route.returned },
+				expectedMatchingCalls: arm === "positive" ? 1 : 0,
+				restoredBeforeCall: arm === "no-record" ? route.operation : null,
+				measured,
+				failure: runFailed ? errorMessage(runError) : null,
+				rescue: {
+					failure: cleanupFailed ? errorMessage(cleanupError) : null,
+					exited: rescuedChild ? interceptionExited(rescuedChild) : null,
+					connected: launched?.browser.connected ?? null,
+					userDataDir: launched?.userDataDir ?? null,
+					profileRemoved,
+					ownedRestoresRemaining: restores.size,
+				},
+			};
+			const line = `${LOSS_LINE_PREFIX}${JSON.stringify(record)}\n`;
+			if (Buffer.byteLength(line, "utf8") > INTERCEPTION_LINE_BYTES) {
+				throw new Error(`${caseName}: interception record exceeds ${INTERCEPTION_LINE_BYTES} bytes`);
+			}
+			process.stderr.write(line);
+		});
+	}
+	// Preserve the original thrown value, even undefined; the first cleanup failure wins only when the arm succeeded.
+	if (runFailed) throw runError;
+	if (cleanupFailed) throw cleanupError;
+}
+
+describe("INFRA-8685 control-only loss-recorder interception", () => {
+	for (const route of interceptionRoutes) {
+		for (const arm of ["positive", "no-record"] as const) {
+			it(`${arm}: ${route.label}`, () => runInterceptionArm(route, arm), INTERCEPTION_CASE_MS);
+		}
+	}
 });
