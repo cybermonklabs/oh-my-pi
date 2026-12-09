@@ -33,7 +33,7 @@ import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/open
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { calculateOpenAIUsageAccounting, filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -1918,6 +1918,7 @@ export async function compact(
 	} = preparation;
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+	const convert = options?.convertToLlm ?? defaultConvertToLlm;
 
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
@@ -1927,7 +1928,7 @@ export async function compact(
 		remoteSystemPrompt: options?.remoteSystemPrompt,
 		initiatorOverride: options?.initiatorOverride,
 		metadata: options?.metadata,
-		convertToLlm: options?.convertToLlm,
+		convertToLlm: messages => filterAppendOnlyMessages(convert(messages), model),
 		buildProviderContext: options?.buildProviderContext,
 		isUserAuthored: options?.isUserAuthored,
 		telemetry: options?.telemetry,

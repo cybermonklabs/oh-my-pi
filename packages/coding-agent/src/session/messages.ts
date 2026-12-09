@@ -62,7 +62,7 @@ import {
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
-import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, Model, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
@@ -460,6 +460,16 @@ function normalizeSessionMessageForProviderReplay(message: AgentMessage): unknow
 		default:
 			return normalizeProviderReplayValue(message);
 	}
+}
+
+export const SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE = "system-prompt-change";
+export const ADDITIONAL_TOOLS_MESSAGE_TYPE = "additional-tools";
+
+/** Persisted `additional-tools` custom message details. `tools` holds declarations in append order. */
+export interface AdditionalToolsDetails {
+	modelKey?: string;
+	epoch?: string;
+	tools: Tool[];
 }
 
 /** Custom message type for hidden interrupted-thinking continuity context. */
@@ -1265,6 +1275,30 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			if (m.customType === SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE) {
+				return [
+					{
+						role: "developer",
+						content: customMessageContentToLlmContent(m.content),
+						promptChange: true,
+						attribution: m.attribution,
+						timestamp: m.timestamp,
+					},
+				];
+			}
+			if (m.customType === ADDITIONAL_TOOLS_MESSAGE_TYPE) {
+				const details = m.details as AdditionalToolsDetails | undefined;
+				if (!Array.isArray(details?.tools)) return [];
+				return [
+					{
+						role: "developer",
+						content: customMessageContentToLlmContent(m.content),
+						additionalTools: details.tools,
+						attribution: m.attribution,
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];

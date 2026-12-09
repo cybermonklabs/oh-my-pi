@@ -82,6 +82,8 @@ const OPTION_TIERS = {
 	cwd: "server",
 	providerOptions: "server",
 	providerSessionState: "server",
+	// The session's prefix record: a store object with a `record` callback, kept in this process.
+	openAIResponsesPrefix: "server",
 	thinkingCapabilityDbPath: "server",
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",

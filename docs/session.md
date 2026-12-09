@@ -460,6 +460,33 @@ Current core-owned values include:
 | `provider-fallbacks`     | `{ version: 1, fallbacks: Array<{ api: "anthropic-messages", baseUrl: string, modelId: string, off: "strict-tools" \| "unsigned-thinking-replay" \| "thinking-replay" \| "cache-control" \| "cache-control-options" } \| { api: "anthropic-messages", baseUrl: string, modelId: string, off: "thinking-blocks", blocks: string[] } \| { api: "openai-completions" \| "openai-responses", provider: string, baseUrl: string, modelId: string, off: "strict-tools" }> }`: the fallbacks the session's provider state keeps, each what the requests for an endpoint and model (on chat completions and Responses, of a provider too) leave out since the endpoint rejected it with a 400: strict tools (a grammar 400); on Anthropic, unsigned thinking replayed as thinking (it goes out as text), any replayed thinking, `cache_control` breakpoints, their `ttl` and `scope`, and the thinking blocks it strips after a prefix-binding or modified-thinking 400, by the replay keys the provider uses (`thinking:<signature>`, `redacted:<data>`); no credential | `AgentSession` writes one when the provider state's fallbacks differ from the session's newest record, which it checks when a provider turns one on (in the request it retries, or a side request; the `cache_control` ones once the request without them has carried the reply), after a model switch, `/fresh` or `/clear` (which close states that may keep one, as the provider's `close()` clears them), when the process goes on in a copy of the session (a branch into a new file, `/fork` from an earlier message, which may lack the record), and before each primary request. The newest record on any branch, whichever session wrote it, is the session's. A process that reads the session's entries in whole (a resume, a `/resume` switch or reload, `omp --fork`, a resume of a session that moved away, a rolled-back switch) puts that record's fallbacks in the provider state in place of what it kept, before its first request, so that request leaves out what the endpoint rejected, as the session's last request did, and the declared-tools digest counts the strict-tools one; a Responses fallback for a model the process does not know is left out. `/new` starts without any. Anthropic's fast-mode fallback (`speed` refused for the account) is not recorded: a refused request is not served and its retry sends what the last request sent, and it is the account's, which a later process may not use. |
 | `plan-reference-prompt`  | None                                                                                                                                                                                                                                                     | `AgentSession.markPlanReferenceSent()` writes one when the prompt sent next carries the approved plan in its own text (plan review's plan-approved prompt), so no approved-plan reference message goes out with it. A branch that holds it and grows past it, since its newest approval, compaction and `/clear`, carries the plan as one holding a `plan-mode-reference` message does: a process that resumes the session, a switch back to it and a `/tree` move read either one, and the first request sends no second copy of the plan. |
 
+An append-only model uses a different `system-prompt` record. It stores `{ modelKey, digest, blocks }` when the
+session first sends the leading developer items to that model. A restart or a switch back to that model uses those
+blocks even if the cache entry expired or the prompt settings changed. If the session store masked the blocks,
+the request uses the stored markers. If there is no usable record, the session sends and records its current build.
+
+On these models, the session does not hold prompt settings changes. The next request sends one hidden
+`system-prompt-change` message listing the new text of each changed section and naming any removed sections.
+The session compares the current build with the recorded blocks and all later changes for that model. It compares
+the text in the form the session store keeps. Compaction ends this record and the next request sends the current
+prompt as its leading items. Other models continue to use the restore and hold rules in the table.
+
+An `openai-responses-prefix` custom entry records the first accepted `tools`, `reasoning` and `text.format`
+for an append-only Responses model. Its `modelKey` identifies the model and endpoint. Its `epoch` is empty
+until the first compaction or reset, and then holds the id of that entry. The record includes the tool names
+and which declared tools are no longer available. A strict-schema fallback replaces the recorded `tools` with
+the same declarations without `strict`.
+
+A hidden `additional-tools` custom message records new declarations at their position in the conversation.
+Its details hold the `modelKey`, `epoch` and `tools`. The session first sends a newly added tool in an
+`additional_tools` item. It keeps that item in place even when the tool is removed.
+
+The prefix record also stores the effective effort and each `configuration_update` item's position and effort.
+The session replays these items on restart, but does not send them to the compaction endpoint.
+Thinking Off selects the model's lowest supported effort. A model without `configuration_update` support
+uses the first request's effort until compaction. After compaction, or if no record exists, the session records
+new defaults from the current request.
+
 On resume, a valid latest `session_exit` after a non-terminal conversation tail causes `AgentSession`/SDK initialization to append a synthetic assistant message with `stopReason: "aborted"` and rebuild the display/agent context. A normal exit only triggers that transition when it recorded pending tool calls; abnormal exit kinds can trigger it without that list. This prevents the restored transcript from presenting an interrupted turn as still live.
 
 The strings in the table are reserved for their core consumers. Extensions MUST NOT use them. Use a namespaced identifier such as a reverse-domain or package-qualified name for extension records; a collision can cause core replay logic to interpret extension data as lifecycle state. Unknown namespaced values remain opaque to core session-context reconstruction.

@@ -1119,6 +1119,21 @@ export function shouldDropAutoToolChoiceForReasoning(
 	);
 }
 
+/** Whether this model binds reasoning to an append-only Responses input with a developer system role. */
+export function isAppendOnlyModel(model: Model | undefined): boolean {
+	if (model?.api !== "openai-responses" || model.thinking?.prefixBinding !== true || !model.reasoning) return false;
+	const compat = model.compat;
+	return !!compat && "supportsDeveloperRole" in compat && compat.supportsDeveloperRole === true;
+}
+
+/** Keep prompt and tool appends in history, but send them only to a model that consumes them. */
+export function filterAppendOnlyMessages(messages: Message[], model: Model | undefined): Message[] {
+	if (isAppendOnlyModel(model)) return messages;
+	const isAppend = (message: Message) =>
+		message.role === "developer" && (message.promptChange === true || message.additionalTools !== undefined);
+	return messages.some(isAppend) ? messages.filter(message => !isAppend(message)) : messages;
+}
+
 export function resolveOpenAICompatPolicy<TApi extends Api>(
 	model: Model<TApi>,
 	options: ResolveOpenAICompatPolicyOptions,
@@ -1530,7 +1545,7 @@ export function isCompiledGrammarTooLargeStrictError(
 interface StrictToolsRetryContext {
 	model: OpenAIModelIdentity;
 	strictToolsApplied: boolean;
-	tools: Tool[] | undefined;
+	tools: { readonly length: number } | undefined;
 }
 
 /**
@@ -2141,6 +2156,10 @@ export interface BuildResponsesInputOptions<TApi extends Api> extends DemotedRea
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
 	systemRole?: "system" | "developer";
+	/** Send marked prompt changes as developer input, independent of where the caller inserts its system prompt. */
+	developerPromptChanges?: boolean;
+	/** Convert a transcript tool update using the provider's request tool converter. */
+	convertAdditionalTools?: (tools: Tool[]) => ResponseInputItem.AdditionalTools["tools"];
 	nativeHistory?: {
 		/**
 		 * Replay same-provider native history. `false` marks a cold provider
@@ -2464,6 +2483,12 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		const msg = transformedMessages[position];
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
 		if (msg.role === "user" || msg.role === "developer") {
+			if (msg.role === "developer" && msg.additionalTools && options.convertAdditionalTools) {
+				const tools = options.convertAdditionalTools(msg.additionalTools);
+				if (tools.length > 0) messages.push({ type: "additional_tools", role: "developer", tools });
+				msgIndex++;
+				continue;
+			}
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory
 				? getOpenAIResponsesHistoryItems(providerPayload, options.model.provider)
@@ -2506,7 +2531,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: "user",
+				role: options.developerPromptChanges && msg.role === "developer" && msg.promptChange ? "developer" : "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens

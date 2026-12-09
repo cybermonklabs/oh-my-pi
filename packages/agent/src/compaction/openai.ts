@@ -30,10 +30,12 @@ import {
 	applySessionHeader,
 	resolveOpenCodeGoCacheAffinity,
 } from "@oh-my-pi/pi-ai/providers/inference-headers";
+import { convertResponsesAdditionalTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import {
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
+	isAppendOnlyModel,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -82,6 +84,7 @@ import {
 	parseResponsesCompactionUsage,
 	type ResponsesCompactionUsage,
 	remoteCompactionPolicyModel,
+	withoutConfigurationUpdates,
 } from "./compaction-v2-streaming";
 import contextWindowTruncatedOutputPrompt from "./prompts/context-window-truncated-output.md" with { type: "text" };
 
@@ -676,6 +679,12 @@ export function buildOpenAiNativeHistory(
 	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds);
 	for (const message of transformedMessages) {
 		if (message.role === "user" || message.role === "developer") {
+			if (message.role === "developer" && message.additionalTools && isAppendOnlyModel(model)) {
+				const tools = convertResponsesAdditionalTools(message.additionalTools, model as Model<"openai-responses">);
+				if (tools.length > 0) input.push({ type: "additional_tools", role: "developer", tools });
+				msgIndex++;
+				continue;
+			}
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const rawHistoryItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
 			if (rawHistoryItems) {
@@ -989,8 +998,9 @@ async function sendOpenAiRemoteCompaction(
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
 	const requestModel = resolveOpenAiCompactModel(model);
+	// `configuration_update` is only accepted in normal turns. Exclude it before checking the budget.
 	const trimmed = trimRemoteCompactionInputToContextWindow(
-		compactInput,
+		withoutConfigurationUpdates(compactInput),
 		new Tokenizer(model),
 		model.contextWindow,
 		instructions,

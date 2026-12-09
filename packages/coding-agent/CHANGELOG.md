@@ -25,6 +25,7 @@
 
 ### Added
 
+- Append-only Responses sessions keep their first tool declarations and reasoning across restarts until compaction. New tools are appended to the request history, and calls to removed tools return an error.
 - Sessions can now be stored in PostgreSQL, MySQL, or SQLite instead of JSONL files: set `session.storage: sql` and point `session.sql.dsnFile` at a file holding the connection string (or set `OMP_SESSION_STORAGE=sql` and `OMP_SESSION_SQL_DSN_FILE`); `--resume`, `--continue`, the session picker, and listing follow the same store, and joining a collab session needs file storage. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
 - Mixed-unit comparison tables now draw as scorecards, with the original figures, separately scaled bars, and the best result marked for each measure with a known direction.
@@ -61,6 +62,9 @@
 
 ### Fixed
 
+- Sessions send prompt and tool updates only to append-only models. Per-turn pruning and the idle flush leave those models' tool results unchanged.
+- Append-only models keep the first system prompt sent to each model until compaction, including after a restart or cache lapse. The next request describes changed or removed sections in one hidden developer message instead of rewriting the prompt. Settings changes no longer wait for the cache to expire on these models.
+- Prompt-cache warming on append-only models replays the same leading items, tool declarations, and reasoning effort as the main request, including after the main request retries without strict tools.
 - Automatic Hindsight recall now pauses after a failure for `hindsight.recallCooldownMs` (`HINDSIGHT_RECALL_COOLDOWN_MS`, default 30 minutes), doubling after further failures up to 16 times that value, including for compaction and resumed sessions; `0` or less disables the pause.
 - Fixed held-tool refusal messages failing to render, and disabled commands losing their refusal route during an unrelated tool refresh.
 - Per-turn prompt overrides and revived subagents no longer repeat command notices for catalog or route blocks they keep, or discard stored source attribution after a different mid-turn base commits.
