@@ -2,7 +2,7 @@
 # Intended workflow-only child of SOURCE_SHA; install only at the path/ref below.
 # No source/test/config edits, Apple skips, reduced depths or profile overrides.
 name: Native copy and removal proof
-run-name: Native copy and removal proof at 6b773e5200fc
+run-name: Native copy and removal proof at 7b2a4b0530a6
 
 "on":
   push:
@@ -13,9 +13,9 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  SOURCE_SHA: 6b773e5200fc48d48343f345c9aca4becbf6ff2e
-  SOURCE_TREE: 3576408837385a4eb06fbb9425eee46c99010de0
-  SOURCE_PARENT: 1ae8b7f52ed87c740205d9499b7b036f62acb847
+  SOURCE_SHA: 7b2a4b0530a6b13f91a3d12ca1eefa919c83d334
+  SOURCE_TREE: 91eb6c4b445c04db66a18b09244beff1f03ae381
+  SOURCE_PARENT: 6b773e5200fc48d48343f345c9aca4becbf6ff2e
   RUST_CHANNEL: nightly-2026-11-08
   NEXTEST_VERSION: "0.9.149"
   CARGO_TERM_COLOR: never
@@ -188,7 +188,7 @@ jobs:
         if: ${{ always() && steps.source_identity.outcome == 'success' && steps.runner.outcome == 'success' && steps.toolchain.outcome == 'success' }}
         timeout-minutes: 40
         run: |
-          command=(cargo nextest run --locked -p omp-builtins --lib --no-default-features --features util.cp --no-tests=fail --retries=0 --color=never --status-level=pass --final-status-level=fail --success-output=immediate --failure-output=immediate-final -E 'package(omp-builtins) & (test(=cp::tests::copies_a_tree_deeper_than_the_descriptor_limit) | test(=cp::tests::copies_a_chain_whose_paths_pass_path_max) | test(=cp::tests::copies_an_overlong_chain_with_four_free_descriptors) | test(=cp::tests::an_overlong_native_clone_reports_its_destination_write))')
+          command=(cargo nextest run --locked -p omp-builtins --lib --no-default-features --features util.cp --no-tests=fail --retries=0 --color=never --status-level=pass --final-status-level=fail --success-output=immediate --failure-output=immediate-final -E 'package(omp-builtins) & (test(=cp::tests::copies_a_tree_deeper_than_the_descriptor_limit) | test(=cp::tests::copies_a_chain_whose_paths_pass_path_max) | test(=cp::tests::copies_an_overlong_chain_with_four_free_descriptors) | test(=cp::tests::an_overlong_native_clone_reports_its_destination_write) | test(=cp::tests::copies_a_tree_whose_short_paths_expand_past_path_max))')
           { printf '%q ' "${command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/cp-extra-command.txt"
           if "${command[@]}" 2>&1 | tee "$PROOF_LOGS/cp-extra.log"; then
             pipeline_status=("${PIPESTATUS[@]}")
@@ -199,11 +199,11 @@ jobs:
           if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
           test "${pipeline_status[1]}" -eq 0
           awk '
-            /^[[:space:]]*PASS[[:space:]]+\[[^]]+\][[:space:]]+\([[:space:]]*[1-4]\/4\)[[:space:]]+omp-builtins[[:space:]]+cp::tests::(copies_a_tree_deeper_than_the_descriptor_limit|copies_a_chain_whose_paths_pass_path_max|copies_an_overlong_chain_with_four_free_descriptors|an_overlong_native_clone_reports_its_destination_write)[[:space:]]*$/ { passed++ }
+            /^[[:space:]]*PASS[[:space:]]+\[[^]]+\][[:space:]]+\([[:space:]]*[1-5]\/5\)[[:space:]]+omp-builtins[[:space:]]+cp::tests::(copies_a_tree_deeper_than_the_descriptor_limit|copies_a_chain_whose_paths_pass_path_max|copies_an_overlong_chain_with_four_free_descriptors|an_overlong_native_clone_reports_its_destination_write|copies_a_tree_whose_short_paths_expand_past_path_max)[[:space:]]*$/ { passed++ }
             tolower($0) ~ /(^|[[:space:]])skipped:/ { skipped++ }
             END {
               printf "matching_passes=%d\nreported_skips=%d\n", passed, skipped
-              exit (passed != 4 || skipped != 0)
+              exit (passed != 5 || skipped != 0)
             }
           ' "$PROOF_LOGS/cp-extra.log" | tee -a "$PROOF_LOGS/cp-extra-result.txt"
       - name: Run only native removal's unreadable-parent test as the runner user
