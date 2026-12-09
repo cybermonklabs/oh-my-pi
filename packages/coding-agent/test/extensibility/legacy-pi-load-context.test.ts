@@ -11,7 +11,7 @@ import {
 	__rewriteLegacyExtensionSourceForTests,
 	loadLegacyPiModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { isEnoent, isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 import {
 	DENIED_CODES,
 	type Outcome,
@@ -3172,61 +3172,133 @@ function primitiveExports(mod: Mod): Mod {
 	);
 }
 
+/** The prefix of the receipt line that a native validity child prints. */
+const NATIVE_RECEIPT = "NV_RECEIPT ";
+const NATIVE_CHILD_TIMEOUT_MS = 60_000;
+
+/** Whether a native receipt's outcome holds the error facts that {@link failureCategory} reads. */
+function isOutcome(value: unknown): value is Outcome {
+	if (!isRecord(value)) return false;
+	if (value.ok === true) return true;
+	const error = value.error;
+	if (value.ok !== false || !isRecord(error) || !isRecord(error.cause)) return false;
+	const code = error.code;
+	return (
+		typeof error.name === "string" &&
+		typeof error.cause.name === "string" &&
+		(code === null || typeof code === "string" || typeof code === "number")
+	);
+}
+
 /**
- * Native entry mode: the subject runs as the main module of a child with a frozen
- * environment. A preload installs the subject's log and writes its events when the
- * process exits.
+ * Native validity reference: a fresh child of this test's Bun executable calls `import()` on
+ * one fixture file and prints one receipt after {@link NATIVE_RECEIPT}. The child's runner
+ * imports nothing, has no preload and registers no Bun plugin, and no loader runs in it, so
+ * the import takes the unhooked native path; a wrapper keeps its own import or require of the
+ * subject. The child gets a frozen environment dictionary, never this process's environment,
+ * and checks the names it got before the import. A missing or malformed receipt, another Bun,
+ * other environment names, a missing fixture log or an unexpected exit fails the row's setup.
+ * A child that catches the import's error still exits zero, so only a valid receipt gives the
+ * native outcome. The child's fixture log joins the state of `id`.
  */
-async function nativeEntry(root: string, file: string, id: string): Promise<{ ok: boolean; phases: string[] }> {
-	const work = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-context-entry-")));
+async function nativeChildImport(root: string, file: string, id: string): Promise<Outcome> {
+	const work = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-context-native-")));
 	roots.push(work);
-	const preload = path.join(work, "preload.mjs");
-	const output = path.join(work, "events.json");
+	const env = Object.freeze({
+		HOME: path.join(work, "home"),
+		TMPDIR: path.join(work, "tmp"),
+		BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+		NO_COLOR: "1",
+		TZ: "UTC",
+		LANG: "C.UTF-8",
+		LC_ALL: "C.UTF-8",
+	});
+	for (const dir of [env.HOME, env.TMPDIR]) await fs.promises.mkdir(dir);
+	const spec = {
+		log: `${LOG}.${id}`,
+		target: url.pathToFileURL(path.join(root, file)).href,
+		environmentNames: Object.keys(env),
+	};
+	const runner = path.join(work, "runner.mjs");
 	await Bun.write(
-		preload,
+		runner,
 		[
-			'import { writeFileSync } from "node:fs";',
+			`const spec = ${JSON.stringify(spec)};`,
 			"const log = { events: [], gates: {}, observations: [] };",
-			`globalThis[Symbol.for(${JSON.stringify(`${LOG}.${id}`)})] = log;`,
-			`process.on("exit", () => writeFileSync(${JSON.stringify(output)}, JSON.stringify(log.events)));`,
+			"globalThis[Symbol.for(spec.log)] = log;",
+			'const field = (target, key) => (typeof target === "object" && target !== null ? Reflect.get(target, key) : undefined);',
+			"// Names only, before the import: an unexpected or missing name stops the child.",
+			"const present = Object.keys(process.env);",
+			"const unexpected = present.filter(name => !spec.environmentNames.includes(name)).sort();",
+			"const missing = spec.environmentNames.filter(name => !present.includes(name)).sort();",
+			"const setup = [];",
+			"if (unexpected.length > 0 || missing.length > 0)",
+			'\tsetup.push("environment names differ from the frozen set: unexpected " + (unexpected.join(", ") || "none") + "; missing " + (missing.join(", ") || "none"));',
+			"let entry = null;",
+			"if (setup.length === 0) {",
+			"\t// The row's fixture file, chosen at run time: the native acquisition under test.",
+			"\ttry {",
+			"\t\tawait import(spec.target);",
+			"\t\tentry = { ok: true };",
+			"\t} catch (error) {",
+			'\t\tconst code = field(error, "code") ?? null;',
+			"\t\tentry = {",
+			"\t\t\tok: false,",
+			"\t\t\terror: {",
+			'\t\t\t\tname: String(field(error, "name") ?? typeof error),',
+			'\t\t\t\tcode: code === null || typeof code === "string" || typeof code === "number" ? code : String(code),',
+			'\t\t\t\tcause: { name: String(field(field(error, "cause"), "name") ?? "") },',
+			"\t\t\t},",
+			"\t\t};",
+			"\t}",
+			"}",
+			"const bun = { version: Bun.version, revision: Bun.revision, execPath: process.execPath };",
+			`console.log(${JSON.stringify(NATIVE_RECEIPT)} + JSON.stringify({ setup, bun, entry, log: { events: log.events } }));`,
 			"",
 		].join("\n"),
 	);
-	for (const name of ["home", "tmp"]) await fs.promises.mkdir(path.join(work, name));
-	const child = Bun.spawn(
-		[process.execPath, "--no-env-file", "--no-install", "--preload", preload, path.join(root, file)],
-		{
-			cwd: root,
-			env: Object.freeze({
-				HOME: path.join(work, "home"),
-				TMPDIR: path.join(work, "tmp"),
-				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-				NO_COLOR: "1",
-				TZ: "UTC",
-				LANG: "C.UTF-8",
-				LC_ALL: "C.UTF-8",
-			}),
-			stdout: "pipe",
-			stderr: "pipe",
-			timeout: 60_000,
-			killSignal: "SIGKILL",
-		},
-	);
-	const [, , exitCode] = await Promise.all([
+	const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", runner], {
+		cwd: root,
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: NATIVE_CHILD_TIMEOUT_MS,
+		killSignal: "SIGKILL",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
 		child.exited,
 	]);
-	let logged: unknown = [];
+	const lines = stdout.split("\n").filter(text => text.startsWith(NATIVE_RECEIPT));
+	const line = lines[0];
+	assert(
+		exitCode === 0 && lines.length === 1 && line !== undefined,
+		`${id}: setup: expected one native receipt and exit 0 (receipts ${lines.length}, exit ${exitCode}, signal ${child.signalCode}): ${stderr.trim().slice(-1500)}`,
+	);
+	let receipt: unknown;
 	try {
-		logged = JSON.parse(await Bun.file(output).text());
+		receipt = JSON.parse(line.slice(NATIVE_RECEIPT.length));
 	} catch (error) {
-		if (!isEnoent(error)) throw error;
+		throw new Error(`${id}: setup: the native child printed a malformed receipt`, { cause: error });
 	}
-	const phases = (Array.isArray(logged) ? logged : [])
-		.filter(entry => isRecord(entry) && entry.file === "body")
-		.map(entry => String(record(entry).phase));
-	return { ok: exitCode === 0, phases };
+	assert(isRecord(receipt), `${id}: setup: the native receipt is not a record`);
+	expect(receipt.setup, `${id}: setup: the native child's environment names`).toEqual([]);
+	expect(receipt.bun, `${id}: setup: the native child runs this test's Bun executable`).toEqual({
+		version: Bun.version,
+		revision: Bun.revision,
+		execPath: process.execPath,
+	});
+	const { entry, log } = receipt;
+	assert(isOutcome(entry), `${id}: setup: the native receipt holds no outcome`);
+	const logged = isRecord(log) && Array.isArray(log.events) ? log.events : null;
+	assert(
+		logged?.every(item => isRecord(item) && typeof item.file === "string" && typeof item.phase === "string"),
+		`${id}: setup: the native receipt holds no fixture log`,
+	);
+	state(id).events.push(...logged);
+	console.info(JSON.stringify({ case: id, target: spec.target, ...receipt }));
+	return entry;
 }
 
 function bodyPhases(id: string): string[] {
@@ -3878,17 +3950,11 @@ describe("H2 parser inputs", () => {
 					});
 				const nativeRoot = await fixture(`${id}.native`);
 				const root = await fixture(id);
+				// Native: an isolated child imports the file the loader acquires. E imports wrap-e.ts,
+				// R imports wrap-r.ts, whose own require reaches the subject, and entry imports the subject.
 				const entry = mode === "E" ? "wrap-e.ts" : mode === "R" ? "wrap-r.ts" : form.file;
 				const owned = await outcome(() => load(path.join(root, entry)));
-				if (mode === "entry") {
-					const native = await nativeEntry(nativeRoot, form.file, `${id}.native`);
-					expect(
-						{ ok: owned.ok, phases: bodyPhases(id) },
-						`${id}: the entry's outcome and completed phases`,
-					).toEqual(native);
-					return;
-				}
-				const native = await outcome(() => nativeImport(path.join(nativeRoot, entry)));
+				const native = await nativeChildImport(nativeRoot, entry, `${id}.native`);
 				expect(
 					{ outcome: failureCategory(owned), phases: bodyPhases(id) },
 					`${id}: the outcome and completed phases`,
