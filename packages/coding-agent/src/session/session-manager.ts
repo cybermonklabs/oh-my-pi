@@ -153,6 +153,7 @@ import {
 	hasPositiveMovedProjectEvidence,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
+	sessionDirForCwd,
 	worktreeSessionDirs,
 	writeTerminalBreadcrumb,
 } from "./session-paths";
@@ -3239,6 +3240,25 @@ export class SessionManager {
 
 	/** Move the session to a new working directory. */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
+		// Resolve a provable no-op without the migrating directory resolver or
+		// gc.lock. Real moves resolve again under the lock after any wait.
+		if (
+			path.resolve(newCwd) === path.resolve(this.#cwd) &&
+			!this.#fallbackRuntimeOnly &&
+			(!this.#sessionFile || path.dirname(path.resolve(this.#sessionFile)) === path.resolve(this.#sessionDir))
+		) {
+			const target = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
+			const managedRoot = target ? undefined : resolveManagedSessionRoot(this.#sessionDir, this.#cwd);
+			if (
+				target === path.resolve(this.#sessionDir) ||
+				(!target &&
+					managedRoot !== undefined &&
+					path.resolve(sessionDirForCwd(this.#cwd, managedRoot)) === path.resolve(this.#sessionDir))
+			) {
+				if (target) this.#rememberSessionStorageDir(target);
+				return;
+			}
+		}
 		if (this.#storage instanceof FileSessionStorage && this.#persist && this.#sessionFile) {
 			await withGcLock(getAgentDir(), () => this.#moveTo(newCwd, targetSessionDir), { waitMs: 30_000 });
 		} else {
@@ -3267,7 +3287,6 @@ export class SessionManager {
 			if (resolvedTargetDir) this.#rememberSessionStorageDir(resolvedTargetDir);
 			return;
 		}
-
 		// A move writes both paths: it must neither move a session another live
 		// omp process writes nor replace a destination one writes. Checked before
 		// relocation starts (appends still go to the source) and before any
@@ -5317,7 +5336,7 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		// Restore through bounded streams before loading. In particular, a moved
 		// readable session must not first require allocating/reading its old gzip.
-		const restoredSession =
+		let restoredSession =
 			storage instanceof FileSessionStorage && isArchivedSessionPath(filePath)
 				? await restoreArchivedSession(path.resolve(filePath)).catch((error: unknown) => {
 						throw new Error(
@@ -5326,8 +5345,23 @@ export class SessionManager {
 						);
 					})
 				: undefined;
-		const loadPath = restoredSession?.sessionPath ?? filePath;
-		const probed = await loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing });
+		let loadPath = restoredSession?.sessionPath ?? filePath;
+		const probed = await loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing }).catch(
+			async error => {
+				if (restoredSession || !(storage instanceof FileSessionStorage) || !isEnoent(error)) throw error;
+				const paired = archivedSessionPathForLive(path.resolve(filePath));
+				if (!paired) throw error;
+				try {
+					restoredSession = await restoreArchivedSession(paired, undefined, path.resolve(filePath));
+					loadPath = restoredSession.sessionPath;
+				} catch (restoreError) {
+					if (!(restoreError instanceof ArchiveRestoreIdentityError)) throw restoreError;
+					// A real B may have arrived since the missing-file probe.
+					// A direct request still loads B, never a replacement from A.
+				}
+				return loadSessionFile(loadPath, storage, { throwIfMissing: options?.throwIfMissing });
+			},
+		);
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project

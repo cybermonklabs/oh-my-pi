@@ -23,7 +23,16 @@ import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { renameNoReplace } from "@oh-my-pi/pi-natives/fs-publication";
-import { errorMessage, getAgentDir, getSessionsDir, isEnoent, isEnotdir, pathExists } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	getAgentDir,
+	getSessionsDir,
+	isEexist,
+	isEisdir,
+	isEnoent,
+	isEnotdir,
+	pathExists,
+} from "@oh-my-pi/pi-utils";
 import { quotePosixArgument } from "../utils/shell-quote";
 import { statIfPresent, withGcLock } from "./gc-lock";
 import { readSessionHeaderPrefix, SessionContentHasher, type SessionContentSnapshot } from "./session-header-id";
@@ -195,11 +204,21 @@ export async function inflateArchivedTranscript(
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	const tempPath = sessionStagingPath(destination);
 	try {
-		const handle = await fs.open(tempPath, "w");
+		const handle = await fs.open(tempPath, "wx");
 		await pipeline(Bun.file(source).stream(), createGunzip(), handle.createWriteStream());
 		const { size } = await fs.stat(tempPath);
 		await beforePublish?.(tempPath);
-		await fs.rename(tempPath, destination);
+		const publication = await renameNoReplace(tempPath, destination);
+		if (publication.outcome === "occupied") {
+			throw Object.assign(new Error(`Archive restore destination appeared during publication: ${destination}`), {
+				code: "EEXIST",
+			});
+		}
+		if (publication.outcome === "unsupported") {
+			// The same exclusive hard-link publication used for restored files.
+			await fs.link(tempPath, destination);
+			await fs.unlink(tempPath);
+		}
 		return size;
 	} catch (error) {
 		await fs.rm(tempPath, { force: true });
@@ -237,7 +256,9 @@ interface SavedRestoreRecord {
 }
 
 interface PendingSessionRestore {
-	version: 2;
+	version: 3;
+	/** Fresh per pending publication: ancillary proof records are bound to this one generation. */
+	restoreId: string;
 	sessionId: string;
 	archive: string;
 	/** SHA-256 of the complete, strictly inflated archive, including its header. */
@@ -249,6 +270,8 @@ interface PendingSessionRestore {
 
 export interface ArchiveRestoreLineage {
 	key: string;
+	restoreId: string;
+	recordsKey: string;
 	pending: SavedRestoreRecord;
 	record: PendingSessionRestore;
 	snapshot: SessionContentSnapshot;
@@ -266,15 +289,32 @@ export function sessionRestoreKey(sessionId: string, agentDir?: string): string 
 	return path.join(getSessionsDir(agentDir), ".restore", `${sessionIdKey(sessionId)}.jsonl`);
 }
 
+/** Ancillary records belong to one pending instance, never merely an id or archive digest. */
+export function sessionRestoreGenerationKey(key: string, restoreId: string): string {
+	const owner = new Bun.CryptoHasher("sha256").update(path.basename(key)).digest("hex");
+	return path.join(path.dirname(key), `g-${owner}-${restoreId}.jsonl`);
+}
+
 function pendingRestorePath(sessionId: string, agentDir?: string): string {
 	return `${sessionRestoreKey(sessionId, agentDir)}.restore-pending.json`;
+}
+
+/** A dangling link or invalid header is still an occupant, unlike a missing destination. */
+async function hasRestoreOccupant(file: string): Promise<boolean> {
+	try {
+		await fs.lstat(file);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
 }
 
 async function readRestoreSessionId(file: string): Promise<string | undefined> {
 	try {
 		return (await readSessionHeaderPrefix(file))?.header.id;
 	} catch (error) {
-		if (isEnoent(error) || isEnotdir(error)) return undefined;
+		if (isEnoent(error) || isEnotdir(error) || isEisdir(error)) return undefined;
 		throw error;
 	}
 }
@@ -559,7 +599,9 @@ async function readPendingRestoreFile(
 	const archive =
 		typeof record?.archive === "string" ? path.join(getArchivedSessionsDir(agentDir), record.archive) : "";
 	if (
-		record?.version !== 2 ||
+		record?.version !== 3 ||
+		typeof record.restoreId !== "string" ||
+		!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(record.restoreId) ||
 		typeof record.sessionId !== "string" ||
 		typeof record.initialPath !== "string" ||
 		!path.isAbsolute(record.initialPath) ||
@@ -573,8 +615,11 @@ async function readPendingRestoreFile(
 	) {
 		throw new Error(`Invalid pending archive restore record: ${file}`);
 	}
+	const key = sessionRestoreKey(record.sessionId, agentDir);
 	return {
-		key: sessionRestoreKey(record.sessionId, agentDir),
+		key,
+		restoreId: record.restoreId,
+		recordsKey: sessionRestoreGenerationKey(key, record.restoreId),
 		pending: { file, identity: saved.identity },
 		record,
 		snapshot: record.snapshot,
@@ -594,21 +639,80 @@ async function readPendingRestore(sessionId: string, agentDir?: string): Promise
 	}
 }
 
+/**
+ * Retire proof metadata that no pending record roots (a kill after the pending
+ * unlink). Mode/stage/create journals are obligations, so any of them keeps
+ * every record untouched. Records of another session or malformed ones fail closed.
+ */
+async function retireOrphanRestoreRecords(key: string, sessionId: string): Promise<void> {
+	const directory = path.dirname(key);
+	const names = await fs.readdir(directory);
+	if (hasRestoreRecord(names, key)) return;
+	const cohort = path.basename(sessionRestoreGenerationKey(key, ""), ".jsonl");
+	const retired: SavedRestoreRecord[] = [];
+	for (const name of names) {
+		const match = /^(g-.*\.jsonl)\.restore-(location-.*|snapshot-.*|complete)\.json$/s.exec(name);
+		if (!match?.[1].startsWith(cohort)) continue;
+		const file = path.join(directory, name);
+		const saved = await readRestoreRecord(file);
+		const record = saved.record as {
+			version: number;
+			sessionId: string;
+			restoreId: string;
+			archiveDigest: string;
+			path?: string;
+			sessionPath?: string;
+			previous?: SessionContentSnapshot;
+			snapshot?: SessionContentSnapshot;
+		};
+		const owner = path.join(directory, match[1]);
+		let valid =
+			record?.version === 1 &&
+			record.sessionId === sessionId &&
+			typeof record.restoreId === "string" &&
+			sessionRestoreGenerationKey(key, record.restoreId) === owner &&
+			/^[0-9a-f]{64}$/.test(record.archiveDigest);
+		if (match[2] === "complete") {
+			valid &&= typeof record.sessionPath === "string" && path.isAbsolute(record.sessionPath);
+		} else if (match[2].startsWith("location-")) {
+			valid &&=
+				typeof record.path === "string" &&
+				path.isAbsolute(record.path) &&
+				locationRecordPath(owner, record.path) === file;
+		} else {
+			valid &&=
+				validSnapshot(record.previous) &&
+				validSnapshot(record.snapshot) &&
+				snapshotRecordPath(owner, record.snapshot) === file;
+		}
+		if (!valid) throw new Error(`Invalid orphan archive recovery metadata: ${file}`);
+		retired.push({ file, identity: saved.identity });
+	}
+	for (const saved of retired) await removeRestoreRecord(saved.file, saved.identity);
+}
+
 async function restoreLocations(lineage: ArchiveRestoreLineage): Promise<string[]> {
 	const locations = new Set([lineage.record.initialPath]);
-	const prefix = `${path.basename(lineage.key)}.restore-location-`;
+	const prefix = `${path.basename(lineage.recordsKey)}.restore-location-`;
 	for (const name of await fs.readdir(path.dirname(lineage.key))) {
 		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
 		const file = path.join(path.dirname(lineage.key), name);
 		const { record: value } = await readRestoreRecord(file);
-		const record = value as { version: number; sessionId: string; archiveDigest: string; path: string };
+		const record = value as {
+			version: number;
+			sessionId: string;
+			restoreId: string;
+			archiveDigest: string;
+			path: string;
+		};
 		if (
 			record?.version !== 1 ||
 			record.sessionId !== lineage.record.sessionId ||
+			record.restoreId !== lineage.restoreId ||
 			record.archiveDigest !== lineage.record.archiveDigest ||
 			typeof record.path !== "string" ||
 			!path.isAbsolute(record.path) ||
-			locationRecordPath(lineage.key, record.path) !== file
+			locationRecordPath(lineage.recordsKey, record.path) !== file
 		) {
 			throw new Error(`Invalid restore location record: ${file}`);
 		}
@@ -649,13 +753,14 @@ export async function recordSessionRestoreMove(sessionId: string, source: string
 }
 
 async function saveRestoreLocation(lineage: ArchiveRestoreLineage, destination: string): Promise<void> {
-	const file = locationRecordPath(lineage.key, destination);
+	const file = locationRecordPath(lineage.recordsKey, destination);
 	try {
 		await saveRestoreRecord(
 			file,
 			JSON.stringify({
 				version: 1,
 				sessionId: lineage.record.sessionId,
+				restoreId: lineage.restoreId,
 				archiveDigest: lineage.record.archiveDigest,
 				path: path.resolve(destination),
 			}),
@@ -703,6 +808,7 @@ function snapshotRecordPath(key: string, snapshot: SessionContentSnapshot): stri
 interface RestoreSnapshotRecord {
 	version: 1;
 	sessionId: string;
+	restoreId: string;
 	archiveDigest: string;
 	previous: SessionContentSnapshot;
 	snapshot: SessionContentSnapshot;
@@ -734,10 +840,11 @@ export function recordSessionRestoreRewrite(
 		throw new Error(`Restore recovery file was replaced: ${lineage.pending.file}`);
 	}
 	if (Bun.deepEquals(lineage.snapshot, snapshot)) return;
-	const file = snapshotRecordPath(lineage.key, snapshot);
+	const file = snapshotRecordPath(lineage.recordsKey, snapshot);
 	const record: RestoreSnapshotRecord = {
 		version: 1,
 		sessionId,
+		restoreId: lineage.restoreId,
 		archiveDigest: lineage.record.archiveDigest,
 		previous: lineage.snapshot,
 		snapshot,
@@ -770,6 +877,7 @@ export function recordSessionRestoreRewrite(
 					saved.version !== 1 ||
 					saved.sessionId !== sessionId ||
 					saved.archiveDigest !== record.archiveDigest ||
+					saved.restoreId !== lineage.restoreId ||
 					!Bun.deepEquals(saved.snapshot, snapshot)
 				) {
 					throw new Error(`Invalid restore snapshot record: ${file}`);
@@ -794,7 +902,7 @@ export function recordSessionRestoreRewrite(
 
 async function restoreSnapshots(lineage: ArchiveRestoreLineage): Promise<SessionContentSnapshot[]> {
 	const records = new Map<string, RestoreSnapshotRecord>();
-	const prefix = `${path.basename(lineage.key)}.restore-snapshot-`;
+	const prefix = `${path.basename(lineage.recordsKey)}.restore-snapshot-`;
 	for (const name of await fs.readdir(path.dirname(lineage.key))) {
 		if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
 		const file = path.join(path.dirname(lineage.key), name);
@@ -803,25 +911,28 @@ async function restoreSnapshots(lineage: ArchiveRestoreLineage): Promise<Session
 		if (
 			record?.version !== 1 ||
 			record.sessionId !== lineage.record.sessionId ||
+			record.restoreId !== lineage.restoreId ||
 			record.archiveDigest !== lineage.record.archiveDigest ||
 			!validSnapshot(record.previous) ||
 			!validSnapshot(record.snapshot) ||
-			snapshotRecordPath(lineage.key, record.snapshot) !== file
+			snapshotRecordPath(lineage.recordsKey, record.snapshot) !== file
 		) {
 			throw new Error(`Invalid restore snapshot record: ${file}`);
 		}
 		records.set(file, record);
 	}
-	const verified = new Map([[snapshotRecordPath(lineage.key, lineage.record.snapshot), lineage.record.snapshot]]);
+	const verified = new Map([
+		[snapshotRecordPath(lineage.recordsKey, lineage.record.snapshot), lineage.record.snapshot],
+	]);
 	while (records.size > 0) {
 		let advanced = false;
 		for (const [file, record] of records) {
-			if (!verified.has(snapshotRecordPath(lineage.key, record.previous))) continue;
+			if (!verified.has(snapshotRecordPath(lineage.recordsKey, record.previous))) continue;
 			verified.set(file, record.snapshot);
 			records.delete(file);
 			advanced = true;
 		}
-		if (!advanced) throw new Error(`Unbound restore snapshot lineage: ${lineage.key}`);
+		if (!advanced) throw new Error(`Unbound restore snapshot lineage: ${lineage.recordsKey}`);
 	}
 	return [...verified.values()].reverse();
 }
@@ -1292,7 +1403,8 @@ async function restoreRecordForArchive(
 ): Promise<ArchiveRestoreLineage | undefined> {
 	if (requestedLive) {
 		const id = await readRestoreSessionId(requestedLive);
-		return id === undefined ? undefined : readPendingRestore(id, agentDir);
+		if (id !== undefined) return readPendingRestore(id, agentDir);
+		if (await hasRestoreOccupant(requestedLive)) return undefined;
 	}
 	const directory = path.dirname(sessionRestoreKey("", agentDir));
 	let names: string[];
@@ -1376,20 +1488,33 @@ async function finishCommittedRestore(
 	lineage: ArchiveRestoreLineage,
 	archiveFile: string,
 ): Promise<RestoredSession | undefined> {
-	const complete = `${lineage.key}.restore-complete.json`;
+	const complete = `${lineage.recordsKey}.restore-complete.json`;
 	const saved = await readRestoreRecord(complete).catch(error => {
 		if (isEnoent(error)) return undefined;
 		throw error;
 	});
 	if (!saved) return undefined;
-	const record = saved.record as { version: number; sessionPath: string; archiveDigest: string };
+	const record = saved.record as {
+		version: number;
+		sessionId: string;
+		restoreId: string;
+		sessionPath: string;
+		archiveDigest: string;
+	};
 	const locations = await restoreLocations(lineage);
 	if (
 		record?.version !== 1 ||
+		record.sessionId !== lineage.record.sessionId ||
+		record.restoreId !== lineage.restoreId ||
 		record.archiveDigest !== lineage.record.archiveDigest ||
 		!locations.includes(record.sessionPath)
 	) {
 		throw new Error(`Invalid completed archive restore record: ${complete}`);
+	}
+	if (
+		hasRestoreRecord(await fs.readdir(path.dirname(lineage.key)), lineage.key, path.basename(lineage.pending.file))
+	) {
+		return incompleteReadableRestore(lineage, archiveFile, "directory recovery obligations remain after completion");
 	}
 	let matched = false;
 	for (const snapshot of await restoreSnapshots(lineage)) {
@@ -1521,11 +1646,13 @@ export async function restoreArchivedSessionLocked(
 		if (await pathExists(archiveArtifacts)) {
 			throw new Error(`Cannot restore artifact sources without their archived transcript: ${archiveFile}`);
 		}
+		const sessionPath = requestedLive ?? originalPath;
+		// A retry after completed cleanup keeps the original result: live artifacts are restored.
 		return {
-			sessionPath: requestedLive ?? originalPath,
+			sessionPath,
 			archivePath: archiveFile,
-			bytes: (await fs.stat(requestedLive ?? originalPath)).size,
-			artifactsRestored: false,
+			bytes: (await fs.stat(sessionPath)).size,
+			artifactsRestored: await pathExists(sessionPath.slice(0, -SESSION_SUFFIX.length)),
 			notRestored: [],
 			unrestoredArtifacts: [],
 		};
@@ -1583,10 +1710,14 @@ export async function restoreArchivedSessionLocked(
 			: verified.length === 1
 				? verified[0].file
 				: (sameSession[0] ?? originalPath);
-	if (sameSession.length === 0 && (await pathExists(originalPath))) {
+	if (sameSession.length === 0 && (await hasRestoreOccupant(originalPath))) {
 		throw new ArchiveRestoreIdentityError(originalPath);
 	}
-	if (requestedLive && (await readRestoreSessionId(requestedLive)) !== archived.sessionId) {
+	if (
+		requestedLive &&
+		(await readRestoreSessionId(requestedLive)) !== archived.sessionId &&
+		(await hasRestoreOccupant(requestedLive))
+	) {
 		throw new ArchiveRestoreIdentityError(requestedLive);
 	}
 	const matched = verified.length === 1 && verified[0].file === sessionPath;
@@ -1612,8 +1743,12 @@ export async function restoreArchivedSessionLocked(
 		try {
 			await fs.mkdir(path.dirname(key), { recursive: true, mode: 0o700 });
 			await syncDirectory(path.dirname(path.dirname(key)));
+			await retireOrphanRestoreRecords(key, archived.sessionId);
+			const restoreId = crypto.randomUUID();
+			const recordsKey = sessionRestoreGenerationKey(key, restoreId);
 			const record: PendingSessionRestore = {
-				version: 2,
+				version: 3,
+				restoreId,
 				sessionId: archived.sessionId,
 				archive: path.relative(getArchivedSessionsDir(agentDir), archiveFile),
 				archiveDigest: archived.digest,
@@ -1622,7 +1757,7 @@ export async function restoreArchivedSessionLocked(
 				snapshot: archived.snapshot,
 			};
 			const pending = await saveRestoreRecord(file, JSON.stringify(record));
-			lineage = { key, record, pending, snapshot: archived.snapshot };
+			lineage = { key, restoreId, recordsKey, record, pending, snapshot: archived.snapshot };
 		} catch (cause) {
 			throw new ArchiveRestoreStateError(file, cause);
 		}
@@ -1634,13 +1769,31 @@ export async function restoreArchivedSessionLocked(
 			throw new Error(`No readable live candidate for moved incomplete restore: ${archiveFile}`);
 		}
 		sessionPath = originalPath;
-		bytes = await inflateArchivedTranscript(archiveFile, sessionPath, async temp => {
-			const inflated = await fingerprintLive(temp);
-			if (inflated.sessionId !== archived.sessionId || inflated.digest !== archived.digest) {
-				throw new Error(`Archive changed before transcript publication: ${archiveFile}`);
+		try {
+			bytes = await inflateArchivedTranscript(archiveFile, sessionPath, async temp => {
+				const inflated = await fingerprintLive(temp);
+				if (inflated.sessionId !== archived.sessionId || inflated.digest !== archived.digest) {
+					throw new Error(`Archive changed before transcript publication: ${archiveFile}`);
+				}
+				await recordPending();
+			});
+		} catch (error) {
+			if (!isEexist(error)) throw error;
+			const arrivingId = await readRestoreSessionId(sessionPath);
+			if (arrivingId !== archived.sessionId) {
+				if (await hasRestoreOccupant(sessionPath)) throw new ArchiveRestoreIdentityError(sessionPath);
+				throw error;
 			}
-			await recordPending();
-		});
+			// Never replace an arriving A either. Keep it readable, protected
+			// and explicitly incomplete until the next verified recovery pass.
+			await recordPending(true);
+			return incompleteReadableRestore(
+				lineage!,
+				archiveFile,
+				"the live destination appeared during transcript publication",
+				sessionPath,
+			);
+		}
 	} else {
 		await recordPending();
 		bytes = (await fs.stat(sessionPath)).size;
@@ -1745,16 +1898,20 @@ export async function restoreArchivedSessionLocked(
 		// Retain the by-id locations until source cleanup finishes. The durable
 		// completion marker distinguishes a killed cleanup from unfinished copying.
 		if (lineage) {
-			const complete = `${key}.restore-complete.json`;
+			const complete = `${lineage.recordsKey}.restore-complete.json`;
+			const completion = {
+				version: 1,
+				sessionId: lineage.record.sessionId,
+				restoreId: lineage.restoreId,
+				sessionPath,
+				archiveDigest: archived.digest,
+			};
 			try {
-				await saveRestoreRecord(
-					complete,
-					JSON.stringify({ version: 1, sessionPath, archiveDigest: archived.digest }),
-				);
+				await saveRestoreRecord(complete, JSON.stringify(completion));
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 				const saved = await readRestoreRecord(complete);
-				if (!Bun.deepEquals(saved.record, { version: 1, sessionPath, archiveDigest: archived.digest })) throw error;
+				if (!Bun.deepEquals(saved.record, completion)) throw error;
 				await syncDirectory(path.dirname(complete));
 			}
 		}
@@ -1785,14 +1942,12 @@ export class ArchiveRestoreIdentityError extends Error {
 }
 
 async function removeCompletedRestoreRecords(lineage: ArchiveRestoreLineage): Promise<void> {
-	const prefix = `${path.basename(lineage.key)}.restore-`;
-	await removeRestoreRecord(lineage.pending.file, lineage.pending.identity);
-	for (const name of await fs.readdir(path.dirname(lineage.key))) {
-		if (!name.startsWith(prefix) || !name.endsWith(".json") || name === path.basename(lineage.pending.file)) continue;
-		const file = path.join(path.dirname(lineage.key), name);
-		const saved = await readRestoreRecord(file);
-		await removeRestoreRecord(file, saved.identity);
+	const names = await fs.readdir(path.dirname(lineage.key));
+	if (hasRestoreRecord(names, lineage.key, path.basename(lineage.pending.file))) {
+		throw new Error(`Unresolved directory recovery must retain pending intent: ${lineage.key}`);
 	}
+	await removeRestoreRecord(lineage.pending.file, lineage.pending.identity);
+	await retireOrphanRestoreRecords(lineage.key, lineage.record.sessionId);
 }
 
 async function listUnrestoredArtifacts(source: string, destination: string, missing: string[]): Promise<void> {
