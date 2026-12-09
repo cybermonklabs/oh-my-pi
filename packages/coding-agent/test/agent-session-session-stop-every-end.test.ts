@@ -1329,7 +1329,7 @@ it.each<{ name: string; content: AssistantMessage["content"]; keptInContext: boo
 	// Inject provider-native blocks the mock stream cannot encode.
 	const message: AssistantMessage = { ...seed, content, timestamp: seed.timestamp + 1 };
 	const continueSpy = vi.spyOn(f.session.agent, "continue").mockResolvedValue();
-	f.session.agent.appendMessage(message);
+	// message_end appends the turn to live context once, as the agent loop does.
 	f.session.agent.emitExternalEvent({ type: "message_end", message });
 	await scheduler.yield();
 	f.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
@@ -1352,6 +1352,17 @@ it.each<{ name: string; content: AssistantMessage["content"]; keptInContext: boo
 			expect.objectContaining({ type: "message", message }),
 		);
 	}
+	// message_end persisted both stops; only empty-stop recovery discards the entry.
+	expect(
+		f.session.sessionManager
+			.getBranch()
+			.some(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.timestamp === message.timestamp,
+			),
+	).toBe(keptInContext);
 });
 
 it.each<{ name: string; content: AssistantMessage["content"] }>([
