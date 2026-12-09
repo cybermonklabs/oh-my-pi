@@ -2729,7 +2729,7 @@ export class RelayBridge {
 		this.#dropIfEmpty(entry);
 	}
 
-	/** `consumer` joins its key's acquisition, at one of {@link #attach}'s two join points. */
+	/** `consumer` joins its key's acquisition, at one of {@link #attach}'s three join points. */
 	#join(consumer: AttachConsumer, entry: KeyEntry): void {
 		if (consumer.entry) return;
 		consumer.entry = entry;
@@ -3092,7 +3092,7 @@ export class RelayBridge {
 
 	/**
 	 * Attach `tab` for `consumer` under `auth`, the authority its operation took before its first await: take the
-	 * attachment the tab has, join the attempt in flight, or send one attach RPC; the last two join the consumer to the key's
+	 * attachment the tab has, join the attempt in flight, or send one attach RPC; each joins the consumer to the key's
 	 * acquisition. It first waits out this object's release and the key's committed detach, and after each wait checks
 	 * the operation's original socket, run, removal and object before any shortcut, join or RPC. A failure says why:
 	 * Chrome refused, the original socket was lost (its first cause), or the authority went stale.
@@ -3114,7 +3114,10 @@ export class RelayBridge {
 			await wait;
 		}
 		if (tab.discarded) return NOT_ATTACHED;
-		if (tab.attached) return ATTACHED;
+		if (tab.attached) {
+			this.#join(consumer, this.#keyEntry(tab.tabKey));
+			return ATTACHED;
+		}
 		if (!this.#eligible(tab)) {
 			// Refused before: that refusal, read as this attempt decides, is why it sends nothing.
 			return tab.refusal === undefined
