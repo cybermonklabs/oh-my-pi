@@ -391,7 +391,7 @@ it.each([
 				systemPromptRequestSwitches: switches,
 			}));
 			expect(fixture.revived.prompt).toMatchObject({ systemPrompt: fixture.init.systemPrompt, ...switches });
-			expect(fixture.request.system).toEqual(fixture.init.systemPrompt);
+			expect(fixture.init.systemPrompt).toEqual(fixture.request.system);
 			expect(fixture.storedInits.at(-1)).toMatchObject({
 				systemPrompt: fixture.init.systemPrompt,
 				systemPromptRequestSwitches: switches,

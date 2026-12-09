@@ -164,16 +164,17 @@ it("sends the prompt the settings give from a /tan clone after the deadline once
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
 		const parentRequests = gateway.requests.length;
-		cloneFirstTurn = parentRequests + 1;
 		setClock(2 * MINUTE_MS);
 		await new TanCommandController(context).start("Check the deploy host");
+		const cloneRequests = gateway.requests.length;
+		cloneFirstTurn = cloneRequests + 1;
 		if (!runJob) throw new Error("Tan did not register its job");
 		await runJob();
 		await setBack;
 		await parent.prompt("after the deadline");
 
 		const parentHeld = gateway.requests[parentRequests - 1];
-		const [cloneFirst, cloneSetBack, cloneLate, parentLate] = gateway.requests.slice(parentRequests);
+		const [cloneFirst, cloneSetBack, cloneLate, parentLate] = gateway.requests.slice(cloneRequests);
 		if (!parentHeld || !cloneFirst || !cloneSetBack || !cloneLate || !parentLate) {
 			throw new Error("Expected the session's and the clone's requests");
 		}

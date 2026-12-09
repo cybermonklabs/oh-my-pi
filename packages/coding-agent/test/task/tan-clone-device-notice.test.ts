@@ -96,11 +96,13 @@ it("sends no command inventory notice from a /tan clone of a prompt that lists t
 		} as unknown as InteractiveModeContext;
 		const parentRequests = gateway.requests.length;
 		await new TanCommandController(context).start("Check the deploy host");
+		// start() finishes the background-agent naming request before registering the conversation job.
+		const cloneRequests = gateway.requests.length;
 		if (!runJob) throw new Error("Tan did not register its job");
 		await runJob();
 
 		const parentRequest = gateway.requests[parentRequests - 1];
-		const cloneRequest = gateway.requests[parentRequests];
+		const cloneRequest = gateway.requests[cloneRequests];
 		if (!parentRequest || !cloneRequest) throw new Error("Expected the parent's and the clone's requests");
 		// Preconditions: the clone sends the parent's prompt as sent, which lists the commands, and the parent's request
 		// carried no notice.

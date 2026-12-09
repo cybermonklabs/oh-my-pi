@@ -118,7 +118,8 @@ describe("a parked subagent that held a settings change, revived cold", () => {
 			agentDir: path.join(root, "home", ".omp", "agent"),
 			configFiles: [overlay],
 		});
-		const contextFile = { path: path.join(cwd, "AGENTS.md"), content: "Context for the held-prompt source range." };
+		// Task subagents deliberately exclude AGENTS.md, including explicitly supplied files.
+		const contextFile = { path: path.join(cwd, "CONTEXT.md"), content: "Context for the held-prompt source range." };
 		let requested = Promise.withResolvers<void>();
 		let synced: Promise<void> = Promise.resolve();
 		const gateway = mockGatewayFetch(turn => {
@@ -151,6 +152,7 @@ describe("a parked subagent that held a settings change, revived cold", () => {
 			artifactsDir: path.join(root, "artifacts"),
 			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled", tools: ["read"] },
 			task: "report done",
+			outputSchema: { type: "string" },
 			index: 0,
 			id: AGENT_ID,
 			modelOverride: "anthropic/claude-opus-5-5",

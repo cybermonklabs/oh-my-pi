@@ -150,15 +150,16 @@ it("sends the changed prompt from a /tan clone once the parent's held change is 
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
 		const parentRequests = gateway.requests.length;
-		cloneFirstTurn = parentRequests + 1;
 		setClock(2 * MINUTE_MS);
 		await new TanCommandController(context).start("Check the deploy host");
+		const cloneRequests = gateway.requests.length;
+		cloneFirstTurn = cloneRequests + 1;
 		if (!runJob) throw new Error("Tan did not register its job");
 		await runJob();
 
 		const parentRequest = gateway.requests[parentRequests - 1];
-		const cloneFirst = gateway.requests[parentRequests];
-		const cloneLate = gateway.requests[parentRequests + 1];
+		const cloneFirst = gateway.requests[cloneRequests];
+		const cloneLate = gateway.requests[cloneRequests + 1];
 		if (!parentRequest || !cloneFirst || !cloneLate)
 			throw new Error("Expected the parent's and the clone's requests");
 		// Preconditions: the clone starts on the parent's prompt as sent, and makes a request after the deadline.
