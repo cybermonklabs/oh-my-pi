@@ -24,6 +24,9 @@
 
 ### Fixed
 
+- Background-result delivery receipts now stay pending until their messages reach the transcript and are rejected if disposal or a session change drops them first.
+- Agent-only batches starting a new run now use the extensions' current system-prompt policy instead of reusing a previous run's answer.
+- Pruning consumed tool results now preserves the rest of the live request prefix, including empty error turns and eval runtime snapshots.
 - Fixed a user-attributed aside sent with `triggerTurn` being written to the transcript twice when an abort cancelled its turn's preparation. A turn-triggering custom message that arrives while another run starts is no longer lost with a busy error (a user-attributed one also left its turn's system prompt on that run): it goes to that run as an aside, and gets a turn of its own if that run ends first
 - Fixed a tool an extension registers from an event handler (such as `tool_call` or `context`) being lost for the rest of the session when the turn or call was aborted while the tool was still being activated: only the handler's own deadline now bounds the activation
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.

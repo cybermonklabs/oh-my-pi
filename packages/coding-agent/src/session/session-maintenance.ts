@@ -65,6 +65,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -138,6 +139,7 @@ import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
+import { sessionMessagePersistenceKey } from "./turn-persistence";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
 import lengthStopRetryTemplate from "../prompts/system/length-stop-retry.md" with { type: "text" };
@@ -586,6 +588,8 @@ export interface SessionMaintenanceHost {
 	buildDisplaySessionContext(model?: Model): SessionContext;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
+	/** Append an eval runtime snapshot when needed, without rebuilding the live prefix. */
+	appendEvalStateContext(): void;
 	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
 	evalStateContextMessage(): CustomMessage | undefined;
 	/** With `withImageDescriptions`, images are replaced by the descriptions {@link prepareImageDescriptions} made. */
@@ -958,11 +962,9 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Durably commit a prune pass, restoring the blanked results when the rewrite
-	 * fails so live context never diverges from the history its derived state
-	 * (advisor prefix, todo phases, provider sessions) was built from.
+	 * Persist a prune, restoring its changes if the rewrite fails. Apply only the pruned tool-result replacements to
+	 * live history: a rebuild would also drop empty error turns the live agent still holds.
 	 */
-	/** Persists a prune (undoing it if the rewrite fails) and rebuilds the live context from the rewritten branch. */
 	async #persistPrune(result: PruneResult, advisorRebaseReason: string): Promise<void> {
 		try {
 			await this.#host.sessionManager.rewriteEntries();
@@ -970,8 +972,22 @@ export class SessionMaintenance {
 			result.undo();
 			throw error;
 		}
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		// Live copies (for example after deobfuscation) share persistence keys, not necessarily object identities.
+		const replacements = new Map<string, ToolResultMessage>();
+		for (const entry of this.#host.sessionManager.getBranchView()) {
+			if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.prunedAt !== undefined) {
+				replacements.set(sessionMessagePersistenceKey(entry.message)!, entry.message);
+			}
+		}
+		for (const message of this.#host.agent.state.messages) {
+			if (message.role !== "toolResult" || message.prunedAt !== undefined) continue;
+			const replacement = replacements.get(sessionMessagePersistenceKey(message)!);
+			if (!replacement) continue;
+			message.content = replacement.content;
+			message.prunedAt = replacement.prunedAt;
+			invalidateMessageCache(message);
+		}
+		this.#host.appendEvalStateContext();
 		this.#host.rebaseAdvisorPrefix(advisorRebaseReason);
 		this.#host.syncTodoPhasesFromBranch();
 		this.#host.closeCodexProviderSessionsForHistoryRewrite();
