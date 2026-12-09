@@ -1860,7 +1860,9 @@ export class Agent {
 	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
 	 * remove it. Gates are sampled when a run starts: installing the first
-	 * gate while a run is in flight takes effect on the next run.
+	 * gate while a run is in flight takes effect on the next run. Each call
+	 * passes the gate the request's route and whether it opens a new turn
+	 * ({@link AgentModelCall}).
 	 */
 	setBeforeModelCall(fn: AgentBeforeModelCall | undefined): void {
 		this.#beforeModelCall = fn;
@@ -1870,7 +1872,8 @@ export class Agent {
 	 * Add a pre-model callback without replacing callbacks owned by the host.
 	 * Returns a disposer that removes only this callback. Like
 	 * {@link setBeforeModelCall}, the first gate installed while a run is in
-	 * flight takes effect on the next run.
+	 * flight takes effect on the next run. The host gate runs first, then each
+	 * added gate in the order added, each with the same call; the first stop wins.
 	 */
 	addBeforeModelCall(fn: AgentBeforeModelCall): () => void {
 		this.#additionalBeforeModelCalls.add(fn);
@@ -3075,11 +3078,11 @@ export class Agent {
 			},
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
-					? async (context, signal) => {
-							const result = (await this.#beforeModelCall?.(context, signal)) || undefined;
+					? async (context, signal, call) => {
+							const result = (await this.#beforeModelCall?.(context, signal, call)) || undefined;
 							if (result?.stop) return result;
 							for (const callback of this.#additionalBeforeModelCalls) {
-								const callbackResult = (await callback(context, signal)) || undefined;
+								const callbackResult = (await callback(context, signal, call)) || undefined;
 								if (callbackResult?.stop) return callbackResult;
 							}
 							return undefined;

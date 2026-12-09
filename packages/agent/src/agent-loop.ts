@@ -1734,6 +1734,9 @@ async function runLoopBody(
 			stream.push({ type: "turn_start" });
 			turnOpen = true;
 		};
+		// Whether a reply of this run has come back: the run's first request, the one its route was chosen for, opens no
+		// turn a gate may hand to another run ({@link AgentModelCall.turnBoundary}).
+		let answeredInRun = false;
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
 		// (AgentSession.retry's tool replay). Run them before the first model
@@ -2067,7 +2070,18 @@ async function runLoopBody(
 					if (liveDeferred.length === 0) {
 						preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					}
-					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
+					// A request opens a new turn when no turn is open, the run has had a reply, and the context ends on
+					// input to answer rather than on a reply a re-sample continues. The turn's reminder leaves the history
+					// when a gate stops the request, so it is no such input.
+					const turnBoundary =
+						!turnOpen &&
+						answeredInRun &&
+						currentContext.messages.findLast(message => message !== toolFreeReminder)?.role !== "assistant";
+					gateResult =
+						(await config.beforeModelCall?.(preparedProviderCall.context, signal, {
+							model: preparedProviderCall.model,
+							turnBoundary,
+						})) || undefined;
 				} catch (error) {
 					if (
 						signal?.aborted &&
@@ -2366,6 +2380,7 @@ async function runLoopBody(
 					stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
 				}
 				newMessages.push(message);
+				answeredInRun = true;
 
 				// The escalation choice (if any) applied to the call above; clear it so
 				// only the single escalation turn carries the forced choice.

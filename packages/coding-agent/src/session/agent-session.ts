@@ -29,6 +29,8 @@ import {
 	type AgentContinueOptions,
 	type AgentEvent,
 	type AgentMessage,
+	type AgentModelCall,
+	type AgentPreModelCallResult,
 	type AgentRouteChoice,
 	type AgentRouteRequest,
 	type AgentRouteStop,
@@ -1598,8 +1600,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Why the run's hook passed over the routes before the one it chose: the route change's reason. */
 	#routePassReason: string | undefined;
 	/**
-	 * Set when a choice the run made (prewalk's or plan-yolo's hand-off, a context promotion) ends it at a turn
-	 * boundary ({@link #continueInNewRun}): the continuation's source, so the next run's hook serves that choice.
+	 * Set when a choice the run made (prewalk's or plan-yolo's hand-off, a context promotion, a return to the requested
+	 * model) ends it at a turn boundary ({@link #continueInNewRun}): the continuation's source, so the next run's hook
+	 * serves that choice.
 	 */
 	#runContinueSource: string | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
@@ -1653,6 +1656,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #queuedPrewalkSwitches = new WeakMap<AgentMessage, TaggedPrewalkSwitch>();
 	readonly #prewalkRollbacks = new Set<Promise<void>>();
 	#modelSelectionRevision = 0;
+	/**
+	 * The selection revision ({@link #modelSelectionRevision}) whose requested model the run in flight chose its route
+	 * for ({@link #chooseRoute}). A return to the requested model at a turn boundary undoes only a fallback of that
+	 * requested model ({@link #returnToRequestedModel}): a model chosen during the run is the next run's.
+	 */
+	#runRouteRevision: number | undefined;
 
 	readonly #providerBoundary: SessionProviderBoundary;
 	#promptTemplates: PromptTemplate[];
@@ -4751,9 +4760,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (from) this.#followSessionCopy(from);
 			}),
 		);
-		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed.
-		// The gate is registered only while a cap is set: any before-model-call gate also turns a user abort
-		// before the next request into a clean stop, which leaves no interrupted turn for `/retry`.
+		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed. The gate is
+		// registered only while a cap is set. A registered gate leaves a user abort before the next request as it is: the
+		// loop ends that turn aborted, which `/retry` resumes, before it reads any gate's answer (`endAbortedBeforeModel`
+		// in `agent-loop.ts`), so the return's gate below is registered for every session.
 		let removeCostCapGate: (() => void) | undefined;
 		const syncCostCapGate = () => {
 			if (this.#costGate.capped) {
@@ -4769,6 +4779,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		syncCostCapGate();
 		this.addDisposer(this.#costGate.onCapChange(syncCostCapGate));
 		this.addDisposer(() => removeCostCapGate?.());
+		// A run that serves a route other than the requested model ends before the request that opens its next turn once
+		// the router would choose the requested model again, and the task goes on on it in a new run
+		// ({@link #returnToRequestedModel}). Added after the cost cap's gate, so a session capped from its start stops there.
+		this.addDisposer(
+			this.agent.addBeforeModelCall((_context, signal, call) => this.#returnToRequestedModel(call, signal)),
+		);
 		// The tree's cyber-policy closure is enforced at the process's model-call checkpoint
 		// (`installCyberPolicyGuard`): every model call of every caller, a run in flight included, is
 		// held while the closure closes its route. Each of this session's runs asks the route hook first,
@@ -5638,6 +5654,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const requested = this.#requestedModel ?? serving;
 			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
 			if (answer.kind !== "aborted" && (this.#requestedModel ?? serving) !== requested) continue;
+			this.#runRouteRevision = this.#modelSelectionRevision;
 			if (answer.kind !== "wait" && answer.kind !== "aborted") this.#requestedRoutePending = false;
 			switch (answer.kind) {
 				case "model":
@@ -8370,11 +8387,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Ends the run in flight at the boundary of its current turn and goes on in a new run, whose route hook serves
-	 * the requested model: how a choice the run itself makes (a hand-off, a context promotion) takes effect without
-	 * changing the run's route. `source` names the continuation. With no run in flight it does nothing.
+	 * the requested model: how a choice the run itself makes (a hand-off, a context promotion, a return to the
+	 * requested model) takes effect without changing the run's route. `source` names the continuation. With no run in
+	 * flight it does nothing and returns false.
 	 */
-	#continueInNewRun(source: string): void {
-		if (this.agent.endRunAfterTurn()) this.#runContinueSource = source;
+	#continueInNewRun(source: string): boolean {
+		if (!this.agent.endRunAfterTurn()) return false;
+		this.#runContinueSource = source;
+		return true;
+	}
+
+	/**
+	 * The return to the requested model at a turn boundary (the session's `Agent.addBeforeModelCall` gate). A run that
+	 * serves a route other than the requested model ends before the request that opens its next turn
+	 * ({@link AgentModelCall.turnBoundary}) once the router would choose the requested model's route for it:
+	 * `ModelRouter.choose` over `TurnRecovery.routeRequest`, the request the next run's hook asks ({@link #chooseRoute}),
+	 * so the requested model is not cooling (a walk-only record holds a return too), not held back by the turn's walk
+	 * (a refused model, a held route, a signer retry, a refusal credit), within the effort cap, its usage admitted and
+	 * its key present. The route stays fixed within the run: the task goes on in a new run ({@link #continueInNewRun}),
+	 * whose hook installs the requested model with its own provider state, prompt, tools and fitted history
+	 * ({@link #installRoute}). The check sends no request, installs nothing and records nothing: no failure, cooldown,
+	 * retry or `model_change`. An aborted, disposed or capped session, a superseded prompt, or a requested model changed
+	 * while the router answered starts nothing, and the run goes on where it is.
+	 */
+	async #returnToRequestedModel(
+		call: AgentModelCall,
+		signal: AbortSignal | undefined,
+	): Promise<AgentPreModelCallResult> {
+		const requested = this.#requestedModel;
+		// A model chosen during the run (a person's, an extension's, prewalk's) is the next run's: only a fallback this
+		// run's route choice made for the requested model in force is undone here.
+		if (!call.turnBoundary || !requested || this.#runRouteRevision !== this.#modelSelectionRevision) return undefined;
+		const requestedRoute = formatModelStringWithRouting(requested);
+		if (formatModelStringWithRouting(call.model) === requestedRoute) return undefined;
+		// A capped session stops at the cost cap's gate, whichever gate runs first, and starts nothing.
+		const mayStart = () =>
+			!signal?.aborted && !this.#isDisposed && !this.#abortInProgress && this.#costGate.check() === undefined;
+		if (!mayStart()) return undefined;
+		const request = this.#recovery.routeRequest(requested);
+		const candidates = [...request.candidates];
+		// The cheap test first: a requested model that still cools is read no further (no key, no usage).
+		if (candidates[0] && this.#router.cooldownOf(candidates[0])) return undefined;
+		const generation = this.#promptGeneration;
+		const revision = this.#modelSelectionRevision;
+		const answer = await this.#router.choose({ ...request, candidates, signal });
+		if (
+			answer.kind !== "model" ||
+			formatModelStringWithRouting(answer.candidate.model) !== requestedRoute ||
+			this.#requestedModel !== requested ||
+			this.#modelSelectionRevision !== revision ||
+			this.#promptGeneration !== generation ||
+			!mayStart() ||
+			!this.#continueInNewRun("model-return")
+		) {
+			return undefined;
+		}
+		logger.debug("A fallback run hands the task to the requested model at a turn boundary", {
+			from: formatModelStringWithRouting(call.model),
+			to: requestedRoute,
+		});
+		return { stop: true, reason: `${requestedRoute} can serve again: the task goes on on it in a new run.` };
 	}
 
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
