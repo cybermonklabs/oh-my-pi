@@ -1537,6 +1537,16 @@ export class RelayBridge {
 					);
 					return;
 				}
+				// Chrome answered for an object the relay no longer holds; another may now hold its key. Mint no
+				// session from the old object's metadata, and leave the replacement and its attachment alone.
+				if (this.#tabs.get(tab.tabKey) !== tab) {
+					this.#replyError(
+						conn,
+						msg,
+						`Cannot attach to tab ${tab.tabKey}: it was removed or replaced during the attach`,
+					);
+					return;
+				}
 				const sessionId = this.#mintSession(conn, parsed.kind, tab);
 				const info = parsed.kind === "tab" ? this.#tabInfo(tab, true) : this.#pageInfo(tab, true);
 				this.#emit(conn, "Target.attachedToTarget", { sessionId, targetInfo: info, waitingForDebugger: false });
