@@ -2946,7 +2946,9 @@ const MODULE_REQUIRE_BINDING = "__ompLegacyPiRequire";
  * before the module's body runs, from a function that another module of an ES
  * cycle calls, builds it then. Every read of `import.meta.require`, written
  * or through `import.meta`, gives that one function, laid out as Bun lays out
- * its own ({@link requireOfNativeLayout}). Bun creates a lexical require only
+ * its own ({@link requireOfNativeLayout}); the build gives it to `import.meta`
+ * through Bun's own setter ({@link setNativeImportMetaRequire}), so that
+ * `import.meta` keeps no own `require`. Bun creates a lexical require only
  * for a static unshadowed reference: an eval-only file must not acquire a
  * binding that native Bun lacks.
  */
@@ -2969,12 +2971,11 @@ function bindModuleRequire(
 	}
 	const bindsRequire = usesGlobalRequire && !declaresRequire;
 	const forwarders = bindsRequire ? ", require" : "";
-	const build = `globalThis.${LOAD_REQUIRE_GLOBAL}(${JSON.stringify(modulePath)}, ${JSON.stringify(tag)}${forwarders})`;
+	const build = `globalThis.${LOAD_REQUIRE_GLOBAL}(${JSON.stringify(modulePath)}, ${JSON.stringify(tag)}, import.meta${forwarders})`;
 	const owned = `(${MODULE_REQUIRE_BINDING} ??= ${build})`;
 	const statement = [
 		...(bindsRequire ? [`function require() { return ${owned}.apply(this, arguments); }`] : []),
 		`var ${MODULE_REQUIRE_BINDING}; ${MODULE_REQUIRE_BINDING} ??= ${build};`,
-		`import.meta.require = ${MODULE_REQUIRE_BINDING};`,
 	].join(" ");
 	return [
 		...importMetaRequires.map(({ start, end }) => ({ start, end, text: owned })),
@@ -4523,10 +4524,11 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
 }
 
 // Captured once, when this module initializes, so that no later change of
-// these globals reaches `mintNativeImportMeta`.
+// these globals reaches `mintNativeImportMeta` or `setNativeImportMetaRequire`.
 const promiseThen = Promise.prototype.then;
 const peekPromise = Bun.peek;
 const peekStatus = Bun.peek.status;
+const lookupSetter = Reflect.get(Object.prototype, "__lookupSetter__") as (this: object, key: PropertyKey) => unknown;
 
 /**
  * A function that serves each call through `call`, laid out as Bun lays out
@@ -4536,8 +4538,14 @@ const peekStatus = Bun.peek.status;
  * is its own, apart from that of the CommonJS wrapper's `require`.
  */
 function requireOfNativeLayout(nativeRequire: NodeJS.Require, call: (specifier: string) => unknown): NodeJS.Require {
-	const target = { require: (specifier: string): unknown => call(specifier) }.require;
-	const owned = target.bind(undefined);
+	// A method takes the name of its key. Read through `layout`, it keeps the
+	// name `require`, so the bound function is named `bound require`.
+	const layout = {
+		require(specifier: string): unknown {
+			return call(specifier);
+		},
+	};
+	const owned = layout.require.bind(undefined);
 	for (const key of Reflect.ownKeys(nativeRequire)) {
 		if (key === "length" || key === "name") continue;
 		const descriptor = Reflect.getOwnPropertyDescriptor(nativeRequire, key);
@@ -4548,10 +4556,24 @@ function requireOfNativeLayout(nativeRequire: NodeJS.Require, call: (specifier: 
 }
 
 /**
+ * Give `meta`, an `ImportMeta` that Bun created, `owned` as its `require`
+ * through Bun's own setter of that property. Bun keeps `require` on the
+ * prototype of `ImportMeta`, which `Object.getPrototypeOf` reports as null,
+ * so an assignment adds an own property; the setter that `__lookupSetter__`
+ * finds on that prototype adds none.
+ */
+function setNativeImportMetaRequire(meta: ImportMeta, owned: NodeJS.Require): void {
+	const setter: unknown = lookupSetter.call(meta, "require");
+	if (typeof setter !== "function") throw new Error("omp:legacy-pi-shim: Bun's import.meta has no require setter");
+	Reflect.apply(setter, meta, [owned]);
+}
+
+/**
  * Mint the native `ImportMeta` of one CommonJS evaluation of the record
  * `contextKey`: the `import.meta` that Bun creates, as it creates one for every
  * module, for a `node:vm` module with that identifier, whose `require` is then
- * the record's own, `metaGraphRequire`. It runs synchronously: an evaluation
+ * the record's own, `metaGraphRequire`, given through Bun's own setter
+ * ({@link setNativeImportMetaRequire}). It runs synchronously: an evaluation
  * of that module that has not fulfilled when it returns throws, its rejection
  * handled before any microtask runs.
  */
@@ -4574,7 +4596,7 @@ function mintNativeImportMeta(contextKey: string, metaGraphRequire: NodeJS.Requi
 		throw new Error(`omp:legacy-pi-shim: the import.meta of ${contextKey} did not settle synchronously`);
 	}
 	if (!meta) throw new Error(`omp:legacy-pi-shim: Bun delivered no import.meta for ${contextKey}`);
-	meta.require = metaGraphRequire;
+	setNativeImportMetaRequire(meta, metaGraphRequire);
 	return meta;
 }
 
@@ -4793,11 +4815,12 @@ function bindGraphCreateRequire(nativeCreateRequire: typeof createRequire, tag?:
 
 /**
  * An ES module's own `require` of the load `rank`, laid out as Bun lays out
- * `import.meta.require` ({@link requireOfNativeLayout}). Each forwarder, the
- * module's lexical `require`, takes the native members. No owner lookup
- * depends on a later walk or an unowned selector.
+ * `import.meta.require` ({@link requireOfNativeLayout}), and given to the
+ * module's `meta` through Bun's own setter ({@link setNativeImportMetaRequire}).
+ * Each forwarder, the module's lexical `require`, takes the native members.
+ * No owner lookup depends on a later walk or an unowned selector.
  */
-function loadBoundRequire(modulePath: string, rank: string, ...forwarders: object[]): NodeJS.Require {
+function loadBoundRequire(modulePath: string, rank: string, meta: ImportMeta, ...forwarders: object[]): NodeJS.Require {
 	const nativeRequire = createRequire(modulePath);
 	const load = legacyPiLoads.get(rank);
 	const members = {
@@ -4807,7 +4830,9 @@ function loadBoundRequire(modulePath: string, rank: string, ...forwarders: objec
 		main: nativeRequire.main,
 	};
 	for (const forwarder of forwarders) Object.assign(forwarder, members);
-	return requireOfNativeLayout(nativeRequire, graphRequireCall(nativeRequire, load));
+	const owned = requireOfNativeLayout(nativeRequire, graphRequireCall(nativeRequire, load));
+	setNativeImportMetaRequire(meta, owned);
+	return owned;
 }
 
 /**
