@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 import { assertBunCanImport } from "../module-path";
+import { type StartupLoader, startupTranspiler } from "./startup-tsconfig";
 
 const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUNDLED);
 
@@ -201,7 +202,8 @@ function parseExtensionSource(source: string, importerPath: string): ParseResult
 	if (extension === ".ts" || extension === ".mts" || extension === ".cts" || extension === ".tsx") {
 		plugins.push("typescript");
 	}
-	if (extension === ".jsx" || extension === ".tsx") {
+	// Bun loads `.js` as it loads `.jsx`; `.mjs` and `.cjs` hold no JSX.
+	if (extension === ".js" || extension === ".jsx" || extension === ".tsx") {
 		plugins.push("jsx");
 	}
 
@@ -646,9 +648,10 @@ function isCallNode(node: StructuralAstNode | null): boolean {
  * The nodes the specifier analysis reads: the program, whose scope holds the
  * module's own top-level names; those that hold a specifier or an export; the
  * declarations and writes from which {@link RequireSources} follows a
- * `require` function to where it comes from; and the identifiers, `import.meta`
+ * `require` function to where it comes from; the identifiers, `import.meta`
  * and `.require` members through which a `require` function can leave the
- * analysis ({@link ExtensionSourceReferences.escapesRequire}).
+ * analysis ({@link ExtensionSourceReferences.escapesRequire}); and the JSX
+ * that a CommonJS body needs transformed ({@link ExtensionSourceReferences.hasJsx}).
  */
 function isSpecifierAnalysisNode(node: StructuralAstNode): boolean {
 	switch (node.type) {
@@ -668,6 +671,8 @@ function isSpecifierAnalysisNode(node: StructuralAstNode): boolean {
 		case "ForOfStatement":
 		case "Identifier":
 		case "MetaProperty":
+		case "JSXElement":
+		case "JSXFragment":
 			return true;
 		case "MemberExpression":
 		case "OptionalMemberExpression": {
@@ -1552,6 +1557,14 @@ interface ExtensionSourceReferences {
 	 * original form ({@link collectCommonJsMetaSpans}).
 	 */
 	readonly commonJsMetaSpans: readonly CommonJsMetaSpan[];
+	/**
+	 * The module's directive prologue holds `"use strict"`, spelled without an
+	 * escape. A transform of a CommonJS body drops the prologue, so the
+	 * transformed body states it again ({@link prepareGraphCommonJsDefinition}).
+	 */
+	readonly strictDirective: boolean;
+	/** The source holds a JSX element or fragment, which a JavaScript CommonJS body runs only transformed. */
+	readonly hasJsx: boolean;
 }
 
 /**
@@ -1941,6 +1954,8 @@ function collectExtensionSpecifierReferences(
 		escapesRequire,
 		hasImportMeta,
 		commonJsMetaSpans: hasImportMeta ? collectCommonJsMetaSpans(ast) : [],
+		strictDirective: ast.program.directives.some(directive => directive.value.value === "use strict"),
+		hasJsx: nodes.some(({ node }) => node.type === "JSXElement" || node.type === "JSXFragment"),
 	};
 }
 
@@ -2076,6 +2091,8 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 			escapesRequire,
 			hasImportMeta,
 			commonJsMetaSpans,
+			strictDirective,
+			hasJsx,
 		} = stored;
 		const isSpan = (value: unknown): boolean =>
 			isRecord(value) && typeof value.start === "number" && typeof value.end === "number";
@@ -2141,7 +2158,9 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 			!Array.isArray(commonJsMetaSpans) ||
 			!commonJsMetaSpans.every(
 				span => isSpan(span) && typeof span.form === "string" && Object.hasOwn(COMMONJS_META_TEXT, span.form),
-			)
+			) ||
+			typeof strictDirective !== "boolean" ||
+			typeof hasJsx !== "boolean"
 		) {
 			return null;
 		}
@@ -2164,6 +2183,8 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 			escapesRequire,
 			hasImportMeta,
 			commonJsMetaSpans: commonJsMetaSpans as CommonJsMetaSpan[],
+			strictDirective,
+			hasJsx,
 			hasCommonJsSyntax: row.commonjs_syntax === 1,
 		};
 	} catch {
@@ -2840,8 +2861,11 @@ type FactoryBindings = Pick<
 	"references" | "createRequireCallees" | "factoryValues" | "computedImports" | "builtinGetterCalls"
 >;
 
-/** The original-source facts that shape a CommonJS definition's wrapper ({@link CommonJsDefinition}). */
-type CommonJsFlags = Pick<ExtensionSourceAnalysis, "hasImportMeta">;
+/**
+ * The original-source facts that shape a CommonJS definition: its wrapper
+ * ({@link CommonJsDefinition}) and its transform ({@link prepareGraphCommonJsDefinition}).
+ */
+type CommonJsFlags = Pick<ExtensionSourceAnalysis, "hasImportMeta" | "strictDirective" | "hasJsx">;
 
 /** What a CommonJS rewrite reads of its module's analysis: what it binds, and how its body spells `import.meta`. */
 type CommonJsBindings = FactoryBindings & CommonJsFlags & Pick<ExtensionSourceAnalysis, "commonJsMetaSpans">;
@@ -4256,7 +4280,7 @@ function pinGraphCommonJsSource(
 			...bindFactories(source, modulePath, bindings, tags.context?.rank),
 			...commonJsMetaEdits(bindings),
 		]),
-		flags: { hasImportMeta: bindings.hasImportMeta },
+		flags: bindings,
 		specifierTargets: new Map(pins.map(pin => [pin.key, pin.replacement])),
 	};
 }
@@ -4290,7 +4314,7 @@ function rewriteExtensionSpecifiersFromCache(
 	}
 	return {
 		source: edits.length === 0 ? source : applySourceEdits(source, edits),
-		flags: { hasImportMeta: analysis.hasImportMeta },
+		flags: analysis,
 	};
 }
 
@@ -4484,8 +4508,6 @@ function reconcilePlainRecords(paths: Iterable<string>): void {
 		}
 	}
 }
-
-const commonJsTypeScriptTranspiler = new Bun.Transpiler({ loader: "ts" });
 
 /**
  * Node-compatible `require.cache` for graph-owned CommonJS: Bun's process-wide
@@ -5484,11 +5506,39 @@ export async function __collectLegacyPiExtensionSourcesForTests(
 }
 
 /**
+ * The loader with which Bun turns a CommonJS body of `targetPath` into the
+ * JavaScript that `new Function` runs, as Bun loads its extension: every
+ * TypeScript body, and a JavaScript one that holds JSX. Null for a body that
+ * runs as it is.
+ */
+function commonJsTransformLoader(targetPath: string, { hasJsx }: CommonJsFlags): StartupLoader | null {
+	switch (path.extname(targetPath)) {
+		case ".ts":
+		case ".mts":
+		case ".cts":
+			return "ts";
+		case ".tsx":
+			return "tsx";
+		case ".js":
+		case ".jsx":
+			return hasJsx ? "jsx" : null;
+		default:
+			return null;
+	}
+}
+
+/**
  * Prepare executable source in the module's metadata for the shared CommonJS
  * evaluator, which gives ESM imports and sibling `require()` calls the same
  * `module.exports` value and cycle-aware cache within its context, with the
  * original-source facts that shape its wrapper. An evaluation the context
  * already holds stays ({@link CommonJsContext}).
+ *
+ * A body that needs a transform takes this process's startup JSX and
+ * TypeScript settings ({@link startupTranspiler}). The automatic JSX runtime's
+ * import stays in the body, where `new Function` rejects it as Bun rejects it
+ * in its own CommonJS wrapper. The transform drops the directive prologue, so
+ * the body states an original `"use strict"` again.
  */
 function prepareGraphCommonJsDefinition(
 	metadata: CommonJsModuleMetadata,
@@ -5501,9 +5551,12 @@ function prepareGraphCommonJsDefinition(
 		commonJsSource = firstLineEnd === -1 ? "" : commonJsSource.slice(firstLineEnd + 1);
 	}
 
-	const executableSource = targetPath.endsWith(".cts")
-		? commonJsTypeScriptTranspiler.transformSync(commonJsSource)
-		: commonJsSource;
+	const loader = commonJsTransformLoader(targetPath, flags);
+	let executableSource = commonJsSource;
+	if (loader !== null) {
+		executableSource = startupTranspiler(loader).transformSync(commonJsSource);
+		if (flags.strictDirective) executableSource = `"use strict";\n${executableSource}`;
+	}
 	const sourceURL = metadata.key.replace(/[\r\n\u2028\u2029]/g, character => encodeURIComponent(character));
 	const definition = {
 		source: `${executableSource}\n//# sourceURL=${sourceURL}`,
@@ -5536,14 +5589,14 @@ async function prepareGraphCommonJsModule(
 		const analysis = getExtensionSourceAnalysis(source, targetPath);
 		body = {
 			source: applySourceEdits(source, commonJsMetaEdits(analysis)),
-			flags: { hasImportMeta: analysis.hasImportMeta },
+			flags: analysis,
 		};
 	}
 	return prepareGraphCommonJsDefinition(metadata, body, targetPath);
 }
 
 /** The transpilers that scan a module's exports, by loader ({@link exportsDefault}). */
-const exportScanners = new Map<string, Bun.Transpiler>([["ts", commonJsTypeScriptTranspiler]]);
+const exportScanners = new Map<string, Bun.Transpiler>();
 
 /**
  * Whether each source that {@link exportsDefault} scanned has a default
