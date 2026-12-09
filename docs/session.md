@@ -1108,7 +1108,9 @@ Other backends keep their stored head and may read the display head again when t
 When the first record does not end within the 4 KiB head, the adoption head is read again, up to 1 MiB.
 When it does not end within 1 MiB either, the header is the one `SessionManager.open`'s probe (`probeSessionFile`) reads: the whole transcript where the load parses it whole, and the stream up to its first record where the load streams it.
 
-On file and memory storage, which keep no title beside their bytes, listings take each row's identity and title from the header the load adopts. Slot titles override header titles, including a title after the 4 KiB boundary. An empty or whitespace-only title clears the listed title, and a non-string header title is treated as absent without hiding the session. A compaction summary does not replace a cleared title, but remains a fallback for a missing title when the load adopts no title slot. Welcome names can still fall back to the first prompt.
+On file and memory storage, which keep no title beside their bytes, listings take each row's identity and title from the header the load adopts. Slot titles override header titles, including a title after the 4 KiB boundary. An empty or whitespace-only title clears the listed title, and a non-string header title is treated as absent without hiding the session. Welcome names can still fall back to the first prompt.
+
+On every backend, a compaction summary remains a fallback for a missing title only when the load adopts no title slot. A cleared title slot suppresses that fallback.
 
 The changed answers include all of these classes, not just the original two boundary cases:
 
