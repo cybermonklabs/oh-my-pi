@@ -3,7 +3,8 @@ import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 const X = "01a1f800-1111-7000-8000-0000000000a1";
 const Y = "02b2e900-2222-7000-8000-0000000000b2";
@@ -30,12 +31,14 @@ for (const c of configs)
 			it.skipIf(!c.url)(
 				`a whole-id lookup reads its ${mode} table candidate: ${c.kind} ${scope}`,
 				async () => {
-					const temp = TempDir.createSync("rv4-lookup-");
-					const old = getAgentDir();
-					setAgentDir(temp.join("agent"));
-					const db = c.kind === "redis" ? undefined : await openLeaseDb(c.kind, c.url!);
+					await using cleanup = new AsyncDisposableStack();
+					const temp = cleanup.adopt(TempDir.createSync("rv4-lookup-"), dir => dir.removeSync());
+					useAgentDir(cleanup, temp.join("agent"));
+					const db = c.kind === "redis" ? undefined : cleanup.use(await openLeaseDb(c.kind, c.url!));
 					const client = c.kind === "redis" ? new RedisClient(c.url!) : undefined;
 					const prefix = `rv4-lookup:${crypto.randomUUID()}:`;
+					if (client) cleanup.defer(() => client.close());
+					if (client) await RedisSessionStorage.enablePathIndex({ client, prefix });
 					const reader = db
 						? await db.open({ claims: false })
 						: await RedisSessionStorage.create({ client: client!, prefix });
@@ -57,10 +60,14 @@ for (const c of configs)
 							await refresh();
 							if (mode === "late" && !wrote) {
 								wrote = true;
+								if (c.kind === "redis") expect(reader.existsSync(file)).toBe(false);
 								await writer.writeText(file, body);
 								await writer.drain();
 							}
 						};
+						// On Redis the lookup reads the directory and the id table in one operation, which calls no
+						// `reader.refresh`. So setup reads the earlier view and commits the late file before the lookup.
+						if (c.kind === "redis" && mode === "late") await reader.refresh();
 						const find = reader.findPathsById?.bind(reader);
 						let selected: string[] | undefined;
 						if (find)
@@ -87,14 +94,10 @@ for (const c of configs)
 						expect(found?.session.path).toBe(file);
 						expect(found?.session.id).toBe(X);
 					} finally {
-						if (db) await db[Symbol.asyncDispose]();
 						if (client) {
 							const keys = (await client.send("KEYS", [prefix + "*"])) as string[];
 							if (keys.length) await client.send("DEL", keys);
-							client.close();
 						}
-						setAgentDir(old);
-						temp.removeSync();
 					}
 				},
 				30_000,

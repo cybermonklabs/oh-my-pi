@@ -449,6 +449,27 @@ export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
 }
 
+/**
+ * What a scoped {@link SessionStorage.refresh} or {@link SessionStorage.load}
+ * reads: each directory of `dirs` with everything under it, at any depth,
+ * each path of `paths`, whether or not the store holds it, and each key
+ * prefix of `prefixes` (`<dir>/__advisor`, say): every path that starts with
+ * it, by one read of the same key range a directory reads, so the files of
+ * a directory that share a name prefix load without the rest of it. A
+ * directory reads the keys that start with its resolved path and a
+ * separator, and, when it is spelled otherwise (a relative session's
+ * artifacts directory, `./x`, `nested/../x`), the keys that start with it as
+ * spelled and a separator, where a session at that spelling writes its
+ * children; it answers for those alone. Another key spelled another way
+ * loads by its own key or by a prefix spelled as it is
+ * ({@link artifactsKeyPrefix} for a session's tree).
+ */
+export interface SessionStorageScope {
+	readonly dirs?: readonly string[];
+	readonly paths?: readonly string[];
+	readonly prefixes?: readonly string[];
+}
+
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
@@ -528,11 +549,62 @@ export interface SessionStorage {
 	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
-	 * backend since this storage loaded it. Listing and lookup entry points
-	 * call it before they read that view. File and memory backends read the
-	 * live state already and omit it.
+	 * backend since this storage loaded it. Without `scope` it reads every
+	 * path the store holds (the callers that need every session: the
+	 * all-projects picker, {@link listAllSync}'s callers, gc); with one, only
+	 * the paths `scope` names, which the view then holds as loaded. Listing and
+	 * lookup entry points call it before they read that view. File and memory
+	 * backends read the live state already and omit it.
 	 */
-	refresh?(): Promise<void>;
+	refresh?(scope?: SessionStorageScope): Promise<void>;
+	/**
+	 * {@link refresh} of only what `scope` names that the synchronous view has
+	 * not loaded yet: a caller that needs a path or directory loaded, and not
+	 * read again, before a synchronous call on it. File and memory backends
+	 * omit it.
+	 */
+	load?(scope: SessionStorageScope): Promise<void>;
+	/**
+	 * Whether the synchronous calls ({@link existsSync}, {@link statSync}, the
+	 * listings, the synchronous writes) answer for `path`: on a key-indexed
+	 * store, whether it loaded `path`, a key prefix of it, a directory whose key range starts it, or every path. A
+	 * caller about to make such a call where it cannot wait (a synchronous
+	 * write) asks this first and {@link load}s what is missing before it calls.
+	 * File and memory backends omit it: they answer for every path.
+	 */
+	isLoaded?(path: string): boolean;
+	/**
+	 * Take one hold on what a {@link load} or {@link refresh} of `path` by its key gave: a session that opens
+	 * `path` holds it until it closes, and gives it back with {@link releasePath}. Key-indexed backends implement
+	 * it; file and memory backends, which keep no view, omit it.
+	 */
+	holdPath?(path: string): void;
+	/**
+	 * Give back one hold {@link holdPath} took. Once no session holds `path`, no directory load, key prefix load or
+	 * whole load covers it, no writer is open on it, no write of it is queued or in flight, and no claim of this
+	 * storage holds it, the storage keeps nothing of it: the synchronous calls stop answering for it (a later one
+	 * throws `SessionIndexScopeError` until `path` is loaded again), so a process that opens and closes many
+	 * sessions does not grow with them. Key-indexed backends implement it; file and memory backends omit it.
+	 */
+	releasePath?(path: string): void;
+	/**
+	 * The keys directly inside the directory of `prefix` whose names start
+	 * with its last segment: the files a {@link load} of `prefixes: [prefix]`
+	 * read, visiting only the entries of that directory. `prefix` must be
+	 * loaded, by itself, with its directory or one above it, or whole; else
+	 * it throws `SessionIndexScopeError`. Only key-indexed backends implement
+	 * it; a caller without it lists the directory.
+	 */
+	listPrefixSync?(prefix: string): string[];
+	/**
+	 * Every key under `prefix` ({@link artifactsKeyPrefix} of a session's artifacts directory), at any depth and
+	 * exactly as spelled, whose name matches `pattern` (one segment, such as `"*.jsonl"` or `"*"`): one session's
+	 * stored tree, without the keys of another spelling of its directory. `prefix` must be loaded, by a {@link load}
+	 * of `prefixes: [prefix]`, a directory whose key range starts it, or whole; else it throws
+	 * `SessionIndexScopeError`. Key-indexed and memory backends implement it; file backends, where every spelling of
+	 * a directory is one directory, omit it, and a tree walk lists the directory there.
+	 */
+	listUnderSync?(prefix: string, pattern: string): string[];
 	/**
 	 * Every path the store holds, at any depth and under any root (custom
 	 * `--session` paths included). Only key-indexed backends implement it:
@@ -564,6 +636,20 @@ export interface SessionStorage {
 	 * `undefined`, as a storage without the table does.
 	 */
 	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * {@link refresh} of `scope` and {@link findPathsById} of `id` as one operation, for a lookup that needs both
+	 * (a whole-id resume: the role's own directory, then the id table). The id is read afresh at every call, from
+	 * the same read of the store as the scope's rows, in which the store decides again whether its id table may be
+	 * read: no answer of an earlier call is kept. It answers as {@link findPathsById} does. Only a store that reads
+	 * both at once implements it (Redis storage, in one script); a caller without it makes the two calls.
+	 * If no id table may be read, `fallbackDirs` are refreshed in this operation too (the sessions root for a
+	 * global by-name fallback); they are not loaded when the id table is available.
+	 */
+	refreshAndFindPathsById?(
+		scope: SessionStorageScope,
+		id: string,
+		fallbackDirs?: readonly string[],
+	): Promise<SessionStorageIndexEntry[] | undefined>;
 
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
@@ -615,6 +701,12 @@ export interface SessionStorage {
 		suffixBytes: number,
 	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]>;
 	/**
+	 * {@link readTextSlices}' head window of each of `paths`, keyed by path; a path the store does not hold is
+	 * left out. Optional: SQL reads many heads in one statement; Redis overlaps bounded per-path reads.
+	 * A caller of a storage without it reads each head with {@link readTextSlices}.
+	 */
+	readTextHeads?(paths: readonly string[], prefixBytes: number): Promise<Map<string, string>>;
+	/**
 	 * The UTF-8 text from byte `offset` to the end, and the size in bytes the
 	 * read observed; an offset at or past the end reads as `""`. Optional:
 	 * {@link readSessionTextFrom} falls back to a whole read on backends that
@@ -637,6 +729,39 @@ export interface SessionStorage {
 	 * record.
 	 */
 	readChunks?(path: string, fromByte: number, view: "stored"): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * {@link readText} of `path`, read afresh by its key: the store is read whether or not this storage's view holds
+	 * the path, after this storage's own queued writes of it, and the view takes the path's stored size and time, or
+	 * its absence, from that same read, as {@link refresh} of `paths: [path]` would load them; a missing path
+	 * rejects with ENOENT. A caller that needs the view of the path fresh where it reads it (a session's open) makes
+	 * no other read for it. Only a key-indexed store whose reads give the size and time with the bytes implements it
+	 * (Redis storage), always with {@link readChunksRefreshing}.
+	 */
+	readTextRefreshing?(path: string): Promise<string>;
+	/**
+	 * With `view` `"stored"`, as {@link readText} with its `"stored"` view: the text as stored and the title the read
+	 * without `view` lays over its head, from the same read.
+	 */
+	readTextRefreshing?(path: string, view: "stored"): Promise<SessionStorageFullRead>;
+	/**
+	 * @internal Refreshing loader read: the whole text only below `maxBytes`; otherwise `undefined`, after
+	 * refreshing the stored size and time. Optional, and supplied only with `readChunksRefreshing`.
+	 * A missing file still throws ENOENT and other read errors still propagate.
+	 */
+	readTextRefreshingCapped?(path: string, maxBytes: number): Promise<string | undefined>;
+	/** @internal With `view` `"stored"`, the whole read as {@link readTextRefreshing} with that view gives it. */
+	readTextRefreshingCapped?(
+		path: string,
+		maxBytes: number,
+		view: "stored",
+	): Promise<SessionStorageFullRead | undefined>;
+	/**
+	 * {@link readChunks} of `path` from its start, read afresh by its key as {@link readTextRefreshing} reads it: the
+	 * view takes the path's stored size and time from the read's first window, before its first byte.
+	 */
+	readChunksRefreshing?(path: string): AsyncIterable<Uint8Array>;
+	/** With `view` `"stored"`, as {@link readChunks} with that view: the read's start record, then the stored bytes. */
+	readChunksRefreshing?(path: string, view: "stored"): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
@@ -2598,6 +2723,110 @@ function matchesPatternSegment(name: string, pattern: string): boolean {
 	return name === pattern;
 }
 
+/** The unsent prompt draft a session keeps in its artifacts directory. */
+export const SESSION_DRAFT_NAME = "draft.txt";
+/** Beside the draft: the session file was written only so that the draft has a session to belong to. */
+export const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
+
+/**
+ * The key prefix of everything a store keeps under the artifacts directory `stem` of a session (its key without
+ * `.jsonl`): the stem as the session's key spells it, and a separator. A store that keeps keys as given holds one
+ * session's tree (its subagent transcripts, its draft) exactly under it, so `target.jsonl`, `./target.jsonl` and the
+ * absolute key they resolve to each have a tree of their own, though all three name one directory on disk.
+ */
+export function artifactsKeyPrefix(stem: string): string {
+	return stem.endsWith(path.sep) ? stem : `${stem}${path.sep}`;
+}
+
+/**
+ * The scope a {@link SessionStorage.refresh} or {@link SessionStorage.load} reads to hold the stored trees of the
+ * artifacts directories `stems` whole: each stem that is already its resolved path by its directory, as before, and
+ * any other by its own key prefix ({@link artifactsKeyPrefix}) alone, without the resolved range a directory load of
+ * it would read too.
+ */
+export function artifactsTreeScope(...stems: string[]): { dirs: string[]; prefixes: string[] } {
+	const dirs: string[] = [];
+	const prefixes: string[] = [];
+	for (const stem of stems) {
+		if (path.resolve(stem) === stem) dirs.push(stem);
+		else prefixes.push(artifactsKeyPrefix(stem));
+	}
+	return { dirs, prefixes };
+}
+
+/**
+ * The key of `name` in the artifacts directory `stem` of a session `storage` holds. On a store that keeps keys as
+ * given it is {@link artifactsKeyPrefix} and the name, so the child stays in its own session's tree: `path.join`
+ * drops a `./` and folds `nested/..`, which files the child in another key's tree. On file storage, where every
+ * spelling names one file, it is `path.join`, as before.
+ */
+export function artifactKey(storage: SessionStorage, stem: string, name: string): string {
+	return storage instanceof FileSessionStorage ? path.join(stem, name) : `${artifactsKeyPrefix(stem)}${name}`;
+}
+
+/**
+ * The artifacts directories whose stored key ranges a copy and a move of the tree under `stem` (a session's key
+ * without `.jsonl`) select on a store that keeps keys as given: `stem` as its key spells it, where every new child
+ * and draft is written ({@link artifactKey}); its lexical normalization (`path.normalize`: the spelling `path.join`
+ * gave a forked child and a draft); its absolute spelling (`path.resolve`: the key `SessionManager.open` gave a new
+ * child); and its path from the process's cwd. Spellings that name one range are read once, and an empty spelling
+ * (the path from the cwd of a stem that is the cwd itself) is never read, so no range holds every key; no store is
+ * scanned. A key spelled under the directory in any other way (`nested/../n/x.jsonl` for `./n`, or a bare relative
+ * key beside the stem `.`) is under none of them and stays where it is. A delete selects none of these: it takes
+ * the stem's own raw prefix, as it always has.
+ */
+export function artifactsTreeStems(stem: string): string[] {
+	const resolved = path.resolve(stem);
+	const stems: string[] = [];
+	const prefixes = new Set<string>();
+	for (const spelling of [stem, path.normalize(stem), resolved, path.relative(process.cwd(), resolved)]) {
+		if (spelling === "") continue;
+		const prefix = artifactsKeyPrefix(spelling);
+		if (prefixes.has(prefix)) continue;
+		prefixes.add(prefix);
+		stems.push(spelling);
+	}
+	return stems;
+}
+
+/** A stored key a copy or a move of a tree takes, and the rest of it past the prefix of the range it was read from. */
+export interface ArtifactsTreeKey {
+	key: string;
+	rest: string;
+}
+
+/**
+ * The stored keys a copy or a move of the tree under `stem` takes: every key `list` gives for the range of each of
+ * {@link artifactsTreeStems}, whichever session's key spells it, each with its rest past that range's prefix (where
+ * the copy or the move places it under the destination's own prefix). A draft or draft-only marker the session
+ * holds at its own key wins: another spelling's at the root of its range stays where it is. `list` answers one key
+ * prefix from what the storage loaded.
+ */
+export function artifactsTreeKeys(
+	storage: SessionStorage,
+	stem: string,
+	list: (prefix: string) => readonly string[],
+): ArtifactsTreeKey[] {
+	const selected = new Map<string, string>();
+	const heldOwn = new Set<string>();
+	for (const spelling of artifactsTreeStems(stem)) {
+		const prefix = artifactsKeyPrefix(spelling);
+		const keys = list(prefix);
+		if (spelling === stem) {
+			for (const key of keys) selected.set(key, key.slice(prefix.length));
+			for (const name of [SESSION_DRAFT_NAME, DRAFT_ONLY_SESSION_MARKER]) {
+				if (selected.has(artifactKey(storage, stem, name))) heldOwn.add(name);
+			}
+			continue;
+		}
+		for (const key of keys) {
+			const rest = key.slice(prefix.length);
+			if (!selected.has(key) && !heldOwn.has(rest)) selected.set(key, rest);
+		}
+	}
+	return [...selected].map(([key, rest]) => ({ key, rest }));
+}
+
 /**
  * Name of `key` relative to `resolvedDir` (a `path.resolve`d directory),
  * slash-joined, when it sits exactly `segments` levels inside it; else
@@ -2925,6 +3154,14 @@ export class MemorySessionStorage implements SessionStorage {
 
 	listDirsSync(dir: string): string[] {
 		return childDirNames(path.resolve(dir), this.#files.keys());
+	}
+
+	listUnderSync(prefix: string, pattern: string): string[] {
+		const keys: string[] = [];
+		for (const key of this.#files.keys()) {
+			if (key.startsWith(prefix) && matchesPatternSegment(path.basename(key), pattern)) keys.push(key);
+		}
+		return keys;
 	}
 
 	listAllSync(): string[] {

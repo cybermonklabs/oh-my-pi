@@ -215,6 +215,22 @@ export interface SessionBlobTier {
 	 * transcript gc read) lacks. Without `apply`, only counts.
 	 */
 	sweep(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep>;
+	/**
+	 * Whether the tier's references are complete: a full backfill (`omp gc --blobs --backfill-refs`) wrote
+	 * the references of every stored session's blobs and then this mark, so `gc` takes the blobs stored
+	 * sessions name from the references instead of reading every transcript. Optional: a tier without it is
+	 * never marked.
+	 */
+	referencesComplete?(): Promise<boolean>;
+	/** Write the mark {@link referencesComplete} reads; only once every stored session's references are written. */
+	markReferencesComplete?(): Promise<void>;
+	/**
+	 * The backfill's {@link reference}: record that `sessionPath` names those of `hashes` the tier holds, under
+	 * no session's claim, so a session another process holds gets them too (a reference only keeps a blob).
+	 */
+	backfillReferences?(sessionPath: string, hashes: readonly string[]): Promise<void>;
+	/** Of `hashes`, the ones a session's reference names. */
+	referenced?(hashes: readonly string[]): Promise<Set<string>>;
 }
 
 /** What {@link SessionBlobTier.sweep} found and deleted. */

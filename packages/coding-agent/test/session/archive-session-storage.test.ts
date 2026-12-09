@@ -151,6 +151,8 @@ async function seed(backend: Backend): Promise<Seeded> {
 		const opened = await openLeaseDb(backend.name, backend.url ?? "");
 		db = opened;
 		writer = await opened.open();
+		// The store loads no row when it opens; the session managers below write synchronously in their directories.
+		await writer.refresh?.();
 		reader = () => opened.open();
 	}
 	// What main.ts installs for the configured storage.

@@ -2332,6 +2332,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		logger.time("sessionManager", () =>
 			SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, agentDir)),
 		);
+	// A key-indexed store answers synchronous calls only for paths it loaded: load the session file by its key, for a
+	// manager a caller passed in (a security scan's, an ACP client's) as much as one made here, before anything writes.
+	await sessionManager.loadSessionScope();
 	// Bind before the first write below: every write masks by this session's settings, with the
 	// secrets.yml of the agent dir the provider obfuscator reads.
 	sessionManager.setStoreMasking({ enabled: () => cfgSecretsMaskSessionStore.get(settings), agentDir });
@@ -5936,10 +5939,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// runs after the session is live, so `--resume` no longer scales with the
 		// advisor transcript size (issue #9553). A session that held no entry ran no
 		// turn, so no advisor transcript of it exists for a refresh to bring in: the
-		// index the store loaded when it opened in this launch is complete for its
-		// directory, and the scan reads it as it stands. A session with entries
-		// refreshes it: its previous process may have written advisor transcripts after
-		// this launch loaded the index (while this launch waited for that process's lease).
+		// index this launch loaded for its directory is complete for the session's own
+		// subdirectory, and the scan reads it as it stands. A session with entries
+		// refreshes that subdirectory: its previous process may have written advisor
+		// transcripts after this launch loaded it (while this launch waited for that process's lease).
 		session.beginInitialAdvisorCostRestore({ refresh: sessionHadEntries });
 		// Lines already seen follow the live context on their own (`getContextMessages`); a new session file starts over.
 		if (spotlightExperiment) session.registerSessionChangeCallback(() => spotlightExperiment.onSessionChange());

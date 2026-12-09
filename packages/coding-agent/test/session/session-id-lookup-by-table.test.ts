@@ -30,6 +30,7 @@ import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-age
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { useAgentDir } from "../helpers/settings-test-state";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -88,54 +89,71 @@ function lines(entries: object[]): string {
 }
 
 let tempDir: TempDir | undefined;
-let agentState: AsyncDisposableStack;
+let agentCleanup: AsyncDisposableStack;
 
-beforeEach(async () => {
-	await using acquired = new AsyncDisposableStack();
-	agentState = acquired;
-	tempDir = acquired.adopt(TempDir.createSync("@omp-session-id-by-table-"), dir => dir.remove());
-	useAgentDir(acquired, tempDir.join("agent"));
-	agentState = acquired.move();
+beforeEach(() => {
+	agentCleanup = new AsyncDisposableStack();
+	tempDir = agentCleanup.adopt(TempDir.createSync("@omp-session-id-by-table-"), dir => dir.removeSync());
+	useAgentDir(agentCleanup, tempDir.join("agent"));
 });
 
 afterEach(async () => {
-	await agentState.disposeAsync();
+	await agentCleanup.disposeAsync();
 	tempDir = undefined;
 });
 
-/** A store, a store to open beside it on the same tables or keys, and their disposal. */
-async function openStore(
-	store: (typeof STORES)[number] | { kind: "file" },
-): Promise<{ storage: SessionStorage; another(): Promise<SessionStorage>; dispose(): Promise<void> }> {
-	await using acquired = new AsyncDisposableStack();
-	let storage: SessionStorage;
-	let another: () => Promise<SessionStorage>;
+/**
+ * A store (one of {@link STORES}, which keep an id table, or file storage, which keeps none), a store to open beside it
+ * on the same tables or keys, a way to set a stored file's mtime directly, and their disposal.
+ *
+ * Changed: `setMtime`. On the merged code a write first reads its own path by its key (R2's load
+ * path), and that read raises the store's next mtime above the stored one, so a store that read a row at mtime m
+ * writes above m. The two rewrite cases set the rewritten row's mtime back to the first write's by a direct command
+ * on the fixture, so the rewrite still lands with the same size and mtime; every assertion is as the test was written.
+ */
+async function openStore(store: (typeof STORES)[number] | { kind: "file" }): Promise<{
+	storage: SessionStorage;
+	another(): Promise<SessionStorage>;
+	setMtime(file: string, mtimeMs: number): Promise<void>;
+	dispose(): Promise<void>;
+}> {
+	const cleanup = agentCleanup.use(new AsyncDisposableStack());
 	if (store.kind === "file") {
-		storage = new FileSessionStorage();
-		another = async () => new FileSessionStorage();
-	} else if (store.kind === "redis") {
+		return {
+			storage: new FileSessionStorage(),
+			another: async () => new FileSessionStorage(),
+			async setMtime(file, mtimeMs) {
+				await fs.promises.utimes(file, mtimeMs / 1000, mtimeMs / 1000);
+			},
+			dispose: () => cleanup.disposeAsync(),
+		};
+	}
+	if (store.kind === "redis") {
 		const client = new RedisClient(store.url ?? "");
 		const prefix = `omp-test:id-by-table:${crypto.randomUUID()}:`;
-		acquired.defer(async () => {
-			try {
-				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length > 0) await client.send("DEL", keys);
-			} finally {
-				client.close();
-			}
-		});
-		storage = await RedisSessionStorage.create({ client, prefix });
-		another = () => RedisSessionStorage.create({ client, prefix });
-	} else {
-		const db: LeaseDb = acquired.use(await openLeaseDb(store.kind, store.url ?? ""));
-		// The first store creates the C index; the test stores observe its presence at open.
-		await (await db.open({ claims: false })).drain();
-		if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
-		storage = await db.open({ claims: false });
-		another = () => db.open({ claims: false });
+		cleanup.defer(() => cleanupRedisPrefix(client, prefix));
+		await RedisSessionStorage.enablePathIndex({ client, prefix });
+		return {
+			storage: await RedisSessionStorage.create({ client, prefix }),
+			another: () => RedisSessionStorage.create({ client, prefix }),
+			async setMtime(file, mtimeMs) {
+				await client.send("HSET", [`${prefix}meta`, file, String(mtimeMs)]);
+			},
+			dispose: () => cleanup.disposeAsync(),
+		};
 	}
-	const resources = acquired.move();
-	return { storage, another, dispose: () => resources.disposeAsync() };
+	const db: LeaseDb = cleanup.use(await openLeaseDb(store.kind, store.url ?? ""));
+	// The store that makes the tables makes the C index with them; dropped, the next store opens without it.
+	await (await db.open({ claims: false })).drain();
+	if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
+	return {
+		storage: await db.open({ claims: false }),
+		another: () => db.open({ claims: false }),
+		async setMtime(file, mtimeMs) {
+			await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
+		},
+		dispose: () => cleanup.disposeAsync(),
+	};
 }
 
 describe("a whole session id found by the id table", () => {
@@ -179,7 +197,7 @@ describe("a lookup after another store rewrote a file with the same size and mti
 			`opens the session the file holds now, by its whole id and by an id prefix, on ${store.name}`,
 			async () => {
 				if (!tempDir) throw new Error("no temporary directory");
-				const { storage: byId, another, dispose } = await openStore(store);
+				const { storage: byId, another, setMtime, dispose } = await openStore(store);
 				const realNow = Date.now;
 				try {
 					// Each kind of lookup reads through a store of its own, whose listing cache only that kind
@@ -212,6 +230,7 @@ describe("a lookup after another store rewrote a file with the same size and mti
 					expect(await lookup(byPrefix, X.slice(0, 8))).toBe(`current.jsonl ${X}`);
 					const before = byId.statSync(file);
 					await writeAt(rewriter, Y);
+					await setMtime(file, time);
 					await byId.refresh?.();
 					const after = byId.statSync(file);
 					// The case holds only while a stat cannot tell the two bodies apart.
@@ -247,7 +266,7 @@ describe("a continuation search after another store rewrote a later file with th
 			`follows the continuation the stored bytes record, on ${store.name}`,
 			async () => {
 				if (!tempDir) throw new Error("no temporary directory");
-				const { storage: reader, another, dispose } = await openStore(store);
+				const { storage: reader, another, setMtime, dispose } = await openStore(store);
 				const realNow = Date.now;
 				try {
 					// Each write of a later file comes from a store of its own, opened before any write: a store
@@ -320,6 +339,7 @@ describe("a continuation search after another store rewrote a later file with th
 						const before = await followed();
 						const first = await stat();
 						await writeLater(to);
+						await setMtime(later, at);
 						// The case holds only while a stat cannot tell the two bodies apart.
 						expect(await stat()).toEqual(first);
 						results.push({ name, before, after: await followed() });

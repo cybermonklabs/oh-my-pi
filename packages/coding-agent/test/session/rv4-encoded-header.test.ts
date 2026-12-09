@@ -13,6 +13,7 @@ for (const c of [
 		const db = c.kind === "redis" ? undefined : await openLeaseDb(c.kind, c.url!);
 		const client = c.kind === "redis" ? new RedisClient(c.url!) : undefined;
 		const prefix = `rv4-encoded:${crypto.randomUUID()}:`;
+		if (client) await RedisSessionStorage.enablePathIndex({ client, prefix });
 		const storage = db
 			? await db.open({ claims: false })
 			: await RedisSessionStorage.create({ client: client!, prefix });
@@ -24,6 +25,9 @@ for (const c of [
 				if (way === "full") await storage.writeText(file, body);
 				if (way === "staged") await storage.writeLinesAtomic(file, [body]);
 				if (way === "append") {
+					// Changed: a store loads no path when it opens, and openWriter is synchronous, so the
+					// path is loaded by its key first (on SQL the store this file opens loads its paths; Redis does not).
+					await storage.load?.({ paths: [file] });
 					const w = storage.openWriter(file);
 					try {
 						await w.append(body.slice(0, -1));

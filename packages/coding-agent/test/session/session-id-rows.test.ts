@@ -253,13 +253,19 @@ async function redisHarness(
 	const prefix = `omp-test:id-rows:${crypto.randomUUID()}:`;
 	const client = new RedisClient(url);
 	await seed?.(client, prefix);
+	await RedisSessionStorage.enablePathIndex({ client, prefix });
 	const storage = await RedisSessionStorage.create({ client, prefix });
+	await storage.refresh();
 	const order = `${prefix}id:`;
 	return {
 		client,
 		prefix,
 		storage,
-		another: () => RedisSessionStorage.create({ client, prefix }),
+		another: async () => {
+			const other = await RedisSessionStorage.create({ client, prefix });
+			await other.refresh();
+			return other;
+		},
 		async rows() {
 			const rows = Object.entries(await client.hgetall(`${prefix}ids`))
 				.map(([path, id]): Row => [path, id])
@@ -273,7 +279,9 @@ async function redisHarness(
 				ids.length === 0 ? [] : [order, ...ids.map(id => `${order}${id}`)].sort(),
 			);
 			for (const [id, members] of paths) {
-				expect(((await client.send("SMEMBERS", [`${order}${id}`])) as string[]).sort()).toEqual(members.sort());
+				expect(((await client.send("ZRANGE", [`${order}${id}`, "0", "-1"])) as string[]).sort()).toEqual(
+					members.sort(),
+				);
 			}
 			return rows;
 		},
@@ -1431,11 +1439,11 @@ describe("session id rows", () => {
 			await client.del(`${prefix}meta`);
 			await storage.writeText(file, `${header(ID_A)}${turn("kept")}`);
 			await storage.drain();
-			// A user that may not run SADD or HDEL: a write that would add the row, and a delete that would drop the
+			// A user that may not run ZADD or HDEL: a write that would add the row, and a delete that would drop the
 			// file's metadata, are refused whole.
 			const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
 			const secret = Bun.randomUUIDv7();
-			await client.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-sadd", "-hdel"]);
+			await client.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-zadd", "-hdel"]);
 			const url = new URL(REDIS_URL ?? "");
 			url.username = user;
 			url.password = secret;
@@ -1496,6 +1504,7 @@ describe("session id rows", () => {
 			expect((await storage.findPathsByIdPrefix("01a1f69a"))?.map(entry => entry.path)).toEqual([unnamed]);
 			// Once: a file an older build writes after the fill gets no row from a later open.
 			const late = `/sessions/--elsewhere--/2026-12-05T00-00-00-002Z_${ID_B}.jsonl`;
+			await RedisSessionStorage.disablePathIndex({ client, prefix });
 			await older(client, prefix, late, `${header(ID_B)}${turn("late")}`);
 			await RedisSessionStorage.create({ client, prefix });
 			expect(await client.hget(`${prefix}ids`, late)).toBeNull();
@@ -1532,7 +1541,7 @@ describe("session id rows", () => {
 				unlink: storage => storage.unlink(P0),
 				deleteWithArtifacts: storage => storage.deleteSessionWithArtifacts(P0),
 			};
-			const commands = ["set", "append", "rename", "hset", "hdel", "sadd", "srem", "zadd", "zrem", "del", "persist"];
+			const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
 			// Every key under the prefix, by its type, but a streamed write's staging key.
 			const snapshot = async (prefix: string): Promise<string> => {
 				const keys = ((await admin.send("KEYS", [`${prefix}*`])) as string[])
@@ -1559,7 +1568,7 @@ describe("session id rows", () => {
 					const path = key.slice(`${prefix}file:`.length);
 					const id = storedSessionId((await admin.get(key)) ?? "");
 					if (id === undefined) continue;
-					const member = Number(await admin.send("SISMEMBER", [`${prefix}id:${id}`, path]));
+					const member = Number((await admin.send("ZSCORE", [`${prefix}id:${id}`, path])) !== null);
 					const ordered = await admin.send("ZSCORE", [`${prefix}id:`, id]);
 					if (member !== 1 || ordered === null) missing.push(path);
 				}
@@ -1577,6 +1586,7 @@ describe("session id rows", () => {
 						await seeding.writeText(P1, `${header(ID_B)}${turn("p1")}`);
 						await seeding.writeText(P3, TITLE_SLOT);
 						await seeding.drain();
+						await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 						const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
 						const secret = Bun.randomUUIDv7();
 						await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
@@ -1642,7 +1652,7 @@ describe("session id rows", () => {
 					}
 				},
 			};
-			const commands = ["set", "append", "rename", "hset", "hdel", "sadd", "srem", "zadd", "zrem", "del", "persist"];
+			const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
 			// The stored files whose header's id, whole or as a prefix, does not find them.
 			const unreachable = async (prefix: string): Promise<string[]> => {
 				const reader = await RedisSessionStorage.create({ client: admin, prefix });
@@ -1673,6 +1683,7 @@ describe("session id rows", () => {
 							);
 							await seeding.writeText(P1, `${header(ID_B)}${turn("p1")}`);
 							await seeding.drain();
+							await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 							const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
 							const secret = Bun.randomUUIDv7();
 							await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
@@ -1750,8 +1761,8 @@ describe("session id rows", () => {
 					filled: await admin.get(`${prefix}ids-filled`),
 					rows: await admin.hgetall(`${prefix}ids`),
 				}).toEqual({ text: `${header(ID_A)}${turn("older")}`, filled: null, rows: {} });
-				// A store that may write fills the rows at its open; the reader then finds the file by its id.
-				await RedisSessionStorage.create({ client: admin, prefix });
+				// The operator enables the prefix; the already-open reader then finds the file by its id.
+				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 				expect((await storage.findPathsById(ID_A))?.map(entry => entry.path)).toEqual([file]);
 			} finally {
 				reader.close();

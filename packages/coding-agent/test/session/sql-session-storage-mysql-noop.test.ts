@@ -76,8 +76,8 @@ function mysqlFake(): {
 			if (sql.startsWith("CREATE TABLE") || sql.startsWith("ALTER TABLE")) return mysqlResult(0);
 			// A fresh table: the column probe finds nothing, so the store adds every column.
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
-			// Every fake row already carries its byte_len, so nothing needs a backfill.
-			if (sql.startsWith("SELECT 1 AS unmeasured")) return mysqlResult(0);
+			// The start that adds byte_len measures the rows written before it: this fresh table has none.
+			if (sql.startsWith("UPDATE omp_session_files SET byte_len = ")) return mysqlResult(0);
 			// The blob and reference tables' keys, as docs/session.md gives them.
 			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
 				return mysqlResult(

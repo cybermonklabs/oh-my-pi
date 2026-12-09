@@ -86,6 +86,9 @@ const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 		})
 	: new FileSessionStorage();
 setDefaultSessionStorage(storage);
+// A store loads no row when it opens; this process's ops read and write paths across directories synchronously,
+// so it loads every row first, as a store that loaded them when it opened did.
+await storage.refresh?.();
 if (config.holderLookupMs !== undefined) {
 	const lookup = storage.sessionClaimHolder?.bind(storage);
 	const delayMs = config.holderLookupMs;
@@ -209,6 +212,8 @@ async function contest(file: string): Promise<() => Promise<void>> {
 					table: config.table,
 					leaseTable: config.leaseTable,
 				});
+	// Every row loaded, as an older build's store loaded them when it opened.
+	await other.refresh?.();
 	let n = 0;
 	const foreign = async () => {
 		n++;

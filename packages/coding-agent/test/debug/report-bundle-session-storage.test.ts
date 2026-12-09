@@ -115,6 +115,85 @@ describe("debug report bundle over the session storage", () => {
 		expect([...texts.values()].some(text => text.includes(otherSecret))).toBe(false);
 	});
 
+	it("bundles a relative session's children under every spelling of its directory (sql)", async () => {
+		// If this regresses, a debug report of a session stored at a relative key bundles only the children stored
+		// under that key's own spelling, and leaves out a subagent transcript the store holds under another spelling of
+		// the same directory (its absolute key, or the key without `./`), which the bundle held before.
+		const root = await reportRoot();
+		const storage = await openSql();
+		setDefaultSessionStorage(storage);
+		const project = path.join(root, "project");
+		await fs.mkdir(project);
+		const cwd = process.cwd();
+		process.chdir(project);
+		try {
+			// The cwd as the process resolves relative keys against it (a temp dir may be reached through a symlink).
+			const here = process.cwd();
+			const sessionFile = `.${path.sep}n.jsonl`;
+			const children = new Map([
+				[`.${path.sep}n${path.sep}Own.jsonl`, '{"type":"session","id":"Own"}\n'],
+				[path.join(here, "n", "Abs.jsonl"), '{"type":"session","id":"Abs"}\n'],
+				[`n${path.sep}Plain.jsonl`, '{"type":"session","id":"Plain"}\n'],
+			]);
+			await storage.writeText(sessionFile, '{"type":"session","id":"RELATIVE"}\n');
+			for (const [key, content] of children) await storage.writeText(key, content);
+
+			const result = await createReportBundle({ sessionFile, storage });
+			const texts = await archiveTexts(result.path);
+			await fs.rm(result.path, { force: true });
+
+			expect({
+				session: texts.get("session.jsonl"),
+				own: texts.get("artifacts/Own.jsonl"),
+				absolute: texts.get("artifacts/Abs.jsonl"),
+				plain: texts.get("artifacts/Plain.jsonl"),
+			}).toEqual({
+				session: '{"type":"session","id":"RELATIVE"}\n',
+				own: '{"type":"session","id":"Own"}\n',
+				absolute: '{"type":"session","id":"Abs"}\n',
+				plain: '{"type":"session","id":"Plain"}\n',
+			});
+		} finally {
+			process.chdir(cwd);
+		}
+	});
+
+	it("loads a session tree outside the sessions directory before bundling it from another sql client", async () => {
+		// If this regresses, a report made on a client of a shared database that has not loaded the session's
+		// directory (not the client that wrote it) fails, or leaves the subagent transcripts out of the bundle.
+		const root = await reportRoot();
+		const databasePath = path.join(root, "sessions.db");
+		const writerClient = new SQL(`sqlite:${databasePath}`);
+		clients.push(writerClient);
+		const writer = await SqlSessionStorage.create({ client: writerClient });
+		const sessionFile = path.join(root, "elsewhere", "2026-11-02T00-00-00_CURRENT.jsonl");
+		const artifactsDir = sessionFile.slice(0, -6);
+		await writer.writeText(sessionFile, '{"type":"session","id":"CURRENT"}\n');
+		await writer.writeText(path.join(artifactsDir, "SubTask.jsonl"), '{"type":"session","id":"SubTask"}\n');
+		await writer.writeText(
+			path.join(artifactsDir, "SubTask", "SubTask.Nested.jsonl"),
+			'{"type":"session","id":"Nested"}\n',
+		);
+		await writer.drain();
+		const readerClient = new SQL(`sqlite:${databasePath}`);
+		clients.push(readerClient);
+		const reader = await SqlSessionStorage.create({ client: readerClient });
+
+		const result = await createReportBundle({ sessionFile, storage: reader });
+		const texts = await archiveTexts(result.path);
+		await fs.rm(result.path, { force: true });
+
+		expect({
+			session: texts.get("session.jsonl"),
+			child: texts.get("artifacts/SubTask.jsonl"),
+			nested: texts.get("artifacts/SubTask/SubTask.Nested.jsonl"),
+		}).toEqual({
+			session: '{"type":"session","id":"CURRENT"}\n',
+			child: '{"type":"session","id":"SubTask"}\n',
+			nested: '{"type":"session","id":"Nested"}\n',
+		});
+	});
+
 	it.each(backends)(
 		"clears only old tool artifacts and keeps every transcript under the %s storage",
 		async (_name, open) => {

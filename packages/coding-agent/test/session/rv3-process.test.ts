@@ -83,7 +83,7 @@ for (const c of configs)
 					previous = String((await db!.sql("SELECT @@global.transaction_isolation AS level"))[0].level);
 					await db!.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${c.isolation}`);
 				}
-				if (redis) await RedisSessionStorage.create({ client: admin!, prefix: table });
+				if (redis) await RedisSessionStorage.enablePathIndex({ client: admin!, prefix: table });
 				else await (await db!.open({ claims: false })).drain();
 				if (c.noIndex) await db!.sql(`DROP INDEX IF EXISTS ${table}_ids_cpath`);
 				if (c.adapter === "postgres" && !c.noIndex)
@@ -128,7 +128,7 @@ for (const c of configs)
 					expect(rows).toEqual(wanted.sort());
 					if (redis)
 						for (const [path, id] of rows)
-							expect(await admin!.send("SISMEMBER", [`${table}id:${id}`, path])).toBe(1);
+							expect(Number((await admin!.send("ZSCORE", [`${table}id:${id}`, path])) !== null)).toBe(1);
 				};
 				for (let n = 0; n < 160; n++) {
 					await workers[n % 2].run(command());

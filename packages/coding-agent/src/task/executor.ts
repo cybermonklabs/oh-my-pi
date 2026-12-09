@@ -118,7 +118,7 @@ import {
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -4416,10 +4416,16 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		};
 	}
 
-	// Set up artifact paths and write input file upfront if artifacts dir provided
+	// Set up artifact paths and write input file upfront if artifacts dir provided. The child's key keeps the
+	// spelling of the parent's artifacts directory, on a store that keeps keys as given, so the child stays in the
+	// parent's own stored tree (`path.join` would file a `./` or `nested/..` parent's child under another key's).
 	let subtaskSessionFile: string | undefined;
 	if (options.artifactsDir) {
-		subtaskSessionFile = path.join(options.artifactsDir, `${id}${SESSION_FILE_EXTENSION}`);
+		subtaskSessionFile = artifactKey(
+			options.sessionStorage ?? defaultSessionStorage(),
+			options.artifactsDir,
+			`${id}${SESSION_FILE_EXTENSION}`,
+		);
 	}
 
 	const settings = options.settings ?? Settings.isolated();

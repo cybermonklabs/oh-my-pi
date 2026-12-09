@@ -18,7 +18,7 @@ it.skipIf(!url)(
 	"repeated refused writes, moves and deletes never lose a surviving header's candidate",
 	async () => {
 		const admin = new RedisClient(url!);
-		const commands = ["set", "append", "rename", "hset", "hdel", "sadd", "srem", "zadd", "zrem", "del", "persist"];
+		const commands = ["set", "append", "rename", "hset", "hdel", "zadd", "zrem", "del", "persist"];
 		const failures: unknown[] = [];
 		let steps = 0;
 		let refusals = 0;
@@ -36,6 +36,7 @@ it.skipIf(!url)(
 					const seed = await RedisSessionStorage.create({ client: admin, prefix });
 					await seed.writeText(paths[0], header(ids[0]));
 					await seed.writeText(paths[1], header(ids[1]));
+					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 					await admin.send("ACL", ["SETUSER", user, "on", ">" + secret, "~*", "+@all", "-" + deny1]);
 					const limitedUrl = new URL(url!);
 					limitedUrl.username = user;

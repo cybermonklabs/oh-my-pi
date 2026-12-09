@@ -44,6 +44,7 @@ import {
 	transcript,
 	until,
 } from "./sql-session-lease-fixture";
+import { recordingClient } from "./sql-statement-recorder";
 
 const ID = "01a1f400-0000-7000-8000-000000000001";
 /** An image payload long enough for persistence to put it in the blob store. */
@@ -507,7 +508,12 @@ describe("session blobs in the SQL session storage", () => {
 			it("reads blobs back in batches of at most 16 MiB", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const queries: string[] = [];
-				const storage = await db.open({ wrap: client => recordingClient(client, queries) });
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
 				const blobs = [1, 2, 3].map(fill => Buffer.alloc(6 * 1024 * 1024, fill));
 				for (const data of blobs) storage.blobTier?.store(sha256(data), data, "image/png");
 				await storage.drain();
@@ -831,7 +837,12 @@ describe("session blobs in the SQL session storage", () => {
 			it("replaces a session's references through a streamed full write, and the sweep keeps only the blob it names", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const queries: string[] = [];
-				const storage = await db.open({ wrap: client => recordingClient(client, queries) });
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
 				const [dropped, named] = [imageBytes(21), imageBytes(22)];
 				for (const data of [dropped, named]) storage.blobTier.store(sha256(data), data, "image/png");
 				await storage.drain();
@@ -864,7 +875,12 @@ describe("session blobs in the SQL session storage", () => {
 			it("renames no staging parts when a streamed full write stages none", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const queries: string[] = [];
-				const storage = await db.open({ wrap: client => recordingClient(client, queries) });
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
 				const file = db.dir.join("sessions", "emptied.jsonl");
 				await storage.writeText(file, transcript(ID, "something"));
 				await storage.drain();
@@ -910,7 +926,12 @@ describe("session blobs in the SQL session storage", () => {
 				// image deletes the image's row, and the session, resumed on another machine, shows the image as missing.
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const queries: string[] = [];
-				const storage = await db.open({ wrap: client => recordingClient(client, queries) });
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							queries.push(statement.sql);
+						}),
+				});
 				const source = await writeImageSession(db, storage, [IMAGE_BYTES]);
 				// The source's lines as the store wrote them: its header, the user turn naming the image, the reply.
 				const lines = ((await db.row(source))?.content ?? "").split(/(?<=\n)/);
@@ -1066,7 +1087,12 @@ describe("session blobs in the SQL session storage", () => {
 				const queries: string[] = [];
 				const storage = await db.open({
 					wrap: client => {
-						gate = gatedClient(recordingClient(client, queries), BLOB_INSERT);
+						gate = gatedClient(
+							recordingClient(client, statement => {
+								queries.push(statement.sql);
+							}),
+							BLOB_INSERT,
+						);
 						return gate.client;
 					},
 				});
@@ -1186,7 +1212,12 @@ describe("session blobs in the SQL session storage", () => {
 					it(`keeps the row, with no deadlock or retry, when a ${remover} meets a write paused ${when} its reference insert`, async () => {
 						await using db = await openLeaseDb(adapter, url ?? "");
 						const removerQueries: string[] = [];
-						const storage = await db.open({ wrap: client => recordingClient(client, removerQueries) });
+						const storage = await db.open({
+							wrap: client =>
+								recordingClient(client, statement => {
+									removerQueries.push(statement.sql);
+								}),
+						});
 						const named = await writeImageSession(db, storage, [IMAGE_BYTES]);
 						const other = remover === "delete" ? undefined : await writeImageSession(db, storage, []);
 						const created = await blobCreatedMs(db);
@@ -1194,7 +1225,13 @@ describe("session blobs in the SQL session storage", () => {
 						const queries: string[] = [];
 						const writer = await db.open({
 							wrap: client => {
-								gate = gatedClient(recordingClient(client, queries), REF_INSERT, when);
+								gate = gatedClient(
+									recordingClient(client, statement => {
+										queries.push(statement.sql);
+									}),
+									REF_INSERT,
+									when,
+								);
 								return gate.client;
 							},
 						});
@@ -1295,12 +1332,23 @@ describe("session blobs in the SQL session storage", () => {
 			it("keeps the row, with no deadlock or retry, when a delete meets a full write paused before its blob rows' lock", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const removerQueries: string[] = [];
-				const storage = await db.open({ wrap: client => recordingClient(client, removerQueries) });
+				const storage = await db.open({
+					wrap: client =>
+						recordingClient(client, statement => {
+							removerQueries.push(statement.sql);
+						}),
+				});
 				let gate: GatedClient | undefined;
 				const queries: string[] = [];
 				const writer = await db.open({
 					wrap: client => {
-						gate = gatedClient(recordingClient(client, queries), BLOB_SHARE_LOCK, "before");
+						gate = gatedClient(
+							recordingClient(client, statement => {
+								queries.push(statement.sql);
+							}),
+							BLOB_SHARE_LOCK,
+							"before",
+						);
 						return gate.client;
 					},
 				});
@@ -1355,12 +1403,23 @@ describe("session blobs in the SQL session storage", () => {
 				it(`drops, with no deadlock or retry, the row of a blob a full write stops naming, when a delete of another session naming it meets the write (U sorts ${order} T)`, async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const removerQueries: string[] = [];
-					const storage = await db.open({ wrap: client => recordingClient(client, removerQueries) });
+					const storage = await db.open({
+						wrap: client =>
+							recordingClient(client, statement => {
+								removerQueries.push(statement.sql);
+							}),
+					});
 					let gate: GatedClient | undefined;
 					const queries: string[] = [];
 					const writer = await db.open({
 						wrap: client => {
-							gate = gatedClient(recordingClient(client, queries), REF_DELETE, "after");
+							gate = gatedClient(
+								recordingClient(client, statement => {
+									queries.push(statement.sql);
+								}),
+								REF_DELETE,
+								"after",
+							);
 							return gate.client;
 						},
 					});
@@ -1429,13 +1488,24 @@ describe("session blobs in the SQL session storage", () => {
 				it(`sweeps, with no deadlock or retry, the dangling references while a write to ${target} naming the blob is open`, async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					const sweeperQueries: string[] = [];
-					const storage = await db.open({ wrap: client => recordingClient(client, sweeperQueries) });
+					const storage = await db.open({
+						wrap: client =>
+							recordingClient(client, statement => {
+								sweeperQueries.push(statement.sql);
+							}),
+					});
 					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
 					let gate: GatedClient | undefined;
 					const queries: string[] = [];
 					const writer = await db.open({
 						wrap: client => {
-							gate = gatedClient(recordingClient(client, queries), sessionRow, "after");
+							gate = gatedClient(
+								recordingClient(client, statement => {
+									queries.push(statement.sql);
+								}),
+								sessionRow,
+								"after",
+							);
 							return gate.client;
 						},
 					});
@@ -1512,10 +1582,22 @@ describe("session blobs in the SQL session storage", () => {
 					const queries: string[][] = [[], []];
 					const writers = [
 						await db.open({
-							wrap: client => deadlockLog(recordingClient(client, queries[0] as string[]), deadlocks),
+							wrap: client =>
+								deadlockLog(
+									recordingClient(client, statement => {
+										(queries[0] as string[]).push(statement.sql);
+									}),
+									deadlocks,
+								),
 						}),
 						await db.open({
-							wrap: client => deadlockLog(recordingClient(client, queries[1] as string[]), deadlocks),
+							wrap: client =>
+								deadlockLog(
+									recordingClient(client, statement => {
+										(queries[1] as string[]).push(statement.sql);
+									}),
+									deadlocks,
+								),
 						}),
 					];
 					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
@@ -2581,24 +2663,4 @@ function mysqlStub(
 	};
 	const executor: SqlSessionStorageTransaction = { unsafe: async (sql, values) => answer(sql, values) };
 	return { options: { adapter: "mysql" }, unsafe: executor.unsafe, transaction: callback => callback(executor) };
-}
-
-/** `client`, recording every statement it sends in `queries`. */
-function recordingClient(client: SqlSessionStorageClient, queries: string[]): SqlSessionStorageClient {
-	const wrap = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-		unsafe(query, values) {
-			queries.push(query);
-			return executor.unsafe(query, values);
-		},
-	});
-	return {
-		options: client.options,
-		unsafe(query, values) {
-			queries.push(query);
-			return client.unsafe(query, values);
-		},
-		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
-		end: () => client.end?.() ?? Promise.resolve(),
-		...reserveWrapped(client, wrap),
-	};
 }

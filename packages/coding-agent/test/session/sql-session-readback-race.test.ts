@@ -28,7 +28,10 @@ async function openStores() {
 		clients.push(client);
 		// The other store may hold the SQLite write lock for a moment.
 		await client.unsafe("PRAGMA busy_timeout = 5000");
-		return SqlSessionStorage.create({ client });
+		const storage = await SqlSessionStorage.create({ client });
+		// A store loads no row when it opens; the session managers below write synchronously in their directory.
+		await storage.refresh();
+		return storage;
 	};
 	const ours = await open();
 	const theirs = await open();

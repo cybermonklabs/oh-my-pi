@@ -3,7 +3,8 @@ import { RedisClient } from "bun";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const A = "01a1f600-0000-7000-8000-00000000000a";
@@ -37,10 +38,17 @@ async function open(name: string, url: string) {
 	}
 	const client = new RedisClient(url);
 	const prefix = `review-sol:${crypto.randomUUID()}:`;
+	await RedisSessionStorage.enablePathIndex({ client, prefix });
 	const storage = await RedisSessionStorage.create({ client, prefix });
+	// Stores open without loading paths; these cases open writers on P synchronously.
+	await storage.refresh({ paths: [P] });
 	return {
 		storage,
-		another: () => RedisSessionStorage.create({ client, prefix }),
+		another: async () => {
+			const other = await RedisSessionStorage.create({ client, prefix });
+			await other.refresh({ paths: [P] });
+			return other;
+		},
 		rows: async () => Object.entries(await client.hgetall(`${prefix}ids`)).sort(),
 		async [Symbol.asyncDispose]() {
 			await storage.drain().catch(() => {});
@@ -50,15 +58,14 @@ async function open(name: string, url: string) {
 		},
 	};
 }
-const original = getAgentDir();
-let dir: TempDir;
+let cleanup: AsyncDisposableStack;
 beforeEach(() => {
-	dir = TempDir.createSync("@id-review-");
-	setAgentDir(dir.path());
+	cleanup = new AsyncDisposableStack();
+	const dir = cleanup.adopt(TempDir.createSync("@id-review-"), dir => dir.removeSync());
+	useAgentDir(cleanup, dir.path());
 });
-afterEach(() => {
-	setAgentDir(original);
-	dir.removeSync();
+afterEach(async () => {
+	await cleanup.disposeAsync();
 });
 
 for (const b of backends)
@@ -134,7 +141,10 @@ describe("redis script failures", () => {
 		async () => {
 			const client = new RedisClient(process.env.OMP_TEST_REDIS_URL!);
 			const prefix = `review-sol:${crypto.randomUUID()}:`;
+			await RedisSessionStorage.enablePathIndex({ client, prefix });
 			const storage = await RedisSessionStorage.create({ client, prefix });
+			// Load the writer's path before deliberately breaking the metadata key.
+			await storage.refresh({ paths: [P] });
 			try {
 				await client.set(prefix + "meta", "wrong type");
 				const writer = storage.openWriter(P);
@@ -160,9 +170,10 @@ describe("redis script failures", () => {
 			const user = `review_sol_${crypto.randomUUID().replaceAll("-", "")}`;
 			let client: RedisClient | undefined;
 			try {
+				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 				// Changed: a generated password in place of a literal one, which the push's leak check refuses.
 				const secret = crypto.randomUUID();
-				await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-sadd"]);
+				await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-zadd"]);
 				const url = new URL(process.env.OMP_TEST_REDIS_URL!);
 				url.username = user;
 				url.password = secret;
@@ -173,7 +184,7 @@ describe("redis script failures", () => {
 				const body = await admin.get(prefix + "file:" + P);
 				const row = await admin.hget(prefix + "ids", P);
 				const byId = await storage.findPathsById(A);
-				console.log("REDIS_DENIED_SADD", JSON.stringify({ body, row, byId }));
+				console.log("REDIS_DENIED_ID_INDEX_WRITE", JSON.stringify({ body, row, byId }));
 				expect(byId?.map(r => r.path)).toEqual(body ? [P] : []);
 			} finally {
 				client?.close();
@@ -192,6 +203,7 @@ describe("redis script failures", () => {
 			const user = `review_sol_${crypto.randomUUID().replaceAll("-", "")}`;
 			let client: RedisClient | undefined;
 			try {
+				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 				await (await RedisSessionStorage.create({ client: admin, prefix })).writeText(P, header(A));
 				// Changed: a generated password in place of a literal one, which the push's leak check refuses.
 				const secret = crypto.randomUUID();

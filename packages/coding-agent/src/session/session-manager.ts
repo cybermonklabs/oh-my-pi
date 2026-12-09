@@ -132,7 +132,7 @@ import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity
 import type { SessionStorageChunk } from "./indexed-session-storage";
 import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
-	findMostRecentNonEmptySession,
+	findMostRecentSessionWithContinuation,
 	findRecentSessionContinuation,
 	findSessionContinuation,
 	isEmptySession,
@@ -142,6 +142,7 @@ import {
 	listSessionsForPicker,
 	movesConversation,
 	type PickerListing,
+	type RecentSessionSelection,
 	type SessionContinuation,
 	type SessionInfo,
 } from "./session-listing";
@@ -152,6 +153,7 @@ import {
 	parseSessionContent,
 	probeSessionFile,
 	readSessionHeaderId,
+	readsRefreshing,
 	resolveBlobRefsInEntries,
 	resolveBlobRefsInEntriesSync,
 	type SessionFileVisit,
@@ -186,13 +188,18 @@ import { maskSessionEntry, maskTitleUpdate } from "./session-entry-mask";
 import { forgetExternalizedImages, persistedEntryText } from "./session-persistence";
 import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
+	artifactKey,
+	artifactsKeyPrefix,
+	artifactsTreeScope,
 	defaultSessionStorage,
+	DRAFT_ONLY_SESSION_MARKER,
 	FileSessionStorage,
 	isSameJournalFile,
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
 	MemorySessionStorage,
 	retryRacedRead,
+	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
 	type SessionClaimHolder,
 	SessionLeaseLostError,
@@ -201,6 +208,7 @@ import {
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
+	sessionIdRowKey,
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
@@ -228,7 +236,6 @@ import {
 import { applyToolResultPrunes } from "./tool-result-prunes";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
-const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
 const utf8Encoder = new TextEncoder();
 /** UTF-8 bytes of the intended body encoded per step when verifying a failed acknowledgement. */
 const ACK_COMPARE_WINDOW_BYTES = 1 << 16;
@@ -327,17 +334,6 @@ function refusedByTakenKey(err: unknown): unknown {
 	);
 }
 
-/**
- * Whether `a` and `b` name one stored path in `storage` (a session file, or
- * the artifacts directory its stored tree goes by): one path in file storage,
- * which resolves each against the cwd, and one key in any other storage,
- * which keeps a key it holds exactly as given, so a relative key and the
- * absolute key it resolves to can hold two sessions (see `#sessionKey`).
- */
-function sameSessionKey(storage: SessionStorage, a: string, b: string): boolean {
-	return storage instanceof FileSessionStorage ? path.resolve(a) === path.resolve(b) : a === b;
-}
-
 function nowIso(): string {
 	return new Date().toISOString();
 }
@@ -349,6 +345,24 @@ function fileSafeTimestamp(iso: string): string {
 function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
 	if (!sessionFile?.endsWith(".jsonl")) return null;
 	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
+}
+
+/**
+ * Whether `a` and `b` name one stored path in `storage` (a session file, or the artifacts directory its stored tree
+ * goes by): on file storage, where every path resolves against cwd to one file, when they resolve alike; on a store
+ * that keeps keys as given (SQL, Redis, memory), only when they are one key, so a relative key and the absolute key it
+ * resolves to hold two sessions there (see `#sessionKey`).
+ */
+function sameSessionKey(storage: SessionStorage, a: string, b: string): boolean {
+	return storage instanceof FileSessionStorage ? path.resolve(a) === path.resolve(b) : a === b;
+}
+
+/**
+ * Whether `a` and `b` name the journal one writer appends to: on file storage one file, through a symlink or a hard
+ * link too ({@link isSameJournalFile}); on a store that keeps keys as given, one key, as its writer slots compare them.
+ */
+function sameJournal(storage: SessionStorage, a: string, b: string): boolean {
+	return storage instanceof FileSessionStorage ? isSameJournalFile(a, b) : a === b;
 }
 
 /**
@@ -373,11 +387,20 @@ export async function copySessionArtifacts(
 		realSource = await fs.promises.realpath(sourceSessionFile);
 	} catch {}
 	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
+	// Disk artifacts still follow the real journal, but stored transcripts follow the exact key on keyed stores.
+	const sourceStoredDir = artifactsDirectoryFor(
+		storage instanceof FileSessionStorage ? realSource : sourceSessionFile,
+	);
 	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceArtifactsDir || !destinationArtifactsDir) return;
-	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
+	if (!sourceArtifactsDir || !sourceStoredDir || !destinationArtifactsDir) return;
+	// One stored tree for both keys: nothing to copy. On a store that keeps keys as given, a relative key's tree
+	// copies to the absolute key it resolves to, while the one directory on disk both name is left as it is.
+	if (sameSessionKey(storage, sourceStoredDir, destinationArtifactsDir)) return;
 	try {
-		if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
+		if (
+			path.resolve(sourceArtifactsDir) !== path.resolve(destinationArtifactsDir) &&
+			(await fs.promises.stat(sourceArtifactsDir)).isDirectory()
+		) {
 			// Create the destination first and merge into it: Bun's `cp` fails with
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
@@ -402,13 +425,13 @@ export async function copySessionArtifacts(
 		// transcripts; under file storage the directory copy above carried it.
 		await copyTranscriptTree(
 			storage,
-			sourceArtifactsDir,
+			sourceStoredDir,
 			destinationArtifactsDir,
 			storage instanceof FileSessionStorage ? "*.jsonl" : "*",
 		);
 	} catch (error) {
 		logger.warn("Failed to copy subagent transcripts", {
-			sourceArtifactsDir,
+			sourceArtifactsDir: sourceStoredDir,
 			destinationArtifactsDir,
 			error: toError(error).message,
 		});
@@ -588,14 +611,16 @@ async function relocateArtifactsDirectory(source: string, destination: string): 
  * any nested artifact — must resolve back up to the top-level session so
  * `--continue` resumes the real conversation instead of a subagent transcript.
  */
-function resolveBreadcrumbToInteractiveRoot(sessionFile: string, storage: SessionStorage): string {
+async function resolveBreadcrumbToInteractiveRoot(sessionFile: string, storage: SessionStorage): Promise<string> {
 	let current = path.resolve(sessionFile);
 	// Walk up while the containing dir is itself a session's artifacts dir
 	// (`<dir>.jsonl` is held by the storage). Capped to defend against
-	// pathological layouts.
+	// pathological layouts. Asked asynchronously: a key-indexed store reads a
+	// path it has not loaded (the parent of a top-level session lies outside
+	// its directory) by its key.
 	for (let depth = 0; depth < 8; depth++) {
 		const parentSessionFile = `${path.dirname(current)}.jsonl`;
-		if (!storage.existsSync(parentSessionFile)) return current;
+		if (!(await storage.exists(parentSessionFile))) return current;
 		current = parentSessionFile;
 	}
 	return current;
@@ -1085,6 +1110,8 @@ interface TranscriptLoadOptions {
 	fork?: ForkEntryOptions;
 	/** The transcript already read whole (a small file `probeSessionFile` loaded): visited instead of reading it again. */
 	preloaded?: SessionLoadResult;
+	/** Read the transcript afresh by its key, bringing the store's view of the path up to date from that read. */
+	refresh?: boolean;
 }
 
 interface DiskQueueOptions {
@@ -1687,6 +1714,25 @@ export class SessionManager {
 	 */
 	#pendingDrop: PendingDrop | undefined;
 	/**
+	 * The load of this manager's scope ({@link loadSessionScope}) that its synchronous writes wait for: started
+	 * when a key-indexed store had not loaded a file the manager is to write (a session created where the launch
+	 * loaded nothing, a branch, a sibling), which it loads by its key; `undefined` once it lands. The load then
+	 * brings the session file up to date; {@link flush}, {@link close} and every call that resets or replaces the
+	 * entries ({@link newSession}, a switch, {@link fork}, {@link createBranchedSession}) wait for it.
+	 */
+	#scopeLoad: Promise<void> | undefined;
+	/**
+	 * The last {@link #scopeLoad} that failed, with the file it loaded; `undefined` once a later one lands. While it
+	 * names the session file and entries wait unwritten, a call that resets or replaces them loads again first, and
+	 * fails with the load's failure when that load fails too ({@link #writeEntriesWaitingForLoad}).
+	 */
+	#failedScopeLoad: { file: string; error: Error } | undefined;
+	/**
+	 * The files whose key scope this manager holds in its store, one hold each ({@link SessionStorage.holdPath}):
+	 * each file it opened or switched to by a load of its key. A close that lands gives every one back.
+	 */
+	readonly #heldPaths = new Set<string>();
+	/**
 	 * Settles when the authoritative repair in flight ends. The repair runs
 	 * off the disk queue, so {@link dropSession} waits for it here.
 	 */
@@ -2123,12 +2169,12 @@ export class SessionManager {
 			clone.#sessionId === sessionId &&
 			clone.#sessionClaim?.release !== undefined &&
 			clone.#sessionFile !== undefined &&
-			isSameJournalFile(clone.#sessionFile, sessionFile);
+			sameJournal(this.#storage, clone.#sessionFile, sessionFile);
 		if (!stillWriting) {
 			this.#journalsHandedToClones.delete(sessionId);
 			return false;
 		}
-		return isSameJournalFile(handed.sessionFile, sessionFile);
+		return sameJournal(this.#storage, handed.sessionFile, sessionFile);
 	}
 
 	/**
@@ -2137,7 +2183,10 @@ export class SessionManager {
 	 * claim then meets this manager's own writer slot, which the manager keeps through the load (a write in between
 	 * takes it); the adoption lets the switch's duplicate slot go. Narrow as
 	 * {@link #reclaimsJournalHandedToClone}: another manager of this process on the same journal is refused, and a
-	 * second omp process is untouched (`handover` only waives this process's own one-writer refusal).
+	 * second omp process is untouched (`handover` only waives this process's own one-writer refusal). On a store that
+	 * keeps keys as given, a copy of the session at another key (the absolute key a relative one resolves to) is
+	 * another journal: the manager gives its claim of the key it leaves back, as the store's own writer slot,
+	 * which hands over only at the same key, expects.
 	 */
 	#rereadsItsOwnSession(sessionId: string, sessionFile: string): boolean {
 		const claim = this.#sessionClaim;
@@ -2146,7 +2195,7 @@ export class SessionManager {
 			claim?.sessionId === sessionId &&
 			claim.release !== undefined &&
 			this.#sessionFile !== undefined &&
-			isSameJournalFile(this.#sessionFile, sessionFile)
+			sameJournal(this.#storage, this.#sessionFile, sessionFile)
 		);
 	}
 
@@ -2527,11 +2576,13 @@ export class SessionManager {
 			return;
 		}
 		for (const copied of copies) await copied;
-		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
 		const next = path.join(
 			sibling.slice(0, -JSONL_SUFFIX_LENGTH),
 			path.relative(parentStem, path.resolve(childFile)),
 		);
+		// The size check below is synchronous: a key-indexed store answers it only for a path it loaded.
+		await this.#storage.load?.({ paths: [next] });
+		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
 		this.#closeWriterEventually();
 		this.#sessionClaim?.release?.();
 		this.#sessionClaim = undefined;
@@ -3011,7 +3062,7 @@ export class SessionManager {
 		if (recoveries >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
 		if (this.#storage.defersSyncPublish) {
 			await this.#storage.confirmWrites?.(contested).catch(() => undefined);
-			await this.#storage.refresh?.();
+			await this.#storage.refresh?.({ paths: [contested] });
 			if (this.#sessionFile !== contested) return this.#sessionFile;
 		}
 		const epoch = this.#diskEpoch;
@@ -3819,6 +3870,12 @@ export class SessionManager {
 				if (!sibling) return;
 				targetPath = sibling;
 			}
+			// A key-indexed store that has not loaded the target's directory: the entries wait for its load.
+			if (this.#waitsForScope(targetPath)) {
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				return;
+			}
 			let body = this.#serializeBody();
 			// This manager's own atomic publish in flight: the store's index already holds its body.
 			const atomicInFlight = this.#atomicRewriteFenceEpoch !== null;
@@ -4150,6 +4207,11 @@ export class SessionManager {
 			}
 			this.#atomicRewriteDirty = true;
 			this.#rewriteSynchronously();
+			return;
+		}
+		// The size check and the writer read the store's view of the file: wait for its directory to load.
+		if (this.#sessionFile && this.#waitsForScope(this.#sessionFile)) {
+			this.#fileIsCurrent = false;
 			return;
 		}
 		// Not written yet, a structural change, another live owner, or bytes
@@ -4633,29 +4695,44 @@ export class SessionManager {
 		this.#index.setLeaf(restoredLeaf && this.#index.has(restoredLeaf) ? restoredLeaf : null);
 	}
 
-	#draftPath(): string | null {
+	/**
+	 * The key a new draft or draft-only marker named `name` is written at: this session's own key in its artifacts
+	 * directory ({@link artifactKey}), so two spellings of one directory (`target.jsonl`, `./target.jsonl`) never
+	 * share a new one.
+	 */
+	#draftKey(name: string): string | null {
 		const artifactsDir = this.getArtifactsDir();
-		return artifactsDir ? path.join(artifactsDir, "draft.txt") : null;
+		return artifactsDir ? artifactKey(this.#storage, artifactsDir, name) : null;
 	}
 
-	#draftOnlySessionMarkerPath(): string | null {
+	/**
+	 * The key a draft or draft-only marker named `name` is read, consumed and deleted at: this session's own key
+	 * while the storage holds one there; else `path.join` of the artifacts directory, where every one was stored
+	 * before keys kept their spelling, and where the spellings of one directory share one, as they always have.
+	 * On file storage, and for a key `path.join` leaves as it is, the two are one key.
+	 */
+	async #storedDraftKey(name: string): Promise<string | null> {
 		const artifactsDir = this.getArtifactsDir();
-		return artifactsDir ? path.join(artifactsDir, DRAFT_ONLY_SESSION_MARKER) : null;
+		if (!artifactsDir) return null;
+		const own = artifactKey(this.#storage, artifactsDir, name);
+		const shared = path.join(artifactsDir, name);
+		return own === shared || (await this.#storage.exists(own)) ? own : shared;
 	}
 
-	#hasDraftOnlySessionMarker(): boolean {
-		const markerPath = this.#draftOnlySessionMarkerPath();
-		return markerPath !== null && this.#storage.existsSync(markerPath);
+	/** Whether the draft-only marker is stored; asked asynchronously, so a key-indexed store reads it by its key. */
+	async #hasDraftOnlySessionMarker(): Promise<boolean> {
+		const markerPath = await this.#storedDraftKey(DRAFT_ONLY_SESSION_MARKER);
+		return markerPath !== null && (await this.#storage.exists(markerPath));
 	}
 
 	async #writeDraftOnlySessionMarker(): Promise<void> {
-		const markerPath = this.#draftOnlySessionMarkerPath();
+		const markerPath = this.#draftKey(DRAFT_ONLY_SESSION_MARKER);
 		if (!markerPath) return;
 		await this.#storage.writeText(markerPath, "");
 	}
 
 	async #clearDraftOnlySessionMarker(): Promise<void> {
-		const markerPath = this.#draftOnlySessionMarkerPath();
+		const markerPath = await this.#storedDraftKey(DRAFT_ONLY_SESSION_MARKER);
 		if (!markerPath) return;
 		try {
 			await this.#storage.unlink(markerPath);
@@ -4857,7 +4934,12 @@ export class SessionManager {
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
-	 * sibling candidate the forward move dropped. The captured header is
+	 * sibling candidate the forward move dropped. The session file goes back
+	 * to the snapshot's own key: on a store that keeps keys as given, a
+	 * relative key's session would otherwise land at the absolute key the
+	 * resolved directory and its name make, apart from the key the restored
+	 * state, its claim and its stored tree name (file storage resolves both to
+	 * one file, and moves there as before). The captured header is
 	 * persisted after relocation so a fresh open of the source session sees the
 	 * pre-move metadata, including workspace roots the move filtered out.
 	 * Rollbacks must not re-enter forward-move hooks, so this bypasses
@@ -4869,7 +4951,10 @@ export class SessionManager {
 	async rollbackMove(snapshot: SessionManagerStateSnapshot): Promise<void> {
 		try {
 			const targetSessionDir = snapshot.sessionFile ? path.dirname(snapshot.sessionFile) : snapshot.sessionDir;
-			await this.moveTo(snapshot.cwd, targetSessionDir);
+			// File storage moves through the public moveTo, as it always has; a store that keeps keys as given
+			// names the snapshot's own key, which the public call cannot.
+			if (this.#storage instanceof FileSessionStorage) await this.moveTo(snapshot.cwd, targetSessionDir);
+			else await this.#moveTo(snapshot.cwd, targetSessionDir, snapshot.sessionFile);
 		} catch (error) {
 			const movedFile = this.getSessionFile();
 			throw new Error(
@@ -4905,6 +4990,9 @@ export class SessionManager {
 	 * manager's. A session that stopped under `OMP_SESSION_EXCLUSIVE=1`, also
 	 * during this switch, opens no other: the switch rejects with
 	 * {@link SessionExclusiveStopError} and records no session as left.
+	 * Entries of the session left that wait for a key-indexed store to load
+	 * its file are written to it first; when that load fails, the switch
+	 * rejects with the failure and changes nothing.
 	 */
 	async setSessionFile(
 		sessionFile: string,
@@ -4920,16 +5008,21 @@ export class SessionManager {
 	}
 
 	/**
-	 * The key `file` names in `storage`. File storage resolves every path against cwd, and a path that is already
-	 * its resolved form names itself. Another storage keeps any other path it holds as a key exactly as given (a
-	 * relative key, or an absolute one spelled another way), and otherwise resolves it as file storage does: a
-	 * relative path reaches the session the store keeps under its absolute key, and a new session starts under the
-	 * absolute key. The store's record of its keys answers (`exists`); the transcript is not read.
+	 * The key `file` names in `storage`, which the bytes and the claims of a session opened there both use. File
+	 * storage resolves every path against cwd, and a path already in its resolved form names itself. Another storage
+	 * keeps a path it holds as a key exactly as given (a relative key, or an absolute one spelled another way), and a
+	 * path it does not hold yet as given too when the explicit `parentSession` key's own artifacts prefix
+	 * ({@link artifactsKeyPrefix}) starts it: a new subagent transcript stays in its parent's tree, where the parent's
+	 * copy, move and delete find it and a revive by that key reopens it. Any other path resolves as file storage
+	 * resolves it: a relative path reaches the session the store keeps under its absolute key, and a new session starts
+	 * under the absolute key. The store's record of its keys answers (`exists`); the transcript is not read.
 	 */
-	static async #sessionKey(file: string, storage: SessionStorage): Promise<string> {
+	static async #sessionKey(file: string, storage: SessionStorage, parentSession?: string): Promise<string> {
 		const resolved = path.resolve(file);
 		if (storage instanceof FileSessionStorage || resolved === file) return resolved;
-		return (await storage.exists(file)) ? file : resolved;
+		if (await storage.exists(file)) return file;
+		const parentDir = artifactsDirectoryFor(parentSession);
+		return parentDir !== null && file.startsWith(artifactsKeyPrefix(parentDir)) ? file : resolved;
 	}
 
 	async #setSessionFileClaiming(
@@ -4941,6 +5034,7 @@ export class SessionManager {
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
 			return this.#setSessionFile(sessionFile, { switched });
 		}
+		// The claim is taken on the key the switch loads, so it never lands on another session's absolute key.
 		const key = await SessionManager.#sessionKey(sessionFile, storage);
 		// An append to this file still running (a stopped work pool's discards, `appendCustomEntriesToFile`) writes
 		// as the journal's writer: let it land before this switch takes the writer claim, or the two meet, and the
@@ -5021,6 +5115,10 @@ export class SessionManager {
 		// An append to this file that is still running (a stopped work pool's discards) lands first,
 		// so the session loads it and its next entry follows it. `#open` waits before its own load.
 		if (!options?.appendsAwaited) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
+		// Entries that wait for the store to load the session file are written to it before the switch leaves it; when
+		// that load fails, the switch rejects with the failure, as flush() does, and changes nothing.
+		const loadFailure = await this.#writeEntriesWaitingForLoad();
+		if (loadFailure) throw loadFailure;
 		await this.#drainWrites();
 		// A queued write's conflict the drain met starts a recovery (#recoverQueuedConflict): it keeps the other
 		// writer's entries and publishes the transcript again, or moves this session to a sibling. Let it finish, as
@@ -5068,11 +5166,31 @@ export class SessionManager {
 			// tree. Bring one back to its own path before anything reads or appends
 			// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
 			// become this manager's session file.
-			const key = await SessionManager.#sessionKey(sessionFile, this.#storage);
-			resolvedSessionFile = isArchivedSessionPath(key) ? (await restoreArchivedSession(key)).sessionPath : key;
+			// The key the store keeps the session under (#sessionKey): on a store that keeps keys as given, a relative
+			// key it holds, or a new subagent transcript under its parent's own prefix, as given.
+			const requestedFile = await SessionManager.#sessionKey(
+				sessionFile,
+				this.#storage,
+				options?.newSession?.parentSession,
+			);
+			resolvedSessionFile = isArchivedSessionPath(requestedFile)
+				? (await restoreArchivedSession(requestedFile)).sessionPath
+				: requestedFile;
+			// Keep this point read after pending writes, claim release and archive restoration. On Redis it reads
+			// the transcript and its stored row together; neither the resolver nor #open's earlier workspace probe
+			// can supply this row because another writer may have changed the file while those calls yielded.
+			const refreshWithRead = readsRefreshing(this.#storage);
+			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
+			const preloaded = refreshWithRead ? undefined : options?.preloaded;
+			if (!refreshWithRead) await this.#storage.refresh?.({ paths: [resolvedSessionFile] });
+			if (this.#storage.holdPath && !this.#heldPaths.has(resolvedSessionFile)) {
+				this.#storage.holdPath(resolvedSessionFile);
+				this.#heldPaths.add(resolvedSessionFile);
+			}
 			loaded = await this.#loadTranscript(resolvedSessionFile, {
 				throwIfMissing: options?.throwIfMissing,
-				preloaded: options?.preloaded,
+				preloaded,
+				refresh: refreshWithRead,
 			});
 			if (loaded.invalidHeader) {
 				throw new Error(
@@ -5123,7 +5241,7 @@ export class SessionManager {
 				const workspace = SessionManager.#openWorkspace(
 					recordedCwd,
 					headerCwdEnterable,
-					key,
+					requestedFile,
 					reprobed.sessionDir,
 					reprobed.initialCwd,
 					this.#storage,
@@ -5133,7 +5251,7 @@ export class SessionManager {
 			}
 			// `SessionManager.open` derived the session dir from the archive path.
 			// Follow the transcript home, or /new and /branch would write there.
-			if (resolvedSessionFile !== key && this.#sessionDir === path.dirname(key)) {
+			if (resolvedSessionFile !== requestedFile && this.#sessionDir === path.dirname(requestedFile)) {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
 			this.#sessionFile = resolvedSessionFile;
@@ -5305,7 +5423,10 @@ export class SessionManager {
 		visit: (entry: FileEntry) => void | boolean,
 	): Promise<SessionFileVisit> {
 		if (options.preloaded) return visitLoadedSession(options.preloaded, visit);
-		return visitSessionFile(filePath, this.#storage, visit, { throwIfMissing: options.throwIfMissing });
+		return visitSessionFile(filePath, this.#storage, visit, {
+			throwIfMissing: options.throwIfMissing,
+			refresh: options.refresh,
+		});
 	}
 
 	/** Whether `filePath` has non-header entries and none of them has an id. */
@@ -5340,14 +5461,14 @@ export class SessionManager {
 		// before a migration changes it: no line of a file under the cap reaches it, so a smaller one is not measured.
 		const oversizedLines = new Set<string>();
 		let transcriptBytes = options.preloaded?.sourceSize ?? 0;
-		if (!options.preloaded) {
+		if (!options.preloaded && !options.refresh) {
 			try {
 				transcriptBytes = this.#storage.statSync(filePath).size;
 			} catch {
 				// A missing path: the visit below applies the missing-file rules.
 			}
 		}
-		const measureLines = transcriptBytes >= TRANSCRIPT_READ_CAP;
+		let measureLines = transcriptBytes >= TRANSCRIPT_READ_CAP;
 		// The blobs every entry names, cold ones too, by hash with their MIME types (see the end of the pass); only
 		// the blob tier's pass reads them, so without a tier none are collected.
 		const named = this.#blobs.tier ? new Map<string, string | undefined>() : undefined;
@@ -5377,6 +5498,14 @@ export class SessionManager {
 			const visited = await this.#visitTranscript(filePath, options, raw => {
 				if (!header) {
 					header = raw as SessionHeader;
+					// A refreshing visit has now merged its stored row, so an initially unloaded path can be stated here.
+					if (options.refresh) {
+						try {
+							measureLines = this.#storage.statSync(filePath).size >= TRANSCRIPT_READ_CAP;
+						} catch {
+							// A local mutation may have removed the indexed path while its stored bytes were being read.
+						}
+					}
 					return;
 				}
 				if (!migration) {
@@ -5509,13 +5638,20 @@ export class SessionManager {
 	 * behind when the user quits, so it keeps the ordinary lazy gate and writes
 	 * once it has content.
 	 *
-	 * Entries the previous session's file is missing are appended first. When
-	 * that fails, this rejects with the failure and switches nothing; calling
-	 * again for the same unsaved entries switches anyway, abandoning them.
+	 * Entries the previous session's file is missing are appended first, and
+	 * entries that wait for the store to load that file are written once the
+	 * load lands (see {@link #writeEntriesWaitingForLoad}). When that fails,
+	 * this rejects with the failure and switches nothing; calling again for the
+	 * same unsaved entries switches anyway, abandoning them.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
 		const refused = this.#refusedSessionSwitch;
 		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
+		// abandoning call loads nothing again.
+		let loadFailure: Error | undefined;
+		if (abandoning) await this.#scopeSettled();
+		else loadFailure = await this.#writeEntriesWaitingForLoad();
 		// Only a tail past a valid frontier is healed here: a journal awaiting
 		// a republish (or a deferred publish's confirmation) switches as before.
 		const unsaved =
@@ -5537,9 +5673,14 @@ export class SessionManager {
 			this.#sessionFile !== undefined &&
 			this.#durable?.generation === this.#entriesGeneration &&
 			this.#hasUnsavedEntries();
-		if ((unsaved || unsavedAfterDrain) && this.#hasUnsavedEntries()) {
+		if ((loadFailure || unsaved || unsavedAfterDrain) && this.#hasUnsavedEntries()) {
 			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
-			throw failure ?? this.#diskFailure ?? new Error("Session entries could not be saved before switching.");
+			throw (
+				loadFailure ??
+				failure ??
+				this.#diskFailure ??
+				new Error("Session entries could not be saved before switching.")
+			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
 		this.#refusedSessionSwitch = undefined;
@@ -5589,6 +5730,7 @@ export class SessionManager {
 	 */
 	async dropSession(sessionPath: string): Promise<void> {
 		const sessionFile = this.#sessionFile;
+		// Another key, though it resolves to this session's path on a store that keeps keys as given, is another session.
 		if (sessionFile === undefined || !sameSessionKey(this.#storage, sessionFile, sessionPath)) {
 			await this.#drainAndCloseWriter();
 			try {
@@ -5720,6 +5862,78 @@ export class SessionManager {
 	}
 
 	/**
+	 * Load, on a key-indexed store (`session.storage: sql`, Redis), the session file by its key, so that the
+	 * synchronous calls on it answer, and wait for a load a write started ({@link #scopeLoad}). The SDK does this for
+	 * a manager passed in. No directory is loaded: every other call loads the path it needs by its key, or the
+	 * directory it lists. File and memory storage read the live state and load nothing.
+	 */
+	async loadSessionScope(): Promise<void> {
+		if (this.#sessionFile) await this.#storage.load?.({ paths: [this.#sessionFile] });
+		await this.#scopeSettled();
+	}
+
+	/** Wait until no {@link #scopeLoad} is running; one a write starts meanwhile is waited for too. */
+	async #scopeSettled(): Promise<void> {
+		while (this.#scopeLoad) await this.#scopeLoad;
+	}
+
+	/**
+	 * Whether a synchronous write to `file` waits for this manager's scope to load: one is loading
+	 * ({@link #scopeLoad}), or the store has not loaded `file` (`isLoaded`), and one starts.
+	 */
+	#waitsForScope(file: string): boolean {
+		if (this.#scopeLoad) return true;
+		if (this.#storage.isLoaded?.(file) !== false) {
+			// Another call loaded it meanwhile: a load of it that failed before is over.
+			if (this.#failedScopeLoad?.file === file) this.#failedScopeLoad = undefined;
+			return false;
+		}
+		this.#startScopeLoad(file);
+		return true;
+	}
+
+	/**
+	 * Start the load of `file` by its key as {@link #scopeLoad}. When it lands, the entries that waited are written
+	 * as an append would write them; a failed load is reported as a failed write is, and kept as
+	 * {@link #failedScopeLoad}.
+	 */
+	#startScopeLoad(file: string): void {
+		const load: Promise<void> = (async () => {
+			await this.#storage.load?.({ paths: [file] });
+		})().then(
+			() => {
+				if (this.#scopeLoad === load) this.#scopeLoad = undefined;
+				if (this.#failedScopeLoad?.file === file) this.#failedScopeLoad = undefined;
+				if (!this.#released && this.#hasUnsavedEntries()) this.#appendToCurrentSessionFile();
+			},
+			(err: unknown) => {
+				if (this.#scopeLoad === load) this.#scopeLoad = undefined;
+				this.#failedScopeLoad = { file, error: this.#noteDiskFailure(err) };
+			},
+		);
+		this.#scopeLoad = load;
+	}
+
+	/**
+	 * Before a call that resets or replaces the entries ({@link newSession}, a switch, {@link fork}): wait for the
+	 * load the session file's entries wait for ({@link #scopeLoad}), which writes them to the file they belong to,
+	 * not to the one the call moves to. When an earlier load failed and they are still unwritten, load again first,
+	 * as their next append would. Returns the load's failure while they are still not handed to storage after it:
+	 * the call then rejects with it, as {@link flush} does, and changes nothing.
+	 */
+	async #writeEntriesWaitingForLoad(): Promise<Error | undefined> {
+		if (!this.#scopeLoad && this.#entriesWaitOnFailedLoad()) this.#appendToCurrentSessionFile();
+		await this.#scopeSettled();
+		return this.#entriesWaitOnFailedLoad() ? this.#failedScopeLoad?.error : undefined;
+	}
+
+	/** Whether entries of the session file wait unwritten after the load of that file failed ({@link #failedScopeLoad}). */
+	#entriesWaitOnFailedLoad(): boolean {
+		const failed = this.#failedScopeLoad;
+		return failed !== undefined && failed.file === this.#sessionFile && this.#hasUnsavedEntries();
+	}
+
+	/**
 	 * Delete the session file at `sessionPath` and its artifacts from `storage`,
 	 * refusing while another live omp process holds the session. On a storage
 	 * that confirms claims (`acquireSessionClaim`, SQL storage) the claim is
@@ -5754,11 +5968,18 @@ export class SessionManager {
 
 	/**
 	 * Fork the current session into a new file with the same entries.
+	 * Entries that wait for a key-indexed store to load the current file are
+	 * written to it first; when that load fails, the fork rejects with the
+	 * failure and changes nothing.
 	 * @returns the old and new session file paths, or undefined when not persisting.
 	 */
 	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
 		if (!this.#persist || !this.#sessionFile) return undefined;
 
+		// Entries that wait for the store to load the session file are written to it, not to the fork; when that load
+		// fails, the fork rejects with the failure, as flush() does, and changes nothing.
+		const loadFailure = await this.#writeEntriesWaitingForLoad();
+		if (loadFailure) throw loadFailure;
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
@@ -5844,6 +6065,19 @@ export class SessionManager {
 	 * at the source on refusal or successful rollback.
 	 */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
+		await this.#moveTo(newCwd, targetSessionDir, undefined);
+	}
+
+	/**
+	 * {@link moveTo}. With `exactSessionFile` (the key a {@link rollbackMove} snapshot holds) the session file moves
+	 * to that key exactly as given, not to `path.join` of the resolved target directory and its name: a store that
+	 * keeps keys as given holds a relative key's session apart from the absolute key the two resolve to.
+	 */
+	async #moveTo(
+		newCwd: string,
+		targetSessionDir: string | undefined,
+		exactSessionFile: string | undefined,
+	): Promise<void> {
 		const previousSessionFile = this.#sessionFile;
 		const resolvedCwd = path.resolve(newCwd);
 		const resolvedTargetDir = targetSessionDir ? path.resolve(targetSessionDir) : undefined;
@@ -5853,9 +6087,9 @@ export class SessionManager {
 			(managedRoot
 				? computeDefaultSessionDir(resolvedCwd, this.#storage, managedRoot)
 				: computeDefaultSessionDir(resolvedCwd, this.#storage));
-		const expectedSessionFile = this.#sessionFile
-			? path.join(nextSessionDir, path.basename(this.#sessionFile))
-			: undefined;
+		const destinationOf = (file: string): string =>
+			exactSessionFile ?? path.join(nextSessionDir, path.basename(file));
+		const expectedSessionFile = this.#sessionFile ? destinationOf(this.#sessionFile) : undefined;
 		// The source and the destination are one file only when they are one key (`sameSessionKey`): on a store that
 		// keeps keys as given, a relative key and the absolute key it resolves to are two files, and the destination
 		// key, which can hold another session, is claimed, checked and moved onto with a rename that never replaces.
@@ -5868,6 +6102,10 @@ export class SessionManager {
 			return;
 		}
 
+		// The destination directory: a key-indexed store answers the synchronous checks of the move (where an
+		// append lands while it runs) and the writes after it only for a directory it loaded, and for a key spelled
+		// otherwise than under it only by that key.
+		await this.#storage.load?.({ dirs: [nextSessionDir], paths: exactSessionFile ? [exactSessionFile] : undefined });
 		// A move writes both paths: it must neither move a session another live
 		// omp process writes nor replace a destination one writes. Checked before
 		// relocation starts (appends still go to the source) and before any
@@ -5878,8 +6116,13 @@ export class SessionManager {
 		// refcounted, never contended.
 		const claimDestination = async (file: string): Promise<void> => {
 			// A shared store (`session.storage: sql`) may hold a session another
-			// client committed at the destination since this one loaded its view.
-			await this.#storage.refresh?.();
+			// client committed at the destination, or under its artifacts
+			// directory, since this one loaded its view.
+			const destinationArtifacts = artifactsDirectoryFor(file);
+			await this.#storage.refresh?.({
+				paths: [file],
+				...(destinationArtifacts ? artifactsTreeScope(destinationArtifacts) : {}),
+			});
 			const id = await readSessionHeaderId(file, this.#storage);
 			if (id === undefined || id === destination?.id) return;
 			// A storage without claims (file storage always has them; SQL storage
@@ -5935,15 +6178,16 @@ export class SessionManager {
 
 		let sessionFileExisted = false;
 		// Track source+dest for concurrent completed appends during relocation
-		// (see `#sessionFileRelocating`). The relocation's phase decides the live
-		// write target (see `#liveRelocationWritePath`) — not a `#diskEpoch` bump,
-		// which would cancel any disk task already queued at the current epoch
-		// (e.g. a header-only `ensureOnDisk()` materializing rewrite) before the
-		// drain below runs it.
+		// (see `#sessionFileRelocating`). The rename phase and, on file storage,
+		// the existence of either path decide the live write target — not a
+		// `#diskEpoch` bump, which would cancel any disk task already queued at
+		// the current epoch (e.g. a header-only `ensureOnDisk()` materializing
+		// rewrite) before the drain below runs it.
+		let relocating: SessionFileRelocation | undefined;
 		if (this.#persist && this.#sessionFile) {
 			const source = this.#sessionFile;
-			const dest = path.join(nextSessionDir, path.basename(source));
-			this.#sessionFileRelocating = { source, dest, phase: "source" };
+			relocating = { source, dest: destinationOf(source), phase: "source" };
+			this.#sessionFileRelocating = relocating;
 		}
 
 		try {
@@ -5953,24 +6197,24 @@ export class SessionManager {
 				this.#clearDiskError();
 
 				const oldSessionFile = this.#sessionFile;
-				const newSessionFile = path.join(nextSessionDir, path.basename(oldSessionFile));
+				const newSessionFile = destinationOf(oldSessionFile);
 				const oldArtifactsDir = artifactsDirectoryFor(oldSessionFile);
 				const newArtifactsDir = artifactsDirectoryFor(newSessionFile);
 				const sessionPathChanged = !sameSessionKey(this.#storage, oldSessionFile, newSessionFile);
-				// Two things go by the artifacts directory's name: the tool artifacts, in a directory on local disk
-				// whatever holds the transcript, and what the storage keeps under that name (the subagent transcripts
-				// and, on a key-indexed store, the unsent draft). The directory moves when it resolves to another one;
-				// the stored tree moves when its key does (`sameSessionKey`). A relative key moving to the absolute key
-				// it resolves to moves the stored tree and leaves the directory, which is already there, where it is.
+				// Two things go by the artifacts directory's name: the tool artifacts, a directory on local disk
+				// whatever holds the transcript, which moves when it resolves to another directory; and what the
+				// storage keeps under that name (the subagent transcripts and, on a key-indexed store, the unsent
+				// draft), which moves when its key does (`sameSessionKey`). A relative key moving onto the absolute key
+				// it resolves to moves the stored tree and leaves the one directory on disk both name where it is.
 				const artifactDirChanged =
 					oldArtifactsDir !== null &&
 					newArtifactsDir !== null &&
 					path.resolve(oldArtifactsDir) !== path.resolve(newArtifactsDir);
-				const artifactKeysChanged =
+				const storedTreeChanged =
 					oldArtifactsDir !== null &&
 					newArtifactsDir !== null &&
 					!sameSessionKey(this.#storage, oldArtifactsDir, newArtifactsDir);
-				sessionFileExisted = this.#storage.existsSync(oldSessionFile);
+				sessionFileExisted = await this.#storage.exists(oldSessionFile);
 				let sessionMoved = false;
 				let artifactsRenamed = false;
 				let movedTranscripts: TranscriptPlacement[] = [];
@@ -5981,7 +6225,15 @@ export class SessionManager {
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
-						await this.#moveSessionFile(oldSessionFile, newSessionFile, "move");
+						// Until the store confirms the rename, a write waits for it (see #liveRelocationWritePath).
+						if (relocating) relocating.phase = "renaming";
+						try {
+							await this.#moveSessionFile(oldSessionFile, newSessionFile, "move");
+						} catch (err) {
+							if (relocating) relocating.phase = "source";
+							throw err;
+						}
+						if (relocating) relocating.phase = "dest";
 						sessionMoved = true;
 						// The claim names the file its writer appends to, and the
 						// journal is at the new path from here on. Point it there
@@ -6012,7 +6264,7 @@ export class SessionManager {
 								(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir)) === "renamed";
 						}
 					}
-					if (artifactKeysChanged) {
+					if (storedTreeChanged) {
 						// What the directory move did not carry: under `session.storage:
 						// sql` the subagent transcripts and the unsent draft are rows keyed
 						// under the old directory, whatever the disk holds. Under file
@@ -6046,13 +6298,16 @@ export class SessionManager {
 					}
 
 					if (sessionMoved) {
+						if (relocating) relocating.phase = "renaming";
 						try {
 							await this.#moveSessionFile(newSessionFile, oldSessionFile, "rollback");
 						} catch (rollbackErr) {
+							if (relocating) relocating.phase = "dest";
 							throw new Error(
 								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
 							);
 						}
+						if (relocating) relocating.phase = "source";
 					}
 
 					throw this.#storage.renameNoReplace ? refusedByTakenKey(err) : err;
@@ -6331,6 +6586,8 @@ export class SessionManager {
 	 */
 	async flush(): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
+		// Entries waiting for the store to load the session's directory are written once it has.
+		if (this.#scopeLoad) await this.#scopeSettled();
 		if (!this.#persist || !this.#sessionFile) return;
 		// A refused write found while draining may start a parent follow (see
 		// #followParentMove); its publish in the parent's sibling is flushed too.
@@ -6454,12 +6711,12 @@ export class SessionManager {
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
 		if (!this.#draftOnlySessionCleanupArmed) return;
 		const sessionFile = this.#sessionFile;
-		if (!sessionFile || !this.#storage.existsSync(sessionFile)) {
+		if (!sessionFile || !(await this.#storage.exists(sessionFile))) {
 			this.#draftOnlySessionCleanupArmed = false;
 			return;
 		}
-		const draftPath = this.#draftPath();
-		if (draftPath && this.#storage.existsSync(draftPath)) return;
+		const draftPath = await this.#storedDraftKey(SESSION_DRAFT_NAME);
+		if (draftPath && (await this.#storage.exists(draftPath))) return;
 		if (!this.#entries.every(isDraftOnlyMetadataEntry)) {
 			await this.#clearDraftOnlySessionMarker();
 			this.#draftOnlySessionCleanupArmed = false;
@@ -6517,9 +6774,11 @@ export class SessionManager {
 	async close(): Promise<void> {
 		this.#closes++;
 		await this.#pendingDrop?.settled.promise;
+		if (this.#scopeLoad) await this.#scopeSettled();
 		if (!this.#persist) {
 			// A clone made without persistence shares its source's store.
 			this.#releaseColdStore();
+			this.#releaseHeldPaths();
 			return;
 		}
 		let failed = false;
@@ -6560,6 +6819,8 @@ export class SessionManager {
 			await this.#storage.drain(this.#sessionFile).catch(() => undefined);
 			this.#forgetMoveOffs();
 		}
+		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
+		this.#releaseHeldPaths();
 		await SessionManager.#sendRefusedSessions(this.#storage, this);
 	}
 
@@ -6567,6 +6828,12 @@ export class SessionManager {
 		const claim = this.#sessionClaim;
 		claim?.release?.();
 		if (claim) claim.release = undefined;
+	}
+
+	/** Give back every hold on a file's key scope this manager took (see {@link #heldPaths}). */
+	#releaseHeldPaths(): void {
+		for (const file of this.#heldPaths) this.#storage.releasePath?.(file);
+		this.#heldPaths.clear();
 	}
 
 	/** Sessions whose writes a store refused, oldest first, by store (see {@link #storeAccepted}). */
@@ -6819,7 +7086,9 @@ export class SessionManager {
 		await this.#scheduleDiskWork(async () => {
 			const hadWriter = this.#writer !== undefined;
 			await this.#closeWriterHandle();
-			if (hadWriter || (this.#sessionFile && this.#storage.existsSync(this.#sessionFile)))
+			// By its key: after a failed load of the file, a synchronous check would throw `SessionIndexScopeError`
+			// in place of the store's own failure.
+			if (hadWriter || (this.#sessionFile && (await this.#storage.exists(this.#sessionFile))))
 				this.#fileIsCurrent = true;
 		}).catch(() => undefined);
 		await this.#pendingArtifactCopy?.done;
@@ -7205,7 +7474,17 @@ export class SessionManager {
 	 * (issue #8860).
 	 */
 	isSessionOnDisk(): boolean {
-		return !!this.#sessionFile && this.#storage.existsSync(this.#sessionFile);
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile || this.#waitsForStoreScope(sessionFile)) return false;
+		return this.#storage.existsSync(sessionFile);
+	}
+
+	/**
+	 * Whether `sessionFile` lies in a directory a key-indexed store has not loaded yet: this manager's writes there
+	 * wait for its load ({@link #scopeLoad}), so none of them is on disk.
+	 */
+	#waitsForStoreScope(sessionFile: string): boolean {
+		return this.#storage.isLoaded?.(sessionFile) === false;
 	}
 
 	/**
@@ -7218,7 +7497,7 @@ export class SessionManager {
 	 */
 	isSessionConfirmedOnDisk(): boolean {
 		const sessionFile = this.#sessionFile;
-		if (!sessionFile) return false;
+		if (!sessionFile || this.#waitsForStoreScope(sessionFile)) return false;
 		const storage = this.#storage;
 		if (storage.existsConfirmedSync) return storage.existsConfirmedSync(sessionFile);
 		return !storage.defersSyncPublish && storage.existsSync(sessionFile);
@@ -7280,13 +7559,17 @@ export class SessionManager {
 		return this.#inMemoryArtifacts?.get(id) ?? null;
 	}
 
+	/**
+	 * Save the unsent prompt draft at this session's own key ({@link #draftKey}); an empty `text` deletes the draft
+	 * a later {@link consumeDraft} would read ({@link #storedDraftKey}).
+	 */
 	async saveDraft(text: string): Promise<void> {
-		const draftPath = this.#draftPath();
+		const draftPath = this.#draftKey(SESSION_DRAFT_NAME);
 		if (!draftPath || !this.#persist) return;
 
 		if (text.length === 0) {
 			try {
-				await this.#storage.unlink(draftPath);
+				await this.#storage.unlink((await this.#storedDraftKey(SESSION_DRAFT_NAME)) ?? draftPath);
 			} catch (err) {
 				if (!isEnoent(err)) throw err;
 			}
@@ -7296,7 +7579,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		const draftWillMaterializeMetadataOnlyFile =
 			sessionFile !== undefined &&
-			!this.#storage.existsSync(sessionFile) &&
+			!(await this.#storage.exists(sessionFile)) &&
 			this.#entries.every(isDraftOnlyMetadataEntry);
 		// Force the header onto disk so resume can find the file this draft attaches to.
 		await this.ensureOnDisk();
@@ -7307,8 +7590,12 @@ export class SessionManager {
 		await this.#storage.writeText(draftPath, this.storeMask()?.maskText(text) ?? text);
 	}
 
+	/**
+	 * Read and delete the unsent prompt draft: the one at this session's own key, else one stored before keys kept
+	 * their spelling, at the key the spellings of its directory share ({@link #storedDraftKey}).
+	 */
 	async consumeDraft(): Promise<string | null> {
-		const draftPath = this.#draftPath();
+		const draftPath = await this.#storedDraftKey(SESSION_DRAFT_NAME);
 		if (!draftPath) return null;
 
 		let draft: string;
@@ -7319,13 +7606,14 @@ export class SessionManager {
 			throw err;
 		}
 
+		// Read before the draft is deleted: a read that fails must not cost the draft.
+		const markedDraftOnly = await this.#hasDraftOnlySessionMarker();
 		try {
 			await this.#storage.unlink(draftPath);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}
-		if (this.#entries.every(isDraftOnlyMetadataEntry) && this.#hasDraftOnlySessionMarker())
-			this.#draftOnlySessionCleanupArmed = true;
+		if (this.#entries.every(isDraftOnlyMetadataEntry) && markedDraftOnly) this.#draftOnlySessionCleanupArmed = true;
 
 		return draft;
 	}
@@ -7567,6 +7855,8 @@ export class SessionManager {
 	): Promise<CustomEntriesAppend> {
 		const resolvedPath = path.resolve(sessionPath);
 		const append = async (): Promise<CustomEntriesAppend> => {
+			// The claim and the load both take the key the store keeps the session under (#sessionKey), never another
+			// session's absolute key.
 			const key = await SessionManager.#sessionKey(sessionPath, storage);
 			// As {@link renameSessionTitle}: SQL storage answers a claim only once the database has.
 			const release = storage.acquireSessionClaim
@@ -8437,10 +8727,24 @@ export class SessionManager {
 	 * Callers `flush()` first. On a store that defers sync publishes, the
 	 * branch's publish supersedes a still-unconfirmed publish of the source,
 	 * so entries the source had not yet published reach only the branch.
+	 * While entries of the source wait for a key-indexed store to load its
+	 * file ({@link #scopeLoad}), it throws and changes nothing: the load's
+	 * failure when that load failed, else an error that asks for the flush.
 	 */
 	createBranchedSession(leafId: string, options?: { copyArtifacts?: boolean }): string | undefined {
 		const sourceSessionFile = this.#sessionFile;
 		const sourceEntries = this.getEntries();
+		// Entries the source file waits for the store to load it to write would land in the branch once that load
+		// does: refuse while they wait, as flush() rejects. Callers flush() first, which waits for the load.
+		if (this.#persist && this.#hasUnsavedEntries()) {
+			const failed = this.#failedScopeLoad;
+			if (failed && this.#entriesWaitOnFailedLoad()) throw failed.error;
+			if (this.#scopeLoad) {
+				throw new Error(
+					`Cannot branch session "${sourceSessionFile}" yet: its entries wait for the store to load it. Flush it first.`,
+				);
+			}
+		}
 		const branchPath = this.getBranch(leafId);
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
@@ -8562,6 +8866,8 @@ export class SessionManager {
 
 	/**
 	 * Create a new session.
+	 * On a key-indexed store that has not loaded the new session file, its key starts loading now, and its
+	 * synchronous writes wait for that load ({@link loadSessionScope}).
 	 * @param cwd Working directory (stored in the session header)
 	 * @param sessionDir Optional session directory; defaults to the cwd-derived dir.
 	 * @param options New-session options; `sessionId` names the session instead of a minted id, and
@@ -8577,6 +8883,8 @@ export class SessionManager {
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession(options);
+		const sessionFile = manager.#sessionFile;
+		if (sessionFile && storage.isLoaded?.(sessionFile) === false) manager.#startScopeLoad(sessionFile);
 		return manager;
 	}
 
@@ -8686,14 +8994,27 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether a stored session other than this one is named for this session's id, read from the
-	 * shared store once this manager's own writes are durable there.
+	 * Whether a stored session other than this one holds this session's id, read from the shared
+	 * store once this manager's own writes are durable there. A store with an id table reads the
+	 * files it names for the id and matches the id each file's header names (a row is a hint, so
+	 * each header is read before it counts), with no load of every path; any other store matches
+	 * the files named for the id among every path it holds, from a whole load.
 	 */
 	async #anotherSessionNamesThisId(): Promise<boolean> {
 		await this.#storage.drain(this.#sessionFile);
+		const own = this.#sessionFile ? path.resolve(this.#sessionFile) : undefined;
+		const id = sessionIdRowKey(this.#sessionId);
+		const rows = id === undefined ? undefined : await this.#storage.findPathsById?.(id);
+		if (rows) {
+			for (const row of rows) {
+				if (path.resolve(row.path) === own) continue;
+				const held = await readSessionHeaderId(row.path, this.#storage);
+				if (held !== undefined && sessionIdRowKey(held) === id) return true;
+			}
+			return false;
+		}
 		await this.#storage.refresh?.();
 		const suffix = `_${this.#sessionId}.jsonl`;
-		const own = this.#sessionFile ? path.resolve(this.#sessionFile) : undefined;
 		// Key-indexed stores match only `*`, `*.ext` and exact names, so the id is matched here.
 		const files = this.#storage.listAllSync?.() ?? this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
 		return files.some(file => file.endsWith(suffix) && path.resolve(file) !== own);
@@ -8932,13 +9253,19 @@ export class SessionManager {
 		internal: { awaitPendingAppends: boolean },
 	): Promise<SessionManager> {
 		if (internal.awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
-		// The probe, the freshness check and the load all read the key the switch would load (#setSessionFile).
-		const key = await SessionManager.#sessionKey(filePath, storage);
-		// A streamed transcript yields only its header here; its entries stream in below.
-		const probed = await probeSessionFile(key, storage, {
-			throwIfMissing: options?.throwIfMissing,
-			digest: options?.throwIfMissing,
-		});
+		// The probe, the freshness check and the load all read the key the load adopts (#sessionKey).
+		const key = await SessionManager.#sessionKey(filePath, storage, options?.parentSession);
+		// Redis reads the header, transcript and point metadata together at #setSessionFile's fresh-read stage.
+		// The constructor below only records the provisional workspace and makes its flat directory; loading uses
+		// the global blob store, not cwd. `opened` then selects the final workspace from the header actually loaded.
+		// Other stores retain the earlier probe and snapshot check.
+		const probed =
+			readsRefreshing(storage) && !isArchivedSessionPath(key)
+				? { header: undefined, loaded: undefined }
+				: await probeSessionFile(key, storage, {
+						throwIfMissing: options?.throwIfMissing,
+						digest: options?.throwIfMissing,
+					});
 		const probedCwd = probed.header?.cwd;
 		const workspace = SessionManager.#openWorkspace(
 			probedCwd,
@@ -9112,6 +9439,7 @@ export class SessionManager {
 		const resolvedCwd = path.resolve(cwd);
 		const breadcrumb = await readTerminalBreadcrumbEntry();
 		let chosenSession: string | null | undefined;
+		let recentSelection: RecentSessionSelection | undefined;
 
 		if (breadcrumb) {
 			// A lazy fresh-session boundary whose JSONL was never materialized
@@ -9132,7 +9460,7 @@ export class SessionManager {
 
 			// Recover stale crumbs: a subagent open (pre-fix) may have pointed this
 			// terminal's breadcrumb at an artifact child; resume the parent instead.
-			breadcrumb.sessionFile = resolveBreadcrumbToInteractiveRoot(breadcrumb.sessionFile, storage);
+			breadcrumb.sessionFile = await resolveBreadcrumbToInteractiveRoot(breadcrumb.sessionFile, storage);
 			const breadcrumbCwd = path.resolve(breadcrumb.cwd);
 			if (breadcrumbCwd === resolvedCwd) {
 				if (!sessionDir || pathIsWithin(dir, breadcrumb.sessionFile)) {
@@ -9145,7 +9473,8 @@ export class SessionManager {
 				// When an explicit sessionDir is reused across the move, the stale
 				// breadcrumb file may be the newest entry there; prefer a genuine
 				// current-cwd session.
-				let newestInTargetDir = await findMostRecentNonEmptySession(dir, storage);
+				recentSelection = await findMostRecentSessionWithContinuation(dir, storage);
+				let newestInTargetDir = recentSelection?.path ?? null;
 				const breadcrumbFile = path.resolve(breadcrumb.sessionFile);
 				const breadcrumbCwdMissing = !fs.existsSync(breadcrumbCwd);
 				const newestIsBreadcrumb = newestInTargetDir ? path.resolve(newestInTargetDir) === breadcrumbFile : false;
@@ -9213,12 +9542,17 @@ export class SessionManager {
 			}
 		}
 
-		if (chosenSession === undefined) chosenSession = await findMostRecentNonEmptySession(dir, storage);
+		if (chosenSession === undefined) {
+			recentSelection = await findMostRecentSessionWithContinuation(dir, storage);
+			chosenSession = recentSelection?.path ?? null;
+		}
 		if (chosenSession) {
 			const fromBreadcrumb = !!breadcrumb && path.resolve(chosenSession) === path.resolve(breadcrumb.sessionFile);
 			const continuation = fromBreadcrumb
 				? await findSessionContinuation(chosenSession, storage)
-				: await findRecentSessionContinuation(chosenSession, storage);
+				: chosenSession === recentSelection?.path
+					? recentSelection.continuation
+					: await findRecentSessionContinuation(chosenSession, storage);
 			if (continuation) {
 				options.onSessionContinuation?.(continuation);
 				chosenSession = continuation.session.path;
