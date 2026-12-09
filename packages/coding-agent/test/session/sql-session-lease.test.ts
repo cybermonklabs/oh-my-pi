@@ -16,6 +16,7 @@ import {
 	SESSION_OPEN_CLAIM_WAIT_MS,
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
+	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
@@ -1529,6 +1530,121 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		);
 	});
 }
+
+/**
+ * A client of a database where another login made every table, column and
+ * index the store needs: the catalog probes say so, and every statement the
+ * store sends, on the client, in a transaction or on a reserved connection,
+ * is recorded in `sent`.
+ */
+function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): SqlSessionStorageClient {
+	const columns = ["path", "content", "mtime_ms", "title", "title_source", "title_updated_at", "byte_len"].map(
+		column_name => ({ column_name }),
+	);
+	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
+	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
+		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
+		// Every table is there, so PostgreSQL's start-up makes none.
+		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
+			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true }];
+		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
+		// MySQL: the blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
+		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
+			const table = String(values?.[0]);
+			if (table.endsWith("_ids")) return [{ name: "path" }];
+			return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
+		}
+		if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
+		// The lease table's holder index exists, under the name the store gives it.
+		if (sql.startsWith("SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i")) return [{ oid: "1" }];
+		if (sql.startsWith("SELECT c.oid::text AS oid, c.relkind::text AS kind")) {
+			return [
+				{ oid: "1", kind: "i", name: "public.omp_session_leases_holder", on_table: "public.omp_session_leases" },
+			];
+		}
+		return [];
+	};
+	const executor: SqlSessionStorageTransaction = {
+		async unsafe(sql, values): Promise<SqlSessionStorageResult> {
+			sent.push(sql);
+			return answer(sql, values);
+		},
+	};
+	return {
+		options: { adapter },
+		unsafe: executor.unsafe,
+		transaction: callback => callback(executor),
+		async reserve() {
+			return { ...executor, release() {}, async close() {} };
+		},
+	};
+}
+
+/**
+ * The openings of the store's PostgreSQL transactions where the probe finds none of the conditional parameters, as
+ * the fake's does: `BEGIN` and `SET LOCAL` of session settings, which any login may run.
+ */
+const NON_OWNER_OPENINGS: ReadonlySet<string> = new Set([pgOpening("write", new Set()), pgOpening("read", new Set())]);
+
+/** What a login that owns none of the tables may run at start-up: no-op creates, reads, and transaction settings. */
+const NON_OWNER_STARTUP: readonly RegExp[] = [
+	/^CREATE TABLE IF NOT EXISTS /,
+	/^COMMIT$/,
+	// PostgreSQL: the probe of the opening's conditional parameters.
+	/^SELECT name FROM pg_catalog\.pg_settings WHERE name IN \(/,
+	/^SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'$/,
+	/^SELECT pg_advisory_xact_lock\(\d+\)$/,
+	/^SELECT (attname|column_name) AS column_name FROM /,
+	/^SELECT pg_catalog\.to_regclass\((\$1| \$omp\$)/,
+	/^SELECT 1 AS unmeasured FROM /,
+	/^SELECT i\.indexrelid::text AS oid FROM pg_catalog\.pg_index i /,
+	/^SELECT c\.oid::text AS oid, c\.relkind::text AS kind, /,
+	// The index load: plain columns of every session row, whichever columns it lists, and nothing after the table.
+	/^SELECT path(?:, [a-z_]+)* FROM \S+$/,
+	/^SELECT a\.attname AS name, a\.atttypid::text AS type_oid, /,
+	/^SELECT 'trigger' AS kind, /,
+	// PostgreSQL: the collation the parts' path column compares with, and the database's: one read-only
+	// pg_catalog SELECT, matched whole so that nothing else rides under it.
+	/^SELECT pg_catalog\.to_jsonb\(c\)::pg_catalog\.text AS collation, pg_catalog\.to_jsonb\(d\)::pg_catalog\.text AS database FROM pg_catalog\.pg_attribute a JOIN pg_catalog\.pg_collation c ON c\.oid = a\.attcollation JOIN pg_catalog\.pg_database d ON d\.datname = pg_catalog\.current_database\(\) WHERE a\.attrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND a\.attname = 'path' AND NOT a\.attisdropped$/,
+	/^SELECT a\.attname::text AS name FROM pg_catalog\.pg_index i /,
+	/^SELECT pg_catalog\.has_table_privilege\(/,
+	// PostgreSQL: whether the session table has an index on `path` in the C collation, for directory loads: one
+	// read-only pg_catalog SELECT, matched whole.
+	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND i\.indcollation\[0\] IN \('pg_catalog\."C"'::pg_catalog\.regcollation, 'pg_catalog\."POSIX"'::pg_catalog\.regcollation\)\) AS indexed$/,
+	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
+	// PostgreSQL: what this login may make of the id table, read before it would make any.
+	/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /,
+	// MySQL: the blob and reference tables' keys, and statements that change no row and need one privilege each.
+	/^SELECT COLUMN_NAME AS name FROM information_schema\.KEY_COLUMN_USAGE /,
+	// MySQL: the id table's indexes led by session_id.
+	/^SELECT INDEX_NAME AS name FROM information_schema\.STATISTICS /,
+	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT [a-z0-9_, ]+ FROM \S+ WHERE 1 = 0$/,
+	/^DELETE FROM \S+ WHERE 1 = 0$/,
+	/^UPDATE \S+ SET (path = path|sha256 = sha256) WHERE 1 = 0$/,
+	// MySQL: whether the server has NOWAIT locking reads.
+	/^SELECT VERSION\(\) AS version$/,
+	// MySQL and MariaDB: the lock form the version picked, once, matching no row (a read a row grant allows).
+	/^SELECT holder FROM \S+ WHERE session_id = \? AND holder = \? (FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT)$/,
+	/^SET STATEMENT innodb_lock_wait_timeout = 1 FOR SELECT holder FROM \S+ WHERE false$/,
+];
+
+describe("SqlSessionStorage start-up on tables another login made", () => {
+	for (const adapter of ["postgres", "mysql"] as const) {
+		it(`sends no statement on ${adapter} that only the tables' owner may run`, async () => {
+			const sent: string[] = [];
+			await SqlSessionStorage.create({ client: ownerMadeSchemaClient(adapter, sent), claims: true });
+
+			expect(
+				sent.filter(sql => !NON_OWNER_OPENINGS.has(sql) && !NON_OWNER_STARTUP.some(allowed => allowed.test(sql))),
+			).toEqual([]);
+			// PostgreSQL looks first and makes nothing that is there; MySQL runs its no-op creates: the five tables, as
+			// before, and the id table.
+			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toHaveLength(
+				adapter === "postgres" ? 0 : 6,
+			);
+		});
+	}
+});
 
 describe.skipIf(!MYSQL57_URL)("SqlSessionStorage on MySQL 5.7", () => {
 	it("refuses to claim sessions at start-up, naming the server version, since it can bound no lock wait", async () => {
