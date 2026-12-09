@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- Checking a session's lease (`omp session lease`, RPC `get_session_lease`) no longer makes a session starting at that moment fail to claim it and move to a sibling file on Linux kernels such as gVisor
 
 ## [19.4.8] - 2026-12-07
 

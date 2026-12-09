@@ -5,13 +5,27 @@
 ### Added
 
 - Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
+- Added `writeTarArchive` to write a plain tar member by member, streaming `Blob` members such as `Bun.file`, with the same bytes as `writeArchive`; unlike `writeArchive` it empties `destPath` before it writes, so a failure leaves a truncated file there (write to a staging file and rename it on success)
+- Added `ArchiveReader.readFileChunks` to read an archive member in bounded chunks; plain tar files on disk yield reads of at most 1 MiB
+- Added `readByteSourceChunks` to read a byte range of a `ByteSource` as reads of at most 1 MiB
+- Added the optional `MemberSource.chunks` so a format can serve a member in bounded chunks, and `chunksOrWhole` to read a source through it or, without it, as one chunk
+- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time
+- Added `tryAcquireFileLockUnlessHeld`, which on Linux answers `null` at once from a probe while another holder owns the lease, for a caller that tries again later
+- Added `stringifyDeepJson`, `JSON.stringify` that also serializes a value nested deeper than the engine's recursion allows, and `stringifyJsonIteratively`, the explicit-stack writer it falls back to on that `RangeError`, which gives `JSON.stringify`'s bytes
 - Added `isStringList()`, a type guard for an array whose every item is a string
+- Added a `bigintAsString` option to `stringifyDeepJson` and `stringifyJsonIteratively`, which writes a bigint as its decimal string, as `stringifyJson` does
+- Added `jsonDeepEquals`, `Bun.deepEquals` (not strict) for JSON-shaped data of any depth, which walks arrays and plain objects on its own stack
+- Added a `space` option to `stringifyDeepJson`, which indents as `JSON.stringify` does a value nested at most `INDENTED_JSON_LEVELS` (1,000) levels deep and writes a deeper one without indentation, and `nestsDeeperThan`, the depth check it uses, which imports nothing so a browser bundle can use it
+- Added a `probeDepth` option to `stringifyDeepJson`: it checks the depth first, so a value nested past `DEEP_JSON_LEVELS` (10,000) levels, the new export where a writer should switch to the iterative one, goes straight to it instead of first spending 1.5 s or more in a `JSON.stringify` that runs out of stack; with `space`, a value past `INDENTED_JSON_LEVELS` no longer pays that attempt either
 - `postmortem.register()` takes `afterOthers: true`: the callback starts only once every other callback of the same cleanup pass has settled, resolved or rejected, late registrations included, under the pass's one deadline, so it can release what the others would have released and find only what they left. A pass that ends at its deadline first does not start it. One without a `deadlineMs` of its own gets no time past the 10 s deadline: when another callback's `deadlineMs` held the pass open that long, it starts once that callback settles and the pass ends at once. With a `deadlineMs` of its own, the pass waits for it that long once it starts, also past the 10 s deadline. A `deadlineMs` callback's `waitMessage` does not wait for `afterOthers` callbacks.
 - `postmortem.exitAfterCleanup(code, { exit, emitExitEvent })`: runs every cleanup callback, then exits, and does not return, for a caller that must not go on; unlike `process.exit`, it waits for asynchronous cleanup callbacks first, and unlike `exitProcess`, it runs them at all. `exit: "native"` ends through `exitProcess`, past the extension-load guard, for a host-owned exit that can come while extensions load. With `exit: "native", emitExitEvent: true`, synchronous exit hooks run too, including terminal restoration; the startup composer and TUI debug socket use this option.
 
 ### Fixed
 
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- Fixed `cloneJsonTree` failing with `Maximum call stack size exceeded` on a tree nested more than about 22,500 levels deep; it keeps its own stack, and a cycle throws a `TypeError`
+- Fixed `extractRetryHint` ignoring a wait or reset window stated as a Go duration such as `try again in 6m0s`, `try again in 1m30s` or `resets in 1h30m`: its parts now add up, so a caller waits the time the provider states instead of its own backoff
+- Fixed `extractRetryHint` ignoring a wait stated in seconds (`Try again in 90 seconds.`, `try again in 45 secs`) or as `Please retry after 20 seconds.`, so a caller waits the time the provider states instead of its own backoff
 
 ## [19.4.8] - 2026-12-07
 

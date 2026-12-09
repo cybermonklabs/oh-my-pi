@@ -482,6 +482,7 @@ describe("AgentSession handoff", () => {
 		}
 
 		it("stay aligned with provider-anchored usage", async () => {
+			const seedOutput = 10;
 			const mock = await rebuildOpenAI([{ content: ["ok"], stopReason: "stop", usage: usage(1_005, 20) }], {
 				seed: openai => [
 					userMessage("seed"),
@@ -501,16 +502,19 @@ describe("AgentSession handoff", () => {
 							},
 							{ type: "text", text: "done" },
 						],
-						{ usage: usage(1_000, 10) },
+						{ usage: usage(1_000, seedOutput) },
 					),
 				],
 			});
 			const compactSpy = mockCompact("pre-prompt compacted");
 
+			// The provider's prompt, and the answer at the output it reported for it: the
+			// opaque reasoning payload is not charged at its byte size.
+			const anchoredTokens = 1_000 + seedOutput;
 			expect(session.getContextUsage({ contextWindow: 10_000 })).toMatchObject({
-				tokens: 1_000,
+				tokens: anchoredTokens,
 				contextWindow: 10_000,
-				percent: 10,
+				percent: (anchoredTokens / 10_000) * 100,
 			});
 			await session.prompt("small pending prompt");
 
@@ -523,16 +527,18 @@ describe("AgentSession handoff", () => {
 			// ~20k tokens of compressible text (what a before_provider_request hook like Headroom
 			// shrinks), but the provider billed only ~1k prompt tokens — compaction MUST still fire.
 			const bulkText = "alpha beta gamma delta epsilon ".repeat(3_000);
+			const seedOutput = 10;
 			await rebuildOpenAI([{ content: ["ok"], stopReason: "stop" }], {
 				seed: openai => [
 					userMessage("seed"),
-					assistantMessage(openai, [{ type: "text", text: bulkText }], { usage: usage(1_000, 10) }),
+					assistantMessage(openai, [{ type: "text", text: bulkText }], { usage: usage(1_000, seedOutput) }),
 				],
 			});
 			const compactSpy = mockCompact("pre-prompt compacted");
 
-			// Display keeps the provider-anchored usage; only the compaction decision takes the floor.
-			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000);
+			// Display keeps the provider-anchored usage, the answer counted at the output the provider
+			// reported for it; only the compaction decision takes the floor.
+			expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000 + seedOutput);
 			await session.prompt("small pending prompt");
 
 			expect(compactSpy).toHaveBeenCalled();

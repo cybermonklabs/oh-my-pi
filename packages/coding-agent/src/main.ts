@@ -2289,7 +2289,8 @@ export async function runRootCommand(
 		}
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		if (sessionManager && resuming) {
-			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranch());
+			// A pending call is always in the interrupted tail, after the cut: older bodies stay unread.
+			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranchFromCut());
 			if (pendingToolWarning) {
 				logger.warn("Resumed session has pending tool calls", {
 					sessionId: sessionManager.getSessionId(),

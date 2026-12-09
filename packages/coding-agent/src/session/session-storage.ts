@@ -20,7 +20,12 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import type { SessionBlobTier } from "./blob-store";
 import { readSessionHeaderIdSync } from "./session-header-id";
-import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
+import {
+	overlayTitleSlotContent,
+	parseTitleSlotFromContent,
+	type SessionTitleUpdate,
+	serializeTitleSlot,
+} from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
@@ -136,6 +141,45 @@ export class SessionWriteConflictError extends Error {
 }
 
 /**
+ * A chunked read ({@link SessionStorage.readChunks}) met a session that a full
+ * write or a delete replaced after the read began, so the bytes it had yielded
+ * and the rest would mix two bodies. Reading the session again from its start
+ * sees one body.
+ */
+export class SessionReadConflictError extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file ${JSON.stringify(path)} was replaced or removed while it was read; read it again.`);
+		this.name = "SessionReadConflictError";
+		this.path = path;
+	}
+}
+
+/**
+ * Times a reader of a stored transcript reads it again from its start after a
+ * {@link SessionReadConflictError}, before that error surfaces. Each retry
+ * streams again; none falls back to reading the transcript whole.
+ */
+export const RACED_READ_RETRIES = 3;
+
+/**
+ * Run `pass`, a read of a stored transcript from its start, and run it again
+ * after each {@link SessionReadConflictError}, at most
+ * {@link RACED_READ_RETRIES} more times. Any other error, and a conflict past
+ * the last retry, is thrown.
+ */
+export async function retryRacedRead<T>(pass: () => Promise<T>): Promise<T> {
+	for (let retries = 0; ; retries++) {
+		try {
+			return await pass();
+		} catch (error) {
+			if (!(error instanceof SessionReadConflictError) || retries >= RACED_READ_RETRIES) throw error;
+		}
+	}
+}
+
+/**
  * The file publish lock is held by another live writer, so freshness cannot
  * be established. Fail-closed: the staged rewrite is discarded without
  * publishing.
@@ -242,7 +286,11 @@ export interface SessionClaimOptions {
 export interface SessionAcquireOptions {
 	/**
 	 * While another process holds the claim, wait up to this long for its
-	 * lease to go or expire, then claim. Without it a held claim refuses at once.
+	 * lease to go or expire, then claim. Without it a held claim refuses at
+	 * once. A SQLite claim, an OS lock that names no lease, does neither:
+	 * either way it keeps trying the lock for a moment, and never tries it
+	 * again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
+	 * sql-session-storage.ts).
 	 */
 	waitMs?: number;
 	/** Called once, when the claim must wait, with the process that holds it. */
@@ -509,6 +557,13 @@ export interface SessionStorage {
 	 */
 	readTextFrom?(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }>;
 	/**
+	 * The file's bytes from byte `fromByte` (default 0) to its end, as chunks in
+	 * order, so a reader never holds the whole transcript. Iterating a missing
+	 * file rejects with ENOENT. Optional: callers on backends without it read the
+	 * whole text.
+	 */
+	readChunks?(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
 	 * {@link readTextSlices} windows. Optional: backends without cheap full scans
@@ -639,6 +694,14 @@ export interface SessionStorage {
 	 * reported to `path`'s drain.
 	 */
 	drain(path?: string): Promise<void>;
+	/**
+	 * Resolve once this process may queue more transcript appends: at once while the transcript appends it has
+	 * queued and not yet settled are at or under the point where its turns start to wait (not a bound on what it
+	 * queues), otherwise once enough of them settle; at once when `signal` fires. An agent session awaits it before
+	 * each model request and before each tool result it appends, so a backend that falls behind slows the turns
+	 * instead of holding their lines in memory. Storage that never makes turns wait omits it.
+	 */
+	waitForAppendAdmission?(signal?: AbortSignal): Promise<void>;
 }
 
 // FinalizationRegistry to clean up leaked file descriptors
@@ -987,6 +1050,25 @@ function sessionOwnersDir(): string {
 	return testSessionOwnersDir() ?? getSessionOwnersDir();
 }
 
+/** Bytes read to find a header: the title slot plus a header line fit well inside. */
+export const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
+
+/**
+ * The session id in the header at the start of `prefix` (past the title
+ * slot), or `undefined` when the prefix holds no complete session header.
+ */
+export function sessionHeaderIdInPrefix(prefix: string): string | undefined {
+	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
+	const end = prefix.indexOf("\n");
+	if (end === -1) return undefined;
+	try {
+		const entry: unknown = JSON.parse(prefix.slice(0, end));
+		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" && "id" in entry) {
+			return typeof entry.id === "string" ? entry.id : undefined;
+		}
+	} catch {}
+	return undefined;
+}
 /**
  * Whether both paths name one file: the same journal reached through a
  * symlinked session directory, a `--session-dir` that points into the same
@@ -1090,13 +1172,29 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
 }
 
 /**
- * Take a session's ownership lease without waiting, or `null` while another
- * process holds it. A process writing the session holds it (see
- * `FileSessionStorage.claimSession`) until it exits; `omp gc` takes it to
- * delete a session no running process owns. Throws when the lock cannot be
- * probed.
+ * Take a session's ownership lease without waiting for its holder, or `null`
+ * while a process, this one included, holds it. On Linux it probes the lease
+ * first (`isFileLockHeld`) and answers `null` when the probe finds a holder,
+ * claiming only a lease the probe finds free; elsewhere the claim alone
+ * answers. Either answers at once. `omp gc` takes it to delete a session no
+ * running process owns; a lease released just after it is probed reads as
+ * held, which leaves that session for gc's next run. Throws when the lock
+ * cannot be probed or taken.
  */
 export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null {
+	const lockPath = sessionLeasePath(sessionId, true);
+	if (process.platform === "linux" && isFileLockHeld(lockPath)) return null;
+	return tryAcquireFileLock(lockPath);
+}
+
+/**
+ * Claim a session's ownership lease to write the session, or `null` while a
+ * process, this one included, holds it. A process writing the session holds
+ * it (see `FileSessionStorage.claimSession`) until it exits. It claims without
+ * probing first; a concurrent probe takes nothing, so it never makes this
+ * claim refuse a free lease. Throws when the lock cannot be taken.
+ */
+export function claimSessionLease(sessionId: string): FileLockHandle | null {
 	return tryAcquireFileLock(sessionLeasePath(sessionId, true));
 }
 
@@ -1199,8 +1297,36 @@ export function findActiveSessionDraft(affected: (cwd: string) => boolean): stri
 	return undefined;
 }
 
-/** Approximate size (UTF-16 units synchronously, bytes through a sink) buffered per staging-file write when streaming a body. */
-const LINE_STREAM_CHUNK = 1 << 20;
+/** Approximate size (UTF-16 units synchronously, bytes through a sink or a spool read) buffered per write or read when streaming a body. */
+export const LINE_STREAM_CHUNK = 1 << 20;
+
+/**
+ * Write `lines` at `fd`'s position in chunks of about {@link LINE_STREAM_CHUNK}
+ * UTF-16 units, never holding their full concatenation, iterating them once.
+ * Returns the UTF-8 bytes written.
+ */
+export function writeLinesToDescriptorSync(fd: number, lines: Iterable<string>): number {
+	let bytes = 0;
+	let chunk = "";
+	const flush = (): void => {
+		const encoded = Buffer.from(chunk, "utf8");
+		fs.writeFileSync(fd, encoded);
+		bytes += encoded.byteLength;
+		chunk = "";
+	};
+	for (const line of lines) {
+		if (line.length >= LINE_STREAM_CHUNK) {
+			if (chunk.length > 0) flush();
+			chunk = line;
+			flush();
+			continue;
+		}
+		chunk += line;
+		if (chunk.length >= LINE_STREAM_CHUNK) flush();
+	}
+	if (chunk.length > 0) flush();
+	return bytes;
+}
 
 /**
  * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
@@ -1210,20 +1336,7 @@ function writeLinesToFileSync(target: string, lines: Iterable<string>): void {
 	withLoopPhase("session.rewrite", () => {
 		const fd = fs.openSync(target, "w");
 		try {
-			let chunk = "";
-			for (const line of lines) {
-				if (line.length >= LINE_STREAM_CHUNK) {
-					if (chunk.length > 0) fs.writeFileSync(fd, chunk);
-					chunk = "";
-					fs.writeFileSync(fd, line);
-					continue;
-				}
-				chunk += line;
-				if (chunk.length < LINE_STREAM_CHUNK) continue;
-				fs.writeFileSync(fd, chunk);
-				chunk = "";
-			}
-			if (chunk.length > 0) fs.writeFileSync(fd, chunk);
+			writeLinesToDescriptorSync(fd, lines);
 		} finally {
 			fs.closeSync(fd);
 		}
@@ -1239,27 +1352,22 @@ function writeLinesToFileSync(target: string, lines: Iterable<string>): void {
 async function writeLinesToFile(target: string, lines: Iterable<string>): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
-		const iterator = lines[Symbol.iterator]();
-		let done = false;
-		while (!done) {
-			let written: number | Promise<number> = 0;
-			pushLoopPhase("session.rewrite");
-			try {
-				for (;;) {
-					const next = iterator.next();
-					if (next.done) {
-						done = true;
-						break;
+		pushLoopPhase("session.rewrite");
+		try {
+			for (const line of lines) {
+				const written = sink.write(line);
+				if (typeof written !== "number") {
+					// No rewrite phase spans a backpressure wait; confirm every write before publishing.
+					popLoopPhase();
+					try {
+						await written;
+					} finally {
+						pushLoopPhase("session.rewrite");
 					}
-					written = sink.write(next.value);
-					if (typeof written !== "number") break;
 				}
-			} finally {
-				popLoopPhase();
 			}
-			// Backpressured writes can reject after end() has otherwise completed.
-			// Do not publish a partial transcript before every write is confirmed.
-			if (typeof written !== "number") await written;
+		} finally {
+			popLoopPhase();
 		}
 	} catch (err) {
 		try {
@@ -1384,15 +1492,28 @@ export class FileSessionStorage implements SessionStorage {
 	 * Claim the process-owned gate at `gatePath` ({@link #osGatePath}) for
 	 * `fpath`, failing closed after the same bounded wait the lockfile claim
 	 * uses. The native handle keeps ownership, never the file content, so
-	 * suspension and SIGKILL cannot strand it as stealable.
+	 * suspension and SIGKILL cannot strand it as stealable. On Linux every
+	 * attempt but the last probes the gate first and claims only one the probe
+	 * finds free; the last attempt claims without the probe.
 	 */
 	#acquireOsPublishLock(fpath: string, gatePath: string): NativeFileLock {
 		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
 		for (;;) {
-			const gate = NativeFileLock.tryAcquire(gatePath);
-			if (gate.acquired) return gate;
-			gate.release();
-			if (Date.now() >= deadline) {
+			const lastAttempt = Date.now() >= deadline;
+			let held = false;
+			if (!lastAttempt && process.platform === "linux") {
+				try {
+					held = NativeFileLock.isHeld(gatePath);
+				} catch {
+					// The probe failed: the claim decides.
+				}
+			}
+			if (!held) {
+				const gate = NativeFileLock.tryAcquire(gatePath);
+				if (gate.acquired) return gate;
+				gate.release();
+			}
+			if (lastAttempt || (!held && Date.now() >= deadline)) {
 				throw new SessionLockError(fpath, "another writer holds the publish lock");
 			}
 			sleepSyncMs(SESSION_PUBLISH_LOCK_POLL_MS);
@@ -1705,6 +1826,12 @@ export class FileSessionStorage implements SessionStorage {
 		return { text: utf8DecoderKeepingBom.decode(await Bun.file(path).slice(start, end).bytes()), size };
 	}
 
+	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array> {
+		const file = Bun.file(path);
+		// A read from the start streams the file itself, as every whole-file stream here does.
+		return (fromByte ? file.slice(fromByte) : file).stream();
+	}
+
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
 			utf8Decoder.decode(head),
@@ -1966,7 +2093,7 @@ export class FileSessionStorage implements SessionStorage {
 			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
 			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
 			try {
-				lease = tryAcquireSessionLease(sessionId);
+				lease = claimSessionLease(sessionId);
 				if (lease && draftCwd !== undefined) {
 					const marker = `${sessionLeasePath(sessionId, true)}${DRAFT_MARKER_SUFFIX}`;
 					fs.mkdirSync(path.dirname(marker), { recursive: true, mode: 0o700 });
@@ -2243,6 +2370,35 @@ export async function readSessionTextFrom(
 	const bytes = Buffer.from(await storage.readText(filePath), "utf8");
 	const { start, end } = byteWindow(offset, maxBytes, bytes.length);
 	return { text: bytes.toString("utf8", start, end), size: bytes.length };
+}
+
+/**
+ * Bytes {@link readSessionLinesFrom} reads at once. A key-indexed backend may
+ * fetch more than the window: SQL fetches the rest of the stored part the
+ * window ends in, at most the window's length again (an appended line is one
+ * part of its own length).
+ */
+const TRANSCRIPT_WINDOW_BYTES = 8 * 1024 * 1024;
+
+/**
+ * {@link readSessionTextFrom} of a window of at most 8 MiB from `offset`, for
+ * a caller that tails a transcript: it keeps the complete lines and reads on
+ * from where they end, so a long transcript is never held whole. A window that
+ * stops short of the end with no newline in its second half is doubled until
+ * it has one, so the caller moves forward even when it starts up to half a
+ * window before the lines it has not seen (the Agent Hub viewer re-reads the
+ * end of what it rendered); only a line longer than half a window makes a
+ * window larger.
+ */
+export async function readSessionLinesFrom(
+	storage: SessionStorage,
+	filePath: string,
+	offset: number,
+): Promise<{ text: string; size: number }> {
+	for (let window = TRANSCRIPT_WINDOW_BYTES; ; window *= 2) {
+		const read = await readSessionTextFrom(storage, filePath, offset, window);
+		if (offset + window >= read.size || read.text.lastIndexOf("\n") >= read.text.length / 2) return read;
+	}
 }
 
 function matchesPatternSegment(name: string, pattern: string): boolean {

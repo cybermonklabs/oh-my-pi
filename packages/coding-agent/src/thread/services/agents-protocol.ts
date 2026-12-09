@@ -44,6 +44,8 @@ export type AgentRegistryProtocol = {
 	setHistory: RpcMethod<[id: string, history: AgentHistorySummary, expectedSessionFile?: string], boolean>;
 	setStatus: RpcMethod<[id: string, status: AgentStatus, expected?: AgentRefExpectation], boolean>;
 	markResultAccepted: RpcMethod<[id: string, expected?: AgentRefExpectation, responseAt?: number], boolean>;
+	markRunEnded: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	startRun: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	staleAcceptedRuns: RpcMethod<[], AgentRef[]>;
 	setActivity: RpcMethod<[id: string, activity: string, expected?: AgentRefExpectation], void>;
 	attachSession: RpcMethod<
@@ -101,4 +103,7 @@ export type IrcBusProtocol = {
 	park: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcMessage>;
 	unreadCount: RpcMethod<[agentId: string], number>;
 	recordReply: RpcMethod<[from: string, to: string], void>;
+	forgetAgent: RpcMethod<[agentId: string], void>;
+	/** Returns a sync release, which main also runs if the worker dies first. */
+	holdSentMarks: RpcMethod<[agentId: string], () => void>;
 };

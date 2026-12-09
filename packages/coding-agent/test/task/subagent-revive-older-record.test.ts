@@ -21,7 +21,7 @@ import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/m
 import { formatModelRoleAlias } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
-import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { REPORT_ISSUE_COMMAND_NAME } from "@oh-my-pi/pi-coding-agent/tools/report-issue-command";
 import { isAutoQaEnabled } from "@oh-my-pi/pi-coding-agent/tools/report-tool-issue";

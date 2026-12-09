@@ -103,14 +103,17 @@ describe("AgentSession session stats", () => {
 	});
 
 	it("preserves authoritative provider occupancy above the local transcript estimate", () => {
+		const assistantMessage = reply("ok", { usage: usage(120_000, 2) });
 		const { session } = createTestSession({
-			messages: [{ role: "user", content: "Hello", timestamp: 1 }, reply("ok", { usage: usage(120_000, 2) })],
+			messages: [{ role: "user", content: "Hello", timestamp: 1 }, assistantMessage],
 		});
 		const contextWindow = sonnet().contextWindow!;
 
 		const directUsage = session.getContextUsage();
 
-		expect(directUsage).toEqual({ tokens: 120_000, contextWindow, percent: (120_000 / contextWindow) * 100 });
+		// The provider's prompt, and the answer the next request carries on top of it.
+		const tokens = 120_000 + session.agent.tokenizer.countMessage(assistantMessage);
+		expect(directUsage).toEqual({ tokens, contextWindow, percent: (tokens / contextWindow) * 100 });
 		expect(session.getSessionStats().contextUsage).toEqual(directUsage);
 	});
 

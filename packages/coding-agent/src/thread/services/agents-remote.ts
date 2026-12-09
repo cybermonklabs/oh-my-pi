@@ -4,15 +4,23 @@
  *
  * The APIs are synchronous wherever the main classes are, so those calls are
  * `callSync` round trips; async APIs use `call`, and results nobody reads
- * (`setActivity`, `recordReply`, `adopt`) are ordered notifications. Change
- * listeners share one main-side forwarding subscription per proxy, which is
- * dropped once the last local listener unsubscribes; events arrive
- * asynchronously after the main-side change.
+ * (`setActivity`, `recordReply`, `forgetAgent`, `adopt`) are ordered
+ * notifications. Change listeners share one main-side forwarding
+ * subscription per proxy, which is dropped once the last local listener
+ * unsubscribes; events arrive asynchronously after the main-side change.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentAwaitsApi } from "../../registry/agent-awaits";
-import type { AgentLifecycleApi, PersistedSubagentReviverFactory } from "../../registry/agent-lifecycle";
+import {
+	type AdoptedReviver,
+	type AdoptOptions,
+	type AgentLifecycleApi,
+	type AgentReviver,
+	type PersistedSubagentReviverFactory,
+	runReviver,
+} from "../../registry/agent-lifecycle";
 import type {
+	AgentRefExpectation,
 	AgentRef,
 	AgentRegistryApi,
 	RegisterInput,
@@ -101,6 +109,8 @@ export class RemoteAgentRegistry
 		setHistory: "callSync",
 		setStatus: "callSync",
 		markResultAccepted: "callSync",
+		markRunEnded: "callSync",
+		startRun: "callSync",
 		staleAcceptedRuns: "callSync",
 		setActivity: "notify",
 		attachSession: "callSync",
@@ -144,10 +154,14 @@ export class RemoteAgentRegistry
 	}
 }
 
-/** Worker proxy of main's {@link AgentLifecycleApi}; the reviver factory and teardown are main-only. */
+/** Wrap only the reviver: an arrow made in adopt would also keep that call's other arguments alive. */
+function crossThreadReviver(revive: AdoptedReviver): AgentReviver {
+	return typeof revive === "function" ? revive : expected => runReviver(revive, expected);
+}
+
+/** Worker proxy of main's agent lifecycle; the reviver factory and teardown are main-only. */
 export class RemoteAgentLifecycle
 	extends remoteClass<AgentLifecycleProtocol>()({
-		adopt: "notify",
 		has: "callSync",
 		reclaimDeadCorpse: "call",
 		isParking: "callSync",
@@ -169,6 +183,11 @@ export class RemoteAgentLifecycle
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
 	}
 
+	/** The worker keeps the reviver's live objects; main holds a callable proxy. */
+	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
+		const revive = opts.revive && crossThreadReviver(opts.revive);
+		this.#remote.notify("adopt", id, revive === opts.revive ? opts : { ...opts, revive }, expected);
+	}
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
 	manages(registry: AgentRegistryApi): boolean {
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
@@ -191,5 +210,7 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
+		forgetAgent: "notify",
+		holdSentMarks: "callSync",
 	})
 	implements IrcBusApi {}

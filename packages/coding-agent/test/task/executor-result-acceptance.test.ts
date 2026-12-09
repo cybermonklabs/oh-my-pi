@@ -133,6 +133,8 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 			}),
 		wakeObserver: () => wakeObserver,
 	};
+	// Teardowns the executor registers, run at dispose as AgentSession runs its own.
+	const disposers: Array<() => void> = [];
 	const fake = fakeSession({
 		onPrompt: async handle => {
 			promptEntered.resolve();
@@ -142,6 +144,12 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		},
 		extra: {
 			state: { messages },
+			addDisposer: (dispose: () => void) => {
+				disposers.push(dispose);
+			},
+			dispose: async () => {
+				for (const dispose of disposers.splice(0)) dispose();
+			},
 			setWorkPoolYieldItems: () => {},
 			getAsyncJobSnapshot: () => ({ running: [], recent: [] }),
 			setIrcWakeTurnObserver: (observer: WakeObserver | undefined) => {

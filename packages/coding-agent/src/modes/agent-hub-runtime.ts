@@ -10,25 +10,39 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
+import { applyEntryPatchesInWindow } from "../session/entry-patches";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import { jobResultOf } from "../session/transcript/tool-execution";
 import type { AgentHubProps } from "../ui/overlays/pickers/agent-hub";
 
-import { defaultSessionStorage, readSessionTextFrom, type SessionStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	readSessionLinesFrom,
+	readSessionTextFrom,
+	type SessionStorage,
+} from "../session/session-storage";
 
 /**
  * Transcript reads and parser used by local and host-backed transcript viewers.
  * Reads go through `storage()`, the session storage holding the transcripts:
  * under `session.storage: sql` a transcript is a row with no file behind it.
+ * Each read is a window of at most 8 MiB, which the viewer reads on from.
  */
 function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
 	return {
 		stat: file => storage().statSync(file),
-		readFrom: async (file, offset, maxBytes) => (await readSessionTextFrom(storage(), file, offset, maxBytes)).text,
+		// A read the viewer does not cap is a window of complete lines, so a long transcript is never read whole.
+		readFrom: async (file, offset, maxBytes) =>
+			(maxBytes === undefined
+				? await readSessionLinesFrom(storage(), file, offset)
+				: await readSessionTextFrom(storage(), file, offset, maxBytes)
+			).text,
 		parseEntries: text => {
+			const parsed = parseSessionEntries(text);
+			applyEntryPatchesInWindow(parsed);
 			const entries: AgentTranscriptEntry[] = [];
-			for (const entry of parseSessionEntries(text)) {
+			for (const entry of parsed) {
 				if (entry.type === "message") {
 					if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
 					entries.push(entry);

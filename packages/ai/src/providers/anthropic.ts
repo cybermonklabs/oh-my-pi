@@ -14,7 +14,18 @@ import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
-import { $env, logger, parseJsonWithRepair, parseStreamingJsonThrottled, readSseEvents } from "@oh-my-pi/pi-utils";
+import {
+	$env,
+	ContainerPath,
+	cloneJsonTree,
+	jsonDeepEquals,
+	logger,
+	type NestedWalk,
+	parseJsonWithRepair,
+	parseStreamingJsonThrottled,
+	readSseEvents,
+	runNested,
+} from "@oh-my-pi/pi-utils";
 import { NO_AUTH_SENTINEL } from "../auth-retry";
 import { renderDemotedThinking } from "../dialect/demotion";
 import * as AIError from "../error";
@@ -745,8 +756,52 @@ const ANTHROPIC_STREAM_ERROR_STATUS: Readonly<Record<string, number>> = {
 };
 
 /**
- * Turn an in-stream `error` frame into a structured error. Inside an open
- * envelope (`midMessage`) a retryable non-429 error reads as an envelope truncation.
+ * A `rate_limit_error` the API streamed in an `error` frame of a 200 response:
+ * the HTTP 429 refusal, which the provider loop below does not send again
+ * itself. Turn recovery owns that wait (the wait the message states, its
+ * backoff, `retry.maxRetries`, the fallback chain), so each of its attempts is
+ * one request; the loop's own backoff would resend the whole request up to
+ * {@link PROVIDER_MAX_RETRIES} times against the same per-minute limit first.
+ * An HTTP 429 response is not this error and keeps the loop's retry.
+ */
+class AnthropicStreamRateLimitError extends AIError.ProviderHttpError {}
+
+/**
+ * In-stream `error` SSE frames carry an Anthropic error envelope:
+ * `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`.
+ * Surface the structured type, code and message instead of the raw JSON blob;
+ * the error type token (e.g. `overloaded_error`, `rate_limit_error`) is kept in
+ * the message so `isProviderRetryableError`'s classification keys off the
+ * structured type rather than incidental JSON substrings. A type in
+ * {@link ANTHROPIC_STREAM_ERROR_STATUS} becomes a {@link AIError.ProviderHttpError}
+ * with that status and the type as its code, as the HTTP response would.
+ *
+ * `midMessage` marks a frame that lands inside an open message envelope — after
+ * `message_start`, before the terminal frame (`message_stop`, or a
+ * `message_delta` carrying `stop_reason`). Such a frame ends a message the wire
+ * can never complete, exactly as a connection dropped before `message_stop`
+ * does, so it is reported as a stream-envelope truncation
+ * ({@link AIError.AnthropicStreamEnvelopeError}) rather than as a completed-turn
+ * provider rejection: the envelope wording makes the turn retryable before
+ * replay-unsafe content streams and lets turn recovery continue a turn whose
+ * text is already committed instead of ending it. The provider's `type` and
+ * `code` stay in the diagnostic as `type=`/`code=` tokens, the same shape the
+ * Codex native-lane steer rejection uses, so a gateway-cut stream is
+ * identifiable after the `Error` instance is gone.
+ *
+ * Only frame types the provider loop already retries take the truncation path,
+ * and a rate limit never does. A deterministic rejection
+ * (`invalid_request_error`, `authentication_error`, `billing_error`,
+ * `permission_error`, an account cap) is a decision the provider made about the
+ * request, not a cut wire: rewriting it as a truncation would replay a request
+ * that can never succeed and, once text is committed, continue a turn the
+ * provider refused. The gate is {@link AIError.isProviderRetryableError} on the
+ * very error that is otherwise thrown, so a frame keeps exactly the verdict it
+ * had before this classification existed — the retry decision moves nowhere,
+ * only the shape of a retryable failure changes. A `rate_limit_error` is also
+ * the provider's decision, about the request rate: it stays the 429 refusal
+ * wherever it lands, so turn recovery waits on this model for the window to
+ * clear instead of re-sending the whole context at once as a resumed truncation.
  */
 function createAnthropicSseStreamError(data: string, midMessage: boolean): Error {
 	let parsed: { error?: { type?: unknown; code?: unknown; message?: unknown } } | undefined;
@@ -769,11 +824,14 @@ function createAnthropicSseStreamError(data: string, midMessage: boolean): Error
 		errorType !== undefined && Object.hasOwn(ANTHROPIC_STREAM_ERROR_STATUS, errorType)
 			? ANTHROPIC_STREAM_ERROR_STATUS[errorType]
 			: undefined;
+	const HttpError = httpStatus === 429 ? AnthropicStreamRateLimitError : AIError.ProviderHttpError;
 	const rejection =
 		httpStatus === undefined
 			? new AIError.ProviderResponseError(text, { provider: "anthropic", kind: "output" })
-			: new AIError.ProviderHttpError(text, httpStatus, { code: errorType });
-	if (!midMessage || httpStatus === 429 || !AIError.isProviderRetryableError(rejection)) return rejection;
+			: new HttpError(text, httpStatus, { code: errorType });
+	if (!midMessage || httpStatus === 429 || !AIError.isProviderRetryableError(rejection)) {
+		return rejection;
+	}
 	const fields = [errorType ? `type=${errorType}` : undefined, errorCode ? `code=${errorCode}` : undefined]
 		.filter(field => field !== undefined)
 		.join(" ");
@@ -2938,7 +2996,10 @@ const streamAnthropicOnce = (
 						(streamFailure instanceof Error && streamFailure.message === idleTimeoutAbortError.message);
 					const canRetry =
 						(isTransientEnvelopeFailure && !streamedReplayUnsafeContent) ||
-						(!isLocalIdleTimeout && beforeContent && AIError.isProviderRetryableError(streamFailure));
+						(!isLocalIdleTimeout &&
+							beforeContent &&
+							!(streamFailure instanceof AnthropicStreamRateLimitError) &&
+							AIError.isProviderRetryableError(streamFailure));
 					if (activeAbortTracker.wasCallerAbort() || providerRetryAttempt >= PROVIDER_MAX_RETRIES || !canRetry) {
 						throw streamFailure;
 					}
@@ -3038,11 +3099,20 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, con
 		retryEmptyCompletion: true,
 	});
 
-/** Whether the kill-switch sanitizer changes this body, including frozen credit-redemption bodies. */
+/**
+ * Whether a request body carries a field the kill switch withholds. A frozen
+ * fallback-credit body that does cannot be redeemed under the switch. Defined
+ * as "the sanitizer would change it" so detection and stripping cannot drift.
+ * Both sides of the comparison are copies: `cloneJsonTree` writes a value that
+ * is not JSON data (a `Date`, a `Map`) as JSON would, so only what the
+ * sanitizer removed can differ. The copies and the comparison keep their own
+ * stack: the body replays the conversation, whose tool calls' arguments are
+ * any JSON.
+ */
 function carriesKillSwitchField(params: MessageCreateParamsStreaming): boolean {
-	const sanitized = structuredClone(params);
+	const sanitized = cloneJsonTree(params);
 	withholdKillSwitchFields(sanitized);
-	return !Bun.deepEquals(sanitized, params);
+	return !jsonDeepEquals(sanitized, cloneJsonTree(params));
 }
 
 /** Remove every field the kill switch withholds from a final body; compaction blocks become their summary text. */
@@ -4386,33 +4456,59 @@ function buildToolResultBlock(
 /** A single Anthropic conversation turn, including the mid-conversation `system` role. */
 export type AnthropicMessageParam = MessageParam;
 
-/** Recursively replace lone surrogates in strings; returns the input when nothing changed. */
+/**
+ * Replace lone surrogates in string leaves. Identity-preserving: returns the
+ * input object/array when nothing changed. The walk keeps its own stack
+ * ({@link runNested}): a tool call's arguments are any JSON, as deep as a
+ * transcript line holds.
+ */
 function toWellFormedDeep(value: unknown): unknown {
-	if (typeof value === "string") {
-		const wellFormed = value.toWellFormed();
-		return wellFormed === value ? value : wellFormed;
-	}
+	return isWellFormedWalked(value) ? runNested(wellFormedNode(value, new ContainerPath())) : wellFormedLeaf(value);
+}
+
+/** Whether {@link toWellFormedDeep} walks into `value`: an array or a record. */
+function isWellFormedWalked(value: unknown): value is unknown[] | Record<string, unknown> {
+	return Array.isArray(value) || isRecord(value);
+}
+
+/** {@link toWellFormedDeep} of a value it does not walk into: a string well-formed, any other as it is. */
+function wellFormedLeaf(value: unknown): unknown {
+	return typeof value === "string" ? value.toWellFormed() : value;
+}
+
+/** {@link toWellFormedDeep} of `value`, an array or record `path` is inside of; each child array or record is a nested step. */
+function* wellFormedNode(value: unknown[] | Record<string, unknown>, path: ContainerPath): NestedWalk {
+	path.enter(value);
 	if (Array.isArray(value)) {
-		let changed = false;
-		const next = value.map(entry => {
-			const sanitized = toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			return sanitized;
-		});
-		return changed ? next : value;
-	}
-	if (isRecord(value)) {
-		let changed = false;
-		const next: Record<string, unknown> = {};
-		for (const [key, entry] of Object.entries(value)) {
-			// The compaction signature covers this opaque list; don't sanitize any nested values.
-			const sanitized = value.type === "compaction" && key === "tool_changes" ? entry : toWellFormedDeep(entry);
-			if (sanitized !== entry) changed = true;
-			next[key] = sanitized;
+		let out: unknown[] | undefined;
+		for (let index = 0; index < value.length; index++) {
+			const entry = value[index];
+			const sanitized = isWellFormedWalked(entry) ? yield wellFormedNode(entry, path) : wellFormedLeaf(entry);
+			if (sanitized === entry) continue;
+			out ??= value.slice();
+			out[index] = sanitized;
 		}
-		return changed ? next : value;
+		path.leave(value);
+		return out ?? value;
 	}
-	return value;
+	// The compaction signature covers this opaque list; don't sanitize any nested values.
+	const opaqueKey = value.type === "compaction" ? "tool_changes" : undefined;
+	let out: Record<string, unknown> | undefined;
+	for (const [key, entry] of Object.entries(value)) {
+		const sanitized =
+			key === opaqueKey
+				? entry
+				: isWellFormedWalked(entry)
+					? yield wellFormedNode(entry, path)
+					: wellFormedLeaf(entry);
+		if (sanitized === entry) continue;
+		// The spread copies a `__proto__` key JSON.parse made as an own key, which this assignment then
+		// writes; assigned to a fresh object, that key would set the copy's prototype instead.
+		out ??= { ...value };
+		out[key] = sanitized;
+	}
+	path.leave(value);
+	return out ?? value;
 }
 
 /** Collapse a fallback turn without its marker: keep only the last reasoning segment. */

@@ -21,6 +21,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -513,10 +514,10 @@ interface SagaWriteFailure {
 	responses: MockResponse[];
 	settings: Record<string, unknown>;
 	chains?: Record<string, string[]>;
-	// "rewrite": the transcript rewrite annotating retried attempts. "error-turn": the append of an
-	// empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
+	// "record": the appended entry_patch record annotating retried attempts. "error-turn": the append
+	// of an empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
 	// announced its first retry, so the attempt before it still records.
-	failingWrite: "rewrite" | "error-turn" | "error-turn-after-first-retry";
+	failingWrite: "record" | "error-turn" | "error-turn-after-first-retry";
 	end: { success: boolean; attempt: number; finalError?: unknown };
 }
 
@@ -527,14 +528,14 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 		name: "closes a saga that exhausted its retry budget",
 		responses: [{ throw: OVERLOADED_503 }, { throw: OVERLOADED_503 }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "record",
 		end: { success: false, attempt: 1, finalError: OVERLOADED_503 },
 	},
 	{
 		name: "closes a saga whose retry succeeded",
 		responses: [{ throw: OVERLOADED_503 }, { content: ["Recovered after one retry."] }],
 		settings: NO_FALLBACK_RETRY,
-		failingWrite: "rewrite",
+		failingWrite: "record",
 		end: { success: true, attempt: 1 },
 	},
 	{
@@ -3469,6 +3470,13 @@ describe("AgentSession retry fallback", () => {
 				{ role: "developer" },
 			],
 			reminder: ["malformed"],
+			// The live turns keep the reminder as a custom continue-reminder message.
+			live: [
+				{ role: "user" },
+				{ role: "assistant" },
+				{ role: "custom", customType: CONTINUE_REMINDER_MESSAGE_TYPE },
+				{ role: "assistant" },
+			],
 		},
 		{
 			name: "injects a corrective developer reminder when retrying a content-less MALFORMED_RESPONSE on the same model",
@@ -3480,8 +3488,9 @@ describe("AgentSession retry fallback", () => {
 			retries: 1,
 			request: [{ role: "user" }, { role: "developer" }],
 			reminder: ["malformed", "Attempt #1/1"],
+			live: undefined,
 		},
-	])("$name", async ({ reply, retries, request, reminder }) => {
+	])("$name", async ({ reply, retries, request, reminder, live }) => {
 		const { session, contexts, events } = h.fallback({
 			model: GEMINI_1_5,
 			settings: { "retry.maxRetries": 1 },
@@ -3498,6 +3507,7 @@ describe("AgentSession retry fallback", () => {
 		expect(contexts[1].messages).toMatchObject(request);
 		const text = developerText(contexts[1].messages.at(-1));
 		for (const fragment of reminder) expect(text).toContain(fragment);
+		if (live) expect(session.agent.state.messages).toMatchObject(live);
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: `ok:${GEMINI_1_5}` }]);
 	});
 
@@ -3537,12 +3547,13 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	describe("when a retry saga's session write throws", () => {
-		// Once SessionManager has recorded a disk failure, rewriteEntries rejects on every call, and a
-		// saga rewrites the attempts it annotates on its way out ("rewrite" rows). appendMessage records
-		// its own write failures instead of throwing, so the "error-turn" rows inject a throw there to
-		// cover every other exit. The saga must close anyway and publish its auto_retry_end. Left open,
-		// prompt() hangs as in #5382, `isStreaming` stays true, and every later message (an extension's
-		// wake-up) is queued as a steer that never drains.
+		// A saga annotates the attempts it retried on its way out (the give-up after an exhausted budget
+		// and the close of a successful retry) by appending one entry_patch record after setting the
+		// markers on the live entries. Appends record their own write failures instead of throwing, so
+		// the "record" rows inject a throw at that append, and the "error-turn" rows inject one at the
+		// append of an empty error turn, to cover every exit. The saga must close anyway and publish its
+		// auto_retry_end. Left open, prompt() hangs as in #5382, `isStreaming` stays true, and every
+		// later message (an extension's wake-up) is queued as a steer that never drains.
 		const delivery = "DELIVERY-1 from an extension";
 
 		it.each(SAGA_WRITE_FAILURES)("$name", async scenario => {
@@ -3560,10 +3571,12 @@ describe("AgentSession retry fallback", () => {
 			});
 
 			let failedWrites = 0;
-			if (scenario.failingWrite === "rewrite") {
-				vi.spyOn(sessionManager, "rewriteEntries").mockImplementation(async () => {
+			if (scenario.failingWrite === "record") {
+				const appendCustomEntry = sessionManager.appendCustomEntry.bind(sessionManager);
+				vi.spyOn(sessionManager, "appendCustomEntry").mockImplementation((customType, data) => {
+					if (customType !== "entry_patch") return appendCustomEntry(customType, data);
 					failedWrites++;
-					throw new Error("EACCES: permission denied, open 'session.jsonl.tmp'");
+					throw new Error("EACCES: permission denied, open 'session.jsonl'");
 				});
 			} else {
 				let armed = scenario.failingWrite === "error-turn";
@@ -3586,6 +3599,19 @@ describe("AgentSession retry fallback", () => {
 			expect(session.isRetrying).toBe(false);
 			expect(session.isStreaming).toBe(false);
 			expect(events("auto_retry_end")).toEqual([expect.objectContaining(scenario.end)]);
+			if (scenario.failingWrite === "record") {
+				// The markers stay set on the live attempts although their record failed to land.
+				expect(
+					sessionManager
+						.getEntries()
+						.some(
+							entry =>
+								entry.type === "message" &&
+								entry.message.role === "assistant" &&
+								entry.message.retryRecovery !== undefined,
+						),
+				).toBe(true);
+			}
 
 			const callsBeforeDelivery = requested.length;
 			await session.sendCustomMessage(

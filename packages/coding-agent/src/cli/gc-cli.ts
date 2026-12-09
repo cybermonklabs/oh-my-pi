@@ -8,6 +8,7 @@ import { withStatsSyncLock } from "@oh-my-pi/omp-stats/aggregator";
 import { isCompressScratchPath } from "@oh-my-pi/omp-stats/parser";
 import {
 	errorMessage,
+	ConcatSink,
 	formatBytes,
 	getAgentDir,
 	getBlobsDir,
@@ -39,9 +40,10 @@ import {
 	tableExists,
 	tableHasColumn,
 } from "../session/session-db-purge";
-import { readSessionHeaderId } from "../session/session-loader";
+import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import {
 	FileSessionStorage,
+	retryRacedRead,
 	SESSION_STAGING_RE,
 	type SessionStorage,
 	tryAcquireSessionLease,
@@ -500,6 +502,17 @@ function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
 	}
 }
 
+/** Scan raw references one complete line at a time, holding only the current chunk and partial line. */
+async function collectBlobHashesFromChunks(chunks: AsyncIterable<Uint8Array>, hashes: Set<string>): Promise<void> {
+	const decoder = new TextDecoder();
+	const lines = new ConcatSink();
+	for await (const chunk of chunks) {
+		for (const line of lines.appendAndFlushLines(chunk)) collectBlobHashesFromText(decoder.decode(line), hashes);
+	}
+	const tail = lines.flush();
+	if (tail) collectBlobHashesFromText(decoder.decode(tail), hashes);
+}
+
 async function collectReferencedBlobHashes(
 	sessionRoots: string[],
 	exactSessionFiles: string[],
@@ -540,15 +553,13 @@ async function collectReferencedBlobHashes(
 			);
 		}
 		for (const file of stored) {
-			let text: string;
 			try {
-				text = await storage.readText(file);
+				// A rewrite raced the read: start again rather than overlooking that transcript's references.
+				await retryRacedRead(() => collectBlobHashesFromChunks(transcriptByteChunks(file, storage), hashes));
 			} catch (error) {
 				// Removed since the listing: it references nothing anymore.
-				if (codeOf(error) === "ENOENT") continue;
-				throw error;
+				if (codeOf(error) !== "ENOENT") throw error;
 			}
-			collectBlobHashesFromText(text, hashes);
 		}
 	}
 	return hashes;

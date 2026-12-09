@@ -51,6 +51,8 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 	let tools = hooks.tools ?? ["read", "yield"];
 	let last: unknown;
 	let idles = 0;
+	// Teardowns registered through `addDisposer` run at dispose, as AgentSession runs its own.
+	const disposers: Array<() => void> = [];
 	const fake: FakeSession = {
 		session: undefined as unknown as AgentSession,
 		prompts: [],
@@ -106,8 +108,13 @@ export function fakeSession(hooks: FakeSessionHooks = {}): FakeSession {
 			fake.aborts += 1;
 			await hooks.onAbort?.(fake);
 		},
+		addDisposer: (dispose: () => void) => {
+			disposers.push(dispose);
+		},
 		dispose: async () => {
 			fake.disposes += 1;
+			// As AgentSession: its disposers run, then the session manager it was handed closes.
+			for (const dispose of disposers.splice(0)) dispose();
 			await mockOwnedManagers.get(fake.session)?.close();
 		},
 		...hooks.extra,
