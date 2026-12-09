@@ -8451,8 +8451,8 @@ mod tests {
 		assert_file_chain(&fixture.path().join("dst"), depth);
 	}
 
-	/// A short spelling can still exceed the kernel's path limit after an
-	/// intermediate symlink expands. Both sides must retry relative to fds.
+	/// A short spelling whose symlink expansion passes PATH_MAX makes macOS
+	/// path lookups fail with ENAMETOOLONG; cp must retry relative to fds.
 	#[cfg(unix)]
 	#[test]
 	fn copies_a_tree_whose_short_paths_expand_past_path_max() {
@@ -8479,6 +8479,8 @@ mod tests {
 		last.extend(std::iter::repeat_n("d", depth - 1));
 		last.push("f");
 		assert!(last.as_os_str().len() < path_max, "the spelling fits PATH_MAX");
+		// Darwin rejects this symlink-expanded path; Linux accepts the same spelling.
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
 		assert_eq!(
 			fs::metadata(&last).unwrap_err().raw_os_error(),
 			Some(libc::ENAMETOOLONG),
