@@ -388,8 +388,8 @@ function isGraphSubjectLoad(cell: NativeCell, record: JsonObject): boolean {
 
 /**
  * The host keys of the file a cell observes, as a graph subject's load leaves them: a key of
- * the expected family whose rank is the rank of the load's entry key, when the entry lists
- * one, and no plain key, which only a native load takes.
+ * the expected family whose numeric rank matches a required entry key of that family, and
+ * no plain key, which only a native load takes.
  */
 function contextKeyDifferences(cell: NativeCell, result: SideResult, label: string): string[] {
 	const record = result.record;
@@ -401,10 +401,23 @@ function contextKeyDifferences(cell: NativeCell, result: SideResult, label: stri
 	const shown = brief(keys.map(key => (typeof key === "string" ? key.split(result.root).join("<cell>") : key)));
 	const found: string[] = [];
 	if (keys.includes(file)) found.push(`keys: the ${label} record lists the plain key of ${reached}: ${shown}`);
-	const entryRanks = keyRanks(record.entryKeys, path.join(result.root, entryFileOf(cell, result.root)), family);
-	const ranks = keyRanks(keys, file, family).filter(rank => entryRanks.length === 0 || entryRanks.includes(rank));
+	const entry = entryFileOf(cell, result.root);
+	const entryRanks = keyRanks(record.entryKeys, path.join(result.root, entry), family);
+	if (entryRanks.length === 0) {
+		const entryKeys = record.entryKeys;
+		const shownEntry = brief(
+			Array.isArray(entryKeys)
+				? entryKeys.map(key => (typeof key === "string" ? key.split(result.root).join("<cell>") : key))
+				: entryKeys,
+		);
+		found.push(
+			`keys: the ${label} record lists no ?${family}= entry key of ${entry} with a numeric rank: ${shownEntry}`,
+		);
+	}
+	const ranks = keyRanks(keys, file, family).filter(rank => entryRanks.includes(rank));
 	if (ranks.length === 0) {
-		const rank = entryRanks.length > 0 ? `the entry's rank ${entryRanks.join(", ")}` : "a numeric rank";
+		const rank =
+			entryRanks.length > 0 ? `the entry's rank ${entryRanks.join(", ")}` : "a matching numeric entry rank";
 		found.push(`keys: the ${label} record lists no ?${family}= key of ${reached} with ${rank}: ${shown}`);
 	}
 	return found;
@@ -997,7 +1010,8 @@ function without(record: JsonObject, name: string): JsonObject {
 
 /**
  * Keys that no conforming load leaves: of the other family or untagged anywhere, and, for a
- * successful graph subject, none, the plain key, or another rank than the entry's.
+ * successful graph subject, none, the plain key, another rank than the entry's, or no numeric
+ * entry key of the expected family.
  */
 function keyPlants(cell: NativeCell, root: string, baseline: JsonObject): Plant[] {
 	const family = keyFamilyOf(cell);
@@ -1012,11 +1026,16 @@ function keyPlants(cell: NativeCell, root: string, baseline: JsonObject): Plant[
 	if (!isGraphSubjectLoad(cell, baseline)) return plants;
 	const loadKey = `${file}?${family}=${CONTROL_RANK}`;
 	const otherRank = String(Number(CONTROL_RANK) + 1);
+	const entryAnchor = `no ?${family}= entry key`;
 	plants.push(
 		patchPlant("no key of the observed file", "keys:", { recordKeys: [] }),
 		patchPlant("the plain key only", "plain key", { recordKeys: [file] }),
 		patchPlant("the plain key beside the load's key", "plain key", { recordKeys: [file, loadKey] }),
 		patchPlant("another load's rank", "the entry's rank", { recordKeys: [`${file}?${family}=${otherRank}`] }),
+		{ label: "no entryKeys field", names: entryAnchor, plant: record => without(record, "entryKeys") },
+		patchPlant("an empty entry key list", entryAnchor, { entryKeys: [] }),
+		patchPlant("the plain entry key only", entryAnchor, { entryKeys: [entry] }),
+		patchPlant("a malformed entry rank", entryAnchor, { entryKeys: [`${entry}?${family}=x1`] }),
 	);
 	return plants;
 }
