@@ -28,6 +28,12 @@ export function positionOf(entry: SessionEntry): SessionEntry {
 }
 
 /**
+ * Reads entries of a session by id, in the order asked, each as the caller holds it; undefined for an id it does not
+ * hold. A stored state that keeps an entry by its id alone reads the entry's body through it when a read needs it.
+ */
+export type SessionEntryReader = (ids: readonly string[]) => readonly (SessionEntry | undefined)[];
+
+/**
  * A deterministic fold of a session's entries. `step` reads neither the clock nor settings; settings a reducer
  * depends on are given at registration ({@link SessionReducerOptions.settings}) and are part of the digest.
  */
@@ -49,8 +55,12 @@ export interface SessionReducer<State, Answer, Query = void> {
 	 * bounded, so it answers every read.
 	 */
 	bound?(state: State, builtAt: number): State;
-	/** The reader's answer; throws {@link SessionHistoryNotLoadedError} for a read past what a bounded state retains. */
-	read(state: State, now: number, query: Query): Answer;
+	/**
+	 * The reader's answer; throws {@link SessionHistoryNotLoadedError} for a read past what a bounded state retains.
+	 * `history` reads the entries the caller holds by id: a state that keeps an entry by its id alone reads its body
+	 * there, and throws the same error where the caller gives no reader or its reader does not hold the entry.
+	 */
+	read(state: State, now: number, query: Query, history?: SessionEntryReader): Answer;
 	validate(state: unknown): state is State;
 }
 
@@ -314,7 +324,8 @@ export function foldSessionReducer<State, Answer, Query>(
 /**
  * `reducer`'s answer from a validated record of `sessionId` plus its tail. Without a usable record, or when the
  * requested answer exceeds retained state, throws {@link SessionHistoryNotLoadedError}. A caller holding complete
- * history can then use {@link fullReadSessionReducer}; this function never folds a partial tail from init.
+ * history can then use {@link fullReadSessionReducer}; this function never folds a partial tail from init. `history`
+ * reads the entries before the tail that the stored state names by id ({@link SessionReducer.read}).
  */
 export function readSessionReducer<State, Answer, Query>(
 	reducer: SessionReducer<State, Answer, Query>,
@@ -323,11 +334,12 @@ export function readSessionReducer<State, Answer, Query>(
 	now: number,
 	query: Query,
 	sessionId: string,
+	history?: SessionEntryReader,
 ): Answer {
 	const base = reducerResumeBase(entries, path, now, sessionId);
 	if (!base || !servesReducer(base, reducer)) throw pastReducerBound(reducer, "no usable resume record");
 	const state = foldSessionReducer(reducer, entries, path, base);
-	return reducer.read(state, now, query);
+	return reducer.read(state, now, query, history);
 }
 
 /** `reducer`'s answer folded from `init()` over every one of `entries`: a full read, which no bound limits. */
@@ -386,9 +398,10 @@ interface CachedRead {
  * unless the caller holds every entry of the session (`holdsEveryEntry`): the read then folds every entry from
  * `init()` and keeps that state. `useRecords` says whether a record's states may start a fold: a record's states are
  * folded from the entries as their stored lines hold them, which equal the entries in memory only while the store
- * masks nothing. The states are kept by the entry list they were folded from, weakly: a state can hold entries, and it
- * goes with the list when the session manager replaces it (a new or branched session, a reload, the release at
- * dispose), not at the next read.
+ * masks nothing. `history` reads the entries before a record's cut that its states name by id
+ * ({@link SessionReducer.read}). The states are kept by the entry list they were folded from, weakly: a state can hold
+ * entries, and it goes with the list when the session manager replaces it (a new or branched session, a reload, the
+ * release at dispose), not at the next read.
  */
 export class SessionReducerReads {
 	readonly #reads = new WeakMap<readonly SessionEntry[], Map<object, CachedRead>>();
@@ -403,6 +416,7 @@ export class SessionReducerReads {
 		holdsEveryEntry: boolean,
 		useRecords: () => boolean,
 		sessionId: string,
+		history?: SessionEntryReader,
 	): Answer {
 		const digest = sessionReducersDigest();
 		let cached = this.#reads.get(entries)?.get(reducer);
@@ -429,7 +443,7 @@ export class SessionReducerReads {
 			this.#extend(reducer, entries, cached);
 		}
 		try {
-			return reducer.read(cached.state as State, now, query);
+			return reducer.read(cached.state as State, now, query, history);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !holdsEveryEntry || cached.builtAt === undefined) {
 				throw error;

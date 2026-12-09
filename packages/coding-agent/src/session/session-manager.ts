@@ -166,7 +166,12 @@ import {
 } from "./session-loader";
 import { generateId, lacksEntryId, SessionEntryMigration, UnindexedCount } from "./session-migrations";
 import { buildResumeRecord, holdResumeRecord, refreshedResumeRecord } from "./resume-record";
-import { changesBeforeCut, type SessionReducer, SessionReducerReads } from "./session-reducers";
+import {
+	changesBeforeCut,
+	type SessionEntryReader,
+	type SessionReducer,
+	SessionReducerReads,
+} from "./session-reducers";
 import "./core-reducers";
 import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
 import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
@@ -1566,6 +1571,8 @@ export class SessionManager {
 	#loadRevision = 0;
 	/** The session reducers' states over this session's entries ({@link readReducer}). */
 	readonly #reducerReads = new SessionReducerReads();
+	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
+	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -6942,9 +6949,10 @@ export class SessionManager {
 	/**
 	 * `reducer`'s answer for `query` at `now`: from the newest resume record on the branch that stores its state, plus
 	 * the entries from that record's cut on, else from every entry; a read past what the record's state retains folds
-	 * every entry instead, as this manager holds them all. A record's states are folded from the entries as the store
-	 * holds them, so they start no fold while the store masks the entries this manager holds. Each entry is folded once
-	 * while the session only grows.
+	 * every entry instead, as this manager holds them all, and a state that names an older entry by its id reads it
+	 * from this manager's index. A record's states are folded from the entries as the store holds them, so they start
+	 * no fold while the store masks the entries this manager holds. Each entry is folded once while the session only
+	 * grows.
 	 */
 	readReducer<State, Answer>(reducer: SessionReducer<State, Answer, void>, query?: void, now?: number): Answer;
 	readReducer<State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query, now?: number): Answer;
@@ -6966,6 +6974,7 @@ export class SessionManager {
 			true,
 			unmasked,
 			this.#header.id,
+			this.#readEntries,
 		);
 	}
 

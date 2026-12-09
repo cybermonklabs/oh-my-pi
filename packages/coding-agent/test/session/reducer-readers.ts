@@ -93,6 +93,7 @@ import {
 	fullReadSessionReducer,
 	readSessionReducer,
 	reducerResumeBase,
+	type SessionEntryReader,
 	type SessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
@@ -573,8 +574,8 @@ export function referenceAnswers(view: ReaderView, extensions: readonly ReducerC
 /**
  * Every reducer's answer by `reducer id / query name`, of the core reducers and `extensions`, for the queries of `view`
  * (the whole session, which names the queries): from the newest record on `path` that serves it plus the entries from
- * its cut on (`full` false), or folded from `init()` over every entry (`full` true). A read the record cannot serve
- * gives {@link Fenced}.
+ * its cut on, reading an older entry a stored state names by id from `view` (`full` false), or folded from `init()`
+ * over every entry (`full` true). A read the record cannot serve gives {@link Fenced}.
  */
 export function reducerAnswers(
 	view: ReaderView,
@@ -585,13 +586,14 @@ export function reducerAnswers(
 	extensions: readonly ReducerCase[] = [],
 ): Map<string, unknown> {
 	const answers = new Map<string, unknown>();
+	const history = entriesReader(view.all);
 	for (const item of [...CASES, ...extensions]) {
 		for (const [name, query] of Object.entries(item.queries(view))) {
 			let answer: unknown;
 			try {
 				const value = full
 					? fullReadSessionReducer(item.reducer, entries, path, view.now, query as never)
-					: readSessionReducer(item.reducer, entries, path, view.now, query as never, sessionId);
+					: readSessionReducer(item.reducer, entries, path, view.now, query as never, sessionId, history);
 				answer = item.project(value as never, view, name);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
@@ -717,10 +719,17 @@ export function recordTail(
 	return { all, path, tail, tailPath: path.slice(path.indexOf(all[cut]!)).map(entry => byId.get(entry.id)!) };
 }
 
+/** A reader of `entries` by id: how a resume reads the older entries a record's states name by id. */
+export function entriesReader(entries: readonly SessionEntry[]): SessionEntryReader {
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	return ids => ids.map(id => byId.get(id));
+}
+
 /**
- * `reducer`'s answer for `query` read from `compactionId`'s record plus the entries from its cut on. Throws where no
- * reducer can start from the record (a patch or prune after its cut changed an entry before it, a clock behind its
- * build): a resume then reads every entry, which this read of the tail alone is not.
+ * `reducer`'s answer for `query` read from `compactionId`'s record plus the entries from its cut on, reading an older
+ * entry its state names by id from the session. Throws where no reducer can start from the record (a patch or prune
+ * after its cut changed an entry before it, a clock behind its build): a resume then reads every entry, which this
+ * read of the tail alone is not.
  */
 export function readFromRecord<State, Answer, Query>(
 	session: { getEntries(): SessionEntry[]; getBranch(): SessionEntry[]; getSessionId(): string },
@@ -729,11 +738,11 @@ export function readFromRecord<State, Answer, Query>(
 	query: Query,
 	now = Date.now(),
 ): Answer {
-	const { tail, tailPath } = recordTail(session, compactionId);
+	const { all, tail, tailPath } = recordTail(session, compactionId);
 	if (!reducerResumeBase(tail, tailPath, now, session.getSessionId())) {
 		throw new Error(`compaction ${compactionId} serves no read`);
 	}
-	return readSessionReducer(reducer, tail, tailPath, now, query, session.getSessionId());
+	return readSessionReducer(reducer, tail, tailPath, now, query, session.getSessionId(), entriesReader(all));
 }
 
 /**
