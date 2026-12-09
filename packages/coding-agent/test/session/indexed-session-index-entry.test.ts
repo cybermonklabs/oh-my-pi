@@ -204,7 +204,7 @@ async function sqlStore(
 	cleanup.defer(async () => {
 		await dropper?.end();
 	});
-	for (const name of [table, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
+	for (const name of [table, `${table}_ids`, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
 		cleanup.defer(async () => {
 			dropper ??= client();
 			await dropper.unsafe(`DROP TABLE IF EXISTS ${name}`);

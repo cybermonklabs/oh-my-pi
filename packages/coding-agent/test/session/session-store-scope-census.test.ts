@@ -30,7 +30,8 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
+import { recordScopeErrors } from "../helpers/session-scope";
+import { useAgentDir } from "../helpers/settings-test-state";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -40,22 +41,7 @@ import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { RedisClient, SQL } from "bun";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
-
-/** The synchronous methods `IndexedSessionStorage` refuses for a path or directory it has not loaded. */
-const SYNC_METHODS = [
-	"existsSync",
-	"existsConfirmedSync",
-	"statSync",
-	"listFilesSync",
-	"listDirsSync",
-	"listAllSync",
-	"listPrefixSync",
-	"writeTextSync",
-	"writeLinesSync",
-	"openWriter",
-] as const;
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
@@ -165,7 +151,7 @@ interface World {
 	otherFile: string;
 	/** A session of another project's directory holding only its header, with a draft. */
 	draftFile: string;
-	/** The store the paths run on: loaded only at the launch directory, and the default storage. */
+	/** The default store, loaded at the launch directory (or whole on PostgreSQL without the C index). */
 	storage: SessionStorage;
 	/** Another client's store, to read what the paths stored. */
 	checker(): Promise<SessionStorage>;
@@ -174,23 +160,6 @@ interface World {
 	scopeErrors: string[];
 	settings: Settings;
 	close(): Promise<void>;
-}
-
-/** Record every `SessionIndexScopeError` the store's synchronous methods throw, whether a caller catches it or not. */
-function recordScopeErrors(storage: SessionStorage, errors: string[]): void {
-	const target = storage as unknown as Record<string, unknown>;
-	for (const name of SYNC_METHODS) {
-		const original = target[name];
-		if (typeof original !== "function") continue;
-		target[name] = function (this: unknown, ...args: unknown[]) {
-			try {
-				return (original as (...callArgs: unknown[]) => unknown).apply(this, args);
-			} catch (error) {
-				if (error instanceof SessionIndexScopeError) errors.push(`${name} ${String(args[0])}`);
-				throw error;
-			}
-		};
-	}
 }
 
 let fixtures: AsyncDisposableStack;
@@ -261,7 +230,7 @@ async function openWorld(backend: Backend, options: { claims?: boolean } = {}): 
 	});
 	const scopeErrors: string[] = [];
 	recordScopeErrors(storage, scopeErrors);
-	// The launch loads its own session directory, and nothing else.
+	// Without the C index PostgreSQL falls back to a whole load here.
 	await storage.load?.({ dirs: [roleDir] });
 	setDefaultSessionStorage(storage);
 	const settings = Settings.isolated({
@@ -314,7 +283,7 @@ function agentOptions(world: World, cwd: string) {
 }
 
 for (const backend of BACKENDS) {
-	describe(`each path on a store loaded only at the launch directory (${backend})`, () => {
+	describe(`each path after the launch-directory load (${backend})`, () => {
 		let world: World;
 		const managers: SessionManager[] = [];
 		const sessions: AgentSession[] = [];
@@ -489,7 +458,7 @@ for (const backend of BACKENDS) {
 			const manager = await SessionManager.open(world.draftFile, undefined, world.storage, {
 				suppressBreadcrumb: true,
 			});
-			const onDisk = manager.isSessionOnDisk();
+			const onDisk = await manager.isSessionOnDisk();
 			await manager.close();
 			const reader = await world.checker();
 			expect(onDisk).toBe(true);

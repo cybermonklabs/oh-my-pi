@@ -10,7 +10,8 @@ import * as path from "node:path";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
 
 const X = "01a1f800-0000-7000-8000-0000000000a1";
@@ -32,15 +33,16 @@ function sessionText(id: string, cwd: string): string {
 }
 
 describe("scoped index: --resume by an id prefix", () => {
-	const originalAgentDir = getAgentDir();
+	let cleanup: AsyncDisposableStack;
 	let home: TempDir;
 	const clients: SQL[] = [];
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		home = TempDir.createSync("@omp-rv-m2b-prefix-");
-		setAgentDir(home.join("agent"));
+		useAgentDir(cleanup, home.join("agent"));
 	});
 	afterEach(async () => {
-		setAgentDir(originalAgentDir);
+		await cleanup.disposeAsync();
 		for (const client of clients.splice(0)) await client.end().catch(() => {});
 		home.removeSync();
 	});

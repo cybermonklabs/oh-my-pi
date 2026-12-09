@@ -20,7 +20,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { $ } from "bun";
 import { makeAssistantMessage } from "../session-manager/helpers";
 
@@ -51,7 +52,7 @@ const backends: Array<[string, (clients: SQL[]) => Promise<SessionStorage>]> = [
 ];
 
 describe.skipIf(process.platform === "win32")("resume picker repo scope over the session storage", () => {
-	const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+	let cleanup: AsyncDisposableStack;
 	const originalEnv = Object.fromEntries(TEST_ENV_KEYS.map(key => [key, process.env[key]]));
 	const previous = defaultSessionStorage();
 	const clients: SQL[] = [];
@@ -59,6 +60,7 @@ describe.skipIf(process.platform === "win32")("resume picker repo scope over the
 	let repo: string;
 
 	beforeEach(async () => {
+		cleanup = new AsyncDisposableStack();
 		root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-picker-wt-storage-")));
 		Object.assign(process.env, {
 			GIT_CONFIG_GLOBAL: "/dev/null",
@@ -69,7 +71,7 @@ describe.skipIf(process.platform === "win32")("resume picker repo scope over the
 			GIT_COMMITTER_EMAIL: "test@example.com",
 			OMP_WORKTREE_DIR: path.join(root, "wt-base"),
 		});
-		setAgentDir(path.join(root, "agent"));
+		useAgentDir(cleanup, path.join(root, "agent"));
 		repo = path.join(root, "repo");
 		fs.mkdirSync(repo, { recursive: true });
 		await $`git init -q && git commit -q --allow-empty -m init`.cwd(repo).quiet();
@@ -78,12 +80,7 @@ describe.skipIf(process.platform === "win32")("resume picker repo scope over the
 	afterEach(async () => {
 		setDefaultSessionStorage(previous);
 		for (const client of clients.splice(0)) await client.end();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
+		await cleanup.disposeAsync();
 		for (const key of TEST_ENV_KEYS) {
 			if (originalEnv[key] === undefined) delete process.env[key];
 			else process.env[key] = originalEnv[key];

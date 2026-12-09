@@ -31,7 +31,8 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -601,18 +602,13 @@ describe("omp --session-id", () => {
 				if (!stored) throw new Error("the launch found the id held before the other process stored it");
 				expect(manager.getSessionFile()).toBe(stored);
 				expect(manager.getEntries().map(entry => entry.id)).toEqual(["m1", "m2"]);
-				// The check found it in the directory it loaded again, and the launch opened what the check found, reading
-				// that file by its key. Changed: the open reads the file it opens anew (was
-				// `[[{ dirs }], [{ dirs }]]`, the open loading the file only when no load held it).
+				// The check reloads its directory, and open refreshes the selected file by key.
 				expect(store.refresh.mock.calls).toEqual([
 					[{ dirs: [sessionDir] }],
 					[{ dirs: [sessionDir] }],
 					[{ paths: [stored] }],
 				]);
-				// The session has turns, whose process may have written advisor transcripts since the directory loaded:
-				// the restore refreshes the advisor transcripts' key prefix in the session's own subdirectory. Changed:
-				// it refreshed the whole subdirectory, subagent transcripts included, and it is the
-				// fourth call, not the third (the open's keyed read above).
+				// Advisor restore refreshes only advisor-prefixed keys in the session's subdirectory.
 				await startAgent(manager, dir);
 				expect(store.refresh).toHaveBeenCalledTimes(4);
 				expect(store.refresh.mock.calls[3]).toEqual([
@@ -775,13 +771,9 @@ describe("an archived session and a full id", () => {
 
 	async function withAgentDir<T>(run: (agentDir: string) => Promise<T>): Promise<T> {
 		using dir = TempDir.createSync("@omp-session-id-archive-");
-		const original = getAgentDir();
-		setAgentDir(dir.path());
-		try {
-			return await run(dir.path());
-		} finally {
-			setAgentDir(original);
-		}
+		await using cleanup = new AsyncDisposableStack();
+		useAgentDir(cleanup, dir.path());
+		return await run(dir.path());
 	}
 
 	it("resumes the archive holding a full id", async () => {

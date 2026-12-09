@@ -11,8 +11,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { restoreEnvValue, useAgentDir } from "../helpers/settings-test-state";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 
 const A = "01a1f800-0000-7000-8000-0000000000a1";
@@ -41,20 +42,20 @@ function sessionText(id: string, cwd: string, reply: string): string {
 }
 
 describe("scoped index: picker and gc on a store that loaded nothing", () => {
-	const originalAgentDir = getAgentDir();
-	const savedEnv = { storage: process.env.OMP_SESSION_STORAGE, dsn: process.env.OMP_SESSION_SQL_DSN_FILE };
+	let cleanup: AsyncDisposableStack;
 	let home: TempDir;
 	const clients: SQL[] = [];
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
+		for (const key of ["OMP_SESSION_STORAGE", "OMP_SESSION_SQL_DSN_FILE"]) {
+			const value = process.env[key];
+			cleanup.defer(() => restoreEnvValue(key, value));
+		}
 		home = TempDir.createSync("@omp-rv-m2b-paths-");
-		setAgentDir(home.join("agent"));
+		useAgentDir(cleanup, home.join("agent"));
 	});
 	afterEach(async () => {
-		setAgentDir(originalAgentDir);
-		if (savedEnv.storage === undefined) delete process.env.OMP_SESSION_STORAGE;
-		else process.env.OMP_SESSION_STORAGE = savedEnv.storage;
-		if (savedEnv.dsn === undefined) delete process.env.OMP_SESSION_SQL_DSN_FILE;
-		else process.env.OMP_SESSION_SQL_DSN_FILE = savedEnv.dsn;
+		await cleanup.disposeAsync();
 		for (const client of clients.splice(0)) await client.end().catch(() => {});
 		home.removeSync();
 	});
@@ -102,7 +103,7 @@ describe("scoped index: picker and gc on a store that loaded nothing", () => {
 		fs.writeFileSync(dsnFile, `sqlite://${db}\n`);
 		process.env.OMP_SESSION_STORAGE = "sql";
 		process.env.OMP_SESSION_SQL_DSN_FILE = dsnFile;
-		const gc = await runGcCommand({ flags: { blobs: true, json: true, agentDir: home.join("agent") } });
+		const gc = await runGcCommand({ flags: { blobs: true, apply: true, json: true, agentDir: home.join("agent") } });
 		const report = {
 			folder,
 			all,
@@ -117,6 +118,9 @@ describe("scoped index: picker and gc on a store that loaded nothing", () => {
 		expect(folder).toEqual([roleFile]);
 		expect(all).toEqual([roleFile, otherFile].sort());
 		expect(gc.blobs?.wouldDelete).toBe(1);
+		expect(gc.blobs?.deleted).toBe(1);
+		expect(gc.blobs?.errors).toEqual([]);
 		expect(fs.existsSync(path.join(blobs, keptHash))).toBe(true);
+		expect(fs.existsSync(path.join(blobs, droppedHash))).toBe(false);
 	});
 });

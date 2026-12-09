@@ -81,19 +81,17 @@ for (const b of backends)
 			console.log("TITLE_APPEND", b.name, JSON.stringify(await h.rows()));
 			expect(await h.rows()).toEqual([[P, A]]);
 		});
-		it.skipIf(!b.url)("rewriting to an accepted 256-character header id keeps its row", async () => {
+		it.skipIf(!b.url)("a stored 256-character header id has no id row", async () => {
 			await using h = await open(b.name, b.url!);
 			await h.storage.writeText(P, header(A));
 			const id = "a".repeat(256);
 			await h.storage.writeText(P, header(id));
 			expect(JSON.parse((await h.storage.readText(P)).split("\n")[0]).id).toBe(id);
 			console.log("LONG_ID", b.name, JSON.stringify(await h.rows()));
-			// Changed: the store caps an id row's id at 255 characters, a rule of its own on every store (MySQL's
-			// session_id is VARCHAR(255) to hold it), so a 256-character id gives no row, and the A row the first write left
-			// goes with the rewrite.
+			// Id rows cap ids at 255 characters; the rewrite removes the preceding shorter id's row.
 			expect(await h.rows()).toEqual([]);
 		});
-		it.skipIf(!b.url)("a canonical id in a long but valid header gets a row", async () => {
+		it.skipIf(!b.url)("a valid header past the id parser's byte limit has no row", async () => {
 			await using h = await open(b.name, b.url!);
 			const body = header(A, { metadata: "x".repeat(65536) });
 			await h.storage.writeText(P, body);
@@ -205,7 +203,6 @@ describe("redis script failures", () => {
 			try {
 				await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 				await (await RedisSessionStorage.create({ client: admin, prefix })).writeText(P, header(A));
-				// Changed: a generated password in place of a literal one, which the push's leak check refuses.
 				const secret = crypto.randomUUID();
 				await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", "-hdel"]);
 				const url = new URL(process.env.OMP_TEST_REDIS_URL!);

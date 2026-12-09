@@ -1354,7 +1354,11 @@ export async function visitSessionFile(
  * {@link loadSessionFile}. With `options.refresh`, the bytes and the
  * storage's view of this path come from the same fresh backend read, even
  * when the view held the path absent, so a streamed one is streamed by its
- * key from its start, with no prefix read first.
+ * key from its start, with no prefix read first. Without it, a key-indexed
+ * store reads `filePath` by its key first, anew even when an earlier load of
+ * its directory holds it: that load may predate a file another process
+ * committed since, and its view of the path as absent is no proof that the
+ * path is missing. A failed read rejects.
  */
 export async function probeSessionFile(
 	filePath: string,
@@ -1368,7 +1372,7 @@ export async function probeSessionFile(
 		const viewSize = refreshingViewSize(storage, filePath);
 		streamed = viewSize === undefined || shouldStreamEntries(storage, filePath, viewSize);
 	} else {
-		await storage.load?.({ paths: [filePath] });
+		await storage.refresh?.({ paths: [filePath] });
 		try {
 			size = storage.statSync(filePath).size;
 			streamed = shouldStreamEntries(storage, filePath, size);

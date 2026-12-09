@@ -6,13 +6,8 @@
  * recorded directory no longer exists, `--resume <id>` offers to *move*
  * (re-root) the session rather than opening against a missing directory.
  *
- * Changed: the cases that resume by an id prefix stub `resolveResumeTarget`, the lookup `createSessionManager` calls
- * for a `--resume <prefix>` without `OMP_SESSION_EXCLUSIVE`, with the shape it returns for a cross-project match that
- * no copy continues (`{ session, continuation: undefined }`). They stubbed `resolveResumableSession`, which that lookup
- * no longer calls: it reads the store's id table once through the listing module's own helper and shares that read
- * with its continuation step, so the stub was bypassed and the real lookup found nothing. A case added runs the real
- * `resolveResumeTarget`, no stub, against a session written in another project's directory, so opening it in its
- * recorded cwd without a relocation prompt is still checked through the lookup that runs.
+ * Prefix cases stub `resolveResumeTarget` with a cross-project match and no continuation. A separate case
+ * exercises the real lookup against a stored cross-project session, including the recorded-cwd decision.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -31,39 +26,25 @@ import type { ResumeTarget, SessionInfo } from "@oh-my-pi/pi-coding-agent/sessio
 import * as sessionListingModule from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	__resetDirsFromEnvForTests,
-	getProjectDir,
-	normalizePathForComparison,
-	setAgentDir,
-	setProjectDir,
-} from "@oh-my-pi/pi-utils";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getProjectDir, normalizePathForComparison, setProjectDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "./helpers/settings-test-state";
 
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-const originalPiProfile = process.env.PI_PROFILE;
-const originalOmpProfile = process.env.OMP_PROFILE;
+let cleanup: AsyncDisposableStack;
 let agentDirRoot: string | undefined;
 
-function restoreEnv(key: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete process.env[key];
-	} else {
-		process.env[key] = value;
-	}
-}
-
 beforeEach(async () => {
+	cleanup = new AsyncDisposableStack();
+	const previousStorage = defaultSessionStorage();
+	cleanup.defer(() => setDefaultSessionStorage(previousStorage));
 	agentDirRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-xproj-agent-dir-"));
-	setAgentDir(path.join(agentDirRoot, "agent"));
+	useAgentDir(cleanup, path.join(agentDirRoot, "agent"));
 });
 
 afterEach(async () => {
 	// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 	clearOmpExtensionCliRoots();
-	restoreEnv("PI_CODING_AGENT_DIR", originalAgentDir);
-	restoreEnv("PI_PROFILE", originalPiProfile);
-	restoreEnv("OMP_PROFILE", originalOmpProfile);
-	__resetDirsFromEnvForTests();
+	await cleanup.disposeAsync();
 	if (agentDirRoot) {
 		await fsp.rm(agentDirRoot, { recursive: true, force: true });
 	}

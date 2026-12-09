@@ -12,7 +12,8 @@ import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionStorage, SessionStorageScope } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient } from "bun";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -82,13 +83,23 @@ interface World extends AsyncDisposable {
  * is set and rejects while `failing` is set; every other load runs as it is.
  */
 async function world(kind: Kind, url: string): Promise<World> {
+	await using setup = new AsyncDisposableStack();
 	const temp = TempDir.createSync("@omp-load-before-reset-");
-	const previousAgentDir = getAgentDir();
-	setAgentDir(temp.join("agent"));
+	setup.defer(() => temp.removeSync());
+	useAgentDir(setup, temp.join("agent"));
 	const adapter = kind === "postgres-no-c" ? "postgres" : kind;
-	const db = adapter === "redis" ? undefined : await openLeaseDb(adapter, url);
+	const db = adapter === "redis" ? undefined : setup.use(await openLeaseDb(adapter, url));
 	const client = adapter === "redis" ? new RedisClient(url) : undefined;
 	const prefix = `omp-load-before-reset:${crypto.randomUUID()}:`;
+	if (client)
+		setup.defer(async () => {
+			try {
+				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
+				if (keys.length > 0) await client.send("DEL", keys);
+			} finally {
+				client.close();
+			}
+		});
 	const open = async (): Promise<SessionStorage> =>
 		db
 			? await db.open({ claims: false, load: false })
@@ -112,6 +123,12 @@ async function world(kind: Kind, url: string): Promise<World> {
 		await original(scope);
 	});
 	const managers: SessionManager[] = [];
+	setup.defer(async () => {
+		state.gate.resolve();
+		load.mockRestore();
+		for (const manager of managers) await manager.close().catch(() => undefined);
+	});
+	const cleanup = setup.move();
 	return {
 		storage,
 		cwd,
@@ -141,17 +158,7 @@ async function world(kind: Kind, url: string): Promise<World> {
 			return (await reader.exists(file)) ? await reader.readText(file) : "";
 		},
 		async [Symbol.asyncDispose]() {
-			state.gate.resolve();
-			load.mockRestore();
-			for (const manager of managers) await manager.close().catch(() => undefined);
-			if (db) await db[Symbol.asyncDispose]();
-			if (client) {
-				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length > 0) await client.send("DEL", keys);
-				client.close();
-			}
-			setAgentDir(previousAgentDir);
-			temp.removeSync();
+			await cleanup.disposeAsync();
 		},
 	};
 }
@@ -199,12 +206,6 @@ for (const backend of backends) {
 				if (operation === "branch" && error) retried = await settle(() => run(operation, manager, target));
 				await manager.flush();
 				const kept = (await w.stored(file)).includes("held reply");
-				console.log(
-					"HELD_RESET",
-					backend.kind,
-					operation,
-					JSON.stringify({ movedWhileHeld, error: error?.message, retried: retried?.message, kept }),
-				);
 				expect(movedWhileHeld).toBe(false);
 				expect(kept).toBe(true);
 				if (operation === "branch") {
@@ -236,18 +237,6 @@ for (const backend of backends) {
 					await manager.flush();
 					const stored = await w.stored(file);
 					const kept = ["lost reply", "back reply"].map(text => stored.includes(text));
-					console.log(
-						"FAILED_RESET",
-						backend.kind,
-						operation,
-						JSON.stringify({
-							flushed: flushed?.message,
-							error: error?.message,
-							unchanged,
-							after: after?.message,
-							kept,
-						}),
-					);
 					expect(flushed?.message).toContain(LOAD_FAILURE);
 					expect(error?.message).toContain(LOAD_FAILURE);
 					expect(unchanged).toBe(true);

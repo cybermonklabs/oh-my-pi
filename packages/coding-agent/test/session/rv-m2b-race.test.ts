@@ -17,7 +17,8 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
 
 const X = "01a1f800-0000-7000-8000-0000000000a1";
@@ -39,18 +40,19 @@ function sessionText(id: string, cwd: string): string {
 }
 
 describe("scoped index: --session-id claim race in the role's own directory", () => {
-	const originalAgentDir = getAgentDir();
+	let cleanup: AsyncDisposableStack;
 	let home: TempDir;
 	let previous: SessionStorage;
 	const clients: SQL[] = [];
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		home = TempDir.createSync("@omp-rv-m2b-race-");
-		setAgentDir(home.join("agent"));
+		useAgentDir(cleanup, home.join("agent"));
 		previous = defaultSessionStorage();
 	});
 	afterEach(async () => {
 		setDefaultSessionStorage(previous);
-		setAgentDir(originalAgentDir);
+		await cleanup.disposeAsync();
 		for (const client of clients.splice(0)) await client.end().catch(() => {});
 		home.removeSync();
 	});

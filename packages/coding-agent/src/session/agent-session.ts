@@ -4347,8 +4347,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#cancelFatalRecoveryHint = postmortem.registerFatalRecoveryHint(() => {
 			const sessionId = this.sessionManager.getSessionId();
 			// `--resume <id>` fails on a session that never reached disk (issue #8860), or whose
-			// first remote write the exit aborts before the store confirms it.
-			if (!sessionId || !this.sessionManager.isSessionConfirmedOnDisk()) return undefined;
+			// first remote write the exit aborts before the store confirms it. The exit cannot wait
+			// for a store read, so only a file the store's loaded view confirms gets a hint: one it
+			// holds no view of (after a close let go of a session of another directory) gets none.
+			if (!sessionId || this.sessionManager.persistenceView() !== "confirmed") return undefined;
 			return {
 				label: this.#agentId ?? (this.#agentKind === "main" ? "Main" : "Agent"),
 				command: resumeCommand(sessionId),

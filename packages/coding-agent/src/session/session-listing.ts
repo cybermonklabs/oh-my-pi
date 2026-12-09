@@ -22,7 +22,7 @@ import { mapWithConcurrencyLimit } from "../task/parallel";
 import { findArchivedSessionFiles } from "./session-archive";
 import type { SessionHeader } from "./session-entries";
 import { WHOLE_SESSION_ID_RE } from "./session-id-format";
-import { readAdoptionSlices, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
+import { readAdoptionSlices, readSessionHeaderId, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import {
 	defaultSessionStorage,
@@ -1934,6 +1934,10 @@ async function findUnlistedContinuation(
 			const key = path.resolve(file);
 			if (followed.has(key)) continue;
 			followed.add(key);
+			if (scope === "global" && byId !== undefined) {
+				const id = await readSessionHeaderId(file, storage);
+				if (!id?.toLowerCase().startsWith(prefix)) continue;
+			}
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
 			if (continuation) return continuation;
 		}
@@ -2402,6 +2406,22 @@ async function idTableSessionFiles(
 	return files && inProjectDirs(files, sessionsRoot);
 }
 
+/** Validate id-table hints with the strict stored-header reader, never the lenient listing parser. */
+async function storedHeaderFiles(
+	files: readonly string[],
+	key: string,
+	storage: SessionStorage,
+	exact: boolean,
+): Promise<string[]> {
+	const matching: string[] = [];
+	const normalized = key.toLowerCase();
+	for (const file of files) {
+		const id = (await readSessionHeaderId(file, storage))?.toLowerCase();
+		if (id !== undefined && (exact ? id === normalized : id.startsWith(normalized))) matching.push(file);
+	}
+	return matching;
+}
+
 /**
  * Session files under every project directory whose session id starts with
  * `idPrefix`. Prefixes outside `[A-Za-z0-9_-]` match nothing, so the prefix
@@ -2419,7 +2439,7 @@ export async function findSessionFiles(
 ): Promise<string[]> {
 	if (!/^[\w-]+$/.test(idPrefix)) return [];
 	const byHeader = await idTableSessionFiles(idPrefix, sessionsRoot, storage);
-	if (byHeader) return byHeader;
+	if (byHeader) return storedHeaderFiles(byHeader, idPrefix, storage, false);
 	await storage.refresh?.();
 	// Key-indexed storages match only `*`, `*.ext` and exact names, so they
 	// list every session and leave the id match to the filter below.
@@ -2618,7 +2638,8 @@ async function sessionHoldingId(
 	for (const files of groups) {
 		if (files.length === 0) continue;
 		// Judged by the head stored now, never a cached entry another store's equal-size rewrite would leave stale.
-		const sessions = await collectSessionsFromFiles([...files], storage, {
+		const matching = await storedHeaderFiles(files, sessionArg, storage, true);
+		const sessions = await collectSessionsFromFiles(matching, storage, {
 			withStatus: false,
 			fresh: true,
 			lineScan: false,
@@ -2763,22 +2784,28 @@ async function sessionWithIdPrefix(
 ): Promise<SessionInfo | undefined> {
 	if (files.length === 0) return undefined;
 	// Judged by the head stored now, never a cached entry another store's equal-size rewrite would leave stale.
-	const sessions = await collectSessionsFromFiles([...files], storage, { withStatus: true, fresh: true });
-	return sessions.find(session => session.id.toLowerCase().startsWith(prefix));
+	const matching = await storedHeaderFiles(files, prefix, storage, false);
+	const sessions = await collectSessionsFromFiles(matching, storage, { withStatus: true, fresh: true });
+	return (
+		findResumeMatch(sessions, prefix, true) ?? sessions.find(session => session.id.toLowerCase().startsWith(prefix))
+	);
 }
 
 /**
  * {@link resolveResumableSession}'s lookup of a key that is no whole session
  * id, before the archive. A prefix of a canonical session id (case aside), on
  * a storage with an id table, reads that table once, by a range of its index
- * ({@link idTablePrefixFiles}), and matches only a file it names whose
- * header, read now, names an id starting with the key, as the whole-id lookup
- * takes every file the table names ({@link resolveWholeSessionId}): those
- * under `localDir` first, those directly in it before those deeper (a
- * subagent transcript under a session's artifacts directory), then, with
- * `globalToo`, those elsewhere under the sessions root, those directly in a
- * project directory first. No other session is read, and a file named for the
- * key whose header names another id is not matched;
+ * ({@link idTablePrefixFiles}), and matches only a file whose header, read
+ * now, names an id starting with the key, among the files the table names
+ * and, directly in `localDir`, the files whose generated names carry an id
+ * starting with the key, which the directory's load holds already (a build
+ * that kept no id table wrote no row for them), as the whole-id lookup takes
+ * them ({@link resolveWholeSessionId}): those under `localDir` first, those
+ * directly in it before those deeper (a subagent transcript under a session's
+ * artifacts directory), then, with `globalToo`, those elsewhere under the
+ * sessions root, those directly in a project directory first; within each,
+ * newest first. No other session is read, and a file named for the key whose
+ * header names another id is not matched;
  * {@link resolveResumeTarget}'s continuation step follows it in `localDir`,
  * from the copies that continue the session its name records. `localDir` is
  * refreshed first unless `options.refresh` is false (then loaded only when
@@ -2800,8 +2827,12 @@ async function resolveKeyPrefix(
 	if (storage.findPathsByIdPrefix !== undefined && isCanonicalSessionIdPrefix(prefix)) {
 		if (options.refresh !== false) await storage.refresh?.({ dirs: [localDir] });
 		else await storage.load?.({ dirs: [localDir] });
+		let namedForPrefix: string[] = [];
 		try {
 			await recoverOrphanedBackups(localDir, storage);
+			namedForPrefix = storage
+				.listFilesSync(localDir, "*.jsonl")
+				.filter(file => parseSessionFileName(file)?.id.toLowerCase().startsWith(prefix));
 		} catch {
 			// Unlistable: the table still names the directory's files.
 		}
@@ -2810,8 +2841,13 @@ async function resolveKeyPrefix(
 			const ownDir = path.resolve(localDir);
 			const inOwnDir = (file: string): boolean => path.resolve(path.dirname(file)) === ownDir;
 			const underOwnDir = (file: string): boolean => path.resolve(file).startsWith(`${ownDir}${path.sep}`);
+			const rowed = new Set(files.map(file => path.resolve(file)));
 			const local =
-				(await sessionWithIdPrefix(prefix, files.filter(inOwnDir), storage)) ??
+				(await sessionWithIdPrefix(
+					prefix,
+					[...files.filter(inOwnDir), ...namedForPrefix.filter(file => !rowed.has(path.resolve(file)))],
+					storage,
+				)) ??
 				(await sessionWithIdPrefix(
 					prefix,
 					files.filter(file => underOwnDir(file) && !inOwnDir(file)),

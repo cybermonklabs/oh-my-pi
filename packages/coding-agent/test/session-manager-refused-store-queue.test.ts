@@ -566,7 +566,18 @@ describe("a held send never replaces a file another writer changed", () => {
 		const client = new RefusingSqlClient(sqlite);
 		const storage = await SqlSessionStorage.create({ client });
 		const file = path.resolve("/sessions/parent/Late.jsonl");
-		client.refusal = "connection";
+		// Refuse the first publish, not the reads that must establish the path is absent.
+		const refresh = storage.refresh.bind(storage);
+		const once = vi.spyOn(storage, "refresh");
+		once.mockImplementationOnce(async scope => {
+			try {
+				const result = await refresh(scope);
+				client.refusal = "connection";
+				return result;
+			} finally {
+				once.mockRestore();
+			}
+		});
 		const child = await SessionManager.open(file, undefined, storage, { initialCwd: "/cwd" });
 		child.appendMessage(assistant("Late: refused answer"));
 		await storage.drain().catch(() => undefined);

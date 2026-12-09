@@ -140,7 +140,7 @@ async function shareOnePath(
 			stillLoaded,
 			exists,
 			sameFile: second.getSessionFile() === file,
-			written: storage.statSync(file).size > 0,
+			written: (await storage.readText(file)).includes("after the first closed"),
 		};
 	} catch (err) {
 		afterFirstClose = String(err);

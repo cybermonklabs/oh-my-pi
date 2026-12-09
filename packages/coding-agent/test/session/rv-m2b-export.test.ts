@@ -87,6 +87,11 @@ describe("scoped index: omp --export on SQL storage", () => {
 		);
 		expect(error).toBeUndefined();
 		expect(result).toBe(out);
-		expect(fs.statSync(out).size).toBeGreaterThan(0);
+		const html = await Bun.file(out).text();
+		const encoded = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/)?.[1];
+		const data = JSON.parse(Buffer.from(encoded ?? "", "base64").toString("utf8")) as {
+			subSessions: { Worker: unknown };
+		};
+		expect(JSON.stringify(data.subSessions.Worker)).toContain("childmarker reply");
 	});
 });

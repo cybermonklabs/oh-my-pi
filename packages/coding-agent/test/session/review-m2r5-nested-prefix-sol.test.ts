@@ -5,6 +5,10 @@
  * condition.
  * SQLite always; PostgreSQL with and without the C index, MariaDB and Redis
  * where `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
+ *
+ * A direct parent session and a newer nested subagent share an eight-character prefix, first in the role's
+ * own directory, then in another project's directory. The id table names both, but the direct session wins within
+ * either scope. The newer nested transcript would win if both groups were sorted together.
  */
 import { expect, it } from "bun:test";
 import { RedisClient } from "bun";
@@ -97,4 +101,64 @@ for (const c of configs) {
 				expect(prefix?.session.path).toBe(file);
 			}),
 	);
+
+	for (const scope of ["local", "global"] as const) {
+		it.skipIf(!c.url)(
+			`a direct session wins over a newer nested subagent with the same prefix in ${scope} scope: ${c.name}`,
+			async () =>
+				fixture(c, async (reader, writer, cwd) => {
+					const ownerCwd = scope === "local" ? cwd : `${cwd}-other`;
+					const dir = computeDefaultSessionDir(ownerCwd, reader);
+					const parent = `${dir}/2026-12-05T00-00-00-001Z_${X}.jsonl`;
+					const child = `${parent.slice(0, -".jsonl".length)}/Sub.jsonl`;
+					const childId = "01a1f800-2222-7000-8000-0000000000b2";
+					const prefix = X.slice(0, 8);
+					await writer.writeText(parent, h(X, { cwd: ownerCwd }) + turn(1));
+					await writer.writeText(
+						child,
+						h(childId, {
+							cwd: ownerCwd,
+							parentSession: parent,
+							timestamp: "2026-12-05T00:00:01.000Z",
+						}) +
+							turn(1) +
+							turn(2),
+					);
+					await writer.drain();
+					// Both are real candidates, with the nested one newer: grouping, not listing order, picks the parent.
+					const rows = await reader.findPathsByIdPrefix?.(prefix);
+					expect(rows?.map(row => row.path).sort()).toEqual([parent, child].sort());
+					expect(reader.statSync(child).mtimeMs).toBeGreaterThan(reader.statSync(parent).mtimeMs);
+					const found = await resolveResumableSession(prefix, cwd, undefined, reader);
+					expect({ path: found?.session.path, id: found?.session.id, scope: found?.scope }).toEqual({
+						path: parent,
+						id: X,
+						scope,
+					});
+				}),
+		);
+	}
+
+	for (const scope of ["local", "global"] as const) {
+		it.skipIf(!c.url)(
+			`an exact noncanonical header id beats a newer longer id in ${scope} scope: ${c.name}`,
+			async () =>
+				fixture(c, async (reader, writer, cwd) => {
+					const owner = scope === "local" ? cwd : `${cwd}-elsewhere`;
+					const dir = computeDefaultSessionDir(owner, reader);
+					const exact = `${dir}/exact.jsonl`;
+					const longer = `${dir}/longer.jsonl`;
+					const key = X.slice(0, 8);
+					await writer.writeText(exact, h(key, { cwd: owner }) + turn(1));
+					await writer.writeText(longer, h(X, { cwd: owner }) + turn(1) + turn(2));
+					await writer.drain();
+					const result = await resolveResumableSession(key, cwd, undefined, reader);
+					expect({ path: result?.session.path, id: result?.session.id, scope: result?.scope }).toEqual({
+						path: exact,
+						id: key,
+						scope,
+					});
+				}),
+		);
+	}
 }

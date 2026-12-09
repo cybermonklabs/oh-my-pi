@@ -90,7 +90,7 @@ describe("scoped index: SQL store paths outside the loaded directory", () => {
 	/** A store as the CLI holds it after `createSessionManager` loaded the role's own session directory. */
 	async function launchStore(): Promise<SqlSessionStorage> {
 		const storage = await open();
-		await storage.refresh({ dirs: [roleDir] } as never);
+		await storage.refresh({ dirs: [roleDir] });
 		return storage;
 	}
 

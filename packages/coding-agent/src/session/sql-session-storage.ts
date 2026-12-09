@@ -1697,23 +1697,6 @@ interface IdTableRightsRow {
 	indexed: boolean;
 }
 /**
- * Whether the session table `@session` has an index whose first key is
- * `path` in the `C` (or `POSIX`) collation, on no expression and with no
- * predicate, valid and a B-tree, whatever its name: a directory load reads by
- * its range (see `DialectQueries.loadUnder`). The store makes it as
- * `<table>_cpath` with the session table; the database's owner may make it
- * under another name.
- */
-const PG_CPATH_INDEXES = statement(
-	"postgres",
-	"SELECT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
-		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid " +
-		"JOIN pg_catalog.pg_am m ON m.oid = c.relam WHERE i.indrelid = pg_catalog.to_regclass(@session) " +
-		"AND i.indexprs IS NULL AND i.indpred IS NULL AND i.indisvalid AND a.attname = 'path' AND m.amname = 'btree' " +
-		`AND i.indcollation[0] IN ('pg_catalog."C"'::pg_catalog.regcollation, 'pg_catalog."POSIX"'::pg_catalog.regcollation)) ` +
-		"AS indexed",
-);
-/**
  * Whether each of the store's PostgreSQL tables exists, by name, as
  * `CREATE TABLE IF NOT EXISTS` finds it (any relation of that name counts;
  * the table check refuses one that is not an ordinary table),
@@ -2959,6 +2942,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		// Claims and blob statements run outside the indexed queue, so they wait for a deferred open there.
 		backend.awaitOpen(() => this.pendingOpen());
 		if (!backend.claims) return;
+		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
 		// The last release of a claim waits for this store's queued writes under it.
 		const settle = (paths: readonly string[]) =>
 			Promise.all(paths.map(file => this.confirmWrites(file).catch(() => undefined))).then(() => undefined);
@@ -3934,7 +3918,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.headers.delete(file);
 		}
 		if (--claim.refs > 0) {
-			if (count <= 0 && this.#leasedPaths.get(file) === claim) this.#leasedPaths.delete(file);
+			if (count <= 0 && this.#leasedPaths.get(file) === claim) {
+				this.#leasedPaths.delete(file);
+				this.#pathUnclaimed?.(file);
+			}
 			return;
 		}
 		const { sessionId } = claim;
@@ -3946,7 +3933,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (claim.refs > 0 || this.#leases.get(sessionId) !== claim) return;
 				this.#leases.delete(sessionId);
 				for (const [leased, owner] of this.#leasedPaths) {
-					if (owner === claim) this.#leasedPaths.delete(leased);
+					if (owner === claim) {
+						this.#leasedPaths.delete(leased);
+						this.#pathUnclaimed?.(leased);
+					}
 				}
 				this.#stopHeartbeatIfIdle();
 				if (claim.lock) {
@@ -3989,6 +3979,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** {@link SessionStorageBackend.claimsPath}: whether a claim of this store still holds `file`. */
 	claimsPath(file: string): boolean {
 		return this.#leasedPaths.has(file);
+	}
+
+	#pathUnclaimed: ((file: string) => void) | undefined;
+
+	/** Notify the indexed view when the last claim on a path ends. */
+	onPathUnclaimed(notify: (file: string) => void): void {
+		this.#pathUnclaimed = notify;
 	}
 
 	/** How the store waits for its queued writes under a claim, for {@link #releaseAtExit}. */
@@ -4585,6 +4582,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const claim = this.#leasedPaths.get(src);
 		if (!claim) return;
 		this.#leasedPaths.delete(src);
+		this.#pathUnclaimed?.(src);
 		const count = claim.paths.get(src);
 		if (count === undefined) return;
 		const header = claim.headers.get(src);
@@ -5182,7 +5180,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const problems: string[] = [];
 		let pathIndexed = true;
 		await this.#read("open", async executor => {
-			const [cpath] = (await run(executor, PG_CPATH_INDEXES, { session: this.#relation(this.#table) })) as Array<{
+			const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: this.#relation(this.#table) })) as Array<{
 				indexed: boolean;
 			}>;
 			pathIndexed = cpath?.indexed === true;

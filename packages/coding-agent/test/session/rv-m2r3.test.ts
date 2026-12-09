@@ -531,6 +531,8 @@ it.skipIf(!PG)(
 				return undefined;
 			});
 			if (!st) {
+				expect(["a C index on path with a predicate", "a C index on an expression of path"]).toContain(name);
+				expect(opened).toContain("on an expression or with a predicate");
 				results.push({ name, opened });
 				continue;
 			}
@@ -567,6 +569,23 @@ it.skipIf(!PG)(
 			} finally {
 				await planner.end();
 			}
+			const range = [
+				"the store's own <table>_ids_cpath",
+				"the shared stores' migration statements",
+				"a two-column C index led by path",
+				"a DESC C index on path",
+				"the path column itself in C",
+			].includes(name);
+			expect(statements.some(query => query.includes('COLLATE "C" >='))).toBe(range);
+			const remaining = (await idRows(db)).map(([file]) => file).sort();
+			expect(remaining).toEqual(
+				[
+					`${stem} x/Kept.jsonl`,
+					`${stem}0/Kept.jsonl`,
+					...(range ? [] : [`${stem}/Gone.jsonl`, `${stem}/deep/Gone.jsonl`]),
+				].sort(),
+			);
+			expect(scans).toEqual([]);
 			results.push({
 				name,
 				opened,
@@ -586,7 +605,7 @@ it.skipIf(!PG)(
 	async () => {
 		await using db = await openLeaseDb("postgres", PG as string);
 		const st = await tapped(db, "a");
-		const captured = st.t.capture(q => /^WITH s AS \(/.test(q));
+		const captured = st.t.capture(q => q.startsWith("WITH s AS ("));
 		const P = sessionPath(7);
 		const hot = async () =>
 			Number(
@@ -803,9 +822,13 @@ it.skipIf(!RD)(
 					const limited = new RedisClient(url.toString());
 					try {
 						const s = await RedisSessionStorage.create({ client: limited, prefix });
+						await s.load({ paths: [P2, P3] });
 						const failed = await op(s).then(
 							() => false,
-							() => true,
+							error => {
+								expect(String(error)).toMatch(/NOPERM|permission|ACL|The user executing the script can't/i);
+								return true;
+							},
 						);
 						await s.drain().catch(() => undefined);
 						tally.cases++;
@@ -885,8 +908,7 @@ function random(seed: number): () => number {
 /** The id row rule as the docs give it, read with JSON.parse on the file's UTF-8 bytes, without the store's code. */
 function reference(head: string): { id: string | undefined } | undefined {
 	const window = Buffer.from(head, "utf8").subarray(0, 64 * 1024);
-	// Changed: the rule gives no row to a line nested more than 1,000 levels deep (cjson's cap), a line that deep
-	// counting as unreadable here, as it is no title slot and names no id.
+	// The id-row rule excludes records nested more than 1,000 levels deep, matching the documented cjson cap.
 	const nesting = (value: unknown): number =>
 		typeof value === "object" && value !== null ? 1 + Math.max(0, ...Object.values(value).map(nesting)) : 0;
 	const parse = (bytes: Buffer): unknown => {
@@ -1126,8 +1148,7 @@ for (const way of ["fill", "append"] as const) {
 				} else {
 					await RedisSessionStorage.enablePathIndex({ client: admin, prefix });
 					const s = await RedisSessionStorage.create({ client: admin, prefix });
-					// Changed: a store loads no path when it opens, and openWriter is synchronous, so load the
-					// directory the writers open their paths in first.
+					// Writer creation is synchronous, so load its target directory first.
 					await s.load({ dirs: [DIR] });
 					for (const [index, body] of bodies.entries()) {
 						// Cut before the header line's newline, so the second append completes it (the script's own reading).

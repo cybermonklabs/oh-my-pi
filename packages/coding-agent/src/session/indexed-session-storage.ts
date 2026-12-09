@@ -36,11 +36,8 @@ export interface SessionStorageIndexEntry {
 }
 
 /**
- * What a scoped {@link SessionStorageBackend.loadIndex} reads: each key
- * prefix of `dirs` with every path that starts with it (a directory followed
- * by a path separator, as {@link SessionStorageBackend.remove}'s `dir`, or a
- * file-name prefix inside one, such as `<dir>/__advisor`), one key-range read
- * each, and each path of `paths`.
+ * Each prefix of `dirs` includes every stored path starting with it: a directory and separator or a file-name
+ * stem. `paths` names individual keys. SQL reads prefixes by key range; Redis currently scans with MATCH.
  */
 export interface SessionStorageBackendScope {
 	readonly dirs: readonly string[];
@@ -58,8 +55,8 @@ export interface SessionStorageScopeWithIds {
 }
 
 /**
- * The key a session-store measurement run (`scripts/session-store-harness`)
- * puts its in-process counters under on `globalThis`, when it runs.
+ * The key a session-store measurement run (`scripts/session-store-harness`) or `sql-session-scoped-load.test.ts`
+ * puts its in-process listing counters under on `globalThis`, when it runs.
  */
 const MEASUREMENT_COUNTERS = Symbol.for("omp.session-store-harness");
 
@@ -135,9 +132,9 @@ export interface SessionStorageBackend {
 	 */
 	loadIndex(scope?: SessionStorageBackendScope): Promise<Iterable<SessionStorageIndexEntry>>;
 	/**
-	 * How {@link loadIndex} reads a scope: `"range"`, each directory by one
-	 * read of a key range and each path by its key; `"scan"`, each path by its
-	 * key but a directory only by reading past every row (PostgreSQL where the
+	 * How {@link loadIndex} reads a scope: `"range"` accepts bounded prefixes (SQL key ranges, or Redis cursor
+	 * scans with MATCH); `"scan"` reads each path by key but a directory only by reading past every row
+	 * (PostgreSQL where the
 	 * session table has no index on `path COLLATE "C"`), so the storage loads
 	 * every session at its first directory load instead. Unset: the backend
 	 * reads no scope (an SDK's own store written before scopes), and the
@@ -911,6 +908,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #loadedPrefixes = new Set<string>();
 	/** How many open sessions hold each path's key scope ({@link holdPath}); a path no session holds has no entry. */
 	readonly #pathHolds = new Map<string, number>();
+	/**
+	 * Last holds released while another writer, queued operation or claim still needs the path, or while a
+	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
+	 */
+	readonly #releasedPaths = new Set<string>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -1047,6 +1049,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	/** {@link SessionStorage.holdPath}. */
 	holdPath(path: string): void {
 		this.#pathHolds.set(path, (this.#pathHolds.get(path) ?? 0) + 1);
+		this.#releasedPaths.delete(path);
 	}
 
 	/** {@link SessionStorage.releasePath}. */
@@ -1057,10 +1060,29 @@ export class IndexedSessionStorage implements SessionStorage {
 			return;
 		}
 		this.#pathHolds.delete(path);
-		if (this.#pathBusy(path) || this.#backend.claimsPath?.(path)) return;
+		this.#releasedPaths.add(path);
+		this._evictReleasedPath(path);
+	}
+
+	/**
+	 * Drop a released key scope when its last writer, queued operation and backend claim have ended, and no
+	 * read in flight keeps its local entry: such a read may predate a write that landed here meanwhile, so
+	 * the entry stays until the read has recorded what it loaded ({@link #merge}). A directory it loaded
+	 * then answers for the path, and the entry stays with that load.
+	 */
+	_evictReleasedPath(path: string): void {
+		if (!this.#releasedPaths.has(path)) return;
+		if (this.#pathBusy(path) || this.#inRefreshWindow(path) || this.#backend.claimsPath?.(path)) return;
+		this.#releasedPaths.delete(path);
 		this.#loadedPaths.delete(path);
 		// A directory, key prefix or whole load still answers for the path: its entry stays with that load.
 		if (!this.#pathLoaded(path)) this.#index.delete(path);
+	}
+
+	/** Whether a read in flight keeps `file`'s local entry: this storage changed it while the read ran ({@link #touch}). */
+	#inRefreshWindow(file: string): boolean {
+		for (const window of this.#refreshWindows) if (window.has(file)) return true;
+		return false;
 	}
 
 	/** Whether this storage still works on `file`: a writer open on it, or a write of it queued or in flight. */
@@ -1137,32 +1159,40 @@ export class IndexedSessionStorage implements SessionStorage {
 							...prefixes.flatMap(prefix => this.#keysWithPrefix(prefix)),
 							...paths,
 						],
+			() => {
+				if (whole) {
+					// Every path is loaded from now on: the scoped records answer nothing more, and would keep each
+					// path loaded by its key before.
+					this.#loadedAll = true;
+					this.#loadedDirs.clear();
+					this.#loadedPaths.clear();
+					this.#loadedPrefixes.clear();
+				} else if (!this.#loadedAll) {
+					for (const dir of dirs) this.#loadedDirs.add(dir);
+					for (const file of paths) this.#loadedPaths.add(file);
+					for (const prefix of prefixes) this.#loadedPrefixes.add(prefix);
+				}
+				if (ids.found) this.#recordFound(ids.found);
+			},
 		);
-		if (whole) {
-			// Every path is loaded from now on: the scoped records answer nothing more, and would keep each path
-			// loaded by its key before.
-			this.#loadedAll = true;
-			this.#loadedDirs.clear();
-			this.#loadedPaths.clear();
-			this.#loadedPrefixes.clear();
-		} else if (!this.#loadedAll) {
-			for (const dir of dirs) this.#loadedDirs.add(dir);
-			for (const file of paths) this.#loadedPaths.add(file);
-			for (const prefix of prefixes) this.#loadedPrefixes.add(prefix);
-		}
-		if (ids.found) this.#recordFound(ids.found);
 		return ids.found;
 	}
 
 	/**
 	 * Merge the rows `read` returns into the index, each then a loaded path,
 	 * and drop each path of `covered` (the paths the read answers for, called
-	 * once it returned) that it did not return. A path this storage has a
-	 * write in flight for, or changed while the read ran, keeps its entry.
+	 * once it returned) that it did not return; then record what the read
+	 * loaded (`recordLoaded`), in the same turn. A path this storage has a write in
+	 * flight for, or changed while the read ran, keeps its entry. A last hold
+	 * released on such a path while the read ran is let go only once the
+	 * read has recorded its coverage, or failed ({@link _evictReleasedPath}):
+	 * a directory the read loaded then keeps the entry, and the path stays
+	 * listed and present.
 	 */
 	async #merge(
 		read: () => Promise<Iterable<SessionStorageIndexEntry> | undefined>,
 		covered: () => Iterable<string>,
+		recordLoaded: (found: readonly SessionStorageIndexEntry[]) => void,
 	): Promise<SessionStorageIndexEntry[] | undefined> {
 		const window = new Set<string>(this.#pendingFrames.keys());
 		this.#refreshWindows.add(window);
@@ -1181,9 +1211,12 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#index.set(path, entry);
 				if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
 			}
+			recordLoaded(found);
 			return found;
 		} finally {
 			this.#refreshWindows.delete(window);
+			// The releases this read held back go now, after the coverage it recorded.
+			if (this.#releasedPaths.size > 0) for (const path of window) this._evictReleasedPath(path);
 		}
 	}
 
@@ -1551,12 +1584,16 @@ export class IndexedSessionStorage implements SessionStorage {
 	async #loadFound(
 		read: () => Promise<SessionStorageIndexEntry[] | undefined> | undefined,
 	): Promise<SessionStorageIndexEntry[] | undefined> {
-		const found = await this.#merge(
+		return await this.#merge(
 			async () => read(),
 			() => [],
+			found => {
+				for (const row of found) {
+					if (!this.#loadedAll) this.#loadedPaths.add(row.path);
+					this.#touch(row.path);
+				}
+			},
 		);
-		if (found) this.#recordFound(found);
-		return found;
 	}
 
 	/** Hold each file an id read found as loaded by its key, and keep its entry in every refresh whose read began before. */
@@ -1571,7 +1608,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Run `read`, a backend read of `path` that also gives the path's stored row (`null` when the store holds no
 	 * session there), as a {@link refresh} of `paths: [path]` merges its rows: the view takes the row, or drops the
 	 * path, unless this storage has a write of it in flight or makes one while the read runs, and holds the path as
-	 * loaded by its key.
+	 * loaded by its key, recorded in the merge's turn ({@link #merge}).
 	 */
 	async #refreshFromRead(path: string, read: () => Promise<SessionStorageIndexEntry | null>): Promise<void> {
 		await this.#merge(
@@ -1580,8 +1617,10 @@ export class IndexedSessionStorage implements SessionStorage {
 				return row ? [row] : [];
 			},
 			() => [path],
+			() => {
+				if (!this.#loadedAll) this.#loadedPaths.add(path);
+			},
 		);
-		if (!this.#loadedAll) this.#loadedPaths.add(path);
 	}
 
 	/**
@@ -2147,6 +2186,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	_writerClosed(writer: IndexedSessionStorageWriter): void {
 		this.#writers.delete(writer);
+		this._evictReleasedPath(writer.path);
 	}
 
 	_truncateForWriter(path: string): number {
@@ -2375,8 +2415,14 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	#trackFrame(path: string, mtimeMs: number, tracked: Promise<void>): void {
 		void tracked.then(
-			() => this.#dropFrame(path, mtimeMs),
-			() => this.#failFrame(path, mtimeMs),
+			() => {
+				this.#dropFrame(path, mtimeMs);
+				this._evictReleasedPath(path);
+			},
+			() => {
+				this.#failFrame(path, mtimeMs);
+				this._evictReleasedPath(path);
+			},
 		);
 	}
 
@@ -2434,12 +2480,14 @@ export class IndexedSessionStorage implements SessionStorage {
 		tail.finally(() => {
 			for (const path of unique) {
 				if (this.#pathTails.get(path) === tail) this.#pathTails.delete(path);
+				this._evictReleasedPath(path);
 			}
 		});
 		tracked
 			.finally(() => {
 				for (const path of unique) {
 					if (this.#pathPending.get(path) === tracked) this.#pathPending.delete(path);
+					this._evictReleasedPath(path);
 				}
 			})
 			.catch(() => {});
@@ -2486,6 +2534,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		void tail.then(() => {
 			for (const path of unique) {
 				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
+				this._evictReleasedPath(path);
 			}
 		});
 		const queued = (): Promise<void> =>

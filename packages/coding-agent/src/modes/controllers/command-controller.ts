@@ -1472,7 +1472,7 @@ export class CommandController {
 
 		// After a `/fork`, the current session ID is changed to the forked one,
 		// so the session ID before the fork is the one we want to show in the hint.
-		const previousSessionId = this.ctx.sessionManager.isSessionOnDisk()
+		const previousSessionId = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
 
@@ -1642,7 +1642,7 @@ export class CommandController {
 	 */
 	async #forkIntoTernPane(): Promise<boolean> {
 		const tern = resolveTernPane();
-		if (!tern || !this.ctx.sessionManager.isSessionOnDisk()) return false;
+		if (!tern || !(await this.ctx.sessionManager.isSessionOnDisk())) return false;
 		const client = new TernSocketClient({ socketPath: tern.socketPath });
 		try {
 			try {

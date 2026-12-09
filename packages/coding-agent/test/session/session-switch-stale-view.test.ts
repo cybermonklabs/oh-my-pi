@@ -10,7 +10,8 @@ import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient } from "bun";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -51,8 +52,9 @@ for (const backend of backends) {
 			`a switch opens a ${headerOnly ? "header-only " : ""}file another store wrote after the directory loaded (${backend.kind})`,
 			async () => {
 				const temp = TempDir.createSync("@omp-switch-stale-view-");
-				const previousAgentDir = getAgentDir();
-				setAgentDir(temp.join("agent"));
+				await using cleanup = new AsyncDisposableStack();
+				cleanup.defer(() => temp.removeSync());
+				useAgentDir(cleanup, temp.join("agent"));
 				const adapter = backend.kind === "postgres-no-c" ? "postgres" : backend.kind;
 				const db = adapter === "redis" ? undefined : await openLeaseDb(adapter, backend.url ?? "");
 				const client = adapter === "redis" ? new RedisClient(backend.url ?? "") : undefined;
@@ -108,7 +110,6 @@ for (const backend of backends) {
 						keptStored: headerOnly || stored.includes("stored y"),
 						landed: stored.includes("after switch reply"),
 					};
-					console.log("STALE_SWITCH", backend.kind, headerOnly, JSON.stringify(report));
 					expect(report.error).toBeUndefined();
 					expect(report.id).toBe(Y);
 					expect(report.keptStored).toBe(true);
@@ -121,8 +122,6 @@ for (const backend of backends) {
 						if (keys.length > 0) await client.send("DEL", keys);
 						client.close();
 					}
-					setAgentDir(previousAgentDir);
-					temp.removeSync();
 				}
 			},
 		);

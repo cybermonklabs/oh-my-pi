@@ -10,11 +10,7 @@ import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import {
-	defaultSessionStorage,
-	setDefaultSessionStorage,
-	type SessionStorage,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const X = "01a1f800-1111-7000-8000-0000000000a1";
@@ -151,11 +147,7 @@ for (const kind of backends)
 				await w.put(path.join(w.other, named(X)), body(X, w.otherCwd));
 				const unrelated = await w.put(path.join(w.other, named(Y)), body(Y, w.otherCwd));
 				const refresh = spyOn(w.storage, "refresh");
-				// Changed from `otherRead === false`: R4 says "A continuation search
-				// reads the heads of the later files of the directory", and the unrelated file is a later file of X's
-				// directory by its name's time, which the base reads too. So it may be read only by that search's head
-				// read (a slice from offset 0 within the listing's head window, no tail), never in full and never by
-				// another path.
+				// Continuation search may read later files' heads, but never their full transcripts.
 				const HEAD_WINDOW_BYTES = 4096; // SESSION_LIST_PREFIX_BYTES in session-listing.ts
 				const unrelatedReads: Array<{ method: string; via: string; args: unknown[]; continuation: boolean }> = [];
 				const store = w.storage as unknown as Record<string, unknown>;

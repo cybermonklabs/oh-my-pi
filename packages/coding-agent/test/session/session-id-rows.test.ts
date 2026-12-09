@@ -22,7 +22,8 @@ import {
 	type SqlSessionStorageClient,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient, SQL } from "bun";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
@@ -396,14 +397,15 @@ function hooked(client: SqlSessionStorageClient): HookedClient {
 }
 
 describe("session id rows", () => {
-	const originalAgentDir = getAgentDir();
+	let cleanup: AsyncDisposableStack;
 	let agentDir: TempDir | undefined;
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		agentDir = TempDir.createSync("@omp-id-rows-");
-		setAgentDir(agentDir.path());
+		useAgentDir(cleanup, agentDir.path());
 	});
-	afterEach(() => {
-		setAgentDir(originalAgentDir);
+	afterEach(async () => {
+		await cleanup.disposeAsync();
 		agentDir?.removeSync();
 	});
 
@@ -1597,9 +1599,13 @@ describe("session id rows", () => {
 						try {
 							const before = await snapshot(prefix);
 							const storage = await RedisSessionStorage.create({ client: limited, prefix });
+							await storage.load({ paths: [P2, P3] });
 							const failed = await op(storage).then(
 								() => false,
-								() => true,
+								error => {
+									expect(String(error)).toMatch(/NOPERM|permission|ACL|The user executing the script can't/i);
+									return true;
+								},
 							);
 							await storage.drain().catch(() => undefined);
 							if (failed) refused++;
@@ -1695,7 +1701,12 @@ describe("session id rows", () => {
 								const storage = await RedisSessionStorage.create({ client: limited, prefix });
 								const failed = await rewrite(storage).then(
 									() => false,
-									() => true,
+									error => {
+										expect(String(error)).toMatch(
+											/NOPERM|permission|ACL|The user executing the script can't/i,
+										);
+										return true;
+									},
 								);
 								await storage.drain().catch(() => undefined);
 								if (failed) refused++;
@@ -1707,7 +1718,8 @@ describe("session id rows", () => {
 									failures.push(`${name} -${command}: the hash names ${held} for bytes that name ${now}`);
 								}
 								const after = await RedisSessionStorage.create({ client: admin, prefix });
-								await operation(after).catch(() => undefined);
+								await after.load({ paths: [P0] });
+								await operation(after);
 								await after.drain().catch(() => undefined);
 								const missing = await unreachable(prefix);
 								if (missing.length > 0) failures.push(`${name} -${command}, then ${next}: ${missing}`);

@@ -583,8 +583,8 @@ export interface SessionStorage {
 	 * Give back one hold {@link holdPath} took. Once no session holds `path`, no directory load, key prefix load or
 	 * whole load covers it, no writer is open on it, no write of it is queued or in flight, and no claim of this
 	 * storage holds it, the storage keeps nothing of it: the synchronous calls stop answering for it (a later one
-	 * throws `SessionIndexScopeError` until `path` is loaded again), so a process that opens and closes many
-	 * sessions does not grow with them. Key-indexed backends implement it; file and memory backends omit it.
+	 * throws `SessionIndexScopeError` until `path` is loaded again). Wider loaded scopes retain their covered
+	 * metadata for complete listings. Key-indexed backends implement it; file and memory backends omit it.
 	 */
 	releasePath?(path: string): void;
 	/**

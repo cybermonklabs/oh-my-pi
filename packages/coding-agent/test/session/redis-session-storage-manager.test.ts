@@ -177,7 +177,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		await manager.ensureOnDisk();
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected session file");
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 
 		const removal = manager.dropSession(sessionFile);
 		// Never rejects, so the case waits for the removal however it ends, after the reply is let through.
@@ -190,12 +190,12 @@ describe("SessionManager + RedisSessionStorage", () => {
 			await Promise.race([hdelStarted.promise, settled]);
 			held = {
 				stored: redis.strings.has(`omp:sessions:file:${sessionFile}`),
-				confirmed: manager.isSessionConfirmedOnDisk(),
+				confirmed: await manager.isSessionConfirmedOnDisk(),
 			};
 		} finally {
 			allowHdel.resolve();
 		}
-		expect({ held, error: await settled, after: manager.isSessionConfirmedOnDisk() }).toEqual({
+		expect({ held, error: await settled, after: await manager.isSessionConfirmedOnDisk() }).toEqual({
 			held: { stored: false, confirmed: false },
 			error: undefined,
 			after: false,
@@ -221,7 +221,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		await expect(manager.dropSession(sessionFile)).rejects.toThrow("connection lost");
 		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
 		expect(storage.existsSync(sessionFile)).toBe(true);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// An append extends whatever the backend holds, which no longer includes the header.
 		const writer = storage.openWriter(sessionFile);
@@ -230,11 +230,11 @@ describe("SessionManager + RedisSessionStorage", () => {
 		} finally {
 			await writer.close();
 		}
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// A later full write replaces the content, so the backend confirms the path again.
 		storage.writeTextSync(sessionFile, "rewritten\n");
 		await storage.drain();
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 	}, 30_000);
 });

@@ -94,7 +94,7 @@ describe("scoped index: a new file in a directory the store has not loaded", () 
 		await writer.drain();
 
 		const storage = await open();
-		await storage.refresh({ dirs: [roleDir] } as never);
+		await storage.refresh({ dirs: [roleDir] });
 		const manager = await SessionManager.open(file, undefined, storage);
 		const errors: string[] = [];
 		manager.onPersistenceError(error => errors.push(String(error).slice(0, 120)));
@@ -129,13 +129,17 @@ describe("scoped index: a new file in a directory the store has not loaded", () 
 		expect(report.errors).toEqual([]);
 		expect(report.flush1).toBeNull();
 		expect(report.afterFlush1).toBe(true);
+		expect(report.flush2).toBeNull();
+		expect(report.closed).toBeNull();
+		expect(report.afterFlush2).toBe(true);
+		expect(report.afterClose).toBe(true);
 	});
 
 	it("a new session in a directory the launch did not load", async () => {
 		const cwd = dir.join("repo");
 		fs.mkdirSync(cwd, { recursive: true });
 		const storage = await open();
-		await storage.refresh({ dirs: [roleDir] } as never);
+		await storage.refresh({ dirs: [roleDir] });
 		const manager = SessionManager.create(cwd, path.resolve("/security/project-key/sessions"), storage);
 		const errors: string[] = [];
 		manager.onPersistenceError(error => errors.push(String(error).slice(0, 120)));
@@ -164,5 +168,9 @@ describe("scoped index: a new file in a directory the store has not loaded", () 
 		expect(report.errors).toEqual([]);
 		expect(report.flush1).toBeNull();
 		expect(report.afterFlush1).toBe(true);
+		expect(report.flush2).toBeNull();
+		expect(report.closed).toBeNull();
+		expect(report.afterFlush2).toBe(true);
+		expect(report.afterClose).toBe(true);
 	});
 });
