@@ -1393,3 +1393,126 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 		}
 	});
 });
+
+/**
+ * Control only, never shipped: one TCP connection to `address`. It answers "accepted" once the connection opens (it
+ * then ends that socket), "refused" when the connection is refused (ECONNREFUSED), "error: <code or message>" on any
+ * other failure, and "timeout" when nothing answers within 2 s.
+ */
+async function tcpProbe(address: { hostname: string; port: number | undefined }): Promise<string> {
+	const { hostname, port } = address;
+	if (port === undefined) return "error: no port";
+	const { promise, resolve } = Promise.withResolvers<string>();
+	// Only the first outcome counts; the rejection Bun.connect makes after `connectError` changes nothing.
+	const fail = (error: unknown): void => {
+		const code =
+			typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+				? error.code
+				: undefined;
+		resolve(code === "ECONNREFUSED" ? "refused" : `error: ${code ?? errorMessage(error)}`);
+	};
+	// A real deadline: the probe waits on a real socket, which fake timers cannot drive. It fires only when nothing
+	// answers, and is cleared once the probe settles.
+	const timer = setTimeout(() => resolve("timeout"), 2_000);
+	try {
+		await Bun.connect({
+			hostname,
+			port,
+			socket: {
+				open(socket) {
+					resolve("accepted");
+					socket.end();
+				},
+				data() {},
+				// Before `open`, a close is a failure; after it, the probe has settled already.
+				close(_socket, error) {
+					fail(error ?? new Error("closed before open"));
+				},
+				error(_socket, error) {
+					fail(error);
+				},
+				connectError(_socket, error) {
+					fail(error);
+				},
+			},
+		});
+	} catch (error) {
+		fail(error);
+	}
+	try {
+		return await promise;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+// Control only, never shipped. It forces an opener setup failure in `withPopupSetup`, synchronous or asynchronous,
+// against the real listener that helper starts, then writes what it saw as one `OMP_CONTROL_POPUP` line on stderr.
+// It asserts nothing: a separately reviewed reading takes the result from that line. It sits outside every Chromium
+// gate, so it runs with Chromium unavailable, where the file's shared-browser launch hook is a no-op.
+describe("popup setup cleanup control", () => {
+	/** What a setup recorded before it failed: the listener's address, its server, and a probe of it. */
+	interface Observed {
+		address?: { hostname: string; port: number | undefined };
+		rescue?: Bun.Server<undefined>;
+		preFailure?: string;
+	}
+
+	/**
+	 * Runs `withPopupSetup` with `setup` and a body that does nothing, probes the listener once that settled, stops
+	 * the server whatever happened, and writes the line.
+	 */
+	async function runControl(
+		mode: "synchronous" | "asynchronous",
+		designated: Error,
+		observed: Observed,
+		setup: (fixture: PopupFixture) => Promise<never>,
+	): Promise<void> {
+		const settled = await withPopupSetup(setup, async () => {}).then(
+			() => ({ threw: false, designated: false, message: null }),
+			(error: unknown) => ({ threw: true, designated: error === designated, message: errorMessage(error) }),
+		);
+		const { address, rescue, preFailure } = observed;
+		const postFailure = address === undefined ? null : await tcpProbe(address);
+		let rescued: string;
+		try {
+			await rescue?.stop(true);
+			rescued = "ok";
+		} catch (error) {
+			rescued = errorMessage(error);
+		}
+		const line = {
+			mode,
+			chromiumAvailable: CHROMIUM_AVAILABLE,
+			address: address ?? null,
+			preFailure: preFailure ?? null,
+			settled,
+			postFailure,
+			rescue: rescued,
+		};
+		process.stderr.write(`OMP_CONTROL_POPUP ${JSON.stringify(line)}\n`);
+	}
+
+	it("records the listener after a synchronous opener setup failure", async () => {
+		const designated = new Error("designated synchronous opener setup failure");
+		const observed: Observed = {};
+		await runControl("synchronous", designated, observed, fixture => {
+			observed.address = { hostname: "127.0.0.1", port: fixture.server.port };
+			observed.rescue = fixture.server;
+			throw designated;
+		});
+	});
+
+	it("records the listener after an asynchronous opener setup failure", async () => {
+		const designated = new Error("designated asynchronous opener setup failure");
+		const observed: Observed = {};
+		await runControl("asynchronous", designated, observed, async fixture => {
+			const address = { hostname: "127.0.0.1", port: fixture.server.port };
+			observed.address = address;
+			observed.rescue = fixture.server;
+			// The probe ends the socket it opened, before the failure below.
+			observed.preFailure = await tcpProbe(address);
+			throw designated;
+		});
+	});
+});
