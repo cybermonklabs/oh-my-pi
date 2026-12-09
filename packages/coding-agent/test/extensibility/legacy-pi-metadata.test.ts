@@ -1188,7 +1188,7 @@ function failureText(lines: readonly string[]): string {
 
 /** The observed-differences record. It only writes a file; it disables no assertion. */
 async function writeDifferencesRecord(permitted: readonly PermittedDifference[]): Promise<void> {
-	const target = process.env.OMP_METADATA_DIFFERENCES_OUT;
+	const target = process.env.OMP_TEST_METADATA_DIFFERENCES_OUT;
 	if (!target) return;
 	const record = { bun: { version: Bun.version, revision: Bun.revision }, differences: permitted };
 	await Bun.write(target, `${JSON.stringify(record, null, 2)}\n`);
@@ -1203,7 +1203,7 @@ async function writeFailuresRecord(
 	unexecuted: readonly string[],
 	comparisons: readonly FixtureComparison[],
 ): Promise<void> {
-	const target = process.env.OMP_METADATA_FAILURES_OUT;
+	const target = process.env.OMP_TEST_METADATA_FAILURES_OUT;
 	if (!target) return;
 	const record = {
 		bun: { version: Bun.version, revision: Bun.revision },
