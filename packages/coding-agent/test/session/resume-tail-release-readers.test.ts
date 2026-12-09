@@ -38,6 +38,7 @@ import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/s
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, toolCallAnswer } from "../helpers/anthropic-gateway";
+import { MESSAGE_START_FRAME, OVERLOADED_FRAME, RATE_LIMIT_FRAME, TEXT_FRAMES } from "../helpers/kept-turn-session";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
 	assistant,
@@ -111,11 +112,15 @@ async function generateCompactedSession(dir: string, steps: FixtureSteps): Promi
 	}
 }
 
-/** One run of a feature: its result, the history fence hits during it, and whether the history was loaded after it. */
+/**
+ * One run of a feature: its result, the history fence hits during it, whether the history was loaded after it, and,
+ * when asked for, what a full open of the stored session gives after the run's close.
+ */
 interface Run<T> {
 	result: T;
 	fences: number;
 	loaded: boolean;
+	stored?: string;
 }
 
 /**
@@ -125,7 +130,12 @@ interface Run<T> {
 async function onBothPaths<T>(
 	f: Fixture,
 	feature: (opened: OpenedSession) => Promise<T>,
-	open: { options?: Partial<CreateAgentSessionOptions>; reply?: (turn: number) => Response } = {},
+	open: {
+		options?: Partial<CreateAgentSessionOptions>;
+		reply?: (turn: number) => Response;
+		/** After each run's close, read what a full open of the stored session gives ({@link reopenedOutcome}). */
+		reopen?: boolean;
+	} = {},
 ): Promise<[Run<T>, Run<T>]> {
 	const runs: Run<T>[] = [];
 	for (const [storage, expected] of [
@@ -136,20 +146,23 @@ async function onBothPaths<T>(
 		const undo = deterministic(REOPEN_IDS);
 		const fences = SessionManager.historyFenceHits.total;
 		let opened: OpenedSession | undefined;
+		let run: Run<T>;
 		try {
 			opened = await openAgentSession(f.file, f.dir, storage, open.options, open.reply);
 			expect(opened.path).toBe(expected);
 			expect(opened.manager.isHistoryLoaded()).toBe(expected === "full");
 			const result = await feature(opened);
-			runs.push({
+			run = {
 				result,
 				fences: SessionManager.historyFenceHits.total - fences,
 				loaded: opened.manager.isHistoryLoaded(),
-			});
+			};
 		} finally {
 			await opened?.close();
 			undo();
 		}
+		if (open.reopen) run.stored = await reopenedOutcome(f);
+		runs.push(run);
 	}
 	return [runs[0]!, runs[1]!];
 }
@@ -199,6 +212,24 @@ function withMintedIdsNamed(value: unknown): string {
 /** {@link storedOutcome} and the model requests of a run on an `AgentSession`, {@link withMintedIdsNamed}. */
 function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): string {
 	return withMintedIdsNamed({ stored: storedOutcome(manager), requests });
+}
+
+/**
+ * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: its {@link storedOutcome},
+ * and the newest messages of the context it rebuilds for the model, without their {@link TIMINGS}.
+ */
+async function reopenedOutcome(f: Fixture): Promise<string> {
+	const reopened = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
+	try {
+		const context = JSON.parse(
+			JSON.stringify(reopened.buildSessionContext().messages.slice(-6), (key, value) =>
+				Object.hasOwn(TIMINGS, key) ? undefined : value,
+			),
+		);
+		return withMintedIdsNamed({ stored: storedOutcome(reopened), context });
+	} finally {
+		await reopened.close();
+	}
 }
 
 /**
@@ -462,6 +493,43 @@ const CYBER_POLICY: MockResponse = {
 		"cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.",
 };
 
+/** A streamed provider reply of `body`'s frames. */
+function sse(body: string): Response {
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** A reply that ends its turn with no content at all: an empty stop. */
+const EMPTY_STOP_FRAMES =
+	MESSAGE_START_FRAME +
+	`event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 0 } })}\n\n` +
+	`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`;
+
+/** The SDK options of a session whose automatic retry is on, as by default, with short waits. */
+function retryOn(): Partial<CreateAgentSessionOptions> {
+	return {
+		settings: Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": true,
+			"retry.baseDelayMs": 1,
+			"retry.maxDelayMs": 10,
+			"retry.maxRetries": 2,
+			"retry.modelFallback": false,
+		}),
+	};
+}
+
+/**
+ * The first reply of the turn after a resume, each one an automatic recovery answers, with retry on: the recovery and
+ * the readers of the stored branch it reaches (`turn-recovery.ts`).
+ */
+const RECOVERED_REPLIES: Record<string, () => Response> = {
+	// The reply is kept and continued (`#recordContinueReminder`, `#continuedStamps`).
+	"an overload after visible text": () => sse(MESSAGE_START_FRAME + TEXT_FRAMES + OVERLOADED_FRAME),
+	// The reply is retried: its error entry is pending (`#recordPendingRetryError`) until the saga closes and marks it
+	// recovered (`#markPendingRetryErrors`).
+	"a rate limit after visible text": () => sse(MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME),
+};
+
 describe("release readers after a partial resume", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -686,6 +754,58 @@ describe("release readers after a partial resume", () => {
 		} finally {
 			authStorage.close();
 		}
+	}, 120_000);
+
+	// With retry on, an automatic recovery reads the newest entries of the stored branch on a normal turn: the cut
+	// reply's entry, its pending error, the kept turns it continues. A whole-branch walk met the fence, so the
+	// continued turn's reminder and `continued` mark, or the recovered error's mark, were never stored, and a later
+	// open rebuilt another context. They read the branch from the cut, with no history read.
+	it.each(Object.keys(RECOVERED_REPLIES))(
+		"recovers from %s as after a full resume, retry on",
+		async kind => {
+			using dir = TempDir.createSync("@omp-resume-release-recovered-");
+			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+			const [partial, full] = await onBothPaths(
+				f,
+				async ({ session, requests }) => {
+					await session.prompt("the next request");
+					await session.waitForIdle();
+					return withMintedIdsNamed(requests);
+				},
+				{
+					options: retryOn(),
+					reply: turn => (turn === 1 ? RECOVERED_REPLIES[kind]!() : answer(turn)),
+					reopen: true,
+				},
+			);
+			expect(partial.stored).toBe(full.stored);
+			expect(partial.result).toBe(full.result);
+			expect(partial).toMatchObject({ fences: 0, loaded: false });
+		},
+		120_000,
+	);
+
+	// An advisor message that accepts an empty stop discards the empty reply, moving the branch back past it and its
+	// prompt; the reply's entry and its parent are the branch's newest. A whole-branch walk met the fence.
+	it("discards an accepted empty stop as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-empty-stop-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, requests }) => {
+				await session.sendCustomMessage(
+					{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
+					{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+				);
+				await session.waitForIdle();
+				return withMintedIdsNamed(requests);
+			},
+			{ options: retryOn(), reply: () => sse(EMPTY_STOP_FRAMES), reopen: true },
+		);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toBe(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
+		expect(partial.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
 
 	describe("after a refused request", () => {
