@@ -93,6 +93,7 @@ import type { Settings } from "../config/settings";
 import type { ExtensionRunner, SessionBeforeCompactResult } from "../extensibility/extensions";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { GoalModeState } from "../goals/state";
+import { isMemoryPublicationRefusal, type MemoryRequestHold } from "../memory-backend/publication";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendOperationContext } from "../memory-backend/types";
 import { customMessageEntryMessage } from "@oh-my-pi/pi-tui/chat/transcript-entry";
@@ -503,7 +504,8 @@ export interface SessionMaintenanceHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
-	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
+	/** Admits a compaction against the installed prompt its provider-native request sends. */
+	prepareMemoryRequest(signal?: AbortSignal): Promise<MemoryRequestHold>;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
@@ -1888,10 +1890,6 @@ export class SessionMaintenance {
 							promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 							extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 							loadExtraContext: compactionPrep.loadMemoryContext,
-							// The prompt the live turn actually sent — a per-turn
-							// `before_agent_start` override included — so a provider-native
-							// compaction shares the live request's cached prefix.
-							remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 							convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 							codexCompaction,
 						},
@@ -1961,6 +1959,8 @@ export class SessionMaintenance {
 				!compactionCommitted &&
 				!compactionAbortController.signal.aborted &&
 				!(error instanceof CompactionCancelledError) &&
+				// A memory refusal is final: the next method would send the refused compaction another way.
+				!isMemoryPublicationRefusal(error) &&
 				selectedMethodIndex >= 0 &&
 				selectedMethodIndex + 1 < methods.length
 			) {
@@ -2632,12 +2632,14 @@ export class SessionMaintenance {
 			// failing request: every consumer checks the live model, and a false hit
 			// only moves this cycle to the next configured method. Errors with no
 			// HTTP status classify by message text, so an unrecognised transient
-			// failure costs the same single early fallback.
+			// failure costs the same single early fallback. A memory refusal says nothing
+			// of the method: it does not demote it.
 			if (
 				method === "remote" &&
 				model &&
 				!controller.signal.aborted &&
 				error instanceof NativeCompactionError &&
+				!isMemoryPublicationRefusal(error) &&
 				!AIError.retriable(AIError.classify(error.cause, model.api))
 			) {
 				this.#failedNativeSpeculation = nativeKey;
@@ -2769,7 +2771,6 @@ export class SessionMaintenance {
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 					extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 					loadExtraContext: compactionPrep.loadMemoryContext,
-					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
 					// Isolate from the live turn: remote compaction transports key
 					// sticky provider sessions by sessionId, and a speculation
@@ -4108,6 +4109,10 @@ export class SessionMaintenance {
 					signal,
 					{
 						...options,
+						// The prompt the live turn actually sent — a per-turn
+						// `before_agent_start` override included — so a provider-native
+						// compaction shares the live request's cached prefix. Read after
+						// memory admission, which may have republished it.
 						remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 						metadata: this.#host.agent.metadataForProvider(candidate.provider),
 						convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
@@ -4143,6 +4148,8 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
+				// A memory refusal is final: no other candidate sends the refused compaction.
+				if (isMemoryPublicationRefusal(error)) throw error;
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
 				if (error instanceof NativeCompactionError) {
@@ -6385,6 +6392,8 @@ export class SessionMaintenance {
 							if (autoCompactionSignal.aborted) {
 								throw error;
 							}
+							// A memory refusal is final: no retry and no other candidate sends the refused compaction.
+							if (isMemoryPublicationRefusal(error)) throw error;
 
 							const message = error instanceof Error ? error.message : String(error);
 							const id = AIError.classify(
@@ -6643,7 +6652,8 @@ export class SessionMaintenance {
 					: reason === "incomplete"
 						? `Incomplete response recovery failed: ${errorMessage}`
 						: `Auto-compaction failed: ${errorMessage}`;
-			if (!compactionCommitted && methodIndex + 1 < methods.length) {
+			// A memory refusal is final: the next method would send the refused compaction another way.
+			if (!compactionCommitted && !isMemoryPublicationRefusal(error) && methodIndex + 1 < methods.length) {
 				logger.warn("Automatic compaction method failed; trying next preference", {
 					method,
 					error: errorMessage,

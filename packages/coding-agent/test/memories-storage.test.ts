@@ -17,7 +17,9 @@ import {
 	upsertThreads,
 } from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
+import { unboundPromptSession } from "./helpers/unbound-prompt-session";
 
 const GLOBAL_KIND = "memory_consolidate_global";
 const PROJECT_CWD = "/repo";
@@ -189,13 +191,10 @@ describe("memories/storage", () => {
 		await fs.mkdir(sessionDir, { recursive: true });
 		const currentSessionFile = path.join(sessionDir, "current-file.jsonl");
 		const rolloutFile = path.join(sessionDir, "rollout-file.jsonl");
+		// The session's manager opens this file, so its title slot is the fixed-width one a session writes.
 		await Bun.write(
 			currentSessionFile,
-			[
-				JSON.stringify({ type: "title", v: 1, title: "Current", updatedAt: "2026-06-27T00:00:00.000Z" }),
-				JSON.stringify({ type: "session", id: "current-thread", cwd: PROJECT_CWD }),
-				"",
-			].join("\n"),
+			`${serializeTitleSlot({ title: "Current", updatedAt: "2026-06-27T00:00:00.000Z" })}${JSON.stringify({ type: "session", id: "current-thread", cwd: PROJECT_CWD })}\n`,
 		);
 		await Bun.write(
 			rolloutFile,
@@ -216,17 +215,17 @@ describe("memories/storage", () => {
 			"memories.phase2HeartbeatSeconds": 1,
 		});
 		const settled = deferred();
-		const sessionManager = await SessionManager.open(currentSessionFile, sessionDir);
+		// The recorded project dir is not on this machine, so the manager resumes the session in its launch cwd.
+		const sessionManager = await SessionManager.open(currentSessionFile, sessionDir, undefined, {
+			initialCwd: PROJECT_CWD,
+		});
 		await sessionManager.close();
 		const session = {
 			sessionManager,
 			settings,
 			model,
 			refreshBaseSystemPrompt: async () => settled.resolve(),
-			runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
-			promptUnanswered: () => true,
-			isStreaming: false,
-			withholdsPromptChange: false,
+			...unboundPromptSession(),
 		} as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"];
 		const modelRegistry = {
 			find: () => model,

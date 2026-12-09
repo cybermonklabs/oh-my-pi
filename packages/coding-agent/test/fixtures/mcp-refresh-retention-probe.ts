@@ -64,7 +64,6 @@ const host: SessionToolsHost = {
 	toolDefinitionsDigest: () => "",
 	clearMemoryPromotionSnapshot: () => {},
 	captureMemoryPromotionSnapshot: () => {},
-	setAdvisorMemoryPrompt: () => {},
 	adoptMemoryRecall: () => {},
 	memoryRecall: () => undefined,
 	memoryRecallScope: () => undefined,

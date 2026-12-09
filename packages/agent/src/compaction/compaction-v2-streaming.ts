@@ -757,8 +757,9 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 }
 
 function isRetryableCompactionError(error: Error): boolean {
-	// OpenAI judged the request's content: a resend adds a refusal to the organization's record.
-	if (AIError.isCyberPolicyRefusal(error)) return false;
+	// OpenAI judged the request's content: a resend adds a refusal to the organization's record. A dispatch hold's
+	// refusal of a send is the caller's answer, whatever its message reads like.
+	if (AIError.isCyberPolicyRefusal(error) || AIError.isDispatchRefusal(error)) return false;
 	// The gateway's synthetic auth_unavailable is an HTTP 503, but the
 	// captured response cause classifies it as auth. Let provider fallback run
 	// immediately instead of spending the transient retry budget.

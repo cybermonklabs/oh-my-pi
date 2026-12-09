@@ -475,8 +475,9 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 			// A throw (socket reject, abnormal 1006 close, …) on a goal already past the
 			// byte budget is almost certainly the oversized request — surface it as a
 			// context-overflow so the session auto-compacts rather than hard-failing.
-			// A held run (`ModelCallRefusedError`) and a `cyber_policy` refusal keep their own text: the hold
-			// sent nothing, and a refusal must stay a refusal, never become an overflow the session recovers from.
+			// A held run (`ModelCallRefusedError`), a dispatch hold's refusal of a send and a `cyber_policy` refusal keep
+			// their own text: the hold sent nothing, and a refusal must stay a refusal, never become an overflow the
+			// session recovers from.
 			output.errorMessage = keepsOwnErrorText(error) ? errorText : (state.goalOverflowMessage ?? errorText);
 			pushGitLabDuoWorkflowError(state);
 		}
@@ -485,9 +486,11 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	return stream;
 };
 
-/** A model-call hold, or a `cyber_policy` refusal: its own text survives the goal-overflow rewrite. */
+/** A model-call hold, a dispatch hold's refusal or a `cyber_policy` refusal: its own text survives the goal-overflow rewrite. */
 function keepsOwnErrorText(error: unknown): boolean {
-	return error instanceof ModelCallRefusedError || AIError.isCyberPolicyRefusal(error);
+	return (
+		error instanceof ModelCallRefusedError || AIError.isDispatchRefusal(error) || AIError.isCyberPolicyRefusal(error)
+	);
 }
 
 export function buildGitLabDuoWorkflowDirectAccessBody(

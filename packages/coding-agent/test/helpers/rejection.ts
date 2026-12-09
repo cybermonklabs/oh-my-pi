@@ -23,6 +23,14 @@ export async function rejectionMessage(promise: Promise<unknown>): Promise<strin
 	return error instanceof Error ? error.message : String(error);
 }
 
+/** What `promise` settled with: undefined when it resolved, its rejection reason when it rejected. */
+export function outcomeOf(promise: Promise<unknown>): Promise<unknown> {
+	return promise.then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+}
+
 /**
  * Record `unhandledRejection` events until `release()`. `capture()` reads the
  * events seen so far; `release()` detaches the listener and returns them.

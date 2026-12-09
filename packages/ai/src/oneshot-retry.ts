@@ -194,7 +194,12 @@ export async function retryTransientCompletion(
 				: ((message as AssistantMessage).errorMessage ?? "unknown error");
 		const errorStatus = thrown !== undefined ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
 		const lastAttempt = attempt >= maxAttempts;
-		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
+		// A dispatch hold's refusal of a send is the caller's answer, whatever its message reads like: never re-issued.
+		if (
+			lastAttempt ||
+			AIError.isDispatchRefusal(thrown) ||
+			!isRetryableOneshotFailure(errorId, errorStatus, errorMessage)
+		) {
 			if (thrown !== undefined) throw thrown;
 			return message as AssistantMessage;
 		}

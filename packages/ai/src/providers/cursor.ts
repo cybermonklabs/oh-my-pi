@@ -2112,7 +2112,10 @@ function streamCursorWithWireMode(
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
 			let error = caughtError;
-			const h2Unavailable = transportMode === "http2" && isHttp2Unavailable(error);
+			// A dispatch hold's refusal of the send is the caller's answer: no transport or wire-model fallback below
+			// sends the turn again, and neither does the stream retry (`AIError.isProviderRetryableError`).
+			const refused = AIError.isDispatchRefusal(error);
+			const h2Unavailable = !refused && transportMode === "http2" && isHttp2Unavailable(error);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
 			if (
 				h2Unavailable &&
@@ -2168,6 +2171,7 @@ function streamCursorWithWireMode(
 			if (h2Unavailable) error = mapH2TransportError(error, model.baseUrl || CURSOR_API_URL);
 			const fallbackWireModelId =
 				wireMode === "normalized" &&
+				!refused &&
 				!sawProgressOrSideEffect &&
 				!options?.signal?.aborted &&
 				isCursorModelNotFound(error)

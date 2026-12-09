@@ -18,6 +18,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { LearnTool } from "@oh-my-pi/pi-coding-agent/tools/learn";
 import { getProjectDir, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { unboundPromptSession } from "./helpers/unbound-prompt-session";
 
 Bun.env.PI_PYTHON_SKIP_CHECK = "1";
 
@@ -179,9 +180,7 @@ describe("learned-lesson read-back", () => {
 		let captured = false;
 		return {
 			...sessionWithFile(sessionFile),
-			isStreaming: false,
-			withholdsPromptChange: false,
-			runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
+			...unboundPromptSession(),
 			promptUnanswered: () => !captured,
 			refreshBaseSystemPrompt: async (commitIf?: () => boolean, options?: { onPublished?: () => void }) => {
 				if (capturedBeforeCommit) captured = true;
@@ -338,6 +337,7 @@ describe("learned-lesson read-back", () => {
 		expect(out).not.toContain("Withheld guidance");
 	});
 
+	// Failure mode: a session whose manager moves to another project keeps the memory of the project it left.
 	it("does not reuse the previous project's memory when the same manager changes cwd", async () => {
 		const settings = Settings.isolated({ "memory.backend": "local" });
 		const firstCwd = path.join(tmp, "first-project");
@@ -371,6 +371,8 @@ describe("learned-lesson read-back", () => {
 		).toBeUndefined();
 	});
 
+	// Failure mode: a startup that adopts a new summary brings in the lessons the active session learned since its first
+	// build, or the next session does not see the adopted summary.
 	it("uses the pre-session learned snapshot when startup adopts a new summary", async () => {
 		const settings = Settings.isolated({ "memory.backend": "local" });
 		await saveLearnedLesson(agentDir, settings.getCwd(), { content: "Prior-session lesson" });

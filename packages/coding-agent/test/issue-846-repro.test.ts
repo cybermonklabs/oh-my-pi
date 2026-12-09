@@ -20,6 +20,7 @@ import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDbPath, logger, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { unboundPromptSession } from "./helpers/unbound-prompt-session";
 
 interface SessionLike {
 	sessionManager: SessionManager;
@@ -112,10 +113,7 @@ describe("issue #846: phase1 stage1 failures must be logged", () => {
 			model,
 			modelRegistry,
 			refreshBaseSystemPrompt: vi.fn(async () => undefined),
-			runToolRegistryMutation: mutation => mutation(),
-			promptUnanswered: () => true,
-			isStreaming: false,
-			withholdsPromptChange: false,
+			...unboundPromptSession(),
 		};
 
 		// Seed a thread whose rolloutPath does not exist on disk -> opening the

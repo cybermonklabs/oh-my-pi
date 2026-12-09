@@ -63,7 +63,7 @@ import {
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { type DispatchRefusalFence, dispatchWhenOpen, fenceDispatchRefusal } from "../utils/dispatch-hold";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
@@ -78,7 +78,7 @@ import {
 import { getProxyForUrl } from "../utils/proxy";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
-import { fetchAuthorizedAtWire, type WireAuthorization } from "../utils/transport-fetch";
+import { fetchAuthorizedAtWire, heldFetch, type WireAuthorization } from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { compactGrammarDefinition } from "./grammar";
 import {
@@ -1554,12 +1554,27 @@ function toCodexRequestBody(body: OpenAICodexCompactionBody): RequestBody {
 /**
  * Open a provider-native V2 compaction stream through Codex's WebSocket-first
  * transport, replaying WebSocket transport failures over SSE.
+ *
+ * This entry bypasses `stream`, whose transport fetch holds every HTTP attempt, so the caller's `beforeDispatch`
+ * gates each SSE send here as it gates each WebSocket connect and frame: the first send, every retry and every
+ * resend. The fetch keeps the transport it is ({@link heldFetch}), and the request is fenced
+ * ({@link fenceDispatchRefusal}): the hold's refusal of any send ends the request unsent, so neither the SSE retry
+ * loop nor a transport fallback sends it again, and the stream fails with the refusal itself.
  */
 export async function openCodexCompactionEventStream(
 	model: Model<"openai-codex-responses">,
 	body: OpenAICodexCompactionBody,
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
+	let fence: DispatchRefusalFence | undefined;
+	if (options.beforeDispatch) {
+		fence = fenceDispatchRefusal(options.signal);
+		options = {
+			...options,
+			signal: fence.signal,
+			fetch: fence.wrap(heldFetch(model, options.fetch, options.beforeDispatch)),
+		};
+	}
 	const requestSetup = createRequestSetup(options);
 	let requestContext: CodexRequestContext;
 	let initial: {
@@ -1574,7 +1589,7 @@ export async function openCodexCompactionEventStream(
 		initial = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 	} catch (error) {
 		requestSetup.requestAbortController.abort();
-		throw error;
+		throw fence?.refusal ?? error;
 	}
 
 	if (requestContext.websocketState) {
@@ -1583,7 +1598,20 @@ export async function openCodexCompactionEventStream(
 		// replacement history makes that baseline stale for the next normal turn.
 		resetCodexWebSocketAppendState(requestContext.websocketState);
 	}
-	return streamCodexCompactionEvents(model, options, requestSetup, requestContext, initial);
+	const events = streamCodexCompactionEvents(model, options, requestSetup, requestContext, initial);
+	return fence ? failWithRefusal(events, fence) : events;
+}
+
+/** `events`, failing with the hold's refusal instead of the abort it caused once the fence refused a send. */
+async function* failWithRefusal(
+	events: AsyncGenerator<Record<string, unknown>>,
+	fence: DispatchRefusalFence,
+): AsyncGenerator<Record<string, unknown>> {
+	try {
+		yield* events;
+	} catch (error) {
+		throw fence.refusal ?? error;
+	}
 }
 
 async function* streamCodexCompactionEvents(
@@ -2738,8 +2766,9 @@ class CodexStreamProcessor {
 	async #recoverStreamError(error: unknown): Promise<boolean> {
 		// An OpenAI `cyber_policy` refusal judges the request's content: no recovery below may send it
 		// again (replay, reconnect, another transport or program), since each copy adds a refusal to the
-		// organization's record.
-		if (AIError.isCyberPolicyRefusal(error)) return false;
+		// organization's record. A dispatch hold's refusal of a send (the WebSocket connect or frame, or an SSE
+		// attempt) is the caller's answer, and none of them sends the request again either.
+		if (AIError.isCyberPolicyRefusal(error) || AIError.isDispatchRefusal(error)) return false;
 		if (
 			error instanceof CodexSteerCommitError &&
 			this.runtime.websocketState &&

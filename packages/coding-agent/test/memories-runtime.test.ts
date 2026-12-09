@@ -15,6 +15,7 @@ import * as memoryStorage from "@oh-my-pi/pi-coding-agent/memories/storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getAgentDbPath, Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { unboundPromptSession } from "./helpers/unbound-prompt-session";
 
 interface SessionFixture {
 	agentDir: string;
@@ -92,10 +93,7 @@ async function createFixture(overrides?: Partial<Record<string, unknown>>): Prom
 		refreshBaseSystemPrompt,
 		// The startup adopts its summary in the session's registry mutation queue while no request bound the prompt, no
 		// prompt runs and the prompt withholds no change.
-		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
-		promptUnanswered: () => true,
-		isStreaming: false,
-		withholdsPromptChange: false,
+		...unboundPromptSession(),
 	};
 
 	return { agentDir, sessionDir, sessionFile, settings, session, modelRegistry, model, whenSettled: settled.promise };

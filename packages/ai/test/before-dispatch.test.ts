@@ -305,6 +305,38 @@ describe("beforeDispatch", () => {
 		expect(settled).toBe("held and refused");
 	});
 
+	// Failure mode: a hold whose refusal reads like a revoked credential (a 401) is taken for an auth failure: the
+	// request is sent again with a refreshed or rotated key, asking the hold again, instead of failing with the refusal.
+	test("does not retry with another credential a send its hold refused, whatever the refusal reads like", async () => {
+		registerCustomApi(
+			API,
+			() => {
+				throw new Error("the transport must never be reached");
+			},
+			SOURCE_ID,
+		);
+		const refusal = new Error("401 Unauthorized: held and refused");
+		const resolved: unknown[] = [];
+		let asked = 0;
+
+		const outcome = await streamSimple(model(), context(), {
+			apiKey: async ctx => {
+				resolved.push(ctx.error);
+				return `key-${resolved.length}`;
+			},
+			beforeDispatch: () => {
+				asked += 1;
+				throw refusal;
+			},
+		})
+			.result()
+			.catch((error: unknown) => error);
+
+		expect(asked).toBe(1);
+		expect(resolved).toEqual([undefined]);
+		expect(outcome).toBe(refusal);
+	});
+
 	// `gitlab-duo-agent` dispatched outside `withProviderInFlightLimit` and
 	// healed leaked thinking itself, so it was the one request on the wire the
 	// chokepoint never saw.
@@ -409,6 +441,66 @@ describe("beforeDispatch", () => {
 		// The chokepoint's hold, then one per HTTP attempt.
 		expect(order).toEqual(["hold", "hold", "request-1", "hold", "request-2"]);
 	});
+
+	// Failure mode: a hold that answered at the chokepoint and then refused the request's send (memory cleared while
+	// the request was built) was taken for a network failure: the retry loop sent the refused request again, asking the
+	// hold again each time, and the request ended as a connection error instead of the refusal. The Anthropic client's
+	// and provider's loops spent about 50 s on that, hence the timeout.
+	test.each([
+		["the Anthropic client's", "anthropic-messages", "anthropic", "https://api.anthropic.com"],
+		["fetchWithRetry's", "openai-completions", "test-refused-completions", "https://refused.invalid/v1"],
+	] as const)(
+		"ends a request with its hold's refusal at the send, unretried by %s loop",
+		async (_loop, api, provider, baseUrl) => {
+			const refusedModel = buildModel({
+				id: "refused-at-send",
+				name: "Refused At Send",
+				api,
+				provider,
+				baseUrl,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_000,
+				maxTokens: 16,
+			} satisfies ModelSpec<typeof api>);
+			let closed = false;
+			let asked = 0;
+			let sends = 0;
+			const refusal = new RangeError("Memory changed before this request could be sent");
+			const hold = Object.assign(
+				() => {
+					asked += 1;
+					if (closed) throw refusal;
+				},
+				{ isClosed: () => closed },
+			);
+
+			const outcome = await streamSimple(refusedModel, context(), {
+				apiKey: "test-key",
+				maxHttpAttempts: 3,
+				maxRetryDelayMs: 1,
+				providerRetryWait: async () => {},
+				fetch: async () => {
+					sends += 1;
+					return new Response("{}", { status: 529 });
+				},
+				// Built and handed over after the chokepoint admitted it, and closed before its transport sends it.
+				onPayload: () => {
+					closed = true;
+				},
+				beforeDispatch: hold,
+			})
+				.result()
+				.catch((error: unknown) => error);
+
+			expect(sends).toBe(0);
+			expect(outcome).toBe(refusal);
+			// The chokepoint's answer, then the one refused send: no retry asks again.
+			expect(asked).toBe(2);
+		},
+		120_000,
+	);
 
 	// The hold lives in the one transport wrapper, so re-entering it (the auth
 	// retry does, and `streamSimple` re-enters `stream`) must not add a second

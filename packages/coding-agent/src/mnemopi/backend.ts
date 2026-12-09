@@ -15,7 +15,7 @@ import { roleCandidatePool } from "../config/model-roles";
 import { resolveRoleChain } from "../config/model-resolver";
 import { sessionDisposalSignal } from "../hindsight/session-lifetime";
 import { type JudgmentUsageLedger, journalJudgmentUsage } from "../judgment";
-import { beginMemoryClear } from "../memory-backend/publication";
+import { runMemoryClear } from "../memory-backend/publication";
 import type {
 	MemoryBackend,
 	MemoryBackendSaveInput,
@@ -188,14 +188,18 @@ export const mnemopiBackend: MemoryBackend = {
 	},
 
 	async clear(agentDir, _cwd, session): Promise<void> {
-		const finishClear = beginMemoryClear(session);
-		try {
+		await runMemoryClear(session, async () => {
 			const previous = session ? setMnemopiSessionState(session, undefined) : undefined;
 			await previous?.dispose({ consolidate: false });
 			const config = previous?.config ?? (session ? loadMnemopiConfig(session.settings, agentDir) : undefined);
 			if (!config) return;
 			await loadMnemopiCore();
-			// Close cached handles before removing the databases, including clears before startup completes.
+			// Close the cached default Mnemopi instance so its SQLite handle doesn't
+			// keep the DB files locked on Windows when removeDbFiles tries to delete.
+			// Use the core module (already awaited via loadMnemopiCore above):
+			// requireMnemopi() throws "module not loaded" when clear() runs before the
+			// fire-and-forget start() has awaited loadMnemopi() (autolearn disabled, or
+			// taskDepth > 0). resetMemoryForTests is re-exported identically from core.
 			requireMnemopiCore().resetMemoryForTests();
 			await Bun.sleep(0);
 			await removeDbFiles(getMnemopiScopedDbPaths(config));
@@ -206,9 +210,7 @@ export const mnemopiBackend: MemoryBackend = {
 			} catch (error) {
 				logger.warn("Mnemopi: clear rehydrate failed; memory backend inert.", { error: String(error) });
 			}
-		} finally {
-			finishClear();
-		}
+		});
 	},
 
 	async enqueue(agentDir, _cwd, session): Promise<void> {

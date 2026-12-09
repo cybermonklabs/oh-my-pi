@@ -602,7 +602,9 @@ export interface StreamOptions {
 	 * `startRequest` and `actionResponse` frame it sends. A caller whose
 	 * requests are gated (omp's `/pause`) holds them there, where no await of
 	 * this layer's own can still follow. It cannot change the request, and a
-	 * throw from it fails that attempt like any other dispatch error.
+	 * throw from it refuses the send: the request fails with that error, and
+	 * no HTTP retry loop (the provider's, its SDK's or `fetchWithRetry`'s)
+	 * sends it again.
 	 *
 	 * A hold that carries a probe ({@link DispatchHold.isClosed}) is also read
 	 * at each of those sites in the same synchronous step as its wire

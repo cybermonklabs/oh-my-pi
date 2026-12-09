@@ -81,13 +81,14 @@ import type {
 	ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
-import { dispatchWhenOpen } from "./utils/dispatch-hold";
+import { dispatchWhenOpen, fenceDispatchRefusal } from "./utils/dispatch-hold";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import {
 	fetchAuthorizedAtWire,
+	transportFetch,
 	type WireAuthorization,
 	withoutDispatchHold,
 	withTransportFetch,
@@ -721,7 +722,7 @@ function dispatchApiKey(options: { apiKey?: unknown } | undefined, fallback: str
 }
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
+	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "fetch">,
 >(
 	model: Model<Api>,
 	options: TOptions | undefined,
@@ -745,6 +746,14 @@ function withProviderInFlightLimit<
 		return healLeakedThinking(model, dispatch(false, options));
 	}
 
+	// The hold gates every send the transport then makes as well (`withTransportFetch`). Fenced, its refusal at any
+	// of them ends the request with the refusal itself: no SDK, `fetchWithRetry` or provider retry loop takes the
+	// refused send for a transport failure and sends it again, and the request does not end as an abort.
+	const fence = hold ? fenceDispatchRefusal(options?.signal) : undefined;
+	const fenced =
+		fence && options
+			? { ...options, signal: fence.signal, fetch: transportFetch(model, options.fetch, undefined, fence.wrap) }
+			: options;
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
 		let release: (() => Promise<void>) | undefined;
@@ -795,9 +804,9 @@ function withProviderInFlightLimit<
 					// marked sent, and the slot is released once that message is read.
 					const held = heldModelCall(model);
 					if (held) return held;
-					let dispatched = options;
-					if (credential && options) {
-						dispatched = withCurrentCredential(options, credential);
+					let dispatched = fenced;
+					if (credential && fenced) {
+						dispatched = withCurrentCredential(fenced, credential);
 						credential.sent();
 					}
 					return healLeakedThinking(model, dispatch(limit !== undefined, dispatched));
@@ -836,12 +845,13 @@ function withProviderInFlightLimit<
 			// still-live lease, which is particularly costly on Windows.
 			await releaseBestEffort();
 			if (!outer.done) {
-				if (terminalEvent) outer.push(terminalEvent);
+				if (fence?.refusal) outer.fail(fence.refusal);
+				else if (terminalEvent) outer.push(terminalEvent);
 				else outer.end(result);
 			}
 		} catch (error) {
 			await releaseBestEffort();
-			if (!outer.done) outer.fail(error);
+			if (!outer.done) outer.fail(fence?.refusal ?? error);
 		}
 	})();
 	return outer;
@@ -1241,6 +1251,8 @@ function isRetryableUpstreamError(
 	message: string | undefined,
 	headerRetryAfterMs: number | undefined,
 ): boolean {
+	// A dispatch hold's refusal of a send is the caller's answer, whatever its message reads like: no credential retry.
+	if (AIError.isDispatchRefusal(error)) return false;
 	if (AIError.isAuthRetryableError(error)) return true;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may

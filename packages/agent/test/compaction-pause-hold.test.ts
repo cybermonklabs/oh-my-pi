@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import {
 	type CompactionPreparation,
 	compact,
@@ -14,6 +14,11 @@ import {
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as piUtils from "@oh-my-pi/pi-utils";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 /** A caller's hold that stays closed until the test opens it, counting how often it was awaited. */
 function gate() {
@@ -60,6 +65,26 @@ const openAiModel = buildModel({
 
 const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "real user" }] };
 
+/** A Codex model whose V2 compaction goes through the native Codex transport (no compaction endpoint of its own). */
+const codexModel = buildModel({
+	id: "gpt-5.5",
+	name: "GPT-5.5",
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+	baseUrl: "https://chatgpt.com/backend-api",
+	reasoning: true,
+	preferWebsockets: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 400_000,
+	maxTokens: 128_000,
+	remoteCompaction: { enabled: true, api: "openai-codex-responses", v2StreamingEnabled: true },
+}) as Model<"openai-codex-responses">;
+
+const codexToken = `header.${Buffer.from(
+	JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-test" } }),
+).toString("base64url")}.signature`;
+
 // The remote-compaction requests fetch on their own and never reach a
 // completion wrapper, so a host that gates its requests (`/pause`) could not
 // hold them: each one went out while the caller's `beforeDispatch` was still
@@ -100,6 +125,48 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		open();
 		await pending;
 		expect(sent).toEqual(["https://compaction.example.test/summarize"]);
+	});
+
+	// Failure mode: a compaction whose hold refuses its V2 send is taken for a V2 failure and falls back to V1 (and
+	// from there to a local summary), asking the hold again and sending the refused compaction another way.
+	test("compact() ends on a hold's refusal of its V2 send, with no V1 or local fallback", async () => {
+		const preparation: CompactionPreparation = {
+			firstKeptEntryId: "kept",
+			messagesToSummarize: [{ role: "user", content: "long history", timestamp: 1 }],
+			turnPrefixMessages: [],
+			recentMessages: [{ role: "user", content: "recent turn", timestamp: 2 }],
+			isSplitTurn: false,
+			tokensBefore: 100_000,
+			fileOps: createFileOps(),
+			settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteStreamingV2Enabled: true },
+		};
+		const model = buildModel({
+			id: "gpt-5",
+			name: "GPT-5",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400_000,
+			maxTokens: 128_000,
+			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
+		}) as Model<"openai-responses">;
+		const refusal = new RangeError("Memory changed before this request could be sent.");
+		const hold = vi.fn(() => {
+			throw refusal;
+		});
+		const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+
+		const outcome = await compact(preparation, model, "test-key", undefined, undefined, {
+			beforeDispatch: hold,
+			fetch,
+		}).catch((error: unknown) => error);
+
+		expect(hold).toHaveBeenCalledTimes(1);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(outcome).toBe(refusal);
 	});
 
 	test("requestRemoteCompaction holds before its fetch", async () => {
@@ -170,6 +237,43 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		open();
 		await pending;
 		expect(sent).toBe(1);
+	});
+
+	// Failure mode: a native Codex compaction whose hold refuses its send with a message that reads like a dropped
+	// socket is taken for a transient failure: the compaction backs off and asks the hold again instead of failing
+	// with the refusal.
+	test("requestCompactionV2Streaming never retries a native Codex compaction its hold refused at the send", async () => {
+		vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
+		const request = buildCompactionV2Request(codexModel, [userItem], "instructions", { sessionId: "session-1" });
+		// A send that does go out ends before `response.completed`, which the compaction reads as transient.
+		const fetch = vi.fn<FetchImpl>(async () =>
+			sseResponse([
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { type: "compaction", encrypted_content: "enc_123" },
+				},
+			]),
+		);
+		const refusal = new RangeError("socket hang up");
+		// The attempt is admitted; its send is refused.
+		let asked = 0;
+		const hold = vi.fn(() => {
+			asked += 1;
+			if (asked > 1) throw refusal;
+		});
+		const retryWait = vi.fn(async () => {});
+
+		const outcome = await requestCompactionV2Streaming(codexModel, codexToken, request, undefined, {
+			fetch,
+			beforeDispatch: hold,
+			retryWait,
+		}).catch((error: unknown) => error);
+
+		expect(retryWait).not.toHaveBeenCalled();
+		expect(hold).toHaveBeenCalledTimes(2);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(outcome).toBe(refusal);
 	});
 
 	// The remote requests bound the provider with a timeout. Armed before the

@@ -21,6 +21,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { unboundPromptSession } from "./helpers/unbound-prompt-session";
 import { assistantMsg, userMsg } from "./utilities";
 
 /** One macrotask turn: every continuation queued before it has run. */
@@ -220,10 +221,7 @@ describe("memory extraction and consolidation under /pause", () => {
 			model,
 			modelRegistry,
 			refreshBaseSystemPrompt: async () => settled.resolve(),
-			runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
-			promptUnanswered: () => true,
-			isStreaming: false,
-			withholdsPromptChange: false,
+			...unboundPromptSession(),
 		};
 		const sent: boolean[] = [];
 		const stageOne = JSON.stringify({

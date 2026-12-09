@@ -27,6 +27,7 @@ import {
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { outcomeOf } from "./helpers/rejection";
 
 /** The Hindsight server the settings name; the `fetch` spy answers it, so no request leaves the process. */
 const HINDSIGHT_URL = "http://127.0.0.1:1";
@@ -145,9 +146,12 @@ describe("a resumed session under the pods' Hindsight memory that reuses its fir
 		expect(continuesCachedPrompt(second, third)).toBe(true);
 	}, 60_000);
 
-	it("does not restore a cleared Hindsight prompt after failed-switch and blocked-request records, including after reopen", async () => {
+	// Failure mode: a request after a clear that a failed switch ran beside sends the cleared recall; or the reopened
+	// transcript recalls afresh instead of sending the first-turn recall it recorded, which is its history.
+	it("sends no cleared Hindsight recall after a failed switch and reopens with the transcript's recorded recall", async () => {
 		using dir = TempDir.createSync("@pi-clear-recall-reopen-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let blocked: unknown;
 		const live = await runProcess(dir, undefined, async session => {
 			await session.prompt("first");
 			const target = SessionManager.create(dir.path(), dir.join("sessions"));
@@ -163,20 +167,29 @@ describe("a resumed session under the pods' Hindsight memory that reuses its fir
 			});
 			await expect(session.switchSession(targetFile)).rejects.toThrow("forced Hindsight switch failure");
 			await clearing;
-			const render = vi.spyOn(hindsightBackend, "buildDeveloperInstructions").mockRejectedValue(new Error("clear refresh failed"));
+			const render = vi
+				.spyOn(hindsightBackend, "buildDeveloperInstructions")
+				.mockRejectedValue(new Error("clear refresh failed"));
 			try {
-				await session.prompt("must not send the cleared prompt").catch(() => {});
+				blocked = await outcomeOf(session.prompt("must not send the cleared prompt"));
 			} finally {
 				render.mockRestore();
 			}
 		});
 		expect(live.requests).toHaveLength(1);
-		expect(withoutCacheControl(live.requests[0].system)).toContain(MEMORY);
-		const reopened = await runProcess(dir, live.sessionFile, async session => {
-			await session.prompt("continue after reopening");
-		}, []);
+		expect(blocked).toMatchObject({ name: "MemoryPublicationError" });
+		expect(copiesIn(live.requests[0].system, MEMORY)).toBe(1);
+		const reopened = await runProcess(
+			dir,
+			live.sessionFile,
+			async session => {
+				await session.prompt("continue after reopening");
+			},
+			[],
+		);
 		expect(reopened.requests).toHaveLength(1);
-		expect(withoutCacheControl(reopened.requests[0].system)).not.toContain(MEMORY);
-		expect(withoutCacheControl(reopened.requests[0].messages)).not.toContain(MEMORY);
+		// The first-turn recall the transcript recorded is history: the reopen sends that prompt again, once.
+		expect(copiesIn(reopened.requests[0].system, MEMORY)).toBe(1);
+		expect(withoutCacheControl(reopened.requests[0].system)).toBe(withoutCacheControl(live.requests[0].system));
 	}, 60_000);
 });

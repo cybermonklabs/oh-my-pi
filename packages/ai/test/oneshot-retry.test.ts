@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai/types";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 
 /**
  * Defends the contract every oneshot LLM call site now depends on:
@@ -227,6 +228,25 @@ describe("retryTransientCompletion", () => {
 
 		await expect(attempt).rejects.toThrow(/invalid_request_error/);
 		expect(calls).toBe(1);
+	});
+
+	// Failure mode: a oneshot whose dispatch hold refuses its send with a message that reads transient (a dropped
+	// socket) is re-issued, asking the hold again after each backoff, instead of failing with the refusal.
+	it("does not retry a send its dispatch hold refused, whatever the refusal's message reads like", async () => {
+		const refusal = new Error("socket hang up");
+		let asked = 0;
+		const hold = () => {
+			asked += 1;
+			throw refusal;
+		};
+		const attempt = retryTransientCompletion(
+			() => dispatchWhenOpen(hold, undefined, () => Promise.resolve(message())),
+			fast,
+		);
+
+		const outcome = await attempt.catch((error: unknown) => error);
+		expect(asked).toBe(1);
+		expect(outcome).toBe(refusal);
 	});
 
 	it("stops immediately when the caller aborts", async () => {

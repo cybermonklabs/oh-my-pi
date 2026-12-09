@@ -1,6 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { DispatchHold } from "../types";
+import type { DispatchHold, FetchImpl, TransportWrapper } from "../types";
 import { raceWithSignal } from "./abort";
 
 /**
@@ -122,6 +122,52 @@ export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | un
 	}
 }
 
+/** One request's fence against its dispatch holds' refusals ({@link fenceDispatchRefusal}). */
+export interface DispatchRefusalFence {
+	/** The request's signal: the caller's, and aborted with the refusal once a hold refuses one of its sends. */
+	readonly signal: AbortSignal;
+	/** Wraps the request's held fetch, so that a hold's refusal of an attempt through it trips the fence. */
+	readonly wrap: TransportWrapper;
+	/** The refusal that tripped the fence (the hold's error), once one did. */
+	readonly refusal: object | undefined;
+}
+
+/**
+ * Fence one request against its dispatch holds' refusals at its sends. A hold that throws or rejects at a send of a
+ * live request refused that send (`AIError.isDispatchRefusal`). Once an attempt through the fetch `wrap` wrapped fails
+ * with such a refusal, the fence's signal aborts with it: no SDK, `fetchWithRetry` or provider retry loop takes the
+ * refused send for a transport failure and sends again, and the request's owner fails the request with `refusal`
+ * instead of what the aborted transport reports.
+ */
+export function fenceDispatchRefusal(signal: AbortSignal | null | undefined): DispatchRefusalFence {
+	const refused = new AbortController();
+	let refusal: object | undefined;
+	const trip = (error: unknown): never => {
+		if (
+			!refusal &&
+			!signal?.aborted &&
+			typeof error === "object" &&
+			error !== null &&
+			AIError.isDispatchRefusal(error)
+		) {
+			refusal = error;
+			refused.abort(error);
+		}
+		throw error;
+	};
+	return {
+		signal: signal ? AbortSignal.any([signal, refused.signal]) : refused.signal,
+		wrap: fetch => {
+			const fenced: FetchImpl = (input, init) => fetch(input, init).catch(trip);
+			if (fetch.preconnect) fenced.preconnect = fetch.preconnect;
+			return fenced;
+		},
+		get refusal() {
+			return refusal;
+		},
+	};
+}
+
 /**
  * How many passes the best-effort re-check of holds without a probe makes
  * before it gives up. A hold without a probe that answered before a later hold
@@ -178,6 +224,12 @@ async function awaitHolds(holds: readonly DispatchHold[], signal: AbortSignal | 
 	}
 }
 
+/** `error`, a hold's rejection, marked as a refusal (`AIError.markDispatchRefusal`) unless the request was cancelled. */
+function markRefusal(error: unknown, signal: AbortSignal | null | undefined): unknown {
+	if (!signal?.aborted) AIError.markDispatchRefusal(error);
+	return error;
+}
+
 /** Await one hold; when `observe` is set, report how it answered. */
 async function askHold(
 	hold: DispatchHold,
@@ -194,9 +246,21 @@ async function askHold(
 	// The marker only observes the hold; it must not keep a process alive.
 	marker?.unref();
 	try {
-		const pending = hold();
+		let pending: Promise<void> | void;
+		try {
+			pending = hold();
+		} catch (error) {
+			throw markRefusal(error, signal);
+		}
 		const late = observe && pending !== undefined && Bun.peek.status(pending) === "pending";
-		if (pending) await raceWithSignal(pending, signal ?? undefined);
+		if (pending) {
+			await raceWithSignal(
+				pending.catch((error: unknown) => {
+					throw markRefusal(error, signal);
+				}),
+				signal ?? undefined,
+			);
+		}
 		throwIfAborted(signal);
 		return parked ? "parked" : late ? "late" : "now";
 	} finally {

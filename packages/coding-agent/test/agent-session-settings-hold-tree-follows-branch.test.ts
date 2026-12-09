@@ -98,6 +98,8 @@ describe("a settings change held on one branch, then /tree to a reply sent with 
 		expect(withoutCacheControl(third.tools)).toBe(withoutCacheControl(first.tools));
 	}, 60_000);
 
+	// Failure mode: a startup summary adopted while a settings change is held reaches the held prompt, which `/tree` to an
+	// empty root and the primary request's capture then send.
 	it("keeps startup memory out of a held settings prompt through /tree to an empty root and primary capture", async () => {
 		using dir = TempDir.createSync("@pi-held-memory-empty-tree-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -129,18 +131,30 @@ describe("a settings change held on one branch, then /tree to a reply sent with 
 		try {
 			await session.prompt("first");
 			const firstPrompt = [...session.agent.state.systemPrompt];
-			const user = session.sessionManager.getBranchView().find(entry => entry.type === "message" && entry.message.role === "user");
+			const user = session.sessionManager
+				.getBranchView()
+				.find(entry => entry.type === "message" && entry.message.role === "user");
 			if (!user) throw new Error("Expected the first real user turn");
 			await reloadOverlay({ session, settings, overlay }, `${local}personality: pragmatic\n`);
 			expect(cfgPersonality.get(settings)).toBe("pragmatic");
 			expect(session.agent.state.systemPrompt).toEqual(firstPrompt);
 			await session.navigateTree(user.id, { summarize: false });
-			expect(session.sessionManager.getLeafId()).toBeNull();
+			// The branch keeps the session's setup records (model, thinking level, reminders) and no message.
+			expect(session.sessionManager.getBranch().some(entry => entry.type === "message")).toBe(false);
 			expect(session.agent.state.systemPrompt).toEqual(firstPrompt);
 			await buildMemoryToolDeveloperInstructions(dir.path(), dir.path(), settings, session);
 			await saveLearnedLesson(dir.path(), dir.path(), { content: "NEXT-TRANSCRIPT-LESSON" });
-			await Bun.write(path.join(getMemoryRoot(dir.path(), dir.path()), "memory_summary.md"), "REJECTED-HELD-STARTUP");
-			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, dir.path(), dir.path(), settings, () => true);
+			await Bun.write(
+				path.join(getMemoryRoot(dir.path(), dir.path()), "memory_summary.md"),
+				"REJECTED-HELD-STARTUP",
+			);
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
+				session,
+				dir.path(),
+				dir.path(),
+				settings,
+				() => true,
+			);
 			const view = await buildMemoryToolDeveloperInstructions(dir.path(), dir.path(), settings, session);
 			expect(view).toContain("FIRST-BRANCH-LESSON");
 			expect(view).not.toContain("NEXT-TRANSCRIPT-LESSON");
@@ -153,11 +167,23 @@ describe("a settings change held on one branch, then /tree to a reply sent with 
 			turn = session.prompt("after tree");
 			await Promise.race([
 				entered.promise,
-				turn.then(() => { throw new Error("The primary request did not reach its capture checkpoint"); }),
+				turn.then(() => {
+					throw new Error("The primary request did not reach its capture checkpoint");
+				}),
 			]);
-			expect(session.agent.state.systemPrompt).toEqual(firstPrompt);
+			// Nothing on the empty branch binds the prompt, so the run sends the held change with the branch's memory.
+			const captured = session.agent.state.systemPrompt.join("\n");
+			expect(captured).toContain("FIRST-BRANCH-LESSON");
+			expect(captured).not.toContain("NEXT-TRANSCRIPT-LESSON");
+			expect(captured).not.toContain("REJECTED-HELD-STARTUP");
 			expect(gateway.requests).toHaveLength(1);
-			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(session, dir.path(), dir.path(), settings, () => true);
+			await refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
+				session,
+				dir.path(),
+				dir.path(),
+				settings,
+				() => true,
+			);
 			expect(session.agent.state.systemPrompt.join("\n")).not.toContain("REJECTED-HELD-STARTUP");
 			release.resolve();
 			detach();

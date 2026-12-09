@@ -118,6 +118,39 @@ export function transportFetch(
 	return buildTransportFetch(model, base, holds, wraps, wraps.length > 0);
 }
 
+/** Whether `fetchImpl` is a transport {@link transportFetch} built, rather than a plain or provider-built fetch. */
+function isTransportFetch(fetchImpl: FetchImpl | undefined): boolean {
+	return (fetchImpl as TransportFetch | undefined)?.[TRANSPORT_FETCH] !== undefined;
+}
+
+/** The method `input` goes out with. */
+function requestMethod(input: string | URL | Request, init: RequestInit | undefined): string {
+	return init?.method ?? (input instanceof Request ? input.method : "GET");
+}
+
+/** The signal that cancels `input`. */
+function requestSignal(input: string | URL | Request, init: RequestInit | undefined): AbortSignal | null | undefined {
+	return init?.signal ?? (input instanceof Request ? input.signal : undefined);
+}
+
+/**
+ * `fetchImpl` holding each request at its send on `hold`, for a request that enters below `stream` and so has no
+ * transport of its own. A transport fetch takes `hold` as one of its holds ({@link transportFetch}); any other fetch,
+ * plain or provider-built (a signed one), stays the transport it is, and `hold` is awaited and its probe read in the
+ * same synchronous step that calls it ({@link dispatchWhenOpen}), so having a hold changes nothing else of the send.
+ */
+export function heldFetch(model: Model<Api>, fetchImpl: FetchImpl | undefined, hold: DispatchHold): FetchImpl {
+	if (isTransportFetch(fetchImpl)) return transportFetch(model, fetchImpl, hold);
+	const base = fetchImpl ?? globalThis.fetch;
+	const held: FetchImpl = (input, init) =>
+		dispatchWhenOpen(hold, requestSignal(input, init), () => {
+			if (requestMethod(input, init) === "POST") reportDispatch(hold);
+			return base(input, init);
+		});
+	if (base.preconnect) held.preconnect = base.preconnect;
+	return held;
+}
+
 /**
  * The same transport without the caller's dispatch hold, for two kinds of
  * traffic. The first is traffic whose purpose is to *stop* paid work: a
@@ -213,7 +246,7 @@ export async function fetchAuthorizedAtWire(
 	init: RequestInit,
 	authorize: WireAuthorization,
 ): Promise<Response> {
-	if ((fetchImpl as TransportFetch)[TRANSPORT_FETCH]) {
+	if (isTransportFetch(fetchImpl)) {
 		const deferred: TransportRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
 		return fetchImpl(input, deferred);
 	}
@@ -230,8 +263,8 @@ function buildTransportFetch(
 	const proxyUrl = getProxyForProvider(model.provider);
 
 	const inner: FetchImpl = async (input, init) => {
-		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		const method = requestMethod(input, init);
+		const signal = requestSignal(input, init);
 		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
 		// A pre-response budget bounds the provider's latency, so its clock must

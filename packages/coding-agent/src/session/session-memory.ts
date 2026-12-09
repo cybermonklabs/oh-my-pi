@@ -32,6 +32,7 @@ import {
 	isPublishedMemoryCurrent,
 	MemoryPublicationError,
 	type MemoryPublicationStamp,
+	type MemoryRequestHold,
 	waitForMemoryClears,
 } from "../memory-backend/publication";
 import { loadMnemopiBankConfig } from "../mnemopi/config";
@@ -129,7 +130,12 @@ export interface SessionMemoryHost {
 	 * holds the rebuild (`SessionTools.refreshBaseSystemPrompt`).
 	 */
 	refreshBaseSystemPrompt(options?: SettingsChangeOptions): Promise<void>;
-	memoryPublication(): MemoryPublicationStamp | undefined;
+	/**
+	 * The publication of the prompt a request sends: the base prompt's, none while an active per-turn override carries
+	 * older memory (`SessionTools.requestMemoryPublication`).
+	 */
+	requestMemoryPublication(): MemoryPublicationStamp | undefined;
+	/** Republishes the base prompt after a clear (`SessionTools.refreshBaseSystemPrompt` with `memoryRepair`). */
 	repairMemoryPublication(): Promise<void>;
 	/** Swaps the memory tools; with `settingsChange` a bound prompt holds the swap (`SessionTools.replaceMemoryTools`). */
 	replaceMemoryTools(tools: AgentTool[], options?: SettingsChangeOptions): Promise<void>;
@@ -298,36 +304,42 @@ export class SessionMemory {
 	async ensurePublishedMemory(signal?: AbortSignal): Promise<void> {
 		await untilAborted(signal, this.transition);
 		const session = this.#host.memoryBackendSession();
-		if (isPublishedMemoryCurrent(session, this.#host.memoryPublication())) return;
+		if (isPublishedMemoryCurrent(session, this.#host.requestMemoryPublication())) return;
 		await waitForMemoryClears(session, signal);
 		try {
 			await untilAborted(signal, () => this.#host.repairMemoryPublication());
-		} catch (cause) {
+		} catch (error) {
 			signal?.throwIfAborted();
-			throw new MemoryPublicationError(undefined, { cause });
+			// Logged, not chained: a refusal is final, and a cause an error classifier walks (a repair failure that
+			// reads transient, an auth or a usage-limit error) would make a consumer retry or route it elsewhere.
+			logger.warn("Memory lifecycle: memory refresh after a clear failed", { error: String(error) });
+			throw new MemoryPublicationError();
 		}
-		if (!isPublishedMemoryCurrent(session, this.#host.memoryPublication())) throw new MemoryPublicationError();
+		if (!isPublishedMemoryCurrent(session, this.#host.requestMemoryPublication())) throw new MemoryPublicationError();
 	}
 
 	/** Capture admission before reading an installed prompt, then reject clears during asynchronous request building. */
-	async prepareMemoryRequest(signal?: AbortSignal): Promise<() => void> {
+	async prepareMemoryRequest(signal?: AbortSignal): Promise<MemoryRequestHold> {
 		await this.ensurePublishedMemory(signal);
 		return this.capturePublishedMemoryRequest(signal);
 	}
 
-	/** Synchronous final check for a request whose prompt has already been captured. */
-	capturePublishedMemoryRequest(signal?: AbortSignal): () => void {
+	/**
+	 * Synchronous final check for a request whose prompt has already been captured. The hold's probe reads the same
+	 * check without throwing, so a transport refuses the send in its own synchronous send step.
+	 */
+	capturePublishedMemoryRequest(signal?: AbortSignal): MemoryRequestHold {
 		const session = this.#host.memoryBackendSession();
-		const stamp = this.#host.memoryPublication();
+		const stamp = this.#host.requestMemoryPublication();
+		const isClosed = () =>
+			this.#host.requestMemoryPublication()?.generation !== stamp?.generation ||
+			!isPublishedMemoryCurrent(session, stamp);
 		const ready = () => {
 			signal?.throwIfAborted();
-			const current = this.#host.memoryPublication();
-			if (current?.generation !== stamp?.generation || !isPublishedMemoryCurrent(session, stamp)) {
-				throw new MemoryPublicationError();
-			}
+			if (isClosed()) throw new MemoryPublicationError();
 		};
 		ready();
-		return ready;
+		return Object.assign(ready, { isClosed });
 	}
 
 	/** Clears the per-turn memory promotion after a canonical prompt rebuild. */
@@ -449,13 +461,16 @@ export class SessionMemory {
 	 */
 	restoreConversationTracking(tracking: ConversationTracking): boolean {
 		const kept = restoreLocalMemoryConversationTracking(this.#host.memoryBackendSession(), tracking.localMemory);
-		this.#baseSystemPromptBeforeMemoryPromotion = kept ? tracking.promotionSnapshot : undefined;
-		this.adoptRecall(kept ? tracking.recall : undefined, kept ? tracking.recallChanges : []);
-		if (kept) {
-			if (tracking.hindsight) this.#host.getHindsightSessionState()?.restoreConversationTracking(tracking.hindsight);
-			if (tracking.mnemopi) this.#host.getMnemopiSessionState()?.restoreConversationTracking(tracking.mnemopi);
+		if (!kept) {
+			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
+			this.adoptRecall(undefined, []);
+			return false;
 		}
-		return kept;
+		this.#baseSystemPromptBeforeMemoryPromotion = tracking.promotionSnapshot;
+		this.adoptRecall(tracking.recall, tracking.recallChanges);
+		if (tracking.hindsight) this.#host.getHindsightSessionState()?.restoreConversationTracking(tracking.hindsight);
+		if (tracking.mnemopi) this.#host.getMnemopiSessionState()?.restoreConversationTracking(tracking.mnemopi);
+		return true;
 	}
 
 	/** Resets transcript-scoped memory counters and removes a promoted prompt. */

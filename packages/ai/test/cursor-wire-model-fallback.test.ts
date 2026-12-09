@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
-import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, Context, DispatchHold, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	AgentClientMessageSchema,
@@ -294,6 +294,31 @@ describe("Cursor discovered effort wire fallback", () => {
 		expect(result.stopReason).toBe("stop");
 		expect(requests).toHaveLength(2);
 		expect(requests[1]?.requestedModel?.modelId).toBe("gpt-5.6-sol-medium");
+	});
+
+	// Failure mode: a turn whose dispatch hold refuses its request open, with an error that reads like the server's
+	// not_found, takes the wire-model fallback, which asks the hold again and sends the turn as the discovered sibling.
+	it("does not take the fallback for a send its dispatch hold refused", async () => {
+		responses = [{ kind: "success", text: "OK" }];
+		const baseUrl = await startServer();
+		let asked = 0;
+		const refusal = new RangeError("Connect error not_found: refused by the caller's dispatch hold");
+		// Refuses the first send only: a fallback that asks again would be let through.
+		const beforeDispatch: DispatchHold = () => {
+			asked += 1;
+			if (asked === 1) throw refusal;
+		};
+		const result = await streamCursor(makeModel(baseUrl), context, {
+			apiKey: "test-token",
+			sessionId: crypto.randomUUID(),
+			wireModelId: "gpt-5.6-sol-medium",
+			beforeDispatch,
+		}).result();
+
+		expect(requests).toHaveLength(0);
+		expect(asked).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("refused by the caller's dispatch hold");
 	});
 
 	it("still retries when a heartbeat precedes the not_found", async () => {

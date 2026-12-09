@@ -2526,6 +2526,57 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalError).toBe(POLICY_CHANGED);
 	}, 60_000);
 
+	it("O1: keeps an idle background result for the next turn when its wake preparation is overtaken three times", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-policy-changed-delivery-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		const result = "POLICY-REFUSED-BACKGROUND-RESULT";
+		let attempts = 0;
+		const changeToolsEveryWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => {
+				if (event.reason === "wake") {
+					attempts++;
+					// Each tool change rebuilds the base after this attempt captured it.
+					await pi.setActiveTools(attempts % 2 === 1 ? ["read"] : ["read", "edit"]);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		await runProcess(
+			dir,
+			undefined,
+			async (session, _nextRequest, requests) => {
+				session.yieldQueue.register<string>("delivery", {
+					build: ([text]) => ({
+						role: "custom",
+						customType: "delivery",
+						content: text ?? "",
+						display: true,
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+				});
+				// Wait for the flush even if the refused preparation rejects the receipt.
+				await session.yieldQueue.enqueueWithReceipt("delivery", result).catch(() => {});
+				await session.waitForIdle();
+				expect(attempts).toBe(3);
+				expect(requests).toHaveLength(0);
+
+				await session.prompt("Continue with the background result.");
+				expect(requests).toHaveLength(1);
+				expect(textOf(requests[0]?.messages)).toContain(result);
+			},
+			{
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				extensions: [changeToolsEveryWake],
+				replaceExtensions: true,
+				bindExtensions: true,
+				toolNames: ["read", "edit"],
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+	}, 60_000);
+
 	it("O1: a queued batch whose preparation throws rolls back its model switch and thinking level", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-throw-rollback-");
 		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());

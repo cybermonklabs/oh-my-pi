@@ -1,14 +1,11 @@
 import { untilAborted } from "@oh-my-pi/pi-utils";
 
-export const MEMORY_CLEAR_ENTRY_TYPE = "memory-clear";
-
 /** The canonical manager owns clear admission, including reads made before AgentSession exists. */
-export interface MemoryPublicationOwner {
+interface MemoryPublicationOwner {
 	sessionManager: object;
 }
 
 export interface MemoryClearSession extends MemoryPublicationOwner {
-	sessionManager: { appendCustomEntry(type: string): unknown };
 	invalidatePublishedMemory?(): void;
 }
 
@@ -38,10 +35,6 @@ function clearState(session: MemoryPublicationOwner): MemoryClearState {
 	return state;
 }
 
-export function memoryClearsStarted(session: MemoryPublicationOwner): number {
-	return clearsByManager.get(session.sessionManager)?.started ?? 0;
-}
-
 /** Undefined excludes reads made while deletion can expose a partially cleared bank. */
 export function memoryReadGeneration(session: MemoryPublicationOwner): number | undefined {
 	const state = clearsByManager.get(session.sessionManager);
@@ -65,7 +58,7 @@ export function invalidateMemoryPublication(session: MemoryPublicationOwner): vo
 }
 
 /** Called synchronously at the backend's entry, never behind a session or registry queue. */
-export function beginMemoryClear(session: MemoryClearSession | undefined): () => void {
+function beginMemoryClear(session: MemoryClearSession | undefined): () => void {
 	if (!session) return () => {};
 	const state = clearState(session);
 	state.started++;
@@ -78,12 +71,27 @@ export function beginMemoryClear(session: MemoryClearSession | undefined): () =>
 	};
 	try {
 		session.invalidatePublishedMemory?.();
-		session.sessionManager.appendCustomEntry(MEMORY_CLEAR_ENTRY_TYPE);
 	} catch (error) {
 		finishClear();
 		throw error;
 	}
 	return finishClear;
+}
+
+/**
+ * Runs a backend's clear: the clear starts synchronously as this is called, and runs until `work`, which removes what
+ * the backend stores, settles.
+ */
+export async function runMemoryClear(
+	session: MemoryClearSession | undefined,
+	work: () => Promise<void>,
+): Promise<void> {
+	const finishClear = beginMemoryClear(session);
+	try {
+		await work();
+	} finally {
+		finishClear();
+	}
 }
 
 /** Wait outside mutation/transition scopes. A subsequent clear invalidates the one repair attempt. */
@@ -93,12 +101,39 @@ export async function waitForMemoryClears(session: MemoryPublicationOwner, signa
 	else signal?.throwIfAborted();
 }
 
+/**
+ * A request's memory admission, taken once its prompt is captured: calling it throws {@link MemoryPublicationError}
+ * while the request's publication is stale, and `isClosed` reads the same without throwing, so a transport can probe
+ * it in the same synchronous step as its send (`DispatchHold.isClosed`).
+ */
+export interface MemoryRequestHold {
+	(): void;
+	isClosed(): boolean;
+}
+
+const MEMORY_PUBLICATION_REFUSAL =
+	"Memory changed before this request could be sent. Retry after memory refresh succeeds.";
+
 export class MemoryPublicationError extends Error {
-	constructor(
-		message = "Memory changed before this request could be sent. Retry after memory refresh succeeds.",
-		options?: ErrorOptions,
-	) {
+	constructor(message = MEMORY_PUBLICATION_REFUSAL, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "MemoryPublicationError";
 	}
+}
+
+/**
+ * Whether `failure` is a memory admission's refusal ({@link MemoryPublicationError}): the error, an error whose cause
+ * chain holds it (a native compaction's), or a failed turn whose error text is the refusal's. Nothing was sent, and
+ * the next request retries the refresh: no recovery sends it again, on this model or another, or another way.
+ */
+export function isMemoryPublicationRefusal(failure: unknown): boolean {
+	let seen = failure;
+	// Bounded: a cause chain may be cyclic.
+	for (let depth = 0; depth < 8 && typeof seen === "object" && seen !== null; depth++) {
+		if (seen instanceof MemoryPublicationError) return true;
+		const text = "errorMessage" in seen ? seen.errorMessage : "message" in seen ? seen.message : undefined;
+		if (typeof text === "string" && text.startsWith(MEMORY_PUBLICATION_REFUSAL)) return true;
+		seen = "cause" in seen ? seen.cause : undefined;
+	}
+	return false;
 }

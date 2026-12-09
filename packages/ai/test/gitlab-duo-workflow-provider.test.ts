@@ -2669,6 +2669,36 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		expect(result.errorMessage).not.toContain("prompt is too long");
 	});
 
+	// Failure mode: a dispatch hold that refuses the socket of a run whose goal is in the jitter zone ends the run
+	// with a context overflow instead of its refusal, so the session compacts and sends again what was refused.
+	it("keeps a dispatch hold's refusal text on a goal in the jitter zone", async () => {
+		const jitterGoal: Context = {
+			messages: [{ role: "user", content: "x".repeat(1_500_000), timestamp: Date.now() }],
+		};
+		const refusal = new RangeError("Memory changed before this request could be sent.");
+		const hold: DispatchHold = vi.fn(() => {
+			throw refusal;
+		});
+		let socketOpened = false;
+
+		const result = await streamGitLabDuoWorkflow(model, jitterGoal, {
+			apiKey: "not-a-secret",
+			rootNamespaceId: "gid://gitlab/Group/1",
+			fetch: jitterZoneFetch(() => {}),
+			webSocketFactory: () => {
+				socketOpened = true;
+				throw new Error("a refused run opens no socket");
+			},
+			beforeDispatch: hold,
+		}).result();
+
+		expect(socketOpened).toBe(false);
+		expect(hold).toHaveBeenCalledTimes(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain(refusal.message);
+		expect(isContextOverflow(result)).toBe(false);
+	});
+
 	// A run that streamed text and then ends on an error closes its text block before the error, so every block a
 	// consumer saw start also ends: when a model-call hold holds the next run (the stream's `.catch`), when a
 	// FAILED ends the run, and when the generic-error retry is exhausted.

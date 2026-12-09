@@ -26,6 +26,11 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import {
+	lastDispatchOrigin,
+	resetDispatchOriginsForTesting,
+	transportFetch,
+} from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -3871,6 +3876,173 @@ describe("openai-codex streaming", () => {
 			for (const state of providerSessionState.values()) state.close();
 		}
 	});
+
+	/** The events of one native Codex compaction: its compaction item, then the completed response. */
+	const compactionEvents = [
+		{ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "enc" } },
+		{ type: "response.completed", response: { id: "resp_compact", status: "completed", usage: DEFAULT_USAGE } },
+	];
+
+	/** A caller's hold with a probe that reads `withdrawn()`, as a memory admission is; a call while closed refuses. */
+	function withdrawableHold(withdrawn: () => boolean, refusal: Error) {
+		const hold = vi.fn(() => {
+			if (withdrawn()) throw refusal;
+		});
+		return Object.assign(hold, { isClosed: withdrawn });
+	}
+
+	async function drainCompaction(events: AsyncGenerator<Record<string, unknown>>): Promise<unknown[]> {
+		const drained: unknown[] = [];
+		for await (const event of events) drained.push(event);
+		return drained;
+	}
+
+	// Failure mode: native Codex compaction enters below `stream`, so its SSE sends went out unheld, and a hold that
+	// refused inside the SSE retry loop was retried there as a network error.
+	it("holds each native Codex SSE compaction attempt at its send and never retries a refusal", async () => {
+		using tempDir = TempDir.createSync("@pi-codex-stream-");
+		setAgentDir(tempDir.path());
+		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
+		let withdrawn = false;
+		let sent = 0;
+		const fetchMock = vi.fn<FetchImpl>(async () => {
+			sent++;
+			if (sent > 1) {
+				return new Response(compactionEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+					headers: { "content-type": "text/event-stream" },
+				});
+			}
+			// The memory the request carries is withdrawn while its throttled first attempt waits for its retry.
+			withdrawn = true;
+			return new Response("throttled", { status: 429, headers: { "retry-after": "0" } });
+		});
+		const refusal = new RangeError("publication withdrawn");
+		const beforeDispatch = withdrawableHold(() => withdrawn, refusal);
+		const open = () =>
+			openCodexCompactionEventStream(
+				model,
+				{ model: model.id, input: [{ type: "compaction_trigger" }] },
+				{ apiKey: createCodexTestToken(), fetch: fetchMock, sessionId: "compaction-refused-sse", beforeDispatch },
+			);
+		const outcome = await open().catch((error: unknown) => error);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(outcome).toBe(refusal);
+		// The sent attempt and its refused retry, each admitted once; the refusal is not asked again.
+		expect(beforeDispatch).toHaveBeenCalledTimes(2);
+
+		withdrawn = false;
+		const recovered = await drainCompaction(await open());
+		expect(recovered).toContainEqual(compactionEvents[0]);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(beforeDispatch).toHaveBeenCalledTimes(3);
+	});
+
+	// Failure mode: a normal Codex SSE turn whose hold refuses a retried send takes the rejected fetch for a network
+	// failure and sends again, asking the hold again on each of the loop's attempts and backoffs (about 7 s of them,
+	// hence the timeout).
+	it("ends a normal Codex SSE turn with a refusal at a retried send, sending nothing more", async () => {
+		using tempDir = TempDir.createSync("@pi-codex-stream-");
+		setAgentDir(tempDir.path());
+		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
+		let withdrawn = false;
+		const fetchMock = vi.fn<FetchImpl>(async () => {
+			// The request's admission is withdrawn while its throttled first attempt waits for its retry.
+			withdrawn = true;
+			return new Response("throttled", { status: 429, headers: { "retry-after": "0" } });
+		});
+		const refusal = new RangeError("publication withdrawn");
+		const beforeDispatch = withdrawableHold(() => withdrawn, refusal);
+		const outcome = await streamSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch: fetchMock,
+			beforeDispatch,
+		})
+			.result()
+			.catch((error: unknown) => error);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(outcome).toBe(refusal);
+		// The provider entry, the sent attempt and its refused retry: nothing asks the hold again.
+		expect(beforeDispatch).toHaveBeenCalledTimes(3);
+	}, 30_000);
+
+	// Failure mode: a Codex WebSocket turn whose hold refuses the frame is taken by the stream's recovery for a
+	// transient failure (its message reads like one) and sent again, the frame asked of the hold after each backoff
+	// (about 7 s of them, hence the timeout), or replayed over SSE.
+	it("ends a Codex WebSocket turn its hold refuses at the frame: no retry, no SSE fallback", async () => {
+		using tempDir = TempDir.createSync("@pi-codex-stream-");
+		setAgentDir(tempDir.path());
+		let withdrawn = false;
+		const frames: unknown[] = [];
+		class RefusedFrameWebSocket extends MockWebSocket {
+			constructor(url: string, options?: WsOptions) {
+				super(url, options);
+				// The connect was admitted; the request's admission is withdrawn before its frame goes out.
+				withdrawn = true;
+				this.scheduleOpen();
+			}
+
+			override send(data: string): void {
+				frames.push(JSON.parse(data));
+			}
+		}
+		global.WebSocket = RefusedFrameWebSocket as unknown as typeof WebSocket;
+		const fetchMock = vi.fn<FetchImpl>(() => {
+			throw new Error("A refused websocket turn must not fall back to SSE");
+		});
+		const refusal = new RangeError("socket hang up");
+		const beforeDispatch = withdrawableHold(() => withdrawn, refusal);
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: true };
+		try {
+			const result = await streamSimple(model, createCodexTestContext(), {
+				apiKey: createCodexTestToken(),
+				fetch: fetchMock,
+				sessionId: "refused-websocket-turn",
+				providerSessionState,
+				beforeDispatch,
+			}).result();
+			expect(frames).toHaveLength(0);
+			expect(fetchMock).not.toHaveBeenCalled();
+			// The provider entry, the socket's connect and the refused frame: nothing asks the hold again.
+			expect(beforeDispatch).toHaveBeenCalledTimes(3);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("socket hang up");
+		} finally {
+			for (const state of providerSessionState.values()) state.close();
+		}
+	}, 30_000);
+
+	// Failure mode: having a hold made a compaction's plain fetch the full inference transport (its User-Agent, proxy,
+	// request recording and dispatch origin), or held a caller's transport fetch that already holds the same hold twice.
+	it.each(["plain", "transport"] as const)(
+		"keeps a %s compaction fetch the transport it is and holds each send once",
+		async kind => {
+			using tempDir = TempDir.createSync("@pi-codex-stream-");
+			setAgentDir(tempDir.path());
+			resetDispatchOriginsForTesting();
+			const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
+			const fetchMock = vi.fn<FetchImpl>(
+				async () =>
+					new Response(compactionEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+						headers: { "content-type": "text/event-stream" },
+					}),
+			);
+			const beforeDispatch = withdrawableHold(() => false, new RangeError("never refused"));
+			const fetch = kind === "plain" ? fetchMock : transportFetch(model, fetchMock, beforeDispatch);
+			const events = await drainCompaction(
+				await openCodexCompactionEventStream(
+					model,
+					{ model: model.id, input: [{ type: "compaction_trigger" }] },
+					{ apiKey: createCodexTestToken(), fetch, sessionId: `compaction-${kind}-fetch`, beforeDispatch },
+				),
+			);
+			expect(events).toContainEqual(compactionEvents[0]);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(beforeDispatch).toHaveBeenCalledTimes(1);
+			// Only an inference transport records where the request went; a plain fetch stays the caller's own.
+			expect(lastDispatchOrigin(model) !== undefined).toBe(kind === "transport");
+		},
+	);
 
 	it("carries fatal websocket fallback into isolated compaction transport", async () => {
 		using tempDir = TempDir.createSync("@pi-codex-stream-");

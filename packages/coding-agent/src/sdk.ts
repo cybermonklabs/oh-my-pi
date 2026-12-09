@@ -192,7 +192,7 @@ import {
 	withoutDeliveredRecall,
 } from "./memory-backend/recall-entry";
 import { cfgMemoryBackend } from "./memory-backend/settings";
-import { isPublishedMemoryCurrent, memoryPublicationStamp } from "./memory-backend/publication";
+import { isPublishedMemoryCurrent, type MemoryRequestHold, memoryPublicationStamp } from "./memory-backend/publication";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
 import { shutdownMnemopiEmbedClient } from "./mnemopi/embed-client";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
@@ -5369,9 +5369,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
-				const memoryReady = session.capturePublishedMemoryRequest(streamOptions?.signal);
 				mainRequest = undefined;
 				options.assertDispatchModel?.(streamModel);
+				// A request whose memory went stale after its model call captured the prompt is refused as the cap's is.
+				let memoryReady: MemoryRequestHold;
+				try {
+					memoryReady = session.capturePublishedMemoryRequest(streamOptions?.signal);
+				} catch (error) {
+					return Promise.reject(error);
+				}
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
 				const refusal = currentCostGate()?.check();
@@ -5423,18 +5429,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					session.recordDispatchedSystemPrompt(streamModel, context);
 					loopHold?.onDispatch?.();
 				};
-				const beforeDispatch: DispatchHold = loopHold
-					? Object.assign(
-							async () => {
+				// A fresh hold for this request: it gates on the loop's hold and on this request's memory admission, and
+				// its probe reads both at the send.
+				const beforeDispatch: DispatchHold = Object.assign(
+					loopHold
+						? async () => {
 								await loopHold();
 								memoryReady();
-							},
-							{
-								...(loopHold.isClosed ? { isClosed: () => loopHold.isClosed?.() === true } : {}),
-								onDispatch: markDispatched,
-							},
-						)
-					: Object.assign(memoryReady, { onDispatch: markDispatched });
+							}
+						: () => memoryReady(),
+					{
+						isClosed: () => loopHold?.isClosed?.() === true || memoryReady.isClosed(),
+						onDispatch: markDispatched,
+					},
+				);
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,

@@ -7,6 +7,7 @@ import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
+import type { MemoryRequestHold } from "../memory-backend/publication";
 import { obfuscateProviderContext } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types";
@@ -37,7 +38,8 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
-	prepareMemoryRequest(signal?: AbortSignal): Promise<() => void>;
+	/** Admits the handoff against the prompt it sends: the installed one, a per-turn override included. */
+	prepareMemoryRequest(signal?: AbortSignal): Promise<MemoryRequestHold>;
 	/**
 	 * The route a side request of the session's conversation goes to: the router's choice from the session's
 	 * requested model (not the route that served the last run), made before the request is built (it waits within
