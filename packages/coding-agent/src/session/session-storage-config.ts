@@ -10,14 +10,18 @@
  * resolves without touching anything. `sql` reads the connection string from
  * the named file (trimmed; the file, not the environment, carries the
  * credential), opens it with `Bun.SQL` — the dialect follows the URL scheme —
- * and awaits {@link SqlSessionStorage.create}, whose `CREATE TABLE` round trip
- * is where an unreachable database fails. Every refusal names the variable or
+ * and awaits {@link SqlSessionStorage.create}, whose first round trip is
+ * where an unreachable database fails. Every refusal names the variable or
  * setting that supplied the value and the path it named, never the connection
  * string: an unreadable or empty file, contents the driver cannot parse as a
  * connection URL (the driver's own error embeds the string, so it is not
  * attached as a cause either), and a database that cannot be opened each
- * refuse in those terms. There is no fallback to file storage: a misconfigured
- * `sql` refuses to start rather than quietly writing sessions somewhere else.
+ * refuse in those terms; the last also names the driver's code and, when a
+ * server answered, the SQLSTATE it answered with. There is no fallback to file
+ * storage: a misconfigured `sql` refuses to start rather than quietly writing
+ * sessions somewhere else. With `openOnFirstUse` (`omp --no-session`) every
+ * refusal but the last still comes at once; the database is opened, and can
+ * refuse, only when something first uses the store.
  */
 
 import { toError } from "@oh-my-pi/pi-utils";
@@ -29,6 +33,12 @@ import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
 
 const SESSION_STORAGE_ENV = "OMP_SESSION_STORAGE";
 const SESSION_SQL_DSN_FILE_ENV = "OMP_SESSION_SQL_DSN_FILE";
+/**
+ * `0` or `false` opens the store with `createTable: false`: it makes no table
+ * or index and refuses to start until they exist. A pod whose login may not
+ * create objects in `public` sets it, the tables' owner having made them.
+ */
+const SESSION_SQL_CREATE_TABLE_ENV = "OMP_SESSION_SQL_CREATE_TABLE";
 const SESSION_STORAGE_SETTING = cfgSessionStorage.id;
 const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 
@@ -36,6 +46,14 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 // a separate-path append proceed while a rename holds its transaction, without
 // spending Bun's default ten database backends for every omp process. Return
 // them between turns; a lifetime cap would only churn actively used connections.
+//
+// No connection-level setting is sent: PgBouncer before 1.26 in transaction
+// mode refuses a `search_path` startup parameter, and a transaction-mode pool
+// would not keep a session-level `SET` for this client anyway. The store runs
+// each transaction on one connection it reserves, and its opening sets with
+// `SET LOCAL` every session setting the store depends on, `search_path`
+// included (see sql-session-postgres-settings.ts), which the pool keeps within
+// that transaction.
 const SESSION_SQL_POOL_MAX = 2;
 const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = 5;
 
@@ -50,10 +68,23 @@ export class SessionStorageConfigError extends Error {
 export interface ResolveSessionStorageInput {
 	settings: Settings;
 	env: NodeJS.ProcessEnv;
+	/**
+	 * Open a `sql` store on its first use instead of now (`omp --no-session`,
+	 * which keeps no session of its own: a subagent's transcript is the first
+	 * use). The configuration is still checked now and refuses as always; only
+	 * the database is left untouched, so one that is down or locked neither
+	 * ends nor stalls a run that never uses it. A failed open is that use's
+	 * error, worded as the refusal at start-up.
+	 */
+	openOnFirstUse?: boolean;
 }
 
 /** Resolve the configured storage; see the module doc for precedence and refusals. */
-export async function resolveSessionStorage({ settings, env }: ResolveSessionStorageInput): Promise<SessionStorage> {
+export async function resolveSessionStorage({
+	settings,
+	env,
+	openOnFirstUse = false,
+}: ResolveSessionStorageInput): Promise<SessionStorage> {
 	const envKind = env[SESSION_STORAGE_ENV]?.trim();
 	// The configured value unvalidated: the handle would read a typo as the `file` default,
 	// and a misconfigured storage must refuse rather than quietly write sessions to files.
@@ -95,18 +126,53 @@ export async function resolveSessionStorage({ settings, env }: ResolveSessionSto
 			`${source} names ${dsnFile}, but its contents are not a connection URL the database driver accepts`,
 		);
 	}
+	const createTableValue = env[SESSION_SQL_CREATE_TABLE_ENV]?.trim().toLowerCase();
+	const createTable = !(createTableValue === "0" || createTableValue === "false");
+	// The CLI claims every session it writes, so a second live process moves off it.
+	const options = { client, claims: true, createTable };
+	// The client stays open: the next use tries the database again.
+	if (openOnFirstUse) return SqlSessionStorage.createOnFirstUse(options, err => openFailure(source, dsnFile, err));
 	try {
-		return await SqlSessionStorage.create({ client });
+		return await SqlSessionStorage.create(options);
 	} catch (err) {
 		void client.end().catch(() => undefined);
-		const error = toError(err);
-		const code = "code" in error ? error.code : undefined;
-		const detail = typeof code === "string" && code.length > 0 ? `${error.message} (${code})` : error.message;
-		throw new SessionStorageConfigError(
-			`${source} names ${dsnFile}, but the session database could not be opened: ${detail}`,
-			{ cause: error },
-		);
+		throw openFailure(source, dsnFile, err);
 	}
+}
+
+/**
+ * The refusal for a database that could not be opened: the variable or
+ * setting and the path it named, the driver's code and, when a server
+ * answered, its SQLSTATE; never the connection string.
+ */
+function openFailure(source: string, dsnFile: string, err: unknown): SessionStorageConfigError {
+	const error = toError(err);
+	const code = "code" in error ? error.code : undefined;
+	const labels = [code, serverSqlState(error)].filter(
+		(label): label is string => typeof label === "string" && label.length > 0,
+	);
+	const detail = labels.length > 0 ? `${error.message} (${labels.join(" ")})` : error.message;
+	return new SessionStorageConfigError(
+		`${source} names ${dsnFile}, but the session database could not be opened: ${detail}`,
+		{ cause: error },
+	);
+}
+
+/** Five digits or upper-case letters: the SQL standard's SQLSTATE, which PostgreSQL and MySQL both send. */
+const SQLSTATE = /^[0-9A-Z]{5}$/;
+
+/**
+ * The SQLSTATE a database server refused with, when the driver read one: Bun
+ * keeps PostgreSQL's as `errno` and MySQL's as `sqlState`. Each driver gives
+ * every server refusal one `code` (`ERR_POSTGRES_SERVER_ERROR`,
+ * `ERR_MYSQL_SERVER_ERROR`), so the SQLSTATE is what tells a server that
+ * refuses for now (PostgreSQL 57P03, starting up; 53300, no connection slot
+ * left) from one that will keep refusing (28P01, a password it rejects).
+ */
+function serverSqlState(error: Error): string | undefined {
+	const state =
+		error instanceof SQL.PostgresError ? error.errno : error instanceof SQL.MySQLError ? error.sqlState : undefined;
+	return state !== undefined && SQLSTATE.test(state) ? state : undefined;
 }
 
 /**
@@ -147,7 +213,8 @@ export function assertSessionsOnDisk(storage: SessionStorage, feature: string, r
 
 /** Why lease probes (`omp session lease`, RPC `get_session_lease`) refuse under `session.storage: sql`. */
 export const NO_SESSION_LEASE_REASON =
-	"SQL-stored sessions take no ownership lease, so every session would read as free";
+	"SQL-stored sessions are claimed in their database (a lease row, or for a SQLite file a lock keyed by that database), " +
+	"not by the session-file ownership lease this probe reads, so every session would read as free";
 
 /** Why `/join` refuses under `session.storage: sql`: guest replicas are local transcript files. */
 export const COLLAB_REPLICA_DISK_ONLY_REASON =

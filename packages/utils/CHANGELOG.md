@@ -6,6 +6,8 @@
 
 - Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 - Added `isStringList()`, a type guard for an array whose every item is a string
+- `postmortem.register()` takes `afterOthers: true`: the callback starts only once every other callback of the same cleanup pass has settled, resolved or rejected, late registrations included, under the pass's one deadline, so it can release what the others would have released and find only what they left. A pass that ends at its deadline first does not start it. One without a `deadlineMs` of its own gets no time past the 10 s deadline: when another callback's `deadlineMs` held the pass open that long, it starts once that callback settles and the pass ends at once. With a `deadlineMs` of its own, the pass waits for it that long once it starts, also past the 10 s deadline. A `deadlineMs` callback's `waitMessage` does not wait for `afterOthers` callbacks.
+- `postmortem.exitAfterCleanup(code, { exit, emitExitEvent })`: runs every cleanup callback, then exits, and does not return, for a caller that must not go on; unlike `process.exit`, it waits for asynchronous cleanup callbacks first, and unlike `exitProcess`, it runs them at all. `exit: "native"` ends through `exitProcess`, past the extension-load guard, for a host-owned exit that can come while extensions load. With `exit: "native", emitExitEvent: true`, synchronous exit hooks run too, including terminal restoration; the startup composer and TUI debug socket use this option.
 
 ### Fixed
 

@@ -195,7 +195,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 		// as a row is removed from the storage.
 		if (!(storage instanceof FileSessionStorage)) {
 			try {
-				await storage.deleteSessionWithArtifacts(workingCopy);
+				await storage.unlink(workingCopy);
 			} catch (err) {
 				logger.debug("omp render working copy cleanup failed", { error: String(err) });
 			}

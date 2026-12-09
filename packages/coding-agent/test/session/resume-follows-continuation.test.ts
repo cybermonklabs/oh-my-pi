@@ -171,7 +171,8 @@ interface Files {
 /**
  * The scenario resume must recover from: a holder owns `original` (created unless given), this process resumes it
  * and continues in a sibling with one `write`, `afterMove` runs, then the holder exits last (so the old file's last
- * write is its exit marker).
+ * write is its exit marker). The sibling must be a fork; then seed the `continuationOf` an older build wrote,
+ * which the picker, `--continue` and `--resume` prefixes still follow.
  */
 async function moveOff({
 	original,
@@ -188,6 +189,20 @@ async function moveOff({
 		await holder.send("append holder turn");
 		const files = { original: file, continuation: await writeOnce(file, write) };
 		expect(files.continuation).not.toBe(file);
+		const continuedFrom = await readSessionHeaderId(file);
+		const lines = (await Bun.file(files.continuation).text()).split("\n");
+		const index = lines.findIndex(line => line.includes('"type":"session"'));
+		const header = JSON.parse(lines[index] ?? "{}");
+		expect({ parentSession: header.parentSession, continuationOf: header.continuationOf }).toEqual({
+			parentSession: continuedFrom,
+			continuationOf: undefined,
+		});
+		// Put the legacy marker inside the 4 KB the listing reads, before the carried-over fields.
+		const { type, id, timestamp, parentSession, ...carried } = header;
+		lines[index] = JSON.stringify({ type, id, timestamp, parentSession, continuationOf: continuedFrom, ...carried });
+		await Bun.write(files.continuation, lines.join("\n"));
+		// The holder's next write must land after this rewrite, as the canonical test's sleep keeps it.
+		await tick();
 		await afterMove?.(holder, files);
 		return files;
 	} finally {
@@ -220,7 +235,7 @@ async function argsFor(by: By, original: string): Promise<Partial<Args>> {
 	if (by === "path") return { resume: original };
 	const sessionId = await readSessionHeaderId(original);
 	if (!sessionId) throw new Error("Expected a session id");
-	return { resume: sessionId, sessionDir: tempDir.path() };
+	return { resume: sessionId.slice(0, 13), sessionDir: tempDir.path() };
 }
 
 /** Start up as the CLI would with `args`; `inspect` sees the live session before it closes. */
@@ -432,7 +447,11 @@ describe("--resume of a session that continued in a sibling file", () => {
 				await manager.flush();
 				savedTo = manager.getSessionFile() ?? "";
 				expect(notices).toEqual([{ reason: "open-elsewhere", from: continuation, to: savedTo }]);
-				expect(manager.getHeader()?.continuationOf).toBe(continuationId);
+				// The second move is a fork too; it must not inherit the legacy continuation marker.
+				expect([manager.getHeader()?.parentSession, manager.getHeader()?.continuationOf]).toEqual([
+					continuationId,
+					undefined,
+				]);
 			});
 			expect(await userTurnsIn(savedTo)).toEqual([
 				"before",
@@ -493,12 +512,13 @@ describe("--resume of a session that continued in a sibling file", () => {
 
 	it("follows the continuation of the id a replaced file is named for, and resumes that file by path as what it holds", async () => {
 		const { original, continuation } = await moveOff();
+		const originalId = await readSessionHeaderId(original);
 		const byId = await argsFor("id", original);
 		// Another session's journal now sits at the original's path.
 		using otherDir = TempDir.createSync("@omp-resume-continuation-other-");
 		await Bun.write(original, await Bun.file(await createSession(otherDir)).text());
 		const otherId = await readSessionHeaderId(original);
-		expect(otherId).not.toBe(byId.resume);
+		expect(otherId).not.toBe(originalId);
 
 		expect((await startup(byId)).file).toBe(continuation);
 		const byPath = await startup({ resume: original });

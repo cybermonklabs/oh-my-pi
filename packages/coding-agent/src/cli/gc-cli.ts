@@ -29,7 +29,7 @@ import {
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
+import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import {
@@ -144,6 +144,8 @@ export interface BlobGcResult {
 	deleted: number;
 	bytes: number;
 	errors: string[];
+	/** Under SQL session storage: the blob table's rows no session names (see `SessionBlobTier.sweep`). */
+	table?: SessionBlobSweep;
 }
 
 export interface ArchiveGcResult {
@@ -225,7 +227,7 @@ export interface CompressGcResult {
 
 /** A phase this run did not perform because it works only on session files on disk. */
 export interface GcRefusal {
-	phase: "archive" | "compress";
+	phase: "strip" | "archive" | "compress";
 	/** The phase was named on the command line, so its refusal fails the run. */
 	requested: boolean;
 	reason: string;
@@ -749,6 +751,14 @@ async function runBlobGc(
 		result.wouldDelete += 1;
 		result.bytes += file.bytes;
 		if (options.apply) await unlinkBlobFile(file.path, result);
+	}
+	// Under SQL session storage, the blob table's rows no session names go as well.
+	if (storage.blobTier) {
+		try {
+			result.table = await storage.blobTier.sweep(referenced, deleteBeforeMs, options.apply);
+		} catch (error) {
+			result.errors.push(`blob table: ${errorMessage(error)}`);
+		}
 	}
 	return result;
 }
@@ -2528,6 +2538,10 @@ function renderText(result: GcResult): string {
 		lines.push(
 			`blobs: ${result.blobs.deleted}/${result.blobs.wouldDelete} files, ${formatBytes(result.blobs.bytes)}, ${result.blobs.referenced} refs`,
 		);
+		if (result.blobs.table) {
+			const table = result.blobs.table;
+			lines.push(`blob table: ${table.deleted}/${table.candidates} rows, ${formatBytes(table.bytes)}`);
+		}
 		if (result.blobs.errors.length > 0) lines.push(`blob errors: ${result.blobs.errors.length}`);
 	}
 	if (result.archive) {
@@ -2582,6 +2596,7 @@ const DISK_ONLY_PHASE_REASONS = {
 		"archiving gzips session files on disk and judges which sessions are cold from those files, but this store keeps sessions as database rows that phase cannot see",
 	compress:
 		"compression rewrites session files on disk in place, but this store keeps sessions as database rows that phase cannot see",
+	strip: "stripping rewrites session files on disk, but this store keeps sessions as database rows that phase cannot see",
 } as const;
 
 export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
@@ -2593,7 +2608,7 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 		// storage, never only the filesystem: under `session.storage: sql` a
 		// session the files never show is still live.
 		const storage =
-			options.runStale || options.runBlobs || options.runArchive || options.runCompress
+			options.runStale || options.runStrip || options.runBlobs || options.runArchive || options.runCompress
 				? await resolveSessionStorage({
 						settings: await Settings.loadReadOnly({ agentDir: options.agentDir }),
 						env: process.env,
@@ -2616,7 +2631,10 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 		// Pruned collab replicas release their blobs to this run's sweep.
 		if (options.runStale && storage) next.stale = await runStaleGc(options, storage);
 		// Before archiving and compressing, which then store the stripped transcripts.
-		if (options.runStrip) next.strip = await runStripGc(options, archiveRoot);
+		if (options.runStrip) {
+			if (sessionsOnDisk) next.strip = await runStripGc(options, archiveRoot);
+			else refuse("strip", args.flags.strip);
+		}
 		if (options.runBlobs && storage) next.blobs = await runBlobGc(options, archiveRoot, storage);
 		if (options.runArchive) {
 			if (sessionsOnDisk) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);

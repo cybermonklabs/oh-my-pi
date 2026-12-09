@@ -619,6 +619,7 @@ import {
 	extractSessionInit,
 	newestCopiedEntryId,
 	type SessionClaimHandle,
+	SessionExclusiveStopError,
 	SessionManager,
 } from "./session-manager";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
@@ -646,6 +647,7 @@ import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference }
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
+import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
@@ -5109,10 +5111,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		// Another live process owns the session, so this process wrote nothing to
-		// it (its first write would have moved it to a sibling it owns). Writing
-		// the marker would fork the conversation into an "open-elsewhere" copy
-		// just to say a reader exited, and any pending tool calls are the owner's.
+		// A stopped session writes no exit marker: its seal would drop it and report that marker unsaved.
+		if (this.sessionManager.isExclusiveStopped()) return;
+		// A reader of another live owner's session must not fork just to record its exit.
 		if (this.sessionManager.isOwnedElsewhere()) return;
 		const kind: SessionExitData["kind"] =
 			reason === "dispose" || reason === postmortem.Reason.MANUAL
@@ -11971,8 +11972,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Await the idempotent dispose() before exiting so the browser
 				// reaper and other bounded teardown complete — a fire-and-forget
 				// `void this.dispose()` raced process.exit() and could leave an
-				// OMP-owned Chromium alive (#5643).
-				void this.dispose().finally(() => process.exit(0));
+				// OMP-owned Chromium alive (#5643). The exit then runs postmortem's
+				// cleanup, which gives back any session lease the dispose left.
+				void this.dispose().finally(() => postmortem.exitAfterCleanup(0));
 			},
 			resolvePlanReview: () => false,
 			getPendingPlanReview: () => undefined,
@@ -16781,7 +16783,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// failure or refusal never leaves a window where another process can claim it.
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
-			await this.sessionManager.setSessionFile(sessionPath);
+			// Take its lease before the manager takes its id, waiting out another
+			// holder's (SQL storage only): while it waits, the manager still reports
+			// the session it had, and one another live omp process still holds
+			// moves to a minted id in the same step, before any hook hears of it.
+			await this.sessionManager.setSessionFile(sessionPath, {
+				claim: {
+					waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
+					onWait: holder =>
+						logger.warn("Session switch waits for another omp process's lease", {
+							sessionPath,
+							host: holder.host,
+							pid: holder.pid,
+						}),
+				},
+			});
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -17017,12 +17033,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			return true;
 		} catch (error) {
-			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
-			// only while the file the rollback returns to still holds the outgoing session.
-			if (claimTaken) {
-				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+			// The stop keeps the manager's entries, including turns appended during the switch.
+			// Its outgoing claim stays held until the stop releases the store's claims.
+			if (!(error instanceof SessionExclusiveStopError)) {
+				if (claimTaken) {
+					this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+				}
+				this.sessionManager.restoreState(previousSessionState);
 			}
-			this.sessionManager.restoreState(previousSessionState);
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;

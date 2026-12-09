@@ -6,7 +6,12 @@ import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
-import { defaultSessionStorage, type SessionStorage, type SessionStorageStat } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "../session/session-storage";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
@@ -23,9 +28,16 @@ import {
 } from "./agent-registry";
 import { type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
+import { MetadataWindowConflictError, metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
+/** Bytes of a transcript a key-indexed store reads first for a roster row. */
+const METADATA_FIRST_READ_BYTES = 64 * 1024;
+/** Bytes of the bounded prefix read after it, and of each window read past it. */
+const MAX_METADATA_PREFIX_BYTES = 1024 * 1024;
+/** Retries after a rewrite. Exhaustion throws so the roster latch permits a later scan. */
+const METADATA_WINDOW_RETRIES = 3;
 /**
  * Upper bound on records scanned to compute an advisor transcript's Hub metrics.
  * Well above any healthy advisor file (post issue #9553 the file grows O(new
@@ -349,9 +361,8 @@ async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
 }
 
 /**
- * Read only the small session prefix needed by the Hub. A subagent's first
- * `session_init` is written before its conversation, so this never walks a
- * multi-megabyte historical transcript just to populate one roster row.
+ * The few records a roster row needs: a subagent's first `session_init`, or an advisor's header.
+ * A key-indexed store supplies a bounded prefix, then windows when the init lies past that prefix.
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
@@ -368,14 +379,25 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
-	try {
-		await visitEntriesFromFileStream(
+	let records = 0;
+	const advisor = isAdvisorTranscriptName(path.basename(sessionFile));
+	const scan = (chunks?: () => AsyncIterable<Uint8Array>) => {
+		createdAt = undefined;
+		activity = undefined;
+		history = {};
+		hasSessionInit = false;
+		hasConversation = false;
+		records = 0;
+		return visitEntriesFromFileStream(
 			sessionFile,
 			entry => {
+				records++;
 				const record = recordOf(entry);
 				if (!record) return;
 				if (record.type === "session") {
 					createdAt ??= timestampOf(record.timestamp);
+					// Advisor discovery needs only the header, not the growing conversation.
+					if (advisor) return false;
 					return;
 				}
 				if (record.type === "model_change") {
@@ -410,16 +432,38 @@ async function readPersistedAgentMetadata(
 				};
 				return false;
 			},
-			{ maxRecords: MAX_METADATA_LINES, storage },
+			{ maxRecords: MAX_METADATA_LINES, storage, chunks: chunks?.() },
 		);
+	};
+	try {
+		if (storage instanceof FileSessionStorage) {
+			await scan();
+		} else {
+			await scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES));
+			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
+				await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
+			}
+			// A record longer than a MiB can precede the init, such as a large tool output.
+			// With ranged reads, fetch one window at a time until the init or record bound is reached.
+			if (!advisor && !hasSessionInit && records < MAX_METADATA_LINES) {
+				const windows = storage.readTextFrom
+					? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)
+					: undefined;
+				for (let retries = 0; ; retries++) {
+					try {
+						await scan(windows);
+						break;
+					} catch (error) {
+						if (!(error instanceof MetadataWindowConflictError) || retries >= METADATA_WINDOW_RETRIES)
+							throw error;
+					}
+				}
+			}
+		}
 	} catch (error) {
-		// Malformed and truncated records are skipped in-band by the stream
-		// visitor, so the only errors reaching this catch are filesystem
-		// faults. ENOENT races degrade to an incomplete record; transient
-		// faults (EACCES/EMFILE/EIO) surface so the roster latch drops and the
-		// next call retries. A readable transcript with a malformed metadata
-		// prefix still yields what it can.
-		if (isFilesystemError(error)) throw error;
+		// Malformed records are skipped in-band. Storage faults and rewrites through every retry
+		// surface so the roster latch drops and the next call retries.
+		if (error instanceof MetadataWindowConflictError || isFilesystemError(error)) throw error;
 	}
 	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
@@ -605,6 +649,7 @@ async function registerPersistedSubagentsFromDir(
 					lastActivity: metadata.lastActivity,
 					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
 					status: "parked",
+					storage,
 				});
 				owned?.set(advisorId, sessionFile);
 				transcripts.push({
@@ -720,6 +765,8 @@ async function registerPersistedSubagentsFromDir(
 					lastActivity: metadata.lastActivity,
 					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
+					// Record before the registered event so a listener's kill finds the transcript's storage.
+					storage,
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
 				if (vacated && registry.registerIfAvailable(input, null)) {

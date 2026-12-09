@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as blobStore from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getAgentDir, getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getBlobsDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 
 import { makeAssistantMessage } from "./helpers";
@@ -28,6 +28,36 @@ function makeArchive(legacy: boolean, count: number): snapcompact.Archive {
 	};
 }
 
+/** A real foveated archive: high-quality edge frames around a denser middle, with dimmed tool output. */
+async function compactedArchive(): Promise<snapcompact.Archive> {
+	const result = await snapcompact.compact(
+		{
+			firstKeptEntryId: "kept",
+			messagesToSummarize: [
+				{ role: "user", content: `Head. ${"Important fact number one. ".repeat(400)}`, timestamp: 0 },
+				{
+					role: "toolResult",
+					toolCallId: "call-1",
+					toolName: "bash",
+					content: [{ type: "text", text: "FAIL the suite. ".repeat(600) }],
+					isError: false,
+					timestamp: 0,
+				},
+				{ role: "user", content: `${"Later fact number two. ".repeat(110)}Tail.`, timestamp: 0 },
+			],
+			turnPrefixMessages: [],
+			tokensBefore: 1000,
+			previousSummary: undefined,
+			previousPreserveData: undefined,
+			fileOps: snapcompact.createFileOps(),
+		},
+		{ model: { api: "anthropic-messages" }, frameSize: 320, maxFrames: 9 },
+	);
+	const archive = snapcompact.getPreservedArchive(result.preserveData);
+	if (!archive) throw new Error("Expected a snapcompact archive");
+	return archive;
+}
+
 function imageDataIn(value: unknown, found: string[] = []): string[] {
 	if (Array.isArray(value)) for (const item of value) imageDataIn(item, found);
 	else if (value && typeof value === "object") {
@@ -40,19 +70,17 @@ function imageDataIn(value: unknown, found: string[] = []): string[] {
 
 describe("lazy snapcompact frame resolution", () => {
 	let tempDir: string;
-	const originalAgentDir = getAgentDir();
-	const originalAgentEnv = process.env.PI_CODING_AGENT_DIR;
+	let restoreDirs: (() => void) | undefined;
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-lazy-frames-"));
 		setAgentDir(path.join(tempDir, "agent"));
 	});
 
 	afterEach(() => {
 		vi.restoreAllMocks();
-		setAgentDir(originalAgentDir);
-		if (originalAgentEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = originalAgentEnv;
+		restoreDirs?.();
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
@@ -75,9 +103,10 @@ describe("lazy snapcompact frame resolution", () => {
 		const entry = resumed.getEntry(compactionId);
 		const frames =
 			entry?.type === "compaction" ? snapcompact.getPreservedArchive(entry.preserveData)?.frames : undefined;
-		const images = imageDataIn(resumed.buildSessionContext().messages);
+		const messages = resumed.buildSessionContext().messages;
+		const images = imageDataIn(messages);
 		await resumed.close();
-		return { frames: frames ?? [], images, asyncRead, syncRead };
+		return { frames: frames ?? [], messages, images, asyncRead, syncRead };
 	}
 
 	it("leaves frame blobs unread on resume and reads only the newest frames within budget", async () => {
@@ -102,5 +131,22 @@ describe("lazy snapcompact frame resolution", () => {
 		});
 		expect(frames[0]?.data).toStartWith("blob:sha256:");
 		expect(images).toEqual([]);
+	});
+
+	it("draws missing frame blobs again from the archive text under the same references", async () => {
+		const archive = await compactedArchive();
+		expect(new Set(archive.frames.map(frame => frame.cols)).size).toBe(2);
+		const frames = archive.frames.map(frame => frame.data);
+		let refs: string[] = [];
+		const restored = await resume(structuredClone(archive), sessionFile => {
+			// Persistence externalizes the larger frames; keep the exact refs the session wrote.
+			refs = [...fs.readFileSync(sessionFile, "utf8").matchAll(/blob:sha256:[0-9a-f]{64}/g)].map(match => match[0]);
+			expect(refs.length).toBeGreaterThan(1);
+			fs.rmSync(getBlobsDir(), { recursive: true, force: true });
+		});
+		const resumedRefs = restored.frames.map(frame => frame.data).filter(data => data.startsWith("blob:sha256:"));
+		expect(resumedRefs).toEqual(refs);
+		expect(new Set(restored.images)).toEqual(new Set(frames));
+		expect(JSON.stringify(restored.messages)).not.toContain("unavailable here");
 	});
 });

@@ -19,6 +19,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { readStoredParts, readStoredSession } from "../helpers/sql-session-storage";
+import { POSTGRES_TRANSACTION_POOLER, reserveWrapped } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -62,6 +63,37 @@ function partsSchema(adapter: SqlSessionStorageAdapter, table: string): string {
 	);
 }
 
+/** The blob table DDL that docs/session.md gives `createTable: false` consumers. */
+function blobsSchema(adapter: SqlSessionStorageAdapter, table: string): string {
+	if (adapter === "mysql") {
+		return (
+			`CREATE TABLE ${table}_blobs (sha256 CHAR(64) NOT NULL PRIMARY KEY, content LONGBLOB NOT NULL, ` +
+			`byte_len BIGINT NOT NULL, mime_type VARCHAR(127) NULL, created_ms BIGINT NOT NULL` +
+			`) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
+		);
+	}
+	const integer = adapter === "postgres" ? "BIGINT" : "INTEGER";
+	return (
+		`CREATE TABLE ${table}_blobs (sha256 TEXT PRIMARY KEY, content ${adapter === "postgres" ? "BYTEA" : "BLOB"} NOT NULL, ` +
+		`byte_len ${integer} NOT NULL, mime_type TEXT, created_ms ${integer} NOT NULL)`
+	);
+}
+
+/** The reference table DDL that docs/session.md gives `createTable: false` consumers: the table, then its index. */
+function refsSchema(adapter: SqlSessionStorageAdapter, table: string): string[] {
+	if (adapter === "mysql") {
+		return [
+			`CREATE TABLE ${table}_refs (path VARCHAR(512) NOT NULL, sha256 CHAR(64) NOT NULL, ` +
+				`PRIMARY KEY (path, sha256), INDEX ${table}_rhash (sha256)` +
+				`) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
+		];
+	}
+	return [
+		`CREATE TABLE ${table}_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))`,
+		`CREATE INDEX ${table}_rhash ON ${table}_refs (sha256)`,
+	];
+}
+
 let tableSeq = 0;
 
 /** One test's database: a fresh table name, its clients, and the cleanup that drops both tables. */
@@ -79,10 +111,22 @@ class Db implements AsyncDisposable {
 	}
 
 	/** A second client of the same database; SQLite's in-memory database lives only on the first. */
-	connect(options: { max?: number } = {}): SqlClient {
+	connect(options: { max?: number; connection?: Record<string, string> } = {}): SqlClient {
 		if (this.adapter === "sqlite") return this.client;
 		const client = new SQL(this.url, options);
 		this.#clients.push(client);
+		return client;
+	}
+
+	/**
+	 * A second client of one connection whose lock waits end after 1 s. On PostgreSQL that is the connection's own
+	 * `lock_timeout`, a start parameter, which the opening of every store transaction keeps (`SET LOCAL lock_timeout
+	 * TO DEFAULT`) where it sets a session-level `SET` back; on MySQL a session-level `innodb_lock_wait_timeout`.
+	 */
+	async lockBoundClient(): Promise<SqlClient> {
+		if (this.adapter === "postgres") return this.connect({ max: 1, connection: { lock_timeout: "1s" } });
+		const client = this.connect({ max: 1 });
+		await client.unsafe("SET SESSION innodb_lock_wait_timeout = 1");
 		return client;
 	}
 
@@ -110,6 +154,8 @@ class Db implements AsyncDisposable {
 	}
 
 	async [Symbol.asyncDispose](): Promise<void> {
+		await this.client.unsafe(`DROP TABLE IF EXISTS ${this.table}_refs`);
+		await this.client.unsafe(`DROP TABLE IF EXISTS ${this.table}_blobs`);
 		await this.client.unsafe(`DROP TABLE IF EXISTS ${this.table}_parts`);
 		await this.client.unsafe(`DROP TABLE IF EXISTS ${this.table}`);
 		for (const client of this.#clients) await client.end();
@@ -326,6 +372,22 @@ for (const { adapter, url } of BACKENDS) {
 			}
 		});
 
+		it("rejects a title update with ENOENT when another process deleted the session's row, and leaves the session deleted", async () => {
+			await using db = connect();
+			const storage = await db.open();
+			const path = "/sessions/p/deleted.jsonl";
+			await storage.writeText(path, "session\n");
+			// Another process deletes the row; this store's index still lists the session.
+			await db
+				.connect()
+				.unsafe(`DELETE FROM ${db.table} WHERE path = ${adapter === "postgres" ? "$1" : "?"}`, [path]);
+
+			await expect(
+				storage.updateSessionTitle(path, { title: "New", source: "user", updatedAt: "t2" }),
+			).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await db.stored(path)).toBeNull();
+		}, 60_000);
+
 		it("serves head and tail slices byte-identical to a file across part edges", async () => {
 			await using db = connect();
 			const storage = await db.open();
@@ -441,6 +503,16 @@ for (const { adapter, url } of BACKENDS) {
 			expect((partsMissing as Error).message).not.toContain("byte_len");
 
 			await db.sql(partsSchema(adapter, db.table));
+			const blobsMissing: unknown = await db.open({ createTable: false }).catch((error: unknown) => error);
+			expect((blobsMissing as Error).message).toContain(`table ${db.table}_blobs`);
+			expect((blobsMissing as Error).message).not.toContain(`table ${db.table}_parts`);
+
+			await db.sql(blobsSchema(adapter, db.table));
+			const refsMissing: unknown = await db.open({ createTable: false }).catch((error: unknown) => error);
+			expect((refsMissing as Error).message).toContain(`table ${db.table}_refs`);
+			expect((refsMissing as Error).message).not.toContain(`table ${db.table}_blobs`);
+
+			for (const statement of refsSchema(adapter, db.table)) await db.sql(statement);
 			await expect(db.open({ createTable: false })).rejects.toThrow(legacy);
 
 			const backfill = {
@@ -509,91 +581,97 @@ for (const { adapter, url } of BACKENDS) {
 			}
 		}, 60_000);
 
-		it("starts while another client holds a session row lock", async () => {
-			await using db = new Db(adapter, url ?? "");
-			const storage = await db.open();
-			await storage.writeText("/locked.jsonl", "locked\n");
-			const starter = db.connect({ max: 1 });
-			await starter.unsafe(
-				adapter === "postgres" ? "SET lock_timeout = '1s'" : "SET SESSION innodb_lock_wait_timeout = 1",
-			);
+		// On PostgreSQL, direct connection only: the starter's 1 s lock bound is its connection's start parameter
+		// (`lockBoundClient`), which a transaction pooler does not pass on.
+		it.skipIf(adapter === "postgres" && POSTGRES_TRANSACTION_POOLER)(
+			"starts while another client holds a session row lock",
+			async () => {
+				await using db = new Db(adapter, url ?? "");
+				const storage = await db.open();
+				await storage.writeText("/locked.jsonl", "locked\n");
+				const starter = await db.lockBoundClient();
 
-			const release = Promise.withResolvers<void>();
-			const locked = Promise.withResolvers<void>();
-			const holder = db.client.transaction(async transaction => {
-				await transaction.unsafe(
-					`SELECT byte_len FROM ${db.table} WHERE path = ${adapter === "postgres" ? "$1" : "?"} FOR UPDATE`,
-					["/locked.jsonl"],
-				);
-				locked.resolve();
-				await release.promise;
-			});
-			await locked.promise;
-			try {
-				const started = await db.open({ client: starter });
-				expect(started.statSync("/locked.jsonl").size).toBe(7);
-			} finally {
-				release.resolve();
-				await holder;
-			}
-		});
-
-		it("leaves no orphan part when a peer appends to an artifact while its session is deleted", async () => {
-			await using db = new Db(adapter, url ?? "");
-			const session = "/race/s1.jsonl";
-			const artifact = "/race/s1/sub.jsonl";
-			const seed = await db.open();
-			await seed.writeText(session, "session head\n");
-			await seed.writeText(artifact, "");
-			// The peer gives up on a lock after 1 s, so a peer the delete blocks
-			// fails on its own instead of waiting for a commit that waits on it.
-			const peerClient = db.connect({ max: 1 });
-			await peerClient.unsafe(
-				adapter === "postgres" ? "SET lock_timeout = '1s'" : "SET SESSION innodb_lock_wait_timeout = 1",
-			);
-			const peer = await db.open({ client: peerClient });
-
-			// Pause the delete right after its first statement on the session's
-			// parts, and let the peer append to the artifact meanwhile: the peer
-			// either commits or times out on a lock the delete holds.
-			let peerOutcome: unknown;
-			const run = async (sql: string, values: unknown[] | undefined, executor: SqlSessionStorageTransaction) => {
-				const result = await executor.unsafe(sql, values);
-				if (peerOutcome === undefined && sql.includes(`${db.table}_parts`) && values?.includes(session)) {
-					const writer = peer.openWriter(artifact);
-					peerOutcome = await writer.append("peer line\n").then(
-						() => writer.close().then(() => "appended"),
-						(error: unknown) => error,
+				const release = Promise.withResolvers<void>();
+				const locked = Promise.withResolvers<void>();
+				const holder = db.client.transaction(async transaction => {
+					await transaction.unsafe(
+						`SELECT byte_len FROM ${db.table} WHERE path = ${adapter === "postgres" ? "$1" : "?"} FOR UPDATE`,
+						["/locked.jsonl"],
 					);
+					locked.resolve();
+					await release.promise;
+				});
+				await locked.promise;
+				try {
+					const started = await db.open({ client: starter });
+					expect(started.statSync("/locked.jsonl").size).toBe(7);
+				} finally {
+					release.resolve();
+					await holder;
 				}
-				return result;
-			};
-			const pausing: SqlSessionStorageClient = {
-				options: db.client.options,
-				unsafe: (sql, values) => run(sql, values, db.client),
-				transaction: work =>
-					db.client.transaction(async transaction =>
-						work({ unsafe: (sql, values) => run(sql, values, transaction) }),
-					),
-			};
-			const deleter = await SqlSessionStorage.create({ client: pausing, table: db.table });
-			await deleter.deleteSessionWithArtifacts(session);
-			if (peerOutcome !== "appended") {
-				expect(peerOutcome).toMatchObject({ errno: adapter === "postgres" ? "55P03" : 1205 });
-			}
+			},
+		);
 
-			const orphans = (await db.client.unsafe(
-				`SELECT path, start_offset FROM ${db.table}_parts WHERE path NOT IN (SELECT path FROM ${db.table})`,
-			)) as unknown[];
-			expect([...orphans]).toEqual([]);
-			const later = await db.open();
-			const writer = later.openWriter(artifact);
-			await writer.append("later line\n");
-			await writer.close();
-			const stored = await db.stored(artifact);
-			expect(stored?.endsWith("later line\n")).toBe(true);
-			expect((await db.open()).statSync(artifact).size).toBe(Buffer.byteLength(stored ?? ""));
-			expect(await db.stored(session)).toBeNull();
-		});
+		// On PostgreSQL, direct connection only: the peer's 1 s lock bound is its connection's start parameter
+		// (`lockBoundClient`), which a transaction pooler does not pass on; without it the peer waits on the delete,
+		// which waits on the peer.
+		it.skipIf(adapter === "postgres" && POSTGRES_TRANSACTION_POOLER)(
+			"leaves no orphan part when a peer appends to an artifact while its session is deleted",
+			async () => {
+				await using db = new Db(adapter, url ?? "");
+				const session = "/race/s1.jsonl";
+				const artifact = "/race/s1/sub.jsonl";
+				const seed = await db.open();
+				await seed.writeText(session, "session head\n");
+				await seed.writeText(artifact, "");
+				// The peer gives up on a lock after 1 s, so a peer the delete blocks
+				// fails on its own instead of waiting for a commit that waits on it.
+				const peerClient = await db.lockBoundClient();
+				const peer = await db.open({ client: peerClient });
+
+				// Pause the delete right after its first statement on the session's
+				// parts, and let the peer append to the artifact meanwhile: the peer
+				// either commits or times out on a lock the delete holds.
+				let peerOutcome: unknown;
+				const run = async (sql: string, values: unknown[] | undefined, executor: SqlSessionStorageTransaction) => {
+					const result = await executor.unsafe(sql, values);
+					if (peerOutcome === undefined && sql.includes(`${db.table}_parts`) && values?.includes(session)) {
+						const writer = peer.openWriter(artifact);
+						peerOutcome = await writer.append("peer line\n").then(
+							() => writer.close().then(() => "appended"),
+							(error: unknown) => error,
+						);
+					}
+					return result;
+				};
+				const pausing: SqlSessionStorageClient = {
+					options: db.client.options,
+					unsafe: (sql, values) => run(sql, values, db.client),
+					transaction: work =>
+						db.client.transaction(async transaction =>
+							work({ unsafe: (sql, values) => run(sql, values, transaction) }),
+						),
+					...reserveWrapped(db.client, connection => ({ unsafe: (sql, values) => run(sql, values, connection) })),
+				};
+				const deleter = await SqlSessionStorage.create({ client: pausing, table: db.table });
+				await deleter.deleteSessionWithArtifacts(session);
+				if (peerOutcome !== "appended") {
+					expect(peerOutcome).toMatchObject({ errno: adapter === "postgres" ? "55P03" : 1205 });
+				}
+
+				const orphans = (await db.client.unsafe(
+					`SELECT path, start_offset FROM ${db.table}_parts WHERE path NOT IN (SELECT path FROM ${db.table})`,
+				)) as unknown[];
+				expect([...orphans]).toEqual([]);
+				const later = await db.open();
+				const writer = later.openWriter(artifact);
+				await writer.append("later line\n");
+				await writer.close();
+				const stored = await db.stored(artifact);
+				expect(stored?.endsWith("later line\n")).toBe(true);
+				expect((await db.open()).statSync(artifact).size).toBe(Buffer.byteLength(stored ?? ""));
+				expect(await db.stored(session)).toBeNull();
+			},
+		);
 	});
 }

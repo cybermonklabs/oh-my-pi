@@ -18,6 +18,7 @@ import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
+import type { SessionBlobTier } from "./blob-store";
 import { readSessionHeaderIdSync } from "./session-header-id";
 import { overlayTitleSlotContent, type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import { purgeDeletedSessionRows } from "./session-db-purge";
@@ -25,6 +26,8 @@ import { purgeDeletedSessionRows } from "./session-db-purge";
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A listing of a directory that does not exist (or is a file): empty, not a fault. */
 function isMissingDirectory(err: unknown): boolean {
@@ -151,6 +154,88 @@ export class SessionLockError extends Error {
 }
 
 /**
+ * A content write to `path` was refused because this process does not hold
+ * the lease on session `sessionId`: another process holds it, or took it
+ * over. The write changed nothing. `SessionManager` keeps the refused entries
+ * and moves the session to a sibling, as for a session another process owns
+ * (or, under `OMP_SESSION_EXCLUSIVE=1`, ends the process).
+ */
+export class SessionLeaseLostError extends Error {
+	readonly path: string;
+	readonly sessionId: string;
+
+	constructor(path: string, sessionId: string) {
+		super(
+			`Session ${sessionId} is held by another omp process now, so the write to ${path} was refused. Nothing was written.`,
+		);
+		this.name = "SessionLeaseLostError";
+		this.path = path;
+		this.sessionId = sessionId;
+	}
+}
+
+/** The process that holds a session's claim, as a waiting claimant is told. */
+export interface SessionClaimHolder {
+	host: string;
+	pid: number;
+}
+
+/** A session file's stem, `<time stamp>_<id>`, its stamp as `fileSafeTimestamp` writes it, with any extension. */
+const SESSION_STEM_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z_([^./\\]+)(\.[^/\\]*)?$/;
+
+/**
+ * The session whose lease `file` is written under: the outermost path part
+ * that is a session file's stem (`<time stamp>_<id>`, with or without an
+ * extension). So a session's own file, every file under its artifacts
+ * directory (its subagents' transcripts, its draft and its markers among
+ * them) and any `<stem>.<ext>` beside it belong to that session's lease, as
+ * PR 3's derived lease takes them. `undefined` for any other path. Session
+ * ids hold no dot, so the id ends at the first one.
+ */
+export function sessionLeaseId(file: string): string | undefined {
+	return sessionLeaseRoot(file)?.id;
+}
+
+/**
+ * {@link sessionLeaseId}'s session, with its stem: the path of its
+ * `<stem>.jsonl` less the extension. `file` is that session's own file, or
+ * lies under the session's artifacts directory `<stem>/`.
+ */
+export function sessionLeaseRoot(file: string): { id: string; stem: string } | undefined {
+	const parts = path.resolve(file).split(path.sep);
+	for (const [index, part] of parts.entries()) {
+		const match = SESSION_STEM_RE.exec(part);
+		if (!match?.[1]) continue;
+		const name = part.slice(0, part.length - (match[2]?.length ?? 0));
+		return { id: match[1], stem: [...parts.slice(0, index), name].join(path.sep) };
+	}
+	return undefined;
+}
+
+/** How a caller holds a session's ownership claim; see {@link SessionStorage.claimSession}. */
+export interface SessionClaimOptions {
+	/** Working directory of an unpublished file session, recorded for draft moves. */
+	draftCwd?: string;
+	/** Additional directories of that unpublished file session. */
+	draftDirectories?: readonly string[];
+	/** Called when the claim is found not held, or, once held, lost to another holder. */
+	onLost?: () => void;
+}
+
+/** Options of {@link SessionStorage.acquireSessionClaim}. */
+export interface SessionAcquireOptions {
+	/**
+	 * While another process holds the claim, wait up to this long for its
+	 * lease to go or expire, then claim. Without it a held claim refuses at once.
+	 */
+	waitMs?: number;
+	/** Called once, when the claim must wait, with the process that holds it. */
+	onWait?: (holder: SessionClaimHolder) => void;
+	/** Called when the claim, once held, is lost to another holder. */
+	onLost?: () => void;
+}
+
+/**
  * Optional guards applied by {@link SessionStorage.writeTextAtomic}. The
  * backend MUST check `expectedSize` and call `commitGuard()` synchronously
  * immediately before it makes the staged content visible at `path`. Failed
@@ -164,6 +249,12 @@ export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
+	/**
+	 * Where the blobs a session references and cannot draw again are kept
+	 * beside the local blob store, so a session resumed on another machine
+	 * gets them back; unset when the storage keeps none (file storage).
+	 */
+	readonly blobTier?: SessionBlobTier;
 	/**
 	 * `true` when synchronous writes ({@link writeTextSync} and a writer's
 	 * {@link SessionStorageWriter.appendSync}) have reached the backing store by
@@ -303,13 +394,41 @@ export interface SessionStorage {
 	 * caller's appends would land in that session's journal; `SessionManager`
 	 * then moves its session to a sibling instead of writing that file.
 	 * Optional because only backends with a process-owned lock can tell that
-	 * another process writes a session.
+	 * another process writes a session. A backend that can learn only later
+	 * that the claim is not held (SQL storage on PostgreSQL or MySQL, whose
+	 * claim statement runs in the background) returns the release at once and
+	 * calls `options.onLost` when it learns it, or when a held claim is lost.
 	 */
-	claimSession?(
+	claimSession?(sessionId: string, sessionPath: string, options?: SessionClaimOptions): (() => void) | null;
+	/**
+	 * {@link claimSession} for a session being opened, which answers only once
+	 * the claim is known held or refused: `null` when another process holds
+	 * it (after waiting up to `options.waitMs` for that holder's lease to go or
+	 * expire) or when `sessionPath` now holds a different session. Only SQL
+	 * storage implements it; `SessionManager` claims an opened session through
+	 * it before anything else runs, and through `claimSession` at the first
+	 * write on other backends (or at open, for a launcher-named session that
+	 * waits for its holder; see `SessionManager.claimOpenedSession`).
+	 */
+	acquireSessionClaim?(
 		sessionId: string,
 		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
-	): (() => void) | null;
+		options?: SessionAcquireOptions,
+	): Promise<(() => void) | null>;
+	/**
+	 * Whether this process's claim on `sessionId` is lost: another holder took
+	 * it over. A claim whose heartbeat cannot be confirmed for a while is not
+	 * lost; its writes wait until it is confirmed again. False for a session
+	 * this process does not claim. Only backends whose claims can be lost
+	 * while held implement it.
+	 */
+	sessionClaimLost?(sessionId: string): boolean;
+	/**
+	 * The process that holds `sessionId`'s claim now, as its lease row names
+	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
+	 * implements it: a launcher-named session that must stop says who holds it.
+	 */
+	sessionClaimHolder?(sessionId: string): Promise<SessionClaimHolder | undefined>;
 	/**
 	 * Whether another live process holds the claim (see `claimSession`) on the
 	 * session journaled at `sessionPath`, observed without taking it, so the
@@ -318,6 +437,12 @@ export interface SessionStorage {
 	 * Optional for the same reason as `claimSession`.
 	 */
 	isSessionOwnedElsewhere?(sessionPath: string): boolean;
+	/**
+	 * Give back every claim this process still holds through this storage, whoever took it, within the release's
+	 * bound: for a caller about to end the process by `process.exit`, which runs no asynchronous cleanup. A claim
+	 * found lost or never held deletes nothing. Only SQL storage implements it.
+	 */
+	releaseHeldClaims?(): Promise<void>;
 	/**
 	 * Atomically delete a session and its artifacts only when `shouldDelete`
 	 * accepts the current session content. Optional because backends without a
@@ -1281,17 +1406,18 @@ export class FileSessionStorage implements SessionStorage {
 		return fs.readFileSync(path, "utf8");
 	}
 
+	/** Cut by {@link byteWindow}; a negative offset reads nothing, as Bun's file slice from one always has here. */
 	async readTextFrom(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }> {
 		const { size } = await fsp.stat(path);
-		if (offset >= size) return { text: "", size };
-		const end = maxBytes === undefined ? undefined : offset + Math.max(0, maxBytes);
-		return { text: await Bun.file(path).slice(offset, end).text(), size };
+		const { start, end } = byteWindow(offset, maxBytes, size, "empty");
+		if (start >= end) return { text: "", size };
+		return { text: utf8DecoderKeepingBom.decode(await Bun.file(path).slice(start, end).bytes()), size };
 	}
 
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
 			utf8Decoder.decode(head),
-			utf8Decoder.decode(tail),
+			utf8DecoderKeepingBom.decode(tail),
 		]);
 	}
 
@@ -1522,11 +1648,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * Never throws: a lock that cannot be taken for another reason counts as
 	 * owned, so it never moves a session off its file.
 	 */
-	claimSession(
-		sessionId: string,
-		sessionPath: string,
-		options?: { draftCwd?: string; draftDirectories?: readonly string[] },
-	): (() => void) | null {
+	claimSession(sessionId: string, sessionPath: string, options?: SessionClaimOptions): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		let held = sessionLeases.get(sessionId);
@@ -1720,6 +1842,65 @@ export function sessionTreeStorage(session: {
 }
 
 /**
+ * The bytes a window from an offset of at most `maxBytes` covers, by one rule
+ * for every count, on every backend: a count that is NaN or not above 0
+ * covers none, and any other count covers its whole part (`Math.trunc`,
+ * toward zero), so `1.5` covers one byte. An offset follows the same rule
+ * through {@link byteOffset}. Every `readTextFrom` and `readSessionTextFrom`
+ * (through {@link byteWindow}, and the SQL backend's `readFrom`, which gets
+ * the whole numbers these give) cuts its window from these whole numbers,
+ * never from a count or an offset as given; a window holds at most the
+ * text's size besides. Every caller passes whole numbers, which these leave
+ * as they are.
+ */
+export function byteLimit(maxBytes: number): number {
+	return maxBytes > 0 ? Math.trunc(maxBytes) : 0;
+}
+
+/** The whole byte an offset names, by {@link byteLimit}'s rule: its whole part (`Math.trunc`, toward zero), 0 for NaN. */
+export function byteOffset(offset: number): number {
+	return Math.trunc(offset) || 0;
+}
+
+/** Where a {@link byteWindow} places a negative offset: each read keeps the rule its answers have always had. */
+export type NegativeByteOffset =
+	/** From the end of the text, as `Uint8Array.subarray` counts it: a read of the whole text (memory storage, a full read). */
+	| "from-end"
+	/** At byte 0, a window that ends at or before byte 0 holding nothing: a read of a titled session from a stored position (SQL storage). */
+	| "from-start"
+	/** As a window that holds nothing: file storage, whose file slice reads nothing from a negative start. */
+	| "empty";
+
+/**
+ * The bytes `[start, end)` of a `size`-byte text that a read from byte
+ * `offset` of at most `maxBytes` bytes (to the end without them) covers: the
+ * offset and the limit made whole by {@link byteLimit}'s rule first, then the
+ * window clamped to the text, and a negative offset placed by `negative`.
+ * With `"from-end"` and whole numbers it is the window
+ * `Uint8Array.subarray(offset, offset + maxBytes)` takes, whose end counts
+ * from the end too when negative. Every `readTextFrom` and
+ * `readSessionTextFrom` cuts its window here.
+ */
+export function byteWindow(
+	offset: number,
+	maxBytes: number | undefined,
+	size: number,
+	negative: NegativeByteOffset = "from-end",
+): { start: number; end: number } {
+	const from = byteOffset(offset);
+	const limit = maxBytes === undefined ? Number.POSITIVE_INFINITY : byteLimit(maxBytes);
+	if (from >= 0) return { start: Math.min(from, size), end: Math.min(from + limit, size) };
+	if (negative === "empty") return { start: 0, end: 0 };
+	if (negative === "from-start") {
+		return { start: 0, end: maxBytes === undefined || from + limit > 0 ? Math.min(limit, size) : 0 };
+	}
+	const start = Math.max(0, size + from);
+	if (maxBytes === undefined) return { start, end: size };
+	const end = from + limit;
+	return { start, end: Math.max(start, end < 0 ? size + end : Math.min(end, size)) };
+}
+
+/**
  * The UTF-8 text of `filePath` in `storage` from byte `offset` to the end, or
  * at most `maxBytes` of it, with the full size the read observed:
  * {@link SessionStorage.readTextFrom} where the backend has it, else a whole
@@ -1737,9 +1918,8 @@ export async function readSessionTextFrom(
 ): Promise<{ text: string; size: number }> {
 	if (storage.readTextFrom) return storage.readTextFrom(filePath, offset, maxBytes);
 	const bytes = Buffer.from(await storage.readText(filePath), "utf8");
-	if (offset >= bytes.length) return { text: "", size: bytes.length };
-	const end = maxBytes === undefined ? undefined : offset + Math.max(0, maxBytes);
-	return { text: bytes.subarray(offset, end).toString("utf8"), size: bytes.length };
+	const { start, end } = byteWindow(offset, maxBytes, bytes.length);
+	return { text: bytes.toString("utf8", start, end), size: bytes.length };
 }
 
 function matchesPatternSegment(name: string, pattern: string): boolean {
@@ -1948,7 +2128,8 @@ function decodeChunkByteRange(chunk: string, startByte: number, endByte: number,
 	if (startByte === 0 && endByte === chunkSize) return chunk;
 	if (chunk.length === chunkSize) return chunk.slice(startByte, endByte);
 	const bytes = Buffer.from(chunk, "utf-8");
-	return utf8Decoder.decode(bytes.subarray(startByte, endByte));
+	// The chunk is stored text: a U+FEFF anywhere in it is a character, as readText returns it.
+	return utf8DecoderKeepingBom.decode(bytes.subarray(startByte, endByte));
 }
 
 function materializeMemoryEntry(entry: MemoryFileEntry): string {
