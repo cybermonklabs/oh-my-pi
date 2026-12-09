@@ -2698,14 +2698,18 @@ mod tests {
 		std::fs::write(deepest.join("f"), b"").unwrap();
 		let (mut host, capture) = Host::for_test(Rm::NAME, "", cwd.path());
 		let rm = Rm::try_parse_from(["rm", "-rf", "tree"]).unwrap();
-		// Four slots above the current highest descriptor cannot fit this
-		// chain in the walk's sixteen-descriptor window.
-		let highest = std::fs::read_dir("/proc/self/fd")
+		// Four free descriptor numbers below the limit cannot fit this chain
+		// in the walk's sixteen-descriptor window. A free number below the
+		// highest open one counts too: the kernel hands out the lowest free
+		// number, so the limit is set past the fourth free one, not above the
+		// highest open one. The listing's own descriptor is counted as open
+		// and is free again once the listing ends.
+		let open = std::fs::read_dir("/proc/self/fd")
 			.unwrap()
 			.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<libc::rlim_t>().ok())
-			.max()
-			.unwrap();
-		let limit = crate::deep_tree::limit_descriptors(highest + 1 + 4);
+			.collect::<std::collections::BTreeSet<_>>();
+		let fifth_free = (0..).filter(|fd| !open.contains(fd)).nth(4).unwrap();
+		let limit = crate::deep_tree::limit_descriptors(fifth_free);
 		let code = rm.run(&mut host);
 		drop(limit);
 
