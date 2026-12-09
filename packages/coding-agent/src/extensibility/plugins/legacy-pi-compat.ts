@@ -618,15 +618,6 @@ function collectScopedAstNodes(
 	return selected;
 }
 
-function scopeHasBinding(scope: BindingScope, binding: number): boolean {
-	let current: BindingScope | null = scope;
-	while (current) {
-		if ((current.bindings & binding) !== 0) return true;
-		current = current.parent;
-	}
-	return false;
-}
-
 /**
  * The scope whose declaration of `name` an identifier in `scope` refers to;
  * null for a global. `declared` names the set of each scope to read: `names`,
@@ -685,26 +676,6 @@ function isSpecifierAnalysisNode(node: StructuralAstNode): boolean {
 		default:
 			return false;
 	}
-}
-
-function isUncomputedMember(node: StructuralAstNode | null, objectName: string, propertyName: string): boolean {
-	if (!node || !isMemberNode(node) || node.computed === true) return false;
-	return isIdentifier(asAstNode(node.object), objectName) && isIdentifier(asAstNode(node.property), propertyName);
-}
-
-function isUnshadowedExportsTarget(node: StructuralAstNode | null, scope: BindingScope): boolean {
-	return (
-		(isIdentifier(node, "exports") && !scopeHasBinding(scope, EXPORTS_BINDING)) ||
-		(isUncomputedMember(node, "module", "exports") && !scopeHasBinding(scope, MODULE_BINDING))
-	);
-}
-
-function isGlobalRequireCall(node: StructuralAstNode | null, scope: BindingScope): boolean {
-	return (
-		node?.type === "CallExpression" &&
-		isIdentifier(asAstNode(node.callee), "require") &&
-		!scopeHasBinding(scope, REQUIRE_BINDING)
-	);
 }
 
 function staticMemberPropertyName(node: StructuralAstNode): string | null {
@@ -1791,7 +1762,7 @@ const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
 // version, it keeps the table, its columns and the rows that other omp
 // versions sharing the cache still read under their own keys. The
 // `references` column stores every field of {@link ExtensionSourceReferences}.
-const EXTENSION_SOURCE_ANALYSIS_REVISION = 8;
+const EXTENSION_SOURCE_ANALYSIS_REVISION = 9;
 const CREATE_EXTENSION_PARSE_CACHE_TABLE =
 	"CREATE TABLE IF NOT EXISTS extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)";
 const EXTENSION_PARSE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
@@ -1799,7 +1770,10 @@ const EXTENSION_PARSE_CACHE_MAX_ENTRIES = 10_000;
 
 interface ExtensionSourceAnalysis extends ExtensionSourceReferences {
 	readonly sourceType: "script" | "module";
-	/** Script source with an unshadowed `require(...)`, `exports`, or `module.exports` use. Always false for modules. */
+	/**
+	 * Script source with a free `require`, `exports`, `module`, `__filename`, or
+	 * `__dirname` reference or assignment. Always false for modules.
+	 */
 	readonly hasCommonJsSyntax: boolean;
 }
 
@@ -2055,14 +2029,17 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 		...collectExtensionSpecifierReferences(source, importerPath, ast),
 		hasCommonJsSyntax:
 			sourceType === "script" &&
-			collectScopedAstNodes(ast, node => node.type === "CallExpression" || node.type === "MemberExpression").some(
-				({ node, scope }) => {
-					if (isGlobalRequireCall(node, scope)) return true;
-					if (node.type !== "MemberExpression") return false;
-					return (
-						isUnshadowedExportsTarget(node, scope) || isUnshadowedExportsTarget(asAstNode(node.object), scope)
-					);
-				},
+			collectScopedAstNodes(ast, node => node.type === "Identifier", true).some(
+				scoped =>
+					typeof scoped.node.name === "string" &&
+					(scoped.node.name === "require" ||
+						scoped.node.name === "exports" ||
+						scoped.node.name === "module" ||
+						scoped.node.name === "__filename" ||
+						scoped.node.name === "__dirname") &&
+					(isValueReference(scoped) ||
+						(scoped.parent?.type === "AssignmentExpression" && scoped.parentKey === "left")) &&
+					!bindingScopeOf(scoped.scope, scoped.node.name, "valueNames"),
 			),
 	};
 	extensionSourceAnalysisCache.set(cacheKey, analysis);
@@ -3448,10 +3425,10 @@ class ExtensionGraphSources {
  * whatever walk reaches it: its extension (`.cjs` and `.cts` are CommonJS,
  * any other but `.js` and `.jsx` an ES module), its package's `type`, and its
  * own syntax as the walk's analysis reads it (module syntax gives an ES
- * module; a global `require()` call or an `exports` or `module.exports`
- * reference, CommonJS). None for a `.js` or `.jsx` file with neither syntax
- * in a package with no `type`: its kind is open, and each walk classes it by
- * the edge that reaches it ({@link isCommonJsModulePath}).
+ * module; a free `require`, `exports`, `module`, `__filename`, or `__dirname`
+ * reference or assignment, CommonJS). None for a `.js` or `.jsx` file with
+ * neither syntax in a package with no `type`: its kind is open, and each walk
+ * classes it by the edge that reaches it ({@link isCommonJsModulePath}).
  */
 async function ownModuleKind(
 	sources: ExtensionGraphSources,
@@ -3848,8 +3825,12 @@ function resolveAbsoluteOrFileUrlImport(specifier: string, importerPath: string)
 /** The source file that an import of `importerPath` resolves to, as the graph's imports resolve. */
 function resolveGraphImport(specifier: string, importerPath: string): string | null {
 	if (specifier.startsWith(".")) {
-		const candidate = Bun.resolveSync(specifier, path.dirname(importerPath));
-		return hasSourceModuleExtension(candidate) ? realpathOrSelf(candidate) : null;
+		try {
+			const candidate = Bun.resolveSync(specifier, path.dirname(importerPath));
+			return hasSourceModuleExtension(candidate) ? realpathOrSelf(candidate) : null;
+		} catch {
+			return null;
+		}
 	}
 	if (specifier.startsWith("#")) {
 		return packageImportPath(specifier, resolvePackageImportSpecifier(specifier, importerPath));
