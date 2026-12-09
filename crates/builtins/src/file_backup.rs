@@ -137,6 +137,24 @@ pub(crate) fn backup_path(
 	suffix: impl AsRef<OsStr>,
 	exclusive: bool,
 ) -> Result<Option<PathBuf>, BackupExists> {
+	backup_path_with_limit(filesystem, mode, path, suffix, exclusive, || {
+		#[cfg(unix)]
+		{ name_limit(filesystem, backup_dir(path)) }
+		#[cfg(not(unix))]
+		{ None }
+	})
+}
+
+/// The same backup selection with the caller's directory-relative NAME_MAX
+/// query. The query is lazy, with the same rules as path-based selection.
+pub(crate) fn backup_path_with_limit(
+	filesystem: &BlockingFs,
+	mode: BackupMode,
+	path: &Path,
+	suffix: impl AsRef<OsStr>,
+	exclusive: bool,
+	limit: impl FnOnce() -> Option<usize>,
+) -> Result<Option<PathBuf>, BackupExists> {
 	let simple = |suffix: &OsStr| {
 		let mut name = file_name(path).unwrap_or_default().into_owned();
 		name.push(suffix);
@@ -155,7 +173,7 @@ pub(crate) fn backup_path(
 	let mut version = match &listing.highest {
 		Some(highest) => next_version(highest),
 		// A simple backup is renamed with replacement, by GNU too.
-		None if mode == BackupMode::Existing => return fit(filesystem, path, simple(suffix.as_ref()), false),
+		None if mode == BackupMode::Existing => return fit(filesystem, path, simple(suffix.as_ref()), false, limit),
 		None => b"1".to_vec(),
 	};
 	if !listing.complete {
@@ -172,7 +190,7 @@ pub(crate) fn backup_path(
 	{
 		return Ok(Some(backup));
 	}
-	fit(filesystem, path, backup, exclusive)
+	fit(filesystem, path, backup, exclusive, limit)
 }
 
 /// `backup`, or the `~` name it gives way to when too long
@@ -184,8 +202,9 @@ fn fit(
 	path: &Path,
 	backup: PathBuf,
 	no_replace: bool,
+	limit: impl FnOnce() -> Option<usize>,
 ) -> Result<Option<PathBuf>, BackupExists> {
-	let Some(fallback) = fallback_name(filesystem, path, &backup) else {
+	let Some(fallback) = fallback_name(path, &backup, limit) else {
 		return Ok(Some(backup));
 	};
 	if fallback == path || (no_replace && filesystem.symlink_metadata(&fallback).is_ok()) {
@@ -273,7 +292,7 @@ fn next_version(version: &[u8]) -> Vec<u8> {
 /// `check_extension` decides (it keeps every byte it can, at most one under
 /// the limit, [`name_limit`]); `None` when it fits. A name of 14 bytes or
 /// fewer (`NAME_MAX_MINIMUM`) always fits.
-fn fallback_name(filesystem: &BlockingFs, path: &Path, backup: &Path) -> Option<PathBuf> {
+fn fallback_name(path: &Path, backup: &Path, limit: impl FnOnce() -> Option<usize>) -> Option<PathBuf> {
 	#[cfg(unix)]
 	{
 		use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
@@ -281,7 +300,7 @@ fn fallback_name(filesystem: &BlockingFs, path: &Path, backup: &Path) -> Option<
 		if length <= NAME_MAX_MINIMUM {
 			return None;
 		}
-		let limit = name_limit(filesystem, backup_dir(path))?;
+		let limit = limit()?;
 		if length <= limit {
 			return None;
 		}
@@ -293,7 +312,7 @@ fn fallback_name(filesystem: &BlockingFs, path: &Path, backup: &Path) -> Option<
 	}
 	#[cfg(not(unix))]
 	{
-		let _ = (filesystem, path, backup);
+		let _ = (path, backup, limit);
 		None
 	}
 }
@@ -316,6 +335,22 @@ fn name_limit(filesystem: &BlockingFs, dir: &Path) -> Option<usize> {
 	nix::errno::Errno::clear();
 	// SAFETY: `dir` is a NUL-terminated path that outlives the call.
 	let max = unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) };
+	name_limit_result(max)
+}
+
+/// Directory-relative counterpart of `name_limit`, including its errno and
+/// no-limit rules. The caller has already established native authority.
+#[cfg(unix)]
+pub(crate) fn name_limit_at(dir: std::os::fd::BorrowedFd<'_>) -> Option<usize> {
+	use std::os::fd::AsRawFd as _;
+	nix::errno::Errno::clear();
+	// SAFETY: `dir` is borrowed from a live native directory.
+	let max = unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_NAME_MAX) };
+	name_limit_result(max)
+}
+
+#[cfg(unix)]
+fn name_limit_result(max: libc::c_long) -> Option<usize> {
 	if max == -1 {
 		return (nix::errno::Errno::last_raw() == 0).then_some(NAME_MAX_MINIMUM);
 	}

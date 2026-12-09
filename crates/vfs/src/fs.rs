@@ -8,6 +8,7 @@
 //! it is never resolved against the process working directory.
 
 use std::{
+	borrow::Cow,
 	ffi::{OsStr, OsString},
 	fmt,
 	hash::{BuildHasher, Hasher, RandomState},
@@ -182,6 +183,15 @@ fn note_routed(scope: &Scope, route: &Route<'_>, access: FileAccess, path: &Path
 /// on creation, so the new file's mode is set again afterwards: a looser mask
 /// (`umask 000`) must keep the bits the process umask clears.
 fn native_open(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<File> {
+	native_open_target(scope, &NativeTarget::Path(Cow::Borrowed(path)), options)
+}
+
+fn native_open_target(
+	scope: &Scope,
+	target: &NativeTarget<'_>,
+	options: &OpenOptions,
+) -> io::Result<File> {
+	let path = target.display();
 	if options.is_writable()
 		|| options.is_create()
 		|| options.is_create_new()
@@ -190,10 +200,10 @@ fn native_open(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<
 		scope.touch(path);
 	}
 	let Some(mask) = host_mask(scope) else {
-		return native::open(path, options);
+		return target.open(options);
 	};
 	if !(options.is_create() || options.is_create_new()) {
-		return native::open(path, options);
+		return target.open(options);
 	}
 	let mode = options.get_mode().unwrap_or(0o666) & !mask;
 	let mut masked = options.clone();
@@ -202,7 +212,7 @@ fn native_open(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<
 	// its mode.
 	let mut exclusive = masked.clone();
 	exclusive.create_new(true);
-	match native::open(path, &exclusive) {
+	match target.open(&exclusive) {
 		Ok(file) => {
 			// Best effort: without it the file keeps the stricter mode the
 			// process umask left.
@@ -210,10 +220,141 @@ fn native_open(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<
 			Ok(file)
 		},
 		Err(err) if err.kind() == io::ErrorKind::AlreadyExists && !options.is_create_new() => {
-			native::open(path, &masked)
+			target.open(&masked)
 		},
 		Err(err) => Err(err),
 	}
+}
+
+/// A native lookup and its diagnostic spelling. An fd-relative lookup never
+/// treats the diagnostic path as authority, including after a parent rename.
+#[derive(Clone)]
+enum NativeTarget<'a> {
+	Path(Cow<'a, Path>),
+	#[cfg(unix)]
+	At {
+		location: native::AtPath,
+		display:  Cow<'a, Path>,
+	},
+}
+
+impl NativeTarget<'_> {
+	fn display(&self) -> &Path {
+		match self {
+			Self::Path(path) => path,
+			#[cfg(unix)]
+			Self::At { display, .. } => display,
+		}
+	}
+
+	fn open(&self, options: &OpenOptions) -> io::Result<File> {
+		match self {
+			Self::Path(path) => native::open(path, options),
+			#[cfg(unix)]
+			Self::At { location, .. } => location.open(options).map(File::from),
+		}
+	}
+
+	fn find(&self, pool: &Pool) -> Option<Arc<crate::pool::Description>> {
+		match self {
+			Self::Path(path) => pool.find(path),
+			#[cfg(unix)]
+			Self::At { location, display } => pool.find_at(display, location),
+		}
+	}
+
+	#[cfg(unix)]
+	fn owned(&self) -> NativeTarget<'static> {
+		match self {
+			Self::Path(path) => NativeTarget::Path(Cow::Owned(path.to_path_buf())),
+			Self::At { location, display } => NativeTarget::At {
+				location: location.clone(),
+				display:  Cow::Owned(display.to_path_buf()),
+			},
+		}
+	}
+
+	#[cfg(unix)]
+	fn fifo_and_poll(&self) -> Option<(bool, Option<bool>)> {
+		use std::os::unix::fs::FileTypeExt as _;
+		match self {
+			Self::Path(path) => {
+				let metadata = std::fs::metadata(path).ok()?;
+				Some((metadata.file_type().is_fifo(), Some(crate::reads_can_block(&metadata))))
+			},
+			Self::At { location, .. } => Some((location.stamp()?.is_fifo(), None)),
+		}
+	}
+
+	#[cfg(unix)]
+	fn may_access(&self, mode: libc::c_int) -> bool {
+		match self {
+			Self::Path(path) => may_access(path, mode),
+			Self::At { location, .. } => location.may_access(mode),
+		}
+	}
+}
+
+#[cfg(unix)]
+impl Default for NativeTarget<'_> {
+	fn default() -> Self {
+		Self::Path(Cow::Borrowed(Path::new("")))
+	}
+}
+
+enum Reused {
+	Ready(File),
+	Reopened { file: File, held: Access },
+}
+
+impl Reused {
+	fn finish(
+		self,
+		scope: &Scope,
+		pool: &Arc<Pool>,
+		target: NativeTarget<'_>,
+		access: Access,
+	) -> File {
+		match self {
+			Self::Ready(file) => file,
+			Self::Reopened { file, held } => share_native(scope, file, pool, target, held, access),
+		}
+	}
+}
+
+fn share_native(
+	scope: &Scope,
+	file: File,
+	pool: &Arc<Pool>,
+	target: NativeTarget<'_>,
+	held: Access,
+	access: Access,
+) -> File {
+	match target {
+		NativeTarget::Path(path) => {
+			let _ = scope;
+			file.share(pool, &path, held, access)
+		},
+		#[cfg(unix)]
+		NativeTarget::At { location, display } => match file.into_native() {
+			Ok(file) => match pool.adopt_at(file, &display, held, location) {
+				Ok(pooled) => File::pooled(pooled, access, scope.cancel.clone()),
+				Err(file) => File::from(file).bind(scope),
+			},
+			Err(file) => file,
+		},
+	}
+}
+
+#[cfg(unix)]
+fn bind_typed(file: File, token: CancellationToken, poll: Option<bool>) -> File {
+	use std::os::fd::AsFd as _;
+	let poll = poll.unwrap_or_else(|| {
+		file
+			.native()
+			.is_none_or(|file| crate::fd_reads_can_block(file.as_fd()))
+	});
+	file.bind_host(token, poll)
 }
 
 /// What a host open under a facade does, decided by [`plan_scoped_open`].
@@ -223,7 +364,7 @@ enum ScopedOpen {
 	/// Open a file whose type is known: `poll` when its reads can block (see
 	/// [`crate::reads_can_block`]), so binding it takes no `fstat`.
 	#[cfg(unix)]
-	Typed { token: CancellationToken, poll: bool },
+	Typed { token: CancellationToken, poll: Option<bool> },
 	/// Open one end of a FIFO, which waits until the other end connects, so
 	/// the wait goes through [`FifoOpening`], which the token can interrupt.
 	#[cfg(unix)]
@@ -239,27 +380,34 @@ enum ScopedOpen {
 /// described it.
 #[cfg_attr(not(unix), allow(clippy::missing_const_for_fn, reason = "const only off Unix"))]
 fn plan_scoped_open(scope: &Scope, path: &Path, options: &OpenOptions) -> ScopedOpen {
+	plan_scoped_target(scope, &NativeTarget::Path(Cow::Borrowed(path)), options)
+}
+
+#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn, reason = "const only off Unix"))]
+fn plan_scoped_target(
+	scope: &Scope,
+	target: &NativeTarget<'_>,
+	options: &OpenOptions,
+) -> ScopedOpen {
 	#[cfg(unix)]
 	if let Some(token) = &scope.cancel
 		&& !options.is_create_new()
 	{
-		use std::os::unix::fs::FileTypeExt;
 		let end = match (options.is_read(), options.is_writable()) {
 			(true, false) if !options.is_create() => FifoEnd::Read,
 			(false, true) => FifoEnd::Write,
 			_ => return ScopedOpen::Plain,
 		};
-		let Ok(meta) = std::fs::metadata(path) else {
+		let Some((fifo, poll)) = target.fifo_and_poll() else {
 			return ScopedOpen::Plain;
 		};
-		let kind = meta.file_type();
-		if kind.is_fifo() && options.get_custom_flags() & libc::O_NONBLOCK == 0 {
+		if fifo && options.get_custom_flags() & libc::O_NONBLOCK == 0 {
 			return ScopedOpen::Fifo { token: token.clone(), end };
 		}
-		return ScopedOpen::Typed { token: token.clone(), poll: crate::reads_can_block(&meta) };
+		return ScopedOpen::Typed { token: token.clone(), poll };
 	}
 	#[cfg(not(unix))]
-	let _ = (scope, path, options);
+	let _ = (scope, target, options);
 	ScopedOpen::Plain
 }
 
@@ -270,32 +418,32 @@ fn plan_scoped_open(scope: &Scope, path: &Path, options: &OpenOptions) -> Scoped
 fn reuse(
 	scope: &Scope,
 	pool: &Arc<Pool>,
-	path: &Path,
+	target: &NativeTarget<'_>,
 	options: &OpenOptions,
 	access: Access,
-) -> io::Result<Option<File>> {
+) -> io::Result<Option<Reused>> {
 	if options.is_create_new() {
 		return Ok(None);
 	}
-	let Some(pooled) = pool.find(path) else {
+	let Some(pooled) = target.find(pool) else {
 		return Ok(None);
 	};
 	if pooled.access().covers(access) {
 		if options.is_truncate() {
 			pooled.truncate()?;
 		}
-		return Ok(Some(File::pooled(pooled, access, scope.cancel.clone())));
+		return Ok(Some(Reused::Ready(File::pooled(pooled, access, scope.cancel.clone()))));
 	}
 	let held = pooled.access().union(access);
-	let (file, held) = match native_open(scope, path, &held.options(options)) {
+	let (file, held) = match native_open_target(scope, target, &held.options(options)) {
 		Ok(file) => (file, held),
 		// A file this process may write but not read, say.
 		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-			(native_open(scope, path, options)?, access)
+			(native_open_target(scope, target, options)?, access)
 		},
 		Err(error) => return Err(error),
 	};
-	Ok(Some(file.bind(scope).share(pool, path, held, access)))
+	Ok(Some(Reused::Reopened { file: file.bind(scope), held }))
 }
 
 /// Opens a host path for a facade and binds the file to the facade's scope,
@@ -303,23 +451,39 @@ fn reuse(
 /// work, through its pool. For blocking callers; async callers use
 /// [`native_open_scoped_async`].
 fn native_open_scoped(scope: &Scope, path: &Path, options: &OpenOptions) -> io::Result<File> {
+	native_open_scoped_target(scope, NativeTarget::Path(Cow::Borrowed(path)), options, || Ok(()))
+}
+
+fn native_open_scoped_target(
+	scope: &Scope,
+	target: NativeTarget<'_>,
+	options: &OpenOptions,
+	before_fifo: impl FnOnce() -> io::Result<()>,
+) -> io::Result<File> {
 	let pooled = scope.pool.as_ref().zip(Access::of(options));
 	if let Some((pool, access)) = pooled
-		&& let Some(file) = reuse(scope, pool, path, options, access)?
+		&& let Some(reused) = reuse(scope, pool, &target, options, access)?
 	{
-		return Ok(file);
+		return Ok(reused.finish(scope, pool, target, access));
 	}
-	let file = match plan_scoped_open(scope, path, options) {
+	let file = match plan_scoped_target(scope, &target, options) {
 		#[cfg(unix)]
-		ScopedOpen::Typed { token, poll } => native_open(scope, path, options)?.bind_host(token, poll),
+		ScopedOpen::Typed { token, poll } => {
+			bind_typed(native_open_target(scope, &target, options)?, token, poll)
+		},
 		#[cfg(unix)]
-		ScopedOpen::Fifo { token, end } => FifoOpening::start(scope, path, options, end, &token)?
-			.wait(&token)?
-			.bind_host(token, true),
-		ScopedOpen::Plain => native_open(scope, path, options)?.bind(scope),
+		ScopedOpen::Fifo { token, end } => {
+			before_fifo()?;
+			FifoOpening::start_target(scope, &target, options, end, &token)?
+				.wait(&token)?
+				.bind_host(token, true)
+		},
+		ScopedOpen::Plain => native_open_target(scope, &target, options)?.bind(scope),
 	};
+	#[cfg(not(unix))]
+	let _ = before_fifo;
 	Ok(match pooled {
-		Some((pool, access)) => file.share(pool, path, access, access),
+		Some((pool, access)) => share_native(scope, file, pool, target, access, access),
 		None => file,
 	})
 }
@@ -336,15 +500,16 @@ async fn native_open_scoped_async(
 	path: &Path,
 	options: &OpenOptions,
 ) -> io::Result<File> {
+	let target = NativeTarget::Path(Cow::Borrowed(path));
 	let pooled = scope.pool.as_ref().zip(Access::of(options));
 	if let Some((pool, access)) = pooled
-		&& let Some(file) = reuse(scope, pool, path, options, access)?
+		&& let Some(reused) = reuse(scope, pool, &target, options, access)?
 	{
-		return Ok(file);
+		return Ok(reused.finish(scope, pool, target, access));
 	}
 	let file = match plan_scoped_open(scope, path, options) {
 		#[cfg(unix)]
-		ScopedOpen::Typed { token, poll } => native_open(scope, path, options)?.bind_host(token, poll),
+		ScopedOpen::Typed { token, poll } => bind_typed(native_open(scope, path, options)?, token, poll),
 		#[cfg(unix)]
 		ScopedOpen::Fifo { token, end } => FifoOpening::start(scope, path, options, end, &token)?
 			.wait_async(&token)
@@ -421,7 +586,7 @@ const FIFO_RELEASE_ATTEMPTS: usize = 10;
 /// a token the whole command would have stayed blocked there instead.
 #[cfg(unix)]
 struct FifoOpening {
-	path:       PathBuf,
+	target:     NativeTarget<'static>,
 	end:        FifoEnd,
 	releasable: bool,
 	opened:     std::sync::mpsc::Receiver<io::Result<File>>,
@@ -440,24 +605,39 @@ impl FifoOpening {
 		end: FifoEnd,
 		token: &CancellationToken,
 	) -> io::Result<Self> {
+		Self::start_target(scope, &NativeTarget::Path(Cow::Borrowed(path)), options, end, token)
+	}
+
+	fn start_target(
+		scope: &Scope,
+		target: &NativeTarget<'_>,
+		options: &OpenOptions,
+		end: FifoEnd,
+		token: &CancellationToken,
+	) -> io::Result<Self> {
 		if token.is_cancelled() {
 			return Err(crate::cancelled());
 		}
 		let (sender, opened) = std::sync::mpsc::sync_channel(1);
 		let done = Arc::new(tokio::sync::Notify::new());
-		let (scope, owned_path, options, notify) =
-			(scope.clone(), path.to_path_buf(), options.clone(), done.clone());
+		let owned_target = target.owned();
+		let (scope, thread_target, options, notify) =
+			(scope.clone(), owned_target.clone(), options.clone(), done.clone());
 		std::thread::Builder::new()
 			.name("pi-vfs-fifo-open".to_owned())
 			.spawn(move || {
 				// After a cancellation nobody receives; the file then closes here.
-				let _ = sender.send(native_open(&scope, &owned_path, &options));
+				let file = native_open_target(&scope, &thread_target, &options);
+				// No parent authority from this worker may survive delivery of
+				// the file: the caller may evict that directory for its next open.
+				drop(thread_target);
+				let _ = sender.send(file);
 				notify.notify_one();
 			})?;
 		Ok(Self {
-			path: path.to_path_buf(),
+			target: owned_target,
 			end,
-			releasable: may_access(path, end.release_access()),
+			releasable: target.may_access(end.release_access()),
 			opened,
 			done,
 			settled: false,
@@ -509,7 +689,7 @@ impl FifoOpening {
 	/// slices.
 	fn cancel(mut self) -> io::Result<File> {
 		if self.releasable {
-			release_fifo_open(&self.path, self.end, &self.opened);
+			release_fifo_open(&self.target, self.end, &self.opened);
 		}
 		self.settled = true;
 		Err(crate::cancelled())
@@ -527,7 +707,7 @@ impl Drop for FifoOpening {
 		if self.settled || !self.releasable {
 			return;
 		}
-		match native::open(&self.path, &self.end.release_options()) {
+		match self.target.open(&self.end.release_options()) {
 			Ok(_release) => {
 				// The helper's open returns as soon as it sees the release.
 				let _ = self.opened.recv_timeout(POLL_SLICE);
@@ -538,10 +718,10 @@ impl Drop for FifoOpening {
 		}
 		let (_, placeholder) = std::sync::mpsc::sync_channel(0);
 		let opened = std::mem::replace(&mut self.opened, placeholder);
-		let (path, end) = (std::mem::take(&mut self.path), self.end);
+		let (target, end) = (std::mem::take(&mut self.target), self.end);
 		let _ = std::thread::Builder::new()
 			.name("pi-vfs-fifo-release".to_owned())
-			.spawn(move || release_fifo_open(&path, end, &opened));
+			.spawn(move || release_fifo_open(&target, end, &opened));
 	}
 }
 
@@ -549,12 +729,12 @@ impl Drop for FifoOpening {
 /// [`release_attempt`]. Bounded by [`FIFO_RELEASE_ATTEMPTS`] attempts.
 #[cfg(unix)]
 fn release_fifo_open(
-	path: &Path,
+	target: &NativeTarget<'_>,
 	end: FifoEnd,
 	opened: &std::sync::mpsc::Receiver<io::Result<File>>,
 ) {
 	for _ in 0..FIFO_RELEASE_ATTEMPTS {
-		if release_attempt(path, end, opened) {
+		if release_attempt(target, end, opened) {
 			break;
 		}
 	}
@@ -567,12 +747,12 @@ fn release_fifo_open(
 /// answered.
 #[cfg(unix)]
 fn release_attempt(
-	path: &Path,
+	target: &NativeTarget<'_>,
 	end: FifoEnd,
 	opened: &std::sync::mpsc::Receiver<io::Result<File>>,
 ) -> bool {
 	use std::sync::mpsc::RecvTimeoutError;
-	if let Err(err) = native::open(path, &end.release_options())
+	if let Err(err) = target.open(&end.release_options())
 		&& err.raw_os_error() != Some(libc::ENXIO)
 	{
 		return true;
@@ -1767,6 +1947,46 @@ impl BlockingFs {
 			},
 			Route::Mounted(file) => mount_open(file, options),
 		}
+	}
+
+	/// Opens a native leaf relative to a directory without resolving its
+	/// accumulated display path. Shared parent ownership also keeps detached
+	/// FIFO helpers safe from descriptor reuse.
+	///
+	/// `before_fifo` runs immediately before a cancellable FIFO wait, so a
+	/// bounded traversal can release its other directory before the wait's
+	/// opposite-end open and concurrent result become live.
+	///
+	/// # Errors
+	///
+	/// Returns the native open or cancellation error, a `before_fifo` error,
+	/// or `Unsupported` when `display` is not in this facade's native view.
+	#[cfg(unix)]
+	pub fn open_native_at(
+		&self,
+		dir: Arc<std::os::fd::OwnedFd>,
+		name: std::ffi::CString,
+		display: &Path,
+		options: &OpenOptions,
+		before_fifo: impl FnOnce() -> io::Result<()>,
+	) -> io::Result<File> {
+		if !self.is_native_local(display) {
+			return Err(unsupported("native descriptor-relative open"));
+		}
+		self
+			.fs
+			.scope
+			.changes
+			.accessed(open_access(options), Some(display));
+		native_open_scoped_target(
+			&self.fs.scope,
+			NativeTarget::At {
+				location: native::AtPath { dir, name },
+				display:  Cow::Borrowed(display),
+			},
+			options,
+			before_fifo,
+		)
 	}
 
 	/// See [`Fs::create_temp`].

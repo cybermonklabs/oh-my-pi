@@ -38,10 +38,10 @@ use uucore::{
 
 use crate::{
 	file_backup::{
-		backup_display, backup_is_source, backup_path, determine_backup_mode, determine_backup_suffix, same_entry,
+		backup_display, backup_is_source, backup_path as vfs_backup_path, determine_backup_mode, determine_backup_suffix, same_entry,
 		same_file, source_is_destination_backup,
 	},
-	host::{Host, Utility, format_usage, matches_parser, strip_errno},
+	host::{Host as CommandHost, Utility, format_usage, matches_parser, strip_errno},
 };
 
 /// Failure of one copy step.
@@ -404,7 +404,8 @@ matches_parser!(Cp, uu_app);
 impl Utility for Cp {
 	const NAME: &'static str = "cp";
 
-	fn run(self, host: &mut Host) -> i32 {
+	fn run(self, host: &mut CommandHost) -> i32 {
+		let host = &mut Host::new(host);
 		match cp_main(&self.matches, host) {
 			Ok(()) => host.exit_code(),
 			Err(CpError::NotAllFilesCopied) => 1,
@@ -1218,11 +1219,12 @@ impl MoveCopier {
 	/// [`CpError::NotAllFilesCopied`].
 	pub(crate) fn copy(
 		&mut self,
-		host: &mut Host,
+		host: &mut CommandHost,
 		source: &Path,
 		dest: &Path,
 		metadata: Metadata,
 	) -> Result<(), CpError> {
+		let host = &mut Host::new(host);
 		if !metadata.is_dir() {
 			return copy_file(host, &mut self.state, source, dest, &self.options, true, Some(metadata));
 		}
@@ -1632,6 +1634,7 @@ fn preserve_via(
 	match by_path(filesystem, path) {
 		Err(error) if error.kind() == io::ErrorKind::Unsupported => {
 			let file = filesystem.open_with(path, OpenOptions::new().write(true))?;
+			let _ = file.native();
 			let applied = by_handle(&file);
 			let closed = file.close();
 			applied.and(closed)
@@ -2043,6 +2046,7 @@ fn link_over(
 		// The file `create_temp` makes reserves a name no entry has; the link
 		// takes its place.
 		let (temp, file) = filesystem.create_temp(dir, &options)?;
+		let _ = file.native();
 		file.close()?;
 		filesystem.remove_file(&temp)?;
 		match make(&temp) {
@@ -2245,6 +2249,7 @@ fn copy_into_backup(
 	let source_file = filesystem.open(host.resolve(source)).map_err(|e| {
 		CpError::IoErrContext(e, format!("cannot open {} for reading", source.quote()))
 	})?;
+	let _ = source_file.native();
 	let source_metadata = source_file
 		.metadata()
 		.map_err(|e| CpError::IoErrContext(e, format!("cannot stat {}", source.quote())))?;
@@ -2313,7 +2318,7 @@ fn copy_into_backup(
 				// No link is written through here, but under `--attributes-only`,
 				// whose open writes no data (see above).
 				#[cfg(unix)]
-				if filesystem.is_native_local(backup) && !options.attributes_only {
+				if host.inner.fs().is_native_local(backup) && !options.attributes_only {
 					open.custom_flags(libc::O_NOFOLLOW);
 				}
 				match filesystem.open_with(backup, &open) {
@@ -2339,6 +2344,7 @@ fn copy_into_backup(
 			}
 		},
 	};
+	let _ = file.native();
 	let written = if options.attributes_only {
 		Ok(())
 	} else {
@@ -2708,7 +2714,7 @@ fn handle_existing_dest(
 	// that name.
 	let backup = match own_backup {
 		Some(backup) => Some(backup.to_path_buf()),
-		None => backup_path(&filesystem, options.backup, &dest_fs, &options.backup_suffix, true)
+		None => backup_path(host, &filesystem, options.backup, &dest_fs, &options.backup_suffix, true)
 			.map_err(|_| CpError::Error(format!("cannot backup {}: File exists", dest.quote())))?,
 	};
 	if let Some(backup) = &backup {
@@ -3421,7 +3427,7 @@ fn copy_file(
 	// with `-f`, into a copy of `a` to its backup name without a backup
 	// (`cp.c`), so `-u` and `-i` look at the backup name, as `stat` reads it.
 	let own_backup = if check_existing_dest && converts_to_backup(&filesystem, source, dest, &dest_fs, options) {
-		backup_path(&filesystem, options.backup, &dest_fs, &options.backup_suffix, true).ok().flatten()
+		backup_path(host, &filesystem, options.backup, &dest_fs, &options.backup_suffix, true).ok().flatten()
 	} else {
 		None
 	};
@@ -3586,6 +3592,12 @@ fn copy_file(
 	// GNU reports each copy as it starts it.
 	if report {
 		print_verbose_output(host, state, options, source, dest, backup.as_deref());
+	}
+
+	// A first process-mask probe may need two pipe descriptors. Finish it
+	// before keeping either data file alongside the rolling directories.
+	if !source_metadata.is_symlink() && matches!(options.copy_mode, CopyMode::Copy | CopyMode::AttrOnly) {
+		let _ = host.umask();
 	}
 
 	state.written = None;
@@ -3838,10 +3850,8 @@ fn copy_special(
 			.map_err(|e| CpError::IoErrContext(e, format!("cannot create fifo {}", dest.quote()))),
 		// A native socket is made the portable way, by binding it.
 		#[cfg(unix)]
-		NodeKind::Socket if filesystem.is_native_local(&dest_fs) => {
-			std::os::unix::net::UnixListener::bind(&dest_fs)
-				.map(drop)
-				.map_err(CpError::IoErr)
+		NodeKind::Socket if host.inner.fs().is_native_local(&dest_fs) => {
+			bind_native_socket(host, &dest_fs).map_err(CpError::IoErr)
 		},
 		_ => filesystem.make_node(&dest_fs, kind, mode).map_err(|e| {
 			CpError::IoErrContext(e, format!("cannot create special file {}", dest.quote()))
@@ -3995,7 +4005,8 @@ fn copy_data(
 	// Claim the native source before any path clone or streamed copy: those
 	// routes must not leave each source open in the command's VFS pool.
 	let source_native = source_file.native();
-	let opened = source_file.metadata().ok().and_then(|metadata| metadata.file_id());
+	let opened_metadata = source_file.metadata().ok();
+	let opened = opened_metadata.as_ref().and_then(Metadata::file_id);
 	let replaced =
 		|| CpError::Error(format!("skipping file {}, as it was replaced while being copied", source.quote()));
 	if let (Some(before), Some(now)) = (source_metadata.file_id(), opened)
@@ -4005,7 +4016,7 @@ fn copy_data(
 		return Err(replaced());
 	}
 	let source_is_stream = is_stream(source_metadata);
-	let native = filesystem.is_native_local(&source_fs) && filesystem.is_native_local(&dest_fs);
+	let native = host.inner.fs().is_native_local(&source_fs) && host.inner.fs().is_native_local(&dest_fs);
 
 	if !native && !source_is_stream {
 		check_streamed_modes(options, source, dest)?;
@@ -4041,13 +4052,7 @@ fn copy_data(
 		} else {
 			// The clone creates `dest` without the filesystem facade.
 			filesystem.note_change(&dest_fs);
-			#[cfg(any(target_os = "linux", target_os = "android", windows))]
-			let cloned = match source_native {
-				Some(source) => omp_iso::cow::clone_file_from(source, &dest_fs),
-				None => omp_iso::cow::clone_file(&source_fs, &dest_fs),
-			};
-			#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-			let cloned = omp_iso::cow::clone_file(&source_fs, &dest_fs);
+			let cloned = clone_native(host, source_native, &source_fs, &dest_fs);
 			match cloned {
 				Ok(clone) => {
 					// The clone's times, owner and mode are set through the
@@ -4242,7 +4247,12 @@ fn copy_data(
 		}
 	} else {
 		#[cfg(any(target_os = "linux", target_os = "android"))]
-		let fast = match (native, source_native, dest_native, source_metadata.native()) {
+		let fast = match (
+			native,
+			source_native,
+			dest_native,
+			source_metadata.native().or_else(|| opened_metadata.as_ref().and_then(Metadata::native)),
+		) {
 			(true, Some(source_native), Some(dest_native), Some(source_stat)) => {
 				// Only a FIFO the open found, possibly through a symlink, is one.
 				let dest_is_fifo = match dest_metadata {
@@ -4648,7 +4658,7 @@ fn enter_entry(
 				source.quote()
 			)));
 		}
-		let named = backup_path(&filesystem, options.backup, &dest_fs, &options.backup_suffix, true)
+		let named = backup_path(host, &filesystem, options.backup, &dest_fs, &options.backup_suffix, true)
 			.map_err(|_| CpError::Error(format!("cannot backup {}: File exists", dest.quote())))?;
 		if let Some(named) = named {
 			filesystem
@@ -5092,6 +5102,671 @@ mod linux {
 		}
 
 		Ok((copy_debug, copy_method))
+	}
+}
+
+/// The command's ordinary view, with descriptor-relative lookup for native
+/// names which no longer fit in one kernel pathname argument. Keeping this
+/// view here also gives backup and identity helpers the same filesystem.
+struct Host<'a> {
+	inner: &'a mut CommandHost,
+	#[cfg(unix)]
+	filesystem: BlockingFs,
+	#[cfg(unix)]
+	native: std::sync::Arc<native_copy::NativeCopy>,
+}
+
+impl<'a> Host<'a> {
+	fn new(inner: &'a mut CommandHost) -> Self {
+		#[cfg(unix)]
+		{
+			let native = std::sync::Arc::new(native_copy::NativeCopy::new(inner.fs().clone()));
+			let filesystem = inner.fs().as_async().with_provider(native.clone()).blocking();
+			Self { inner, filesystem, native }
+		}
+		#[cfg(not(unix))]
+		Self { inner }
+	}
+
+	fn fs(&self) -> &BlockingFs {
+		#[cfg(unix)]
+		{
+			&self.filesystem
+		}
+		#[cfg(not(unix))]
+		self.inner.fs()
+	}
+}
+
+impl std::ops::Deref for Host<'_> {
+	type Target = CommandHost;
+
+	fn deref(&self) -> &Self::Target {
+		self.inner
+	}
+}
+
+impl std::ops::DerefMut for Host<'_> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		self.inner
+	}
+}
+
+fn clone_native(
+	host: &Host,
+	source: Option<&std::fs::File>,
+	source_path: &Path,
+	dest: &Path,
+) -> io::Result<std::fs::File> {
+	#[cfg(unix)]
+	if host.native.handles(source_path) || host.native.handles(dest) {
+		let source = source.ok_or_else(operation_not_supported)?;
+		let dest = match host.fs().symlink_metadata(dest) {
+			Ok(metadata) if metadata.is_symlink() => match host.fs().metadata(dest) {
+				Ok(target) if target.is_file() => host.fs().canonicalize(dest)?,
+				Ok(_) => return Err(io::Error::new(io::ErrorKind::Unsupported, "destination is not a regular file")),
+				Err(error) if error.kind() == io::ErrorKind::NotFound => dest.to_path_buf(),
+				Err(error) => return Err(error),
+			},
+			Ok(metadata) if metadata.is_file() => dest.to_path_buf(),
+			Ok(_) => return Err(io::Error::new(io::ErrorKind::Unsupported, "destination is not a regular file")),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => dest.to_path_buf(),
+			Err(error) => return Err(error),
+		};
+		return host.native.at(&dest, |dir, name| omp_iso::cow::clone_file_from_at(source, dir, name, &dest));
+	}
+	#[cfg(not(unix))]
+	let _ = host;
+	#[cfg(any(target_os = "linux", target_os = "android", windows))]
+	{
+		match source {
+			Some(source) => omp_iso::cow::clone_file_from(source, dest),
+			None => omp_iso::cow::clone_file(source_path, dest),
+		}
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+	{
+		let _ = source;
+		omp_iso::cow::clone_file(source_path, dest)
+	}
+}
+
+fn backup_path(
+	host: &Host,
+	filesystem: &BlockingFs,
+	mode: BackupMode,
+	path: &Path,
+	suffix: &str,
+	exclusive: bool,
+) -> Result<Option<PathBuf>, crate::file_backup::BackupExists> {
+	#[cfg(unix)]
+	if host.native.handles(path) {
+		return crate::file_backup::backup_path_with_limit(filesystem, mode, path, suffix, exclusive, || {
+			host.native.at(path, |dir, _| Ok(crate::file_backup::name_limit_at(dir))).ok().flatten()
+		});
+	}
+	#[cfg(not(unix))]
+	let _ = host;
+	vfs_backup_path(filesystem, mode, path, suffix, exclusive)
+}
+
+#[cfg(unix)]
+fn bind_native_socket(host: &Host, path: &Path) -> io::Result<()> {
+	if host.native.handles(path) {
+		host.inner.fs().note_change(path);
+		host.native.at(path, |dir, name| copy_sys::bind_socket_at(dir, name, path))
+	} else {
+		std::os::unix::net::UnixListener::bind(path).map(drop)
+	}
+}
+
+// The syscall implementation is shared with rsync, not another set of *at
+// wrappers. The module also has rsync-only operations.
+#[cfg(unix)]
+#[allow(dead_code, reason = "the shared syscall module also serves rsync")]
+#[path = "rsync/tree/sys.rs"]
+mod copy_sys;
+
+#[cfg(all(unix, not(feature = "util.rsync")))]
+#[allow(dead_code, reason = "only the shared syscall module's time conversions are needed")]
+#[path = "rsync/time.rs"]
+pub(crate) mod copy_time;
+
+#[cfg(unix)]
+mod native_copy {
+	use std::{
+		ffi::{CStr, CString, OsStr, OsString},
+		io,
+		os::{
+			fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+			unix::ffi::{OsStrExt, OsStringExt},
+		},
+		path::{Component, Path, PathBuf},
+		sync::{Arc, Mutex},
+	};
+
+	use omp_vfs::{
+		BlockingFs, CanonicalizeOptions, File, FileSystem, FileTime, Metadata, NodeKind,
+		OpenOptions, Permissions, ReadDir, StatFs, SymlinkKind,
+	};
+
+	use super::copy_sys as sys;
+
+	type Identity = (libc::dev_t, libc::ino_t);
+
+	fn identity(fd: BorrowedFd<'_>) -> io::Result<Identity> {
+		let stat = sys::fstat(fd)?;
+		Ok((stat.st_dev, stat.st_ino))
+	}
+
+	/// A rolling directory. Ancestors cost identities, never descriptors.
+	#[derive(Debug)]
+	struct Cursor {
+		fd: Arc<OwnedFd>,
+		path: PathBuf,
+		id: Identity,
+		parents: Vec<Option<Identity>>,
+	}
+
+	impl Cursor {
+		fn root() -> io::Result<Self> {
+			let fd = Arc::new(sys::open_root_dir()?);
+			let id = identity(fd.as_fd())?;
+			Ok(Self { fd, path: PathBuf::from("/"), id, parents: Vec::new() })
+		}
+
+		fn seek_slot(slot: &mut Option<Self>, target: &Path) -> io::Result<()> {
+			if slot.is_none() {
+				*slot = Some(Self::root()?);
+			}
+			let cursor = slot.as_mut().expect("the cursor was opened");
+			let mut reset = false;
+			while !target.starts_with(&cursor.path) {
+				let up = sys::openat(Some(cursor.fd.as_fd()), c"..", sys::TRAVERSE, 0)?;
+				let id = identity(up.as_fd())?;
+				if cursor.parents.last() != Some(&Some(id)) {
+					// A followed directory link or `..` segment has a physical
+					// parent other than its logical parent. Close both before
+					// reopening from root.
+					drop(up);
+					reset = true;
+					break;
+				}
+				cursor.fd = Arc::new(up);
+				cursor.id = id;
+				cursor.parents.pop();
+				cursor.path.pop();
+			}
+			if reset {
+				*slot = None;
+				*slot = Some(Self::root()?);
+			}
+			let cursor = slot.as_mut().expect("the cursor was opened");
+			let rest = target.strip_prefix(&cursor.path).map_err(io::Error::other)?;
+			for component in rest.components() {
+				let parent = match component {
+					Component::RootDir | Component::CurDir => continue,
+					Component::ParentDir => None,
+					Component::Normal(_) => Some(cursor.id),
+					Component::Prefix(_) => continue,
+				};
+				let name = sys::cstr(component.as_os_str().as_bytes())?;
+				let next = sys::openat(Some(cursor.fd.as_fd()), &name, sys::TRAVERSE, 0)?;
+				let id = identity(next.as_fd())?;
+				cursor.parents.push(parent);
+				cursor.fd = Arc::new(next);
+				cursor.id = id;
+				cursor.path.push(component);
+			}
+			Ok(())
+		}
+	}
+
+	/// Runs omp_vfs's trait-default `canonicalize` / `create_dir_all` over
+	/// [`NativeCopy`]'s descriptor-relative lookups for overlong native paths.
+	#[derive(Debug)]
+	struct DefaultWalk(NativeCopy);
+
+	#[async_trait::async_trait]
+	impl FileSystem for DefaultWalk {
+		async fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
+			self.0.open(path, options).await
+		}
+
+		async fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+			self.0.metadata(path).await
+		}
+
+		async fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
+			self.0.symlink_metadata(path).await
+		}
+
+		async fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
+			self.0.read_dir(path).await
+		}
+
+		async fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+			self.0.read_link(path).await
+		}
+
+		async fn create_dir(&self, path: &Path, mode: Option<u32>) -> io::Result<()> {
+			self.0.create_dir(path, mode).await
+		}
+	}
+
+	/// At most two retained directories. A transition opens only one
+	/// replacement before closing the old descriptor: three directories
+	/// transiently, or two directories alongside the two data files.
+	#[derive(Clone, Debug)]
+	pub(super) struct NativeCopy {
+		base: BlockingFs,
+		cursors: Arc<Mutex<[Option<Cursor>; 2]>>,
+	}
+
+	impl NativeCopy {
+		pub(super) fn new(base: BlockingFs) -> Self {
+			Self { base, cursors: Arc::new(Mutex::new([None, None])) }
+		}
+
+		pub(super) fn handles(&self, path: &Path) -> bool {
+			path.as_os_str().len() >= libc::PATH_MAX as usize && self.base.is_native_local(path)
+		}
+
+		fn strip_trailing_slashes(path: &Path) -> &Path {
+			let bytes = path.as_os_str().as_bytes();
+			let mut end = bytes.len();
+			while end > 1 && bytes[end - 1] == b'/' {
+				end -= 1;
+			}
+			Path::new(OsStr::from_bytes(&bytes[..end]))
+		}
+
+		fn parent(path: &Path) -> io::Result<(&Path, CString)> {
+			let bytes = path.as_os_str().as_bytes();
+			let slash = bytes.iter().rposition(|&byte| byte == b'/').ok_or_else(|| sys::errno(libc::EINVAL))?;
+			let parent = Path::new(OsStr::from_bytes(if slash == 0 { b"/" } else { &bytes[..slash] }));
+			let name = &bytes[slash + 1..];
+			Ok((parent, sys::cstr(if name.is_empty() { b"." } else { name })?))
+		}
+
+		fn locate(cursors: &mut [Option<Cursor>; 2], parent: &Path, except: Option<usize>) -> io::Result<usize> {
+			let available = |index: &usize| Some(*index) != except;
+			if let Some(index) = (0..2).filter(available).find(|&index| {
+				cursors[index].as_ref().is_some_and(|cursor| cursor.path == parent)
+			}) {
+				return Ok(index);
+			}
+			let index = (0..2)
+				.filter(available)
+				.max_by_key(|&index| {
+					cursors[index].as_ref().map_or(0, |cursor| {
+						cursor.path.components().zip(parent.components()).take_while(|(a, b)| a == b).count()
+					})
+				})
+				.ok_or_else(|| sys::errno(libc::EMFILE))?;
+			let index = if !cursors[index].as_ref().is_some_and(|cursor| parent.starts_with(&cursor.path)) {
+				(0..2).filter(available).find(|&index| cursors[index].is_none()).unwrap_or(index)
+			} else {
+				index
+			};
+			Cursor::seek_slot(&mut cursors[index], parent)?;
+			Ok(index)
+		}
+
+		pub(super) fn at<T>(&self, path: &Path, operation: impl FnOnce(BorrowedFd<'_>, &CStr) -> io::Result<T>) -> io::Result<T> {
+			let (parent, name) = Self::parent(path)?;
+			let mut cursors = self.cursors.lock().map_err(|_| io::Error::other("copy directory lock poisoned"))?;
+			let index = Self::locate(&mut cursors, parent, None)?;
+			operation(cursors[index].as_ref().expect("the cursor was opened").fd.as_fd(), &name)
+		}
+
+		fn pair<T>(
+			&self,
+			first: &Path,
+			second: &Path,
+			operation: impl FnOnce(BorrowedFd<'_>, &CStr, BorrowedFd<'_>, &CStr) -> io::Result<T>,
+		) -> io::Result<T> {
+			let (first_parent, first_name) = Self::parent(first)?;
+			let (second_parent, second_name) = Self::parent(second)?;
+			let mut cursors = self.cursors.lock().map_err(|_| io::Error::other("copy directory lock poisoned"))?;
+			let first = Self::locate(&mut cursors, first_parent, None)?;
+			let second = if first_parent == second_parent {
+				first
+			} else {
+				Self::locate(&mut cursors, second_parent, Some(first))?
+			};
+			operation(
+				cursors[first].as_ref().expect("the cursor was opened").fd.as_fd(),
+				&first_name,
+				cursors[second].as_ref().expect("the cursor was opened").fd.as_fd(),
+				&second_name,
+			)
+		}
+
+		fn open_at_path(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
+			let (parent, name) = Self::parent(path)?;
+			let mut cursors = self.cursors.lock().map_err(|_| io::Error::other("copy directory lock poisoned"))?;
+			let index = Self::locate(&mut cursors, parent, None)?;
+			let directory = cursors[index].as_ref().expect("the cursor was opened").fd.clone();
+			drop(cursors);
+			self.base.open_native_at(directory, name, path, options, || {
+				// A FIFO wait may overlap its opposite-end release with its
+				// result and the caller's source. Keep just this parent then.
+				// Early native claims retire the pool's parent authority too.
+				let mut cursors = self.cursors.lock().map_err(|_| io::Error::other("copy directory lock poisoned"))?;
+				cursors[1 - index] = None;
+				Ok(())
+			})
+		}
+
+		#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+		fn xattrs<T>(
+			&self,
+			path: &Path,
+			follow: bool,
+			operation: impl FnOnce(sys::XattrAt<'_>) -> io::Result<T>,
+		) -> io::Result<T> {
+			self.at(path, |dir, name| {
+				#[cfg(any(target_os = "linux", target_os = "android"))]
+				{
+					let mut alias = format!("/proc/self/fd/{}/", dir.as_raw_fd()).into_bytes();
+					alias.extend_from_slice(name.to_bytes());
+					let alias = sys::cstr(&alias)?;
+					operation(sys::XattrAt::Path { path: &alias, nofollow: !follow })
+				}
+				#[cfg(any(target_os = "macos", target_os = "ios"))]
+				{
+					sys::with_cwd_at(dir, || operation(sys::XattrAt::Path { path: name, nofollow: !follow }))
+				}
+			})
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl FileSystem for NativeCopy {
+		fn is_native_local(&self, path: &Path) -> bool {
+			!self.handles(path) && self.base.is_native_local(path)
+		}
+
+		async fn backing_path(&self, path: &Path) -> io::Result<Option<PathBuf>> {
+			self.base.as_async().backing_path(path).await
+		}
+
+		fn for_cleanup(&self) -> Option<Arc<dyn FileSystem>> {
+			self.base.provider().and_then(|provider| provider.for_cleanup())
+		}
+
+		async fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
+			if !self.handles(path) {
+				return self.base.as_async().open_with(path, options).await;
+			}
+			self.open_at_path(path, options)
+		}
+
+		async fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+			if !self.handles(path) {
+				return self.base.as_async().metadata(path).await;
+			}
+			self.at(path, |dir, name| sys::fstatat(Some(dir), name, false).map(|stat| sys::metadata(&stat)))
+		}
+
+		async fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
+			if !self.handles(path) {
+				return self.base.as_async().symlink_metadata(path).await;
+			}
+			self.at(path, |dir, name| sys::fstatat(Some(dir), name, true).map(|stat| sys::metadata(&stat)))
+		}
+
+		async fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
+			if !self.handles(path) {
+				return self.base.as_async().read_dir(path).await;
+			}
+			let fd = self.at(path, |dir, name| sys::openat(Some(dir), name, libc::O_RDONLY | libc::O_DIRECTORY, 0))?;
+			let mut dir = rustix::fs::Dir::new(fd)?;
+			let mut entries = Vec::new();
+			while let Some(entry) = dir.read() {
+				let entry = match entry {
+					Ok(entry) => entry,
+					Err(error) => {
+						entries.push(Err(error.into()));
+						break;
+					},
+				};
+				let name = entry.file_name().to_bytes();
+				if matches!(name, b"." | b"..") {
+					continue;
+				}
+				entries.push(Ok((entry.ino(), OsString::from_vec(name.to_vec()))));
+			}
+			drop(dir);
+			entries.sort_by_key(|entry| entry.as_ref().ok().map(|(ino, _)| *ino));
+			let entries: Vec<_> = entries
+				.into_iter()
+				.map(|entry| entry.map(|(_, name)| omp_vfs::DirEntry::new(path.join(&name), name, None)))
+				.collect();
+			Ok(ReadDir::from_entries(entries))
+		}
+
+		async fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+			if !self.handles(path) {
+				return self.base.as_async().read_link(path).await;
+			}
+			self.at(path, |dir, name| {
+				sys::readlinkat(Some(dir), name).map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
+			})
+		}
+
+		async fn canonicalize(&self, path: &Path, options: &CanonicalizeOptions) -> io::Result<PathBuf> {
+			if !self.handles(path) {
+				return self.base.as_async().canonicalize_with(path, options).await;
+			}
+			DefaultWalk(self.clone()).canonicalize(path, options).await
+		}
+
+		async fn create_dir(&self, path: &Path, mode: Option<u32>) -> io::Result<()> {
+			if !self.handles(path) {
+				let mut options = omp_vfs::DirOptions::new();
+				if let Some(mode) = mode {
+					options.mode(mode);
+				}
+				return self.base.as_async().create_dir_with(path, &options).await;
+			}
+			self.base.note_change(path);
+			let mask = self.base.creation_mask();
+			let mode = mode.unwrap_or(0o777) & !mask.unwrap_or(0);
+			let trimmed = Self::strip_trailing_slashes(path);
+			self.at(trimmed, |dir, name| {
+				sys::mkdirat(Some(dir), name, mode)?;
+				if mask.is_some() {
+					let _ = sys::fchmodat(Some(dir), name, mode, false);
+				}
+				Ok(())
+			})
+		}
+
+		async fn create_dir_all(&self, path: &Path, mode: Option<u32>) -> io::Result<()> {
+			if !self.handles(path) {
+				let mut options = omp_vfs::DirOptions::new();
+				options.recursive(true);
+				if let Some(mode) = mode {
+					options.mode(mode);
+				}
+				return self.base.as_async().create_dir_with(path, &options).await;
+			}
+			DefaultWalk(self.clone()).create_dir_all(path, mode).await
+		}
+
+		async fn remove_file(&self, path: &Path) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().remove_file(path).await;
+			}
+			self.base.note_change(path);
+			self.at(path, |dir, name| sys::unlinkat(Some(dir), name, false))
+		}
+
+		async fn remove_dir(&self, path: &Path) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().remove_dir(path).await;
+			}
+			self.base.note_change(path);
+			self.at(path, |dir, name| sys::unlinkat(Some(dir), name, true))
+		}
+
+		async fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+			self.base.as_async().remove_dir_all(path).await
+		}
+
+		async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+			if (!self.handles(from) && !self.handles(to))
+				|| !self.base.is_native_local(from)
+				|| !self.base.is_native_local(to)
+			{
+				return self.base.as_async().rename(from, to).await;
+			}
+			self.base.note_change(from);
+			self.base.note_change(to);
+			self.pair(from, to, |a, x, b, y| sys::renameat(Some(a), x, Some(b), y))
+		}
+
+		async fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+			if (!self.handles(from) && !self.handles(to))
+				|| !self.base.is_native_local(from)
+				|| !self.base.is_native_local(to)
+			{
+				return self.base.as_async().hard_link(from, to).await;
+			}
+			self.base.note_change(to);
+			self.pair(from, to, |a, x, b, y| sys::linkat(Some(a), x, Some(b), y))
+		}
+
+		async fn symlink(&self, target: &Path, link: &Path, kind: SymlinkKind) -> io::Result<()> {
+			if !self.handles(link) {
+				return self.base.as_async().symlink_with(target, link, kind).await;
+			}
+			self.base.note_change(link);
+			let target = sys::cstr(target.as_os_str().as_bytes())?;
+			self.at(link, |dir, name| sys::symlinkat(&target, Some(dir), name))
+		}
+
+		async fn set_permissions(&self, path: &Path, permissions: Permissions) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().set_permissions(path, permissions).await;
+			}
+			self.at(path, |dir, name| sys::fchmodat(Some(dir), name, permissions.mode(), false))
+		}
+
+		async fn set_times(&self, path: &Path, accessed: FileTime, modified: FileTime, follow: bool) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().set_times(path, accessed, modified, follow).await;
+			}
+			self.at(path, |dir, name| sys::utimensat(Some(dir), name, accessed, modified, !follow))
+		}
+
+		async fn chown(&self, path: &Path, uid: Option<u32>, gid: Option<u32>, follow: bool) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().chown(path, uid, gid, follow).await;
+			}
+			self.at(path, |dir, name| sys::fchownat(Some(dir), name, uid, gid, !follow))
+		}
+
+		async fn access(&self, path: &Path, read: bool, write: bool, execute: bool) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().access(path, read, write, execute).await;
+			}
+			let mode = if read { libc::R_OK } else { 0 }
+				| if write { libc::W_OK } else { 0 }
+				| if execute { libc::X_OK } else { 0 };
+			self.at(path, |dir, name| {
+				// SAFETY: the borrowed directory and NUL-terminated leaf stay live.
+				(unsafe { libc::faccessat(dir.as_raw_fd(), name.as_ptr(), mode, 0) } == 0)
+					.then_some(())
+					.ok_or_else(io::Error::last_os_error)
+			})
+		}
+
+		async fn stat_fs(&self, path: &Path) -> io::Result<StatFs> {
+			self.base.as_async().stat_fs(path).await
+		}
+
+		async fn list_xattr(&self, path: &Path, follow: bool) -> io::Result<Vec<OsString>> {
+			if !self.handles(path) {
+				return self.base.as_async().list_xattr(path, follow).await;
+			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				self.xattrs(path, follow, sys::xattr_list)
+			}
+			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+			{
+				self.base.as_async().list_xattr(path, follow).await
+			}
+		}
+
+		async fn get_xattr(&self, path: &Path, name: &OsStr, follow: bool) -> io::Result<Option<Vec<u8>>> {
+			if !self.handles(path) {
+				return self.base.as_async().get_xattr(path, name, follow).await;
+			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				let name = sys::cstr(name.as_bytes())?;
+				self.xattrs(path, follow, |at| sys::xattr_get(at, &name))
+			}
+			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+			{
+				self.base.as_async().get_xattr(path, name, follow).await
+			}
+		}
+
+		async fn set_xattr(&self, path: &Path, name: &OsStr, value: &[u8], follow: bool) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().set_xattr(path, name, value, follow).await;
+			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				let name = sys::cstr(name.as_bytes())?;
+				self.xattrs(path, follow, |at| sys::xattr_set(at, &name, value))
+			}
+			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+			{
+				self.base.as_async().set_xattr(path, name, value, follow).await
+			}
+		}
+
+		async fn remove_xattr(&self, path: &Path, name: &OsStr, follow: bool) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().remove_xattr(path, name, follow).await;
+			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				let name = sys::cstr(name.as_bytes())?;
+				self.xattrs(path, follow, |at| sys::xattr_remove(at, &name))
+			}
+			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+			{
+				self.base.as_async().remove_xattr(path, name, follow).await
+			}
+		}
+
+		async fn make_node(&self, path: &Path, kind: NodeKind, mode: u32) -> io::Result<()> {
+			if !self.handles(path) {
+				return self.base.as_async().make_node(path, kind, mode).await;
+			}
+			self.base.note_change(path);
+			let mode = mode & !self.base.creation_mask().unwrap_or(0);
+			self.at(path, |dir, name| {
+				match kind {
+					NodeKind::Fifo => sys::mkfifoat(Some(dir), name, mode)?,
+					NodeKind::Socket => sys::bind_socket_at(dir, name, path)?,
+					NodeKind::CharDevice(dev) => sys::mknodat(Some(dir), name, mode | libc::S_IFCHR as u32, dev)?,
+					NodeKind::BlockDevice(dev) => sys::mknodat(Some(dir), name, mode | libc::S_IFBLK as u32, dev)?,
+					NodeKind::Regular => sys::mknodat(Some(dir), name, mode | libc::S_IFREG as u32, 0)?,
+				}
+				if self.base.creation_mask().is_some() && kind != NodeKind::Socket {
+					sys::fchmodat(Some(dir), name, mode, false)?;
+				}
+				Ok(())
+			})
+		}
 	}
 }
 
@@ -7551,6 +8226,64 @@ mod tests {
 			.unwrap();
 		assert_eq!((code, err.as_str()), (0, ""));
 		assert_file_chain(&fixture.path().join("dst"), 1_500);
+	}
+
+	/// Both trees pass even Linux's 4,096-byte path limit. Every file and the
+	/// empty last directory must still be copied under the descriptor limit.
+	#[cfg(unix)]
+	#[test]
+	fn copies_a_chain_whose_paths_pass_path_max() {
+		use crate::deep_tree::{RemoveTree, assert_file_chain, file_chain, limit_descriptors};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		let fixture = crate::deep_tree::tempdir();
+		let _trees = [RemoveTree(fixture.path().join("src")), RemoveTree(fixture.path().join("dst"))];
+		let depth = usize::try_from(libc::PATH_MAX).unwrap().max(4_096) / 2 + 100;
+		file_chain(&fixture.path().join("src"), depth);
+		let mut last = fixture.path().join("src");
+		last.extend(std::iter::repeat_n("d", depth));
+		assert!(last.as_os_str().len() > 4_096);
+		assert_eq!(fs::metadata(last).unwrap_err().raw_os_error(), Some(libc::ENAMETOOLONG), "the premise");
+		let _limit = limit_descriptors(32);
+
+		let (code, capture) = run_util::<Cp>(&["-r", "src", "dst"], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_file_chain(&fixture.path().join("dst"), depth);
+	}
+
+	/// Four free slots cover the command, not just its two data handles:
+	/// both rolling directories and every listing/transition count too.
+	#[cfg(unix)]
+	#[test]
+	fn copies_an_overlong_chain_with_four_free_descriptors() {
+		use crate::deep_tree::{RemoveTree, assert_file_chain, file_chain, limit_descriptors};
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		let fixture = crate::deep_tree::tempdir();
+		let _trees = [RemoveTree(fixture.path().join("src")), RemoveTree(fixture.path().join("dst"))];
+		let depth = usize::try_from(libc::PATH_MAX).unwrap().max(4_096) / 2 + 100;
+		file_chain(&fixture.path().join("src"), depth);
+		let _limit = limit_descriptors(32);
+		let mut held = Vec::new();
+		loop {
+			match fs::File::open("/dev/null") {
+				Ok(file) => held.push(file),
+				Err(error) => {
+					assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+					break;
+				},
+			}
+		}
+		for _ in 0..4 {
+			drop(held.pop().expect("one command-owned descriptor slot"));
+		}
+		let (code, capture) = run_util::<Cp>(&["-rp", "src", "dst"], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_file_chain(&fixture.path().join("dst"), depth);
 	}
 
 	/// The walk follows a symbolic link deep in the tree only when asked: `-r`

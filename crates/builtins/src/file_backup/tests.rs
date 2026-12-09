@@ -725,3 +725,34 @@ pub(crate) fn check_hard_link_backups(util: &str, symbolic: bool, run: impl Fn(&
 		}
 	}
 }
+
+/// Descriptor-relative selection keeps GNU's truncated-tilde fallback and
+/// refusal to replace an entry already holding that fallback name.
+#[test]
+fn descriptor_name_limit_keeps_numbered_backup_truncation() {
+	use std::os::fd::AsFd as _;
+
+	let fixture = tempfile::tempdir().unwrap();
+	let filesystem = omp_vfs::BlockingFs::native();
+	let directory = fs::File::open(fixture.path()).unwrap();
+	let limit = super::name_limit_at(directory.as_fd()).expect("a native name limit");
+	let source = fixture.path().join("n".repeat(limit));
+	fs::write(&source, b"kept").unwrap();
+	let mut fallback_name = "n".repeat(limit - 1);
+	fallback_name.push('~');
+	let fallback = fixture.path().join(fallback_name);
+	let choose = || super::backup_path_with_limit(
+		&filesystem,
+		BackupMode::Numbered,
+		&source,
+		"~",
+		true,
+		|| super::name_limit_at(directory.as_fd()),
+	);
+	assert_eq!(choose(), Ok(Some(fallback.clone())));
+	assert_eq!(choose(), backup_path(&filesystem, BackupMode::Numbered, &source, "~", true));
+	fs::write(&fallback, b"older").unwrap();
+	assert_eq!(choose(), Err(BackupExists));
+	assert_eq!(fs::read(&fallback).unwrap(), b"older");
+	assert_eq!(fs::read(&source).unwrap(), b"kept");
+}

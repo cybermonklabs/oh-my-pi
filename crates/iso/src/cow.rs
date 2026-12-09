@@ -24,6 +24,7 @@
 //! ```
 
 use std::{
+	borrow::Cow,
 	fs::{self, File, Metadata},
 	io,
 	path::{Path, PathBuf},
@@ -100,7 +101,9 @@ fn clone_file_with(src: CloneSource<'_>, dst: &Path) -> io::Result<File> {
 	match existing {
 		None => src.clone_new(dst),
 		// Swap the file a symlinked `dst` names, as an in-place copy writes it.
-		Some(metadata) => clone_over(src, &fs::canonicalize(dst)?, &metadata),
+		Some(metadata) => {
+			clone_over(src, &Destination::Path(Cow::Owned(fs::canonicalize(dst)?)), &metadata)
+		},
 	}
 }
 
@@ -171,7 +174,7 @@ const fn clone_of(dst: File) -> File {
 /// A path opened only when cloning starts, or a descriptor the caller owns.
 enum CloneSource<'a> {
 	Path(&'a Path),
-	#[cfg(any(target_os = "linux", target_os = "android", windows))]
+	#[cfg(any(unix, windows))]
 	Open(&'a File),
 }
 
@@ -181,6 +184,17 @@ impl CloneSource<'_> {
 			Self::Path(src) => clone_new(src, dst).map(clone_of),
 			#[cfg(any(target_os = "linux", target_os = "android", windows))]
 			Self::Open(src) => clone_new_from(src, dst),
+			#[cfg(target_os = "macos")]
+			Self::Open(src) => {
+				use std::os::unix::ffi::OsStrExt as _;
+				let name = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
+				clone_new_at(src, libc::AT_FDCWD, &name)
+			},
+			#[cfg(all(
+				unix,
+				not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+			))]
+			Self::Open(_) => Err(unsupported("copy-on-write cloning is not implemented on this platform")),
 		}
 	}
 
@@ -198,32 +212,44 @@ impl CloneSource<'_> {
 /// clone takes `dst`'s owner and mode through its own descriptor before the
 /// rename, and is returned open. A `dst` with other hard links is cloned
 /// into instead ([`clone_in_place`]).
-fn clone_over(src: CloneSource<'_>, dst: &Path, metadata: &Metadata) -> io::Result<File> {
-	let file = fs::OpenOptions::new()
-		.write(true)
-		.open(dst)
+fn clone_over(
+	src: CloneSource<'_>,
+	dst: &Destination<'_>,
+	metadata: &Metadata,
+) -> io::Result<File> {
+	let file = dst
+		.open_write()
 		.map_err(|_| unsupported("destination is not writable"))?;
+	clone_over_open(src, dst, metadata, file)
+}
+
+fn clone_over_open(
+	src: CloneSource<'_>,
+	dst: &Destination<'_>,
+	metadata: &Metadata,
+	file: File,
+) -> io::Result<File> {
 	if link_count(&file, metadata)? != 1 {
 		return clone_in_place(src, dst, file, metadata);
 	}
 	drop(file);
 
-	let temp = temp_beside(dst);
-	let clone = src.clone_new(&temp)?;
+	let temp = dst.temporary();
+	let clone = temp.clone_new(src)?;
 	#[cfg(test)]
 	AFTER_CLONE.with_borrow_mut(|hook| {
 		if let Some(hook) = hook.as_mut() {
-			hook(&temp);
+			hook(temp.display());
 		}
 	});
 	let swapped = (|| {
 		#[cfg(unix)]
 		take_owner(&clone, metadata)?;
 		clone.set_permissions(metadata.permissions())?;
-		fs::rename(&temp, dst)
+		temp.rename_to(dst)
 	})();
 	if swapped.is_err() {
-		let _ = fs::remove_file(&temp);
+		let _ = temp.remove();
 	}
 	swapped.map(|()| clone)
 }
@@ -271,7 +297,7 @@ thread_local! {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn clone_in_place(
 	src: CloneSource<'_>,
-	dst: &Path,
+	dst: &Destination<'_>,
 	file: File,
 	metadata: &Metadata,
 ) -> io::Result<File> {
@@ -297,7 +323,7 @@ fn clone_in_place(
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn clone_in_place(
 	_src: CloneSource<'_>,
-	_dst: &Path,
+	_dst: &Destination<'_>,
 	_file: File,
 	_metadata: &Metadata,
 ) -> io::Result<File> {
@@ -324,11 +350,13 @@ fn clone_in_place(
 /// readable destination and one backup: four clone descriptors, independent
 /// of tree depth, not a count of the caller's other descriptors.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn clone_shrinking(src: &File, dst: &Path, file: File, metadata: &Metadata) -> io::Result<File> {
-	use std::os::unix::{
-		fs::{MetadataExt as _, OpenOptionsExt as _},
-		io::AsRawFd as _,
-	};
+fn clone_shrinking(
+	src: &File,
+	dst: &Destination<'_>,
+	file: File,
+	metadata: &Metadata,
+) -> io::Result<File> {
+	use std::os::unix::{fs::MetadataExt as _, io::AsRawFd as _};
 
 	// `file` is open for writing only: its data is read through a second
 	// descriptor of the same file, which must be the one `metadata` describes.
@@ -349,13 +377,8 @@ fn clone_shrinking(src: &File, dst: &Path, file: File, metadata: &Metadata) -> i
 	if (now.dev(), now.ino()) != (written.dev(), written.ino()) {
 		return Err(unsupported("destination was replaced during the clone"));
 	}
-	let kept_path = temp_beside(dst);
-	let kept = fs::OpenOptions::new()
-		.read(true)
-		.write(true)
-		.create_new(true)
-		.mode(0o600)
-		.open(&kept_path)?;
+	let kept_path = dst.temporary();
+	let kept = kept_path.open_new(true)?;
 	let mut keep = false;
 	let result = (|| {
 		imp::clone_into(&current, &kept)?;
@@ -375,7 +398,7 @@ fn clone_shrinking(src: &File, dst: &Path, file: File, metadata: &Metadata) -> i
 					"{}; putting the destination's data back failed too ({}), and it is kept in '{}'",
 					strerror(&err),
 					strerror(&restore),
-					kept_path.display()
+					kept_path.display().display()
 				)));
 			}
 			return Err(err);
@@ -384,7 +407,7 @@ fn clone_shrinking(src: &File, dst: &Path, file: File, metadata: &Metadata) -> i
 	})();
 	drop(kept);
 	if !keep {
-		let _ = fs::remove_file(&kept_path);
+		let _ = kept_path.remove();
 	}
 	result.map(|()| file)
 }
@@ -492,17 +515,7 @@ pub(crate) fn clone_new(src: &Path, dst: &Path) -> io::Result<(File, File)> {
 /// Exclusive creation and clone cleanup shared by path and open sources.
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn clone_new_from(src: &File, dst: &Path) -> io::Result<File> {
-	let mut options = fs::OpenOptions::new();
-	options.write(true).create_new(true);
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	let dst_file = options.open(dst)?;
-	if let Err(err) = imp::clone_into(src, &dst_file) {
-		drop(dst_file);
-		let _ = fs::remove_file(dst);
-		return Err(err);
-	}
-	Ok(dst_file)
+	clone_new_from_target(src, &Destination::Path(Cow::Borrowed(dst)))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
@@ -705,6 +718,228 @@ mod imp {
 	}
 }
 
+/// A path destination, or a leaf in a directory the caller already holds.
+/// Descriptor-relative transactions use exactly the same replacement and
+/// shrinking/rollback code as the path API.
+enum Destination<'a> {
+	Path(Cow<'a, Path>),
+	#[cfg(unix)]
+	At {
+		dir:     std::os::fd::BorrowedFd<'a>,
+		name:    Cow<'a, std::ffi::CStr>,
+		display: Cow<'a, Path>,
+	},
+}
+
+impl Destination<'_> {
+	fn display(&self) -> &Path {
+		match self {
+			Self::Path(path) => path,
+			#[cfg(unix)]
+			Self::At { display, .. } => display,
+		}
+	}
+
+	fn temporary(&self) -> Self {
+		let path = temp_beside(self.display());
+		match self {
+			Self::Path(_) => Self::Path(Cow::Owned(path)),
+			#[cfg(unix)]
+			Self::At { dir, .. } => {
+				use std::os::unix::ffi::OsStrExt as _;
+				let name =
+					std::ffi::CString::new(path.file_name().expect("temporary has a name").as_bytes())
+						.expect("a generated temporary name has no NUL");
+				Self::At { dir: *dir, name: Cow::Owned(name), display: Cow::Owned(path) }
+			},
+		}
+	}
+
+	fn open_write(&self) -> io::Result<File> {
+		match self {
+			Self::Path(path) => fs::OpenOptions::new().write(true).open(path),
+			#[cfg(unix)]
+			Self::At { dir, name, .. } => {
+				use std::os::fd::AsRawFd as _;
+				open_at(dir.as_raw_fd(), name, libc::O_WRONLY, 0)
+			},
+		}
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android", windows))]
+	fn open_new(&self, read: bool) -> io::Result<File> {
+		match self {
+			Self::Path(path) => {
+				let mut options = fs::OpenOptions::new();
+				options.read(read).write(true).create_new(true);
+				#[cfg(unix)]
+				std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+				options.open(path)
+			},
+			#[cfg(unix)]
+			Self::At { dir, name, .. } => {
+				use std::os::fd::AsRawFd as _;
+				let access = if read { libc::O_RDWR } else { libc::O_WRONLY };
+				open_at(dir.as_raw_fd(), name, access | libc::O_CREAT | libc::O_EXCL, 0o600)
+			},
+		}
+	}
+
+	fn clone_new(&self, src: CloneSource<'_>) -> io::Result<File> {
+		match self {
+			Self::Path(path) => src.clone_new(path),
+			#[cfg(unix)]
+			Self::At { dir, name, .. } => {
+				#[cfg(any(target_os = "linux", target_os = "android"))]
+				{
+					let _ = (dir, name);
+					src.with_open(|src| clone_new_from_target(src, self))
+				}
+				#[cfg(target_os = "macos")]
+				{
+					use std::os::fd::AsRawFd as _;
+					match src {
+						CloneSource::Open(src) => clone_new_at(src, dir.as_raw_fd(), name),
+						CloneSource::Path(src) => clone_new_at(&File::open(src)?, dir.as_raw_fd(), name),
+					}
+				}
+				#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+				{
+					let _ = (src, dir, name);
+					Err(unsupported("copy-on-write cloning is not implemented on this platform"))
+				}
+			},
+		}
+	}
+
+	fn rename_to(&self, destination: &Self) -> io::Result<()> {
+		match (self, destination) {
+			(Self::Path(from), Self::Path(to)) => fs::rename(from, to),
+			#[cfg(unix)]
+			(Self::At { dir: from_dir, name: from, .. }, Self::At { dir: to_dir, name: to, .. }) => {
+				use std::os::fd::AsRawFd as _;
+				// SAFETY: both directories and both NUL-terminated names stay live.
+				at_result(unsafe {
+					libc::renameat(from_dir.as_raw_fd(), from.as_ptr(), to_dir.as_raw_fd(), to.as_ptr())
+				})
+			},
+			#[cfg(unix)]
+			_ => Err(io::Error::from_raw_os_error(libc::EXDEV)),
+		}
+	}
+
+	fn remove(&self) -> io::Result<()> {
+		match self {
+			Self::Path(path) => fs::remove_file(path),
+			#[cfg(unix)]
+			Self::At { dir, name, .. } => {
+				use std::os::fd::AsRawFd as _;
+				// SAFETY: the directory and NUL-terminated name stay live.
+				at_result(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) })
+			},
+		}
+	}
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+fn clone_new_from_target(src: &File, destination: &Destination<'_>) -> io::Result<File> {
+	let file = destination.open_new(false)?;
+	if let Err(error) = imp::clone_into(src, &file) {
+		drop(file);
+		let _ = destination.remove();
+		return Err(error);
+	}
+	Ok(file)
+}
+
+/// Descriptor-relative destination form of [`clone_file`], reusing an open
+/// source rather than reopening its path. `name` must be one non-symlink leaf;
+/// the caller resolves a destination symlink before handing over its directory
+/// authority. `display` is used only in an error naming a kept rollback file.
+///
+/// # Errors
+///
+/// As [`clone_file`]. A changed destination is refused before replacement.
+#[cfg(unix)]
+pub fn clone_file_from_at(
+	src: &File,
+	dir: std::os::fd::BorrowedFd<'_>,
+	name: &std::ffi::CStr,
+	display: &Path,
+) -> io::Result<File> {
+	use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+	let destination =
+		Destination::At { dir, name: Cow::Borrowed(name), display: Cow::Borrowed(display) };
+	let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+	// SAFETY: stat points to writable storage; name and dir stay live.
+	let result = unsafe {
+		libc::fstatat(dir.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+	};
+	if result != 0 {
+		let error = io::Error::last_os_error();
+		return if error.kind() == io::ErrorKind::NotFound {
+			destination.clone_new(CloneSource::Open(src))
+		} else {
+			Err(error)
+		};
+	}
+	// SAFETY: fstatat succeeded and initialized stat.
+	let stat = unsafe { stat.assume_init() };
+	if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+		return Err(unsupported("destination is not a regular file"));
+	}
+	let file = destination
+		.open_write()
+		.map_err(|_| unsupported("destination is not writable"))?;
+	let metadata = file.metadata()?;
+	#[allow(clippy::unnecessary_cast, reason = "libc stat field widths differ across Unix")]
+	let before = (stat.st_dev as u64, stat.st_ino as u64);
+	if (metadata.dev(), metadata.ino()) != before {
+		return Err(unsupported("destination was replaced during the clone"));
+	}
+	clone_over_open(CloneSource::Open(src), &destination, &metadata, file)
+}
+
+#[cfg(unix)]
+fn at_result(result: libc::c_int) -> io::Result<()> {
+	(result == 0)
+		.then_some(())
+		.ok_or_else(io::Error::last_os_error)
+}
+
+#[cfg(unix)]
+fn open_at(
+	dir: libc::c_int,
+	name: &std::ffi::CStr,
+	flags: libc::c_int,
+	mode: u32,
+) -> io::Result<File> {
+	use std::os::fd::FromRawFd as _;
+	// SAFETY: name is NUL-terminated; flags/mode are ordinary openat inputs.
+	let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, mode) };
+	if fd < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: openat returned a new descriptor owned only here.
+	Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "macos")]
+fn clone_new_at(src: &File, dir: libc::c_int, name: &std::ffi::CStr) -> io::Result<File> {
+	use std::os::fd::AsRawFd as _;
+	unsafe extern "C" {
+		fn fclonefileat(
+			src: libc::c_int,
+			dir: libc::c_int,
+			name: *const libc::c_char,
+			flags: u32,
+		) -> libc::c_int;
+	}
+	// SAFETY: src and dir stay live; name is NUL-terminated.
+	at_result(unsafe { fclonefileat(src.as_raw_fd(), dir, name.as_ptr(), 0) })?;
+	open_at(dir, name, libc::O_RDONLY | libc::O_NOFOLLOW, 0)
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 mod tests {
 	use std::{
@@ -837,7 +1072,8 @@ mod tests {
 			for _ in 2..budget {
 				drop(held.pop().expect("a reserved helper descriptor slot"));
 			}
-			let got = super::clone_shrinking(&source, &dst, file, &metadata).map(drop);
+			let destination = super::Destination::Path(super::Cow::Borrowed(dst.as_path()));
+			let got = super::clone_shrinking(&source, &destination, file, &metadata).map(drop);
 			drop(source);
 			drop(held);
 			let want = if budget == 3 {
@@ -1179,5 +1415,76 @@ mod tests {
 			}
 		}
 		assert!(failures.is_empty(), "{}", failures.join("\n"));
+	}
+
+	/// The fd destination uses the same transaction for new files, replacement
+	/// and hard-linked rollback, including a kept recovery file when both ways
+	/// back fail. The kernel remains the oracle on a filesystem without clones.
+	#[test]
+	fn descriptor_destinations_keep_replacement_and_rollback() {
+		use std::os::fd::AsFd as _;
+
+		let temp = Scratch::under(&std::env::temp_dir()).unwrap();
+		let src = temp.0.join("a");
+		let dst = temp.0.join("b");
+		let other = temp.0.join("c");
+		fs::write(&src, b"new").unwrap();
+		let answer = kernel(&src, &temp.0);
+		let source = File::open(&src).unwrap();
+		let directory = File::open(&temp.0).unwrap();
+		for links in [0, 1, 2] {
+			for planted in 0..=3 {
+				if links != 2 && planted != 0 {
+					continue;
+				}
+				if links != 0 {
+					fs::write(&dst, b"older").unwrap();
+				}
+				if links == 2 {
+					fs::hard_link(&dst, &other).unwrap();
+				}
+				let before = names(&temp.0);
+				FAIL_AFTER_EMPTYING.set(planted);
+				let result = super::clone_file_from_at(&source, directory.as_fd(), c"b", &dst);
+				FAIL_AFTER_EMPTYING.set(0);
+				let kept: Vec<_> = names(&temp.0)
+					.into_iter()
+					.filter(|name| !before.contains(name) && name != "b")
+					.collect();
+				if answer.is_none() && planted == 3 {
+					let error = result.unwrap_err().to_string();
+					assert_eq!(kept.len(), 1);
+					let recovery = temp.0.join(&kept[0]);
+					assert!(error.contains(&recovery.display().to_string()), "{error}");
+					assert_eq!(fs::read(&recovery).unwrap(), b"older");
+					assert_eq!(fs::metadata(&recovery).unwrap().mode() & 0o7777, 0o600);
+					assert_eq!(fs::read(&dst).unwrap(), b"");
+					assert_eq!(fs::read(&other).unwrap(), b"");
+					fs::remove_file(recovery).unwrap();
+				} else {
+					let expected = answer.or_else(|| (planted != 0).then_some(libc::ENOSPC));
+					assert_eq!(
+						result.map(drop).map_err(|error| error.raw_os_error()),
+						expected.map_or(Ok(()), |code| Err(Some(code)))
+					);
+					assert!(kept.is_empty(), "{kept:?}");
+					if expected.is_none() {
+						assert_eq!(fs::read(&dst).unwrap(), b"new");
+					} else if links == 0 {
+						assert!(!dst.exists());
+					} else {
+						assert_eq!(fs::read(&dst).unwrap(), b"older");
+					}
+				}
+				if links == 2 {
+					assert_eq!(fs::metadata(&dst).unwrap().ino(), fs::metadata(&other).unwrap().ino());
+					assert_eq!(fs::read(&dst).unwrap(), fs::read(&other).unwrap());
+					fs::remove_file(&other).unwrap();
+				}
+				if dst.exists() {
+					fs::remove_file(&dst).unwrap();
+				}
+			}
+		}
 	}
 }

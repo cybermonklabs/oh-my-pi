@@ -83,6 +83,19 @@ impl Level {
 			.unwrap();
 		contents
 	}
+
+	#[cfg(any(feature = "util.cp", feature = "util.mv"))]
+	fn entry_count(self) -> usize {
+		let mut dir = rustix::fs::Dir::new(self.0).unwrap();
+		let mut count = 0;
+		while let Some(entry) = dir.read() {
+			let entry = entry.unwrap();
+			if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+				count += 1;
+			}
+		}
+		count
+	}
 }
 
 /// `openat(at, name, flags)`, with mode 0644 for a created file.
@@ -118,8 +131,7 @@ pub(crate) fn assert_file_chain(copy: &std::path::Path, depth: usize) {
 		assert_eq!(level.read("f"), number.to_string().as_bytes(), "level {number}");
 		level = level.dir("d");
 	}
-	let last: PathBuf = (0..depth).fold(copy.to_path_buf(), |path, _| path.join("d"));
-	assert_eq!(std::fs::read_dir(last).unwrap().count(), 0, "the last level is empty");
+	assert_eq!(level.entry_count(), 0, "the last level is empty");
 }
 
 /// Restores the process's descriptor limit before fixture cleanup runs.
