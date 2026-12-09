@@ -1194,6 +1194,26 @@ async function writeDifferencesRecord(permitted: readonly PermittedDifference[])
 	await Bun.write(target, `${JSON.stringify(record, null, 2)}\n`);
 }
 
+/**
+ * The complete failure record: every failure line, every member not executed and each
+ * fixture's comparison, with nothing capped. It only writes a file; it disables no assertion.
+ */
+async function writeFailuresRecord(
+	failures: readonly string[],
+	unexecuted: readonly string[],
+	comparisons: readonly FixtureComparison[],
+): Promise<void> {
+	const target = process.env.OMP_METADATA_FAILURES_OUT;
+	if (!target) return;
+	const record = {
+		bun: { version: Bun.version, revision: Bun.revision },
+		failureLines: failures,
+		notExecuted: unexecuted,
+		comparisons,
+	};
+	await Bun.write(target, `${JSON.stringify(record, null, 2)}\n`);
+}
+
 let executableDigestPromise: Promise<string> | undefined;
 function executableDigest(): Promise<string> {
 	executableDigestPromise ??= (async () => {
@@ -1411,6 +1431,7 @@ describe("H2 metadata operations and wrapper arity", () => {
 			}
 			await writeDifferencesRecord(comparisons.flatMap(comparison => comparison.permitted));
 			const failures = failureLines(comparisons, unexecuted);
+			await writeFailuresRecord(failures, unexecuted, comparisons);
 			expect(failures.length, failureText(failures)).toBe(0);
 		},
 		INVENTORY_TIMEOUT_MS,
