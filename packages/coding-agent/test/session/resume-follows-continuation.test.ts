@@ -213,14 +213,15 @@ async function divergedWithContinuationWrittenLast(original?: string): Promise<F
 /** A terminal with no record of its last session: `--continue` picks the most recently written file. */
 const forgetLastSessions = () => fs.rm(getTerminalSessionsDir(), { recursive: true, force: true });
 
-type By = "path" | "id" | "continue";
+type By = "path" | "id prefix" | "continue";
 
 async function argsFor(by: By, original: string): Promise<Partial<Args>> {
 	if (by === "continue") return { continue: true, sessionDir: tempDir.path() };
 	if (by === "path") return { resume: original };
 	const sessionId = await readSessionHeaderId(original);
 	if (!sessionId) throw new Error("Expected a session id");
-	return { resume: sessionId, sessionDir: tempDir.path() };
+	// Whole UUIDs open exactly that session; continuation-following uses a prefix.
+	return { resume: sessionId.slice(0, -1), sessionDir: tempDir.path() };
 }
 
 /** Start up as the CLI would with `args`; `inspect` sees the live session before it closes. */
@@ -268,13 +269,13 @@ describe("--resume of a session that continued in a sibling file", () => {
 	// `continue`: the old file holds the holder's exit record, so it is the most recently written file.
 	it.each([
 		["path", undefined, false],
-		["id", undefined, false],
+		["id prefix", undefined, false],
 		["continue", undefined, false],
 		["path", "warm", false],
 		["path", "compact", false],
 		// Conflict recovery leaves a file that no longer reads as its session as it found it.
 		["path", undefined, true],
-		["id", undefined, true],
+		["id prefix", undefined, true],
 	] as const)(
 		"resumes the continuation, not the superseded file, by %s (idle write: %p, unreadable original: %p)",
 		async (by, idle, unreadable) => {
@@ -491,14 +492,14 @@ describe("--resume of a session that continued in a sibling file", () => {
 		expect(scanned).not.toContain(sibling);
 	});
 
-	it("follows the continuation of the id a replaced file is named for, and resumes that file by path as what it holds", async () => {
+	it("follows the continuation of the id prefix a replaced file is named for, and resumes that file by path as what it holds", async () => {
 		const { original, continuation } = await moveOff();
-		const byId = await argsFor("id", original);
+		const byId = await argsFor("id prefix", original);
 		// Another session's journal now sits at the original's path.
 		using otherDir = TempDir.createSync("@omp-resume-continuation-other-");
 		await Bun.write(original, await Bun.file(await createSession(otherDir)).text());
 		const otherId = await readSessionHeaderId(original);
-		expect(otherId).not.toBe(byId.resume);
+		expect(otherId?.startsWith(byId.resume as string)).toBe(false);
 
 		expect((await startup(byId)).file).toBe(continuation);
 		const byPath = await startup({ resume: original });

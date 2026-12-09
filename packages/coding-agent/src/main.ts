@@ -123,14 +123,17 @@ import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
+import { WHOLE_SESSION_ID_RE } from "./session/session-id-format";
 import {
 	findSessionContinuation,
+	findUnlistedSessionContinuation,
 	type PickerListing,
 	readFamilyTree,
 	readSessionInfo,
 	resolveExplicitSessionId,
 	resolveResumeTarget,
 	resolveResumableSession,
+	type ResumeTarget,
 	type SessionContinuation,
 	SessionIdError,
 	type SessionInfo,
@@ -1006,13 +1009,14 @@ const SESSION_ID_HINT =
 /**
  * Makes `--session-id <id>` naming a saved session a `--resume <id>`, so the launch opens that session as `--resume`
  * does: only in `--session-dir` when given, else this project's sessions, then every project's. An unused id stays
- * to start a new session under it, as it always does with `--fork` and `--no-session`. Runs before startup reads
- * which session the launch selects; repeated calls change nothing.
+ * to start a new session under it, as it always does with `--fork` and `--no-session`. Returns the exact
+ * target selected for a saved id, including a replaced file's continuation, so startup opens that same file.
+ * Runs before startup reads which session the launch selects; repeated calls change no flags.
  * @throws SessionResolutionError beside `--continue`, `--resume` or `--restore`, or for an id that is not a
  *   lowercase UUID or that it cannot start: a session outside `--session-dir`, the `--fork`/`--no-session` target,
  *   or a running process before its first write already carries it.
  */
-export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<void> {
+export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<ResumeTarget | undefined> {
 	const { sessionId } = parsed;
 	if (sessionId === undefined) return;
 	if (parsed.continue || parsed.resume !== undefined) {
@@ -1027,8 +1031,15 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
 		});
 		if (action === "resume") {
+			const match = await resolveResumableSession(sessionId, cwd, parsed.sessionDir, { exactId: true });
+			const continuation = match
+				? undefined
+				: await findUnlistedSessionContinuation(sessionId, cwd, parsed.sessionDir, { exactId: true });
+			const target = match ?? (continuation ? { session: continuation.session, continuation } : undefined);
+			if (!target) throw sessionNotFound(sessionId);
 			parsed.resume = sessionId;
 			parsed.sessionId = undefined;
+			return target;
 		}
 	} catch (err) {
 		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
@@ -1312,9 +1323,11 @@ export async function createSessionManager(
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
+		/** The saved-id lookup already performed before startup read the normalized flags. */
+		normalizedSessionIdTarget?: ResumeTarget;
 	} = {},
 ): Promise<SessionManager | undefined> {
-	await normalizeSessionIdArg(parsed, cwd);
+	const sessionIdTarget = (await normalizeSessionIdArg(parsed, cwd)) ?? options.normalizedSessionIdTarget;
 	const { sessionDir, sessionId } = parsed;
 	if (parsed.fork) {
 		if (parsed.noSession) throw new SessionResolutionError("--fork requires session persistence");
@@ -1359,7 +1372,11 @@ export async function createSessionManager(
 			// A copy whose conversation moved to another machine continues as a fork.
 			return await forkIfMovedAway(manager, sessionDir);
 		}
-		const target = await resolveResumeTarget(sessionArg, cwd, sessionDir);
+		const target: ResumeTarget | undefined =
+			sessionIdTarget ??
+			(WHOLE_SESSION_ID_RE.test(sessionArg)
+				? await resolveResumableSession(sessionArg, cwd, sessionDir)
+				: await resolveResumeTarget(sessionArg, cwd, sessionDir));
 		if (!target) throw sessionNotFound(sessionArg);
 		if (target.continuation) options.onSessionContinuation?.(target.continuation);
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
@@ -1994,7 +2011,9 @@ export async function runRootCommand(
 		let scopedModels = await logger.time("resolveModelScope", resolveStartupScopedModels);
 
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
-		await exitOnSessionResolutionError(() => normalizeSessionIdArg(parsedArgs, cwd));
+		const normalizedSessionIdTarget = await exitOnSessionResolutionError(() =>
+			normalizeSessionIdArg(parsedArgs, cwd),
+		);
 
 		const explicitSessionSelection = Boolean(
 			parsedArgs.continue ||
@@ -2071,6 +2090,7 @@ export async function runRootCommand(
 						isProtocolMode ? keepSessionInPlace : promptMoveSession,
 						{
 							nativeFlagOwnership: "preliminary",
+							normalizedSessionIdTarget,
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
 						},
 					),

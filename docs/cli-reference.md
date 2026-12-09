@@ -84,7 +84,7 @@ Argument handling:
 | Flag                                    | Description                                                                                                                                                                                                                                                                                                   |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--continue`, `-c`                      | Continue the previous session.                                                                                                                                                                                                                                                                                |
-| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A full session ID matches only the session with exactly that ID; a shorter prefix matches by prefix, an exact ID first.                                                                                                    |
+| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A whole session ID opens only a matching header, without following continuations (see below); shorter prefixes prefer an exact ID. |
 | `--restore [id]`                        | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore). |
 | `--fork <session>`                      | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md).                                                                                                                                                                   |
 | `--session-id <uuid>`                   | Open the saved session with this ID (a lowercase UUID) as `--resume <uuid>` does, or start a new session under it when none exists, so a launcher can pass the same ID every time. With `--session-dir`, it looks only there. `--fork` and `--no-session` always start a session under the ID, which must then be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is unused where it looked but taken elsewhere. The provider session ID follows it unless `--provider-session-id` is set. |
@@ -99,6 +99,17 @@ are mutually exclusive and cannot be combined with `--continue`, `--resume`,
 or `--fork`. `--session-id` cannot be combined with `--continue`, `--resume`,
 `--restore`, foreign-session imports, or `--mode acp`; it can name a new `--fork`
 or `--no-session` session.
+
+A whole session ID (`8-4-4-4-12` hex digits, either case) given to `--resume`
+or `--fork` opens only a session whose header holds that ID. The lookup checks
+the launch directory's session directory first, then, without `--session-dir`,
+each project directory under the sessions root. In each scope it reads files
+named `<time>_<id>.jsonl` for that ID before files whose names hold no ID
+(`current.jsonl`); it never reads a file named for another ID.
+`--session-id` uses the same lookup. If no file holds the ID and a file named
+for it holds another session or no longer parses, `--resume <id>` fails with
+`Session "<id>" not found.`; `--session-id <id>` opens the copy that continues
+the named session, when one exists. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 

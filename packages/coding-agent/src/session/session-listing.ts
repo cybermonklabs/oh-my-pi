@@ -28,7 +28,7 @@ import {
 	type SessionOrigin,
 	resolveSessionLeafId,
 } from "./session-entries";
-import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
+import { CANONICAL_SESSION_ID_RE, WHOLE_SESSION_ID_RE } from "./session-id-format";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
@@ -1457,8 +1457,9 @@ export interface ResumeTarget {
  * A key that matched only a file's name asks for the session that name
  * records, so a file that now holds another session is followed to the copies
  * that continue the named one. A file that no longer reads as a session is
- * not listed at all; it is found here by its generated name, in the same
- * scopes the listing searched.
+ * not listed at all, and a whole id matches no file holding another session.
+ * Such a file is found here by its generated name, in the same scopes the
+ * lookup searched.
  */
 export async function resolveResumeTarget(
 	sessionArg: string,
@@ -1479,30 +1480,37 @@ export async function resolveResumeTarget(
 /**
  * For a resume key that matched no listed session: the copy to resume of a
  * session whose file, found by `idPrefix` in its generated name, no longer
- * reads as a session (it was replaced; see {@link findSessionContinuation}).
- * The session listing skips such a file, but the copies that continue it
- * still name its id. Looks in `sessionDir` (else `cwd`'s default session
- * directory) and then, when the global fallback applies, in every project
- * directory, as {@link resolveResumableSession} does.
+ * holds that session (it was replaced; see {@link findSessionContinuation}).
+ * The files are picked by name, case aside, from the local directory first,
+ * then, when global fallback applies, from every project directory.
  */
-async function findUnlistedSessionContinuation(
+export async function findUnlistedSessionContinuation(
 	idPrefix: string,
 	cwd: string,
 	sessionDir: string | undefined,
-	options: ResolveResumableSessionOptions,
+	options: ResolveResumableSessionOptions = {},
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<SessionContinuation | undefined> {
 	const prefix = idPrefix.toLowerCase();
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
 	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
-	const exactOnly = options.exactId === true || CANONICAL_SESSION_ID_RE.test(prefix);
+	const exactOnly = options.exactId === true || WHOLE_SESSION_ID_RE.test(idPrefix);
+	const namedForKey = (file: string): boolean => {
+		const id = parseSessionFileName(file)?.id.toLowerCase();
+		return exactOnly ? id === prefix : id?.startsWith(prefix) === true;
+	};
+	const followed = new Set<string>();
 	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
 		const files =
-			scope === "local" ? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`) : await findSessionFiles(prefix);
+			scope === "local"
+				? storage.listFilesSync(localDir, "*.jsonl").filter(namedForKey)
+				: await pickProjectSessionFiles(getSessionsDir(), namedForKey);
 		for (const file of files) {
-			const id = parseSessionFileName(file)?.id;
-			if (!(exactOnly ? id === prefix : id?.startsWith(prefix))) continue;
+			// The sessions root holds the local directory too.
+			const key = path.resolve(file);
+			if (followed.has(key)) continue;
+			followed.add(key);
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
 			if (continuation) return continuation;
 		}
@@ -2037,11 +2045,11 @@ export function assertSessionIdFormat(sessionId: string): void {
 	}
 }
 
-/** Keep generated-name reservations, including unlisted continuations, and also find ids in renamed journals. */
+/** Keep generated-name reservations and discover header ids in journals whose names record no id. */
 async function hasExactSessionId(files: string[], sessionId: string, storage: SessionStorage): Promise<boolean> {
-	if (files.some(file => sessionIdFromSessionPath(file) === sessionId)) return true;
+	if (files.some(file => parseSessionFileName(file)?.id.toLowerCase() === sessionId)) return true;
 	const matches = await mapSessionFiles(
-		files,
+		files.filter(file => parseSessionFileName(file) === undefined),
 		async file => (await readSessionListHeader(file, storage))?.id.toLowerCase() === sessionId,
 	);
 	return matches.includes(true);
@@ -2144,7 +2152,7 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 function findResumeMatch(sessions: SessionInfo[], sessionArg: string, exactId: boolean): SessionInfo | undefined {
 	const normalizedArg = sessionArg.toLowerCase();
 	const exact = sessions.find(session => session.id.toLowerCase() === normalizedArg);
-	if (exact || exactId || CANONICAL_SESSION_ID_RE.test(normalizedArg)) return exact;
+	if (exact || exactId || WHOLE_SESSION_ID_RE.test(sessionArg)) return exact;
 	return sessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 }
 
@@ -2152,7 +2160,7 @@ function findResumeMatch(sessions: SessionInfo[], sessionArg: string, exactId: b
 export interface ResolveResumableSessionOptions {
 	/** Search default global session buckets after the active/custom session directory misses. */
 	allowGlobalFallback?: boolean;
-	/** Match only a session whose id is the key, never one whose id or file name starts with it. */
+	/** Match only a header id equal to the key; a whole session id always matches this way. */
 	exactId?: boolean;
 }
 
@@ -2161,8 +2169,73 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
 }
 
 /**
- * The session a resume key (an id, id prefix, or file name prefix) names: first in `sessionDir` (else `cwd`'s
- * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory.
+ * Project files selected by name alone. Keep the listing's bucket traversal:
+ * symlinked buckets are skipped and each physical file is kept once.
+ */
+async function pickProjectSessionFiles(sessionsRoot: string, pick: (file: string) => boolean): Promise<string[]> {
+	return await dedupeRealPaths((await scanBucketFiles(sessionsRoot, "*.jsonl")).filter(pick));
+}
+
+/**
+ * Read files named for the whole id first, then files whose names record no
+ * id. Only a matching header is a hit; another id's named file is never read.
+ */
+async function findSessionByIdName(
+	sessionArg: string,
+	files: readonly string[],
+	storage: SessionStorage,
+): Promise<SessionInfo | undefined> {
+	const id = sessionArg.toLowerCase();
+	const named: string[] = [];
+	const unnamed: string[] = [];
+	for (const file of files) {
+		const name = parseSessionFileName(file);
+		if (!name) unnamed.push(file);
+		else if (name.id.toLowerCase() === id) named.push(file);
+	}
+	return (
+		findResumeMatch(await collectSessionsFromFiles(named, storage, true), sessionArg, true) ??
+		findResumeMatch(await collectSessionsFromFiles(unnamed, storage, true), sessionArg, true)
+	);
+}
+
+/** Look up a whole id locally first, without reading any other session's named file. */
+async function resolveWholeSessionId(
+	sessionArg: string,
+	localDir: string,
+	globalToo: boolean,
+	storage: SessionStorage,
+): Promise<ResolvedSessionMatch | undefined> {
+	let localFiles: string[] = [];
+	try {
+		localFiles = await listSessionDirFiles(localDir, storage);
+	} catch {
+		// Unlistable: nothing local to read.
+	}
+	const local = await findSessionByIdName(sessionArg, localFiles, storage);
+	if (local) return { session: local, scope: "local" };
+	if (!globalToo) return undefined;
+	const id = sessionArg.toLowerCase();
+	const ownDir = path.resolve(localDir);
+	let globalFiles: string[] = [];
+	try {
+		globalFiles = await pickProjectSessionFiles(getSessionsDir(), file => {
+			if (path.resolve(path.dirname(file)) === ownDir) return false;
+			const name = parseSessionFileName(file);
+			return name === undefined || name.id.toLowerCase() === id;
+		});
+	} catch {
+		// Unlistable: nothing global to read.
+	}
+	const global = await findSessionByIdName(sessionArg, globalFiles, storage);
+	return global ? { session: global, scope: "global" } : undefined;
+}
+
+/**
+ * The session a resume key names: local first, then, without `sessionDir` or with
+ * `allowGlobalFallback`, in every project directory. A whole id (or `exactId`)
+ * reads only files named for it and files whose names hold no id; only its header
+ * id matches. Other keys list sessions and prefer an exact id over a prefix.
  * An explicit key also opens {@link isForeignSession}s, which the listings hide.
  */
 export async function resolveResumableSession(
@@ -2175,18 +2248,22 @@ export async function resolveResumableSession(
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
+	const globalToo = !sessionDir || resolvedOptions.allowGlobalFallback === true;
+	if (resolvedOptions.exactId === true || WHOLE_SESSION_ID_RE.test(sessionArg)) {
+		return await resolveWholeSessionId(sessionArg, localSessionDir, globalToo, storage);
+	}
 	const localSessions = await scanSessionDir(localSessionDir, storage, true);
-	const localMatch = findResumeMatch(localSessions, sessionArg, resolvedOptions.exactId === true);
+	const localMatch = findResumeMatch(localSessions, sessionArg, false);
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
 
-	if (sessionDir && resolvedOptions.allowGlobalFallback !== true) {
+	if (!globalToo) {
 		return undefined;
 	}
 
 	const globalSessions = await scanAllSessions(storage);
-	const globalMatch = findResumeMatch(globalSessions, sessionArg, resolvedOptions.exactId === true);
+	const globalMatch = findResumeMatch(globalSessions, sessionArg, false);
 	if (!globalMatch) {
 		return undefined;
 	}

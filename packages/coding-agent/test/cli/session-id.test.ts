@@ -1,6 +1,7 @@
 /**
  * Launcher-chosen session ids use the current open-or-create path, reserve unwritten sessions,
- * and reject invalid input before session selection. A full resume id never selects a longer id.
+ * and reject invalid input before session selection. A whole resume id opens only its own header id,
+ * from a file named for it or a file whose name records no id, never a longer id or another named file.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -8,8 +9,12 @@ import * as path from "node:path";
 import { type Args, parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { restartArgv } from "@oh-my-pi/pi-coding-agent/cli/flag-tables";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
-import { resolveExplicitSessionId, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { createSessionManager, normalizeSessionIdArg, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
+import {
+	resolveExplicitSessionId,
+	resolveResumableSession,
+	type SessionContinuation,
+} from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import * as sessionPaths from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -22,6 +27,8 @@ const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
 const SESSION_ID = "019ea530-5e55-7000-8000-00000000c0de";
 /** An id that starts with {@link SESSION_ID}: a prefix lookup for that id also matches it. */
 const LONGER_ID = `${SESSION_ID}-later`;
+/** The id of a sibling that continues SESSION_ID. */
+const CONTINUATION_ID = "019ea530-5e55-7000-8000-00000000c0f1";
 /** A second, unrelated session id. */
 const OTHER_ID = "019ea530-5e55-7000-8000-00000000beef";
 const EARLIER = new Date("2026-11-01T10:00:00.000Z");
@@ -29,9 +36,16 @@ const LATER = new Date("2026-11-02T10:00:00.000Z");
 const settings = () => Settings.isolated({ "marketplace.autoUpdate": "off" });
 
 /** A stored session with one exchange, named the way the session manager names its files. */
-async function storeSession(storage: SessionStorage, dir: string, id: string, cwd: string, at: Date): Promise<string> {
+async function storeSession(
+	storage: SessionStorage,
+	dir: string,
+	id: string,
+	cwd: string,
+	at: Date,
+	nameId = id,
+): Promise<string> {
 	storage.ensureDirSync(dir);
-	const file = path.join(dir, `${at.toISOString().replace(/[:.]/g, "-")}_${id}.jsonl`);
+	const file = path.join(dir, `${at.toISOString().replace(/[:.]/g, "-")}_${nameId}.jsonl`);
 	const stamp = at.toISOString();
 	const lines = [
 		{ type: "session", version: 3, id, cwd, timestamp: stamp },
@@ -233,27 +247,24 @@ describe("omp --session-id", () => {
 		}
 	});
 
-	it.each(["current.jsonl", `2026-11-01T10-00-00-000Z_${OTHER_ID}.jsonl`])(
-		"reopens the stored header id from %s instead of creating a duplicate",
-		async name => {
-			using dir = TempDir.createSync("@omp-session-id-renamed-");
-			const storage = new FileSessionStorage();
-			const original = await storeSession(storage, dir.path(), SESSION_ID, dir.path(), EARLIER);
-			const renamed = path.join(dir.path(), name);
-			await storage.rename(original, renamed);
-			const before = fs.readdirSync(dir.path()).sort();
-			const parsed = { ...parseArgs(["--session-id", SESSION_ID]), sessionDir: dir.path() };
-			const manager = await createSessionManager(parsed, dir.path(), settings());
-			try {
-				expect(manager?.getSessionFile()).toBe(renamed);
-				expect(manager?.getSessionId()).toBe(SESSION_ID);
-				expect(manager?.getEntries().filter(entry => entry.type === "message")).toHaveLength(2);
-				expect(fs.readdirSync(dir.path()).sort()).toEqual(before);
-			} finally {
-				await manager?.close();
-			}
-		},
-	);
+	it("reopens the stored header id from current.jsonl instead of creating a duplicate", async () => {
+		using dir = TempDir.createSync("@omp-session-id-renamed-");
+		const storage = new FileSessionStorage();
+		const original = await storeSession(storage, dir.path(), SESSION_ID, dir.path(), EARLIER);
+		const renamed = path.join(dir.path(), "current.jsonl");
+		await storage.rename(original, renamed);
+		const before = fs.readdirSync(dir.path()).sort();
+		const parsed = { ...parseArgs(["--session-id", SESSION_ID]), sessionDir: dir.path() };
+		const manager = await createSessionManager(parsed, dir.path(), settings());
+		try {
+			expect(manager?.getSessionFile()).toBe(renamed);
+			expect(manager?.getSessionId()).toBe(SESSION_ID);
+			expect(manager?.getEntries().filter(entry => entry.type === "message")).toHaveLength(2);
+			expect(fs.readdirSync(dir.path()).sort()).toEqual(before);
+		} finally {
+			await manager?.close();
+		}
+	});
 
 	it.each(["fork", "no-session"] as const)("refuses a stored header id on the create-only %s path", async kind => {
 		using dir = TempDir.createSync("@omp-session-id-header-collision-");
@@ -408,6 +419,18 @@ describe("omp --resume <id>", () => {
 		expect(match?.session.id).toBe(SESSION_ID);
 	});
 
+	it("finds no session for a whole id when the only file named for it holds another session", async () => {
+		using dir = TempDir.createSync("@omp-session-id-resume-name-");
+		const storage = new FileSessionStorage();
+		await storeSession(storage, dir.path(), OTHER_ID, dir.path(), EARLIER, SESSION_ID);
+		for (const options of [{}, { exactId: true }]) {
+			expect(
+				await resolveResumableSession(SESSION_ID, dir.path(), dir.path(), storage, options),
+				JSON.stringify(options),
+			).toBeUndefined();
+		}
+	});
+
 	it("never resumes a session whose id only starts with a full id", async () => {
 		const storage = await sqlStorage();
 		const dir = path.resolve("/sessions/session-id-resume-absent");
@@ -432,5 +455,90 @@ describe("omp --resume <id>", () => {
 		} finally {
 			await manager.close();
 		}
+	});
+});
+
+describe("a whole id whose file no longer holds its session", () => {
+	useTempAgentDir("omp-cli-session-id-replaced-");
+
+	async function storeContinuation(dir: string): Promise<string> {
+		const file = await storeSession(new FileSessionStorage(), dir, CONTINUATION_ID, dir, LATER);
+		const [header = "{}", ...rest] = (await Bun.file(file).text()).split("\n");
+		await Bun.write(
+			file,
+			[
+				JSON.stringify({ ...JSON.parse(header), parentSession: SESSION_ID, continuationOf: SESSION_ID }),
+				...rest,
+			].join("\n"),
+		);
+		return file;
+	}
+
+	for (const held of ["another session", "no session"] as const) {
+		it(`opens the copy that continues it for --session-id, and nothing for --resume, when the file holds ${held}`, async () => {
+			using dir = TempDir.createSync("@omp-session-id-replaced-");
+			const named = path.join(dir.path(), `${EARLIER.toISOString().replace(/[:.]/g, "-")}_${SESSION_ID}.jsonl`);
+			if (held === "another session") {
+				await storeSession(new FileSessionStorage(), dir.path(), OTHER_ID, dir.path(), EARLIER, SESSION_ID);
+			} else {
+				await Bun.write(named, "not a session journal\n");
+			}
+			const continuation = await storeContinuation(dir.path());
+			const files = [named, continuation];
+			const stored = await Promise.all(files.map(file => Bun.file(file).text()));
+			const before = fs.readdirSync(dir.path()).sort();
+
+			const attempt = createSessionManager(
+				{ ...parseArgs(["--resume", SESSION_ID]), sessionDir: dir.path() },
+				dir.path(),
+				settings(),
+			);
+			await expect(attempt).rejects.toBeInstanceOf(SessionResolutionError);
+			await expect(attempt).rejects.toMatchObject({ message: `Session "${SESSION_ID}" not found.` });
+			expect(fs.readdirSync(dir.path()).sort(), "no session file was written").toEqual(before);
+			expect(await Promise.all(files.map(file => Bun.file(file).text()))).toEqual(stored);
+
+			const followed: SessionContinuation[] = [];
+			const parsed = { ...parseArgs(["--session-id", SESSION_ID]), sessionDir: dir.path() };
+			// Startup normalizes before manager selection; the selected continuation must survive that handoff.
+			const normalizedSessionIdTarget = await normalizeSessionIdArg(parsed, dir.path());
+			const manager = await createSessionManager(parsed, dir.path(), settings(), undefined, {
+				normalizedSessionIdTarget,
+				onSessionContinuation: continued => followed.push(continued),
+			});
+			try {
+				expect(manager?.getSessionFile()).toBe(continuation);
+				expect(manager?.getSessionId()).toBe(CONTINUATION_ID);
+				expect(manager?.getEntries().map(entry => entry.id)).toEqual(["m1", "m2"]);
+				expect(followed.map(continued => ({ from: continued.from, to: continued.session.path }))).toEqual([
+					{ from: named, to: continuation },
+				]);
+			} finally {
+				await manager?.close();
+			}
+		});
+	}
+
+	it("opens an existing whole id without following a newer continuation", async () => {
+		using dir = TempDir.createSync("@omp-session-id-exact-continuation-");
+		const file = await storeSession(new FileSessionStorage(), dir.path(), SESSION_ID, dir.path(), EARLIER);
+		await storeContinuation(dir.path());
+		const followed: SessionContinuation[] = [];
+		for (const flag of ["--resume", "--session-id"]) {
+			const manager = await createSessionManager(
+				{ ...parseArgs([flag, SESSION_ID]), sessionDir: dir.path() },
+				dir.path(),
+				settings(),
+				undefined,
+				{ onSessionContinuation: continuation => followed.push(continuation) },
+			);
+			try {
+				expect(manager?.getSessionFile(), flag).toBe(file);
+				expect(manager?.getSessionId(), flag).toBe(SESSION_ID);
+			} finally {
+				await manager?.close();
+			}
+		}
+		expect(followed).toEqual([]);
 	});
 });

@@ -23,9 +23,10 @@
 ### Fixed
 
 - `--session-id` now rejects missing or malformed UUIDs, foreign-session imports, and ACP mode before selecting a session.
-- `--session-id` and RPC `open_session`/`new_session` now find saved ids in session headers regardless of filenames, reopening or rejecting them instead of creating duplicates.
+- Whole-id lookups for `--resume`, `--session-id`, and `--fork` now read only files named for that id and files whose names record no id, and open only a matching header. Header-id collision checks still find sessions in unnamed files such as `current.jsonl`.
 - Losing an explicit new session's ownership claim now rejects the change before publishing a session; a live session keeps its conversation, ownership and event subscriptions.
 - `--resume <id>` with a full session id opens only that exact id, never a longer prefix match; shorter prefixes still select by prefix, preferring an exact id.
+- `--resume <whole-id>` opens exactly that session without following continuations; `--session-id <id>` still opens a continuation when the file named for the id no longer holds its session.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.
