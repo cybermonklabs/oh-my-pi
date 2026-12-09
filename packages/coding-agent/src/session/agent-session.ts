@@ -19473,6 +19473,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const noticesKey = args.conversationKey
 			? `${cacheSessionId}:side:${args.topicId === undefined ? `conversation:${args.conversationKey}` : `topic:${args.topicId}`}`
 			: undefined;
+		// A keyed conversation's base is the newest conversation entry of the branch ({@link #buildEphemeralSnapshot}). A
+		// session read from its newest compaction on holds the branch from the cut on, the branch's newest part: when
+		// that part holds a conversation entry, the newest of them is the branch's, and only when it holds none are the
+		// entries before the cut read first.
+		if (
+			noticesKey !== undefined &&
+			this.sessionManager.isHistoryLoaded?.() === false &&
+			!this.sessionManager.getBranchFromCut().some(movesConversation)
+		) {
+			await this.sessionManager.loadHistory();
+			assertChosenTurnReady();
+		}
 		const snapshot = this.#buildEphemeralSnapshot(
 			args.promptText,
 			history,
@@ -19746,10 +19758,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const baseLength = messages.length;
 		const baseLastMessage = messages.at(-1);
 		// A reopened session tells the base by its newest conversation entry (entries that hold no message, such as the
-		// exit marker a closing process appends, do not move it); a reply still streaming is no entry yet.
+		// exit marker a closing process appends, do not move it); a reply still streaming is no entry yet. Before the
+		// history is read, the branch from the cut on holds it (`#runEphemeralTurn` reads the history otherwise).
 		const baseEntryId =
 			keyed && !streamingBase
-				? (this.sessionManager.getBranchView().findLast(movesConversation)?.id ?? null)
+				? ((this.sessionManager.isHistoryLoaded?.() === false
+						? this.sessionManager.getBranchFromCut()
+						: this.sessionManager.getBranchView()
+					).findLast(movesConversation)?.id ?? null)
 				: undefined;
 		const promptDigest = this.#tools.currentPromptDigest();
 		// This session's own notices of the topic are checked against the live last message, saved ones (a reopened

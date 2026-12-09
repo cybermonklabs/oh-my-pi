@@ -9,13 +9,15 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Tool } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
-import { RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { type CustomMessage, RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { answer, toolCallAnswer } from "../helpers/anthropic-gateway";
 import {
+	ANTHROPIC_NATIVE_KEPT_NONE,
 	assistant,
 	deterministic,
 	FIXED_NOW,
@@ -43,6 +45,11 @@ interface FixtureSteps {
 	beforeCut?: (manager: SessionManager) => void;
 	/** After the cut and before the compaction: among the entries the compaction keeps. */
 	kept?: (manager: SessionManager) => void;
+	/**
+	 * The compaction is an Anthropic-native one that summarized every message and keeps none: the cut is the
+	 * compaction itself, and `kept` appends before the cut.
+	 */
+	keepsNone?: boolean;
 	/** After the compaction. */
 	afterCompaction?: (manager: SessionManager) => void;
 }
@@ -51,7 +58,7 @@ interface FixtureSteps {
  * A compacted session of about 1.2 MB at a new file under `dir`, written through `SessionManager` on file storage
  * while {@link deterministic}: `beforeCut` appends at the start, about 1,200 KiB of requests and replies follow (a
  * resume reads a session of 1 MiB or more from its newest compaction's cut on), `kept` appends, then a compaction that
- * keeps the last 25 requests and replies and what `kept` appended, then `afterCompaction` appends.
+ * keeps the last 25 requests and replies and what `kept` appended (or keeps none), then `afterCompaction` appends.
  */
 async function generateCompactedSession(dir: string, steps: FixtureSteps): Promise<Fixture> {
 	const undo = deterministic();
@@ -69,7 +76,11 @@ async function generateCompactedSession(dir: string, steps: FixtureSteps): Promi
 			ids.push(manager.appendMessage(n % 2 === 0 ? user(text) : assistant(text, "anthropic")));
 		}
 		steps.kept?.(manager);
-		manager.appendCompaction("summary", undefined, ids.at(-25)!, 1000);
+		if (steps.keepsNone) {
+			manager.appendCompaction("summary", undefined, "", 1000, { preserveData: ANTHROPIC_NATIVE_KEPT_NONE });
+		} else {
+			manager.appendCompaction("summary", undefined, ids.at(-25)!, 1000);
+		}
 		steps.afterCompaction?.(manager);
 		await manager.close();
 		return { dir, file, bytes: await Bun.file(file).bytes() };
@@ -147,13 +158,13 @@ function storedOutcome(manager: SessionManager): unknown {
 }
 
 /**
- * {@link storedOutcome} and the model requests of a run on an `AgentSession`, as JSON, with each entry id minted after
- * the reopen ({@link REOPEN_IDS} on) named by its order of first appearance: the two runs mint other ids at other
- * times (the partial one names a cold store's file when it reads the entries before the cut), which changes no entry.
+ * `value` as JSON, with each entry id minted after the reopen ({@link REOPEN_IDS} on) named by its order of first
+ * appearance: the two runs of a feature mint other ids at other times (the partial one names a cold store's file when
+ * it reads the entries before the cut), which changes no entry.
  */
-function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): string {
+function withMintedIdsNamed(value: unknown): string {
 	const names = new Map<string, string>();
-	return JSON.stringify({ stored: storedOutcome(manager), requests }).replace(/\b001[0-9a-f]{5}\b/g, id => {
+	return JSON.stringify(value).replace(/\b001[0-9a-f]{5}\b/g, id => {
 		let name = names.get(id);
 		if (name === undefined) {
 			name = `minted-${names.size + 1}`;
@@ -161,6 +172,11 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
 		}
 		return name;
 	});
+}
+
+/** {@link storedOutcome} and the model requests of a run on an `AgentSession`, {@link withMintedIdsNamed}. */
+function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): string {
+	return withMintedIdsNamed({ stored: storedOutcome(manager), requests });
 }
 
 /**
@@ -277,6 +293,46 @@ function appendCheckpointTurn(manager: SessionManager): void {
 const CHECKPOINT_PLACES: Record<string, FixtureSteps> = {
 	"before the cut": { beforeCut: appendCheckpointTurn },
 	"after the cut": { afterCompaction: appendCheckpointTurn },
+};
+
+/** A request and its answer: the newest conversation entries of the branch. */
+function appendLastTurn(manager: SessionManager): void {
+	manager.appendMessage(user("the last request"));
+	manager.appendMessage(assistant("the last answer", "anthropic"));
+}
+
+/**
+ * Where the newest conversation entry of the branch lies, which a keyed `/btw` turn names as its base, and whether a
+ * partial resume reads the entries before the cut for it.
+ */
+const BTW_BASES: Record<string, { steps: FixtureSteps; loadsHistory: boolean }> = {
+	// The branch from the cut on holds conversation entries: the newest of them is the branch's.
+	"after the cut": { steps: { afterCompaction: appendLastTurn }, loadsHistory: false },
+	// A compaction that keeps none, then the exit record a stopped process wrote: the branch from the cut on holds no
+	// conversation entry.
+	"before the cut": {
+		steps: {
+			kept: appendLastTurn,
+			keepsNone: true,
+			afterCompaction: manager => {
+				manager.appendCustomEntry("session_exit", {
+					reason: "SIGTERM",
+					kind: "signal",
+					recordedAt: new Date(FIXED_NOW).toISOString(),
+				});
+			},
+		},
+		loadsHistory: true,
+	},
+};
+
+/** A notice a `/btw` topic's first question sent, as the topic saved it. */
+const SAVED_NOTICE: CustomMessage = {
+	role: "custom",
+	customType: "test.saved-notice",
+	content: "a notice the topic's first question sent",
+	display: false,
+	timestamp: FIXED_NOW,
 };
 
 describe("release readers after a partial resume", () => {
@@ -416,6 +472,43 @@ describe("release readers after a partial resume", () => {
 			);
 			expect(partial.result.outcome).toBe(full.result.outcome);
 			expect(partial.result.requests).toBe(2);
+		},
+		120_000,
+	);
+
+	// A keyed `/btw` turn names the branch's newest conversation entry as its base; a reopened session's saved notices
+	// replay only on the same base. The branch from the cut on gives that entry when it holds one, with no history read;
+	// when it holds none, the history is read first. A whole-branch walk met the fence.
+	it.each(Object.keys(BTW_BASES))(
+		"bases a /btw topic on the newest conversation entry %s as a full resume does",
+		async base => {
+			using dir = TempDir.createSync("@omp-resume-release-btw-");
+			const { steps, loadsHistory } = BTW_BASES[base]!;
+			const f = await generateCompactedSession(dir.path(), steps);
+			const [partial, full] = await onBothPaths(f, async ({ session, requests }) => {
+				const first = await runBtwTurn(session, {
+					question: "a side question",
+					conversationKey: "btw:first-topic:0",
+					topicId: "first-topic",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+				// The same question as another topic's, whose saved notices a reopened session read from disk.
+				const followUp = await runBtwTurn(session, {
+					question: "a side question",
+					conversationKey: "btw:saved-topic:0",
+					topicId: "saved-topic",
+					notices: { ...first.notices!, notices: [{ turn: 0, message: SAVED_NOTICE }] },
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+				return withMintedIdsNamed({ base: first.notices, followUp: followUp.notices, requests });
+			});
+			expect(partial.result).toBe(full.result);
+			expect(partial).toMatchObject({ fences: 0, loaded: loadsHistory });
+			const { base: named, followUp } = JSON.parse(partial.result);
+			expect(typeof named.baseEntryId).toBe("string");
+			expect(followUp.notices).toEqual([{ turn: 0, message: SAVED_NOTICE }]);
 		},
 		120_000,
 	);
