@@ -22,6 +22,7 @@ import {
 } from "./helpers/anthropic-gateway";
 
 const MOUNT_NOTICE = "Tool command inventory changed.";
+const COMMANDS_TEMPLATE = "commands:\n{{toolCommandDocs}}\nrun fetch as a command";
 
 /**
  * Opens a session on the gateway's model with the default tools, its prompt from `systemPrompt` when given, drops
@@ -30,6 +31,7 @@ const MOUNT_NOTICE = "Tool command inventory changed.";
 async function firstRequest(
 	tempDir: TempDir,
 	systemPrompt: ((defaultPrompt: string[]) => string[]) | undefined,
+	systemPromptTemplate?: string,
 ): Promise<MessagesRequest> {
 	await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 	const gateway = mockGatewayFetch(turn => answer(turn, { cacheWriteTokens: 100 }));
@@ -48,6 +50,7 @@ async function firstRequest(
 			contextFiles: [],
 			skills: [],
 			systemPrompt,
+			systemPromptTemplate,
 		});
 		try {
 			const enabled = session.getEnabledToolNames();
@@ -84,6 +87,54 @@ describe("a subagent-shaped session whose system prompt a function wraps", () =>
 		// Nothing was mounted after the prompt was built: no message tells the model the inventory changed.
 		expect(textOf(request.messages)).not.toContain(MOUNT_NOTICE);
 	}, 30_000);
+
+	it("credits a callback's unchanged custom-template block without a Tool Commands heading", async () => {
+		using tempDir = TempDir.createSync("@pi-custom-template-xdev-notice-");
+		const request = await firstRequest(
+			tempDir,
+			defaultPrompt => [...defaultPrompt, "Subagent instructions."],
+			COMMANDS_TEMPLATE,
+		);
+
+		const system = textOf(request.system);
+		expect(system).toContain("commands:");
+		expect(system).toContain("ast_edit");
+		expect(system).toContain("run fetch as a command");
+		expect(system).not.toContain("# Tool Commands");
+		expect(textOf(request.messages)).not.toContain(MOUNT_NOTICE);
+	}, 30_000);
+
+	it.each<[string, (block: string) => string]>([
+		["drops the docs", () => "Custom prompt without command docs."],
+		["alters the docs", block => block.replace("ast_edit", "retired_ast_edit")],
+		["adds a first command", block => block.replace("commands:", "commands:\n## retired_first\n\nRetired help.")],
+		[
+			"adds a last command",
+			block => block.replace("run fetch as a command", "## retired_last\n\nRetired help.\nrun fetch as a command"),
+		],
+	])(
+		"sends a notice when a custom-template callback %s",
+		async (_label, change) => {
+			using tempDir = TempDir.createSync("@pi-custom-template-xdev-notice-");
+			const request = await firstRequest(
+				tempDir,
+				defaultPrompt => {
+					const rendered = defaultPrompt[0] ?? "";
+					expect(rendered).toContain("ast_edit");
+					const changed = change(rendered);
+					expect(changed).not.toBe(rendered);
+					// Even an in-place callback must be compared against the original render.
+					defaultPrompt[0] = changed;
+					return defaultPrompt;
+				},
+				COMMANDS_TEMPLATE,
+			);
+
+			expect(textOf(request.system)).not.toContain("# Tool Commands");
+			expect(textOf(request.messages)).toContain(MOUNT_NOTICE);
+		},
+		30_000,
+	);
 
 	it("sends none with the default prompt (control)", async () => {
 		using tempDir = TempDir.createSync("@pi-custom-prompt-xdev-notice-");

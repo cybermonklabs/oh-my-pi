@@ -103,6 +103,8 @@ Generated blocks that are outside block 0 remain normal: the `<project-context>`
 
 A prompt the session did not render itself follows the same rule from what it carries. A rebuild whose bytes the branch stores as a `system-prompt` record (the session's own, or the parent's in a `/tan` clone's copied transcript) lists exactly the tools, mounted tool commands and skills that record names, so a clone sending its parent's prompt announces no command that prompt lists and announces a skill it has that the prompt does not. Without such a record, a fixed SDK `systemPrompt`, or a function's result that drops the default prompt's block 0 (a revived subagent's stored prompt rendered before a command or skill change), claims the commands the caller hands over as mounted (`mountedToolNames`) when it contains the `# Tool Commands` section, and none otherwise.
 
+For a `systemPrompt` callback using a custom template that renders `{{toolCommandDocs}}` without a `# Tool Commands` section, catalog credit requires an unchanged copy of the rendered block 0; edits elsewhere in that block can therefore cause a redundant command notice.
+
 The generated project/footer route already renders `contextFiles` and `appendPrompt` once. A template SHOULD NOT render those fields in block 0 unless it intentionally wants duplicate copies.
 
 `/context` shows each context file and skill in its own category when a `{% for %}` iteration renders it on lines of its own. A template that lists skills inline keeps them in System Prompt. Instruction files come from the project block, so the template does not affect their attribution.
