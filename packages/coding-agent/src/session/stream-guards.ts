@@ -299,6 +299,9 @@ export class LoopGuards {
 		this.#host.schedulePostPromptTask(async signal => {
 			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
 			await this.#host.agent.waitForIdle();
+			// The discard finds the turn's entry on the whole stored branch: the entries before the newest compaction's
+			// cut are read first.
+			if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
 			const aborted = this.#host.agent.state.messages.findLast(
 				(message): message is AssistantMessage =>

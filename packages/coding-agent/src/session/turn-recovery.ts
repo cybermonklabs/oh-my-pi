@@ -3211,6 +3211,9 @@ export class TurnRecovery {
 		for (const entry of writtenIndex < 0 ? [message] : written.slice(writtenIndex)) {
 			await this.#host.waitForSessionMessagePersistence(entry);
 		}
+		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
+		// read first.
+		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		// Read after the waits, so a message appended meanwhile stays.
 		const messages = this.#host.agent.state.messages;
 		const index = messages.findLastIndex(isReply);

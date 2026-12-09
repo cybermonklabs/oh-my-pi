@@ -4,17 +4,39 @@
  * walk past the cut (the fence), and the readers that run at open or every turn read no entry before the cut. Ids and
  * the clock are fixed, and each open starts from the same bytes.
  */
-import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Tool } from "@oh-my-pi/pi-ai";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import {
+	type Api,
+	type AssistantMessage,
+	type Model,
+	type SimpleStreamOptions,
+	streamSimple,
+	type ThinkingContent,
+	type Tool,
+} from "@oh-my-pi/pi-ai";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
+import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { GEMINI_HEADER_RUNAWAY_THRESHOLD } from "@oh-my-pi/pi-ai/utils/thinking-loop";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
-import { type CustomMessage, RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	type CustomMessage,
+	convertToLlm,
+	RETRY_REPLACED_TURN_ENTRY_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, toolCallAnswer } from "../helpers/anthropic-gateway";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
@@ -335,6 +357,111 @@ const SAVED_NOTICE: CustomMessage = {
 	timestamp: FIXED_NOW,
 };
 
+/** A reply's usage that bills nothing. */
+const NO_USAGE: AssistantMessage["usage"] = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+/**
+ * A Gemini reply that writes distinct planning headers and no tool call until the loop guard aborts it, as in
+ * `agent-session-gemini-header-interrupt.test.ts`: the abort ends the stream with the reply `aborted`.
+ */
+function headerRunawayStream(model: Model<Api>, options?: SimpleStreamOptions): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	const thinking: ThinkingContent = { type: "thinking", thinking: "" };
+	const partial: AssistantMessage = {
+		role: "assistant",
+		content: [thinking],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: NO_USAGE,
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+	let aborted = false;
+	options?.signal?.addEventListener(
+		"abort",
+		() => {
+			if (aborted) return;
+			aborted = true;
+			stream.push({
+				type: "error",
+				reason: "aborted",
+				error: { ...partial, content: [{ ...thinking }], stopReason: "aborted" },
+			});
+		},
+		{ once: true },
+	);
+	void (async () => {
+		stream.push({ type: "start", partial });
+		stream.push({ type: "thinking_start", contentIndex: 0, partial });
+		for (let i = 0; i < GEMINI_HEADER_RUNAWAY_THRESHOLD + 2; i++) {
+			if (aborted) return;
+			const delta = `**Refining Stage ${i}**\n\nReworking module_${i} so handler_${i} routes Stage${i}Result through render_${i}.\n\n`;
+			thinking.thinking += delta;
+			stream.push({ type: "thinking_delta", contentIndex: 0, delta, partial });
+			// A zero-length yield, not a wait: the guard's abort lands between two deltas, as from a provider.
+			await Bun.sleep(0);
+		}
+		if (aborted) return;
+		stream.push({ type: "thinking_end", contentIndex: 0, content: thinking.thinking, partial });
+		stream.push({ type: "done", reason: "stop", message: partial });
+	})();
+	return stream;
+}
+
+/** A reply of `text`. */
+function textStream(model: Model<Api>, text: string): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: NO_USAGE,
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "text_start", contentIndex: 0, partial: message });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: text, partial: message });
+		stream.push({ type: "text_end", contentIndex: 0, content: text, partial: message });
+		stream.push({ type: "done", reason: "stop", message });
+	});
+	return stream;
+}
+
+/** The mock API source of the refused-request routes. */
+const REFUSAL_MOCK_API = "test/resume-tail-release-readers";
+
+/** An OpenAI route, answered by a mock-API model, as in `agent-session-cyber-policy-refusal.test.ts`. */
+const REFUSAL_MODELS_YML = `providers:
+  gateway-openai:
+    api: openai-responses
+    baseUrl: http://127.0.0.1:1/v1
+    auth: none
+    models:
+      - id: openai/gpt-6.1-sol
+        name: gpt-6.1-sol
+        contextWindow: 400000
+        maxTokens: 128000
+`;
+
+/** OpenAI's refusal of a request it flags for cybersecurity risk: the turn walks to a route of another family. */
+const CYBER_POLICY: MockResponse = {
+	stopReason: "error",
+	errorMessage:
+		"cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.",
+};
+
 describe("release readers after a partial resume", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -512,4 +639,128 @@ describe("release readers after a partial resume", () => {
 		},
 		120_000,
 	);
+
+	// The Gemini loop guard aborts a planning runaway and discards the aborted turn, finding its entry and the rows after
+	// it on the whole stored branch, then sends a reminder; it reads the history first, as a whole-branch walk met the
+	// fence and the reminder never went.
+	it("discards a Gemini planning runaway as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-gemini-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
+		try {
+			const [partial, full] = await onBothManagers(f, async manager => {
+				const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
+				let calls = 0;
+				const agent = new Agent({
+					getApiKey: requested => `${requested.provider}-test-key`,
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+					streamFn: (streamModel, _context, options) =>
+						++calls === 1
+							? headerRunawayStream(streamModel, options)
+							: textStream(streamModel, "Acted: called a tool."),
+					convertToLlm,
+				});
+				const settings = Settings.isolated({
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"todo.enabled": false,
+					"advisor.enabled": false,
+					"model.loopGuard.enabled": true,
+					"model.loopGuard.toolCallReminder": true,
+				});
+				settings.setModelRole("default", `${model.provider}/${model.id}`);
+				const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
+				try {
+					await session.prompt("Do the task");
+					await session.waitForIdle();
+					// The runaway was interrupted, and the reminder's continuation answered.
+					expect(calls).toBe(2);
+					return sessionOutcome(manager, []);
+				} finally {
+					await session.dispose();
+				}
+			});
+			expect(partial).toBe(full);
+		} finally {
+			authStorage.close();
+		}
+	}, 120_000);
+
+	describe("after a refused request", () => {
+		beforeAll(() => {
+			registerMockApi(REFUSAL_MOCK_API);
+		});
+
+		afterAll(() => {
+			unregisterCustomApis(REFUSAL_MOCK_API);
+		});
+
+		// A refusal walks the turn to a route of another family and drops the refused turn, finding its entry and the
+		// rows after it on the whole stored branch; it reads the history first, as a whole-branch walk met the fence.
+		it("drops the refused turn and walks to the next route as after a full resume", async () => {
+			using dir = TempDir.createSync("@omp-resume-release-refusal-");
+			await Bun.write(path.join(dir.path(), "models.yml"), REFUSAL_MODELS_YML);
+			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+			vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
+			const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
+			const gateway = modelRegistry.find("gateway-openai", "openai/gpt-6.1-sol");
+			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!gateway || !sonnet) throw new Error("Expected the gateway route and the bundled Sonnet");
+			const gatewayRoute = `${gateway.provider}/${gateway.id}`;
+			const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
+			try {
+				const [partial, full] = await onBothManagers(f, async manager => {
+					const requested: string[] = [];
+					const mocks = new Map<string, MockModel>();
+					const mockFor = (model: Model): MockModel => {
+						const route = `${model.provider}/${model.id}`;
+						let mock = mocks.get(route);
+						if (!mock) {
+							mock = createMockModel({
+								provider: model.provider,
+								id: model.id,
+								handler: () => {
+									requested.push(route);
+									return model.identity.class === "openai"
+										? CYBER_POLICY
+										: { content: ["answered by Claude"] };
+								},
+							});
+							mocks.set(route, mock);
+						}
+						return mock;
+					};
+					const agent = new Agent({
+						getApiKey: model => `${model.provider}-test-key`,
+						initialState: { model: gateway, systemPrompt: ["Test"], tools: [], messages: [] },
+						streamFn: (model, context, options) => streamSimple(mockFor(model), context, options),
+					});
+					const settings = Settings.isolated({
+						"compaction.enabled": false,
+						"retry.baseDelayMs": 1,
+						"retry.maxRetries": 3,
+						"retry.modelFallback": true,
+						"retry.fallbackChains": { [gatewayRoute]: [sonnetRoute] },
+					});
+					settings.setModelRole("default", gatewayRoute);
+					const session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
+					try {
+						await session.prompt("Review this change");
+						await session.waitForIdle();
+						expect(requested).toEqual([gatewayRoute, sonnetRoute]);
+						return sessionOutcome(manager, requested);
+					} finally {
+						await session.dispose();
+					}
+				});
+				expect(partial).toBe(full);
+			} finally {
+				authStorage.close();
+			}
+		}, 120_000);
+	});
 });
