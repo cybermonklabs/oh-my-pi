@@ -2,7 +2,7 @@
 # Intended workflow-only child of SOURCE_SHA; install only at the path/ref below.
 # No source/test/config edits, Apple skips, reduced depths or profile overrides.
 name: Native copy and removal proof
-run-name: Native copy and removal proof at 8021f026e597
+run-name: Native copy and removal proof at 5539f7cd7de6
 
 "on":
   push:
@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: cybermonklabs/oh-my-pi
-          ref: 8021f026e59759622fff5fb1075c1437819db87a
+          ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 2
           persist-credentials: false
 
@@ -285,7 +285,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: cybermonklabs/oh-my-pi
-          ref: 8021f026e59759622fff5fb1075c1437819db87a
+          ref: ${{ env.SOURCE_SHA }}
           fetch-depth: 2
           persist-credentials: false
 
