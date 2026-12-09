@@ -10028,6 +10028,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// Each fixture uses only its row's literal spelling, including its later reach.
 		// Absolute-path-only and file-URL-only targets are package dependencies,
 		// not own files: discovery and contextual identity do not imply an own path.
+		// The ES-module package-dependency exception gives an ES target its own plain record.
+		// A CommonJS target follows R1's selection rule instead: the earliest-started
+		// kept load's record, with no new evaluation.
 		// Source prediction at d1d042a09fdd and 4ac0c7342291: b.ts is never
 		// walked or tagged, so a later load keeps its plain native record and
 		// an edited reload keeps v1 instead of evaluating v2.
@@ -10045,6 +10048,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// ("expected one evaluation of the edited <target> in the second load").
 		// Predicted at a corrected candidate: I138, I139, I142 and L31-L33 pass.
 		// Their computed controls, I140 and I141 below, are predicted to pass at both.
+		// The CommonJS branch runs only after discovery assertions pass; first failures at 40630a50 stay as predicted.
 		for (const row of rows) {
 			describe(row.label, () => {
 				const commonJsTarget = row.kind === "fileUrlRequireCjs";
@@ -10119,6 +10123,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 						first.result.direct,
 					);
 					const plain = await counting(row.id, async () => hostRequire(path.join(path.dirname(entry), file)));
+					if (commonJsTarget) {
+						expect(
+							plain.added,
+							"R1's no-tagger selection gives host code the earliest-started load's record without a new evaluation",
+						).toEqual([]);
+						expect(
+							plain.result.obj,
+							"R1's no-tagger selection gives host code the earliest-started load's record",
+						).toBe(first.result.direct);
+						return;
+					}
 					expect(plain.added, "The package exception evaluates one owner-free plain record").toHaveLength(1);
 					expect(
 						codeKey(evaluatedUrl(String(plain.added[0]))),
@@ -10146,6 +10161,21 @@ describe("one legacy extension load evaluates each source file once", () => {
 						first.result.direct,
 					);
 					const plain = await counting(row.reload, async () => hostRequire(path.join(path.dirname(entry), file)));
+					if (commonJsTarget) {
+						expect(
+							plain.added,
+							"R1's no-tagger selection gives host code the earliest-started load's record without a new evaluation",
+						).toEqual([]);
+						expect(
+							plain.result.obj,
+							"R1's no-tagger selection gives host code the earliest-started load's record",
+						).toBe(first.result.direct);
+						expect(
+							plain.result.version,
+							"R1's no-tagger selection keeps the earliest-started load's pre-edit version",
+						).toBe("v1");
+						return;
+					}
 					expect(plain.added, "The edited package dependency gets one owner-free plain evaluation").toHaveLength(
 						1,
 					);
