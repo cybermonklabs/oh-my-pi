@@ -328,6 +328,67 @@ async function withTab(
 	}
 }
 
+/** The load gate and the real server whose responses wait on it. */
+interface PopupFixture {
+	server: Bun.Server<undefined>;
+	loadGate: PromiseWithResolvers<void>;
+}
+
+/**
+ * Run `setup`, then `body`, against a load gate and a real server whose responses wait on it. Cleanup covers the
+ * server from its creation, before anything that can fail, so a failed setup cannot leave it listening. It then
+ * releases the gate, stops the server, and only then closes the opener `setup` returned, so a close that hangs
+ * cannot hold the listener open.
+ */
+async function withPopupSetup<Setup extends { opener: { close(): Promise<void> } }>(
+	setup: (fixture: PopupFixture) => Promise<Setup>,
+	body: (fixture: PopupFixture, prepared: Setup) => Promise<void>,
+): Promise<void> {
+	const loadGate = Promise.withResolvers<void>();
+	let opener: { close(): Promise<void> } | undefined;
+	// Whether setup or body threw, kept apart from what it threw: a callback may throw `undefined`.
+	let runFailed = false;
+	let runError: unknown;
+	const server = Bun.serve({
+		port: 0,
+		fetch: async () => {
+			await loadGate.promise;
+			return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
+		},
+	});
+	try {
+		const fixture: PopupFixture = { server, loadGate };
+		const prepared = await setup(fixture);
+		opener = prepared.opener;
+		await body(fixture, prepared);
+	} catch (error) {
+		runFailed = true;
+		runError = error;
+	}
+	let cleanupFailed = false;
+	let cleanupError: unknown;
+	loadGate.resolve();
+	try {
+		await server.stop(true);
+	} catch (error) {
+		cleanupFailed = true;
+		cleanupError = error;
+	}
+	if (opener !== undefined) {
+		try {
+			await opener.close();
+		} catch (error) {
+			if (!cleanupFailed) {
+				cleanupFailed = true;
+				cleanupError = error;
+			}
+		}
+	}
+	// A setup or body failure outranks every cleanup failure; the first cleanup failure outranks the rest.
+	if (runFailed) throw runError;
+	if (cleanupFailed) throw cleanupError;
+}
+
 async function run(name: string, code: string, timeoutMs = 10_000): Promise<unknown> {
 	return (await runInTab(name, { code, timeoutMs, session })).returnValue;
 }
@@ -1229,63 +1290,58 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("reattaches to a page Puppeteer has not listed yet because its URL is still empty", async () => {
-		const loadGate = Promise.withResolvers<void>();
-		const server = Bun.serve({
-			port: 0,
-			fetch: async () => {
-				await loadGate.promise;
-				return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
+		await withPopupSetup(
+			async () => {
+				const browser = await headless();
+				const opener = await browser.browser.newPage();
+				return { browser, opener };
 			},
-		});
-		const browser = await headless();
-		const opener = await browser.browser.newPage();
-		try {
-			await withTab({}, async (name, url) => {
-				const tab = workerTab(name);
-				// A crashed page revived by the reattach reports an empty URL for a moment, and Puppeteer lists no
-				// page until its URL is set. A popup whose first load has not committed stays in that state on demand,
-				// so the reattach here is pointed at one.
-				const watcher = await browser.browser.target().createCDPSession();
-				await watcher.send("Target.setDiscoverTargets", { discover: true });
-				const popupCreated = Promise.withResolvers<string>();
-				watcher.on("Target.targetCreated", event => {
-					if (event.targetInfo.type === "page" && event.targetInfo.url === "")
-						popupCreated.resolve(event.targetInfo.targetId);
-				});
-				await opener.evaluate(
-					popupUrl => void window.open(popupUrl, "_blank", "noopener"),
-					`http://127.0.0.1:${server.port}/popup`,
-				);
-				const popupId = await popupCreated.promise;
-				await watcher.detach();
-				await crashRenderer(url);
-				tab.targetId = popupId;
-				// Commit the popup's load only after the new worker has looked the target up. The worker lists
-				// Puppeteer's targets in the same turn it reports `setup`, so that report releases the load.
-				const RealWorker = globalThis.Worker;
-				globalThis.Worker = class SetupReportingWorker extends RealWorker {
-					constructor(...args: ConstructorParameters<typeof Worker>) {
-						super(...args);
-						this.addEventListener("message", event => {
-							if ((event.data as WorkerOutbound).type === "setup") loadGate.resolve();
-						});
+			async ({ server, loadGate }, { browser, opener }) => {
+				await withTab({}, async (name, url) => {
+					const tab = workerTab(name);
+					// A crashed page revived by the reattach reports an empty URL for a moment, and Puppeteer lists no
+					// page until its URL is set. A popup whose first load has not committed stays in that state on demand,
+					// so the reattach here is pointed at one.
+					const watcher = await browser.browser.target().createCDPSession();
+					await watcher.send("Target.setDiscoverTargets", { discover: true });
+					const popupCreated = Promise.withResolvers<string>();
+					watcher.on("Target.targetCreated", event => {
+						if (event.targetInfo.type === "page" && event.targetInfo.url === "")
+							popupCreated.resolve(event.targetInfo.targetId);
+					});
+					await opener.evaluate(
+						popupUrl => void window.open(popupUrl, "_blank", "noopener"),
+						`http://127.0.0.1:${server.port}/popup`,
+					);
+					const popupId = await popupCreated.promise;
+					await watcher.detach();
+					await crashRenderer(url);
+					tab.targetId = popupId;
+					// Commit the popup's load only after the new worker has looked the target up. The worker lists
+					// Puppeteer's targets in the same turn it reports `setup`, so that report releases the load.
+					const RealWorker = globalThis.Worker;
+					globalThis.Worker = class SetupReportingWorker extends RealWorker {
+						constructor(...args: ConstructorParameters<typeof Worker>) {
+							super(...args);
+							this.addEventListener("message", event => {
+								if ((event.data as WorkerOutbound).type === "setup") loadGate.resolve();
+							});
+						}
+					};
+					let failed: string;
+					try {
+						failed = await failure(name, "return 1;");
+					} finally {
+						globalThis.Worker = RealWorker;
 					}
-				};
-				let failed: string;
-				try {
-					failed = await failure(name, "return 1;");
-				} finally {
-					globalThis.Worker = RealWorker;
-				}
-				expect(failed).toContain(RELOADED);
-				// The worker that looked the page up adopted it; an inline fallback would retry after the load committed.
-				expect(getTab(name)).toMatchObject({ worker: { mode: "worker" } });
-				expect(await run(name, TITLE)).toBe("late-commit");
-			});
-		} finally {
-			await opener.close().catch(() => undefined);
-			server.stop(true);
-		}
+					expect(failed).toContain(RELOADED);
+					// The worker that looked the page up adopted it; an inline fallback would retry
+					// after the load committed.
+					expect(getTab(name)).toMatchObject({ worker: { mode: "worker" } });
+					expect(await run(name, TITLE)).toBe("late-commit");
+				});
+			},
+		);
 	});
 });
 
