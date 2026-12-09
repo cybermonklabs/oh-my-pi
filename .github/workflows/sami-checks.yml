@@ -252,20 +252,20 @@ on:
         required: false
         default: ""
         type: string
-      # INFRA-8685's controls (branch legion/INFRA-8685-browser-control-tool only): sc.py plan,
-      # ts.sh ca control and control-chrome.sh read them through env, never interpolated into a run: script.
+      # INFRA-8685's control inputs stay in env, never in a run: script.
+      # The plan refuses browser inputs without control_files (rows=ts-ca only).
       control_files:
         description: "Control (INFRA-8685): a comma list of coding-agent test files, relative to packages/coding-agent (for example test/eval/browser-prelude-facade.test.ts), that one coding-agent job runs in one bun test; with rows=ts-ca only"
         required: false
         default: ""
         type: string
       chrome_first_start_delay:
-        description: "Control (INFRA-8685): seconds the first Chrome start of the coding-agent job sleeps before it execs Chrome (0 logs only); with control_files only"
+        description: "Control (INFRA-8685): the first Chrome start sleeps 0 to 999 seconds (0 logs only). The plan refuses this without control_files (rows=ts-ca only)."
         required: false
         default: ""
         type: string
       browser_exit_at_recovery:
-        description: "Control (INFRA-8685): 1 sets OMP_CONTROL_BROWSER_EXIT_AT_RECOVERY=1 for the coding-agent job's bun test; with control_files only"
+        description: "Control (INFRA-8685): 1 sets OMP_CONTROL_BROWSER_EXIT_AT_RECOVERY=1 for bun test. The plan refuses this without control_files (rows=ts-ca only)."
         required: false
         default: ""
         type: string
@@ -322,8 +322,10 @@ jobs:
       # The Rust gate jobs' build seed (build, auto or off) and whether the cold control runs.
       seed: ${{ steps.plan.outputs.seed }}
       seed_control: ${{ steps.plan.outputs.seed_control }}
-      # INFRA-8685's control: the coding-agent test files the one control job runs; empty otherwise.
+      # INFRA-8685's control outputs are empty without control_files. The plan refuses browser inputs in that case.
       control_files: ${{ steps.plan.outputs.control_files }}
+      chrome_first_start_delay: ${{ steps.plan.outputs.chrome_first_start_delay }}
+      browser_exit_at_recovery: ${{ steps.plan.outputs.browser_exit_at_recovery }}
     steps:
       # .github/workflows: the plan reads each job's needs: from sami-checks.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -361,6 +363,8 @@ jobs:
           SC_INPUT_PLANT: ${{ inputs.plant }}
           SC_INPUT_SEED: ${{ inputs.seed }}
           SC_INPUT_CONTROL_FILES: ${{ inputs.control_files }}
+          SC_INPUT_CHROME_FIRST_START_DELAY: ${{ inputs.chrome_first_start_delay }}
+          SC_INPUT_BROWSER_EXIT_AT_RECOVERY: ${{ inputs.browser_exit_at_recovery }}
           SC_CUT: ${{ steps.cut.outputs.cut }}
         run: python3 tool/.github/sami-checks/sc.py plan | tee -a "$GITHUB_OUTPUT"
 
@@ -779,16 +783,17 @@ jobs:
           delimiter=OMP_BROWSER_PATH
           while [[ "$exe" == *"$delimiter"* ]]; do delimiter+=_; done
           printf 'PUPPETEER_EXECUTABLE_PATH<<%s\n%s\n%s\n' "$delimiter" "$exe" "$delimiter" >> "$GITHUB_ENV"
-      # INFRA-8685's control: the first Chrome start sleeps before it execs Chrome, and every start is
-      # logged to sc/res/control-chrome.log, which the job's sc-res artifact uploads.
+      # INFRA-8685's control: the plan refuses a delay without control_files.
+      # The first Chrome start sleeps before it execs Chrome. The job's sc-res artifact uploads
+      # sc/res/control-chrome.log with every start.
       - name: Control Chrome wrapper (INFRA-8685)
-        if: ${{ inputs.chrome_first_start_delay != '' }}
+        if: ${{ needs.plan.outputs.chrome_first_start_delay != '' }}
         env:
-          SC_CHROME_FIRST_START_DELAY: ${{ inputs.chrome_first_start_delay }}
+          SC_CHROME_FIRST_START_DELAY: ${{ needs.plan.outputs.chrome_first_start_delay }}
         run: bash tool/.github/sami-checks/control-chrome.sh install
       - name: Tests
         env:
-          SC_BROWSER_EXIT_AT_RECOVERY: ${{ inputs.browser_exit_at_recovery }}
+          SC_BROWSER_EXIT_AT_RECOVERY: ${{ needs.plan.outputs.browser_exit_at_recovery }}
         run: bash tool/.github/sami-checks/ts.sh ca "${{ matrix.shard }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() && needs.plan.outputs.silent != matrix.name }}

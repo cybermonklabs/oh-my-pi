@@ -426,10 +426,13 @@ def cmd_plan():
         # comparison beside the seeded jobs, on the one commit.
         control = seed == "build"
         control_files = parse_control_files(os.environ.get("SC_INPUT_CONTROL_FILES", ""))
+        chrome_first_start_delay = os.environ.get("SC_INPUT_CHROME_FIRST_START_DELAY", "")
+        browser_exit_at_recovery = os.environ.get("SC_INPUT_BROWSER_EXIT_AT_RECOVERY", "")
     elif event == "push" and ref == "refs/heads/release-candidate":
         # The cut: every row, and no control, whatever an input says.
         commit = os.environ["GITHUB_SHA"]
         selected, silent, plant, control_files = list(ROW_KEYS), "", "", []
+        chrome_first_start_delay = browser_exit_at_recovery = ""
         # It builds its own seed from its own commit and reads that one. The seed's cold control
         # runs on every fifth cut, read from the newest `sami release CutN` commit of this
         # candidate's history (SC_CUT, which the plan job's step before this one found).
@@ -442,9 +445,17 @@ def cmd_plan():
     else:
         sys.exit(f"::error::sami checks runs on a push of release-candidate or a dispatch, not on {event} of {ref}")
     planned, rows, jobs = plan_rows(selected, workflow_jobs())
-    # The control runs its files in the one coding-agent job, so it reads no other row.
+    # The plan refuses browser inputs without control_files and limits that control to rows=ts-ca.
     if control_files and rows != ["ts-ca"]:
         sys.exit(f"::error::the control_files input runs with rows=ts-ca only, not {','.join(rows)}")
+    if chrome_first_start_delay and not control_files:
+        sys.exit("::error::the chrome_first_start_delay input runs with control_files and rows=ts-ca only")
+    if browser_exit_at_recovery and not control_files:
+        sys.exit("::error::the browser_exit_at_recovery input runs with control_files and rows=ts-ca only")
+    if chrome_first_start_delay and not re.fullmatch(r"[0-9]{1,3}", chrome_first_start_delay):
+        sys.exit(f"::error::the chrome_first_start_delay input must be 0 to 999 seconds (1 to 3 digits), not '{chrome_first_start_delay}'")
+    if browser_exit_at_recovery not in ("", "1"):
+        sys.exit(f"::error::the browser_exit_at_recovery input must be empty or 1, not '{browser_exit_at_recovery}'")
     if silent and silent not in all_job_names():
         sys.exit(f"::error::the silent input names no job of the plan: '{silent}' (one of {', '.join(all_job_names())})")
     # A control must have its job in the run: one on a row that does not run would pass quietly.
@@ -493,6 +504,8 @@ def cmd_plan():
         # One coding-agent job runs exactly these files in one `bun test` (ts.sh ca control), not the shards.
         out["ts"] = json.dumps([{"shard": "control", "name": "ts-ca-control"}])
         out["control_files"] = ",".join(control_files)
+        out["chrome_first_start_delay"] = chrome_first_start_delay
+        out["browser_exit_at_recovery"] = browser_exit_at_recovery
         print(f"::notice title=A control run::one coding-agent job runs only {', '.join(control_files)} "
               "(the control_files input) in one bun test --isolate; the coding-agent shards do not run", file=sys.stderr)
     for k, v in out.items():
