@@ -154,13 +154,6 @@ pub enum Diag {
 		/// The reference.
 		name: BString,
 	},
-	/// Several messages from one operation (a compound array assignment
-	/// reports each bad element); each is printed as its own line.
-	#[error("{}", .diags.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
-	Several {
-		/// The messages, in order.
-		diags: Vec<Self>,
-	},
 	/// `[[ s =~ re ]]` with a regex that does not compile (status 2).
 	#[error("invalid regular expression `{pattern}': {err}")]
 	InvalidRegex {
@@ -429,12 +422,37 @@ pub enum Diag {
 		/// Message.
 		msg:  BString,
 	},
+	/// A syntax error in a compound array value a declaration builtin got as
+	/// a string (bash's `parse_string_to_word_list`, whose input is named
+	/// `array assign`): rendered as `NAME: array assign: line N: …`.
+	#[error("{diag}")]
+	ArrayAssign {
+		/// The line bash reports (see the builtin).
+		line: u32,
+		/// The parser's message ([`Diag::Syntax`]) or the line it echoes
+		/// ([`Diag::SyntaxContext`]).
+		diag: Box<Self>,
+	},
 	/// An arithmetic error inside an array subscript: bash reports it
 	/// without the command's name (`let 'a[1+]=1'` → `1+: arithmetic
 	/// syntax error…`), so [`Diag::by`] leaves it as it is.
 	#[error("{expr}: {msg} (error token is \"{token}\")")]
 	ArithSubscript {
 		/// Subscript expression.
+		expr:  BString,
+		/// What went wrong.
+		msg:   Cow<'static, str>,
+		/// Remaining text at the error.
+		token: BString,
+	},
+	/// An arithmetic error in a value assigned to an integer variable
+	/// (`declare -i x; x=1/0`): bash's `make_variable_value` runs
+	/// `top_level_cleanup`, then `jump_to_top_level (DISCARD)`. Unlike
+	/// [`Diag::ArithSubscript`], a builtin reports it under its own name
+	/// (`declare: 1/0: division by 0 …`).
+	#[error("{expr}: {msg} (error token is \"{token}\")")]
+	ArithValue {
+		/// The value's expression.
 		expr:  BString,
 		/// What went wrong.
 		msg:   Cow<'static, str>,
@@ -448,6 +466,40 @@ pub enum Diag {
 	BadSubscript {
 		/// The element as bash shows it (`a[-9]`, `[-9]=x`).
 		shown: BString,
+	},
+	/// `a[0]=(1)`: bash's `report_error` prints it without the command's
+	/// name, so [`Diag::by`] leaves it as it is.
+	#[error("{shown}: cannot assign list to array member")]
+	ListToMember {
+		/// The element as bash shows it (`a[0]`).
+		shown: BString,
+	},
+	/// `A=([k]=v x)`: an associative array's compound element without a
+	/// key. bash's `report_error` prints it without the command's name, so
+	/// [`Diag::by`] leaves it as it is.
+	#[error("{name}: {word}: must use subscript when assigning associative array")]
+	AssocSubscript {
+		/// The array.
+		name: BString,
+		/// The element (single-quoted when `declare` got it).
+		word: BString,
+	},
+	/// `a=([@]=x)`: an indexed array's compound element with the key `@` or
+	/// `*`. bash's `report_error` prints it without the command's name, so
+	/// [`Diag::by`] leaves it as it is.
+	#[error("{shown}: cannot assign to non-numeric index")]
+	NonNumericIndex {
+		/// The element as written (`[@]=x`).
+		shown: BString,
+	},
+	/// `.` or `source` could not read its file: bash's `file_error`, a
+	/// `report_error`.
+	#[error("{path}: {msg}")]
+	FileError {
+		/// The file as given.
+		path: BString,
+		/// The system's reason.
+		msg:  BString,
 	},
 	/// The OS refused to run a file (bash's `file_error` in
 	/// `shell_execve`): `name: strerror` (126, 127 for `ENOENT`).
@@ -476,12 +528,39 @@ pub enum Diag {
 		/// Command.
 		name: BString,
 	},
+	/// No vpid is left for a command that needs one ([`Vpid::CEILING`]):
+	/// bash's `fork: Resource temporarily unavailable` (`sys_error`, no
+	/// line), after which the shell leaves as `exit 254` does. bash first
+	/// retries its fork four times (`fork: retry: …`, about 15 s); no vpid
+	/// frees itself while a command waits, so this engine does not retry.
+	///
+	/// [`Vpid::CEILING`]: crate::bash::ids::Vpid::CEILING
+	#[error("fork: Resource temporarily unavailable")]
+	ForkFailed,
+	/// zsh's form of [`Diag::ForkFailed`] (`zerr("fork failed: %e")`):
+	/// printed with its line, after which the shell leaves with 1.
+	#[error("fork failed: resource temporarily unavailable")]
+	ZshForkFailed,
+	/// A move (`<&N-`) the shell will undo, or a `{var}` duplication, whose
+	/// source is not open: saving the source (bash's `add_undo_redirect`,
+	/// the `{var}` `F_DUPFD`) fails before the redirection does. bash
+	/// prints it with `sys_error`, without a line number, before the
+	/// redirection's own message.
+	#[error("redirection error: cannot duplicate fd: Bad file descriptor")]
+	CannotDuplicateFd,
 }
 
 impl Diag {
 	/// `self` reported by builtin `cmd`.
 	pub fn by(self, cmd: impl Into<Cow<'static, str>>) -> Self {
-		if matches!(self, Self::ArithSubscript { .. } | Self::BadSubscript { .. }) {
+		if matches!(
+			self,
+			Self::ArithSubscript { .. }
+				| Self::BadSubscript { .. }
+				| Self::ListToMember { .. }
+				| Self::AssocSubscript { .. }
+				| Self::NonNumericIndex { .. }
+		) {
 			return self;
 		}
 		Self::Prefixed { cmd: cmd.into(), diag: Box::new(self) }
@@ -568,9 +647,6 @@ pub struct DiagSite<'a> {
 pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 	use std::io::Write;
 
-	if let Diag::Several { diags } = diag {
-		return diags.iter().flat_map(|d| render(d, site)).collect();
-	}
 	let syntax = matches!(diag, Diag::Syntax { .. } | Diag::SyntaxContext { .. });
 	let mut out = Vec::with_capacity(64);
 	out.extend_from_slice(site.shell_name);
@@ -590,7 +666,15 @@ pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 		out.push(b'\n');
 		return out;
 	}
-	if let Diag::BadInterpreter { .. } = diag {
+	if let Diag::ArrayAssign { line, diag } = diag {
+		out.extend_from_slice(b": array assign: line ");
+		out.extend_from_slice(line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
+		out.extend_from_slice(b": ");
+		write!(out, "{diag}").expect("writing to a Vec cannot fail");
+		out.push(b'\n');
+		return out;
+	}
+	if let Diag::BadInterpreter { .. } | Diag::ForkFailed | Diag::CannotDuplicateFd = diag {
 		// bash's `sys_error`: no line number.
 		out.extend_from_slice(b": ");
 		write!(out, "{diag}").expect("writing to a Vec cannot fail");
@@ -627,9 +711,6 @@ pub struct ZshSite<'a> {
 /// `zwarning`): `PREFIX:LINE: msg`, or `PREFIX:CMD:LINE: msg` for a
 /// builtin's ([`Diag::Prefixed`]); without a line, `PREFIX: msg`.
 pub fn render_zsh(diag: &Diag, site: ZshSite<'_>) -> Vec<u8> {
-	if let Diag::Several { diags } = diag {
-		return diags.iter().flat_map(|d| render_zsh(d, site)).collect();
-	}
 	let mut out = Vec::with_capacity(64);
 	let prefixed = matches!(diag, Diag::Prefixed { .. });
 	if !site.prefix.is_empty() {

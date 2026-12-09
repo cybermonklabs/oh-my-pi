@@ -66,6 +66,9 @@ export class ModelMentionRegistry {
 	#mentions: ModelMention[] = [];
 	readonly #bySelector = new Map<string, ModelMention>();
 	readonly #agents = new Set<string>();
+	// Owners share the same alias for a selector until one publishes it or the last drops it.
+	readonly #reserved = new Map<string, { mention: ModelMention; owners: number }>();
+	readonly #reservedAgentNames = new Set<string>();
 
 	constructor(host: ModelMentionHost) {
 		this.#host = host;
@@ -123,8 +126,8 @@ export class ModelMentionRegistry {
 		};
 	}
 
-	/** Register user-tagged models and replace their tokens with persisted agent tags. */
-	expandMentions(text: string): string {
+	/** Replace model selectors, optionally staging new authorizations for one input. */
+	expandMentions(text: string, stage?: (mention: ModelMention) => void): string {
 		if (!text.includes("^")) return text;
 		return text.replace(MODEL_MENTION_RE, (token, delimiter: string, selector: string) => {
 			let mention = this.#bySelector.get(selector);
@@ -133,40 +136,92 @@ export class ModelMentionRegistry {
 				if (!resolved) return token;
 				mention = this.#bySelector.get(resolved.selector);
 				if (!mention) {
-					let next = 1;
-					while (this.#agents.has(`m${next}`)) next++;
-					mention = { agent: `m${next}`, ...resolved };
-					this.#host.sessionManager.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, mention);
-					this.#mentions.push(mention);
-					this.#bySelector.set(mention.selector, mention);
-					this.#agents.add(mention.agent);
+					mention = this.#reserve(resolved);
+					if (stage) stage(mention);
+					else this.#authorize(mention);
 				}
 			}
 			return `${delimiter}${modelMentionTag(mention)}`;
 		});
 	}
 
-	/** Expose inherited and session-tagged models as general-purpose task agents. */
-	sessionAgents(): AgentDefinition[] {
+	#reserve(resolved: ResolvedModelMention): ModelMention {
+		const existing = this.#reserved.get(resolved.selector)?.mention;
+		if (existing && !this.#agents.has(existing.agent)) return existing;
+		let next = 1;
+		while (this.#agents.has(`m${next}`) || this.#reservedAgentNames.has(`m${next}`)) next++;
+		return { agent: `m${next}`, ...resolved };
+	}
+
+	retain(mention: ModelMention): void {
+		const reservation = this.#reserved.get(mention.selector);
+		if (reservation?.mention === mention) reservation.owners++;
+		else {
+			if (reservation) this.#reservedAgentNames.delete(reservation.mention.agent);
+			this.#reserved.set(mention.selector, { mention, owners: 1 });
+			this.#reservedAgentNames.add(mention.agent);
+		}
+	}
+
+	release(mentions: Iterable<ModelMention>): void {
+		for (const mention of mentions) {
+			const reservation = this.#reserved.get(mention.selector);
+			if (reservation?.mention === mention && --reservation.owners === 0) this.#releaseReservation(mention.selector);
+		}
+	}
+
+	#releaseReservation(selector: string): void {
+		const reservation = this.#reserved.get(selector);
+		if (!reservation) return;
+		this.#reserved.delete(selector);
+		this.#reservedAgentNames.delete(reservation.mention.agent);
+	}
+
+	isAuthorized(mention: ModelMention): boolean {
+		return this.#bySelector.get(mention.selector)?.agent === mention.agent;
+	}
+
+	/** Publish only the authorizations owned by an input that reached delivery. */
+	authorize(mentions: Iterable<ModelMention>): void {
+		for (const mention of mentions) this.#authorize(mention);
+	}
+
+	#authorize(mention: ModelMention): void {
+		if (this.#bySelector.has(mention.selector) || this.#agents.has(mention.agent)) return;
+		this.#host.sessionManager.appendCustomEntry(MODEL_MENTION_ENTRY_TYPE, mention);
+		this.#mentions.push(mention);
+		this.#bySelector.set(mention.selector, mention);
+		this.#agents.add(mention.agent);
+		this.#releaseReservation(mention.selector);
+	}
+
+	/** Live agents by default, or just the new agents previewed for one input. */
+	sessionAgents(pending?: Iterable<ModelMention>): AgentDefinition[] {
 		const task = getBundledAgent("task");
 		if (!task) throw new Error("Bundled task agent is unavailable");
-		const inheritedNames = new Set(this.#inheritedAgents.map(agent => agent.name));
-		return [
-			...this.#inheritedAgents,
-			...this.#mentions
-				.filter(mention => !inheritedNames.has(mention.agent))
-				.map(mention => ({
-					...task,
-					name: mention.agent,
-					description: prompt.render(modelMentionDescription, {
-						name: mention.name,
-						selector: mention.selector,
-						effort: mention.thinkingLevel,
-					}),
-					model: [mention.selector],
-					thinkingLevel: mention.thinkingLevel ?? task.thinkingLevel,
-					filePath: undefined,
-				})),
-		];
+		const agents: AgentDefinition[] = pending ? [] : [...this.#inheritedAgents];
+		const inheritedNames = !pending && agents.length > 0 ? new Set(agents.map(agent => agent.name)) : undefined;
+		for (const mention of pending ?? this.#mentions) {
+			if (
+				pending
+					? this.#bySelector.has(mention.selector) || this.#agents.has(mention.agent)
+					: inheritedNames?.has(mention.agent)
+			) {
+				continue;
+			}
+			agents.push({
+				...task,
+				name: mention.agent,
+				description: prompt.render(modelMentionDescription, {
+					name: mention.name,
+					selector: mention.selector,
+					effort: mention.thinkingLevel,
+				}),
+				model: [mention.selector],
+				thinkingLevel: mention.thinkingLevel ?? task.thinkingLevel,
+				filePath: undefined,
+			});
+		}
+		return agents;
 	}
 }
