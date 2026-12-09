@@ -88,6 +88,29 @@
 
 ### Fixed
 
+- Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear
+- Fixed tabs missing or remaining listed after an extension reconnect, stale hellos replacing newer tab lists, and interrupted attaches remaining hidden or unattached
+- Fixed older tab changes overwriting a reconnect snapshot, debugger events lost during reconnect, missing socket-loss causes, and interrupted attaches failing on an attachment the extension already holds
+- Fixed closed tabs losing their buffered debugger events, non-matching Chrome attach refusals being accepted, and late activation reports overwriting a newer snapshot
+- Fixed buffered page and frame events losing their recipient sessions when reconnect reconciliation retires tabs or attachments
+- Fixed late answers restoring closed tabs or older tab metadata, cancelled attaches appearing attached, and grouping overriding a user's opt-out
+- Fixed a connection closed for excessive pre-hello events accepting later frames or a late hello and hiding newer tabs
+- Live browser tabs omitted by a stale reconnect snapshot reappear after a later tab update or fresh snapshot
+- Fixed a retried tab close using the tab's newest URL instead of the page it was asked to close
+- Fixed an outdated automatic attach answer attaching or offering a tab that a newer report had replaced
+- Fixed an explicit attach returning a session for a tab that was replaced or removed while Chrome answered
+- Fixed clients connected while the extension reconnected missing tabs and sessions, or getting them twice, after it came back
+- Fixed an outdated extension self-update completion reloading the extension or blocking a later update
+- Fixed relay commands, attaches and releases sent for a browser run, connection or tab that had ended or changed
+- Fixed a tab close lost with its extension connection waiting for a later reconnect instead of retrying at once on the new connection
+- Fixed a debugger attachment released while a client that joined an attached tab was still deciding to use it
+- Fixed an attach whose message could not reach the extension marking the tab as refused by Chrome
+- Fixed an attach cut off by a Chrome detach or a cancelled debugging bar reporting a later, unrelated refusal as its cause
+- Fixed a failed or queued tab close closing a newer tab that another client used under the same tab id
+- Fixed a tab opened for a client that disconnected during its attach staying open in the browser
+- Fixed opening a tab without automatic attach returning the id of a tab that had become hidden, discarded or refused
+- Fixed a debugger attachment staying held after an extension reconnect when its release waited on a detach of the old connection
+- Fixed an attach that Chrome did not answer in time hiding the tab as refused until it navigated
 - Context hooks allocate less memory when processing long conversations without changing their message isolation
 - Eval-state notices no longer reread compacted message bodies on each context rebuild
 - Stored system prompts before the current compaction can leave memory, and append-only ones are not reread on resume
