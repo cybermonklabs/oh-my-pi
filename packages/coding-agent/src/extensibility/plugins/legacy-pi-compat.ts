@@ -4528,7 +4528,15 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
 const promiseThen = Promise.prototype.then;
 const peekPromise = Bun.peek;
 const peekStatus = Bun.peek.status;
-const lookupSetter = Reflect.get(Object.prototype, "__lookupSetter__") as (this: object, key: PropertyKey) => unknown;
+/**
+ * Bun's own setter of `require` on the prototype that every `ImportMeta` of
+ * this global shares, found through this module's own `import.meta`. Bun keeps
+ * `require` on that prototype, which `Object.getPrototypeOf` reports as null,
+ * so only `__lookupSetter__`, which walks the stored prototype, reaches it.
+ */
+const importMetaRequireSetter: unknown = Reflect.apply(Reflect.get(Object.prototype, "__lookupSetter__"), import.meta, [
+	"require",
+]);
 
 /**
  * A function that serves each call through `call`, laid out as Bun lays out
@@ -4557,15 +4565,15 @@ function requireOfNativeLayout(nativeRequire: NodeJS.Require, call: (specifier: 
 
 /**
  * Give `meta`, an `ImportMeta` that Bun created, `owned` as its `require`
- * through Bun's own setter of that property. Bun keeps `require` on the
- * prototype of `ImportMeta`, which `Object.getPrototypeOf` reports as null,
- * so an assignment adds an own property; the setter that `__lookupSetter__`
- * finds on that prototype adds none.
+ * through Bun's own setter of that property ({@link importMetaRequireSetter}).
+ * An assignment would add an own property, since `meta` reports a null
+ * prototype; the setter adds none.
  */
 function setNativeImportMetaRequire(meta: ImportMeta, owned: NodeJS.Require): void {
-	const setter: unknown = lookupSetter.call(meta, "require");
-	if (typeof setter !== "function") throw new Error("omp:legacy-pi-shim: Bun's import.meta has no require setter");
-	Reflect.apply(setter, meta, [owned]);
+	if (typeof importMetaRequireSetter !== "function") {
+		throw new Error("omp:legacy-pi-shim: Bun's import.meta has no require setter");
+	}
+	Reflect.apply(importMetaRequireSetter, meta, [owned]);
 }
 
 /**
