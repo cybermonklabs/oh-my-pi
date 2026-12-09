@@ -1,10 +1,10 @@
 /**
- * Reviewer's check of member 4's two changed expectations, at the head and the base:
+ * Two PostgreSQL append cases, each printing one RVCHG line labeled with RV_LABEL, on either append path:
  * (a) an append or batch refused at its size check sends its line but writes no row (a BEFORE ROW trigger counts
  *     every attempted row write, rolled back or not) and never sends COMMIT;
- * (b) a blob removal that runs while a write is paused before the statement that locks the blob's row (the head's
- *     append statement; the base's blob share lock) removes the blob first, and the write lands it again and ends
- *     with the blob present and its reference row written; paused after that statement, the removal waits.
+ * (b) a blob removal that runs while a write is paused before the statement that locks the blob's row (the append
+ *     statement, or a separate share lock of the blob row) removes the blob first, and the write lands it again and
+ *     ends with the blob present and its reference row written; paused after that statement, the removal waits.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";

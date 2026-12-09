@@ -1,6 +1,6 @@
 /**
- * Second review of the SQL session store's member 4: round trips of batches of appends of more than one part (more
- * than 1 MiB) on a connection that has appended before, through the committed counting proxy. Runs when
+ * Round trips of PostgreSQL batches of appends of more than one part (more
+ * than 1 MiB) on a connection that has appended before, through `test/helpers/postgres-counting-proxy.ts`. Runs when
  * OMP_TEST_SQL_POSTGRES_URL names a throwaway PostgreSQL database.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -14,7 +14,7 @@ import { openLeaseDb, STILL, transcript } from "./sql-session-lease-fixture";
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ID = "01a1f600-0000-7000-8000-0000000000bb";
 
-describe.skipIf(!URL_ENV)("member 4 second review: round trips of batches of several parts", () => {
+describe.skipIf(!URL_ENV)("PostgreSQL appends in three round trips: batches of several parts", () => {
 	const url = URL_ENV ?? "";
 	const originalAgentDir = getAgentDir();
 	let agentDir: TempDir | undefined;

@@ -1,9 +1,9 @@
 /**
- * Reviewer's check of member 4's id rule inside the append statement against `storedSessionHeader`: generated
+ * The id rule inside PostgreSQL's append statement against `storedSessionHeader`: generated
  * header bodies (title slots, window edges, nesting 63 to 1,001, escapes `jsonb` refuses, odd numbers and keys)
  * appended in pieces past offset 0, one append each and as a batch. After the pieces, the id table must hold
  * `storedSessionId` of the stored bytes (no row where it gives none), as a full write of those bytes would.
- * Each case prints whether the head took the statement's own answer or the store's fallback (statements after
+ * Each case prints whether the store took the statement's own answer or its fallback (statements after
  * the append statement). Then a stale snapshot and a MultiXact on the session row, which must fall back.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";

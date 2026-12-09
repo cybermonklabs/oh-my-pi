@@ -1,5 +1,5 @@
 /**
- * A reviewer's own checks of the id table's round 2 (e3aab60a), run one backend URL set at a time:
+ * Id-table races, Redis fills and concurrent stores on shared paths, run one backend URL set at a time:
  * OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL, OMP_TEST_REDIS_URL. SQLite always.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -36,7 +36,7 @@ function headerOfLength(id: string, total: number): string {
 	return header(id, { pad: "x".repeat(total - base) });
 }
 
-/** The id row a file's text calls for, by the rule the review checks, written without the store's code. */
+/** The id row a file's text calls for, by the id-row rule, written again here without the store's code. */
 function expectedId(text: string): string | undefined {
 	let rest = text.slice(0, 64 * 1024);
 	const nl = rest.indexOf("\n");

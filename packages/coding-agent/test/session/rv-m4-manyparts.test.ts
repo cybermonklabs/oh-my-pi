@@ -1,5 +1,5 @@
 /**
- * Reviewer's probe of a batch of more than 1,024 parts (the largest rung), run only in a scratch copy of each tree
+ * A batch of more than 1,024 parts (the largest rung), run only in a scratch copy of the tree
  * whose PART_BYTES is 1,024 bytes instead of 1 MiB, so that 1,100 lines of ~600 bytes make 1,100 parts without a
  * gigabyte of data. Also a batch of exactly 1,024 parts, and a header completed past offset 0 by such a batch.
  */

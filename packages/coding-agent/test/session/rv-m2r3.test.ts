@@ -1,7 +1,7 @@
 /**
- * Reviewer's checks of member 2 round 3 of the session id table (d0fcf571), run against the head and the
- * round-2 control (e3aab60a). One backend set per run: OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL,
- * OMP_TEST_REDIS_URL. Knobs: RV3_ROUNDS (natural races, default 400), RV3_FUZZ (fuzz bodies, default 3000).
+ * Id-table invariants across SQL and Redis, including refused writes, index variants and races.
+ * One backend set per run: OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL, OMP_TEST_REDIS_URL.
+ * Knobs: RV3_ROUNDS (natural races, default 400), RV3_FUZZ (fuzz bodies, default 3000).
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
@@ -578,7 +578,7 @@ it.skipIf(!PG)(
 	120_000,
 );
 
-// ---- 5. The PostgreSQL append statement's newline count, replayed in transactions of the reviewer's own -------
+// ---- 5. The PostgreSQL append statement's newline count, replayed in transactions the test opens --------------
 it.skipIf(!PG)(
 	"XMAX postgres: the append's own newline count under a second append, a savepoint, a key-share lock, a prior row lock, a concurrent update and HOT updates",
 	async () => {
@@ -685,7 +685,7 @@ it.skipIf(!PG)(
 	60_000,
 );
 
-// ---- 6. MySQL at REPEATABLE READ: the member's own "delete of the path" case, with each statement logged --------
+// ---- 6. MySQL at REPEATABLE READ: a delete of a path an older build emptied, with each statement logged ---------
 it.skipIf(!MY)(
 	"REPRO mysql at REPEATABLE READ: a delete of a path an older build emptied while another store writes it again",
 	async () => {
@@ -1058,7 +1058,7 @@ function fuzzBody(r: () => number, n: number): string {
 	return `${slot}${line}${r() < 0.92 ? "\n" : ""}${r() < 0.5 ? turn("t") : ""}`;
 }
 
-/** Bodies beside the random ones, at edges the review names. */
+/** Bodies beside the random ones, at the edges of header parsing. */
 const EDGES: string[] = [
 	`{"deep":${"[".repeat(1001)}${"]".repeat(1001)},"type":"session","id":"${sid(1)}"}\n`,
 	`{"deep":${"[".repeat(1000)}${"]".repeat(1000)},"type":"session","id":"${sid(2)}"}\n`,
@@ -1086,7 +1086,7 @@ for (const way of ["fill", "append"] as const) {
 	it.skipIf(!RD)(
 		`FUZZ redis ${way}: storedSessionHeader, the Lua HEADER and JSON.parse give each body the same row`,
 		async () => {
-			// The head exports storedSessionHeader; the control (e3aab60a) has only storedSessionId.
+			// The module's storedSessionHeader, or storedSessionId on a build that exports only that.
 			const helpers = storage_ as unknown as {
 				storedSessionHeader?: (head: string) => { id: string | undefined } | undefined;
 			};

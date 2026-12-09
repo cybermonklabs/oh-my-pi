@@ -1,5 +1,5 @@
 /**
- * Reviewer's concurrency check for member 4: three stores that claim sessions (writing sessions none of them
+ * Concurrent PostgreSQL appends: three stores that claim sessions (writing sessions none of them
  * claims, so each append takes the fence of a session it holds no claim on) and one that claims nothing, appending
  * at once to one file and to files of one directory, with headers completed past offset 0 by pieces from
  * different stores, while a directory delete or a move runs. After each round, over the whole store: every row's

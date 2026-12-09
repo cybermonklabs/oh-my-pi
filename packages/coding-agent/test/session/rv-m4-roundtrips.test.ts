@@ -1,6 +1,6 @@
 /**
- * Reviewer's round-trip table for member 4, counted by the reviewer's own proxy (rv-m4-helpers.ts),
- * from the store's call to its return. Run at the head and at the base; prints one RVRESULT line per case.
+ * Round trips of PostgreSQL appends and batches, counted by the proxy of rv-m4-helpers.ts,
+ * from the store's call to its return. Prints one RVRESULT line per case, labeled with RV_LABEL.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";

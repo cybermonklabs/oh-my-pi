@@ -1,6 +1,6 @@
 /**
- * Reviewer's helpers for member 4 (PostgreSQL append in three round trips): a counting
- * PostgreSQL proxy written for this review (independent of the member's own proxy), and a rig
+ * Helpers for the PostgreSQL append in three round trips: a counting
+ * PostgreSQL proxy independent of `test/helpers/postgres-counting-proxy.ts`, and a rig
  * that opens a store through it on a throwaway table set of `openLeaseDb`.
  */
 import * as net from "node:net";

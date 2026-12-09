@@ -1,7 +1,7 @@
 /**
- * Second review of the SQL session store's member 4 (aa147819) against its base (f3ca4383): calls whose PostgreSQL
- * append could answer or write differently from the base. Each expectation is the base's answer, so a
- * test that fails at the head shows a difference. Runs when OMP_TEST_SQL_POSTGRES_URL names a throwaway
+ * PostgreSQL appends in three round trips, in calls where they could answer or write differently from the
+ * store's earlier append: each expectation is the earlier append's answer unless the case says why it differs.
+ * Runs when OMP_TEST_SQL_POSTGRES_URL names a throwaway
  * PostgreSQL database; the plpgsql case also needs OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL, a database
  * whose login is no superuser and where USAGE on plpgsql was revoked from PUBLIC.
  */
@@ -108,7 +108,7 @@ async function claimedStore(db: LeaseDb, n: number, text: string) {
 	};
 }
 
-describe.skipIf(!URL_ENV)("member 4 second review: PostgreSQL appends answer as the base does", () => {
+describe.skipIf(!URL_ENV)("PostgreSQL appends in three round trips: answers and stored bytes", () => {
 	const url = URL_ENV ?? "";
 	const originalAgentDir = getAgentDir();
 	let agentDir: TempDir | undefined;
@@ -160,8 +160,8 @@ describe.skipIf(!URL_ENV)("member 4 second review: PostgreSQL appends answer as 
 			await writer.close();
 			// The stored bytes hold U+FFFD where the caller's text held the lone surrogate.
 			expect((await db.row(file))?.content).toBe(start + rest.replace("\uD800", "\uFFFD"));
-			// The id row names the id those bytes hold, by member 2 round 5's rule that the id comes from the stored
-			// bytes (the architect's ruling on member 4's first review: no defect; the base gave no row here).
+			// The id row names the id those bytes hold: an id row takes its id from the stored bytes, not from the
+			// caller's text, so this append gives a row where the earlier append gave none.
 			expect(await idRows(db, file)).toEqual(["ab\uFFFDcd"]);
 		},
 		TIMEOUT,
@@ -185,9 +185,9 @@ describe.skipIf(!URL_ENV)("member 4 second review: PostgreSQL appends answer as 
 				}
 				const outcome = await appending;
 				console.log(`terminated outcome: ${outcome}`);
-				// The architect's decision on member 4's ended connections (retry once, only where the connection ended):
-				// the first round trip commits nothing, so the append runs once more on a new connection, whose fence
-				// finds the lease still held, and the line is stored once. The base gave 57P01 and wrote nothing.
+				// An append whose connection ends runs once more, only once and only for an ended connection: the first
+				// round trip commits nothing, so the append runs again on a new connection, whose fence finds the lease
+				// still held, and the line is stored once. The earlier append failed with 57P01 and wrote nothing.
 				expect({ appended: outcome === "appended", content: (await db.row(rig.file))?.content }).toEqual({
 					appended: true,
 					content: rig.header + entry(1),
@@ -260,7 +260,7 @@ describe.skipIf(!URL_ENV)("member 4 second review: PostgreSQL appends answer as 
 				const next = await outcomeOf(again.append(entry(4)));
 				await again.close().catch(() => undefined);
 				console.log(`deallocated outcome: ${outcome}; next append: ${next}`);
-				// Characterisation, the base's answer: the append fails with SQLSTATE 26000 and writes nothing.
+				// Characterisation, the earlier append's answer: the append fails with SQLSTATE 26000 and writes nothing.
 				expect({ failed26000: outcome.startsWith("failed: PostgresError 26000"), content }).toEqual({
 					failed26000: true,
 					content: rig.header + entry(1) + entry(2),

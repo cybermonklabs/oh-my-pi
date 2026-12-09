@@ -1,7 +1,7 @@
 /**
- * Reviewer's error cases for member 4, run at the head and at the base, each printing one RVERR line: the error's
+ * Error cases of PostgreSQL appends, each printing one RVERR line labeled with RV_LABEL: the error's
  * class and message, whether the stored state changed, how many row writes the store attempted (a BEFORE ROW
- * trigger bumps a sequence, which does not roll back), and how long the call took. Diff the two runs.
+ * trigger bumps a sequence, which does not roll back), and how long the call took; diff the lines of two builds.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -272,8 +272,8 @@ describe.skipIf(!URL_ENV)("rv-m4 error cases", () => {
 			await w.append(line("warm"));
 			store.blobTier.store(hash, data, "image/png");
 			let took = 0;
-			// Before the statement that locks the blob rows: PostgreSQL's append statement at the head, the share lock
-			// of the blob rows at the base. The delete takes the blob row and its references, as a delete would.
+			// Before the statement that locks the blob rows: PostgreSQL's append statement, or a separate share lock of
+			// the blob rows. The delete takes the blob row and its references, as a delete would.
 			hook = async query => {
 				if (took > 0) return;
 				if (!/^WITH size AS MATERIALIZED|^SELECT sha256 FROM \S*_blobs WHERE .*FOR SHARE$/.test(query)) return;

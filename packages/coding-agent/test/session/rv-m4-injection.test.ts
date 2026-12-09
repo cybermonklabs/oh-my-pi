@@ -1,7 +1,7 @@
 /**
- * Reviewer's check that no value from a session reaches SQL text in member 4's first round trip: session ids at
+ * No value from a session reaches SQL text in the PostgreSQL append's first round trip: session ids at
  * and past the canonical form, claimed and unclaimed (the fence of a session the store holds no claim on, whose id
- * comes from the file name), with the content and every simple query recorded by the reviewer's proxy.
+ * comes from the file name), with the content and every simple query recorded by the proxy of rv-m4-helpers.ts.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
