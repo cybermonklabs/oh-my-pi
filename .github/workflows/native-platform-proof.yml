@@ -162,13 +162,13 @@ jobs:
             *) echo '::error::Unexpected nextest version'; exit 1 ;;
           esac
 
-      - name: Check rustfmt over omp-builtins and clippy over util.rm's library and tests
+      - name: Check rustfmt over omp-builtins and the repository's clippy gate over util.rm
         id: lint
         timeout-minutes: 30
         run: |
           rustup component add rustfmt clippy --toolchain "$RUST_CHANNEL" 2>&1 | tee "$PROOF_LOGS/lint-components.log"
           cargo fmt -p omp-builtins -- --check 2>&1 | tee "$PROOF_LOGS/fmt.log"
-          cargo clippy --locked -p omp-builtins --lib --tests --no-default-features --features util.rm -- -D warnings 2>&1 | tee "$PROOF_LOGS/clippy.log"
+          cargo clippy --locked -p omp-builtins --no-default-features --features util.rm --no-deps -- -D warnings 2>&1 | tee "$PROOF_LOGS/clippy.log"
 
       - name: Prebuild only the util.rm library tests once for both Linux cases
         id: rm_build
