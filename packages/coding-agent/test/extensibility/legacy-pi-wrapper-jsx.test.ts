@@ -435,10 +435,26 @@ function rowFailures(results: readonly CellResult[]): string[] {
 	);
 }
 
+/**
+ * The evidence record of a row: when `OMP_WRAPPER_FAILURES_OUT` names a directory, the row's
+ * complete failure list, uncapped, is appended as one JSON line to `<dir>/failures.jsonl`.
+ * The printed list stays capped; a report counts from this complete list.
+ */
+async function recordFailures(row: string, failures: readonly string[]): Promise<void> {
+	const dir = process.env.OMP_WRAPPER_FAILURES_OUT;
+	if (!dir) return;
+	await fs.promises.mkdir(dir, { recursive: true });
+	await fs.promises.appendFile(
+		path.join(dir, "failures.jsonl"),
+		`${JSON.stringify({ row, count: failures.length, failures })}\n`,
+	);
+}
+
 async function expectNativeParity(row: string, inputs: readonly CellInput[]): Promise<void> {
 	const results = await runCells(await prepareCells(row, inputs));
 	logRow(row, results);
 	const failures = rowFailures(results);
+	await recordFailures(row, failures);
 	expect(failures.slice(0, 200), `${failures.length} differences from the native twins`).toEqual([]);
 }
 
@@ -1165,6 +1181,7 @@ describe("H2 wrapper names and startup JSX configuration", () => {
 			const results = await wrapRun();
 			logRow("WRAP-INV", results);
 			const failures = rowFailures(results);
+			await recordFailures("WRAP-INV", failures);
 			expect(failures.slice(0, 200), `${failures.length} differences from the native twins`).toEqual([]);
 		},
 		ROW_TIMEOUT_MS,
@@ -1194,6 +1211,10 @@ describe("H2 wrapper names and startup JSX configuration", () => {
 					}
 				}
 			}
+			await recordFailures("WRAP-INV comparator check", [
+				...unplanted.map(line => `unplanted: ${line}`),
+				...escaped.map(line => `escaped of ${planted} planted: ${line}`),
+			]);
 			expect(unplanted, "every native case has a record to plant in").toEqual([]);
 			expect(escaped.slice(0, 100), `${escaped.length} of ${planted} planted differences passed`).toEqual([]);
 		},
