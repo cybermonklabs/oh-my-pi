@@ -5342,15 +5342,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// setting's roots among its own): the build reads the setting from the session's own settings, so a change
 			// of it is one the prompt moves with, and one no build can set back.
 			cfgWorkspaceAdditionalDirectories.get(settings);
+			const toolCommandDocs = toolCommandPromptDocs
+				? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
+				: "";
 			const defaultPrompt = await buildSystemPromptInternal({
 				cwd: promptCwd,
 				additionalWorkspaceRoots: sessionManager.getAdditionalDirectories(),
 				noContextFiles: options.noContextFiles,
 				excludeAgentsMd,
 				mountedCommands: toolCommands ? toolCommandEntries(toolCommands) : [],
-				toolCommandDocs: toolCommandPromptDocs
-					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
-					: "",
+				toolCommandDocs,
 				resolvedCustomPrompt: options.customSystemPrompt,
 				systemPromptTemplate: options.systemPromptTemplate,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(renderSettings),
@@ -5425,11 +5426,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						: customPrompt.systemPrompt;
 			const inventory = defaultPrompt.inlinedToolInventory;
 			const carriesInventory = inventory !== undefined && blocks.some(block => block.includes(inventory));
-			// A prompt that keeps the default prompt's first block (a subagent's wraps the default prompt) lists the
-			// tool commands that block's catalog renders, as the default prompt does; one that drops it lists what a
-			// fixed prompt lists.
-			const catalogBlock = defaultPrompt.systemPrompt[0];
-			const keepsCatalog = catalogBlock !== undefined && blocks.some(block => block.includes(catalogBlock));
+			// Compare the catalog itself: a revived prompt may keep it while an unrelated skill changed block 0.
+			const keepsCatalog =
+				defaultPrompt.toolCommandCatalogNames !== undefined &&
+				blocks.some(block => block.includes(toolCommandDocs));
 			return {
 				systemPrompt: withRecallBlock(blocks),
 				// The viewer attributes only default blocks the callback left unchanged.

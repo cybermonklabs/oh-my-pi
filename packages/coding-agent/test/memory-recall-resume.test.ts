@@ -63,7 +63,7 @@ function tempDir(): TempDir {
 /** What a process's session runs on, for tests of automatic recall's relevance filter. */
 interface ProcessOptions {
 	/** The judge-role chain the relevance filter asks. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Pick<ChainJudge, "withCandidate" | "primaryModel">;
 	/** Resolves the judge role, which decides whether `auto` filters. */
 	modelRegistry?: ModelRegistry;
 	/** The session's model. */
@@ -859,6 +859,51 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 			expect(local.requests).toEqual([]);
 			expect(live.hasRecalledForFirstTurn).toBe(true);
 			expect(live.session.emitNotice).not.toHaveBeenCalled();
+		});
+
+		it("keeps first-turn recall retryable when a native primary is skipped before its callback", async () => {
+			const { dir } = await mixedStore();
+			const native = memoryRelevanceJudge(preview =>
+				preview.includes("cooking class") ? "irrelevant" : "relevant",
+			);
+			const local = memoryRelevanceJudge(() => "relevant", "local");
+			let skipped = true;
+			let fallbackCalls = 0;
+			const chain: Pick<ChainJudge, "withCandidate" | "primaryModel"> = {
+				primaryModel: native.primaryModel,
+				withCandidate: (run, options) => {
+					// A skipped candidate never reaches run; the first callback is the local fallback.
+					if (skipped) {
+						fallbackCalls++;
+						return local.withCandidate(run, options);
+					}
+					return native.withCandidate(run, options);
+				},
+			};
+			const live = startProcess(
+				dir,
+				newSession(dir),
+				{ "mnemopi.recallRelevance": "auto", modelRoles: { judge: NATIVE_JUDGE } },
+				{ automaticRecallJudge: chain, modelRegistry: judgeRegistry() },
+			);
+
+			expect(await live.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+			expect(fallbackCalls).toBe(1);
+			expect(native.requests).toEqual([]);
+			expect(local.requests).toEqual([]);
+			expect(live.hasRecalledForFirstTurn).toBe(false);
+			expect(recallEntryCount(live.session.sessionManager)).toBe(0);
+			expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
+
+			skipped = false;
+			const recovered = await live.beforeAgentStartPrompt(PROMPT);
+			expect(recovered?.context).toContain("ops wiki");
+			expect(recovered?.context).not.toContain("cooking class");
+			expect(recovered?.commit()).toBe(true);
+			expect(live.hasRecalledForFirstTurn).toBe(true);
+			expect(recallEntryCount(live.session.sessionManager)).toBe(1);
+			expect(native.requests).toEqual([2]);
+			expect(local.requests).toEqual([]);
 		});
 	});
 
