@@ -853,9 +853,11 @@ fn clone_new_from_target(src: &File, destination: &Destination<'_>) -> io::Resul
 }
 
 /// Descriptor-relative destination form of [`clone_file`], reusing an open
-/// source rather than reopening its path. `name` must be one non-symlink leaf;
-/// the caller resolves a destination symlink before handing over its directory
-/// authority. `display` is used only in an error naming a kept rollback file.
+/// source rather than reopening its path.
+///
+/// `name` must be one non-symlink leaf; the caller resolves a destination
+/// symlink before handing over its directory authority. `display` is used
+/// only in an error naming a kept rollback file.
 ///
 /// # Errors
 ///

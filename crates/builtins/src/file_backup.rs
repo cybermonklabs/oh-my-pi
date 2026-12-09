@@ -139,9 +139,13 @@ pub(crate) fn backup_path(
 ) -> Result<Option<PathBuf>, BackupExists> {
 	backup_path_with_limit(filesystem, mode, path, suffix, exclusive, || {
 		#[cfg(unix)]
-		{ name_limit(filesystem, backup_dir(path)) }
+		{
+			name_limit(filesystem, backup_dir(path))
+		}
 		#[cfg(not(unix))]
-		{ None }
+		{
+			None
+		}
 	})
 }
 
