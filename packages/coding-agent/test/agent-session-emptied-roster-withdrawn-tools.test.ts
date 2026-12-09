@@ -82,6 +82,11 @@ async function withdrawAfterTwoPrompts(
 		"compaction.methodOrder": ["soft"],
 		"compaction.asyncEnabled": false,
 		"contextPromotion.enabled": false,
+		// Goal mode declares a standby `goal` tool from the first request, and Auto-QA puts `report_issue` on the
+		// roster whenever `bash` is off it: with both off, the requests declare the four tools these runs name, and an
+		// emptied roster holds no tool.
+		"goal.enabled": false,
+		"dev.autoqa": false,
 	});
 	const { session } = await createAgentSession({
 		...gatewaySessionOptions(tempDir),
