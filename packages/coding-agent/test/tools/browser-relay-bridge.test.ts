@@ -10386,4 +10386,344 @@ describe("RelayBridge complete-round continuations", () => {
 		expect(ext.rpcs("removeTab")).toEqual([]);
 		expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(1) }));
 	});
+
+	/** One real macrotask, so a rejection left unhandled reaches the cell's listener while it is still installed. */
+	async function nextMacrotask(): Promise<void> {
+		const macrotask = Promise.withResolvers<void>();
+		setImmediate(macrotask.resolve);
+		await macrotask.promise;
+	}
+
+	/** The message of the error reply to `id`; {@link expectCommandError} first checks that it is the only reply. */
+	function errorMessage(cdp: FakeCdpSocket, id: number): string {
+		const error = cdp.messages.find(message => message.id === id)?.error as { message?: unknown } | undefined;
+		if (typeof error?.message !== "string") throw new Error(`command ${id} got no error message`);
+		return error.message;
+	}
+
+	/** A {@link FakeExtSocket} whose `send` of an attach RPC frame throws while armed, as a failing native socket's does. */
+	class AttachThrowingExtSocket extends FakeExtSocket {
+		armed = false;
+		/** The attach frames whose send threw. */
+		readonly thrown: Array<ExtRpc<"attach">> = [];
+		override send(text: string): void {
+			const frame = JSON.parse(text) as RelayToExtMessage;
+			if (this.armed && frame.t === "rpc" && frame.op === "attach") {
+				this.thrown.push(frame as ExtRpc<"attach">);
+				throw new Error("native socket send failed");
+			}
+			super.send(text);
+		}
+	}
+
+	/** bridge.ts `RPC_TIMEOUT_MS`: the deadline `#rpc` registers for each request of the cells below. */
+	const RPC_TIMEOUT_MS = 20_000;
+	/**
+	 * SA1's timer spy, for the cells below: between `arm()` and `settled()` each timer created is recorded with its delay,
+	 * and every handle passed to `clearTimeout` is recorded. `settled()` returns how many RPC deadlines (delay
+	 * {@link RPC_TIMEOUT_MS}) the window created and how many of them had not reached `clearTimeout` by then. `restore`
+	 * puts the spied functions back once; call it before `jest.useRealTimers()`.
+	 */
+	function spyOnAttachTimers() {
+		const spiedSetTimeout = globalThis.setTimeout;
+		const spiedClearTimeout = globalThis.clearTimeout;
+		const cleared = new Set<unknown>();
+		let created: Array<{ handle: unknown; delay: unknown }> | undefined;
+		let restored = false;
+		globalThis.setTimeout = ((handler: () => void, delay?: number, ...args: unknown[]) => {
+			const handle = spiedSetTimeout(handler, delay, ...args);
+			created?.push({ handle, delay });
+			return handle;
+		}) as typeof setTimeout;
+		globalThis.clearTimeout = ((handle?: Parameters<typeof clearTimeout>[0]) => {
+			cleared.add(handle);
+			spiedClearTimeout(handle);
+		}) as typeof clearTimeout;
+		return {
+			arm(): void {
+				created = [];
+			},
+			settled(): { rpcTimers: number; uncleared: number } {
+				if (!created) throw new Error("settled() without arm()");
+				const rpc = created.filter(timer => timer.delay === RPC_TIMEOUT_MS);
+				created = undefined;
+				return { rpcTimers: rpc.length, uncleared: rpc.filter(timer => !cleared.has(timer.handle)).length };
+			},
+			restore(): void {
+				if (restored) return;
+				restored = true;
+				globalThis.setTimeout = spiedSetTimeout;
+				globalThis.clearTimeout = spiedClearTimeout;
+			},
+		};
+	}
+
+	const throwingSendConsumers: Array<{ consumer: "explicit" | "initial" | "hello" | "helper" | "create" }> = (
+		["explicit", "initial", "hello", "helper", "create"] as const
+	).map(consumer => ({ consumer }));
+	// AF1, plan v15. Source prediction, not a run result. At C every cell first fails at a false-refusal assertion: C's
+	// #rpc cleans up the throwing send and rejects with its raw error (C bridge.ts:3434-3441), and the attach rejection
+	// handler stores that error as Chrome's refusal (C bridge.ts:3176-3186, written at :3184-3185), which hides the
+	// target (:3294-3299). Explicit and initial then fail at zero Target.targetDestroyed (:1887-1888, :1840-1843), hello
+	// at its retained held session (reattach_failed, :2457-2460), helper at zero Target.targetDestroyed (:2431-2435),
+	// create at not "Chrome refused to attach" (:2147-2150). At S, no credit and no blame: the throw leaves the non-async
+	// #rpc (S bridge.ts:2390-2403) before #attach chains its handlers (S bridge.ts:2241-2253), so no refusal is written
+	// (S bridge.ts:2257) and the RPC's timer and pending entry leak. Explicit first fails at the uncleared deadline;
+	// initial at its reply (S bridge.ts:1066-1068 answers the raw error); hello at the armed throw, which never fires
+	// (extClosed cleared attached at S bridge.ts:631, and S bridge.ts:867 reattaches only a tab seen attached). Helper
+	// and create leave S bridge.ts:1903's rejection unhandled; their own first assertion failures are the uncleared
+	// deadline and the owned-tab close (the raw error leaves the handler at S bridge.ts:1600, before S bridge.ts:1602).
+	describe("AF1 throwing attach send", () => {
+		// The file's head imports bun:test without afterEach; that line predates this block and stays as it is.
+		const { afterEach } = require("bun:test") as { afterEach: (hook: () => Promise<void>) => void };
+		// bun ends a cell that fails on an unhandled rejection while its body still runs: the next case waits for that
+		// body, so its finally restores the clock, the timer spy and the listener before any later case starts.
+		let af1Body: Promise<void> | undefined;
+		// Set once bun has ended the running cell and started its afterEach.
+		let af1Ended = false;
+		afterEach(async () => {
+			af1Ended = true;
+			if (af1Body) await Promise.allSettled([af1Body]);
+			af1Body = undefined;
+		});
+		it.each(throwingSendConsumers)(
+			"does not treat a throwing attach send as a Chrome refusal ($consumer)",
+			async ({ consumer }) => {
+				af1Ended = false;
+				af1Body = (async () => {
+					// SA1's leak containment: a fake clock, its timer spy and an unhandled-rejection collector, all
+					// restored below.
+					jest.useFakeTimers();
+					const timers = spyOnAttachTimers();
+					const unhandled: unknown[] = [];
+					const onUnhandled = (reason: unknown) => {
+						unhandled.push(reason);
+					};
+					process.on("unhandledRejection", onUnhandled);
+					try {
+						const sendError = "native socket send failed";
+						const current = tab({ tabId: 2, url: "https://example.com/current" });
+						const other = tab({ tabId: 1, url: "https://example.com/other" });
+						const bridge = new RelayBridge({});
+						const ext = new AttachThrowingExtSocket();
+						const listed = consumer === "helper" ? [] : consumer === "create" ? [other] : [current];
+						await connectInstanceEach(bridge, ext, "chrome", listed, [], "run-1");
+						await flush();
+						const c = new FakeCdpSocket();
+						const cc = bridge.cdpConnected(c);
+						await flush();
+						const discover = request(bridge, cc, "Target.setDiscoverTargets", { discover: true });
+						await flush();
+						expectSuccess(c, discover);
+						// The socket whose attach frame throws: for the hello cell, the replacement's.
+						let sender = ext;
+						let deadlines: { rpcTimers: number; uncleared: number };
+						if (consumer === "explicit") {
+							timers.arm();
+							ext.armed = true;
+							const id = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(2), flatten: true });
+							await flush();
+							deadlines = timers.settled();
+							// One error, carrying the transport error exactly once.
+							expectCommandError(c, id);
+							expect(errorMessage(c, id).split(sendError)).toHaveLength(2);
+							expect(targetNotices(c, targetId(2), "Target.targetDestroyed")).toEqual([]);
+							expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(2) }));
+							// No socket closure, and no attach retried.
+							expect(ext.closed).toBeFalse();
+							expect(ext.thrown).toHaveLength(1);
+							expect(ext.rpcs("attach")).toEqual([]);
+						} else if (consumer === "initial") {
+							const start = c.messages.length;
+							timers.arm();
+							ext.armed = true;
+							const auto = request(bridge, cc, "Target.setAutoAttach", autoAttachParams);
+							await flush();
+							deadlines = timers.settled();
+							expectSuccess(c, auto);
+							expect(targetNotices(c, targetId(2), "Target.targetDestroyed")).toEqual([]);
+							expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(2) }));
+							// No spurious session.
+							expect(
+								c.messages.slice(start).filter(message => message.method === "Target.attachedToTarget"),
+							).toEqual([]);
+						} else if (consumer === "hello") {
+							const held = await attachPage(bridge, ext, c, cc, 2, "chrome/run-1");
+							bridge.extClosed(ext);
+							await flush();
+							sender = new AttachThrowingExtSocket();
+							sender.armed = true;
+							const start = c.messages.length;
+							timers.arm();
+							await connectInstanceEach(bridge, sender, "chrome", [current], [], "run-1");
+							await flush();
+							deadlines = timers.settled();
+							const since = c.messages.slice(start);
+							// The held session is retained: nothing detaches it, and no reattach_failed notice reaches it.
+							expect(
+								since.filter(
+									message =>
+										message.method === "Target.detachedFromTarget" &&
+										(message.params as { sessionId?: unknown } | undefined)?.sessionId === held,
+								),
+							).toEqual([]);
+							expect(since.filter(message => message.method === "OMP.debuggerDetached")).toEqual([]);
+							expect(targetNotices(c, targetId(2), "Target.targetDestroyed")).toEqual([]);
+							expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(2) }));
+						} else if (consumer === "helper") {
+							const auto = request(bridge, cc, "Target.setAutoAttach", autoAttachParams);
+							await flush();
+							expectSuccess(c, auto);
+							const start = c.messages.length;
+							timers.arm();
+							ext.armed = true;
+							await deliverFrame(bridge, ext, { t: "tabCreated", tab: current });
+							deadlines = timers.settled();
+							// Discovery's creation is retained.
+							expect(targetNotices(c, targetId(2), "Target.targetCreated")).toHaveLength(1);
+							expect(targetNotices(c, targetId(2), "Target.targetDestroyed")).toEqual([]);
+							expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(2) }));
+							// No command was sent, so no reply is fabricated.
+							expect(c.messages.slice(start).filter(message => typeof message.id === "number")).toEqual([]);
+						} else {
+							const auto = request(bridge, cc, "Target.setAutoAttach", autoAttachParams);
+							await flush();
+							const offered = ext.pending("attach");
+							expect(offered.map(rpc => rpc.tabId)).toEqual([1]);
+							await answerCapturedRpc(bridge, ext, offered[0]!, { ok: true, result: {} });
+							expectSuccess(c, auto);
+							const id = request(bridge, cc, "Target.createTarget", { url: current.url });
+							await flush();
+							const creates = ext.pending("createTab");
+							expect(creates).toHaveLength(1);
+							const start = c.messages.length;
+							timers.arm();
+							ext.armed = true;
+							await answerCapturedRpc(bridge, ext, creates[0]!, { ok: true, result: { tab: current } });
+							// The create settles behind its attach and cleanup chain: drain once more.
+							await flush();
+							// The owned-tab cleanup's close, answered by its captured id.
+							const closes = ext.pending("removeTab");
+							for (const rpc of closes) await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+							deadlines = timers.settled();
+							// One error with the transport cause, and no targetId.
+							expectCommandError(c, id);
+							expect(errorMessage(c, id)).toContain(sendError);
+							expect(errorMessage(c, id)).not.toContain("Chrome refused to attach");
+							expect(closes.map(rpc => rpc.tabId)).toEqual([2]);
+							// No false refusal retirement of the other tab.
+							expect(targetNotices(c, targetId(1), "Target.targetDestroyed")).toEqual([]);
+							expect(
+								c.messages.slice(start).filter(message => message.method === "Target.detachedFromTarget"),
+							).toEqual([]);
+							expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(1) }));
+						}
+						// The armed throw fired on exactly one attach frame, and every RPC deadline of its window was
+						// cleared.
+						expect(sender.thrown).toHaveLength(1);
+						expect(sender.rpcs("attach").filter(rpc => rpc.tabId === 2)).toEqual([]);
+						expect(deadlines.rpcTimers).toBeGreaterThan(0);
+						expect(deadlines.uncleared).toBe(0);
+						if (consumer === "explicit" || consumer === "initial" || consumer === "helper") {
+							// Disarmed, a fresh explicit attach reaches the extension and succeeds.
+							sender.armed = false;
+							const fresh = request(bridge, cc, "Target.attachToTarget", {
+								targetId: targetId(2),
+								flatten: true,
+							});
+							await flush();
+							const attaches = sender.pending("attach").filter(rpc => rpc.tabId === 2);
+							expect(attaches).toHaveLength(1);
+							await answerCapturedRpc(bridge, sender, attaches[0]!, { ok: true, result: {} });
+							const page = session(c, fresh);
+							expectSuccess(c, fresh, { sessionId: page });
+							if (consumer === "explicit") await expectPageUsable(bridge, sender, c, cc, page);
+						}
+						// As SA1: run out every RPC deadline still on the fake clock, then give a rejection left
+						// unhandled one real macrotask to reach the collector.
+						jest.advanceTimersByTime(25_000);
+						await flush();
+						timers.restore();
+						jest.useRealTimers();
+						await nextMacrotask();
+						expect(unhandled).toEqual([]);
+					} finally {
+						timers.restore();
+						jest.useRealTimers();
+						// After a failed assertion too: a rejection left unhandled surfaces in this cell, never in a
+						// later case.
+						await nextMacrotask();
+						process.off("unhandledRejection", onUnhandled);
+					}
+				})();
+				try {
+					await af1Body;
+				} catch (error) {
+					// A cell bun already ended has failed on that rejection; its body's later error would only print
+					// between tests.
+					if (!af1Ended) throw error;
+				}
+			},
+		);
+	});
+
+	/**
+	 * AF2's schedule, each frame drained: explicit attach A at U0, held; a Chrome detach for `reason`; navigation of the
+	 * same object to U1; explicit attach B, refused with "B-error: policy refusal"; then A's held RPC answers success.
+	 */
+	async function attachAcrossDetachAndRefusal(reason: "replaced_with_devtools" | "canceled_by_user") {
+		const u0 = tab({ tabId: 2, url: "https://example.com/u0" });
+		const { bridge, ext, c, cc } = await openBridge([u0]);
+		const discover = request(bridge, cc, "Target.setDiscoverTargets", { discover: true });
+		await flush();
+		expectSuccess(c, discover);
+		const a = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(2), flatten: true });
+		await flush();
+		const aSends = ext.pending("attach");
+		expect(aSends.map(rpc => rpc.tabId)).toEqual([2]);
+		await deliverFrame(bridge, ext, { t: "detached", tabId: 2, reason });
+		await deliverFrame(bridge, ext, { t: "tabUpdated", tab: { ...u0, url: "https://example.com/u1" } });
+		const b = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(2), flatten: true });
+		await flush();
+		const bSends = ext.pending("attach").filter(rpc => rpc.id !== aSends[0]!.id);
+		expect(bSends.map(rpc => rpc.tabId)).toEqual([2]);
+		await answerCapturedRpc(bridge, ext, bSends[0]!, { ok: false, error: "B-error: policy refusal" });
+		expect(c.messages.filter(message => message.id === a)).toEqual([]);
+		const start = c.messages.length;
+		await answerCapturedRpc(bridge, ext, aSends[0]!, { ok: true, result: {} });
+		return { bridge, ext, c, a, b, start };
+	}
+
+	// AF2, plan v15. Source prediction, not a run result: fails at S and at C at A's not "B-error" assertion. A's success
+	// answer comes after a Chrome detach invalidated it, and that branch returns the tab's current refusal, which B wrote
+	// after the navigation: S bridge.ts:2245-2246, C bridge.ts:3153-3159.
+	it("does not borrow a newer attach refusal for an older detached attempt", async () => {
+		const { bridge, ext, c, a, b, start } = await attachAcrossDetachAndRefusal("replaced_with_devtools");
+		// Finish an erroneous cleanup by its own id, so a pending one cannot hide behind the assertions below.
+		const closes = ext.pending("removeTab");
+		const detaches = ext.pending("detach");
+		for (const rpc of [...closes, ...detaches]) await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+		expectCommandError(c, b);
+		expect(errorMessage(c, b)).toContain("B-error: policy refusal");
+		expectCommandError(c, a);
+		// A's settlement retires, detaches and closes nothing more.
+		expectNoRetirementSince(c, start);
+		expect(closes).toEqual([]);
+		expect(detaches).toEqual([]);
+		// The cause: A's own detach, never B's later refusal.
+		expect(errorMessage(c, a)).not.toContain("B-error");
+		expect(errorMessage(c, a)).toContain("Chrome detached the tab during the attach");
+	});
+
+	// AF2-cancel, plan v15. Source prediction, not a run result: fails at S and at C at A's not "B-error" assertion, at
+	// the same read (S bridge.ts:2245-2246, C bridge.ts:3153-3159): the navigation clears the user cancel's refusal, and
+	// B's refusal replaces it before A's answer.
+	it("preserves user-cancel cause on a detached attach attempt without borrowing a later refusal", async () => {
+		const { c, a, b } = await attachAcrossDetachAndRefusal("canceled_by_user");
+		expectCommandError(c, b);
+		expect(errorMessage(c, b)).toContain("B-error");
+		expectCommandError(c, a);
+		expect(errorMessage(c, a)).not.toContain("B-error");
+		expect(errorMessage(c, a)).toContain("the user cancelled Chrome's debugging bar");
+	});
 });
