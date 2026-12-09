@@ -107,6 +107,8 @@ interface CellRecord {
 	manifestRead?: Json;
 	unhandled: ErrorInfo[];
 	recordKeys: string[];
+	/** The host `require.cache` keys of the file the cell's own reach starts from ({@link entryFileOf}). */
+	entryKeys: string[];
 	joined?: { outcomes: string[]; sameError: boolean };
 }
 
@@ -214,6 +216,12 @@ function cacheKeys(file: string): string[] {
 	return Object.keys(hostRequire.cache)
 		.filter(key => key === file || key.startsWith(`${file}?`))
 		.sort();
+}
+
+/** The file a cell's own reach starts from: the loader runner entry, else `e.mjs` (E), `e.cjs` (R) or the subject. */
+function entryFileOf(plan: ChildPlan): string {
+	if (plan.loaderEntry) return plan.loaderEntry.file;
+	return plan.mode === "entry" ? plan.subject : plan.mode === "E" ? "e.mjs" : "e.cjs";
 }
 
 function countEvents(rows: readonly Json[], event: string): number {
@@ -324,7 +332,7 @@ async function runCell(record: CellRecord, plan: ChildPlan, side: Side, loader: 
 		record.outcome = "ok";
 		return;
 	}
-	const entryFile = plan.mode === "entry" ? plan.subject : plan.mode === "E" ? "e.mjs" : "e.cjs";
+	const entryFile = entryFileOf(plan);
 	let namespace: unknown;
 	if (side === "loader" && plan.joined) {
 		// A second reload: false call that starts with the first joins its load.
@@ -425,6 +433,7 @@ async function observe(plan: ChildPlan, side: Side, loader: LoadLegacyPiModule |
 		extra: { type: "undefined" },
 		unhandled: [],
 		recordKeys: [],
+		entryKeys: [],
 	};
 	current = record;
 	const timer = Promise.withResolvers<"timeout">();
@@ -445,6 +454,7 @@ async function observe(plan: ChildPlan, side: Side, loader: LoadLegacyPiModule |
 	record.bodyCount = countEvents(rows, "body");
 	record.completeCount = countEvents(rows, "complete");
 	record.recordKeys = cacheKeys(path.join(plan.root, plan.reached));
+	record.entryKeys = cacheKeys(path.join(plan.root, entryFileOf(plan)));
 	current = undefined;
 	console.log(`${CELL_MARKER}${JSON.stringify(record)}`);
 }

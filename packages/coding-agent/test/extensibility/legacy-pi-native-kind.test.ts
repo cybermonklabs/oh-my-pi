@@ -12,7 +12,11 @@
  * within-load identity, nested reaches and stable errors (class, code and the first line of
  * the message). It normalizes only the fixture roots and the loader's contextual key
  * (`?mtime=<rank>` for a default load, `?omp-context=<rank>` for a `reload: false` load),
- * whose family it asserts apart. It never compares a native object with a loader object.
+ * which it asserts apart: every key in the family the load gives, and, for a successful load
+ * of a discovered graph file, a key of the observed file with the rank of the entry's key and
+ * no plain key. It never compares a native object with a loader object. Negative controls
+ * plant one wrong observable at a time into real captured records and require `verdictOf`
+ * to reject each with a difference, never with a setup failure.
  *
  * Approved loader exceptions replace parity for the exact cells listed in
  * `../fixtures/legacy-pi-native-kind/exceptions.ts`; there the native child must still give
@@ -137,6 +141,19 @@ const COMPARED = [
 	"unhandled",
 ] as const;
 const KEY_PATTERN = /\?(mtime|omp-context)=(\d+)/g;
+/** The rank of the conforming loader copies that the negative controls start from. */
+const CONTROL_RANK = "1700000000000";
+/** Text added to a planted observable; no Bun output contains it. */
+const PLANT = "\u0000planted";
+/** A planted error that names no fixture file and carries a parse cause. */
+const PLANTED_ERROR: JsonObject = {
+	name: "SyntaxError",
+	code: null,
+	message: PLANT,
+	file: null,
+	stack: PLANT,
+	causes: [],
+};
 
 type SideResult = {
 	record: JsonObject | null;
@@ -336,15 +353,80 @@ function companionsOf(cell: NativeCell): Companion[] {
 	];
 }
 
-/** The key families of a loader record, asserted apart from the comparison. */
-function keyFamilyDifferences(cell: NativeCell, record: JsonObject, label: string): string[] {
+/** The key family of a cell's loader acquisition: `?omp-context=` for a `reload: false` entry load, else `?mtime=`. */
+function keyFamilyOf(cell: NativeCell): "mtime" | "omp-context" {
+	return cell.mode === "entry" ? "omp-context" : "mtime";
+}
+
+/** The file a loader cell's own load starts from, as the child names it: a runner entry, else the mode's entry. */
+function entryFileOf(cell: NativeCell, root: string): string {
+	const modeEntry = cell.mode === "entry" ? cell.subject : cell.mode === "E" ? "e.mjs" : "e.cjs";
+	return loaderEntryOf(cell, root)?.file ?? modeEntry;
+}
+
+/** The numeric ranks of the `<file>?<family>=<rank>` keys among `keys`. */
+function keyRanks(keys: Json | undefined, file: string, family: string): string[] {
+	const prefix = `${file}?${family}=`;
+	const ranks: string[] = [];
+	for (const key of Array.isArray(keys) ? keys : []) {
+		const rank = typeof key === "string" && key.startsWith(prefix) ? key.slice(prefix.length) : "";
+		if (/^\d+$/.test(rank)) ranks.push(rank);
+	}
+	return ranks;
+}
+
+/**
+ * Whether a loader record is a successful load of a discovered graph subject, whose observed
+ * file must hold the load's contextual key. A preparation or rejected-source load rejects by
+ * design, a failed load need publish no record, and a literal `file:` URL require that the
+ * table keeps at native parity reaches its file by native `require`, outside the graph.
+ */
+function isGraphSubjectLoad(cell: NativeCell, record: JsonObject): boolean {
+	const exception = exceptionOf(cell.id);
+	if (exception === "preparation" || exception === "rejected-source" || record.outcome !== "ok") return false;
+	return exception !== undefined || cell.route !== "file" || reachOf(cell) !== "require";
+}
+
+/**
+ * The host keys of the file a cell observes, as a graph subject's load leaves them: a key of
+ * the expected family whose rank is the rank of the load's entry key, when the entry lists
+ * one, and no plain key, which only a native load takes.
+ */
+function contextKeyDifferences(cell: NativeCell, result: SideResult, label: string): string[] {
+	const record = result.record;
+	if (!record) return [`keys: no ${label} record`];
+	const family = keyFamilyOf(cell);
+	const reached = reachedOf(cell);
+	const file = path.join(result.root, reached);
+	const keys = Array.isArray(record.recordKeys) ? record.recordKeys : [];
+	const shown = brief(keys.map(key => (typeof key === "string" ? key.split(result.root).join("<cell>") : key)));
+	const found: string[] = [];
+	if (keys.includes(file)) found.push(`keys: the ${label} record lists the plain key of ${reached}: ${shown}`);
+	const entryRanks = keyRanks(record.entryKeys, path.join(result.root, entryFileOf(cell, result.root)), family);
+	const ranks = keyRanks(keys, file, family).filter(rank => entryRanks.length === 0 || entryRanks.includes(rank));
+	if (ranks.length === 0) {
+		const rank = entryRanks.length > 0 ? `the entry's rank ${entryRanks.join(", ")}` : "a numeric rank";
+		found.push(`keys: the ${label} record lists no ?${family}= key of ${reached} with ${rank}: ${shown}`);
+	}
+	return found;
+}
+
+/**
+ * The keys of a loader record, asserted apart from the comparison: no key of the other family
+ * and no untagged key anywhere in the record, and, for a successful load of a discovered graph
+ * subject, the contextual key of the observed file ({@link contextKeyDifferences}).
+ */
+function keyFamilyDifferences(cell: NativeCell, result: SideResult, label: string): string[] {
+	const record = result.record;
+	if (!record) return [`key family: no ${label} record`];
 	const keys = keyUse();
 	normalize(record, [], keys);
-	const expected = cell.mode === "entry" ? "omp-context" : "mtime";
+	const expected = keyFamilyOf(cell);
 	const found = [...keys.families]
 		.filter(family => family !== expected)
 		.map(family => `key family: the ${label} record holds ?${family}=, expected ?${expected}=`);
 	if (keys.untagged) found.push(`key family: a ${label} key holds ?omp-untagged`);
+	if (isGraphSubjectLoad(cell, record)) found.push(...contextKeyDifferences(cell, result, label));
 	return found;
 }
 
@@ -421,7 +503,7 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 	const found: string[] = [];
 	if (nativeKeys.families.size > 0 || nativeKeys.untagged)
 		found.push("key family: a native record holds a loader key");
-	found.push(...keyFamilyDifferences(cell, loader.record, "loader"));
+	found.push(...keyFamilyDifferences(cell, loader, "loader"));
 	if (!exception) {
 		const loaderView = comparable(loader.record, [rootReplacement(loader)], keyUse());
 		differences(nativeView, loaderView, "native -> loader", found);
@@ -455,7 +537,7 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 				found.push(`walk-merge: no record of the ${order}`);
 				continue;
 			}
-			if (actual !== loader) found.push(...keyFamilyDifferences(cell, actual.record, "other-order loader"));
+			if (actual !== loader) found.push(...keyFamilyDifferences(cell, actual, "other-order loader"));
 			const label = `walk-merge ${order}: native ${commonJs ? "CommonJS twin" : "ES result"} -> loader`;
 			const expectedView = cellView(expected, expected.record);
 			const view = original?.record
@@ -881,6 +963,151 @@ function neutralView(result: SideResult | undefined, fields: readonly string[]):
 	return { keyed, families: [...new Set(withFamily.match(/\?(?:mtime|omp-context)=<rank>/g) ?? [])].sort() };
 }
 
+/** A loader copy of a cell's real native record with the load's keys added: a record that `verdictOf` accepts. */
+function conformingRecord(cell: NativeCell, root: string, native: JsonObject): JsonObject {
+	const suffix = `?${keyFamilyOf(cell)}=${CONTROL_RANK}`;
+	return {
+		...structuredClone(native),
+		side: "loader",
+		recordKeys: [`${path.join(root, reachedOf(cell))}${suffix}`],
+		entryKeys: [`${path.join(root, entryFileOf(cell, root))}${suffix}`],
+	};
+}
+
+/** One planted change of a baseline loader record, and the text of a difference that rejects it. */
+type Plant = { label: string; names: string; plant: (record: JsonObject) => JsonObject };
+
+function patchPlant(label: string, names: string, patch: JsonObject): Plant {
+	return { label, names, plant: record => ({ ...record, ...patch }) };
+}
+
+function without(record: JsonObject, name: string): JsonObject {
+	const copy = { ...record };
+	delete copy[name];
+	return copy;
+}
+
+/**
+ * Keys that no conforming load leaves: of the other family or untagged anywhere, and, for a
+ * successful graph subject, none, the plain key, or another rank than the entry's.
+ */
+function keyPlants(cell: NativeCell, root: string, baseline: JsonObject): Plant[] {
+	const family = keyFamilyOf(cell);
+	const other = family === "mtime" ? "omp-context" : "mtime";
+	const file = path.join(root, reachedOf(cell));
+	const entry = path.join(root, entryFileOf(cell, root));
+	const plants = [
+		patchPlant(`a ?${other}= key`, "key family", { recordKeys: [`${file}?${other}=${CONTROL_RANK}`] }),
+		patchPlant("an untagged key", "omp-untagged", { recordKeys: [`${file}?omp-untagged=${CONTROL_RANK}`] }),
+		patchPlant(`an entry key of ?${other}=`, "key family", { entryKeys: [`${entry}?${other}=${CONTROL_RANK}`] }),
+	];
+	if (!isGraphSubjectLoad(cell, baseline)) return plants;
+	const loadKey = `${file}?${family}=${CONTROL_RANK}`;
+	const otherRank = String(Number(CONTROL_RANK) + 1);
+	plants.push(
+		patchPlant("no key of the observed file", "keys:", { recordKeys: [] }),
+		patchPlant("the plain key only", "plain key", { recordKeys: [file] }),
+		patchPlant("the plain key beside the load's key", "plain key", { recordKeys: [file, loadKey] }),
+		patchPlant("another load's rank", "the entry's rank", { recordKeys: [`${file}?${family}=${otherRank}`] }),
+	);
+	return plants;
+}
+
+/**
+ * Changes of a parity record: no execution, another completion count, the other kind's
+ * `typeof arguments`, another namespace name, default presence or value, the other identity,
+ * another error or outcome, and each compared observable removed.
+ */
+function observablePlants(baseline: JsonObject): Plant[] {
+	const completions = Number(baseline.completeCount) + 1;
+	const plants: Plant[] = [
+		patchPlant("no body and no completion", "loader.events", { events: [], bodyCount: 0, completeCount: 0 }),
+		patchPlant("another completion count", "loader.completeCount", { completeCount: completions }),
+	];
+	const events = eventsOf(baseline);
+	if (events.some(row => row.event === "body")) {
+		const relabeled = events.map(row => {
+			if (row.event !== "body") return row;
+			return { ...row, argumentsType: row.argumentsType === "object" ? "undefined" : "object" };
+		});
+		plants.push(patchPlant("the other kind's typeof arguments", "argumentsType", { events: relabeled }));
+	}
+	for (const name of ["entry", "value"] as const) {
+		const described = baseline[name];
+		if (!isJsonObject(described)) continue;
+		const names = Array.isArray(described.names) ? described.names : [];
+		const renamed: JsonObject = { ...described, names: [...names, PLANT] };
+		const flipped: JsonObject = { ...described, defaultPresent: described.defaultPresent !== true };
+		plants.push(
+			patchPlant(`another own name of ${name}`, `loader.${name}`, { [name]: renamed }),
+			patchPlant(`the other default presence of ${name}`, `loader.${name}`, { [name]: flipped }),
+		);
+		const values = isJsonObject(described.values) ? described.values : {};
+		const [first] = Object.keys(values);
+		if (first === undefined) continue;
+		const changed: JsonObject = { ...values, [first]: { type: "string", value: PLANT } };
+		const revalued: JsonObject = { ...described, values: changed };
+		plants.push(patchPlant(`another value of ${name}.${first}`, `loader.${name}`, { [name]: revalued }));
+	}
+	if (typeof baseline.identity === "boolean") {
+		plants.push(patchPlant("the other identity", "loader.identity", { identity: !baseline.identity }));
+	}
+	const error = baseline.error;
+	if (isJsonObject(error)) {
+		plants.push(
+			patchPlant("another error class", "loader.error.name", { error: { ...error, name: PLANT } }),
+			patchPlant("another error code", "loader.error.code", { error: { ...error, code: PLANT } }),
+			patchPlant("another error message", "loader.error.category", { error: { ...error, message: PLANT } }),
+			{
+				label: "a load that succeeds",
+				names: "loader.outcome",
+				plant: record => ({ ...without(record, "error"), outcome: "ok" }),
+			},
+		);
+	} else {
+		const failed: JsonObject = { outcome: "native-error", error: PLANTED_ERROR };
+		plants.push(patchPlant("the error of a failed load", "loader.outcome", failed));
+	}
+	for (const name of COMPARED) {
+		if (baseline[name] === undefined) continue;
+		plants.push({ label: `no ${name}`, names: `loader.${name}`, plant: record => without(record, name) });
+	}
+	return plants;
+}
+
+/**
+ * Rejections that the mandatory-preparation policy refuses: a success, a body first, an error
+ * that names no file or carries no parse or read cause, a key of the other family, and, for an
+ * entry, a joined call with another outcome.
+ */
+function preparationPlants(cell: NativeCell, baseline: JsonObject): Plant[] {
+	const error = isJsonObject(baseline.error) ? baseline.error : {};
+	const causes: Json[] = [];
+	for (const link of Array.isArray(error.causes) ? error.causes : []) {
+		causes.push(isJsonObject(link) ? { ...link, name: "Error", code: null } : link);
+	}
+	const other = keyFamilyOf(cell) === "mtime" ? "omp-context" : "mtime";
+	const body: JsonObject = { event: "body", argumentsType: "undefined" };
+	const uncaused: JsonObject = { ...error, name: "Error", code: null, causes };
+	const keyed: JsonObject = { ...error, stack: `${String(error.stack)} ?${other}=${CONTROL_RANK}` };
+	const plants: Plant[] = [
+		{
+			label: "a load that succeeds",
+			names: "did not reject",
+			plant: record => ({ ...without(record, "error"), outcome: "ok" }),
+		},
+		patchPlant("a body before the rejection", "a body ran", { events: [body], bodyCount: 1 }),
+		patchPlant("an error that names no file", "does not name", { error: PLANTED_ERROR }),
+		patchPlant("an error without a parse or read cause", "no parse or read cause", { error: uncaused }),
+		patchPlant(`a ?${other}= key in the error`, "key family", { error: keyed }),
+	];
+	if (cell.mode === "entry") {
+		const joined: JsonObject = { outcomes: ["rejected", "fulfilled"], sameError: false };
+		plants.push(patchPlant("a joined call with another outcome", "joined", { joined }));
+	}
+	return plants;
+}
+
 afterAll(async () => {
 	for (const root of roots) await removeWithRetries(root);
 });
@@ -993,6 +1220,15 @@ describe("NK-ORACLE production-hook neutrality against the empty-body twin", () 
 		const bare = run.loader.get(empty);
 		expect(observed?.record?.bodyCount, `${observation} ran no observed body`).toBe(1);
 		expect(bare?.record?.bodyCount, `${empty} is not an empty body`).toBe(0);
+		// Equal key lists prove nothing when both are empty or plain: each record holds its load's key.
+		for (const [id, result] of [
+			[observation, observed],
+			[empty, bare],
+		] as const) {
+			const cell = cellById.get(id);
+			if (!cell || !result) throw new Error(`failed setup: no loader record of ${id}`);
+			expect(contextKeyDifferences(cell, result, "loader"), `${id} holds its load's key`).toEqual([]);
+		}
 		// The observation statement changes no key, key family or returned shape of the loader's record.
 		expect(neutralView(observed, fields)).toEqual(neutralView(bare, fields));
 	};
@@ -1015,6 +1251,55 @@ describe("NK-ORACLE production-hook neutrality against the empty-body twin", () 
 				`NK-ORACLE-ADDITIONAL/${order}-empty/js/typeless/entry`,
 				["first", "second"],
 			),
+			RUN_TIMEOUT_MS,
+		);
+	}
+});
+
+describe("native-kind comparator negative controls", () => {
+	/** Cells whose real records the plants start from: the native record made conforming, or the loader record. */
+	const CONTROLS: readonly (readonly [string, Side])[] = [
+		["NK-EXT/neutral/mjs/none/E", "native"],
+		["NK-EXT/cjs/cjs/none/R", "native"],
+		["NK-EXT/neutral/mjs/none/entry", "native"],
+		["NK-STRICT/W2-native/cjs/typeless/E", "native"],
+		["RF-PREP/called/mjs/typeless/entry", "loader"],
+		["RF-PARSER/duplicate-default/js/typeless/entry", "loader"],
+	];
+	for (const [id, base] of CONTROLS) {
+		const from = base === "native" ? "a conforming copy of its native record" : "its loader record";
+		it(
+			`verdictOf rejects each planted observable of ${from} for ${id}`,
+			async () => {
+				const run = await nativeKindRun();
+				const cell = cellById.get(id);
+				const native = run.native.get(id);
+				const side = run[base].get(id);
+				if (!cell || !native?.record || !side?.record) throw new Error(`failed setup: no record of ${id}`);
+				const baseline = base === "native" ? conformingRecord(cell, side.root, native.record) : side.record;
+				const control = (record: JsonObject): Verdict => {
+					const loader = new Map<string, SideResult>([[id, { ...side, record }]]);
+					return verdictOf(cell, { native: run.native, loader, children: run.children });
+				};
+				const clean = control(baseline);
+				expect(clean.setup, `failed setup, not a control: ${clean.setup.join("; ")}`).toEqual([]);
+				expect(clean.differences, `unplanted: ${clean.differences.join("; ")}`).toEqual([]);
+				const plants =
+					base === "native"
+						? [...keyPlants(cell, side.root, baseline), ...observablePlants(baseline)]
+						: preparationPlants(cell, baseline);
+				const escaped: string[] = [];
+				for (const { label, names, plant } of plants) {
+					// A setup refusal is never the planted failure.
+					const result = control(plant(structuredClone(baseline)));
+					if (result.setup.length > 0) escaped.push(`${label}: failed setup (${result.setup.join("; ")})`);
+					else if (!result.differences.some(difference => difference.includes(names))) {
+						escaped.push(`${label}: no difference names ${names}: ${brief(result.differences)}`);
+					}
+				}
+				expect(plants.length, `${id} has planted observables`).toBeGreaterThan(0);
+				expect(escaped, `${escaped.length} of ${plants.length} plants of ${id} passed verdictOf`).toEqual([]);
+			},
 			RUN_TIMEOUT_MS,
 		);
 	}
