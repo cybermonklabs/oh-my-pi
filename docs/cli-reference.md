@@ -111,13 +111,14 @@ says (a generated file named for another ID whose header holds this one), and
 the other project directories' files are only those the table names for the
 ID, so a file there that the table does not name is not found, and no walk of
 the sessions root is made. It reads no other file named for another ID. A file
-named for
-the ID that holds no session or another session never matches: when no other
-file holds the ID, `--resume <id>` fails with `Session "<id>" not found.`, and
-`--session-id <id>` opens the copy that continues the session the file was named
-for, when one exists in the launch directory's session directory (a replaced
-file in another project's directory is not followed). On file storage, without `--session-dir`, sessions moved out
-by `omp gc --archive` follow the same rule. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
+named for the ID that holds no session or another session never matches: when no
+other file holds the ID, `--resume <id>` fails with `Session "<id>" not found.`,
+and `--session-id <id>` opens the copy that continues the session the file was
+named for, when one exists in the launch directory's session directory (a
+replaced file in another project's directory is not followed). On file storage,
+without `--session-dir`, sessions moved out by `omp gc --archive` follow the
+same rule. See [session
+operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 
