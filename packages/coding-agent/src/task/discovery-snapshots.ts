@@ -21,12 +21,16 @@ export function discoveryCacheKey(
 	return `${path.resolve(cwd)}\0${sources}\0${JSON.stringify(extensionRoots ?? null)}`;
 }
 
-/** The latest published scan for `cwd` and `extensionRoots`; undefined before any settled. */
+/**
+ * The latest published scan for `cwd`, `extensionRoots` and the provider switches `sources` (read now unless given);
+ * undefined before any settled.
+ */
 export function publishedAgentDiscovery(
 	cwd: string,
 	extensionRoots?: EffectiveExtensionRoots,
+	sources?: number,
 ): readonly AgentDefinition[] | undefined {
-	return snapshots.get(discoveryCacheKey(cwd, extensionRoots));
+	return snapshots.get(discoveryCacheKey(cwd, extensionRoots, sources));
 }
 
 /** Publishes a settled scan under its {@link discoveryCacheKey}. */

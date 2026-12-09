@@ -174,6 +174,8 @@ describe("a tool gate's change that moves no tool on a bound prompt", () => {
 				artifactsDir: path.join(root, "artifacts"),
 				agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled", tools: ["read"] },
 				task: "report done",
+				// The scripted run ends with a `yield`, which only a subagent with an output schema has.
+				outputSchema: { type: "string" },
 				index: 0,
 				id: AGENT_ID,
 				modelOverride: "anthropic/claude-opus-5-5",

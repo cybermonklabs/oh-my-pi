@@ -203,10 +203,15 @@ export class TanCommandController {
 			session.agent.promptCacheKey ?? (taskPromptCacheKey === undefined ? parentSessionId : undefined);
 		const thinkingLevel = session.configuredThinkingLevel();
 		// While the parent withholds a change, the clone sends the parent's build, the prompt that goes out with that
-		// change, as its fixed prompt. Otherwise the clone sends the parent's prompt as it stands.
+		// change, as its fixed prompt. Otherwise the clone sends the parent's prompt as it stands, a per-turn
+		// `before_agent_start` override included.
 		const withheldPromptBuild = session.withheldPromptBuildState;
-		const promptState = withheldPromptBuild ?? session.baseSystemPromptState;
-		const systemPrompt = promptState.systemPrompt;
+		const systemPrompt = withheldPromptBuild?.systemPrompt ?? [...session.systemPrompt];
+		// The sources and request switches recorded with a base describe that base's own blocks: a copy of an
+		// override carries neither.
+		const baseState = session.baseSystemPromptState;
+		const promptState =
+			withheldPromptBuild ?? (sameItems(systemPrompt, baseState.systemPrompt) ? baseState : undefined);
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		// A held change's build lists the tools available once that change goes out.
@@ -333,7 +338,7 @@ export class TanCommandController {
 								thinkingLevel,
 								systemPrompt,
 								systemPromptRequestSwitches: promptState,
-								systemPromptSources: promptState.sources,
+								systemPromptSources: promptState?.sources,
 								tanParent: restoresParentPrompt ? session : undefined,
 								toolNames,
 								mountedToolNames,
@@ -382,11 +387,6 @@ export class TanCommandController {
 						clone.agent.inheritToolDescriptions(ownerTools);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
-							systemPromptRequestSwitches: {
-								pruneToolDescriptions: clone.agent.pruneToolDescriptions,
-								intentTracing: clone.agent.intentTracing,
-							},
-							systemPromptSources: clone.systemPromptSources?.sources,
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedToolCommandNames(),

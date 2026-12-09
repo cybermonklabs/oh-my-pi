@@ -312,6 +312,7 @@ beforeEach(async () => {
 		"todo.reminders": false,
 		"advisor.enabled": false,
 		"async.enabled": true,
+		"eval.tools.enabled": true,
 		modelRoles: { default: MODEL },
 	});
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });

@@ -138,6 +138,15 @@ interface ContextOptions {
 	extensionPaths?: unknown;
 	messages?: AgentMessage[];
 	generateTitle?: (context: string) => Promise<string | null>;
+	/** The prompt the parent sends now: its base, unless a per-turn `before_agent_start` override replaced it. */
+	systemPrompt?: string[];
+	/** The parent's committed base prompt with the sources and request switches recorded beside it. */
+	baseSystemPromptState?: {
+		systemPrompt: string[];
+		sources: unknown;
+		pruneToolDescriptions: boolean;
+		intentTracing: boolean;
+	};
 }
 
 function createContext(overrides: ContextOptions = {}) {
@@ -163,8 +172,8 @@ function createContext(overrides: ContextOptions = {}) {
 		asyncJobManager: { register },
 		sessionId: "parent-session",
 		configuredThinkingLevel: vi.fn(() => undefined),
-		systemPrompt: ["system prompt"],
-		baseSystemPromptState: {
+		systemPrompt: overrides.systemPrompt ?? ["system prompt"],
+		baseSystemPromptState: overrides.baseSystemPromptState ?? {
 			systemPrompt: ["system prompt"],
 			sources: undefined,
 			pruneToolDescriptions: false,
@@ -552,6 +561,42 @@ describe("TanCommandController", () => {
 		expect(opts?.providerPromptCacheKey).toBe("grandparent-cache-key");
 		expect(opts?.providerSessionId).toMatch(/^parent-session:tan:/);
 	});
+
+	// Regression: the clone copied the committed base while a per-turn override replaced it, unlike the prompt the
+	// parent sends, and paired the copy with the base's sources and request switches.
+	it.each([
+		["its base", ["system prompt"], true],
+		["a per-turn override", ["overridden prompt"], false],
+	] as [string, string[], boolean][])(
+		"copies the parent's prompt as sent while it sends %s, paired with the base's sources and switches only for the base",
+		async (_label, asSent, pairsBase) => {
+			const sources = { blocks: ["system prompt"], sources: [] };
+			const tan = await dispatch("follow the tangent", {
+				context: {
+					systemPrompt: asSent,
+					baseSystemPromptState: {
+						systemPrompt: ["system prompt"],
+						sources,
+						pruneToolDescriptions: true,
+						intentTracing: true,
+					},
+				},
+			});
+			await tan.run();
+			const opts = tan.created();
+			expect(opts?.systemPrompt).toEqual(asSent);
+			if (pairsBase) {
+				expect(opts?.systemPromptRequestSwitches).toMatchObject({
+					pruneToolDescriptions: true,
+					intentTracing: true,
+				});
+				expect(opts?.systemPromptSources as unknown).toBe(sources);
+			} else {
+				expect(opts?.systemPromptRequestSwitches).toBeUndefined();
+				expect(opts?.systemPromptSources).toBeUndefined();
+			}
+		},
+	);
 
 	it("parks the finished tan in the registry so it stays visible in the Agent Hub", async () => {
 		const appendSessionInit = vi.fn();
