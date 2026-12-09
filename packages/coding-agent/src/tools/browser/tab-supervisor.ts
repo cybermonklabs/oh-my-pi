@@ -101,7 +101,7 @@ export interface PendingRun {
 	signal?: AbortSignal;
 	toolCalls: Map<string, AbortController>;
 	/**
-	 * Fires when `releaseTab` closes the tab out from under an in-flight run
+	 * Fires when `releaseTab` (or a kill) closes the tab out from under an in-flight run
 	 * (sibling `browser close --all`, session-scoped reap, etc.). Composed
 	 * into the cmux run's signal so `wait(...)`, cmux socket calls, and the
 	 * facade proxies unwind promptly instead of blocking to the run's
@@ -572,7 +572,7 @@ export function listTabs(): ManagedTabInfo[] {
 			continue;
 		}
 		// The browser no longer lists the tab's page: release the name rather than list a tab every call fails on.
-		void forceKillTab(tab.name, `Tab ${JSON.stringify(tab.name)}'s page closed outside omp`).catch(() => undefined);
+		void forceKillTab(tab, `Tab ${JSON.stringify(tab.name)}'s page closed outside omp`).catch(() => undefined);
 	}
 	return live.map(tab => ({
 		name: tab.name,
@@ -1607,6 +1607,16 @@ async function dispatchRun(
 			// In-process runners stay out of worker-backed tabs. A close during
 			// this import aborts `runSignal` and rejects `promise` first.
 			const { callInProcessTab, runInProcessTab } = await import("./in-process-run");
+			if (afterInProcessImportForTest) await afterInProcessImportForTest();
+			// A close during the import must not build a runtime on a tab that already ended.
+			if (runSignal.aborted) {
+				pending.reject(
+					runSignal.reason instanceof ToolAbortError
+						? runSignal.reason
+						: new ToolAbortError(undefined, { cause: runSignal.reason }),
+				);
+				return await promise;
+			}
 			const targetTab = tab.backend === "cmux" ? tab.cmuxTab : tab.ternTab;
 			// `.then(resolve, reject)` publishes the call's real outcome to
 			// `promise`, but `releaseTab` may have already rejected it —
@@ -1647,7 +1657,7 @@ async function dispatchRun(
 				// and a reopen under this name opens afresh instead of reusing it.
 				const gone = tab.ternTab.gone;
 				if (gone !== undefined && tabs.get(name) === tab && tab.state === "alive") {
-					await forceKillTab(name, gone);
+					await forceKillTab(tab, gone);
 				}
 			}
 		}
@@ -1685,7 +1695,7 @@ async function dispatchRun(
 				promise,
 				opts.timeoutMs + GRACE_MS,
 				hungReason,
-				async reason => await forceKillTab(name, reason),
+				async reason => await forceKillTab(tab, reason),
 			);
 			if (result.recoverTab) {
 				const reattached = await recoverWorkerTab(
@@ -1739,7 +1749,7 @@ async function dispatchRun(
 					const cancelled = tab.ownsPage
 						? `${error.message}. The user cancelled Chrome's debugging bar${landed}. omp tried to close the tab it had opened; open a new one to continue`
 						: `${error.message}. The user cancelled Chrome's debugging bar${landed}. omp released the tab; the relay hides it until its URL changes, so navigate it in Chrome, then open it again`;
-					if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(name, cancelled);
+					if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(tab, cancelled);
 					if (opts.signal?.aborted) throw new ToolAbortError();
 					throw new ToolError(cancelled);
 				}
@@ -1795,7 +1805,7 @@ async function dispatchRun(
 				// page the target list no longer shows, instead of re-creating it.
 				if (error.closed && tab.connectionScoped) {
 					const closedOutside = `Tab ${JSON.stringify(name)}'s page closed outside omp`;
-					if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(name, closedOutside);
+					if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(tab, closedOutside);
 					throw new ToolError(
 						`${error.message}. ${closedOutside}, so omp released the tab; open it again with browser.open()`,
 					);
@@ -1862,7 +1872,7 @@ async function dispatchRun(
 		return result;
 	} catch (error) {
 		if (cancellation.signal.aborted) {
-			if (tabs.get(name) === tab) await forceKillTab(name, "Browser code execution did not stop after cancellation");
+			if (tabs.get(name) === tab) await forceKillTab(tab, "Browser code execution did not stop after cancellation");
 			throw new ToolAbortError();
 		}
 		throw error;
@@ -1893,9 +1903,9 @@ async function recoverWorkerTab(
 		signal?: AbortSignal;
 	} = {},
 ): Promise<boolean> {
-	// The kills go by name: a tab closed meanwhile may have been reopened under it, and that one is not ours to kill.
+	// Kills name this tab itself: a tab reopened under its name is not ours to kill.
 	const killTab = async (killReason: string): Promise<false> => {
-		if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(name, killReason);
+		if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(tab, killReason);
 		return false;
 	};
 	try {
@@ -2586,6 +2596,21 @@ export function getTabsMapForTest(): Map<string, TabSession> {
 	return tabs;
 }
 
+/** Test hook: awaited after the in-process runner loads, before a cmux, Tern or WebKit run starts. */
+let afterInProcessImportForTest: (() => Promise<void>) | undefined;
+
+/** Test-only: place a close between importing the runner and building its runtime. */
+export function setAfterInProcessImportForTest(hook: (() => Promise<void>) | undefined): void {
+	afterInProcessImportForTest = hook;
+}
+
+/** Test-only: exercise worker recycling without relying on a Worker's timeout under the test runner. */
+export async function recycleTimedOutWorkerTabForTest(name: string, timeoutMs: number): Promise<boolean> {
+	const tab = tabs.get(name);
+	if (tab?.backend !== "worker") throw new Error(`recycleTimedOutWorkerTabForTest: ${name} is not a worker tab`);
+	return await recycleTimedOutWorkerTab(tab, timeoutMs);
+}
+
 function isLastSurfaceCloseError(err: unknown): boolean {
 	const message = err instanceof Error ? err.message : String(err);
 	return /last/i.test(message);
@@ -2956,7 +2981,7 @@ function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
 		if (tabs.get(tab.name) !== tab || tab.worker !== worker || tab.state !== "alive" || releaseInflight.has(tab))
 			return;
 		if (!tab.connectionScoped) return;
-		void forceKillTab(tab.name, `Tab ${JSON.stringify(tab.name)}'s page closed outside omp`).catch(() => undefined);
+		void forceKillTab(tab, `Tab ${JSON.stringify(tab.name)}'s page closed outside omp`).catch(() => undefined);
 	});
 	let lastError: Error | undefined;
 	worker.onError(error => {
@@ -2995,7 +3020,7 @@ function attachTabWorker(tab: WorkerTabSession, worker: WorkerHandle): void {
 			pending.reject(error);
 		}
 		if (looping) {
-			forceKillTab(tab.name, reason).catch(logCleanupFailure);
+			forceKillTab(tab, reason).catch(logCleanupFailure);
 			return;
 		}
 		const recovery = recoverWorkerTab(tab, tab.name, WORKER_EXIT_REATTACH_TIMEOUT_MS, `${exited}; tab closed`, {
@@ -3030,6 +3055,13 @@ async function recycleTimedOutWorkerTab(
 	// must not restart the recycle's init budget.
 	const startedAt = performance.now();
 	const oldWorker = tab.worker;
+	// Calls from the replaced run must not keep running or reply to the replacement worker.
+	const recycled = postmortem.markExpectedCleanupError(
+		new ToolError("Browser tab worker was replaced; the run that started this tool call has ended"),
+	);
+	for (const pending of tab.pending.values()) {
+		for (const ctrl of pending.toolCalls.values()) ctrl.abort(recycled);
+	}
 	await oldWorker.terminate().catch(() => undefined);
 	const browserWSEndpoint = tab.browser.wsEndpoint;
 	// A connection-scoped page closed with the old worker's connection, and no other connection can adopt it: the
@@ -3107,9 +3139,13 @@ async function recycleTimedOutWorkerTab(
 	}
 }
 
-async function forceKillTab(name: string, reason: string): Promise<void> {
-	const tab = tabs.get(name);
-	if (!tab) return;
+/**
+ * Kill this tab, never a replacement reopened under its name. Surface tabs still need this path when the backend
+ * reports their block gone; their teardown disposes the runtime just as a release does.
+ */
+async function forceKillTab(tab: TabSession, reason: string): Promise<void> {
+	const name = tab.name;
+	if (tabs.get(name) !== tab) return;
 	// A release already owns this tab's teardown. Joining it keeps one worker
 	// termination, one browser-hold release, and one ownership decision — the
 	// racing pair otherwise released the shared browser's hold twice and let the
@@ -3122,7 +3158,11 @@ async function forceKillTab(name: string, reason: string): Promise<void> {
 	killedTabs.set(name, reason);
 	tab.state = "dead";
 	const error = postmortem.markExpectedCleanupError(new ToolError(reason));
-	for (const pending of tab.pending.values()) pending.reject(error);
+	for (const pending of tab.pending.values()) {
+		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
+		pending.closeAc?.abort(error);
+		pending.reject(error);
+	}
 	tab.pending.clear();
 	// Published before the first await so a release landing during the close
 	// below joins instead of tearing the same tab down a second time. The
@@ -3143,8 +3183,12 @@ async function forceKillSurfaceTab(
 	tab: CmuxTabSession | TernTabSession | WebKitTabSession,
 	name: string,
 ): Promise<void> {
-	if (tab.backend === "tern" || tab.backend === "webkit")
+	if (tab.backend === "tern" || tab.backend === "webkit") {
+		tab.ternTab.discardRuntime();
 		await tab.ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
+	} else {
+		tab.cmuxTab.discardRuntime();
+	}
 	await releaseBrowser(tab.browser, { kill: false });
 	tabs.delete(name);
 }

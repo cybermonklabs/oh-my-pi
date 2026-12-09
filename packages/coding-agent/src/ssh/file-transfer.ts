@@ -23,6 +23,13 @@ const DIRECTORY_MAX_BYTES = 1024 * 1024;
 const REMOTE_FILE_TYPES = new Set<string>(Object.values(ShellFsFileType));
 
 /**
+ * Each transfer's ssh runs in its own process group on POSIX, so aborting it also ends children that leave its tree.
+ * A detached ssh has no controlling terminal; BatchMode=yes means these calls never prompt there.
+ * Windows has no process groups.
+ */
+const TRANSFER_SPAWN = { detached: process.platform !== "win32" } as const;
+
+/**
  * Ensure the ControlMaster connection and pick the verified POSIX shell to
  * run transfer commands under. Returns the shell name so the caller can
  * wrap its snippet in `<shell> -c '…'`; OpenSSH otherwise hands the command
@@ -92,6 +99,7 @@ async function spawnSshCommand(
 ): Promise<ptree.ChildProcess> {
 	const args = await buildRemoteCommand(target, remoteCommand, stdin ? { allowStdin: true } : undefined);
 	return ptree.spawn(["ssh", ...args], {
+		...TRANSFER_SPAWN,
 		...(stdin ? { stdin } : {}),
 		signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
 	});

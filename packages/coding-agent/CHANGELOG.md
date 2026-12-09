@@ -22,6 +22,12 @@
 
 ### Fixed
 
+- Timed-out or cancelled in-process browser runs now release the shared JavaScript realm and discard unfinished runtimes. Late code cannot use another run's helpers, tools or tab, and its stdout writes are dropped.
+- Closing a cmux, Tern or inline-worker browser tab now disposes its JavaScript runtime instead of retaining it for the life of the process.
+- Killing a browser tab or replacing its worker now aborts the session tool calls its run started.
+- Host output from browser tool calls, including work that outlives the run, now reaches the process's stdout instead of being captured or dropped as guest output.
+- Aborted `ssh://` transfers now run ssh in its own process group on POSIX so cleanup can end the whole group without leaving child processes running.
+- Browser shutdown now ends the process group of a browser omp launched. Cleanup no longer kills a spawned app by pid after that app has exited.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

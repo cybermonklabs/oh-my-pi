@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+import { throwIfRunAbandoned } from "../eval/js/shared/abandoned-run";
 import { isThenable } from "../utils/ipc";
 import { throwIfAborted } from "./tool-errors";
 import { ToolError } from "./tool-errors";
@@ -374,6 +375,8 @@ export function waitForRun(
 	opts?: WaitPredicateOptions,
 ): Promise<unknown> {
 	const promise = (async (): Promise<unknown> => {
+		// Bare wait may now name another run's helper; abandoned code must not enter that run.
+		throwIfRunAbandoned();
 		throwIfAborted(signal);
 		if (typeof msOrPredicate === "number") {
 			await untilAborted(signal, async () => await Bun.sleep(msOrPredicate));
@@ -402,7 +405,9 @@ export function waitForRun(
 	return trackBrowserRunPromise(promise);
 }
 
-/** Binds a long-lived scope facade (page/tab/desktop objects) to one evaluated run's abort signal. */
+/**
+ * Binds a long-lived facade to one run's abort signal. Abandoned code cannot drive a later run's facade.
+ */
 export function bindRunFacade<T extends object>(
 	target: T,
 	signal: AbortSignal,
@@ -413,12 +418,14 @@ export function bindRunFacade<T extends object>(
 	return new Proxy(target, {
 		get(current, prop) {
 			throwIfAborted(signal);
+			throwIfRunAbandoned();
 			const cached = cache.get(prop);
 			if (cached) return cached;
 			const value = Reflect.get(current, prop, current);
 			if (typeof value === "function") {
 				const wrapped = (...args: unknown[]): unknown => {
 					throwIfAborted(signal);
+					throwIfRunAbandoned();
 					const result = Reflect.apply(value, current, args);
 					if (result && typeof result === "object") {
 						const then = Reflect.get(result, "then");
