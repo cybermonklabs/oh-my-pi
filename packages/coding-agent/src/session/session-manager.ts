@@ -1236,6 +1236,12 @@ export class ForkSourceNotFoundError extends Error {
 	}
 }
 
+/** Result of reserving a launcher-chosen session id before publishing its session. */
+export type SessionIdCreation =
+	| { status: "created"; manager: SessionManager }
+	| { status: "held" }
+	| { status: "owned-elsewhere" };
+
 /**
  * Stores and navigates an append-only conversation journal.
  *
@@ -6195,6 +6201,99 @@ export class SessionManager {
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#resetToNewSession(options);
 		return manager;
+	}
+
+	/**
+	 * Reserve a launcher-chosen id with a confirmed claim before creating its manager or breadcrumb.
+	 * Recheck the store under the claim: a launch that stored the id during the first lookup is resumed.
+	 * File sessions keep their normal lazy persistence. Indexed stores publish the header conditionally
+	 * now, so another machine finds it; stores without claims also check for a competing named header.
+	 */
+	static async createWithSessionId(
+		cwd: string,
+		sessionDir: string | undefined,
+		sessionId: string,
+		isHeld: () => Promise<boolean>,
+	): Promise<SessionIdCreation> {
+		const storage = defaultSessionStorage();
+		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
+		const file = path.join(path.resolve(dir), `${fileSafeTimestamp(nowIso())}_${sessionId}.jsonl`);
+		// Claim before reset: SQL's synchronous write-path claim is optimistic and can report a loss later.
+		const release = storage.acquireSessionClaim
+			? await storage.acquireSessionClaim(sessionId, file)
+			: storage.claimSession
+				? storage.claimSession(sessionId, file, { draftCwd: cwd })
+				: () => {};
+		if (!release) return { status: "owned-elsewhere" };
+		let manager: SessionManager | undefined;
+		try {
+			if (await isHeld()) return { status: "held" };
+			manager = new SessionManager(cwd, dir, true, storage);
+			manager.#suppressBreadcrumb = true;
+			manager.#resetToNewSession({ sessionId }, file);
+			if (storage.defersSyncPublish) {
+				const body = manager.#serializeBody();
+				try {
+					await (storage.writeLinesAtomic
+						? storage.writeLinesAtomic(file, body.lines, { expectedSize: null })
+						: storage.writeTextAtomic(file, body.lines.join(""), { expectedSize: null }));
+				} catch (error) {
+					if (!(error instanceof SessionWriteConflictError)) throw error;
+					await manager.close();
+					return { status: "owned-elsewhere" };
+				}
+				manager.#recordFullRewrite(body.bytes, body.stamp, file);
+				manager.#fileIsCurrent = true;
+				manager.#forceFileCreation = true;
+				if (!storage.claimSession && (await manager.#anotherSessionNamesThisId())) {
+					await manager.close();
+					await storage.deleteSessionWithArtifacts(file);
+					await storage.drain();
+					return { status: "owned-elsewhere" };
+				}
+			}
+			manager.#suppressBreadcrumb = false;
+			manager.#rememberBreadcrumb(manager.#cwd, file, !manager.#fileIsCurrent);
+			return { status: "created", manager };
+		} catch (error) {
+			await manager?.close();
+			throw error;
+		} finally {
+			release();
+		}
+	}
+
+	/** Claim a stored session before opening it can change the terminal's last-session record. */
+	static async claimStoredSession(
+		sessionPath: string,
+		sessionId: string,
+		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder | undefined) => void } = {},
+	): Promise<(() => void) | null> {
+		const storage = defaultSessionStorage();
+		if (storage.acquireSessionClaim) return await storage.acquireSessionClaim(sessionId, sessionPath, options);
+		if (!storage.claimSession) return () => {};
+		const deadline = Date.now() + (isSessionExclusive() ? (options.waitMs ?? 0) : 0);
+		let waiting = false;
+		for (;;) {
+			const release = storage.claimSession(sessionId, sessionPath);
+			const left = deadline - Date.now();
+			if (release || left <= 0) return release;
+			if (!waiting) {
+				waiting = true;
+				options.onWait?.(undefined);
+			}
+			await Bun.sleep(Math.min(OPEN_FILE_CLAIM_RETRY_MS, left));
+		}
+	}
+
+	/** Another named transcript holds this id after this manager's header became durable. */
+	async #anotherSessionNamesThisId(): Promise<boolean> {
+		await this.#storage.drain();
+		await this.#storage.refresh?.();
+		const suffix = `_${this.#sessionId}.jsonl`;
+		const own = this.#sessionFile ? path.resolve(this.#sessionFile) : undefined;
+		const files = this.#storage.listAllSync?.() ?? this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
+		return files.some(file => file.endsWith(suffix) && path.resolve(file) !== own);
 	}
 
 	/**

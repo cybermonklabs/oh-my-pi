@@ -2,7 +2,7 @@
  * Caller-chosen session ids (`--session-id`, RPC `new_session.sessionId`): the id names the new session, and an id
  * that is malformed or that a session already carries is refused before anything changes.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -16,6 +16,8 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionIdError } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import * as sessionPaths from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
 import { SYMLINKS_USABLE } from "./helpers/symlink-support";
@@ -76,6 +78,28 @@ describe("--session-id", () => {
 		expect(reopened?.getEntries()).toHaveLength(1);
 		// Startup then carries on as `--resume <id>`: it restores the session's model and project.
 		expect(parsed).toMatchObject({ resume: ID, sessionId: undefined });
+	});
+
+	it("refuses a stored id held elsewhere before opening it changes the transcript or breadcrumb", async () => {
+		const file = await persistAndClose(await launch({ sessionId: ID }));
+		const before = await fsp.readFile(file, "utf8");
+		const files = await fsp.readdir(sessionDir);
+		// A second process's file lease refuses this process's claim.
+		const claim = vi.spyOn(FileSessionStorage.prototype, "claimSession").mockReturnValue(null);
+		const breadcrumb = vi.spyOn(sessionPaths, "writeTerminalBreadcrumb").mockImplementation(() => {});
+		try {
+			await expect(launch({ sessionId: ID })).rejects.toMatchObject({
+				name: "SessionResolutionError",
+				message: `Session "${ID}" is open in another running omp process. Stop that process, then run this command again to resume it.`,
+			});
+			expect(claim).toHaveBeenCalledTimes(1);
+			expect(breadcrumb).not.toHaveBeenCalled();
+			expect(await fsp.readdir(sessionDir)).toEqual(files);
+			expect(await fsp.readFile(file, "utf8")).toBe(before);
+		} finally {
+			claim.mockRestore();
+			breadcrumb.mockRestore();
+		}
 	});
 
 	it("names the --fork copy, keeping the source as its parent", async () => {

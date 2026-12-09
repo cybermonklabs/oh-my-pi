@@ -446,10 +446,11 @@ With an argument:
 2. Else `resolveResumableSession(...)` searches:
    - current scope (`SessionManager.list(cwd, sessionDir)`)
    - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
-3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`.
-4. When nothing matches, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
+3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. An exact header id wins over a prefix match in the same scope.
+4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a matching header, without following continuations. Each scope reads files named for the id first, then files whose names contain no id, such as `current.jsonl`. It never reads a file named for another id. With no matching header, `--resume <id>` fails; `--session-id <id>` can instead follow a copy that continues a replaced file named for that id.
+5. For other keys, when nothing matches, `resolveResumeTarget` looks in the same scopes for a named file that no longer reads as a session and selects its continuation. Otherwise resolution fails with `Session "<value>" not found.`
 
-Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 4. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
+Paths and keys other than a whole session id then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in a sibling whose header names it in `continuationOf`, the copy with the newest turn opens instead, unless the named file has turns that copy lacks. A notice names both files. If a generated filename records a session its file no longer holds, resume can follow the copy that continues that named session. That includes an unreadable named file found in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never treated as replaced.
 
 Id/filename-prefix match behavior (local or global):
 
@@ -468,6 +469,44 @@ The same enterability policy applies to picker selections. A missing direct path
 fails with `Session "<path>" not found.`; an existing empty file or malformed
 non-empty headers fail closed without modifying the file, unless the file was
 replaced under a session that went on in a sibling (see above).
+
+## CLI `--session-id`
+
+`--session-id <uuid>` resumes the session that holds that lowercase UUID, or
+starts a session under it. A launcher can record the id before the first launch
+and pass the same id each time. The saved-id lookup uses the filename-first
+whole-id rule above, in the selected storage. With `--session-dir`, only that
+directory can be reopened; an id taken outside it is refused.
+
+Before opening a saved session, startup claims it, so refusal changes neither
+its transcript nor the terminal's last-session record. It waits as an explicit
+resume does: up to 35 seconds on PostgreSQL and MySQL, with a notice on stderr;
+on file storage it waits only under `OMP_SESSION_EXCLUSIVE=1`. A session still
+held by another live process is refused before any model call with exit status 1:
+
+```text
+Session "<id>" is open in another running omp process. Stop that process, then run this command again to resume it.
+```
+
+The opened manager takes its own claim before startup releases the pre-open
+claim. The usual moved-directory prompt applies. A packed session moved to
+another machine still forks on open, unless `OMP_SESSION_EXCLUSIVE=1` keeps it
+in place, as with `--resume`.
+
+For an unused id, startup first takes a confirmed ownership claim and checks
+again for a stored session. If another launch stored it meanwhile, startup
+resumes that session. File storage keeps its normal lazy persistence. SQL and
+other indexed stores publish the new header conditionally before recording the
+terminal breadcrumb; stores without ownership claims also check for another
+named header after publishing and delete their own header if they lose.
+
+File storage and SQLite use local OS locks under `~/.omp/run/session-owners`.
+Only processes sharing that directory exclude each other. Separate homes or
+containers sharing a transcript directory or SQLite database need PostgreSQL
+or MySQL for a lease enforced in the shared database.
+
+`--fork` and `--no-session` keep their create-only use of the id. Other session
+selectors, foreign imports and ACP mode cannot accompany `--session-id`.
 
 ## CLI `--restore`
 

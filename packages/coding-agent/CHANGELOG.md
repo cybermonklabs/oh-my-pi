@@ -45,6 +45,8 @@
 
 ### Fixed
 
+- `--session-id <uuid>` refuses a saved session still held by another running omp process, before any model call and without changing its transcript or the terminal's last-session record. It waits as an explicit resume does, then resumes the same session once the holder releases it. SQL lookups also find the id in an explicit session directory, and new SQL sessions take a database-confirmed claim before publishing their header.
+- An automatic retry closes once even when the next reply settles while its outcome is still being saved. A retry that starts during that write keeps its own promise, attempt count, pending errors and refusal walk; the earlier close no longer reports it finished or clears its record of models already left.
 - SQL roster reads parse only subagents' opening metadata and advisors' headers, using bounded windows and retrying transcripts rewritten during a scan instead of loading each transcript whole.
 - SQL and Redis session reads show another process's renamed or cleared title immediately, with the transcript version it belongs to, without keeping titles in the in-memory index.
 - Closing a SQL subagent session releases its path from its parent's lease records, and moving that closed path no longer puts it back under the parent's lease.

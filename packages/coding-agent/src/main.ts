@@ -124,12 +124,14 @@ import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import {
 	findSessionContinuation,
+	findUnlistedSessionContinuation,
 	type PickerListing,
 	readFamilyTree,
 	readSessionInfo,
 	resolveExplicitSessionId,
 	resolveResumeTarget,
 	resolveResumableSession,
+	type ResumeTarget,
 	type SessionContinuation,
 	SessionIdError,
 	type SessionInfo,
@@ -141,7 +143,7 @@ import {
 	SessionMoveRefusedError,
 } from "./session/session-manager";
 import { sessionDirForCwd } from "./session/session-paths";
-import { setDefaultSessionStorage } from "./session/session-storage";
+import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
@@ -1028,13 +1030,13 @@ const SESSION_ID_HINT =
 /**
  * Makes `--session-id <id>` naming a saved session a `--resume <id>`, so the launch opens that session as `--resume`
  * does: only in `--session-dir` when given, else this project's sessions, then every project's. An unused id stays
- * to start a new session under it, as it always does with `--fork` and `--no-session`. Runs before startup reads
- * which session the launch selects; repeated calls change nothing.
+ * to start a new session under it, as it always does with `--fork` and `--no-session`. Returns the saved-id
+ * target so startup opens that same file; repeated calls change no flags.
  * @throws SessionResolutionError beside `--continue`, `--resume` or `--restore`, or for an id that is not a
  *   lowercase UUID or that it cannot start: a session outside `--session-dir`, the `--fork`/`--no-session` target,
  *   or a running process before its first write already carries it.
  */
-export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<void> {
+export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<ResumeTarget | undefined> {
 	const { sessionId } = parsed;
 	if (sessionId === undefined) return;
 	if (parsed.continue || parsed.resume !== undefined) {
@@ -1049,12 +1051,63 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 			resume: parsed.fork || parsed.noSession ? "never" : parsed.sessionDir !== undefined ? "local" : "global",
 		});
 		if (action === "resume") {
+			const target = await findSessionIdTarget(sessionId, cwd, parsed.sessionDir);
+			if (!target) throw sessionNotFound(sessionId);
 			parsed.resume = sessionId;
 			parsed.sessionId = undefined;
+			return target;
 		}
 	} catch (err) {
 		if (err instanceof SessionIdError) throw new SessionResolutionError(err.message, SESSION_ID_HINT);
 		throw err;
+	}
+}
+
+/** Match exactly the recorded id, else the continuation of a file that no longer holds it. */
+async function findSessionIdTarget(
+	sessionId: string,
+	cwd: string,
+	sessionDir: string | undefined,
+): Promise<ResumeTarget | undefined> {
+	const match = await resolveResumableSession(sessionId, cwd, sessionDir, { exactId: true });
+	if (match) return match;
+	const continuation = await findUnlistedSessionContinuation(sessionId, cwd, sessionDir, { exactId: true });
+	return continuation ? { session: continuation.session, continuation } : undefined;
+}
+
+function sessionOpenElsewhereError(sessionId: string): SessionResolutionError {
+	return new SessionResolutionError(
+		`Session "${sessionId}" is open in another running omp process. Stop that process, then run this command again to resume it.`,
+	);
+}
+
+/** Refuse a held launcher-selected session before opening it records a breadcrumb or creates a sibling. */
+async function openSessionIdTarget(
+	sessionArg: string,
+	target: ResumeTarget,
+	cwd: string,
+	sessionDir: string | undefined,
+	askToMoveSession: SessionPrompt,
+	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
+): Promise<SessionManager | undefined> {
+	const release = await SessionManager.claimStoredSession(target.session.path, target.session.id, {
+		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
+		onWait: sessionHeldWaitNotice(sessionArg),
+	});
+	if (!release) throw sessionOpenElsewhereError(sessionArg);
+	try {
+		if (target.continuation) onSessionContinuation?.(target.continuation);
+		const opened = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
+		if (!opened) return undefined;
+		const manager = await forkIfMovedAwayUnlessExclusive(opened, sessionDir);
+		// Take the manager's own claim before releasing the pre-open claim.
+		if (manager.isOwnedElsewhere()) {
+			await manager.close();
+			throw sessionOpenElsewhereError(sessionArg);
+		}
+		return await claimOpenedSession(manager);
+	} finally {
+		release();
 	}
 }
 
@@ -1334,9 +1387,30 @@ export async function createSessionManager(
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
+		/** Saved-id lookup performed before startup read the normalized session flags. */
+		normalizedSessionIdTarget?: ResumeTarget | undefined;
 	} = {},
 ): Promise<SessionManager | undefined> {
-	await normalizeSessionIdArg(parsed, cwd);
+	let sessionIdTarget = (await normalizeSessionIdArg(parsed, cwd)) ?? options.normalizedSessionIdTarget;
+	if (parsed.sessionId !== undefined && !parsed.fork && !parsed.noSession) {
+		const id = parsed.sessionId;
+		let held: ResumeTarget | undefined;
+		const creation = await SessionManager.createWithSessionId(cwd, parsed.sessionDir, id, async () => {
+			held = await findSessionIdTarget(id, cwd, parsed.sessionDir);
+			return held !== undefined;
+		});
+		if (creation.status === "created") return creation.manager;
+		if (creation.status === "owned-elsewhere") {
+			if (!defaultSessionStorage().acquireSessionClaim) {
+				throw new SessionResolutionError(`Session id ${id} is already in use.`, SESSION_ID_HINT);
+			}
+			throw sessionOpenElsewhereError(id);
+		}
+		if (!held) throw sessionNotFound(id);
+		sessionIdTarget = held;
+		parsed.resume = id;
+		parsed.sessionId = undefined;
+	}
 	const { sessionDir, sessionId } = parsed;
 	if (parsed.fork) {
 		if (parsed.noSession) throw new SessionResolutionError("--fork requires session persistence");
@@ -1364,6 +1438,16 @@ export async function createSessionManager(
 
 	if (typeof parsed.resume === "string") {
 		const sessionArg = parsed.resume;
+		if (sessionIdTarget) {
+			return await openSessionIdTarget(
+				sessionArg,
+				sessionIdTarget,
+				cwd,
+				sessionDir,
+				askToMoveSession,
+				options.onSessionContinuation,
+			);
+		}
 		// A launcher's recorded id (OMP_SESSION_EXCLUSIVE=1), and an exact id, open
 		// exactly that session: no continuation an older build recorded is followed.
 		const followContinuation = !isSessionExclusive();
@@ -1468,15 +1552,20 @@ async function claimOpenedSession(manager: SessionManager, options: { wait?: boo
 	}
 	await manager.claimOpenedSession({
 		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
-		onWait: holder => {
-			const by = holder ? ` (host ${holder.host}, pid ${holder.pid})` : "";
-			process.stderr.write(
-				`Session ${manager.getSessionId()} is held by another omp process${by}; ` +
-					`waiting up to ${SESSION_OPEN_CLAIM_WAIT_MS / 1000} s for its lease to ${holder ? "expire" : "go"}…\n`,
-			);
-		},
+		onWait: sessionHeldWaitNotice(manager.getSessionId()),
 	});
 	return manager;
+}
+
+/** Report once that an explicit open is waiting for another process's lease. */
+function sessionHeldWaitNotice(sessionId: string): (holder: SessionClaimHolder | undefined) => void {
+	return holder => {
+		const by = holder ? ` (host ${holder.host}, pid ${holder.pid})` : "";
+		process.stderr.write(
+			`Session ${sessionId} is held by another omp process${by}; ` +
+				`waiting up to ${SESSION_OPEN_CLAIM_WAIT_MS / 1000} s for its lease to ${holder ? "expire" : "go"}…\n`,
+		);
+	};
 }
 
 /**
@@ -2101,9 +2190,11 @@ export async function runRootCommand(
 		let scopedModels = await logger.time("resolveModelScope", resolveStartupScopedModels);
 
 		normalizeContinueSessionArgs(parsedArgs, rawArgs);
-		await exitOnSessionResolutionError(() => normalizeSessionIdArg(parsedArgs, cwd));
+		const normalizedSessionIdTarget = await exitOnSessionResolutionError(() =>
+			normalizeSessionIdArg(parsedArgs, cwd),
+		);
 
-		const explicitSessionSelection = Boolean(
+		let explicitSessionSelection = Boolean(
 			parsedArgs.continue ||
 			parsedArgs.resume ||
 			parsedArgs.fork ||
@@ -2178,10 +2269,14 @@ export async function runRootCommand(
 						isProtocolMode ? keepSessionInPlace : promptMoveSession,
 						{
 							nativeFlagOwnership: "preliminary",
+							normalizedSessionIdTarget,
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
 						},
 					),
 		);
+		// A `--session-id` launch can find its id stored after the first lookup (at the second lookup or the claimed
+		// recheck) and resume that session.
+		if (typeof parsedArgs.resume === "string") explicitSessionSelection = true;
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
 		/** Moves startup into a resumed session's recorded project, re-resolving its settings-derived scope. */
