@@ -1009,6 +1009,7 @@ async function navigateOpenedTab(
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
 				signal: opts.signal,
+				controlOpenPath: created ? "create" : "reuse",
 			},
 			{ cwd: getProjectDir() },
 		);
@@ -1433,6 +1434,8 @@ type RunTabOptions = {
 	readopted?: boolean;
 	waitsForDownload?: boolean;
 	onNotice?: (text: string) => void;
+	/** The path of the open whose navigation this run is (INFRA-8685 control `INJECT` only). */
+	controlOpenPath?: "create" | "reuse";
 } & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
 /** A call registered in its tab's `pending`. */
@@ -1561,6 +1564,39 @@ async function runInTabWithSnapshot(
 	} finally {
 		tab.pending.delete(id);
 	}
+}
+
+/*
+ * Control-only commit of INFRA-8685 (`INJECT`): it never enters `sami`, a member branch or an upstream pull request.
+ * With OMP_CONTROL_BROWSER_EXIT_AT_RECOVERY=1 it ends the tab's Chromium with SIGKILL once, at the start of the first
+ * renderer-crash recovery of a run that an open's navigation started, so a control run can test whether a Chromium exit
+ * there is enough to produce the startup file's failures. Its stderr line says where it fired: the control reads it to
+ * tell the reopen (`reuse`) from a first navigation (`create`). Unset, it returns at once and changes nothing.
+ */
+let controlBrowserExitFired = false;
+function controlBrowserExitAtRecovery(tab: WorkerTabSession, name: string, path: "create" | "reuse" | undefined): void {
+	if (path === undefined || controlBrowserExitFired || process.env.OMP_CONTROL_BROWSER_EXIT_AT_RECOVERY !== "1")
+		return;
+	controlBrowserExitFired = true;
+	const pid = tab.browser.pid;
+	let kill = "no-pid";
+	if (typeof pid === "number") {
+		try {
+			process.kill(pid, "SIGKILL");
+			kill = "sent";
+		} catch (error) {
+			kill = `error: ${errorMessage(error)}`;
+		}
+	}
+	const record = {
+		tab: name,
+		pid: pid ?? null,
+		at: new Date().toISOString(),
+		caller: "navigateOpenedTab",
+		path,
+		kill,
+	};
+	process.stderr.write(`OMP_CONTROL_INJECT ${JSON.stringify(record)}\n`);
 }
 
 /** Drive registered call `run` on its tab's backend; {@link runInTabWithSnapshot} removes its pending entry. */
@@ -1707,6 +1743,7 @@ async function dispatchRun(
 				);
 			}
 			if (error instanceof RendererCrashedError) {
+				controlBrowserExitAtRecovery(tab, name, opts.controlOpenPath);
 				const reattached = await recoverWorkerTab(
 					tab,
 					name,
