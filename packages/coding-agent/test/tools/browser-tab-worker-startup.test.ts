@@ -37,21 +37,29 @@ const VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" &
 // way another test reads.
 let sharedHeadless: PuppeteerBrowserHandle | undefined;
 
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
+async function acquireSharedHeadless(): Promise<PuppeteerBrowserHandle> {
 	const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 	if (!("browser" in launched)) throw new Error("Expected a Puppeteer browser");
 	holdBrowser(launched);
 	sharedHeadless = launched;
+	return launched;
+}
+
+beforeAll(async () => {
+	if (!CHROMIUM_AVAILABLE) return;
+	await acquireSharedHeadless();
 });
 
 afterAll(async () => {
 	if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
 });
 
-function headless(): PuppeteerBrowserHandle {
-	if (!sharedHeadless?.browser.connected) throw new Error("Expected the shared headless browser");
-	return sharedHeadless;
+async function headless(): Promise<PuppeteerBrowserHandle> {
+	if (sharedHeadless === undefined) throw new Error("Expected the shared headless browser");
+	if (sharedHeadless.browser.connected) return sharedHeadless;
+	// One lost shared browser must fail only the scenario that lost it, so later scenarios get a new one.
+	await releaseBrowser(sharedHeadless, { kill: true });
+	return await acquireSharedHeadless();
 }
 
 const session = {
@@ -71,7 +79,7 @@ async function withTab(
 	const name = `tab-${crypto.randomUUID()}`;
 	const url = options.url ?? `data:text/html,<title>${name}</title>`;
 	try {
-		await acquireTab(name, headless(), { url, ownerSessionId: options.ownerSessionId, timeoutMs: 30_000 });
+		await acquireTab(name, await headless(), { url, ownerSessionId: options.ownerSessionId, timeoutMs: 30_000 });
 		await body(name, url);
 	} finally {
 		await releaseTab(name, { kill: true });
@@ -103,7 +111,7 @@ function afterTerminate(worker: { terminate(): Promise<void> }, after: () => Pro
 }
 
 async function liveTargetIds(): Promise<string[]> {
-	const watcher = await headless().browser.target().createCDPSession();
+	const watcher = await (await headless()).browser.target().createCDPSession();
 	const { targetInfos } = await watcher.send("Target.getTargets");
 	await watcher.detach();
 	return targetInfos.map(info => info.targetId);
@@ -188,7 +196,7 @@ describe("browser tab worker startup", () => {
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 	it("continues detached polling after a real document context replacement", async () => {
-		const page = await headless().browser.newPage();
+		const page = await (await headless()).browser.newPage();
 		const queried = Promise.withResolvers<void>();
 		const replaced = Promise.withResolvers<void>();
 		let first = true;
@@ -651,7 +659,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser input", () => {
 	it("clicks background tabs through selector, observed handle, and raw Puppeteer actions", async () => {
 		const fixture = `<button onclick="document.querySelector('output').textContent++">Increment</button><output>0</output>`;
 		await withTab({ url: html(fixture) }, async name => {
-			const foreground = await headless().browser.newPage();
+			const foreground = await (await headless()).browser.newPage();
 			try {
 				await foreground.bringToFront();
 				const code = `await tab.click("button");
@@ -787,7 +795,7 @@ describe("visible OMP-owned browser tabs", () => {
 
 	it.skipIf(!CHROMIUM_AVAILABLE)("keeps deterministic viewport emulation for hidden launches", async () => {
 		await withTab({}, async (_name, url) => {
-			const page = (await headless().browser.pages()).find(candidate => candidate.url() === url);
+			const page = (await (await headless()).browser.pages()).find(candidate => candidate.url() === url);
 			if (!page) throw new Error("Expected the managed hidden page");
 			expect(await page.evaluate(() => ({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio }))).toEqual(
 				{ width: 1365, height: 768, dpr: 1.25 },
@@ -811,7 +819,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	}
 
 	/** Kill the page's renderer; resolves once Chromium reports the crash. */
-	async function crashRenderer(url: string, browser = headless()): Promise<void> {
+	async function crashRenderer(url: string, browser?: PuppeteerBrowserHandle): Promise<void> {
+		browser ??= await headless();
 		const { client, crashed } = await watchRenderer(browser, url);
 		// Page.crash never answers: the renderer it would answer from is gone.
 		void client.send("Page.crash").catch(() => undefined);
@@ -873,7 +882,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 
 	it("closes a tab whose page crashes again as it reloads", async () => {
 		await withTab({}, async (name, url) => {
-			const { client } = await watchRenderer(headless(), url);
+			const { client } = await watchRenderer(await headless(), url);
 			// chrome://crash kills the renderer on every load, so reattaching cannot bring the page back. The call
 			// fails the same way whether the crash lands under it or just before it.
 			const failed = failure(name, "await wait(5_000);");
@@ -906,7 +915,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	it("reports the reload when an open navigates a tab whose renderer crashed", async () => {
 		await withTab({}, async (name, url) => {
 			await crashRenderer(url);
-			const reopened = await acquireTab(name, headless(), { url, timeoutMs: 30_000 });
+			const reopened = await acquireTab(name, await headless(), { url, timeoutMs: 30_000 });
 			expect(reopened.created).toBe(false);
 			expect(reopened.note).toContain("This tab's renderer had crashed");
 			expect(reopened.tab.info.title).toBe(name);
@@ -914,7 +923,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("leaves a tab closed while its crashed page is being reattached closed", async () => {
-		const launched = headless();
+		const launched = await headless();
 		const name = `crashed-closed-${crypto.randomUUID()}`;
 		const url = `data:text/html,<title>${name}</title>`;
 		const userPage = await launched.browser.newPage();
@@ -960,7 +969,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 				if (reopening) return;
 				reopening = true;
 				await releaseTab(name, { kill: true });
-				await acquireTab(name, headless(), { url: `data:text/html,<title>${name}-new</title>`, timeoutMs: 30_000 });
+				await acquireTab(name, await headless(), {
+					url: `data:text/html,<title>${name}-new</title>`,
+					timeoutMs: 30_000,
+				});
 			});
 			try {
 				expect(await failure(name, "return 1;")).toContain("was closed");
@@ -983,7 +995,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 				return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
 			},
 		});
-		const browser = headless();
+		const browser = await headless();
 		const opener = await browser.browser.newPage();
 		try {
 			await withTab({}, async (name, url) => {
@@ -1039,7 +1051,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 	it("closes the page by id when its worker reports closed without closing it", async () => {
 		const name = `unconfirmed-close-${crypto.randomUUID()}`;
 		try {
-			await acquireTab(name, headless(), { timeoutMs: 30_000 });
+			await acquireTab(name, await headless(), { timeoutMs: 30_000 });
 			const tab = workerTab(name);
 			const targetId = tab.targetId;
 			// A worker whose page close failed (its CDP socket broke) still answers `closed`.
