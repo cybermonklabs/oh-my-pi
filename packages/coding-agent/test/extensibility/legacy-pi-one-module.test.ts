@@ -3651,11 +3651,16 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a reload in the same process", () => {
-		it("re-evaluates an edited file that a relative import and a package-name import reach", async () => {
+		/**
+		 * L1's fixture under `fixtureId`: the entry reaches pkg-a/a.ts by a relative
+		 * import and through pkg-b/b's package-name import. Load the entry, edit
+		 * pkg-a/a.ts to v2, and load it again; the second load's evaluations are `added`.
+		 */
+		async function reloadRelativeAndPackageName(fixtureId: string) {
 			const dir = await writePackage({
 				"package.json": rootPackageJson("reload-relative-and-package-name"),
 				"node_modules/pkg-a/package.json": packageJson("pkg-a", { "./a": "./a.ts" }),
-				"node_modules/pkg-a/a.ts": esmFileUnderTest("L1"),
+				"node_modules/pkg-a/a.ts": esmFileUnderTest(fixtureId),
 				"node_modules/pkg-b/package.json": packageJson("pkg-b", { "./b": "./b.ts" }),
 				"node_modules/pkg-b/b.ts": ['import { obj } from "pkg-a/a";', "export const objFromA = obj;"].join("\n"),
 				"index.ts": [
@@ -3668,12 +3673,52 @@ describe("one legacy extension load evaluates each source file once", () => {
 				].join("\n"),
 			});
 			const entry = path.join(dir, "index.ts");
-
 			const first = await loadRecord(entry);
-			expect(first.directVersion).toBe("v1");
+			await editFile(path.join(dir, "node_modules", "pkg-a", "a.ts"), esmFileUnderTest(fixtureId, "v2"));
+			const { result: second, added } = await counting(fixtureId, () => loadRecord(entry));
+			return { first, second, added };
+		}
 
-			await editFile(path.join(dir, "node_modules", "pkg-a", "a.ts"), esmFileUnderTest("L1", "v2"));
-			const { result: second, added } = await counting("L1", () => loadRecord(entry));
+		/**
+		 * Each way L1's two loads depart from one pkg-a/a.ts object per load: the
+		 * first load reads v1 and the reload the edited v2 with one evaluation; in
+		 * each load the relative import (`direct`) and pkg-b/b's package-name import
+		 * (`viaB`) share one object; the reload's object is not the first load's.
+		 */
+		function reloadedRouteDifferences(
+			first: Record<string, unknown>,
+			second: Record<string, unknown>,
+			added: readonly string[],
+		): string[] {
+			const found: string[] = [];
+			const log = JSON.stringify(added);
+			if (first.directVersion !== "v1") {
+				found.push(`first-load version: the relative import read ${String(first.directVersion)}, not v1`);
+			}
+			if (second.directVersion !== "v2") {
+				found.push(`post-edit version: the relative import read ${String(second.directVersion)}, not v2: ${log}`);
+			}
+			if (added.length !== 1) {
+				found.push(`post-edit evaluations: expected one evaluation of the edited pkg-a/a.ts: ${log}`);
+			}
+			if (first.viaB !== first.direct) {
+				found.push("first-load identity: viaB, the package-name route, is not the relative import's object");
+			}
+			if (second.viaB !== second.direct) {
+				const stale = second.viaB === first.direct ? " but the first load's stale one" : "";
+				found.push(
+					`post-edit identity: viaB, the package-name route, is not the relative import's object${stale}. Evaluations: ${log}`,
+				);
+			}
+			if (second.direct === first.direct) {
+				found.push("reload allocation: the edited reload kept the first load's object");
+			}
+			return found;
+		}
+
+		it("re-evaluates an edited file that a relative import and a package-name import reach", async () => {
+			const { first, second, added } = await reloadRelativeAndPackageName("L1");
+			expect(first.directVersion).toBe("v1");
 
 			const log = JSON.stringify(added);
 			expect(
@@ -3681,6 +3726,23 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`the second load's relative import reads the edited pkg-a/a.ts. Evaluations in the second load: ${log}`,
 			).toBe("v2");
 			expect(added, `expected one evaluation of the edited pkg-a/a.ts in the second load: ${log}`).toHaveLength(1);
+			expect(
+				reloadedRouteDifferences(first, second, added),
+				"each load's relative and package-name routes share one pkg-a/a.ts object, a new one after the edit",
+			).toEqual([]);
+		});
+
+		it("rejects a stale package-name route after reload in the L1 identity check (L1-control)", async () => {
+			const { first, second, added } = await reloadRelativeAndPackageName("L1-control");
+			expect(reloadedRouteDifferences(first, second, added), "The real reload passes the L1 check").toEqual([]);
+			expect(
+				reloadedRouteDifferences(first, { ...second, viaB: first.direct }, added),
+				"A stale post-edit route keeps v2 and one evaluation, and fails only post-edit identity",
+			).toEqual([expect.stringContaining("post-edit identity: viaB")]);
+			expect(
+				reloadedRouteDifferences({ ...first, viaB: {} }, second, added),
+				"A split first-load route fails only first-load identity",
+			).toEqual([expect.stringContaining("first-load identity: viaB")]);
 		});
 
 		it("gives the entry and a dependency that both import an edited file by package name the same edited module", async () => {
