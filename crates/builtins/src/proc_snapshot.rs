@@ -222,8 +222,16 @@ pub mod sys {
 		Some(stat[stat.rfind(')')? + 1..].split_whitespace())
 	}
 
+	/// `path` read whole, with bytes that are no UTF-8 replaced: a process
+	/// name (`comm`, cut by the kernel at 15 bytes) may be anything, and
+	/// must not hide the fields after it.
+	pub(crate) fn read_lossy(path: impl AsRef<std::path::Path>) -> Option<String> {
+		let bytes = fs::read(path).ok()?;
+		Some(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+	}
+
 	fn stat_field<T: FromStr>(pid: i32, index: usize) -> Option<T> {
-		stat_fields(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?
+		stat_fields(&read_lossy(format!("/proc/{pid}/stat"))?)?
 			.nth(index)?
 			.parse()
 			.ok()
@@ -518,7 +526,7 @@ mod proc_snapshot {
 		};
 		entries
 			.flatten()
-			.filter_map(|entry| parse_stat(&fs::read_to_string(entry.path().join("stat")).ok()?))
+			.filter_map(|entry| parse_stat(&sys::read_lossy(entry.path().join("stat"))?))
 			.map(|stat| {
 				let seconds = |value: u64| ticks.map(|ticks| Duration::from_secs_f64(value as f64 / ticks));
 				// A thread started within the current clock tick has no elapsed time
@@ -546,7 +554,7 @@ mod proc_snapshot {
 	}
 
 	fn read_stat(pid: i32) -> Option<Stat> {
-		parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+		parse_stat(&sys::read_lossy(format!("/proc/{pid}/stat"))?)
 	}
 
 	fn parse_stat(content: &str) -> Option<Stat> {
@@ -2420,6 +2428,90 @@ mod tests {
 				.find(|(candidate, ..)| *candidate == pid)
 				.map(|(_, ppid, pgid, start)| ChainNode { ppid: *ppid, pgid: *pgid, start: *start })
 		}
+	}
+
+	/// The threads of a process whose name is no UTF-8 are listed (`ps -M`):
+	/// each thread's `stat` carries its name, and it must not hide the
+	/// thread. Run as a child test process named `p\377q` with three more
+	/// threads, all named so, the listing has a row for each entry of its
+	/// `/proc/<pid>/task`.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_threads_of_a_process_whose_name_is_no_utf8_are_listed() {
+		use std::os::unix::{ffi::OsStrExt as _, process::CommandExt as _};
+
+		let dir = tempfile::tempdir().unwrap();
+		let ready = dir.path().join("ready");
+		let link = dir.path().join(std::ffi::OsStr::from_bytes(b"p\xffq"));
+		std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &link).unwrap();
+		// The kernel names the process after the path it runs (`p\377q`);
+		// libtest wants a UTF-8 `argv[0]`.
+		let mut child = Reap(
+			std::process::Command::new(&link)
+				.arg0("threads")
+				.args(["--ignored", "--exact", "proc_snapshot::tests::threads_of_a_process_named_p_377q"])
+				.env("PI_THREADS_NAMED", &ready)
+				.stdout(std::process::Stdio::null())
+				.stderr(std::process::Stdio::null())
+				.spawn()
+				.unwrap(),
+		);
+		let pid = i32::try_from(child.0.id()).unwrap();
+		let tasks = || std::fs::read_dir(format!("/proc/{pid}/task")).map_or(0, Iterator::count);
+		let all_named = || {
+			std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|entries| {
+				entries
+					.flatten()
+					.all(|task| std::fs::read(task.path().join("comm")).ok().as_deref() == Some(b"p\xffq\n"))
+			})
+		};
+		// Until the child has started its three threads (it makes `ready`
+		// once the third `spawn` has returned, so every thread it will have is
+		// in `/proc/<pid>/task`) and every thread is named `p\377q`. The child
+		// has five: libtest's main thread and the thread it runs the test on,
+		// and the three; a count to wait for would be libtest's to change.
+		// The bound only keeps a broken helper from hanging the suite.
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+		while !ready.exists() || !all_named() {
+			assert!(
+				std::time::Instant::now() < deadline,
+				"the process named p\\377q did not start its three threads, all named so, in 30 s"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		let before = tasks();
+		let listed = ProcInfo::all()
+			.into_iter()
+			.find(|process| process.pid() == pid)
+			.and_then(|process| super::threads_by_pid(std::slice::from_ref(&process)).remove(&pid))
+			.map(|threads| threads.len());
+		let after = tasks();
+		let _ = child.0.kill();
+		let _ = child.0.wait();
+		assert_eq!(before, after, "the threads of the process named p\\377q changed while they were listed");
+		assert_eq!(listed, Some(before), "the threads listed of the process named p\\377q");
+	}
+
+	/// Run by [`the_threads_of_a_process_whose_name_is_no_utf8_are_listed`]
+	/// as a process named `p\377q`: names its own thread so (libtest named
+	/// it after the test), then starts three more threads, which take that
+	/// name. Once all three have started, it makes the file `PI_THREADS_NAMED`
+	/// names, then sleeps until the test kills the process.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by the_threads_of_a_process_whose_name_is_no_utf8_are_listed"]
+	fn threads_of_a_process_named_p_377q() {
+		let Some(ready) = std::env::var_os("PI_THREADS_NAMED") else {
+			return;
+		};
+		// SAFETY: PR_SET_NAME reads the NUL-terminated name passed; it names
+		// the calling thread only.
+		unsafe { libc::prctl(libc::PR_SET_NAME, c"p\xffq".as_ptr()) };
+		for _ in 0..3 {
+			std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(600)));
+		}
+		std::fs::write(ready, b"").unwrap();
+		std::thread::sleep(std::time::Duration::from_secs(600));
 	}
 
 	/// The case presence alone cannot catch: our recorded parent exited and its pid
