@@ -1,12 +1,14 @@
 /**
  * Child half of `legacy-pi-metadata.test.ts`.
  *
- * The test writes a runner that imports this module and, in the production-loader child
- * only, `loadLegacyPiModule`. This module imports Node builtins only, so the native child
- * loads no production code. Before it loads anything, a child compares its complete
- * environment-name set with {@link METADATA_ENV_NAMES}. It then acquires each fixture entry
- * with one entry API, reads the subject's metadata and wrapper arguments, runs the
- * fixture's metadata operations on the actual metadata and prints one JSON record after
+ * The test writes a runner that imports this module and nothing else. This module imports
+ * Node builtins only, so the native child loads no production code. A child first compares
+ * the environment-name set it was spawned with against {@link METADATA_ENV_NAMES}. Only then
+ * does the production-loader child import `loadLegacyPiModule` from
+ * {@link ChildSpec.loaderPath}: a loader module may write names into `process.env` at run
+ * time, and such a name is not part of the spawn environment. The child then acquires each
+ * fixture entry with one entry API, reads the subject's metadata and wrapper arguments, runs
+ * the fixture's metadata operations on the actual metadata and prints one JSON record after
  * {@link RECORD_MARKER}. The child decides nothing: the test compares the native record
  * with the loader record.
  */
@@ -163,7 +165,14 @@ export type FixtureSpec = {
 	evaluation: Evaluation;
 };
 
-export type ChildSpec = { side: ChildSide; cell: string; executable: string; fixtures: FixtureSpec[] };
+/** `loaderPath` is the loader module the loader child imports after its environment check; null for the native child. */
+export type ChildSpec = {
+	side: ChildSide;
+	cell: string;
+	executable: string;
+	loaderPath: string | null;
+	fixtures: FixtureSpec[];
+};
 export type LoadLegacyPiModule = (entry: string, options?: { reload?: boolean }) => Promise<unknown>;
 
 export type ErrorFacts = {
@@ -224,7 +233,7 @@ const INTERNAL_EXPORTS: Readonly<Record<string, true>> = {
 };
 const FOREIGN_RECEIVER: object = Object.freeze(Object.create(null));
 const hostRequire = createRequire(import.meta.url);
-// A native runtime boundary: the fixture entry is chosen at run time.
+// A native runtime boundary: the fixture entry, and the loader child's loader module, are chosen at run time.
 const nativeImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<unknown>;
 
 /** The function that a mutation row assigns to `require`; each call returns a recognisable text. */
@@ -965,10 +974,30 @@ function checkEnvironmentNames(): ChildSetup {
 		: { ok: true };
 }
 
-export async function runMetadataChild(spec: ChildSpec, loader: LoadLegacyPiModule | null): Promise<void> {
+/**
+ * The environment check runs before any loader module is imported, so it reads the names
+ * the child was spawned with, not names a loader module writes into `process.env` later.
+ */
+export async function runMetadataChild(spec: ChildSpec): Promise<void> {
 	let setup = checkEnvironmentNames();
-	if (setup.ok && (spec.side === "loader") !== (loader !== null)) {
+	let loader: LoadLegacyPiModule | null = null;
+	if (setup.ok && spec.side === "native" && spec.loaderPath !== null) {
 		setup = { ok: false, reason: "entry-api", unexpected: [], missing: [] };
+	}
+	if (setup.ok && spec.side === "loader") {
+		const imported = await settle(async () => {
+			if (spec.loaderPath === null) throw new Error("the loader child has no loader path");
+			return nativeImport(spec.loaderPath);
+		});
+		const entry = read(imported.value, "loadLegacyPiModule");
+		if (typeof entry === "function") {
+			loader = entry as LoadLegacyPiModule;
+		} else {
+			const cause = imported.outcome.ok
+				? "the module exports no loadLegacyPiModule"
+				: `${imported.outcome.error.name}: ${imported.outcome.error.message}`;
+			setup = { ok: false, reason: `loader-import (${cause})`, unexpected: [], missing: [] };
+		}
 	}
 	const fixtures: FixtureRecord[] = [];
 	if (setup.ok) {

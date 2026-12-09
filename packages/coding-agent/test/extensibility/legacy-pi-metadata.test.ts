@@ -401,14 +401,13 @@ function childEnvironment(cell: CellPlan, side: ChildSide): Readonly<Record<Meta
 	});
 }
 
+/** The runner imports the helper only; the loader child imports the loader after its environment check. */
 function runnerSource(spec: ChildSpec): string {
-	const lines = [`import { runMetadataChild } from ${JSON.stringify(HELPER_PATH)};`];
-	if (spec.side === "loader") lines.push(`import { loadLegacyPiModule } from ${JSON.stringify(LOADER_PATH)};`);
-	lines.push(
-		`await runMetadataChild(${JSON.stringify(spec)}, ${spec.side === "loader" ? "loadLegacyPiModule" : "null"});`,
+	return [
+		`import { runMetadataChild } from ${JSON.stringify(HELPER_PATH)};`,
+		`await runMetadataChild(${JSON.stringify(spec)});`,
 		"",
-	);
-	return lines.join("\n");
+	].join("\n");
 }
 
 type ChildOutcome = {
@@ -515,10 +514,13 @@ function attachConsoleCaptures(record: JsonObject, stdout: string): string[] {
 function recordSetupReasons(record: JsonObject): string[] {
 	const setup = record.setup;
 	if (at(setup, "ok") === true) return [];
-	const names = (key: string): string => (strings(at(setup, key)) ?? []).join(", ") || "none";
-	return [
-		`${text(at(setup, "reason")) ?? "setup"} refused: names outside the frozen allowlist: ${names("unexpected")}; allowlisted names missing: ${names("missing")}`,
-	];
+	const unexpected = strings(at(setup, "unexpected")) ?? [];
+	const missing = strings(at(setup, "missing")) ?? [];
+	const names =
+		unexpected.length > 0 || missing.length > 0
+			? `: names outside the frozen allowlist: ${unexpected.join(", ") || "none"}; allowlisted names missing: ${missing.join(", ") || "none"}`
+			: "";
+	return [`${text(at(setup, "reason")) ?? "setup"} refused${names}`];
 }
 
 function recordOutcome(side: ChildSide, record: JsonObject): ChildOutcome {
@@ -570,7 +572,13 @@ async function runChild(
 	await Promise.all(
 		["home", "tmp", "cache"].map(name => fs.promises.mkdir(path.join(environmentPath, name), { recursive: true })),
 	);
-	const spec: ChildSpec = { side, cell: cell.id, executable: process.execPath, fixtures: fixtures.map(fixtureSpec) };
+	const spec: ChildSpec = {
+		side,
+		cell: cell.id,
+		executable: process.execPath,
+		loaderPath: side === "loader" ? LOADER_PATH : null,
+		fixtures: fixtures.map(fixtureSpec),
+	};
 	const runner = path.join(cell.dir, "runners", `${side}-${++runnerCount}.mjs`);
 	await Bun.write(runner, runnerSource(spec));
 	// The spawn timeout only stops a hung child; a stopped child is failed setup.
@@ -614,7 +622,11 @@ function addDifference(result: FixtureComparison, where: string, native: Json | 
 	result.differences.push({ where, native: native ?? "absent", loader: loader ?? "absent" });
 }
 
-/** Kind from the subject's own evidence; a copied label is not evidence. */
+/**
+ * Kind from the subject's own evidence; a copied label is not evidence. Native Bun gives
+ * `typeof this === "object"` at the top level of an ES module, so `thisType` decides no
+ * kind; it stays in the evidence that native and loader records must share.
+ */
 function deriveKind(evidence: Json | undefined): ModuleKind | "unknown" {
 	if (
 		at(evidence, "thisIsExports") === true &&
@@ -625,12 +637,18 @@ function deriveKind(evidence: Json | undefined): ModuleKind | "unknown" {
 	}
 	if (
 		at(evidence, "thisIsExports") === false &&
-		at(evidence, "thisType") === "undefined" &&
-		at(evidence, "argumentsType") === "undefined"
+		at(evidence, "argumentsType") === "undefined" &&
+		at(evidence, "moduleType") === "undefined" &&
+		at(evidence, "exportsType") === "undefined"
 	) {
 		return "es";
 	}
 	return "unknown";
+}
+
+/** A derived kind, with the evidence when no kind derives from it. */
+function kindText(kind: ModuleKind | "unknown", evidence: Json | undefined): string {
+	return kind === "unknown" ? `unknown (evidence ${brief(evidence)})` : kind;
 }
 
 /** Whether a child reached the subject: its entry loaded and its last lazy reach, if any, settled. */
@@ -999,12 +1017,12 @@ function compareFixture(
 	compareRecordKeys(plan, native, loader, keys, result);
 	const nativeKind = deriveKind(native.kindEvidence);
 	if (nativeLoaded && nativeKind !== plan.kind) {
-		result.setup.push(`the native twin ran as ${nativeKind}, not ${plan.kind}`);
+		result.setup.push(`the native twin ran as ${kindText(nativeKind, native.kindEvidence)}, not ${plan.kind}`);
 		return result;
 	}
 	const loaderKind = deriveKind(loader.kindEvidence);
 	if (nativeLoaded && loaderLoaded && loaderKind !== nativeKind) {
-		addDifference(result, "module kind", nativeKind, loaderKind);
+		addDifference(result, "module kind", nativeKind, kindText(loaderKind, loader.kindEvidence));
 	}
 	if (!same(native.kindEvidence, loader.kindEvidence)) {
 		addDifference(
