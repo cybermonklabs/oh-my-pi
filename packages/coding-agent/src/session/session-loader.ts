@@ -341,20 +341,50 @@ export async function readAdoptionSlices(
 	return [head, tail, undefined];
 }
 
+/** The header and title slot adopted by the same load parse. */
+export interface SessionHeaderAdoption {
+	header: SessionHeader | undefined;
+	titleSlot: SessionTitleUpdate | undefined;
+}
+
 /**
- * The header a load of `filePath` adopts ({@link loadSessionFile}, {@link probeSessionFile}), judged from the first
+ * The header and title slot a load of `filePath` adopts ({@link loadSessionFile}, {@link probeSessionFile}), judged from the first
  * `headBytes` bytes supplied as `head`. Listings use {@link readAdoptionSlices}: on file storage its head is
  * adoption-equivalent, not necessarily the physical stored text. A physical head from {@link readStoredSlices},
  * with no title laid over it and a leading byte-order mark kept, is also accepted.
  * The load uses the stream parse for a transcript of `size` bytes that {@link shouldStreamEntries} streams,
  * otherwise the whole-text parse ({@link parseSessionContent}). A load adopts its first parsed record when that
- * is a session header; otherwise this is `undefined`. The whole-text file parse removes one leading BOM, which
- * an adoption-equivalent head may already omit.
+ * is a session header; otherwise `header` is `undefined`. The whole-text file parse removes one leading BOM,
+ * which an adoption-equivalent head may already omit.
  * A head is the transcript's end only when the transcript is no longer than it. A first record that runs past
  * `head` in a longer transcript is read again through {@link readAdoptionSlices}, up to
  * {@link SESSION_HEADER_READ_LIMIT} bytes. If that window is also incomplete, the probe `SessionManager.open`
  * runs ({@link probeSessionFile}) reads the whole transcript for a whole-text load, or streams to its first record.
  */
+export async function sessionHeaderAdoption(
+	filePath: string,
+	storage: SessionStorage,
+	size: number,
+	head: string,
+	headBytes: number,
+): Promise<SessionHeaderAdoption> {
+	const streamed = shouldStreamEntries(storage, filePath, size);
+	let first = firstLoadedRecord(head, streamed, storage, size <= headBytes);
+	if (first.entry === HEADER_INCOMPLETE && size > headBytes) {
+		const [window] = await readAdoptionSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0, size);
+		first = firstLoadedRecord(window, streamed, storage, size <= SESSION_HEADER_READ_LIMIT);
+		if (first.entry === HEADER_INCOMPLETE && size > SESSION_HEADER_READ_LIMIT) {
+			const { header, titleSlot } = await probeSessionFile(filePath, storage);
+			return { header, titleSlot };
+		}
+	}
+	return {
+		header: first.entry !== HEADER_INCOMPLETE && isValidSessionHeader(first.entry) ? first.entry : undefined,
+		titleSlot: first.titleSlot,
+	};
+}
+
+/** The header {@link sessionHeaderAdoption} adopts, without its title slot. */
 export async function adoptedSessionHeader(
 	filePath: string,
 	storage: SessionStorage,
@@ -362,21 +392,12 @@ export async function adoptedSessionHeader(
 	head: string,
 	headBytes: number,
 ): Promise<SessionHeader | undefined> {
-	const streamed = shouldStreamEntries(storage, filePath, size);
-	let first = firstLoadedRecord(head, streamed, storage, size <= headBytes);
-	if (first === HEADER_INCOMPLETE && size > headBytes) {
-		const [window] = await readAdoptionSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0, size);
-		first = firstLoadedRecord(window, streamed, storage, size <= SESSION_HEADER_READ_LIMIT);
-		if (first === HEADER_INCOMPLETE && size > SESSION_HEADER_READ_LIMIT) {
-			return (await probeSessionFile(filePath, storage)).header;
-		}
-	}
-	return first !== HEADER_INCOMPLETE && isValidSessionHeader(first) ? first : undefined;
+	return (await sessionHeaderAdoption(filePath, storage, size, head, headBytes)).header;
 }
 
 /**
- * The first record the load's parse reads from the adoption-equivalent or physical `head`
- * ({@link adoptedSessionHeader}). The stream parse ({@link TranscriptRecordParser}, as
+ * The first record and title slot the load's parse reads from the adoption-equivalent or physical `head`
+ * ({@link sessionHeaderAdoption}). The stream parse ({@link TranscriptRecordParser}, as
  * {@link visitEntriesFromChunksSync} runs it) peels a title line its decoder reads with a leading BOM dropped.
  * The whole-text parse matches `storage`'s whole read ({@link readStoredText}): on file storage it removes one
  * leading BOM if `head` still has it; an adoption-equivalent head may already omit it. This does not recover
@@ -390,22 +411,23 @@ function firstLoadedRecord(
 	streamed: boolean,
 	storage: SessionStorage,
 	final: boolean,
-): FileEntry | typeof HEADER_INCOMPLETE {
+): { entry: FileEntry | typeof HEADER_INCOMPLETE; titleSlot: SessionTitleUpdate | undefined } {
 	if (!streamed) {
 		const text = storage instanceof FileSessionStorage ? stripBom(head).text : head;
-		return parseSessionContent(text).entries[0] ?? HEADER_INCOMPLETE;
+		const loaded = parseSessionContent(text);
+		return { entry: loaded.entries[0] ?? HEADER_INCOMPLETE, titleSlot: loaded.titleSlot };
 	}
 	const parser = new TranscriptRecordParser(Number.POSITIVE_INFINITY, undefined);
 	const bytes = new TextEncoder().encode(head);
 	parser.append(bytes);
 	if (bytes.includes(0x0a)) {
 		parser.peelTitleSlot();
-		for (const entry of parser.drain()) return entry;
+		for (const entry of parser.drain()) return { entry, titleSlot: parser.titleSlot };
 	}
 	if (final) {
-		for (const entry of parser.finish()) return entry;
+		for (const entry of parser.finish()) return { entry, titleSlot: parser.titleSlot };
 	}
-	return HEADER_INCOMPLETE;
+	return { entry: HEADER_INCOMPLETE, titleSlot: parser.titleSlot };
 }
 
 /**
@@ -1193,17 +1215,17 @@ export async function visitSessionFile(
 }
 
 /**
- * The header of the session at `filePath`, read the cheapest way: a
+ * The header and title slot of the session at `filePath`, read the cheapest way: a
  * transcript {@link visitSessionFile} would read whole is loaded and returned
  * too, so a caller need not read it twice; a streamed one yields its header
- * alone, read again from its start when a full rewrite or delete raced it
+ * and slot alone, read again from its start when a full rewrite or delete raced it
  * (`SessionReadConflictError`). Missing files follow {@link loadSessionFile}.
  */
 export async function probeSessionFile(
 	filePath: string,
 	storage: SessionStorage,
 	options: LoadSessionOptions = {},
-): Promise<{ header: SessionHeader | undefined; loaded: SessionLoadResult | undefined }> {
+): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined }> {
 	let streamed = false;
 	try {
 		streamed = shouldStreamEntries(storage, filePath, storage.statSync(filePath).size);
@@ -1213,12 +1235,12 @@ export async function probeSessionFile(
 	if (!streamed) {
 		const loaded = await loadSessionFile(filePath, storage, options);
 		const first = loaded.entries[0];
-		return { header: isValidSessionHeader(first) ? first : undefined, loaded };
+		return { header: isValidSessionHeader(first) ? first : undefined, titleSlot: loaded.titleSlot, loaded };
 	}
 	// A full rewrite or delete can race the stream between its chunks.
 	return retryRacedRead(async () => {
 		const probe: { header?: SessionHeader } = {};
-		await visitSessionFile(
+		const visited = await visitSessionFile(
 			filePath,
 			storage,
 			entry => {
@@ -1227,7 +1249,7 @@ export async function probeSessionFile(
 			},
 			options,
 		);
-		return { header: probe.header, loaded: undefined };
+		return { header: probe.header, titleSlot: visited.titleSlot, loaded: undefined };
 	});
 }
 

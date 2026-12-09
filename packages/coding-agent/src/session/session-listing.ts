@@ -21,7 +21,7 @@ import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { findArchivedSessionFiles } from "./session-archive";
 import type { SessionHeader } from "./session-entries";
 import { WHOLE_SESSION_ID_RE } from "./session-id-format";
-import { adoptedSessionHeader, readAdoptionSlices, visitEntriesFromFile } from "./session-loader";
+import { readAdoptionSlices, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import {
 	defaultSessionStorage,
@@ -396,6 +396,7 @@ interface SessionListHeader {
 	id: string;
 	cwd?: string;
 	title?: string;
+	hasTitleSlot: boolean;
 	parentSession?: string;
 	continuationOf?: string;
 	timestamp?: string;
@@ -408,7 +409,8 @@ function normalizeTitleOverride(title: unknown): string | null | undefined {
 
 function sessionListHeaderFromRecord(
 	record: Record<string, unknown> | SessionHeader | undefined,
-	titleOverride?: string | null,
+	titleOverride: string | null | undefined,
+	hasTitleSlot: boolean,
 ): SessionListHeader | undefined {
 	if (record?.type !== "session" || typeof record.id !== "string") return undefined;
 	return {
@@ -419,6 +421,7 @@ function sessionListHeaderFromRecord(
 			titleOverride === null
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
+		hasTitleSlot,
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
@@ -451,7 +454,7 @@ async function storedListHeader(
 	}
 	if (!stored?.header) return undefined;
 	const slot = title ? slottedTitle(title) : stored.slot;
-	return sessionListHeaderFromRecord(stored.header, normalizeTitleOverride(slot?.title));
+	return sessionListHeaderFromRecord(stored.header, normalizeTitleOverride(slot?.title), slot !== undefined);
 }
 
 /**
@@ -502,9 +505,13 @@ async function listedHeader(
 	adoption: AdoptionListHead,
 	size: number,
 ): Promise<SessionListHeader | undefined> {
-	const adopted = await adoptedSessionHeader(file, storage, size, adoption.head, SESSION_LIST_PREFIX_BYTES);
-	const title = adoption.title ? slottedTitle(adoption.title).title : adopted?.title;
-	return sessionListHeaderFromRecord(adopted, normalizeTitleOverride(title) ?? null);
+	const adopted = await sessionHeaderAdoption(file, storage, size, adoption.head, SESSION_LIST_PREFIX_BYTES);
+	const title = adoption.title ? slottedTitle(adoption.title).title : adopted.header?.title;
+	return sessionListHeaderFromRecord(
+		adopted.header,
+		normalizeTitleOverride(title) ?? null,
+		adoption.title !== undefined || adopted.titleSlot !== undefined,
+	);
 }
 
 /**
@@ -640,10 +647,15 @@ async function scanSessionFileOnce(
 		let parsedMessageCount = 0;
 		let assistantTurns = 0;
 		let firstMessage = "";
+		let shortSummary: string | undefined;
 		const allMessages: string[] = [];
 
 		for (let i = 1; i < entries.length; i++) {
-			const entry = entries[i] as { type?: string; message?: Message };
+			const entry = entries[i] as { type?: string; message?: Message; shortSummary?: string };
+
+			if (entry.type === "compaction" && typeof entry.shortSummary === "string") {
+				shortSummary = entry.shortSummary;
+			}
 
 			if (entry.type === "message" && entry.message) {
 				parsedMessageCount++;
@@ -724,7 +736,7 @@ async function scanSessionFileOnce(
 			path: file,
 			id: header.id,
 			cwd: header.cwd ?? "",
-			title: header.title,
+			title: header.hasTitleSlot ? header.title : (header.title ?? shortSummary),
 			parentSessionPath: header.parentSession,
 			continuationOf: header.continuationOf,
 			created: new Date(header.timestamp ?? ""),
