@@ -371,10 +371,11 @@ async function withPopupSetup<Setup extends { opener: { close(): Promise<void> }
 			return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
 		},
 	});
+	// Control only, never shipped: the original boundary, with setup outside the cleanup's protection.
+	const fixture: PopupFixture = { server, loadGate };
+	const prepared = await setup(fixture);
+	opener = prepared.opener;
 	try {
-		const fixture: PopupFixture = { server, loadGate };
-		const prepared = await setup(fixture);
-		opener = prepared.opener;
 		await body(fixture, prepared);
 	} catch (error) {
 		runFailed = true;
