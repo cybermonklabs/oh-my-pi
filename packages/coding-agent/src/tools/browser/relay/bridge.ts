@@ -2108,7 +2108,7 @@ export class RelayBridge {
 			let closeUrl = createdUrl;
 			if (lost !== undefined) {
 				// The original socket went first: its cause, never an id. The close below keeps that socket's authority,
-				// so it runs at the next hello that lists the tab unchanged.
+				// so it runs on a socket that has replaced it or at the hello that lists the tab unchanged.
 				reason = `Cannot attach to the new tab ${createdKey}: ${lost}`;
 			} else {
 				if (lifetime) {
@@ -3446,7 +3446,8 @@ export class RelayBridge {
 	 * pending and once it succeeded; another close's failure never clears that. A close that fails (Chrome refusing every
 	 * try, a timeout, its socket lost, or begun offline) is closed at that browser's next hello, unless the user closed
 	 * the tab or it shows another page by then. A stale one (its object replaced, its id removed, its named run ended)
-	 * is not.
+	 * is not. One whose socket a new socket replaced is retried at once on the replacing socket, under the same key and
+	 * URL checks: as this same close when nothing was sent, else as that close's own cleanup.
 	 */
 	async #closeTab(key: string, tabId: number, auth: SendAuthority, closeUrl: string): Promise<void> {
 		const admission: { sent: boolean; tab: TabState | undefined; socket: RelaySocket | null } = {
@@ -3473,6 +3474,31 @@ export class RelayBridge {
 			const inst = auth.inst;
 			if (err instanceof StaleSendError || inst.code !== auth.code || inst.removedTabIds.has(tabId)) throw err;
 			this.#closeOnHello.set(key, closeUrl);
+			// The socket that failed this close was replaced by another adopted one: drain the queued close there now,
+			// once, if the key still shows the same page in the same run. A failed retry queues again, and retries only
+			// after yet another replacement.
+			const failed = admission.sent ? admission.socket : auth.socket;
+			const replacing = inst.socket;
+			if (!(err instanceof ExtensionSocketLostError) || !replacing || replacing === failed) throw err;
+			const current = this.#tabs.get(key);
+			if (this.#closeOnHello.get(key) !== closeUrl || current?.url !== closeUrl) throw err;
+			this.#closeOnHello.delete(key);
+			const retry = this.#closeTab(
+				key,
+				tabId,
+				{
+					inst,
+					code: inst.code,
+					socket: replacing,
+					named: inst.browserSession !== "",
+					scope: "run",
+					tab: current,
+					tabId,
+				},
+				closeUrl,
+			);
+			if (!admission.sent) return await retry;
+			void retry.catch(() => undefined);
 			throw err;
 		}
 	}
