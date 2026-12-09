@@ -5227,11 +5227,6 @@ fn bind_native_socket(host: &Host, path: &Path) -> io::Result<()> {
 #[path = "rsync/tree/sys.rs"]
 mod copy_sys;
 
-#[cfg(all(unix, not(feature = "util.rsync")))]
-#[allow(dead_code, reason = "only the shared syscall module's time conversions are needed")]
-#[path = "rsync/time.rs"]
-pub(crate) mod copy_time;
-
 #[cfg(unix)]
 mod native_copy {
 	use std::{
@@ -5565,10 +5560,11 @@ mod native_copy {
 
 		async fn create_dir(&self, path: &Path, mode: Option<u32>) -> io::Result<()> {
 			if !self.handles(path) {
-				let mut options = omp_vfs::DirOptions::new();
-				if let Some(mode) = mode {
-					options.mode(mode);
-				}
+				let options = omp_vfs::DirOptions::new();
+				let options = match mode {
+					Some(mode) => options.mode(mode),
+					None => options,
+				};
 				return self.base.as_async().create_dir_with(path, &options).await;
 			}
 			self.base.note_change(path);
@@ -5586,11 +5582,11 @@ mod native_copy {
 
 		async fn create_dir_all(&self, path: &Path, mode: Option<u32>) -> io::Result<()> {
 			if !self.handles(path) {
-				let mut options = omp_vfs::DirOptions::new();
-				options.recursive(true);
-				if let Some(mode) = mode {
-					options.mode(mode);
-				}
+				let options = omp_vfs::DirOptions::new().recursive(true);
+				let options = match mode {
+					Some(mode) => options.mode(mode),
+					None => options,
+				};
 				return self.base.as_async().create_dir_with(path, &options).await;
 			}
 			DefaultWalk(self.clone()).create_dir_all(path, mode).await

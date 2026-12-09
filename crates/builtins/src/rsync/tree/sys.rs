@@ -15,10 +15,11 @@ use std::{
 
 use omp_vfs::{FileTime, FileType, Metadata, Permissions};
 
-#[cfg(feature = "util.rsync")]
-use crate::rsync::time::{split_time, system_time};
-#[cfg(not(feature = "util.rsync"))]
-use crate::cp::copy_time::{split_time, system_time};
+#[allow(dead_code, reason = "only the shared syscall module's time conversions are needed")]
+#[path = "../time.rs"]
+mod time;
+
+use self::time::{split_time, system_time};
 
 /// Flags for a directory fd used only as `*at()` authority or for traversal:
 /// no read permission is needed on Linux, Apple, FreeBSD or NetBSD.
