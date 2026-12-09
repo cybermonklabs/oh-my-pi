@@ -353,6 +353,24 @@ function cellView(result: SideResult, record: JsonObject, renames: readonly (rea
 	return comparable(record, [[result.root, "<cell>"], ...renames, rootReplacement(result)], keyUse());
 }
 
+/**
+ * The observer's reads of the fixture's own `nested/package.json` and workspace, which no
+ * loader acquires. A twin's rewritten manifest changes them, so a twin comparison takes them
+ * from a native record of the original fixture.
+ */
+const FIXTURE_READS = ["manifestRead", "jsonc", "workspaceScan"] as const;
+
+/** A twin's view with the fixture reads of `original`, a native view of the original fixture. */
+function withFixtureReads(twinView: JsonObject, original: JsonObject): JsonObject {
+	const view: JsonObject = { ...twinView };
+	for (const name of FIXTURE_READS) {
+		const read = original[name];
+		if (read === undefined) delete view[name];
+		else view[name] = read;
+	}
+	return view;
+}
+
 /** An error link that carries a parse or read failure: a parser or build error, or a file-read error code. */
 function isParseOrReadCause(link: JsonObject): boolean {
 	const code = typeof link.code === "string" ? link.code : "";
@@ -424,21 +442,26 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 		const commonJs = WALK_MERGE_KIND[cell.id] === "commonjs";
 		const twinId = `${cell.id}${TWIN_SUFFIX}`;
 		const orders = [
-			["own walk order", commonJs ? run.native.get(twinId) : native, loader],
+			["own walk order", commonJs ? run.native.get(twinId) : native, loader, native],
 			[
 				"other walk order",
 				run.native.get(commonJs ? `${twinId}${OTHER_ORDER_SUFFIX}` : otherOrder(cell).id),
 				run.loader.get(`${cell.id}${OTHER_ORDER_SUFFIX}`),
+				run.native.get(otherOrder(cell).id),
 			],
 		] as const;
-		for (const [order, expected, actual] of orders) {
+		for (const [order, expected, actual, original] of orders) {
 			if (!expected?.record || !actual?.record) {
 				found.push(`walk-merge: no record of the ${order}`);
 				continue;
 			}
 			if (actual !== loader) found.push(...keyFamilyDifferences(cell, actual.record, "other-order loader"));
 			const label = `walk-merge ${order}: native ${commonJs ? "CommonJS twin" : "ES result"} -> loader`;
-			differences(cellView(expected, expected.record), cellView(actual, actual.record), label, found);
+			const expectedView = cellView(expected, expected.record);
+			const view = original?.record
+				? withFixtureReads(expectedView, cellView(original, original.record))
+				: expectedView;
+			differences(view, cellView(actual, actual.record), label, found);
 		}
 		return { setup, differences: found };
 	}
@@ -447,7 +470,8 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 	const renames: (readonly [string, string])[] =
 		exception === "kind-open" && reachOf(cell) === "require" ? [["subject.cjs", path.basename(reachedOf(cell))]] : [];
 	const label = `${exception} twin -> loader`;
-	differences(cellView(twin, twin.record, renames), cellView(loader, loader.record), label, found);
+	const twinView = withFixtureReads(cellView(twin, twin.record, renames), cellView(native, native.record));
+	differences(twinView, cellView(loader, loader.record), label, found);
 	return { setup, differences: found };
 }
 
@@ -1044,6 +1068,9 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 			'import { value } from "./dep.jsx";\nexport const result = value;\n',
 		);
 		for (const name of ["home", "tmp", "cache"]) await fs.mkdir(path.join(dir, name), { recursive: true });
+		// The resolver puts the cache under XDG_CACHE_HOME only when `<XDG_CACHE_HOME>/omp` exists,
+		// as the existing cache test's layout does; otherwise it goes under HOME's `.omp`.
+		await fs.mkdir(path.join(dir, "cache", "omp", "cache"), { recursive: true });
 		const env: Record<string, string> = {
 			PATH: "/usr/bin:/bin",
 			HOME: path.join(dir, "home"),
@@ -1108,7 +1135,6 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 
 	it("does not reuse a revision-9 row of an unchanged source and keeps that row", async () => {
 		const cache = await fixture();
-		await fs.mkdir(path.dirname(cache.database), { recursive: true });
 		const seed = new Database(cache.database, { create: true });
 		const seeded: Row = {
 			cache_key: revisionNineKey(".js", DEP),
