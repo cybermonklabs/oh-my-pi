@@ -14,7 +14,7 @@ import { openLeaseDb, STILL, transcript } from "./sql-session-lease-fixture";
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ID = "01a1f600-0000-7000-8000-0000000000bb";
 
-describe.skipIf(!URL_ENV)("PostgreSQL appends: batches of several parts keep every byte", () => {
+describe.skipIf(!URL_ENV)("PostgreSQL appends: byte length after batches of several parts", () => {
 	const url = URL_ENV ?? "";
 	const originalAgentDir = getAgentDir();
 	let agentDir: TempDir | undefined;
