@@ -699,6 +699,7 @@ describe("restoreSession (omp --restore)", () => {
 		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
+		await main.ensureOnDisk();
 		await main.close();
 		// The worker's process exited normally on the failed turn.
 		await writeSubagent(mainFile, cwd, "Stranded", await keyUnresolvedTurn(cwd), { normalExit: true });
@@ -751,6 +752,7 @@ describe("restoreSession (omp --restore)", () => {
 		main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 		const mainFile = main.getSessionFile();
 		if (!mainFile) throw new Error("Expected a persisted session file");
+		await main.ensureOnDisk();
 		await main.close();
 		const keyUnresolved = assistant({
 			stopReason: "error",

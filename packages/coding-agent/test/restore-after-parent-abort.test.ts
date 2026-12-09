@@ -259,6 +259,8 @@ async function openParentWithKeyedWorkers(delegation: "task" | "eval" = "task") 
 		enableLsp: false,
 		skipPythonPreflight: true,
 	});
+	// The CLI records this activation after SDK creation, before any work starts.
+	recordSessionActivation(session.sessionManager);
 	cleanups.push(() => session.dispose());
 	if (delegation === "eval") cleanups.push(() => disposeAllVmContexts());
 	const task = session.getToolByName("task");

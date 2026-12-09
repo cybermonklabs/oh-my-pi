@@ -26,6 +26,7 @@ import {
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { oauthRefreshSkewMs } from "@oh-my-pi/pi-ai/auth/refresh";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockCall, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -71,8 +72,8 @@ const PROVIDER_SESSION_ID = "key-resolution-retry-session";
 const BASE_DELAY_MS = 40;
 const FINAL_ANSWER = "finished after the broker answered again";
 const BROKER_TOKEN = "key-resolution-retry-broker-bearer";
-/** Lifetime of the login's access token; the probe tool outlasts it. */
-const ACCESS_TOKEN_LIFETIME_MS = 2 * 60_000;
+/** Start outside proactive renewal; the probe then outlasts the access token. */
+const ACCESS_TOKEN_LIFETIME_MS = oauthRefreshSkewMs("anthropic") + 60_000;
 /** Key lookups of the turn that fail while the broker is down; the next one reaches it. */
 const BROKER_DOWN_LOOKUPS = 2;
 const LOGIN_DISABLED_CAUSE = 'oauth refresh failed: HTTP 400 {"error":"invalid_grant"}';

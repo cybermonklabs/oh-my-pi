@@ -316,6 +316,7 @@ async function openParentWithPlanner(
 			"task.enableLsp": false,
 			"task.completionProbe": false,
 			"task.workerThreads": 0,
+			"task.maxRecursionDepth": 2,
 			"compaction.enabled": false,
 			"retry.maxRetries": 2,
 			"retry.baseDelayMs": 5_000,
@@ -339,6 +340,8 @@ async function openParentWithPlanner(
 		enableLsp: false,
 		skipPythonPreflight: true,
 	});
+	// The CLI records this activation after SDK creation, before any work starts.
+	recordSessionActivation(session.sessionManager);
 	cleanups.push(() => session.dispose());
 	cleanups.push(() => disposeAllVmContexts());
 	return {
