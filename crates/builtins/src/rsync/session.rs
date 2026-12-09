@@ -47,7 +47,7 @@ use crate::rsync::flist::FlistOpts;
 use crate::rsync::flists::Flists;
 use crate::rsync::generator::{self, DestTrees, SibOut, Sibling};
 use crate::rsync::handshake::{self, Negotiated, Roles, Setup};
-use crate::rsync::iconv;
+use crate::rsync::iconv::{self, MsgCharset};
 use crate::rsync::log::{self, Info, LogCode, LogConfig, Logger, OutLevels, Role, Stats};
 use crate::rsync::meta::MetaOpts;
 use crate::rsync::mux::{IoCounters, Msg, MuxReader, MuxWriter, ReadConfig, ReadProbe, WriteConfig};
@@ -557,14 +557,25 @@ pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
 	if io.cancel.load(Ordering::Relaxed) { RERR_SIGNAL } else { code }
 }
 
+/// The charset the shell's locale lets printed messages carry (upstream
+/// setup_iconv's `ic_chck`, from `LC_ALL`/`LC_CTYPE`/`LANG`).
+fn msg_charset(io: &HostIo, cfg: &LogConfig) -> MsgCharset {
+	if cfg.reads_charset() {
+		MsgCharset::for_locale(&iconv::locale_charset(&|key: &str| io.getenv(key)))
+	} else {
+		MsgCharset::default()
+	}
+}
+
 /// A logger for diagnostics before the run's own logger exists.
 fn startup_logger(io: &HostIo, am_server: bool) -> Logger {
-	let cfg = LogConfig {
+	let mut cfg = LogConfig {
 		am_server,
 		human_readable: 1,
 		time_zone: Some(io.tz.clone()),
 		..LogConfig::default()
 	};
+	cfg.charset = msg_charset(io, &cfg);
 	let role = if am_server { Role::Server } else { Role::Client };
 	Logger::local(Box::new(io.out.clone()), Box::new(io.err.clone()), cfg).with_role(role)
 }
@@ -578,6 +589,7 @@ fn log_config(io: &HostIo, opts: &Options, am_server: bool, local_server: bool) 
 		log_file_format: opts.logfile_format.clone(),
 		human_readable: u8::try_from(opts.human_readable).unwrap_or(u8::MAX),
 		eight_bit_output: opts.allow_8bit_chars,
+		charset: MsgCharset::default(),
 		stderr_mode: opts.stderr_mode(),
 		am_server,
 		quiet: opts.quiet > 0,
@@ -1135,7 +1147,10 @@ fn open_files_from(io: &HostIo, opts: &Options) -> Result<Option<Box<dyn Read + 
 fn client_main(io: &HostIo, mut opts: Options, argv: &[OsString]) -> i32 {
 	// After option parsing upstream's who_am_i() says "Receiver" until the
 	// client knows it sends; a --files-from open failure is part of parsing.
-	let logger = Logger::local(Box::new(io.out.clone()), Box::new(io.err.clone()), log_config(io, &opts, false, false))
+	let mut cfg = log_config(io, &opts, false, false);
+	let charset = msg_charset(io, &cfg);
+	cfg.charset = charset.clone();
+	let logger = Logger::local(Box::new(io.out.clone()), Box::new(io.err.clone()), cfg)
 		.with_role(Role::PreReceiver);
 	let fail = |err: RsyncError, role: Role| {
 		let logger = logger.with_role(role);
@@ -1157,7 +1172,9 @@ fn client_main(io: &HostIo, mut opts: Options, argv: &[OsString]) -> i32 {
 	// The transfer logger knows whether both halves run here (itemize rules).
 	let local = inputs.ops.remote.is_none();
 	let role = if inputs.ops.remote_is_sender { Role::PreReceiver } else { Role::Sender };
-	let logger = Logger::local(Box::new(io.out.clone()), Box::new(io.err.clone()), log_config(io, &opts, false, local))
+	let mut cfg = log_config(io, &opts, false, local);
+	cfg.charset = charset;
+	let logger = Logger::local(Box::new(io.out.clone()), Box::new(io.err.clone()), cfg)
 		.with_role(role);
 	// Upstream's client opens its log while it parses its options, still
 	// starting up, so a failure there names it `[client]` (who_am_i).
@@ -1959,7 +1976,9 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 			w.try_send_msg(code as u8, data)?.ok_or_else(|| io::Error::other("not multiplexed"))
 		})
 	};
-	let base_logger = Logger::remote_with_stderr(sink, Box::new(io.err.clone()), log_config(io, &opts, true, local_server))
+	let mut cfg = log_config(io, &opts, true, local_server);
+	cfg.charset = msg_charset(io, &cfg);
+	let base_logger = Logger::remote_with_stderr(sink, Box::new(io.err.clone()), cfg)
 		.with_role(if opts.am_sender { Role::Sender } else { Role::PreReceiver });
 	{
 		let w = Arc::clone(&sink_writer);

@@ -68,12 +68,18 @@ async fn glob_at(
 	pattern: &str,
 	opts: &GlobOptions,
 ) -> Option<Vec<GlobMatch>> {
+	// A typed daemon result cannot distinguish a listed link from its target.
+	// Ask for all listed kinds, then resolve/filter before sorting and limiting.
+	let target_type = opts.file_type.filter(|&kind| kind != FileType::Symlink);
 	let args = GlobArgs {
 		dir,
 		pattern,
 		anchored: !opts.recursive,
-		kind: opts.file_type.map(Kind::from),
-		limit: opts.max_results,
+		kind: opts
+			.file_type
+			.filter(|_| target_type.is_none())
+			.map(Kind::from),
+		limit: opts.max_results.filter(|_| target_type.is_none()),
 		sort_by_mtime: opts.sort_by_mtime,
 		hidden: opts.walk.hidden,
 		no_ignore: !opts.walk.gitignore,
@@ -81,19 +87,50 @@ async fn glob_at(
 		max_depth: opts.walk.max_depth,
 	};
 	let reply: GlobReply = call(socket, dir, Op::Glob(args)).await?;
-	Some(
-		reply
-			.matches
-			.unwrap_or_default()
-			.into_iter()
-			.map(|m| GlobMatch {
-				path:      m.path,
-				file_type: m.kind.into(),
-				size:      u64::try_from(m.size).ok(),
-				mtime:     (m.mtime != 0).then_some(m.mtime),
-			})
-			.collect(),
-	)
+	let matches = reply.matches.unwrap_or_default();
+	let mut found = Vec::with_capacity(matches.len());
+	let mut session = Fs::native().session();
+	for m in matches {
+		let mut matched = GlobMatch {
+			path:      m.path,
+			file_type: m.kind.into(),
+			size:      u64::try_from(m.size).ok(),
+			mtime:     (m.mtime != 0).then_some(m.mtime),
+			symlink:   matches!(m.kind, Kind::Symlink),
+		};
+		if let Some(filter) = target_type {
+			if matched.symlink {
+				let Ok(info) = session.stat(&dir.join(&matched.path), true).await else {
+					continue;
+				};
+				if info.file_type != Some(filter) {
+					continue;
+				}
+				matched.file_type = filter;
+				matched.size = (filter == FileType::File).then_some(info.size);
+				matched.mtime = Some(info.stamp.mtime);
+			} else if matched.file_type != filter {
+				continue;
+			}
+		}
+		found.push(matched);
+	}
+	if target_type.is_some() {
+		if opts.sort_by_mtime {
+			let newer_first = |a: &GlobMatch, b: &GlobMatch| {
+				let millis = |m: &GlobMatch| m.mtime.unwrap_or(0).div_euclid(1_000_000);
+				millis(b).cmp(&millis(a)).then_with(|| a.path.cmp(&b.path))
+			};
+			if let Some(limit) = opts.max_results.filter(|&limit| limit < found.len()) {
+				found.select_nth_unstable_by(limit, newer_first);
+				found.truncate(limit);
+			}
+			found.sort_unstable_by(newer_first);
+		} else if let Some(limit) = opts.max_results {
+			found.truncate(limit);
+		}
+	}
+	Some(found)
 }
 
 /// [`crate::grep::grep`] answered by the daemon serving `root`'s checkout,
@@ -636,7 +673,7 @@ mod tests {
 		GlobOptions {
 			pattern:              "*.rs".to_owned(),
 			recursive:            false,
-			file_type:            Some(FileType::File),
+			file_type:            None,
 			max_results:          Some(5),
 			sort_by_mtime:        true,
 			include_node_modules: Some(true),
@@ -675,7 +712,7 @@ mod tests {
 		assert_eq!(
 			request,
 			Some(json!({"id": 1, "glob": {
-				"dir": scratch.dir(), "pattern": "*.rs", "anchored": true, "type": "file", "limit": 5,
+				"dir": scratch.dir(), "pattern": "*.rs", "anchored": true, "limit": 5,
 				"sort_by_mtime": true, "hidden": true, "no_ignore": true, "node_modules": true, "max_depth": 3,
 			}}))
 		);
@@ -687,15 +724,95 @@ mod tests {
 					file_type: FileType::File,
 					size:      Some(3),
 					mtime:     Some(1_500_000_000),
+					symlink:   false,
 				},
 				GlobMatch {
 					path:      "src/link.rs".to_owned(),
 					file_type: FileType::Symlink,
 					size:      None,
 					mtime:     None,
+					symlink:   true,
 				},
 			])
 		);
+	}
+
+	#[tokio::test]
+	async fn typed_globs_keep_resolved_symlink_metadata_and_provenance() {
+		for file_type in [FileType::File, FileType::Dir] {
+			for sort_by_mtime in [false, true] {
+				for max_results in [None, Some(1)] {
+					let scratch = Scratch::new();
+					std::fs::create_dir_all(scratch.dir()).expect("create search root");
+					let file = scratch.0.join("target.rs");
+					let dir = scratch.0.join("target-dir");
+					std::fs::write(&file, "source\n").expect("write link target");
+					std::fs::create_dir(&dir).expect("create link target");
+					let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+					for target in [&file, &dir] {
+						std::fs::File::open(target)
+							.expect("open link target")
+							.set_times(std::fs::FileTimes::new().set_modified(modified))
+							.expect("date link target");
+					}
+					for (name, target) in [
+						("a-dangling", scratch.0.join("missing")),
+						("d-dir-link", dir),
+						("e-file-link", file),
+					] {
+						std::os::unix::fs::symlink(target, scratch.dir().join(name)).expect("link");
+					}
+					let reply = json!({"id": 1, "ok": {"matches": [
+						{"path": "b-dir", "type": "dir", "size": -1, "mtime": 1_600_000_000_000_000_000i64},
+						{"path": "c-file", "type": "file", "size": 3, "mtime": 1_600_000_000_000_000_000i64},
+						{"path": "a-dangling", "type": "symlink", "size": -1, "mtime": 0},
+						{"path": "d-dir-link", "type": "symlink", "size": -1, "mtime": 0},
+						{"path": "e-file-link", "type": "symlink", "size": -1, "mtime": 0},
+					]}});
+					let daemon =
+						serve(&scratch, welcome(5, "glob", &scratch.mount()), vec![reply.to_string()]);
+					let opts = GlobOptions {
+						pattern: "*".to_owned(),
+						file_type: Some(file_type),
+						sort_by_mtime,
+						max_results,
+						..GlobOptions::default()
+					};
+					let found = glob_at(&scratch.socket(), &scratch.dir(), "*", &opts).await;
+					let request = daemon.await.expect("daemon").expect("glob request");
+					assert!(request["glob"].get("type").is_none(), "{request}");
+					assert!(request["glob"].get("limit").is_none(), "{request}");
+					let (plain, link, plain_size, link_size) = if file_type == FileType::File {
+						("c-file", "e-file-link", Some(3), Some(7))
+					} else {
+						("b-dir", "d-dir-link", None, None)
+					};
+					let mut expected = vec![
+						GlobMatch {
+							path: plain.to_owned(),
+							file_type,
+							size: plain_size,
+							mtime: Some(1_600_000_000_000_000_000),
+							symlink: false,
+						},
+						GlobMatch {
+							path: link.to_owned(),
+							file_type,
+							size: link_size,
+							mtime: Some(1_700_000_000_000_000_000),
+							symlink: true,
+						},
+					];
+					if sort_by_mtime {
+						expected.reverse();
+					}
+					if let Some(limit) = max_results {
+						expected.truncate(limit);
+					}
+					assert_eq!(found, Some(expected), "{file_type:?}, sorted={sort_by_mtime}");
+				}
+			}
+		}
 	}
 
 	#[tokio::test]

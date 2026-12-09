@@ -3,7 +3,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { getBrowserProfilesDir, isRecord, untilAborted } from "@oh-my-pi/pi-utils";
+import { getBrowserProfilesDir, isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Socket } from "bun";
 import type { Browser, Page, Target } from "puppeteer-core";
 import { throwIfAborted } from "../tool-errors";
@@ -916,13 +916,19 @@ async function pickPageFromList(pages: Page[], options: PickTargetOptions): Prom
  * SIGTERM the process tree, wait briefly, then SIGKILL anything still alive.
  * A child that leads its own process group (as Chromium launched by puppeteer does) is ended with that group,
  * so a process forked during shutdown cannot outlive its parent outside the tree. An app in omp's own group
- * is ended by its tree alone.
+ * is ended by its tree alone. A hard wave whose walk could not read the whole tree still signals everything
+ * it read and the root's original group; that failure is logged so no caller's stop fails on it.
  */
 export async function gracefulKillTreeOnce(pid: number, gracePeriodMs = 2000): Promise<void> {
 	const process = Process.fromPid(pid);
 	if (!process) return;
 	const group = process.groupId() === pid;
-	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500, group });
+	await process.terminate({ gracefulMs: gracePeriodMs, timeoutMs: 500, group }).catch(error => {
+		logger.warn("Browser process tree stopped, but part of it could not be read", {
+			pid,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	});
 }
 
 /** SIGKILL the process tree at once, for our own child whose graceful shutdown has nothing worth keeping. */

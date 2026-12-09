@@ -3311,6 +3311,13 @@ mod testing {
 			self.env.insert(key.to_string(), value.to_string());
 		}
 
+		/// Gives a test host the filesystem `fs` (a provider's, say), keeping
+		/// its working directory.
+		pub(crate) fn set_test_fs(&mut self, fs: &omp_vfs::Fs) {
+			self.paths =
+				ShellPaths::new(self.paths.cwd().to_path_buf(), fs, None, std::iter::empty::<(i32, OpenFile)>());
+		}
+
 		/// Requests cancellation on a test host.
 		pub(crate) fn cancel_for_test(&self) {
 			self.cancel.store(true, super::Ordering::Relaxed);
@@ -3333,6 +3340,48 @@ mod testing {
 		assert_eq!(super::pollable_fd(&null), None);
 		let (reader, _writer) = std::io::pipe().unwrap();
 		assert!(super::pollable_fd(&OpenFile::from(reader)).is_some());
+	}
+
+	/// The write end of a pipe that no process reads: every write fails with
+	/// `EPIPE`. A child forked by another test may still hold the read end
+	/// after this process drops it, so wait for all such copies to close.
+	#[cfg(unix)]
+	pub(crate) fn widowed_pipe() -> OpenFile {
+		let (reader, writer) = std::io::pipe().expect("pipe");
+		drop(reader);
+		widow(OpenFile::from(writer), || std::thread::sleep(std::time::Duration::from_millis(1)))
+	}
+
+	/// Waits for every read end to close; a lingering reader fails the test
+	/// after a minute rather than hanging it.
+	#[cfg(unix)]
+	fn widow(writer: OpenFile, mut while_read: impl FnMut()) -> OpenFile {
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+		while !writer.reader_gone() {
+			assert!(std::time::Instant::now() < deadline, "a read end of the pipe is still open after 60 s");
+			while_read();
+		}
+		writer
+	}
+
+	/// A forked child's read end keeps writes working until it exits.
+	#[cfg(unix)]
+	#[test]
+	fn a_widowed_pipe_waits_for_a_child_that_holds_its_read_end() {
+		let (reader, writer) = std::io::pipe().unwrap();
+		let mut holder = std::process::Command::new("sleep").arg("600").stdin(reader).spawn().unwrap();
+		let mut writer = OpenFile::from(writer);
+		writer.write_all(b"x").expect("the child's copy of the read end keeps the pipe read");
+		let mut waits = 0;
+		let mut writer = widow(writer, || {
+			waits += 1;
+			if waits == 1 {
+				holder.kill().unwrap();
+				holder.wait().unwrap();
+			}
+		});
+		assert!(waits >= 1, "widow returned while the child held the read end");
+		assert_eq!(writer.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
 	}
 
 	#[cfg(windows)]
@@ -3385,8 +3434,42 @@ mod testing {
 		stdin: &str,
 		cwd: impl Into<PathBuf>,
 	) -> (i32, Capture) {
+		run_util_env::<U>(argv, stdin, cwd, &[])
+	}
+
+	/// [`run_util`] with `env` exported in the host environment, for a utility
+	/// whose behaviour depends on a variable (the locale, `RSYNC_*`).
+	pub(crate) fn run_util_env<U: Utility>(
+		argv: &[&str],
+		stdin: &str,
+		cwd: impl Into<PathBuf>,
+		env: &[(&str, &str)],
+	) -> (i32, Capture) {
 		let spec = Spec::of_sync::<U>();
 		let (mut host, capture) = test_host(spec, stdin, cwd);
+		for (key, value) in env {
+			host.set_test_var(key, value);
+		}
+		let code = match parse_for_test::<U>(spec, argv, &mut host) {
+			Ok(parsed) => run_caught::<U>(parsed, &mut host),
+			Err(code) => code,
+		};
+		(code, capture)
+	}
+
+	/// [`run_util`] on the filesystem `fs` (a provider, say) instead of the
+	/// host's own. Only Unix tests use it.
+	#[cfg(unix)]
+	pub(crate) fn run_util_on<U: Utility>(
+		fs: &omp_vfs::Fs,
+		argv: &[&str],
+		stdin: &str,
+		cwd: impl Into<PathBuf>,
+	) -> (i32, Capture) {
+		let cwd = cwd.into();
+		let spec = Spec::of_sync::<U>();
+		let (mut host, capture) = test_host(spec, stdin, cwd.clone());
+		host.paths = ShellPaths::new(cwd, fs, None, std::iter::empty());
 		let code = match parse_for_test::<U>(spec, argv, &mut host) {
 			Ok(parsed) => run_caught::<U>(parsed, &mut host),
 			Err(code) => code,
@@ -3456,6 +3539,127 @@ mod testing {
 		let big = std::fs::File::create(tree.path().join("big")).unwrap();
 		big.set_len(2 * crate::grep::MAX_LINE_BYTES as u64).unwrap();
 		tree
+	}
+
+	/// Hooks keyed by path, each run once by a [`run_hook`] for its path, in
+	/// the order registered ([`SwapTree::swap_at`] and [`hook_at`] register
+	/// them).
+	#[cfg(any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm"))]
+	type Hook = (PathBuf, Box<dyn FnOnce() + Send>);
+	#[cfg(any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm"))]
+	static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+	/// Runs `hook` at a later [`run_hook`] for `path`: the first one, or the
+	/// one after those that run the hooks registered before it for `path`.
+	#[cfg(all(unix, any(feature = "util.cp", feature = "util.rm")))]
+	pub(crate) fn hook_at(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
+		HOOKS.lock().push((path, Box::new(hook)));
+	}
+
+	/// Runs (once) the hook a test registered for `path`, if any: the seam
+	/// where a test swaps an entry a walk listed before the utility reaches
+	/// it, or a source cp is about to open.
+	#[cfg(any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm"))]
+	pub(crate) fn run_hook(path: &std::path::Path) {
+		let hook = {
+			let mut hooks = HOOKS.lock();
+			let found = hooks.iter().position(|(hooked, _)| hooked == path);
+			found.map(|index| hooks.remove(index).1)
+		};
+		if let Some(hook) = hook {
+			hook();
+		}
+	}
+
+	/// Errors keyed by path, each returned once by a [`fault`] for its path
+	/// ([`fault_at`] registers them).
+	#[cfg(all(unix, feature = "util.cp"))]
+	static FAULTS: Mutex<Vec<(PathBuf, i32)>> = Mutex::new(Vec::new());
+
+	/// Makes the next [`fault`] for `path` fail with the OS error `errno`.
+	#[cfg(all(unix, feature = "util.cp"))]
+	pub(crate) fn fault_at(path: PathBuf, errno: i32) {
+		FAULTS.lock().push((path, errno));
+	}
+
+	/// Fails (once) with the error a test registered for `path`, if any: the
+	/// seam where a test makes a step of cp past the extended attributes fail.
+	#[cfg(all(unix, feature = "util.cp"))]
+	pub(crate) fn fault(path: &std::path::Path) -> std::io::Result<()> {
+		let mut faults = FAULTS.lock();
+		match faults.iter().position(|(faulted, _)| faulted == path) {
+			Some(index) => Err(std::io::Error::from_raw_os_error(faults.remove(index).1)),
+			None => Ok(()),
+		}
+	}
+
+	/// A tree for the symlink-swap tests in a fresh canonical temporary
+	/// directory `base`: `root/sub/decoy.txt` holding `inside`, and next to
+	/// `root` the directory `outside/` with a `decoy.txt` holding `outside`.
+	#[cfg(all(unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
+	pub(crate) struct SwapTree {
+		_dir:        tempfile::TempDir,
+		pub base:    PathBuf,
+		/// The walk root.
+		pub root:    PathBuf,
+		/// The directory a swap replaces with a symlink to `outside`.
+		pub sub:     PathBuf,
+		pub outside: PathBuf,
+		/// Where a swap moves `sub`.
+		pub parked:  PathBuf,
+		swapped:     Arc<AtomicBool>,
+	}
+
+	#[cfg(all(unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
+	impl SwapTree {
+		pub(crate) fn new(inside: &str, outside: &str) -> Self {
+			let dir = tempfile::tempdir().unwrap();
+			let base = std::fs::canonicalize(dir.path()).unwrap();
+			let (root, outside_dir) = (base.join("root"), base.join("outside"));
+			let sub = root.join("sub");
+			std::fs::create_dir_all(&sub).unwrap();
+			std::fs::create_dir_all(&outside_dir).unwrap();
+			std::fs::write(sub.join("decoy.txt"), inside).unwrap();
+			std::fs::write(outside_dir.join("decoy.txt"), outside).unwrap();
+			let parked = base.join("parked");
+			Self { _dir: dir, base, root, sub, outside: outside_dir, parked, swapped: Arc::default() }
+		}
+
+		/// Moves `sub` to `parked` and puts a symlink to `outside` in its
+		/// place at the first [`run_hook`] for `at`.
+		pub(crate) fn swap_at(&self, at: PathBuf) {
+			let (sub, outside, parked) = (self.sub.clone(), self.outside.clone(), self.parked.clone());
+			let swapped = Arc::clone(&self.swapped);
+			HOOKS.lock().push((
+				at,
+				Box::new(move || {
+					std::fs::rename(&sub, parked).unwrap();
+					std::os::unix::fs::symlink(outside, &sub).unwrap();
+					swapped.store(true, std::sync::atomic::Ordering::SeqCst);
+				}),
+			));
+		}
+
+		/// Replaces `sub/decoy.txt` with a symlink to `outside/decoy.txt` at
+		/// the first [`run_hook`] for `at`.
+		#[cfg(feature = "util.grep")]
+		pub(crate) fn swap_file_at(&self, at: PathBuf) {
+			let (file, target) = (self.sub.join("decoy.txt"), self.outside.join("decoy.txt"));
+			let swapped = Arc::clone(&self.swapped);
+			HOOKS.lock().push((
+				at,
+				Box::new(move || {
+					std::fs::remove_file(&file).unwrap();
+					std::os::unix::fs::symlink(target, &file).unwrap();
+					swapped.store(true, std::sync::atomic::Ordering::SeqCst);
+				}),
+			));
+		}
+
+		/// Whether the swap ran.
+		pub(crate) fn swapped(&self) -> bool {
+			self.swapped.load(std::sync::atomic::Ordering::SeqCst)
+		}
 	}
 
 	/// Runs the extra `argv` through [`run`](crate::extras::run) from `cwd`
@@ -4246,9 +4450,7 @@ mod testing {
 		#[tokio::test]
 		async fn closed_reader_in_the_final_drain_yields_141_and_silences_stderr() {
 			let (mut host, capture) = Host::for_test_async("chatty", "", "/");
-			let (reader, writer) = std::io::pipe().unwrap();
-			drop(reader);
-			host.set_test_stdout(OpenFile::from(writer));
+			host.set_test_stdout(crate::host::widowed_pipe());
 
 			let code = crate::host::run_caught_async::<Chatty>(Chatty, &mut host).await;
 
@@ -4413,7 +4615,7 @@ mod testing {
 	mod sigpipe {
 		use std::ffi::OsString;
 
-		use crate::host::{Host, OpenFile, SIGPIPE_EXIT_CODE, Utility, Write, run_caught};
+		use crate::host::{Host, SIGPIPE_EXIT_CODE, Utility, Write, run_caught};
 
 		/// A port written the naive way: any write failure is a diagnostic on
 		/// stderr plus exit 1. Nothing in it knows about broken pipes.
@@ -4442,9 +4644,7 @@ mod testing {
 
 		fn closed_pipe_host(args: &[&str]) -> (i32, super::Capture) {
 			let (mut host, capture) = Host::for_test("naive", "", "/");
-			let (reader, writer) = std::io::pipe().unwrap();
-			drop(reader);
-			host.set_test_stdout(OpenFile::from(writer));
+			host.set_test_stdout(super::widowed_pipe());
 			let argv: Vec<OsString> =
 				std::iter::once("naive").chain(args.iter().copied()).map(OsString::from).collect();
 			let parsed = <NaiveWriter as clap::Parser>::try_parse_from(argv).unwrap();
@@ -4475,14 +4675,29 @@ mod testing {
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{
-	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
+	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc,
+	run_util, run_util_env,
 };
 #[cfg(all(test, target_os = "linux"))]
 #[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]
 pub(crate) use testing::AsNobody;
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::run_util_on;
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;
 #[cfg(all(test, unix))]
 #[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
 pub(crate) use testing::sleeper;
+#[cfg(all(test, any(feature = "util.cp", feature = "util.find", feature = "util.grep", feature = "util.rg", feature = "util.rm")))]
+pub(crate) use testing::run_hook;
+#[cfg(all(test, unix, any(feature = "util.cp", feature = "util.rm")))]
+pub(crate) use testing::hook_at;
+#[cfg(all(test, unix, feature = "util.cp"))]
+pub(crate) use testing::{fault, fault_at};
+#[cfg(all(test, unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
+pub(crate) use testing::SwapTree;
 
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::widowed_pipe;

@@ -175,7 +175,7 @@ fn procargs2_strings(buffer: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]
 #[cfg(target_os = "linux")]
 pub mod sys {
 	use std::{
-		fs,
+		fs, io,
 		os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 		str::{FromStr, SplitWhitespace},
 	};
@@ -189,15 +189,68 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
-	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
-	/// by re-checking [`start_time`] after the open.
-	pub fn open_pidfd(pid: i32) -> Option<OwnedFd> {
+	/// The result of opening an identity-pinned process descriptor.
+	#[derive(Debug)]
+	pub enum Pidfd {
+		/// An owned pidfd; callers recheck the process's start time after opening.
+		Open(OwnedFd),
+		/// The pid is absent or belongs to a different process.
+		Gone,
+		/// The kernel has no pidfds, or a seccomp/LSM policy refuses them.
+		Unavailable,
+	}
+
+	/// Opens a pidfd for `pid`, classifying failures with [`sort_pidfd_open`].
+	/// `start` is field 22 of `/proc/<pid>/stat`, or `None` for any identity.
+	///
+	/// # Errors
+	///
+	/// A failure that proves neither absence nor unavailability.
+	pub fn pidfd_open(pid: i32, start: Option<u64>) -> io::Result<Pidfd> {
 		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		(fd >= 0).then(|| {
+		let opened = if fd < 0 {
+			Err(io::Error::last_os_error())
+		} else {
 			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
-			unsafe { OwnedFd::from_raw_fd(fd as i32) }
-		})
+			Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+		};
+		sort_pidfd_open(pid, start, opened)
+	}
+
+	/// Classifies `pidfd_open(pid, 0)` for the identity `start` pins.
+	///
+	/// ESRCH proves absence. EINVAL and ENOENT do so only when procfs also
+	/// shows the identity gone: pre-6.16 kernels can return EINVAL for a
+	/// process reaped during the call, but also for invalid input or a
+	/// non-leader thread. ENOSYS and EPERM mean pidfds are unavailable.
+	///
+	/// # Errors
+	///
+	/// Any other error, including EINVAL or ENOENT for a still-present identity.
+	pub fn sort_pidfd_open(pid: i32, start: Option<u64>, opened: io::Result<OwnedFd>) -> io::Result<Pidfd> {
+		let error = match opened {
+			Ok(fd) => return Ok(Pidfd::Open(fd)),
+			Err(error) => error,
+		};
+		match error.raw_os_error() {
+			Some(libc::ESRCH) => Ok(Pidfd::Gone),
+			Some(libc::ENOSYS | libc::EPERM) => Ok(Pidfd::Unavailable),
+			Some(libc::EINVAL | libc::ENOENT) if pid > 0 && gone(pid, start) => Ok(Pidfd::Gone),
+			_ => Err(error),
+		}
+	}
+
+	/// Whether procfs shows no process of the requested identity.
+	fn gone(pid: i32, start: Option<u64>) -> bool {
+		match fs::read(format!("/proc/{pid}/stat")) {
+			Err(error) => matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+			Ok(line) => start.is_some_and(|start| {
+				stat_fields(&String::from_utf8_lossy(&line))
+					.and_then(|mut fields| fields.nth(19)?.parse::<u64>().ok())
+					!= Some(start)
+			}),
+		}
 	}
 
 	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
@@ -222,8 +275,11 @@ pub mod sys {
 		Some(stat[stat.rfind(')')? + 1..].split_whitespace())
 	}
 
+	/// Field `index` after the command name. The stat is read as bytes: a
+	/// process's name may hold any bytes (the kernel cuts it at 15 bytes,
+	/// inside a character too), and must not hide the fields after it.
 	fn stat_field<T: FromStr>(pid: i32, index: usize) -> Option<T> {
-		stat_fields(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?
+		stat_fields(&String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/stat")).ok()?))?
 			.nth(index)?
 			.parse()
 			.ok()
@@ -459,7 +515,7 @@ mod proc_snapshot {
 			if signal == 0 {
 				return alive();
 			}
-			let Some(pidfd) = sys::open_pidfd(self.pid) else {
+			let Ok(sys::Pidfd::Open(pidfd)) = sys::pidfd_open(self.pid, Some(self.stat.start_time)) else {
 				return false;
 			};
 			if !alive() {
@@ -1356,6 +1412,8 @@ pub mod sys {
 	const WT_EXECUTEONLYONCE: u32 = 0x0000_0008;
 	const PROCESS_BASIC_INFORMATION: u32 = 0;
 	const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+	/// Toolhelp's normal end-of-list status.
+	const ERROR_NO_MORE_FILES: i32 = 18;
 
 	/// One `PROCESSENTRY32W` of a Toolhelp process snapshot.
 	#[repr(C)]
@@ -1485,6 +1543,7 @@ pub mod sys {
 		snapshot: Option<OwnedHandle>,
 		entry:    ProcessEntry,
 		started:  bool,
+		error:    Option<std::io::Error>,
 	}
 
 	/// Every process, from one Toolhelp snapshot taken now.
@@ -1492,7 +1551,17 @@ pub mod sys {
 		// SAFETY: the all-zero record is valid; its ABI size is set below.
 		let mut entry = unsafe { std::mem::zeroed::<ProcessEntry>() };
 		entry.size = size_of::<ProcessEntry>() as u32;
-		ProcessEntries { snapshot: toolhelp_snapshot(TH32CS_SNAPPROCESS), entry, started: false }
+		let snapshot = toolhelp_snapshot(TH32CS_SNAPPROCESS);
+		let error = snapshot.is_none().then(std::io::Error::last_os_error);
+		ProcessEntries { snapshot, entry, started: false, error }
+	}
+
+	impl ProcessEntries {
+		/// Whether the snapshot was taken and iterated without a read failure.
+		/// Call after consuming the iterator; ordinary end-of-list is success.
+		pub fn finish(self) -> std::io::Result<()> {
+			self.error.map_or(Ok(()), Err)
+		}
 	}
 
 	impl Iterator for ProcessEntries {
@@ -1509,6 +1578,11 @@ pub mod sys {
 			// SAFETY: the snapshot is open and the entry carries its ABI size.
 			let found = unsafe { step(snapshot, entry) };
 			if found == 0 {
+				let error = std::io::Error::last_os_error();
+				// ERROR_NO_MORE_FILES is Toolhelp's normal end-of-list.
+				if error.raw_os_error() != Some(ERROR_NO_MORE_FILES) {
+					self.error = Some(error);
+				}
 				self.snapshot = None;
 				return None;
 			}

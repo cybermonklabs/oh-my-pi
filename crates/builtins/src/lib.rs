@@ -15,6 +15,18 @@ mod duration;
 pub mod extras;
 #[cfg(any(feature = "util.cp", feature = "util.ln", feature = "util.mv"))]
 mod file_backup;
+/// Descriptor-relative fixtures and bounded cleanup for deep-tree tests.
+#[cfg(all(
+	test,
+	any(feature = "util.cp", feature = "util.mv", feature = "util.rm", feature = "util.du", feature = "util.find")
+))]
+mod deep_tree;
+/// Runs tests that change or observe process-wide state in their own process.
+#[cfg(test)]
+mod own_process;
+/// Writes executable test fixtures from a child so concurrent forks cannot hold them busy.
+#[cfg(all(test, unix, feature = "util.rsync"))]
+mod testprog;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
 mod host;
@@ -49,13 +61,16 @@ mod quoting_style;
 #[cfg(any(
 	feature = "util.awk",
 	feature = "util.date",
+	feature = "util.diff",
 	feature = "util.direnv",
 	feature = "util.du",
 	feature = "util.file",
+	feature = "util.find",
 	feature = "util.fswatch",
 	feature = "util.ls",
 	feature = "util.perl",
 	feature = "util.rsync",
+	feature = "util.stat",
 	feature = "util.tar",
 	feature = "util.touch",
 	feature = "util.uptime"

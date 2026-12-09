@@ -527,6 +527,25 @@ fn descriptor_overlay_shares_the_pinned_file() {
 	assert!(path.exists());
 }
 
+/// A native walker must not bypass a descriptor mounted below its root.
+#[test]
+fn descriptor_overlays_disable_native_fast_paths_for_ancestors() {
+	let dir = TempDir::new("mount-scope");
+	let scope = dir.0.join("scope");
+	let path = scope.join("mounted");
+	let backing = std::fs::File::create(dir.0.join("backing")).unwrap();
+	let plain = Fs::native();
+	let mounted = plain.mount_file(&path, File::from(backing));
+
+	assert!(plain.is_native_local(&dir.0));
+	assert!(!mounted.is_native_local(&dir.0));
+	assert!(!mounted.is_native_local(&scope));
+	assert!(!mounted.is_native_local(&path));
+	assert!(mounted.is_native_local(scope.join("mount")));
+	assert!(mounted.is_native_local(dir.0.join("unrelated")));
+	assert!(!mounted.blocking().is_native_local(&scope));
+}
+
 /// A host file opened through a cancelled view fails its reads with the
 /// cancellation error, never `Interrupted` (which std read loops retry
 /// forever); so does a whole-file `read`. The same file through a view
@@ -1668,4 +1687,174 @@ fn change_collector_reports_each_flush_once() {
 
 	drop(collector);
 	assert!(drain().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn open_native_at_pools_and_reopens_by_retained_parent_authority() {
+	use std::{ffi::CString, os::fd::OwnedFd};
+
+	let dir = TempDir::new("pool-at-rename");
+	let parent = dir.0.join("parent");
+	let renamed = dir.0.join("renamed");
+	std::fs::create_dir(&parent).unwrap();
+	let display = parent.join("file");
+	std::fs::write(&display, "abcdef").unwrap();
+
+	let parent_fd = Arc::new(OwnedFd::from(std::fs::File::open(&parent).unwrap()));
+	let fs = BlockingFs::native().begin_changes();
+	let mut read = OpenOptions::new();
+	read.read(true);
+	let first = fs
+		.open_native_at(
+			Arc::clone(&parent_fd),
+			CString::new("file").unwrap(),
+			&display,
+			&read,
+			|| Ok(()),
+		)
+		.unwrap();
+	assert_eq!(take(&first, 2), "ab");
+
+	// Move the parent away so `display` no longer resolves, then verify reuse
+	// and reopen through the retained directory authority.
+	std::fs::rename(&parent, &renamed).unwrap();
+	let second = fs
+		.open_native_at(
+			Arc::clone(&parent_fd),
+			CString::new("file").unwrap(),
+			&display,
+			&read,
+			|| Ok(()),
+		)
+		.unwrap();
+	let mut owned = first.into_native().unwrap();
+	let mut rest = String::new();
+	owned.read_to_string(&mut rest).unwrap();
+	assert_eq!(rest, "cdef");
+	assert_eq!(take(&second, 6), "abcdef");
+
+	// Unique native claim retires the pool's parent authority so ancestor
+	// descriptors are never retained in the cache.
+	let _ = second.native().unwrap();
+	assert_eq!(Arc::strong_count(&parent_fd), 1);
+	drop(second);
+	drop(owned);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_native_at_fifo_waits_observes_cancel_and_runs_before_fifo() {
+	use std::{
+		ffi::CString,
+		os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
+		sync::atomic::{AtomicUsize, Ordering},
+	};
+
+	let dir = TempDir::new("fifo-at-cancel");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let parent_fd = Arc::new(OwnedFd::from(std::fs::File::open(&dir.0).unwrap()));
+	let token = CancellationToken::new();
+	let scoped = BlockingFs::native().with_cancellation(token.clone());
+	let mut read = OpenOptions::new();
+	read.read(true);
+	let hooks = AtomicUsize::new(0);
+
+	let writer_path = fifo.clone();
+	let writer = std::thread::spawn(move || {
+		std::thread::sleep(Duration::from_millis(150));
+		std::fs::write(writer_path, "hi").unwrap();
+	});
+	let opened = scoped
+		.open_native_at(Arc::clone(&parent_fd), CString::new("fifo").unwrap(), &fifo, &read, || {
+			hooks.fetch_add(1, Ordering::Relaxed);
+			Ok(())
+		})
+		.unwrap();
+	let mut descriptor = opened.native().unwrap();
+	let mut text = String::new();
+	descriptor.read_to_string(&mut text).unwrap();
+	writer.join().unwrap();
+	assert_eq!(text, "hi");
+	assert_eq!(hooks.load(Ordering::Relaxed), 1);
+	drop(opened);
+	assert_eq!(Arc::strong_count(&parent_fd), 1);
+
+	let canceller = std::thread::spawn(move || {
+		std::thread::sleep(Duration::from_millis(150));
+		token.cancel();
+	});
+	let started = std::time::Instant::now();
+	let err = scoped
+		.open_native_at(Arc::clone(&parent_fd), CString::new("fifo").unwrap(), &fifo, &read, || {
+			hooks.fetch_add(1, Ordering::Relaxed);
+			Ok(())
+		})
+		.unwrap_err();
+	canceller.join().unwrap();
+	assert!(is_cancelled(&err), "{err}");
+	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+	assert_eq!(hooks.load(Ordering::Relaxed), 2);
+	let late_writer = std::fs::OpenOptions::new()
+		.write(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo)
+		.unwrap_err();
+	assert_eq!(late_writer.raw_os_error(), Some(libc::ENXIO), "a reader was left open");
+	assert_eq!(Arc::strong_count(&parent_fd), 1);
+}
+
+/// Ordinary and nonblocking opens do not retire a traversal's cursors. A
+/// failing FIFO hook is returned before any helper can take a connection.
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_path_hook_only_precedes_a_cancellable_wait() {
+	use std::os::unix::fs::OpenOptionsExt as _;
+
+	let dir = TempDir::new("fifo-path-hook");
+	let path = dir.0.join("file");
+	let fifo = dir.0.join("fifo");
+	std::fs::write(&path, "payload").unwrap();
+	BlockingFs::native().make_fifo(&fifo, 0o600).unwrap();
+	let fs = Fs::native().with_cancellation(CancellationToken::new());
+	let hooks = AtomicUsize::new(0);
+	let before_fifo = || {
+		hooks.fetch_add(1, Ordering::Relaxed);
+		Err(io::Error::from_raw_os_error(libc::EIO))
+	};
+	let mut read = OpenOptions::new();
+	read.read(true);
+	let file = fs
+		.open_with_before_fifo(&path, &read, before_fifo)
+		.await
+		.unwrap();
+	let mut data = String::new();
+	file.read_to_string_async(&mut data).await.unwrap();
+	assert_eq!(data, "payload");
+	let mut nonblocking = read.clone();
+	nonblocking.custom_flags(libc::O_NONBLOCK);
+	let file = fs
+		.open_with_before_fifo(&fifo, &nonblocking, before_fifo)
+		.await
+		.unwrap();
+	drop(file);
+	assert_eq!(hooks.load(Ordering::Relaxed), 0);
+	let error = fs
+		.open_with_before_fifo(&fifo, &read, before_fifo)
+		.await
+		.unwrap_err();
+	assert_eq!(error.raw_os_error(), Some(libc::EIO));
+	assert_eq!(hooks.load(Ordering::Relaxed), 1);
+	let late_writer = std::fs::OpenOptions::new()
+		.write(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo);
+	assert_eq!(
+		late_writer.unwrap_err().raw_os_error(),
+		Some(libc::ENXIO),
+		"the failed hook started no reader"
+	);
 }

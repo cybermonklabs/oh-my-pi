@@ -605,10 +605,13 @@ impl File {
 	/// opened file. A host file only takes the token, for its reads.
 	pub(crate) fn bind(mut self, scope: &Scope) -> Self {
 		if let Repr::Native(file) = &self.repr {
-			self.read_cancel = scope
-				.cancel
-				.clone()
-				.map(|token| HostCancel::for_file(token, file));
+			match (&scope.cancel, &mut self.read_cancel) {
+				(None, cancel) => *cancel = None,
+				(Some(token), Some(cancel)) => cancel.token.clone_from(token),
+				(Some(token), cancel) => {
+					*cancel = Some(HostCancel::for_file(token.clone(), file));
+				},
+			}
 			return self;
 		}
 		if let Repr::Virtual(shared) = &mut self.repr
@@ -1156,5 +1159,25 @@ mod tests {
 			assert_eq!(fd_reads_can_block(file.as_fd()), blocks, "{file:?}");
 		}
 		assert!(fd_reads_can_block(pipe.as_fd()));
+	}
+
+	/// Provider layers may rebind a native file. Only the current facade's
+	/// token controls its reads; cleanup can remove cancellation altogether.
+	#[test]
+	fn native_rebinding_replaces_and_clears_the_read_token() {
+		let first = CancellationToken::new();
+		let second = CancellationToken::new();
+		let file = crate::BlockingFs::native()
+			.with_cancellation(first.clone())
+			.open("/dev/null")
+			.unwrap();
+		let mut file = file.bind(&Scope { cancel: Some(second.clone()), ..Scope::default() });
+		let mut byte = [0];
+		first.cancel();
+		assert_eq!(file.read(&mut byte).unwrap(), 0, "the previous facade no longer cancels reads");
+		second.cancel();
+		assert!(crate::is_cancelled(&file.read(&mut byte).unwrap_err()));
+		let mut file = file.bind(&Scope::default());
+		assert_eq!(file.read(&mut byte).unwrap(), 0, "an uncancellable rebind clears the token");
 	}
 }

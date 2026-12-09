@@ -15,19 +15,27 @@ use std::{
 
 use omp_vfs::{FileTime, FileType, Metadata, Permissions};
 
-use crate::rsync::time::{split_time, system_time};
+#[allow(dead_code, reason = "only the shared syscall module's time conversions are needed")]
+#[path = "../time.rs"]
+mod time;
+
+use self::time::{split_time, system_time};
 
 /// Flags for a directory fd used only as `*at()` authority or for traversal:
-/// no read permission is needed on Linux (`O_PATH`) or macOS (`O_SEARCH`).
+/// no read permission is needed on Linux, Apple, FreeBSD or NetBSD.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const TRAVERSE: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) const TRAVERSE: libc::c_int = libc::O_SEARCH;
+#[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+pub(crate) const TRAVERSE: libc::c_int = libc::O_SEARCH | libc::O_DIRECTORY;
 #[cfg(not(any(
 	target_os = "linux",
 	target_os = "android",
 	target_os = "macos",
-	target_os = "ios"
+	target_os = "ios",
+	target_os = "freebsd",
+	target_os = "netbsd"
 )))]
 pub(crate) const TRAVERSE: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
@@ -326,10 +334,14 @@ pub(crate) fn metadata(st: &libc::stat) -> Metadata {
 	let mode = st_mode(st);
 	// Unix `SystemTime` spans every `time_t`, so the epoch fallback is unreachable.
 	let unix_time = |secs: i64, nsec: i64| system_time(secs, nsec).unwrap_or(UNIX_EPOCH);
+	#[cfg(target_os = "netbsd")]
+	let (atime_nsec, mtime_nsec, ctime_nsec) = (st.st_atimensec, st.st_mtimensec, st.st_ctimensec);
+	#[cfg(not(target_os = "netbsd"))]
+	let (atime_nsec, mtime_nsec, ctime_nsec) = (st.st_atime_nsec, st.st_mtime_nsec, st.st_ctime_nsec);
 	let meta = Metadata::new(FileType::from_mode(mode), st.st_size as u64, Permissions::from_mode(mode))
-		.with_modified(unix_time(st.st_mtime as i64, st.st_mtime_nsec as i64))
-		.with_accessed(unix_time(st.st_atime as i64, st.st_atime_nsec as i64))
-		.with_changed(unix_time(st.st_ctime as i64, st.st_ctime_nsec as i64))
+		.with_modified(unix_time(st.st_mtime as i64, mtime_nsec as i64))
+		.with_accessed(unix_time(st.st_atime as i64, atime_nsec as i64))
+		.with_changed(unix_time(st.st_ctime as i64, ctime_nsec as i64))
 		.with_native_id(st.st_dev as u64, st.st_ino as u64)
 		.with_nlink(st.st_nlink as u64)
 		.with_owner(st.st_uid as u32, st.st_gid as u32)
@@ -337,7 +349,31 @@ pub(crate) fn metadata(st: &libc::stat) -> Metadata {
 		.with_blocks(st.st_blocks as u64, st.st_blksize as u64);
 	#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
 	let meta = meta.with_created(unix_time(st.st_birthtime as i64, st.st_birthtime_nsec as i64));
+	#[cfg(target_os = "netbsd")]
+	let meta = meta.with_created(unix_time(st.st_birthtime as i64, st.st_birthtimensec as i64));
 	meta
+}
+
+/// Runs a leaf-only operation against an Apple per-thread cwd. No process
+/// working directory is changed, and no extra directory descriptor is held.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn with_cwd_at<T>(dir: BorrowedFd<'_>, operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+	unsafe extern "C" {
+		fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
+	}
+	struct ThreadCwd;
+	impl Drop for ThreadCwd {
+		fn drop(&mut self) {
+			// SAFETY: -1 drops this thread's private cwd.
+			unsafe { pthread_fchdir_np(-1) };
+		}
+	}
+	// SAFETY: `dir` is a live directory descriptor.
+	if unsafe { pthread_fchdir_np(dir.as_raw_fd()) } != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	let _restore = ThreadCwd;
+	operation()
 }
 
 /// Creates a unix socket named `name` in the directory `dir` by binding a
@@ -359,25 +395,11 @@ pub(crate) fn bind_socket_at(
 	#[cfg(any(target_os = "macos", target_os = "ios"))]
 	{
 		use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-		unsafe extern "C" {
-			fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
-		}
-		/// Restores the process cwd for this thread on every exit path.
-		struct ThreadCwd;
-		impl Drop for ThreadCwd {
-			fn drop(&mut self) {
-				// SAFETY: -1 drops the per-thread cwd; always valid.
-				unsafe { pthread_fchdir_np(-1) };
-			}
-		}
 		let _ = fallback;
-		// SAFETY: `dir` is a live directory descriptor.
-		if unsafe { pthread_fchdir_np(dir.as_raw_fd()) } != 0 {
-			return Err(io::Error::last_os_error());
-		}
-		let _restore = ThreadCwd;
-		drop(UnixListener::bind(OsStr::from_bytes(name.to_bytes()))?);
-		Ok(())
+		with_cwd_at(dir, || {
+			drop(UnixListener::bind(OsStr::from_bytes(name.to_bytes()))?);
+			Ok(())
+		})
 	}
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	{
