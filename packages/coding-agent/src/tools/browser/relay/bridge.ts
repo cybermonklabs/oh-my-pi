@@ -1911,7 +1911,8 @@ export class RelayBridge {
 				if (tab.refusal && tab.announced && this.#tabs.get(tab.tabKey) === tab) this.#retractTab(tab);
 				return;
 			}
-			if (tab.discarded || !this.#eligible(tab) || this.#tabs.get(tab.tabKey) !== tab) {
+			if (this.#tabs.get(tab.tabKey) !== tab) return;
+			if (tab.discarded || !this.#eligible(tab)) {
 				this.#retractTab(tab);
 				this.#detachIfUnheld(tab.tabKey);
 				return;
