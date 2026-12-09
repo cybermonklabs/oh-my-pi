@@ -47,7 +47,7 @@ import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "tex
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
-import { artifactsDirsFromRegistry, seanceArtifactsDir } from "./registry-helpers";
+import { artifactsDirsFromRegistry } from "./registry-helpers";
 import type {
 	InternalResource,
 	InternalWriteResult,
@@ -126,7 +126,6 @@ function peersByProject(peers: MeshPeer[], own: string | undefined, now: number)
 
 function crossInstanceEnabled(context?: ResolveContext): boolean {
 	const session = context?.session;
-	if (seanceArtifactsDir(context) !== undefined) return false;
 	const settings = session?.settings ?? context?.settings;
 	if (settings === undefined || !cfgTaskCrossInstance.get(settings)) return false;
 	// A subagent with `task.peerMessaging` off gets no peer roster either: it coordinates only through its result.
@@ -381,11 +380,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!outputId) throw new Error("agent:// URL requires an output ID: agent://<id>");
 		if (outputId === "all" || hasPathExtraction(url)) return null;
 		if (crossInstanceEnabled(context) && (outputId === "peers" || /^\d+$/.test(outputId))) return null;
-		if (
-			seanceArtifactsDir(context) === undefined &&
-			isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)
-		)
-			return null;
+		if (isSuperseded(context?.agentRegistry ?? AgentRegistry.global(), outputId)) return null;
 		const dirs = await this.#outputDirs(context);
 		if (dirs.length === 0) return null;
 		const foundPath = (await this.#findOutput(dirs, outputId)).foundPath;
@@ -486,9 +481,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const crossInstance = crossInstanceEnabled(context);
 		if (crossInstance && outputId === "peers") return this.#resolvePeers(url);
-		// A historical consult never substitutes a live same-id agent's progress or status for its source output.
-		const registry =
-			seanceArtifactsDir(context) === undefined ? (context?.agentRegistry ?? AgentRegistry.global()) : undefined;
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
 		return this.#resolveOutput(url, {
@@ -741,9 +734,6 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * pre-existing global scan untouched.
 	 */
 	async #outputDirs(context: ResolveContext | undefined): Promise<string[]> {
-		// A seance reads the consulted source's agent outputs in place, nothing else.
-		const seanceDir = seanceArtifactsDir(context);
-		if (seanceDir !== undefined) return seanceDir ? [seanceDir] : [];
 		const rootSessionFile = context?.sessionFile
 			? await ensurePersistedRoster(AgentRegistry.global(), context.sessionFile)
 			: undefined;
@@ -791,11 +781,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		return { foundPath, jsonPath, anyDirExists, availableIds };
 	}
 
-	async complete(_query?: string, context?: ResolveContext): Promise<UrlCompletion[]> {
+	async complete(): Promise<UrlCompletion[]> {
 		const ids = new Set<string>();
-		const seanceDir = seanceArtifactsDir(context);
-		const dirs = seanceDir === undefined ? artifactsDirsFromRegistry() : seanceDir ? [seanceDir] : [];
-		for (const dir of dirs) {
+		for (const dir of artifactsDirsFromRegistry()) {
 			let files: string[];
 			try {
 				files = await fs.readdir(dir);

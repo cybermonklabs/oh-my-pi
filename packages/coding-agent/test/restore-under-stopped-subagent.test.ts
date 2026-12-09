@@ -175,13 +175,13 @@ function oauthLogin(account: string) {
 	};
 }
 
-/** Holds each backoff wait (a wait of a second or more) until it is aborted; shorter waits pass at once. */
+/** Holds retry backoffs longer than the one-second idle delivery window until aborted. */
 function holdBackoff(expected: number) {
 	const holds = Array.from({ length: expected }, () => Promise.withResolvers<void>());
 	let held = 0;
 	const wait = vi.spyOn(scheduler, "wait").mockImplementation(async (delayMs, options) => {
 		options?.signal?.throwIfAborted();
-		if (delayMs < 1_000) return;
+		if (delayMs <= 1_000) return;
 		if (held < holds.length) holds[held]!.resolve();
 		held++;
 		const release = Promise.withResolvers<void>();
@@ -541,7 +541,8 @@ describe("omp --restore after the parent's process exit cut off a subagent whose
 
 		expect(planner.aborted).toBe(false);
 		expect(turnEnd(reader)).toEqual(CUT_OFF);
-		expect(outcome.subagents).toEqual([reader.agentId]);
+		expect(outcome.subagents).toHaveLength(2);
+		expect(new Set(outcome.subagents)).toEqual(new Set([planner.agentId, reader.agentId]));
 	}, 30_000);
 });
 

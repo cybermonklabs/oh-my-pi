@@ -26,9 +26,6 @@ export interface InternalUrlCallerContext {
 	cwd?: string;
 	sessionFile?: string;
 	sessionId?: string;
-	seanceSource?: string;
-	/** A viewed seance's consulted source artifacts dir: `history://` completes the source's transcripts. */
-	seanceSourceArtifactsDir?: string;
 }
 
 /** Decode a completion `value` for fuzzy matching (the inserted value may be

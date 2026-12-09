@@ -6,7 +6,6 @@ This document describes operator-visible behavior for session export, sharing, c
 
 - [`src/slash-commands/builtin-collaboration.ts`](../packages/coding-agent/src/slash-commands/builtin-collaboration.ts) — export/dump/share command specs
 - [`src/slash-commands/builtin-lifecycle.ts`](../packages/coding-agent/src/slash-commands/builtin-lifecycle.ts) — lifecycle command specs
-- [`src/slash-commands/seance.ts`](../packages/coding-agent/src/slash-commands/seance.ts) — historical consultation and selection-only pickers
 - [`src/modes/controllers/command-controller.ts`](../packages/coding-agent/src/modes/controllers/command-controller.ts) — TUI execution
 - [`src/modes/controllers/selector-controller.ts`](../packages/coding-agent/src/modes/controllers/selector-controller.ts) — resume/import picker and cwd transition
 - [`src/session/agent-session.ts`](../packages/coding-agent/src/session/agent-session.ts)
@@ -32,7 +31,6 @@ This document describes operator-visible behavior for session export, sharing, c
 | `/fork`                                   | Interactive slash command    | Yes (active session identity changes)         | Creates new session file and switches current session to it (persistent mode only)                                                                                           | Copies artifact directory to new session namespace when present                     |
 | `/fork pane`, `/fork window`, `/fork tab` | Interactive slash command    | No (parent session retained)                  | Opens a child OMP process from the flushed current transcript in a multiplexer pane/group (tmux window, Zellij/Herdr/Orca tab, or CMUX workspace)                            | Child receives a separate forked session                                            |
 | `--fork <id\|path>`                       | CLI startup                  | Yes after session creation                    | Creates a new session fork from the selected source into current cwd/session dir                                                                                             | Copies source artifacts recursively by default                                      |
-| `/seance [id\|path] [--model selector]` | Interactive slash command | No (active session and model unchanged) | Forks only the selected saved transcript into a read-only consultant under the caller | Reads source artifacts in place; publishes one consult result |
 | `/resume [id\|@claude\|@codex]`           | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                | None                                                                                |
 | `--resume`                                | CLI startup picker           | Yes after session creation                    | Opens selected existing session file (picker opens in current-folder scope; the global list is preloaded only for the empty-everything early exit and instant Tab switching) | None                                                                                |
 | `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory (protocol modes open it in place, except a session from a removed worktree)       | None                                                                                |
@@ -416,16 +414,6 @@ Startup `--fork` is resolved before normal session creation:
 5. Full-context forks automatically seed `providerPromptCacheKey` from the source header's inherited key, falling back to the source session id. Startup drops that automatic inheritance for explicit `--model`, `--thinking`, `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--tools`, or `--no-tools` overrides, or an applicable scoped-model override.
 
 Use `--prompt-cache-key <key>` to pin the provider prompt-cache identity explicitly and independently from both the OMP session id and `--provider-session-id`. `--provider-session-id` continues to control provider session/routing headers and sticky credential selection; `--prompt-cache-key` controls the OpenAI Responses `prompt_cache_key` payload where supported.
-
-## Seance
-
-`/seance [id|path] [--model selector]` consults a saved session without resuming it. With no source it opens a selection-only session picker: selecting closes that picker before model choice, without rename/delete/pin actions or changing the active session. A source with a saved model offers that choice or a one-off model picker; a source without one opens the one-off picker directly. Picking or cancelling there never changes the host's active model, thinking level, quick roles, or Task defaults.
-
-Source reads are lock-free. Resolution checks the caller's artifact tree, current-project session ids, then cross-project filenames; ambiguous selectors fail. The source's selected branch supplies active-role/default model fallbacks. Explicit `--model` overrides them; unavailable saved models require an available explicit choice, never the host's model fallback.
-
-The consult forks only the source transcript, records `seanceSource`, and reads source descendant histories, saved outputs, and inherited `local://` spills in place. Every inherited startup contract becomes an inert `source_session_init` entry. Additional roots and caller/source capabilities are excluded; ready consults persist their own restricted prompt/model/tools for revival. Source bytes and artifacts stay unchanged. Repeated consults add one transcript/result each rather than recursively copying the artifact tree.
-
-The task entry point is `agent: "seance", sourceSession: ...`; see [task consultation](tools/task.md#seance) for validation, usage attribution, follow-ups, and release ownership. Temporary consult artifacts are removed once, after final result publication and any deferred session cleanup, when their agent is released.
 
 ## Resume and continue
 

@@ -345,14 +345,9 @@ type ResolvedLocalTarget =
  * Resolve a local:// URL to its on-disk target with realpath + containment
  * checks on the root, parent, and target so symlinks cannot escape the session
  * local root. Does NOT read or decode file contents — callers decide how to
- * consume the resolved path. A target missing from the session root is looked
- * up read-only under `sourceRoot` (a seance's consulted source) when given.
+ * consume the resolved path.
  */
-async function resolveLocalTarget(
-	url: InternalUrl,
-	opts: LocalProtocolOptions,
-	sourceRoot: string | undefined,
-): Promise<ResolvedLocalTarget> {
+async function resolveLocalTarget(url: InternalUrl, opts: LocalProtocolOptions): Promise<ResolvedLocalTarget> {
 	const localRoot = path.resolve(resolveLocalRoot(opts));
 	await fs.mkdir(localRoot, { recursive: true });
 
@@ -374,9 +369,7 @@ async function resolveLocalTarget(
 		return { kind: "listing", root: resolvedRoot };
 	}
 
-	const realTargetPath =
-		(await containedRealPath(targetPath, resolvedRoot, "local", url.href)) ??
-		(sourceRoot ? ((await locateLocalTarget(url, sourceRoot, false)) ?? undefined) : undefined);
+	const realTargetPath = await containedRealPath(targetPath, resolvedRoot, "local", url.href);
 	if (realTargetPath === undefined) {
 		throw new Error(`Local file not found: ${url.href}`);
 	}
@@ -392,15 +385,19 @@ async function resolveLocalTarget(
 }
 
 /**
- * Locate a local:// URL under `root` without creating anything. With `create`, returns the
- * lexical path under the root (writes land where `resolveLocalUrlToPath`
+ * Locate a local:// URL without creating anything. With `create`, returns the
+ * lexical path under the session root (writes land where `resolveLocalUrlToPath`
  * points) once creating it provably stays inside the root — the deepest existing
  * ancestor must realpath inside it and no entry may be a dangling symlink (the
  * root included; a merely missing root is created on write). Otherwise returns
  * the realpath of an existing target, else null.
  */
-async function locateLocalTarget(url: InternalUrl, root: string, create: boolean): Promise<string | null> {
-	const localRoot = path.resolve(root);
+async function locateLocalTarget(
+	url: InternalUrl,
+	opts: LocalProtocolOptions,
+	create: boolean,
+): Promise<string | null> {
+	const localRoot = path.resolve(resolveLocalRoot(opts));
 	const relativePath = extractRelativePath(url);
 	const targetPath = relativePath ? path.resolve(localRoot, relativePath) : localRoot;
 	ensureWithinRoot(targetPath, localRoot, "local", url.href);
@@ -430,12 +427,6 @@ async function locateLocalTarget(url: InternalUrl, root: string, create: boolean
  * - local:// - Lists files at the session local root
  * - local://<path> - Reads a file under the session local root
  * - local://<N>.log - Reads a session spill with full-width lines
- *
- * A seance reads its consulted source's `local://` files, spills included, in
- * place: a read its own root cannot serve falls back to the source's root
- * (`ToolSession.seanceSourceLocalRoot`), never writing there. Its own spill ids
- * start past the source's, so an inherited `local://<N>.log` keeps naming the
- * source's spill.
  */
 export class LocalProtocolHandler implements ProtocolHandler {
 	readonly scheme = "local";
@@ -511,7 +502,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 			throw new Error("No session - local:// unavailable");
 		}
 
-		const resolved = await resolveLocalTarget(url, opts, context?.session?.seanceSourceLocalRoot);
+		const resolved = await resolveLocalTarget(url, opts);
 		if (resolved.kind === "listing") {
 			return buildListing(url, resolved.root);
 		}
@@ -527,11 +518,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		if (!opts) {
 			throw new Error("No session - local:// unavailable");
 		}
-		const create = options?.create === true;
-		const located = await locateLocalTarget(url, resolveLocalRoot(opts), create);
-		const sourceRoot = context?.session?.seanceSourceLocalRoot;
-		if (located !== null || create || !sourceRoot) return located;
-		return locateLocalTarget(url, sourceRoot, false);
+		return locateLocalTarget(url, opts, options?.create === true);
 	}
 
 	locateSync(url: InternalUrl, context?: ResolveContext): string | undefined {

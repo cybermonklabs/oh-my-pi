@@ -317,12 +317,6 @@ export interface ToolSession {
 	 * required yield tool). Suppresses automatic tool-set expansion.
 	 */
 	restrictToolNames?: boolean;
-	/** Saved-source pointer of a seance, including sources without an artifacts namespace. */
-	readonly seanceSource?: string;
-	/** Seance forks: the consulted session's artifacts dir, read in place by history:// and agent://. */
-	readonly seanceSourceArtifactsDir?: string;
-	/** Seance forks: the consulted session's `local://` root, read in place where the fork's own lacks a file. */
-	readonly seanceSourceLocalRoot?: string;
 	/** Restricted session that admits its bound extensions' tools; restricted task subagents inherit it. */
 	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */

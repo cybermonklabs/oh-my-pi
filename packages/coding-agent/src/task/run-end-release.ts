@@ -1,7 +1,6 @@
 /**
  * Release hooks (`ExecutorOptions.onRelease`) of kept-alive subagent runs whose resource the run's own end still
- * uses after its `finalizeSubagentLifecycle`: an isolated run's worktree, which its end capture reads, and a
- * seance's temporary artifacts directory, where its end publishes its result.
+ * uses after its `finalizeSubagentLifecycle`, such as an isolated run's worktree, which its end capture reads.
  *
  * The agent lifecycle can call such a hook while the run is still ending: `adopt` refuses an agent that a release
  * holds and calls its hook at once, and a release of an agent adopted a moment before calls it once that release has

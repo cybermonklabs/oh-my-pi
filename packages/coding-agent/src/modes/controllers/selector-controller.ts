@@ -51,8 +51,6 @@ import type {
 	AgentHubOpenOptions,
 	InteractiveModeContext,
 	ResumeSessionOptions,
-	SelectOnlyModelSelectorOptions,
-	SessionPickHandler,
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
@@ -245,14 +243,7 @@ function treeSize(roots: readonly SessionTreeNode[]): number {
 }
 
 /** Menus that open at most once: a repeat request focuses the open one. */
-type MenuKind =
-	| "settings"
-	| "model-picker"
-	| "model-picker-select"
-	| "model-hub"
-	| "agents-dashboard"
-	| "agent-hub"
-	| "usage-dashboard";
+type MenuKind = "settings" | "model-picker" | "model-hub" | "agents-dashboard" | "agent-hub" | "usage-dashboard";
 
 /** An open menu: registered when the request runs, given its overlay once the screen mounts. */
 interface OpenMenu {
@@ -845,11 +836,7 @@ export class SelectorController {
 	 * picker: the hub assigns persistent roles, which configure the main session
 	 * and future spawns rather than the agent being viewed.
 	 */
-	showModelSelector(options?: { temporaryOnly?: boolean; selectOnly?: SelectOnlyModelSelectorOptions }): void {
-		if (options?.selectOnly) {
-			this.#showModelPicker({ selectOnly: options.selectOnly });
-			return;
-		}
+	showModelSelector(options?: { temporaryOnly?: boolean }): void {
 		if (options?.temporaryOnly || this.ctx.focusedAgentId) {
 			this.#showModelPicker();
 			return;
@@ -960,32 +947,15 @@ export class SelectorController {
 	 * bottom-anchored overlay over the transcript. The current model is
 	 * highlighted and preselected; a leading `@` searches ctrl+p quick roles.
 	 */
-	#showModelPicker(pickerOptions?: { selectOnly?: SelectOnlyModelSelectorOptions }): void {
-		const selectOnly = pickerOptions?.selectOnly;
-		const menuKind = selectOnly ? "model-picker-select" : "model-picker";
-		const closeOpenMenu = (kind: MenuKind): void => {
-			const open = this.#openMenus.get(kind);
-			if (!open) return;
-			open.handle?.close();
-			this.#releaseMenu(kind, open);
-		};
-		if (selectOnly) {
-			closeOpenMenu("model-picker");
-			closeOpenMenu("model-picker-select");
-		} else {
-			closeOpenMenu("model-picker-select");
-			if (this.#focusOpenMenu(menuKind)) return;
-		}
+	#showModelPicker(): void {
+		const menuKind = "model-picker";
+		if (this.#focusOpenMenu(menuKind)) return;
 		const viewed = this.ctx.viewSession;
 		const currentContextTokens = viewed.getContextUsage()?.tokens ?? 0;
 		const current = viewed.model;
 		const quickRoleOrder = cfgCycleOrder.get(this.ctx.settings);
 		const quickRoleCycle = viewed.getRoleModelCycle(quickRoleOrder);
-		const currentSelector = selectOnly
-			? selectOnly.currentSelector
-			: current
-				? `${current.provider}/${current.id}`
-				: undefined;
+		const currentSelector = current ? `${current.provider}/${current.id}` : undefined;
 		// Preselect the effective Task model in task mode: the configured override,
 		// else the session model (the bundled task agent inherits it by default).
 		const taskOverride = cfgTaskAgentModelOverrides.get(this.ctx.settings).task;
@@ -1031,18 +1001,12 @@ export class SelectorController {
 		const callbacks: ModelPickerProps["callbacks"] = {
 			onPick: (model, selector, { overContext, thinkingLevel }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
-					if (selectOnly) {
-						done();
-						await selectOnly.onSelect(selector);
-						return;
-					}
 					// The picker closes before a compaction so its loader is visible.
 					await this.#applySessionModel(model, selector, thinkingLevel, overContext, done);
 					if (isLatest()) done();
 				}),
 			onPickRole: entry =>
 				queuePick(`role:${entry.role}`, async isLatest => {
-					if (selectOnly) return;
 					await this.ctx.viewSession.applyRoleModel(entry);
 					this.ctx.statusLine.refresh();
 					this.ctx.updateEditorBorderColor();
@@ -1053,7 +1017,7 @@ export class SelectorController {
 					if (isLatest()) done();
 				}),
 			onPickTask: (_model, selector) => {
-				if (!isCurrent() || selectOnly) return;
+				if (!isCurrent()) return;
 				// Session-only: layer the Task override onto the runtime settings
 				// layer so it is never persisted, mirroring the session-model pick.
 				cfgTaskAgentModelOverrides.override(this.ctx.settings, {
@@ -1064,7 +1028,7 @@ export class SelectorController {
 				done();
 			},
 			onKeepThinking: level => {
-				if (!isCurrent() || selectOnly || level === viewed.configuredThinkingLevel()) return;
+				if (!isCurrent() || level === viewed.configuredThinkingLevel()) return;
 				viewed.setThinkingLevel(level);
 				this.ctx.statusLine.refresh();
 				this.ctx.updateEditorBorderColor();
@@ -1086,7 +1050,6 @@ export class SelectorController {
 			// The level the session runs at, auto's resolved effort once a turn settles it (as the
 			// status line shows); an untouched slider still carries the selection, auto included.
 			thinkingLevelFor: () => viewed.autoResolvedThinkingLevel() ?? viewed.configuredThinkingLevel(),
-			selectOnly: selectOnly !== undefined,
 		};
 		menu.handle = this.ctx.shell.overlays.show(
 			() => {
@@ -2175,7 +2138,7 @@ export class SelectorController {
 		}
 	}
 
-	async showSessionSelector(source?: ForeignSessionSource, onSelect?: SessionPickHandler): Promise<void> {
+	async showSessionSelector(source?: ForeignSessionSource): Promise<void> {
 		let sessions: SessionInfo[];
 		let onSelectSession: (session: SessionInfo) => Promise<boolean>;
 		let selectorOptions: Omit<SessionSelectorProps, "sessions" | "onSelect" | "onCancel" | "onExit">;
@@ -2241,54 +2204,55 @@ export class SelectorController {
 				: undefined;
 			onSelectSession = session => this.handleResumeSession(session.path, { followContinuation: true });
 			selectorOptions = {
-				...(!onSelect
-					? {
-							onDelete: async (session: SessionInfo) => {
-								if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) return false;
-								try {
-									await this.#deleteSessionWithArtifacts(session.path);
-									return true;
-								} catch (error) {
-									throw new Error(
-										`Failed to delete session: ${error instanceof Error ? error.message : String(error)}`,
-										{ cause: error },
-									);
-								}
-							},
-							onRename: async (session: SessionInfo, title: string): Promise<string | undefined> => {
-								if (this.ctx.sessionManager.getSessionFile() === session.path) {
-									// Claim before a live rename: another process may own a read-only manager's file.
-									const claim = new FileSessionStorage().claimSession(session.id, session.path);
-									if (!claim) {
-										throw new Error(
-											"Failed to rename session: it is currently in use by another omp process",
-										);
-									}
-									try {
-										const renamed = await this.ctx.sessionManager.setSessionName(title, "user");
-										return renamed ? this.ctx.sessionManager.getSessionName() : undefined;
-									} finally {
-										claim();
-									}
-								}
-								const renamed = await SessionManager.renameSessionTitle(session.path, title, {
-									cwd: session.cwd,
-								});
-								if (!renamed) {
-									throw new Error("Failed to rename session: it is currently in use or no longer available");
-								}
-								return renamed;
-							},
-							onSetPinned: async (session: SessionInfo, pinned: boolean) => {
-								await setSessionPinned(session.id, pinned);
-								this.ctx.applySessionPin(session.id, pinned);
-							},
+				onDelete: async session => {
+					if (!(await this.#detachActiveSessionBeforeDeletion(session.path))) {
+						return false;
+					}
+					try {
+						await this.#deleteSessionWithArtifacts(session.path);
+						return true;
+					} catch (error) {
+						throw new Error(
+							`Failed to delete session: ${error instanceof Error ? error.message : String(error)}`,
+							{ cause: error },
+						);
+					}
+				},
+				onRename: async (session, title): Promise<string | undefined> => {
+					if (this.ctx.sessionManager.getSessionFile() === session.path) {
+						// A session that has only been read does not hold
+						// its ownership lease, so another omp process can
+						// claim it; the live rename would then fork onto
+						// a sibling and still report success, leaving the
+						// row here pointing at the old path. Claim the
+						// lease up front and refuse while it is held by
+						// someone else.
+						const claim = new FileSessionStorage().claimSession(session.id, session.path);
+						if (!claim) {
+							throw new Error("Failed to rename session: it is currently in use by another omp process");
 						}
-					: {
-							title: "Select a Session to Consult",
-							actionLabel: "Select",
-							showCwd: true,
-						}),
+						try {
+							const renamed = await this.ctx.sessionManager.setSessionName(title, "user");
+							return renamed ? this.ctx.sessionManager.getSessionName() : undefined;
+						} finally {
+							claim();
+						}
+					}
+					const renamed = await SessionManager.renameSessionTitle(session.path, title, {
+						cwd: session.cwd,
+					});
+					// The picker renders the failure itself; throwing
+					// hands it the reason so it can show one message
+					// instead of two.
+					if (!renamed) {
+						throw new Error("Failed to rename session: it is currently in use or no longer available");
+					}
+					return renamed;
+				},
+				onSetPinned: async (session, pinned) => {
+					await setSessionPinned(session.id, pinned);
+					this.ctx.applySessionPin(session.id, pinned);
+				},
 				historyMatcher,
 				projectName: path.basename(getProjectDir()),
 				completeSessions: listing.complete,
@@ -2322,12 +2286,6 @@ export class SelectorController {
 							void (async () => {
 								let keepOpen = false;
 								try {
-									if (onSelect) {
-										// A consultation can open a model picker: close the source picker first.
-										done();
-										await onSelect(session as SessionInfo);
-										return;
-									}
 									keepOpen = !(await onSelectSession(session as SessionInfo));
 								} catch (error) {
 									this.ctx.showError(error instanceof Error ? error.message : String(error));

@@ -13,7 +13,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/capability";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -24,13 +23,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
@@ -46,9 +42,6 @@ import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { liveAfterGc } from "../helpers/gc";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { letRefusedReleaseRun } from "../helpers/release-race";
-import { createSessionDefaults } from "../helpers/session-defaults";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -131,37 +124,6 @@ function mockDiscovery(agent: AgentDefinition = AGENT): void {
 	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
 }
 
-const SAVED_DEFAULT_MODEL = {
-	type: "model_change",
-	id: "default-model",
-	parentId: null,
-	timestamp: "2026-10-01T00:00:01.000Z",
-	model: "anthropic/claude-sonnet-4-5",
-	role: "default",
-};
-
-/** A real saved source and a caller with auth/model discovery; used by model routing and lifecycle release tests. */
-async function seanceSource(id: string, entries: readonly Record<string, unknown>[], anthropicKey = false) {
-	const agent = getBundledAgent("seance");
-	if (!agent) throw new Error("Expected the bundled seance agent");
-	mockDiscovery(agent);
-	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-seance-"));
-	const authStorage = createInMemoryAuthStorage();
-	if (anthropicKey) authStorage.keys.setRuntime("anthropic", "test-key");
-	const cwd = path.join(root, "project");
-	const sourceFile = path.join(root, "sessions", `${id}.jsonl`);
-	const header = { type: "session", version: 3, id, timestamp: "2026-10-01T00:00:00.000Z", cwd };
-	await Bun.write(sourceFile, `${[header, ...entries].map(entry => JSON.stringify(entry)).join("\n")}\n`);
-	return {
-		caller: Object.assign(session({ cwd }), { modelRegistry: new ModelRegistry(authStorage) }),
-		sourceFile,
-		async [Symbol.asyncDispose]() {
-			authStorage.close();
-			await fs.rm(root, { recursive: true, force: true });
-		},
-	};
-}
-
 /** Records every executor dispatch and settles it with `result()` plus `patch`. */
 function captureDispatch(patch: Partial<SingleResult> = {}): executorModule.ExecutorOptions[] {
 	const dispatched: executorModule.ExecutorOptions[] = [];
@@ -222,73 +184,6 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	resetRegisteredArtifactDirsForTests();
 	await Promise.all(leased.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
-});
-
-describe("seance policy preservation", () => {
-	it("uses saved active-role/default models and honors an available explicit override without parent fallback", async () => {
-		await using source = await seanceSource(
-			"saved-source",
-			[
-				SAVED_DEFAULT_MODEL,
-				{
-					type: "model_change",
-					id: "active-model",
-					parentId: "default-model",
-					timestamp: "2026-10-01T00:00:02.000Z",
-					model: "anthropic/claude-sonnet-4-6",
-					role: "fast",
-				},
-			],
-			true,
-		);
-		const call = request({ session: source.caller, agent: "seance", sourceSession: source.sourceFile });
-		const saved = await resolveEffectiveSubagentPolicy(call);
-		expect(saved.preparedSession?.fork.sourceFile).toBe(source.sourceFile);
-		expect(saved.modelOverride).toEqual(["anthropic/claude-sonnet-4-6", "anthropic/claude-sonnet-4-5"]);
-		expect(saved.parentActiveModelPattern).toBeUndefined();
-		expect(saved.enableLsp).toBe(false);
-		expect(saved.enableIrc).toBe(false);
-		const overridden = await resolveEffectiveSubagentPolicy({ ...call, model: "anthropic/claude-sonnet-4-5" });
-		expect(overridden.modelOverride).toEqual(["anthropic/claude-sonnet-4-5"]);
-	});
-
-	it("fails closed with no saved model or an unavailable explicit selector", async () => {
-		await using source = await seanceSource("no-model-source", []);
-		const call = request({ session: source.caller, agent: "seance", sourceSession: source.sourceFile });
-		await expect(resolveEffectiveSubagentPolicy(call)).rejects.toThrow("The source session has no saved model.");
-		await expect(
-			resolveEffectiveSubagentPolicy({ ...call, model: "missing-provider/missing-model" }),
-		).rejects.toThrow("No available saved model can serve this source.");
-	});
-
-	it.each([
-		{ call: { invocationKind: "eval" as const }, error: "Seance requires the bundled task agent." },
-		{ call: { isolation: { requested: true } }, error: "Seance does not support" },
-		{ call: {}, planMode: true, error: "Seance does not support" },
-	])("refuses incompatible consultation controls: %j", async ({ call, planMode, error }) => {
-		await using source = await seanceSource("refused-source", [SAVED_DEFAULT_MODEL], true);
-		const caller = planMode
-			? Object.assign(source.caller, { getPlanModeState: () => ({ enabled: true }) })
-			: source.caller;
-		await expect(
-			resolveEffectiveSubagentPolicy(
-				request({ session: caller, agent: "seance", sourceSession: source.sourceFile, ...call }),
-			),
-		).rejects.toThrow(error);
-	});
-});
-
-it("refuses an unavailable saved source model rather than using the caller's available model", async () => {
-	await using source = await seanceSource("unavailable-saved-source", [
-		{ ...SAVED_DEFAULT_MODEL, model: "missing-provider/unavailable-model" },
-	]);
-	source.caller.modelRegistry!.authStorage.keys.setRuntime("openai", "caller-test-key");
-	Object.assign(source.caller, { getActiveModelString: () => "openai/gpt-4o", getModelString: () => "openai/gpt-4o" });
-	await expect(
-		resolveEffectiveSubagentPolicy(
-			request({ session: source.caller, agent: "seance", sourceSession: source.sourceFile }),
-		),
-	).rejects.toThrow("No available saved model can serve this source.");
 });
 
 describe("structured subagent policy", () => {
@@ -907,148 +802,6 @@ describe("structured subagent artifacts and results", () => {
 		}
 	});
 
-	it("removes seance temporary artifacts only after result publication when a release ends it as it finishes", async () => {
-		// Canonical ff83 race: refused adoption calls the hook before finalizeRunResult publishes its output.
-		await using source = await seanceSource("released-seance-source", [SAVED_DEFAULT_MODEL], true);
-		const parent = "ReleasedSeanceParent";
-		const disposing = Promise.withResolvers<void>();
-		const seanceSession = {
-			...createSessionDefaults(),
-			dispose: () => disposing.promise,
-		} as unknown as AgentSession;
-		const onArtifactsRetained = vi.fn();
-		let artifactsDir: string | undefined;
-		let presentAtPublish: boolean | undefined;
-		const removals = vi.spyOn(fs, "rm");
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			artifactsDir = options.artifactsDir;
-			AgentRegistry.global().register({
-				id: options.id,
-				displayName: options.id,
-				kind: "sub",
-				parentId: parent,
-				session: seanceSession,
-				status: "running",
-			});
-			const releasing = AgentLifecycleManager.global().releaseUnder(parent);
-			let hook: Promise<void> | undefined;
-			await executorModule.finalizeSubagentLifecycle({
-				id: options.id,
-				session: seanceSession,
-				aborted: false,
-				keepAlive: true,
-				isolated: false,
-				agentIdleTtlMs: 0,
-				reviveSession: async () => seanceSession,
-				onRelease: () => {
-					hook = options.onRelease?.() ?? Promise.resolve();
-					return hook;
-				},
-			});
-			await letRefusedReleaseRun(hook);
-			const dir = options.artifactsDir ?? "";
-			presentAtPublish = await fs.stat(dir).then(
-				() => true,
-				() => false,
-			);
-			const outputPath = path.join(dir, `${options.id}.md`);
-			await Bun.write(outputPath, '{"ok":true}');
-			disposing.resolve();
-			await releasing;
-			return { ...result(), id: options.id, agent: "seance", outputPath };
-		});
-		try {
-			const settled = await runStructuredSubagent(
-				request({
-					session: source.caller,
-					agent: "seance",
-					sourceSession: source.sourceFile,
-					identity: { id: "ReleasedSeance" },
-					onArtifactsRetained,
-				}),
-			);
-			expect(settled.policy.preparedSession).toBeDefined();
-			expect(settled.temporaryArtifacts).toBe(true);
-			expect(presentAtPublish).toBe(true);
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
-			expect(onArtifactsRetained).not.toHaveBeenCalled();
-			expect(removals.mock.calls.filter(([target]) => target === settled.artifactsDir)).toHaveLength(1);
-		} finally {
-			disposing.resolve();
-			if (artifactsDir) await fs.rm(artifactsDir, { recursive: true, force: true });
-		}
-	});
-
-	it("keeps released consultation artifacts until the final deferred writer settles, then removes them once", async () => {
-		await using source = await seanceSource("deferred-seance-source", [SAVED_DEFAULT_MODEL], true);
-		const finalConsumer = Promise.withResolvers<void>();
-		const published = Promise.withResolvers<string>();
-		const removals = vi.spyOn(fs, "rm");
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			const dir = options.artifactsDir!;
-			options.onCleanupDeferred?.(
-				finalConsumer.promise.then(async () => {
-					await Bun.write(path.join(dir, "last-consumer.txt"), "shutdown finished");
-				}),
-			);
-			await options.onRelease?.(); // Must return before run end, not deadlock on itself.
-			const outputPath = path.join(dir, `${options.id}.md`);
-			await Bun.write(outputPath, "published answer");
-			published.resolve(dir);
-			return { ...result(), outputPath };
-		});
-		const running = runStructuredSubagent(
-			request({
-				session: source.caller,
-				agent: "seance",
-				sourceSession: source.sourceFile,
-				identity: { id: "DeferredSeance" },
-			}),
-		);
-		let dir: string | undefined;
-		try {
-			dir = await published.promise;
-			expect(await Bun.file(path.join(dir, "DeferredSeance.md")).text()).toBe("published answer");
-			expect(removals.mock.calls.some(([target]) => target === dir)).toBe(false);
-			finalConsumer.resolve();
-			const settled = await running;
-			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-			expect(removals.mock.calls.filter(([target]) => target === settled.artifactsDir)).toHaveLength(1);
-			expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
-		} finally {
-			finalConsumer.resolve();
-			await running;
-			if (dir) await fs.rm(dir, { recursive: true, force: true });
-		}
-	});
-
-	it("shares one artifacts removal between a post-run lifecycle release and retained-consumer disposal", async () => {
-		await using source = await seanceSource("late-seance-release", [SAVED_DEFAULT_MODEL], true);
-		let onRelease: (() => Promise<void>) | undefined;
-		let retained: (() => Promise<void>) | undefined;
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			onRelease = options.onRelease;
-			return result();
-		});
-		const settled = await runStructuredSubagent(
-			request({
-				session: source.caller,
-				agent: "seance",
-				sourceSession: source.sourceFile,
-				onArtifactsRetained: cleanup => {
-					retained = cleanup;
-				},
-			}),
-		);
-		const removals = vi.spyOn(fs, "rm");
-		if (!onRelease || !retained) throw new Error("Expected both final-consumer release paths");
-		await Promise.all([onRelease(), retained(), onRelease(), retained()]);
-		expect(removals.mock.calls.filter(([target]) => target === settled.artifactsDir)).toHaveLength(1);
-		await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
-		expect(artifactsDirsFromRegistry()).not.toContain(settled.artifactsDir);
-	});
-
 	/**
 	 * Mock an isolated run that holds peer messages back for its whole run and, as `runIsolatedSubprocess` does at its
 	 * end, hands that hold to its caller when the caller takes it over, else lets them wake the agent before it returns;
@@ -1235,33 +988,6 @@ describe("per-call model preflight", () => {
 		await expect(resolveEffectiveSubagentPolicy(call)).rejects.toThrow(
 			'Per-call model mock/target is not approved for agent "worker"',
 		);
-	});
-
-	describe("an agent shadowing the seance name", () => {
-		const shadow: AgentDefinition = { ...AGENT, name: "seance", source: "project", model: ["mock/agent-own"] };
-		it.each([
-			["the per-call gate", "off", "mock/target", "task.perCallModel: off"],
-			["exact-selector validation", "on", ["mock/target"], /invalid `model`/],
-		] as const)("holds its model to %s", async (_name, mode, seanceModel, error) => {
-			mockDiscovery(shadow);
-			await expect(
-				resolveEffectiveSubagentPolicy(
-					request({
-						session: perCallSession({ config: { "task.perCallModel": mode, ...REVIEW } }),
-						agent: "seance",
-						seanceModel: typeof seanceModel === "string" ? seanceModel : [...seanceModel],
-					}),
-				),
-			).rejects.toThrow(error);
-		});
-		it("routes an approved model as a per-call worker", async () => {
-			mockDiscovery(shadow);
-			const policy = await resolveEffectiveSubagentPolicy(
-				request({ session: perCallSession({ config: REVIEW }), agent: "seance", seanceModel: "mock/target" }),
-			);
-			expect(policy.modelOverride).toEqual(["mock/target"]);
-			expect(policy.perCallModelGrants?.agentName).toBe("seance");
-		});
 	});
 });
 

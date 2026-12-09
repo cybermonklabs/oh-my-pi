@@ -400,11 +400,11 @@ describe("logout account selector", () => {
 					showError: error => completed.reject(new Error(error)),
 				});
 				const present = ctx.present.bind(ctx);
-				vi.spyOn(ctx, "present").mockImplementation((factory, options) => {
+				ctx.present = (factory, options) => {
 					const block = present(factory, options);
 					completed.resolve();
 					return block;
-				});
+				};
 				const controller = new SelectorController(ctx);
 				const term = attachTerminal(ctx);
 				try {

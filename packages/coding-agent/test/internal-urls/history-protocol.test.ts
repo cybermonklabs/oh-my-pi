@@ -5,7 +5,6 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import {
 	formatCurrentBranchFullHistory,
 	HistoryProtocolHandler,
@@ -17,7 +16,6 @@ import {
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -529,153 +527,6 @@ describe("history:// protocol", () => {
 
 		const resource = await InternalUrlRouter.instance().resolve("history://Parent.Child");
 		expect(resource.content).toContain("# Parent.Child (on disk)");
-	});
-
-	it("serves a seance only the consulted source's transcript tree, read in place", async () => {
-		using dir = TempDir.createSync("@omp-history-seance-");
-		const cwd = dir.path();
-		const sourceArtifacts = dir.join("source", "source");
-		const childFile = path.join(sourceArtifacts, "Sub1.jsonl");
-		const grandchildFile = path.join(sourceArtifacts, "Sub1", "Sub1.Grandchild.jsonl");
-		await Bun.write(childFile, sessionFixtureJsonl("source child history"));
-		await Bun.write(grandchildFile, sessionFixtureJsonl("source grandchild history", "grandchild"));
-		const externalArtifacts = dir.join("external-artifacts");
-		await Bun.write(path.join(externalArtifacts, "ExternalOnly.jsonl"), sessionFixtureJsonl("external transcript"));
-		registerArtifactsDir(externalArtifacts);
-		registerLive("ForeignOnly", [userMessage("outside the source")]);
-		// Same-id live history must not shadow the source transcript either.
-		registerLive("Sub1", [userMessage("unrelated current Sub1")]);
-		const forkFile = dir.join("forks", "Seance.jsonl");
-		const context = {
-			session: makeToolSession(cwd, forkFile, { seanceSourceArtifactsDir: sourceArtifacts }),
-			sessionFile: forkFile,
-		};
-		const router = InternalUrlRouter.instance();
-		const child = await router.resolve("history://Sub1", context);
-		expect(child.content).toContain("source child history");
-		expect(child.content).not.toContain("unrelated current Sub1");
-		expect(child.sourcePath).toBe(childFile);
-		expect(await router.locate("history://Sub1.Grandchild", context)).toBe(grandchildFile);
-		const index = await router.resolve("history://", context);
-		expect(index.content).toContain("| Sub1 | on disk |");
-		expect(index.content).toContain("| Sub1.Grandchild | on disk |");
-		expect(index.content).not.toContain("ForeignOnly");
-		expect(index.content).not.toContain("ExternalOnly");
-		await expect(router.resolve("history://ForeignOnly", context)).rejects.toThrow("Unknown agent: ForeignOnly");
-		await expect(router.resolve("history://ExternalOnly", context)).rejects.toThrow("Unknown agent: ExternalOnly");
-
-		// Editor completions carry the scalar source binding, not a ToolSession.
-		const suggestions = await getInternalUrlSuggestions("history://", cwd, undefined, () => ({
-			cwd,
-			sessionFile: forkFile,
-			seanceSourceArtifactsDir: sourceArtifacts,
-		}));
-		expect(suggestions?.items.map(item => item.value).toSorted()).toEqual([
-			"history://Sub1",
-			"history://Sub1.Grandchild",
-		]);
-		const ordinary = await getInternalUrlSuggestions("history://", cwd, undefined, () => ({ cwd }));
-		expect(ordinary?.items.map(item => item.value)).toContain("history://ForeignOnly");
-		expect(ordinary?.items.map(item => item.value)).toContain("history://ExternalOnly");
-	});
-
-	it("keeps a consult's foreign source children out of the parent's history", async () => {
-		using dir = TempDir.createSync("@omp-history-seance-parent-");
-		const cwd = dir.path();
-		const source = dir.join("foreign", "source.jsonl");
-		await Bun.write(source, sessionFixtureJsonl("foreign root history", "foreign-root"));
-		await Bun.write(
-			dir.join("foreign", "source", "ForeignChild.jsonl"),
-			sessionFixtureJsonl("foreign child history"),
-		);
-		const parentFile = dir.join("parent", "main.jsonl");
-		await Bun.write(parentFile, sessionFixtureJsonl("parent history", "parent-root"));
-		const consult = await SessionManager.forkFrom(source, cwd, undefined, undefined, {
-			seance: true,
-			suppressBreadcrumb: true,
-			sessionFile: dir.join("parent", "main", "Seance.jsonl"),
-		});
-		await consult.close();
-		const context = { session: makeToolSession(cwd, parentFile), sessionFile: parentFile };
-		const router = InternalUrlRouter.instance();
-		const index = await router.resolve("history://", context);
-		expect(index.content).toMatch(/\| Seance \| parked \|/);
-		expect(index.content).not.toContain("ForeignChild");
-		await expect(router.resolve("history://ForeignChild", context)).rejects.toThrow("Unknown agent: ForeignChild");
-	});
-
-	it("does not infer consultation scope from a custom agent name", async () => {
-		using dir = TempDir.createSync("@omp-history-seance-shadow-");
-		const rootFile = dir.join("ordinary-root.jsonl");
-		await Bun.write(rootFile, sessionFixtureJsonl("ordinary root history", "ordinary-root"));
-		registerLive("ForeignOnly", [userMessage("outside the fork")]);
-		const session = Object.assign(makeToolSession(dir.path(), rootFile), {
-			agentName: "seance",
-			restrictToolNames: true,
-		});
-		const context = { session, sessionFile: rootFile };
-		const router = InternalUrlRouter.instance();
-		expect((await router.resolve("history://", context)).content).toContain("| ForeignOnly | idle");
-		expect((await router.resolve("history://ForeignOnly", context)).content).toContain("outside the fork");
-		expect((await new HistoryProtocolHandler().complete(undefined, context)).map(item => item.value)).toContain(
-			"ForeignOnly",
-		);
-	});
-
-	it("resolves consultation agent outputs and JSON paths from the source despite same-id live agents", async () => {
-		using dir = TempDir.createSync("@omp-agent-seance-source-");
-		const sourceDir = dir.join("source");
-		await Bun.write(path.join(sourceDir, "Sub1.md"), "historical result");
-		await Bun.write(path.join(sourceDir, "Sub1.json"), '{"answer":"historical structured result"}\n');
-		const outside = dir.join("outside");
-		await Bun.write(path.join(outside, "ExternalOnly.md"), "unrelated result");
-		registerArtifactsDir(outside);
-		registerLive("Sub1", [userMessage("unrelated live progress")]);
-		registerLive("ForeignOnly", [userMessage("unrelated foreign progress")]);
-		const context = {
-			session: makeToolSession(dir.path(), dir.join("consult.jsonl"), { seanceSourceArtifactsDir: sourceDir }),
-			sessionFile: dir.join("consult.jsonl"),
-		};
-		const router = InternalUrlRouter.instance();
-		expect((await router.resolve("agent://Sub1", context)).content).toBe("historical result");
-		expect((await router.resolve("agent://Sub1/answer", context)).content).toBe("historical structured result");
-		expect(await router.locate("agent://Sub1", context)).toBe(path.join(sourceDir, "Sub1.md"));
-		await expect(router.resolve("agent://ForeignOnly", context)).rejects.toThrow();
-		await expect(router.resolve("agent://ExternalOnly", context)).rejects.toThrow();
-		expect(await router.complete("agent", "", { seanceSourceArtifactsDir: sourceDir })).toEqual([{ value: "Sub1" }]);
-	});
-
-	it("keeps a consult without a source artifact namespace empty instead of falling back to global agents", async () => {
-		using dir = TempDir.createSync("@omp-seance-no-source-artifacts-");
-		const source = dir.join("source-without-extension");
-		await Bun.write(source, sessionFixtureJsonl("historical source", "source"));
-		const fork = await SessionManager.forkFrom(source, dir.path(), undefined, undefined, {
-			seance: true,
-			suppressBreadcrumb: true,
-			sessionFile: dir.join("consult.jsonl"),
-		});
-		try {
-			expect(fork.getSeanceSourceArtifactsDir()).toBeNull();
-			registerLive("Unrelated", [userMessage("unrelated live history")]);
-			const outside = dir.join("outside");
-			await Bun.write(path.join(outside, "Unrelated.md"), "unrelated output");
-			await Bun.write(path.join(outside, "Unrelated.jsonl"), sessionFixtureJsonl("unrelated disk history"));
-			registerArtifactsDir(outside);
-			const context = {
-				session: makeToolSession(dir.path(), fork.getSessionFile(), {
-					seanceSource: fork.getSeanceSourceFile(),
-				}),
-			};
-			const router = InternalUrlRouter.instance();
-			expect((await router.resolve("history://", context)).content).not.toContain("Unrelated");
-			await expect(router.resolve("history://Unrelated", context)).rejects.toThrow("Unknown agent");
-			await expect(router.resolve("agent://Unrelated", context)).rejects.toThrow("No session");
-			expect(await router.complete("history", "", context)).toEqual([]);
-			expect(await router.complete("agent", "", context)).toEqual([]);
-			expect(await router.complete("history", "", { seanceSource: source })).toEqual([]);
-		} finally {
-			await fork.close();
-		}
 	});
 
 	it("skips a registered artifact candidate that is a file", async () => {

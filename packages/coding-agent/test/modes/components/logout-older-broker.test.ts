@@ -61,11 +61,11 @@ describe("/logout through an auth broker older than the client", () => {
 				showError: message => reported.resolve(message),
 			});
 			const present = ctx.present.bind(ctx);
-			vi.spyOn(ctx, "present").mockImplementation((factory, options) => {
+			ctx.present = (factory, options) => {
 				const block = present(factory, options);
 				reported.reject(new Error("logout reported success"));
 				return block;
-			});
+			};
 			const controller = new SelectorController(ctx);
 			const term = attachTerminal(ctx);
 			try {

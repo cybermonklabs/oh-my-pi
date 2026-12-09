@@ -2889,15 +2889,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			allowRestrictedExtensionTools,
-			get seanceSource() {
-				return sessionManager.getSeanceSourceFile();
-			},
-			get seanceSourceArtifactsDir() {
-				return sessionManager.getSeanceSourceArtifactsDir() ?? undefined;
-			},
-			get seanceSourceLocalRoot() {
-				return sessionManager.getSeanceSourceLocalRoot() ?? undefined;
-			},
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
