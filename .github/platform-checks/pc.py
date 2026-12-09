@@ -743,40 +743,40 @@ def classifier_selftest():
             f.write_text(json.dumps({"rust-suites": suites}), encoding="utf-8")
             return list_sets(f)
 
-        eleven = [("pi-shell", f"a::t{i}") for i in range(11)]
-        r, ig = lst(eleven, [("pi-shell", "a::slow")], [("pi-shell", "b::other")])
+        eleven = [("omp-shell", f"a::t{i}") for i in range(11)]
+        r, ig = lst(eleven, [("omp-shell", "a::slow")], [("omp-shell", "b::other")])
         rows.append(("11 passed + 1 ignored (TxtBusy2's case)", "PASS (11 passed in 1 of 1 repeats) run=11 ignored=1",
-                     classify(r, ig, reports([(b, n, "pass") for b, n in eleven] + [("pi-shell", "a::slow", "skip")]), 1)))
-        r, ig = lst([], [("pi-shell", "a::x"), ("pi-shell", "a::y")])
+                     classify(r, ig, reports([(b, n, "pass") for b, n in eleven] + [("omp-shell", "a::slow", "skip")]), 1)))
+        r, ig = lst([], [("omp-shell", "a::x"), ("omp-shell", "a::y")])
         rows.append(("only ignored tests", "UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored=2",
                      classify(r, ig, reports([]), 1)))
-        r, ig = lst([], [], [("pi-shell", "b::other")])
+        r, ig = lst([], [], [("omp-shell", "b::other")])
         rows.append(("matches nothing (a blind spot)", "UNKNOWN (ran nothing: the filter selects no test that runs here) run=0 ignored=0",
                      classify(r, ig, reports([]), 1)))
-        two = [("pi-shell", "a::x"), ("pi-shell", "a::y")]
+        two = [("omp-shell", "a::x"), ("omp-shell", "a::y")]
         r, ig = lst(two)
-        rows.append(("a selected test failed", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]), 1)))
-        rows.append(("a selected test ran past the time bound", "TIMEOUT (1 past the time bound: pi-shell a::y) run=2 ignored=0",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "timeout")]), 1)))
-        rt, igt = lst([("pi-shell", "a::waits_for_a_timeout")])
+        rows.append(("a selected test failed", "FAIL (1 failed: omp-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "fail")]), 1)))
+        rows.append(("a selected test ran past the time bound", "TIMEOUT (1 past the time bound: omp-shell a::y) run=2 ignored=0",
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "timeout")]), 1)))
+        rt, igt = lst([("omp-shell", "a::waits_for_a_timeout")])
         rows.append(("a failed test whose name holds 'timeout' is FAIL, not TIMEOUT",
-                     "FAIL (1 failed: pi-shell a::waits_for_a_timeout)",
-                     classify(rt, igt, reports([("pi-shell", "a::waits_for_a_timeout", "fail")]), 1)))
-        rows.append(("failed once, passed on the nextest retry", "FLAKY (1 passed only on a retry: pi-shell a::x)",
-                     classify(r, ig, reports([("pi-shell", "a::x", "flaky"), ("pi-shell", "a::y", "pass")]), 1)))
+                     "FAIL (1 failed: omp-shell a::waits_for_a_timeout)",
+                     classify(rt, igt, reports([("omp-shell", "a::waits_for_a_timeout", "fail")]), 1)))
+        rows.append(("failed once, passed on the nextest retry", "FLAKY (1 passed only on a retry: omp-shell a::x)",
+                     classify(r, ig, reports([("omp-shell", "a::x", "flaky"), ("omp-shell", "a::y", "pass")]), 1)))
         rows.append(("no report for a repeat (a crash, a failed build)", "UNKNOWN (no JUnit report for repeat 2)",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")], None), 2)))
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass")], None), 2)))
         rows.append(("a selected test missing from the report (counts do not add up)", "UNKNOWN (1 tests missing",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass")]), 1)))
-        rows.append(("a test that could not start", "UNKNOWN (1 tests missing from a report or not started: pi-shell a::y)",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "error")]), 1)))
-        rows.append(("a test nextest failed for leaked handles", "FAIL (1 failed: pi-shell a::y)",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "leak")]), 1)))
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass")]), 1)))
+        rows.append(("a test that could not start", "UNKNOWN (1 tests missing from a report or not started: omp-shell a::y)",
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "error")]), 1)))
+        rows.append(("a test nextest failed for leaked handles", "FAIL (1 failed: omp-shell a::y)",
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "leak")]), 1)))
         rows.append(("a test the list did not select in the report", "UNKNOWN (the reports hold 1 tests",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "c::z", "pass")]), 1)))
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass"), ("omp-shell", "c::z", "pass")]), 1)))
         rows.append(("ignored tests outside the filter in the report are not counted", "PASS (2 passed in 1 of 1 repeats) run=2 ignored=0",
-                     classify(r, ig, reports([("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass"), ("pi-shell", "z::ign", "skip")]), 1)))
+                     classify(r, ig, reports([("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass"), ("omp-shell", "z::ign", "skip")]), 1)))
         rows.append(("no test list (no archive, the leg did not run)", "UNKNOWN (no test list",
                      classify(set(), set(), {}, 1, listed=False)))
         # A leg the deadline stopped inside its second repeat: the stopped test (an abort, which
@@ -784,30 +784,30 @@ def classifier_selftest():
         leg = Path(d) / "cut"
         leg.mkdir()
         (leg / "meta.env").write_text("list_exit=0\ncancelled=deadline\n", encoding="utf-8")
-        (leg / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+        (leg / "list.json").write_text(json.dumps({"rust-suites": {"omp-shell": {"testcases": {
             n: {"ignored": False, "filter-match": {"status": "matches"}} for _, n in two}}}}), encoding="utf-8")
-        (leg / "junit.xml").write_bytes(_junit([[("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")],
-                                                [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")]]))
+        (leg / "junit.xml").write_bytes(_junit([[("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass")],
+                                                [("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "fail")]]))
         rc, igc, repc, cutc, _ = leg_results(leg, 0, 2)
         line, tests = classify(rc, igc, repc, 2, True, cutc)
         rows.append(("a leg its deadline stopped in repeat 2", "UNKNOWN (cut short by the leg's deadline after 1 of 2", (line, tests)))
         rows.append(("  the test it stopped is not a FAIL", "UNKNOWN 1/2",
-                     (f"{tests[('pi-shell', 'a::y')]['verdict']} {tests[('pi-shell', 'a::y')]['passed']}/2", None)))
-        (leg / "junit.xml").write_bytes(_junit([[("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")],
-                                                [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")]]))
-        rows.append(("a failure in a finished repeat of a cut leg stands", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0 (cut short",
+                     (f"{tests[('omp-shell', 'a::y')]['verdict']} {tests[('omp-shell', 'a::y')]['passed']}/2", None)))
+        (leg / "junit.xml").write_bytes(_junit([[("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "fail")],
+                                                [("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass")]]))
+        rows.append(("a failure in a finished repeat of a cut leg stands", "FAIL (1 failed: omp-shell a::y) run=2 ignored=0 (cut short",
                      classify(*leg_results(leg, 0, 2)[:3], 2, True, True)))
         # A stress run of 3: one JUnit report, suites named @stress-0..2, repeat 2 fails.
         f = Path(d) / "stress.xml"
         f.write_bytes(_junit([
-            [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")],
-            [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "fail")],
-            [("pi-shell", "a::x", "pass"), ("pi-shell", "a::y", "pass")],
+            [("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass")],
+            [("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "fail")],
+            [("omp-shell", "a::x", "pass"), ("omp-shell", "a::y", "pass")],
         ]))
         runs = junit_runs(f)
         line, tests = classify(r, ig, {s + 1: runs.get(s) for s in range(3)}, 3)
-        rows.append(("stress run of 3, one failed: FAIL", "FAIL (1 failed: pi-shell a::y) run=2 ignored=0", (line, tests)))
-        per = tests[("pi-shell", "a::y")]
+        rows.append(("stress run of 3, one failed: FAIL", "FAIL (1 failed: omp-shell a::y) run=2 ignored=0", (line, tests)))
+        per = tests[("omp-shell", "a::y")]
         rows.append(("per-test count n/N", "2/3", (f"{per['passed']}/{per['of']}", None)))
         rows.append(("a stress run that stopped after 2 of 3", "UNKNOWN (no JUnit report for repeat 3)",
                      classify(r, ig, {1: runs.get(0), 2: runs.get(2), 3: runs.get(3)}, 3)))
@@ -830,10 +830,10 @@ def partition_selftest():
             f = Path(d) / f"pc-results-macos-head-user-{n}"
             f.mkdir(exist_ok=True)
             (f / "meta.env").write_text(f"platform=macos\ntree=head\nwho=user\nleg={n}\nlist_exit=0\n", encoding="utf-8")
-            (f / "list.json").write_text(json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+            (f / "list.json").write_text(json.dumps({"rust-suites": {"omp-shell": {"testcases": {
                 t: {"ignored": False, "filter-match": {"status": "matches"}} for t in tests}}}}), encoding="utf-8")
             if kinds is not None:
-                (f / "junit.xml").write_bytes(_junit([[("pi-shell", t, k) for t, k in zip(tests, kinds)]]))
+                (f / "junit.xml").write_bytes(_junit([[("omp-shell", t, k) for t, k in zip(tests, kinds)]]))
             return {"platform": "macos", "tree": "head", "who": "user", "leg": n, "offset": 0, "count": 1,
                     "partition": part, "partitions": 2}
 
@@ -842,7 +842,7 @@ def partition_selftest():
             return classify(r, ig, reps, 1, listed, cut)[0] + (" (" + "; ".join(notes) + ")" if notes else "")
 
         a, b = leg(1, 1, ["a::x", "a::y"], ["pass", "pass"]), leg(2, 2, ["b::z"], ["fail"])
-        rows.append(("two partitions, one failure", "FAIL (1 failed: pi-shell b::z) run=3", verdict([a, b])))
+        rows.append(("two partitions, one failure", "FAIL (1 failed: omp-shell b::z) run=3", verdict([a, b])))
         b = leg(2, 2, ["b::z"], ["pass"])
         rows.append(("two partitions, all passed", "PASS (3 passed in 1 of 1 repeats) run=3", verdict([a, b])))
         b = leg(2, 2, ["a::y", "b::z"], ["pass", "pass"])
