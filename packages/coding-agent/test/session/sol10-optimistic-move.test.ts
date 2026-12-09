@@ -1,11 +1,11 @@
 import * as path from "node:path";
 import { type BunPlugin, plugin } from "bun";
 
-// Keep the reviewers' original inputs immutable while registering their tests in this bun:test module. The
-// reviewers' source stays byte for byte in `sol10-optimistic-move.test.ts.source`; this module runs its recorded
-// adaptation, `sol10-optimistic-move.sqlite-peer.test.ts.source`, which changes only the SQLite case: in one process
-// every store's SQLite calls on a database file share one queue, so a pause inside the case's store holds the peer's
-// destination write behind it, and that case's peer is another process that writes with this checkout's store.
+// Load the `.source` test and fixture files unchanged and register their tests in this bun:test module.
+// This module runs `sol10-optimistic-move.sqlite-peer.test.ts.source`, a copy of
+// `sol10-optimistic-move.test.ts.source` that differs only in the SQLite case: in one process every store's SQLite
+// calls on a database file share one queue, so a pause inside the case's store holds the peer's destination write
+// behind it, and that case's peer is another process that writes with this checkout's store.
 const testSource = path.join(import.meta.dir, "sol10-optimistic-move.sqlite-peer.test.ts.source");
 const fixtureSource = path.join(import.meta.dir, "sol8-fixture.ts.source");
 const sourcePaths = [testSource, fixtureSource];

@@ -58,7 +58,7 @@ async function moveFixture(scope: AsyncDisposableStack, kind: string, url: strin
 	return { tmp, storage, other, source, dest, manager, raw };
 }
 
-/** Pause before the real no-replace rename, just as in the original reviewer case. */
+/** Pause before the real no-replace rename, so entries arrive while the move waits on it. */
 function holdRename(scope: AsyncDisposableStack, storage: IndexedSessionStorage, source: string) {
 	const gate = Promise.withResolvers<void>();
 	const resume = Promise.withResolvers<void>();
@@ -117,7 +117,7 @@ for (const [kind, url] of configs) {
 			resume.resolve();
 			const error = await move;
 			const before = (await raw(source))?.includes("waited-during-rename") ?? false;
-			// This is the review's "none-then-reopen" ending: no later manager operation.
+			// The "none-then-reopen" ending: no manager append, flush or close runs between the move and the reopen below.
 			await storage.drain();
 			const after = (await raw(source))?.includes("waited-during-rename") ?? false;
 			expect({

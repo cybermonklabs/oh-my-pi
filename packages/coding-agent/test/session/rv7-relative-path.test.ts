@@ -1,6 +1,6 @@
-// Reviewer probe: a relative path that resolves (against cwd) to the absolute key under which SQLite session storage
-// holds session X. Does `SessionManager.open` (no throwIfMissing), `setSessionFile` (with and without a claim), and
-// `AgentSession.switchSession` (what RPC `switch_session` calls) open X? Prints one PROBE line per case.
+// A relative path resolves (against cwd) to the absolute key under which SQLite session storage holds session X.
+// `SessionManager.open` (no throwIfMissing), `setSessionFile` (with and without a claim), and
+// `AgentSession.switchSession` (what RPC `switch_session` calls) each open X. Prints one PROBE line per case.
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";

@@ -1,11 +1,11 @@
 import * as path from "node:path";
 import { type BunPlugin, plugin } from "bun";
 
-// Keep the reviewers' original inputs immutable while registering their tests in this bun:test module. The
-// reviewers' source stays byte for byte in `sol10-keys.test.ts.source`; this module runs its recorded adaptation,
-// `sol10-keys.sqlite-holder.test.ts.source`, which changes only the SQLite delete-held-alias cases: every store of one
-// process shares that process's SQLite claim locks, so there the session's holder is another process that claims it
-// with this checkout's store.
+// Load the `.source` test and fixture files unchanged and register their tests in this bun:test module.
+// This module runs `sol10-keys.sqlite-holder.test.ts.source`, a copy of `sol10-keys.test.ts.source`
+// that differs only in the SQLite delete-held-alias cases: every store of one process shares that
+// process's SQLite claim locks, so there the session's holder is another process that claims it with
+// this checkout's store.
 const testSource = path.join(import.meta.dir, "sol10-keys.sqlite-holder.test.ts.source");
 const fixtureSource = path.join(import.meta.dir, "sol8-fixture.ts.source");
 const sourcePaths = [testSource, fixtureSource];

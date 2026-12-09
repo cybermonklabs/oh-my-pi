@@ -1455,7 +1455,7 @@ describe("session id rows", () => {
 					rows: await harness.rows(),
 				};
 				if (major < 7) {
-					// Redis 6 has no redis.acl_check_cmd: item 2 of the round-2 review of the id table allows an extra id row, never a stored file without its row.
+					// Redis 6 has no redis.acl_check_cmd, so a refused script may leave an extra id row, never a stored file without its row.
 					expect({ other: after.other, rows: after.rows }).toEqual({ other: false, rows: [[file, ID_A]] });
 					if (!after.stored) expect(await storage.findPathsById(ID_A)).toEqual([]);
 				} else {

@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { type BunPlugin, plugin } from "bun";
 
-// Keep the reviewers' original inputs immutable while registering their tests in this bun:test module.
+// Load the `.source` test and fixture files unchanged and register their tests in this bun:test module.
 const testSource = path.join(import.meta.dir, "sol10-invalid-open.test.ts.source");
 const fixtureSource = path.join(import.meta.dir, "sol8-fixture.ts.source");
 const sourcePaths = [testSource, fixtureSource];
