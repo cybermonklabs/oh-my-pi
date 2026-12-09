@@ -15,6 +15,19 @@ use bstr::BString;
 
 use crate::bash::{Platform, Signal};
 
+/// Injects classified pidfd failures on this thread until the guard drops.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fail_pidfds(fails: Vec<(i32, i32)>) -> impl Drop {
+	struct Restore;
+	impl Drop for Restore {
+		fn drop(&mut self) {
+			sys::FAIL_PIDFDS.with_borrow_mut(Vec::clear);
+		}
+	}
+	sys::FAIL_PIDFDS.set(fails);
+	Restore
+}
+
 /// One process of the table.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProcInfo {
@@ -118,6 +131,19 @@ fn signal_all(mut procs: Vec<ProcInfo>, sig: Signal) -> io::Result<Vec<ProcInfo>
 /// `Ok(false)` when it has exited or the pid now names another process.
 pub fn signal_pinned(p: &ProcInfo, sig: Signal) -> io::Result<bool> {
 	sys::signal_pinned(p, i32::from(sig.number(Platform::current())))
+}
+
+/// Opens a pidfd using the shared process-identity failure classification.
+///
+/// # Errors
+///
+/// A failure that proves neither absence nor unavailability.
+#[cfg(target_os = "linux")]
+pub(crate) fn pidfd_open(
+	pid: i32,
+	start: Option<u64>,
+) -> io::Result<omp_builtins::proc_sys::Pidfd> {
+	sys::pidfd_open(pid, start)
 }
 
 /// `roots` and every process descended from them in `table`, a snapshot of
@@ -254,8 +280,10 @@ mod sys {
 	use std::{
 		fs,
 		io::{self, Read},
-		os::fd::{AsRawFd, FromRawFd, OwnedFd},
+		os::fd::AsRawFd,
 	};
+
+	use omp_builtins::proc_sys::{self, Pidfd};
 
 	use super::{ProcInfo, parse_stat};
 
@@ -306,23 +334,32 @@ mod sys {
 		Ok((ns * hz / 1_000_000_000) as u64)
 	}
 
-	fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
-		// SAFETY: pidfd_open takes scalar arguments and returns a new fd.
-		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		if fd < 0 {
-			return Err(io::Error::last_os_error());
+	#[cfg(test)]
+	thread_local! {
+		pub(crate) static FAIL_PIDFDS: std::cell::RefCell<Vec<(i32, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+	}
+
+	/// Opens a pidfd, sorting injected errors exactly like kernel errors.
+	pub fn pidfd_open(pid: i32, start: Option<u64>) -> io::Result<Pidfd> {
+		#[cfg(test)]
+		if let Some(errno) = FAIL_PIDFDS.with_borrow(|fails| {
+			fails
+				.iter()
+				.find(|&&(at, _)| at == pid)
+				.map(|&(_, errno)| errno)
+		}) {
+			return proc_sys::sort_pidfd_open(pid, start, Err(io::Error::from_raw_os_error(errno)));
 		}
-		// SAFETY: a successful pidfd_open returned a descriptor we now own.
-		Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+		proc_sys::pidfd_open(pid, start)
 	}
 
 	pub fn signal_pinned(p: &ProcInfo, sig: i32) -> io::Result<bool> {
-		let pidfd = match pidfd_open(p.pid) {
-			Ok(fd) => Some(fd),
-			Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
-			// Kernels before 5.3: fall back to a start-time recheck.
-			Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => None,
-			Err(e) => return Err(e),
+		let pidfd = match pidfd_open(p.pid, Some(p.start))? {
+			Pidfd::Open(fd) => Some(fd),
+			Pidfd::Gone => return Ok(false),
+			// Kernels before 5.3, or a seccomp/LSM policy: recheck start time.
+			Pidfd::Unavailable => None,
 		};
 		// With the pidfd open the pid cannot be reused for another process
 		// while we check that it still names the scanned one.
@@ -522,5 +559,44 @@ mod tests {
 		assert!(signal_pinned(&p, Signal::Kill).unwrap());
 		let status = child.wait().unwrap();
 		assert!(!status.success());
+	}
+
+	/// A reaped or recycled identity is gone; `EINVAL` for a running process
+	/// remains an error, and does not spare the rest of a sweep.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_pidfd_einval_counts_as_gone_only_when_proc_no_longer_shows_the_process() {
+		let spawn = || {
+			std::process::Command::new("/bin/sleep")
+				.arg("30")
+				.spawn()
+				.unwrap()
+		};
+		let mut reaped = spawn();
+		let gone = info(reaped.id() as i32).unwrap();
+		reaped.kill().unwrap();
+		reaped.wait().unwrap();
+		let (mut live, mut bystander) = (spawn(), spawn());
+		let alive = info(live.id() as i32).unwrap();
+		let other = info(bystander.id() as i32).unwrap();
+		let mut reused = alive.clone();
+		reused.start = reused.start.wrapping_add(1);
+		let fails = fail_pidfds(vec![(gone.pid, libc::EINVAL), (alive.pid, libc::EINVAL)]);
+		let reaped_sent = signal_pinned(&gone, Signal::Kill);
+		let reused_sent = signal_pinned(&reused, Signal::Kill);
+		let live_sent = signal_pinned(&alive, Signal::Kill);
+		let sweep = signal_all(vec![gone.clone(), other.clone()], Signal::Kill);
+		drop(fails);
+		let live_ran = live.try_wait().unwrap().is_none();
+		let _ = live.kill();
+		live.wait().unwrap();
+		let bystander_status = bystander.wait().unwrap();
+		assert!(!reaped_sent.unwrap(), "the reaped sleep {} was signalled", gone.pid);
+		assert!(!reused_sent.unwrap(), "a pid of another start time was signalled");
+		let error = live_sent.expect_err("an EINVAL for a running process counted as gone");
+		assert_eq!(error.raw_os_error(), Some(libc::EINVAL), "{error}");
+		assert!(live_ran, "the running sleep {} was signalled", alive.pid);
+		assert_eq!(sweep.unwrap(), [other], "the sweep's KILL");
+		assert!(!bystander_status.success(), "the sweep's KILL did not end the bystander");
 	}
 }

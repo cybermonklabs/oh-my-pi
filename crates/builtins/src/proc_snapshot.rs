@@ -175,7 +175,7 @@ fn procargs2_strings(buffer: &[u8]) -> Option<(usize, impl Iterator<Item = &[u8]
 #[cfg(target_os = "linux")]
 pub mod sys {
 	use std::{
-		fs,
+		fs, io,
 		os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 		str::{FromStr, SplitWhitespace},
 	};
@@ -189,15 +189,68 @@ pub mod sys {
 			.filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 	}
 
-	/// Opens a pidfd on whichever process holds `pid` now; callers pin identity
-	/// by re-checking [`start_time`] after the open.
-	pub fn open_pidfd(pid: i32) -> Option<OwnedFd> {
+	/// The result of opening an identity-pinned process descriptor.
+	#[derive(Debug)]
+	pub enum Pidfd {
+		/// An owned pidfd; callers recheck the process's start time after opening.
+		Open(OwnedFd),
+		/// The pid is absent or belongs to a different process.
+		Gone,
+		/// The kernel has no pidfds, or a seccomp/LSM policy refuses them.
+		Unavailable,
+	}
+
+	/// Opens a pidfd for `pid`, classifying failures with [`sort_pidfd_open`].
+	/// `start` is field 22 of `/proc/<pid>/stat`, or `None` for any identity.
+	///
+	/// # Errors
+	///
+	/// A failure that proves neither absence nor unavailability.
+	pub fn pidfd_open(pid: i32, start: Option<u64>) -> io::Result<Pidfd> {
 		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		(fd >= 0).then(|| {
+		let opened = if fd < 0 {
+			Err(io::Error::last_os_error())
+		} else {
 			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
-			unsafe { OwnedFd::from_raw_fd(fd as i32) }
-		})
+			Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+		};
+		sort_pidfd_open(pid, start, opened)
+	}
+
+	/// Classifies `pidfd_open(pid, 0)` for the identity `start` pins.
+	///
+	/// ESRCH proves absence. EINVAL and ENOENT do so only when procfs also
+	/// shows the identity gone: pre-6.16 kernels can return EINVAL for a
+	/// process reaped during the call, but also for invalid input or a
+	/// non-leader thread. ENOSYS and EPERM mean pidfds are unavailable.
+	///
+	/// # Errors
+	///
+	/// Any other error, including EINVAL or ENOENT for a still-present identity.
+	pub fn sort_pidfd_open(pid: i32, start: Option<u64>, opened: io::Result<OwnedFd>) -> io::Result<Pidfd> {
+		let error = match opened {
+			Ok(fd) => return Ok(Pidfd::Open(fd)),
+			Err(error) => error,
+		};
+		match error.raw_os_error() {
+			Some(libc::ESRCH) => Ok(Pidfd::Gone),
+			Some(libc::ENOSYS | libc::EPERM) => Ok(Pidfd::Unavailable),
+			Some(libc::EINVAL | libc::ENOENT) if pid > 0 && gone(pid, start) => Ok(Pidfd::Gone),
+			_ => Err(error),
+		}
+	}
+
+	/// Whether procfs shows no process of the requested identity.
+	fn gone(pid: i32, start: Option<u64>) -> bool {
+		match fs::read(format!("/proc/{pid}/stat")) {
+			Err(error) => matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+			Ok(line) => start.is_some_and(|start| {
+				stat_fields(&String::from_utf8_lossy(&line))
+					.and_then(|mut fields| fields.nth(19)?.parse::<u64>().ok())
+					!= Some(start)
+			}),
+		}
 	}
 
 	/// Sends `signal` through `pidfd`, which can never reach a recycled pid.
@@ -459,7 +512,7 @@ mod proc_snapshot {
 			if signal == 0 {
 				return alive();
 			}
-			let Some(pidfd) = sys::open_pidfd(self.pid) else {
+			let Ok(sys::Pidfd::Open(pidfd)) = sys::pidfd_open(self.pid, Some(self.stat.start_time)) else {
 				return false;
 			};
 			if !alive() {

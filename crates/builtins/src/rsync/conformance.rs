@@ -186,7 +186,7 @@ impl Bench {
 			// in the client's cwd, including `--old-args` word splitting.
 			// Both remote servers get the scenario's locale.
 			let rsh = bin.join("fakersh");
-			crate::rsync::testprog::write(&rsh, &format!("#!/bin/sh\nshift\nLC_ALL={locale}\nexport LC_ALL\nexec /bin/sh -c \"$*\"\n"));
+			crate::testprog::write(&rsh, &format!("#!/bin/sh\nshift\nLC_ALL={locale}\nexport LC_ALL\nexec /bin/sh -c \"$*\"\n"));
 		}
 		for (name, password) in [("pw", "sekrit\n"), ("badpw", "wrong\n")] {
 			let file = bin.join(name);

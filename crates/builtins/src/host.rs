@@ -3342,6 +3342,48 @@ mod testing {
 		assert!(super::pollable_fd(&OpenFile::from(reader)).is_some());
 	}
 
+	/// The write end of a pipe that no process reads: every write fails with
+	/// `EPIPE`. A child forked by another test may still hold the read end
+	/// after this process drops it, so wait for all such copies to close.
+	#[cfg(unix)]
+	pub(crate) fn widowed_pipe() -> OpenFile {
+		let (reader, writer) = std::io::pipe().expect("pipe");
+		drop(reader);
+		widow(OpenFile::from(writer), || std::thread::sleep(std::time::Duration::from_millis(1)))
+	}
+
+	/// Waits for every read end to close; a lingering reader fails the test
+	/// after a minute rather than hanging it.
+	#[cfg(unix)]
+	fn widow(writer: OpenFile, mut while_read: impl FnMut()) -> OpenFile {
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+		while !writer.reader_gone() {
+			assert!(std::time::Instant::now() < deadline, "a read end of the pipe is still open after 60 s");
+			while_read();
+		}
+		writer
+	}
+
+	/// A forked child's read end keeps writes working until it exits.
+	#[cfg(unix)]
+	#[test]
+	fn a_widowed_pipe_waits_for_a_child_that_holds_its_read_end() {
+		let (reader, writer) = std::io::pipe().unwrap();
+		let mut holder = std::process::Command::new("sleep").arg("600").stdin(reader).spawn().unwrap();
+		let mut writer = OpenFile::from(writer);
+		writer.write_all(b"x").expect("the child's copy of the read end keeps the pipe read");
+		let mut waits = 0;
+		let mut writer = widow(writer, || {
+			waits += 1;
+			if waits == 1 {
+				holder.kill().unwrap();
+				holder.wait().unwrap();
+			}
+		});
+		assert!(waits >= 1, "widow returned while the child held the read end");
+		assert_eq!(writer.write(b"x").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+	}
+
 	#[cfg(windows)]
 	#[test]
 	fn resolves_msys_and_tmp_aliases_to_native_locations() {
@@ -4408,9 +4450,7 @@ mod testing {
 		#[tokio::test]
 		async fn closed_reader_in_the_final_drain_yields_141_and_silences_stderr() {
 			let (mut host, capture) = Host::for_test_async("chatty", "", "/");
-			let (reader, writer) = std::io::pipe().unwrap();
-			drop(reader);
-			host.set_test_stdout(OpenFile::from(writer));
+			host.set_test_stdout(crate::host::widowed_pipe());
 
 			let code = crate::host::run_caught_async::<Chatty>(Chatty, &mut host).await;
 
@@ -4575,7 +4615,7 @@ mod testing {
 	mod sigpipe {
 		use std::ffi::OsString;
 
-		use crate::host::{Host, OpenFile, SIGPIPE_EXIT_CODE, Utility, Write, run_caught};
+		use crate::host::{Host, SIGPIPE_EXIT_CODE, Utility, Write, run_caught};
 
 		/// A port written the naive way: any write failure is a diagnostic on
 		/// stderr plus exit 1. Nothing in it knows about broken pipes.
@@ -4604,9 +4644,7 @@ mod testing {
 
 		fn closed_pipe_host(args: &[&str]) -> (i32, super::Capture) {
 			let (mut host, capture) = Host::for_test("naive", "", "/");
-			let (reader, writer) = std::io::pipe().unwrap();
-			drop(reader);
-			host.set_test_stdout(OpenFile::from(writer));
+			host.set_test_stdout(super::widowed_pipe());
 			let argv: Vec<OsString> =
 				std::iter::once("naive").chain(args.iter().copied()).map(OsString::from).collect();
 			let parsed = <NaiveWriter as clap::Parser>::try_parse_from(argv).unwrap();
@@ -4660,3 +4698,6 @@ pub(crate) use testing::{fault, fault_at};
 #[cfg(all(test, unix, any(feature = "util.find", feature = "util.grep", feature = "util.rg")))]
 pub(crate) use testing::SwapTree;
 
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
+pub(crate) use testing::widowed_pipe;

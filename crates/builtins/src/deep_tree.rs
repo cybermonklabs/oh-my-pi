@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 /// The root for temporary fixtures, preferring Bazel's per-test directory.
-#[cfg(unix)]
+#[cfg(any(unix, feature = "util.du", feature = "util.find"))]
 pub(crate) fn temp_root() -> PathBuf {
 	std::env::var_os("TEST_TMPDIR")
 		.map(PathBuf::from)
@@ -18,7 +18,7 @@ pub(crate) fn temp_root() -> PathBuf {
 }
 
 /// A temporary directory under Bazel's per-test directory when available.
-#[cfg(unix)]
+#[cfg(any(unix, feature = "util.du", feature = "util.find"))]
 pub(crate) fn tempdir() -> tempfile::TempDir {
 	tempfile::tempdir_in(temp_root()).unwrap()
 }
@@ -132,6 +132,21 @@ pub(crate) fn assert_file_chain(copy: &std::path::Path, depth: usize) {
 		level = level.dir("d");
 	}
 	assert_eq!(level.entry_count(), 0, "the last level is empty");
+}
+
+/// Builds an empty directory chain through descriptors on Unix, by path elsewhere.
+#[cfg(any(feature = "util.du", feature = "util.find"))]
+pub(crate) fn dir_chain(top: &std::path::Path, depth: usize) {
+	#[cfg(unix)]
+	{
+		std::fs::create_dir(top).unwrap();
+		let mut level = Level::open(top);
+		for _ in 0..depth {
+			level = level.make_dir("d");
+		}
+	}
+	#[cfg(not(unix))]
+	std::fs::create_dir_all((0..depth).fold(top.to_path_buf(), |path, _| path.join("d"))).unwrap();
 }
 
 /// Restores the process's descriptor limit before fixture cleanup runs.

@@ -1537,7 +1537,7 @@ mod tests {
 	/// the stack of the thread the shell runs on.
 	#[test]
 	fn sums_a_directory_chain_deeper_than_the_stack() {
-		let dir = tempfile::tempdir().expect("tempdir");
+		let dir = crate::deep_tree::tempdir();
 		let root = dir.path().canonicalize().expect("canonical");
 		// Removed before `dir` drops, whose `remove_dir_all` would hold one
 		// descriptor per level of the chain.
@@ -1548,11 +1548,7 @@ mod tests {
 		#[cfg(not(unix))]
 		let path_max = 4096;
 		let depth = (path_max - 96 - root.join("deep").as_os_str().len()) / 2;
-		let mut chain = root.join("deep");
-		for _ in 0..depth {
-			chain.push("d");
-		}
-		fs::create_dir_all(&chain).unwrap();
+		crate::deep_tree::dir_chain(&root.join("deep"), depth);
 
 		let (code, out, err) = std::thread::Builder::new()
 			.stack_size(256 * 1024)

@@ -2925,8 +2925,8 @@ mod tests {
 		assert_eq!(RsyncError::from_io(&err, RERR_STREAMIO).code, RERR_SIGNAL, "{err}");
 	}
 
-	/// `--timeout=10`: keepalives go out every 5 s (lull 5), so the idle check
-	/// at each 5 s sees at most 5 s of silence, half the timeout. (At
+	/// `--timeout=30`: keepalives go out every 15 s (lull 15), so the idle check
+	/// at each 15 s sees at most 15 s of silence, half the timeout. (At
 	/// `--timeout=1` lull equals the timeout and upstream itself times out on the
 	/// second check, because a queued keepalive stamps `last_io_out` only once it
 	/// is written.)
@@ -2940,7 +2940,7 @@ mod tests {
 		if !crate::own_process::own_process() {
 			return;
 		}
-		let timeout = Duration::from_secs(10);
+		let timeout = Duration::from_secs(30);
 		let (mut r, _tx, cancel) = blocking_reader(Some(timeout));
 		let sink = Sink::default();
 		let w = writer(&sink, WriteConfig { timeout: Some(timeout), ..WriteConfig::default() });

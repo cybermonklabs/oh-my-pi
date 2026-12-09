@@ -42,7 +42,10 @@ mod platform {
 			if pid <= 0 {
 				return None;
 			}
-			let pidfd = Arc::new(sys::open_pidfd(pid)?);
+			let Ok(sys::Pidfd::Open(pidfd)) = crate::sys::proc::pidfd_open(pid, None) else {
+				return None;
+			};
+			let pidfd = Arc::new(pidfd);
 			let start_time = sys::start_time(pid)?;
 			Some(Self { pid, pidfd, start_time })
 		}
