@@ -15,6 +15,9 @@
  */
 import { describe, expect, it } from "bun:test";
 import { anthropicModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import { withOfficialVendorEndpoints } from "../../ai/test/helpers";
+
+withOfficialVendorEndpoints();
 
 const PROVIDER_BASE_URL = "https://api.anthropic.com";
 

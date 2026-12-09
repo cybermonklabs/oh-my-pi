@@ -2,8 +2,18 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
-import { buildSessionContext, type StrippedToolCallsMarker } from "../../src/session/session-context";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../../src/session/context-notes";
+import {
+	type CompactionSummaryMessage,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
+} from "../../src/session/messages";
+import {
+	buildSessionContext,
+	CONTINUE_REMINDER_MESSAGE_TYPE,
+	type StrippedToolCallsMarker,
+} from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
 
 const timestamp = "2026-07-09T00:00:00.000Z";
@@ -378,5 +388,116 @@ describe("buildSessionContext failed replay tails", () => {
 		);
 
 		expect(context.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+	});
+
+	// The screen finds a reply's block by the stored message object (`/btw` note placement, the in-place `/tree`
+	// rewind), so a display transcript hands out each stored message itself, a failed, stopped or cut-off reply too.
+	it("hands out each stored message itself in transcript mode", () => {
+		const entries = [
+			userEntry("user-1", null, "go", 1),
+			assistantEntry("error", "user-1", "error", "rejected", 2),
+			userEntry("user-2", "error", "again", 3),
+			assistantEntry("aborted", "user-2", "aborted", "partial", 4),
+			userEntry("user-3", "aborted", "more", 5),
+			assistantEntry("length", "user-3", "length", "cut off", 6),
+		];
+		const messages = buildSessionContext(entries, undefined, undefined, { transcript: true }).messages;
+		expect(messages).toHaveLength(entries.length);
+		for (const [i, entry] of entries.entries()) {
+			expect(messages[i]).toBe((entry as Extract<SessionEntry, { type: "message" }>).message);
+		}
+	});
+
+	// Retry, a bare Resume and a drop find a failed, stopped or cut-off reply's entry by the id its copy carries: the
+	// text they hold can differ from the stored text (unmasked secrets). The stored message itself is never written to.
+	it("hands out a failed, stopped or cut-off reply as a copy that knows its entry in model context", () => {
+		const failed = assistantEntry("error", "user-2", "error", "rejected", 4);
+		if (failed.type !== "message" || failed.message.role !== "assistant") throw new Error("Expected assistant");
+		failed.message.continued = true;
+		const entries = [
+			userEntry("user-1", null, "go", 1),
+			assistantEntry("aborted", "user-1", "aborted", "partial", 2),
+			hiddenContinuityEntry("continuity", "aborted"),
+			userEntry("user-2", "continuity", "again", 3),
+			failed,
+			userEntry("user-3", "error", "more", 5),
+			assistantEntry("length", "user-3", "length", "cut off", 6),
+			userEntry("user-4", "length", "next", 7),
+			assistantEntry("stop", "user-4", "stop", "done", 8),
+		];
+		const stored = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant" ? [entry.message] : [],
+		);
+
+		const replies = buildSessionContext(entries).messages.filter(
+			(message): message is PersistedAssistantMessage => message.role === "assistant",
+		);
+
+		expect(replies.map(reply => reply[kPersistedSessionEntryId])).toEqual(["aborted", "error", "length", undefined]);
+		expect(replies.map((reply, i) => reply === stored[i])).toEqual([false, false, false, true]);
+		expect(replies.map(reply => reply.content)).toEqual(stored.map(message => message.content));
+		for (const message of stored) expect(kPersistedSessionEntryId in message).toBe(false);
+	});
+});
+
+describe("buildSessionContext continue reminders", () => {
+	// Regression: after a native Anthropic compaction whose kept region starts
+	// at a kept turn, the context notes go right after that turn, in front of
+	// its continue reminder, and the rebuild then dropped the reminder as if it
+	// followed no kept turn: the model read the continuation without the
+	// reminder it read live.
+	it("keeps a kept turn's reminder when the context notes sit between them", () => {
+		const keptTurn = assistantEntry("kept", "notes", "error", "Here is the first part", 2);
+		if (keptTurn.type !== "message" || keptTurn.message.role !== "assistant") throw new Error("Expected assistant");
+		keptTurn.message.continued = true;
+		const entries: SessionEntry[] = [
+			userEntry("user", null, "answer in two parts", 1),
+			{
+				type: "custom",
+				customType: CONTEXT_NOTES_ENTRY_TYPE,
+				data: { version: 1, text: "Keep the rollback plan." },
+				id: "notes",
+				parentId: "user",
+				timestamp,
+			},
+			keptTurn,
+			{
+				type: "custom_message",
+				id: "reminder",
+				parentId: "kept",
+				timestamp,
+				customType: CONTINUE_REMINDER_MESSAGE_TYPE,
+				content: "Continue exactly where it stopped.",
+				display: false,
+				attribution: "agent",
+			},
+			assistantEntry("continuation", "reminder", "stop", ", and here is the rest.", 3),
+			{
+				type: "compaction",
+				id: "compaction",
+				parentId: "continuation",
+				timestamp,
+				summary: "Native summary",
+				firstKeptEntryId: "kept",
+				tokensBefore: 100,
+				preserveData: {
+					anthropicCompaction: { provider: "anthropic", content: "Native summary", signature: "sig" },
+				},
+			},
+			userEntry("next", "compaction", "and then?", 4),
+		];
+
+		const context = buildSessionContext(entries);
+
+		expect(
+			context.messages.map(message => (message.role === "custom" ? `custom:${message.customType}` : message.role)),
+		).toEqual([
+			"compactionSummary",
+			"assistant",
+			`custom:${CONTEXT_NOTES_ENTRY_TYPE}`,
+			`custom:${CONTINUE_REMINDER_MESSAGE_TYPE}`,
+			"assistant",
+			"user",
+		]);
 	});
 });
