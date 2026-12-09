@@ -501,12 +501,12 @@ fn say_not_run(test: &str) {
 	);
 }
 
-/// Writes `text` to `path`, mode 0755.
+/// Writes `text` to `path`, mode 0755, through a child (see
+/// [`crate::testkit::program`]) so that no fork of this process inherits a
+/// descriptor that holds the program open for writing.
 #[cfg(target_os = "linux")]
 fn write_program(path: &std::path::Path, text: &str) {
-	use std::os::unix::fs::PermissionsExt as _;
-	std::fs::write(path, text).expect("write the program");
-	std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+	crate::testkit::program::write(path, text, 0o755);
 }
 
 /// A process that holds a program open for writing until it is killed (a
