@@ -28,6 +28,7 @@ import { settingsThreadService } from "../../src/thread/services/settings";
 import type { IntegrationsProbe } from "../fixtures/integrations-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { type ServiceWorker, startServiceWorker } from "../helpers/service-worker";
+import { generateSession, MiB, recordsWithOffsets } from "../session/resume-tail-fixture";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
 
@@ -266,6 +267,38 @@ describe("integrations thread service", () => {
 				item => item.entry.type === "custom" && item.entry.customType === "thread-probe-delivery",
 			),
 		).toBe(false);
+	}, 20_000);
+
+	it("loads a partial worker's older history through a main-thread custom tool before the worker consumes it", async () => {
+		const prepared = await importExtensionModule(
+			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
+			dir,
+		);
+		expect((await bindPreparedExtensions([prepared], dir)).errors).toEqual([]);
+		const generated = await generateSession(dir, 1.5 * MiB, { lastBefore: 300 * 1024 });
+		const older = (await recordsWithOffsets(generated.file)).find(
+			({ entry }) => entry.type === "message" && entry.message.role === "user",
+		)?.entry;
+		if (!older) throw new Error("The generated session must have an earlier user entry");
+		const observations: boolean[] = [];
+		const tool: CustomTool = {
+			name: "history_reader",
+			label: "History reader",
+			description: "Loads the sending session's older history",
+			parameters: { type: "object", properties: {} },
+			async execute(_id, _args, _update, ctx) {
+				observations.push(ctx.sessionManager.isHistoryLoaded());
+				await ctx.sessionManager.loadHistory("main-thread custom tool");
+				observations.push(ctx.sessionManager.isHistoryLoaded());
+				return { content: [{ type: "text", text: "history loaded" }], details: undefined };
+			},
+		};
+		const result = await probe.loadOlderFromTool(toWorkerCustomTool(tool), registry, generated.file, dir, older.id, [
+			prepared,
+		]);
+		expect(observations).toEqual([false, true]);
+		expect(result).toMatchObject({ before: false, fenced: true, after: true, text: "history loaded" });
+		expect(result.older).toBe(JSON.stringify(older));
 	}, 20_000);
 
 	it("keeps each prepared extension's scope when it crosses to the worker and back to main", async () => {

@@ -458,6 +458,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			moduleHash: this.extension.moduleHash,
 			settings,
 		});
+		(this.extension.sessionReducerIds ??= new Set()).add(reducer.id);
 	}
 
 	agentsList() {

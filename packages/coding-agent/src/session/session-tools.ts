@@ -61,9 +61,7 @@ import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-brid
 import {
 	appendRecallBlock,
 	type ConversationRecall,
-	findDeliveredRecall,
-	findDeliveredRecallChanges,
-	isRecordedRecall,
+	recallReducer,
 	type RecallChangesReport,
 } from "../memory-backend/recall-entry";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
@@ -666,14 +664,6 @@ interface WithheldChange {
 	/** A move to another transcript ended the reason to withhold it, or a rebuild that failed is tried again. */
 	due: boolean;
 	/**
-	 * The branch view last found to record the change at {@link since} ({@link SYSTEM_PROMPT_HOLD_CUSTOM_TYPE}) and
-	 * each setting it holds ({@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE}) with no record of another prompt and no
-	 * end of a hold on this one after those records, or given such records; a reply under the change on another view
-	 * records it there ({@link SessionTools.recordReplyPrompt}). Undefined before then, once the change ended, once
-	 * its time moved to the clock's, and once it holds a setting more.
-	 */
-	recordedOn: readonly SessionEntry[] | undefined;
-	/**
 	 * The session holds a {@link SYSTEM_PROMPT_HOLD_CUSTOM_TYPE} record of the change that no
 	 * {@link SYSTEM_PROMPT_HOLD_END_CUSTOM_TYPE} record ended, so ending the change ends the record too.
 	 */
@@ -704,8 +694,6 @@ function withheldChangeDue(change: WithheldChange, lapsed: boolean): boolean {
 	const now = Date.now();
 	if (change.since > now) {
 		change.since = now;
-		// A record of the later time does not record this one.
-		change.recordedOn = undefined;
 	}
 	return lapsed || change.due || (!change.toldInFull && now - change.since >= WITHHELD_CHANGE_MAX_AGE_MS);
 }
@@ -1235,13 +1223,70 @@ function heldSettingRecord(setting: AnySetting, value: unknown): HeldSettingReco
 	return setting.isCredential || value === undefined ? { id: setting.id } : { id: setting.id, value };
 }
 
-/** Index of the newest entry of `branch` that records a prompt other than `digest`; -1 when none does. */
-function otherPromptRecordIndex(branch: readonly SessionEntry[], digest: string): number {
-	return branch.findLastIndex(entry => {
-		const recorded = promptDigestOfEntry(entry);
-		return recorded !== null && recorded !== digest;
-	});
+interface PromptHoldWritesState {
+	holds: Record<string, { dates: string[]; settings: Record<string, string[]> }>;
 }
+
+/** The path-only records that suppress duplicate hold writes, separate from the file-wide hold reader. */
+export const promptHoldWritesReducer: SessionReducer<
+	PromptHoldWritesState,
+	{ dated: boolean; named: readonly string[] },
+	{ digest: string; since: number; toldInFull: boolean; hold: string }
+> = {
+	id: "core.prompt-hold-writes",
+	version: 1,
+	scope: "path",
+	retains: "the dates and named setting ids of each hold since the branch last recorded another prompt or ended it",
+	init: () => ({ holds: {} }),
+	step(state, entry) {
+		const recorded = promptDigestOfEntry(entry);
+		if (recorded !== null) {
+			for (const digest of Object.keys(state.holds)) if (digest !== recorded) delete state.holds[digest];
+		}
+		const ended = promptHoldEndOfEntry(entry);
+		if (ended !== undefined) {
+			delete state.holds[ended];
+			return;
+		}
+		const withheld = promptHoldOfEntry(entry);
+		const named = heldSettingsOfEntry(entry);
+		const digest = withheld?.digest ?? named?.digest;
+		if (digest === undefined) return;
+		if (!Object.hasOwn(state.holds, digest)) {
+			setOwnField(state.holds, digest, { dates: [], settings: Object.create(null) });
+		}
+		const hold = state.holds[digest]!;
+		if (withheld) {
+			const date = `${withheld.since}:${withheld.toldInFull === true}`;
+			if (!hold.dates.includes(date)) hold.dates.push(date);
+		}
+		if (named) {
+			if (!Object.hasOwn(hold.settings, named.hold)) {
+				setOwnField(hold.settings, named.hold, []);
+			}
+			const ids = hold.settings[named.hold]!;
+			for (const setting of named.settings) if (!ids.includes(setting.id)) ids.push(setting.id);
+		}
+	},
+	read(state, _now, query) {
+		const hold = Object.hasOwn(state.holds, query.digest) ? state.holds[query.digest] : undefined;
+		return {
+			dated: hold?.dates.includes(`${query.since}:${query.toldInFull}`) ?? false,
+			named: hold && Object.hasOwn(hold.settings, query.hold) ? [...hold.settings[query.hold]!] : [],
+		};
+	},
+	validate: (state): state is PromptHoldWritesState =>
+		isRecord(state) &&
+		isRecord(state.holds) &&
+		Object.values(state.holds).every(
+			hold =>
+				isRecord(hold) &&
+				Array.isArray(hold.dates) &&
+				hold.dates.every(date => typeof date === "string") &&
+				isRecord(hold.settings) &&
+				Object.values(hold.settings).every(ids => Array.isArray(ids) && ids.every(id => typeof id === "string")),
+		),
+};
 
 /** Tools one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message announced or withdrew. */
 interface ToolRosterNoticeDetails {
@@ -1784,12 +1829,11 @@ interface WithheldChangeState<T extends WithheldChange> {
 	readonly change: T;
 	readonly due: boolean;
 	readonly recorded: boolean;
-	readonly recordedOn: readonly SessionEntry[] | undefined;
 }
 
 /** `change`, if any, with the members {@link WithheldChangeState} keeps as they are now. */
 function withheldChangeState<T extends WithheldChange>(change: T | undefined): WithheldChangeState<T> | undefined {
-	return change && { change, due: change.due, recorded: change.recorded, recordedOn: change.recordedOn };
+	return change && { change, due: change.due, recorded: change.recorded };
 }
 
 /** The change `state` names with the members it kept put back; undefined without one. */
@@ -1798,7 +1842,6 @@ function restoreWithheldChange<T extends WithheldChange>(state: WithheldChangeSt
 	const { change } = state;
 	change.due = state.due;
 	change.recorded = state.recorded;
-	change.recordedOn = state.recordedOn;
 	return change;
 }
 
@@ -4240,34 +4283,19 @@ export class SessionTools {
 		if (!this.#writesHoldRecords(change)) return;
 		this.#settleRestoredPrompt();
 		this.#endSpentHold(change.digest);
-		const branch = this.#host.sessionManager.getBranchView();
-		if (change.recordedOn === branch) return;
-		// The view grows in place with the record and the entries after it.
-		change.recordedOn = branch;
+		const recorded = this.#host.sessionManager.readReducer(promptHoldWritesReducer, {
+			digest: change.digest,
+			since: change.since,
+			toldInFull: change.toldInFull,
+			hold: change.id,
+		});
 		change.recorded = true;
-		let dated = false;
+		const dated = recorded.dated;
 		const unnamed = new Map(change.before);
-		const other = otherPromptRecordIndex(branch, change.digest);
-		for (let index = branch.length - 1; index > other; index--) {
-			const entry = branch[index];
-			if (promptHoldEndOfEntry(entry) === change.digest) break;
-			const withheld = promptHoldOfEntry(entry);
-			if (
-				withheld?.digest === change.digest &&
-				withheld.since === change.since &&
-				(withheld.toldInFull === true) === change.toldInFull
-			) {
-				dated = true;
-			}
-			const named = heldSettingsOfEntry(entry);
-			if (named?.digest === change.digest && named.hold === change.id) {
-				for (const setting of unnamed.keys()) {
-					if (named.settings.some(record => record.id === setting.id)) unnamed.delete(setting);
-				}
-			}
-			// The branch records both already.
-			if (dated && unnamed.size === 0) return;
+		for (const setting of unnamed.keys()) {
+			if (recorded.named.includes(setting.id)) unnamed.delete(setting);
 		}
+		if (dated && unnamed.size === 0) return;
 		if (!dated) {
 			const record: SystemPromptHold = change.toldInFull
 				? { digest: change.digest, since: change.since, toldInFull: true }
@@ -4291,7 +4319,6 @@ export class SessionTools {
 	#endWithheldChange(change: WithheldChange): void {
 		if (!change.recorded || !this.#writesHoldRecords(change)) return;
 		change.recorded = false;
-		change.recordedOn = undefined;
 		const record: SystemPromptHoldEnd = { digest: change.digest };
 		this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_HOLD_END_CUSTOM_TYPE, record);
 	}
@@ -4324,7 +4351,6 @@ export class SessionTools {
 			digest,
 			since,
 			due: false,
-			recordedOn: undefined,
 			recorded,
 			sessionId: this.#host.sessionManager.getSessionId(),
 			toldInFull,
@@ -4503,7 +4529,7 @@ export class SessionTools {
 		if (
 			lastBlock !== undefined &&
 			(recall?.hidden !== false || recall.text !== lastBlock) &&
-			isRecordedRecall(this.#host.sessionManager.getBranchView(), lastBlock)
+			this.#host.sessionManager.readReducer(recallReducer, { scope: undefined, texts: [lastBlock] }).recorded[0]
 		) {
 			return false;
 		}
@@ -4830,7 +4856,6 @@ export class SessionTools {
 		for (const change of changes) {
 			if (change?.sessionId !== fromSessionId) continue;
 			change.sessionId = sessionId;
-			change.recordedOn = undefined;
 		}
 		const held = this.#heldSettingsRebuild;
 		if (held?.sessionId === sessionId) this.#recordWithheldChange(held);
@@ -6461,7 +6486,6 @@ export class SessionTools {
 		}
 		if (!grown || this.#heldSettingsRebuild !== held) return;
 		// The branch's records may name fewer settings than the hold holds now.
-		held.recordedOn = undefined;
 		this.#recordWithheldChange(held);
 	}
 
@@ -7515,8 +7539,8 @@ export class SessionTools {
 			// and drop its replayed thinking. Each request sends it where its context lacks it, and a prompt rebuild
 			// leaves it out of the memory instructions (`recallDelivered`).
 			const hidden = memory.reused
-				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
-					undefined
+				? this.#host.sessionManager.readReducer(recallReducer, { scope: this.#host.memoryRecallScope() })
+						.delivered !== undefined
 				: this.#promptBound;
 			if (hidden) {
 				return {
@@ -7609,8 +7633,8 @@ export class SessionTools {
 		const hidden =
 			!!injected &&
 			(memory.reused
-				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
-					undefined
+				? this.#host.sessionManager.readReducer(recallReducer, { scope: this.#host.memoryRecallScope() })
+						.delivered !== undefined
 				: wasBound);
 		// A speculative recall cannot release a held tool/settings rebuild. The independent
 		// before-model hook still releases due holds.
@@ -7658,9 +7682,9 @@ export class SessionTools {
 
 	#memoryRecallChanges(memory: MemoryPromptPreparation): RecallChangesReport[] {
 		if (!memory.reused) return [];
-		const changes = findDeliveredRecallChanges(this.#host.sessionManager.getBranchView(), () =>
-			this.#host.memoryRecallScope(),
-		);
+		const changes = this.#host.sessionManager.readReducer(recallReducer, {
+			scope: this.#host.memoryRecallScope(),
+		}).changes;
 		const notice = memory.notice;
 		if (notice && !changes.some(report => report.content === notice.content)) changes.push(notice);
 		return changes;

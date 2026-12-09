@@ -188,6 +188,83 @@ describe("a whole session id found by the id table", () => {
 	}
 });
 
+describe("opening a relative key after another store changed its presence", () => {
+	for (const store of STORES) {
+		it.skipIf(!store.url)(
+			`opens a newly created raw relative key instead of its cached absolute alias, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				await using scope = new AsyncDisposableStack();
+				const { storage: reader, another, dispose } = await openStore(store);
+				scope.defer(dispose);
+				const writer = await another();
+				const cwd = tempDir.join("role");
+				fs.mkdirSync(cwd, { recursive: true });
+				const dir = tempDir.join("sessions");
+				const absolute = path.join(dir, "current.jsonl");
+				const raw = path.relative(process.cwd(), absolute);
+				const aliasText = transcript(Y, cwd);
+				await writer.writeText(absolute, aliasText);
+				await writer.drain();
+				await reader.refresh?.({ paths: [raw, absolute] });
+				expect(await reader.exists(raw)).toBe(false);
+				expect(await reader.exists(absolute)).toBe(true);
+
+				await writer.writeText(raw, transcript(X, cwd));
+				await writer.drain();
+				// The cached absence must not send this open to the other session's absolute key.
+				expect(await reader.exists(raw)).toBe(false);
+				const manager = scope.adopt(
+					await SessionManager.open(raw, dir, reader, { suppressBreadcrumb: true }),
+					manager => manager.close(),
+				);
+				expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual({ id: X, file: raw });
+				expect(await writer.readText(absolute)).toBe(aliasText);
+			},
+			60_000,
+		);
+
+		it.skipIf(!store.url)(
+			`falls back to the absolute key after the cached raw relative key is deleted, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				await using scope = new AsyncDisposableStack();
+				const { storage: reader, another, dispose } = await openStore(store);
+				scope.defer(dispose);
+				const writer = await another();
+				const cwd = tempDir.join("role");
+				fs.mkdirSync(cwd, { recursive: true });
+				const dir = tempDir.join("sessions");
+				const absolute = path.join(dir, "current.jsonl");
+				const raw = path.relative(process.cwd(), absolute);
+				const aliasText = transcript(Y, cwd);
+				await writer.writeText(absolute, aliasText);
+				await writer.writeText(raw, transcript(X, cwd));
+				await writer.drain();
+				await reader.refresh?.({ paths: [raw, absolute] });
+				expect(await reader.exists(raw)).toBe(true);
+				expect(await reader.exists(absolute)).toBe(true);
+
+				await writer.unlink(raw);
+				await writer.drain();
+				// The cached presence must not recreate the deleted key instead of opening the survivor.
+				expect(await reader.exists(raw)).toBe(true);
+				const manager = scope.adopt(
+					await SessionManager.open(raw, dir, reader, { suppressBreadcrumb: true }),
+					manager => manager.close(),
+				);
+				expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual({
+					id: Y,
+					file: absolute,
+				});
+				expect(await reader.exists(raw)).toBe(false);
+				expect(await writer.readText(absolute)).toBe(aliasText);
+			},
+			60_000,
+		);
+	}
+});
+
 describe("a lookup after another store rewrote a file with the same size and mtime", () => {
 	for (const store of STORES) {
 		it.skipIf(!store.url)(

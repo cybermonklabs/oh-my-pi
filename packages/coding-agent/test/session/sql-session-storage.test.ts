@@ -480,6 +480,89 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await raw.end();
 	});
 
+	// If this regresses, the history load of a resumed session fetches the parts past its cut, every one a page
+	// holds, or a reader of a stored range gets bytes from outside it.
+	it("readChunks with a limit yields the stored range from any offset and fetches no byte past the limit", async () => {
+		const raw = new SQL("sqlite::memory:");
+		const path = "/sessions/p/limited.jsonl";
+		// Three-byte characters in the row an older version wrote, four-byte ones in the appended parts: limits and
+		// part ends fall inside characters.
+		const legacy = `${"€".repeat(40_000)}\n`;
+		await SqlSessionStorage.create({ client: raw });
+		await raw.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, ?, ?, ?)`, [
+			path,
+			legacy,
+			1,
+			Buffer.byteLength(legacy),
+		]);
+		// Where the bytes the read's statements returned end: the row's own from the read's offset, a part's from its
+		// start, whole or cut.
+		let from = 0;
+		let reach = 0;
+		const { client } = recordQueries(raw, (query, rows) => {
+			for (const row of rows as Array<Record<string, unknown>>) {
+				// An empty head (a read from at or past the row's own bytes) returned no byte, so it reaches nowhere.
+				if (query.startsWith("SELECT byte_len, ") && row.head instanceof Uint8Array && row.head.byteLength > 0) {
+					reach = Math.max(reach, from + row.head.byteLength);
+				}
+				if (!query.startsWith("SELECT start_offset, ")) continue;
+				// A part comes back whole as its content, or cut as its bytes before the limit.
+				const returned =
+					row.cut instanceof Uint8Array ? row.cut.byteLength : Buffer.byteLength(String(row.content));
+				reach = Math.max(reach, Number(row.start_offset) + returned);
+			}
+		});
+		const storage = await SqlSessionStorage.create({ client });
+		const writer = storage.openWriter(path);
+		for (let n = 0; n < 6; n++) await writer.append(`${n}:${"😀".repeat(30_000 + n * 7)}\n`);
+		await writer.close();
+		const expected = Buffer.from(await storage.readText(path));
+		const size = expected.length;
+		const rowEnd = Buffer.byteLength(legacy);
+		const starts = (
+			(await raw.unsafe(`SELECT start_offset FROM omp_session_files_parts WHERE path = ? ORDER BY start_offset`, [
+				path,
+			])) as Array<{ start_offset: number }>
+		).map(part => Number(part.start_offset));
+		const secondPart = starts[1] ?? size;
+
+		const results: unknown[] = [];
+		const wanted: unknown[] = [];
+		for (const [fromByte, limit] of [
+			// No byte: the start record alone.
+			[0, 0],
+			// Inside the row's own bytes, and inside a character.
+			[0, 50_001],
+			// From the row's bytes into the first part.
+			[0, rowEnd + 5],
+			// To a part's end exactly: the next part is not fetched.
+			[rowEnd + 5, secondPart - rowEnd - 5],
+			// From inside one part to inside the next.
+			[secondPart - 2, 70_001],
+			// To the end exactly, and past it.
+			[100, size - 100],
+			[100, size + 1_000],
+			// At the end, and past it.
+			[size, 5],
+			[size + 3, 5],
+		] as const) {
+			from = fromByte;
+			reach = 0;
+			const items = await Array.fromAsync(storage.readChunks(path, fromByte, "stored", limit));
+			const bytes = Buffer.concat(items.filter((item): item is Uint8Array => item instanceof Uint8Array));
+			results.push({
+				fromByte,
+				limit,
+				start: items[0],
+				equal: bytes.equals(expected.subarray(fromByte, fromByte + limit)),
+				withinLimit: reach <= Math.min(size, fromByte + limit),
+			});
+			wanted.push({ fromByte, limit, start: { title: undefined }, equal: true, withinLimit: true });
+		}
+		expect(results).toEqual(wanted);
+		await raw.end();
+	});
+
 	it("readChunks from inside a row an older version wrote fetches only the row's bytes from there on", async () => {
 		const raw = new SQL("sqlite::memory:");
 		const path = "/sessions/p/legacy.jsonl";

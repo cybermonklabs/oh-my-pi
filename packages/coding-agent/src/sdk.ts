@@ -44,7 +44,7 @@ import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
+import { frameDataBytesBudget } from "@oh-my-pi/snapcompact";
 import {
 	discoverAdvisorConfigs,
 	discoverWatchdogFiles,
@@ -55,6 +55,7 @@ import {
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
+import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
 	MAIN_AGENT_RULE_NAME,
@@ -187,7 +188,7 @@ import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memor
 import {
 	appendRecallBlock,
 	type ConversationRecall,
-	findConversationRecall,
+	recallReducer,
 	recallsIntoConversation,
 	withoutDeliveredRecall,
 } from "./memory-backend/recall-entry";
@@ -237,6 +238,7 @@ import {
 } from "./session/credential-disabled-notice";
 import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
 import { interruptedTurnAbortOf, restorableTurnReducer, turnTailReducer } from "./session/exit-diagnostics";
+import { usageReducer } from "./session/session-usage";
 import { branchFactsReducer } from "./session/open-facts";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
@@ -266,7 +268,7 @@ import {
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { kRequestImagePlaceholder } from "./session/session-stats";
-import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
+import { getRestorableSessionModels } from "./session/session-context";
 import { SessionManager } from "./session/session-manager";
 import { memoryRecallScope } from "./session/session-memory";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -1726,6 +1728,7 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
 		for (const tool of uniqueTools) {
 			api.registerTool(customToolToDefinition(tool, sourcePaths?.get(tool.name)));
 		}
+		if (!uniqueTools.some(tool => tool.onSession)) return;
 
 		const runOnSession = async (event: CustomToolSessionEvent, ctx: ExtensionContext) => {
 			for (const tool of uniqueTools) {
@@ -2338,6 +2341,109 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Bind before the first write below: every write masks by this session's settings, with the
 	// secrets.yml of the agent dir the provider obfuscator reads.
 	sessionManager.setStoreMasking({ enabled: () => cfgSecretsMaskSessionStore.get(settings), agentDir });
+	const restrictToolNames = options.restrictToolNames === true;
+	// Load extensions. Four paths:
+	//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the
+	//      Extension instances. Shallow-clone `extensions` so the inline
+	//      push below cannot mutate the caller's array. `runtime` is shared
+	//      so flag values set pre-creation flow into the live session.
+	//   2. `preloadedPreparedExtensions` (subagent): caller imported modules;
+	//      re-bind their factories to THIS session's ExtensionAPI without
+	//      evaluating the same module graph again.
+	//   3. `preloadedExtensionPaths`: compatibility fallback for callers that
+	//      only have paths; imports and binds them for this session.
+	//   4. No preload: run the full session discovery.
+	// `disableExtensionDiscovery` is honored implicitly: a caller that set
+	// the flag and pre-resolved the result already reflects that choice.
+	let extensionPaths: ExtensionPathEntry[];
+	let extensionsResult: LoadExtensionsResult;
+	if (!restrictToolNames && options.preloadedExtensions) {
+		extensionsResult = {
+			...options.preloadedExtensions,
+			extensions: [...options.preloadedExtensions.extensions],
+			preparedExtensions: options.preloadedExtensions.preparedExtensions?.map(prepared =>
+				toExtensionPathEntry(prepared),
+			),
+		};
+		// Capture paths for downstream forwarding; inline-factory entries
+		// (`<inline-N>`) are per-session, not source paths.
+		extensionPaths = boundExtensionPaths(extensionsResult);
+	} else if (restrictToolNames || options.preloadedPreparedExtensions) {
+		// Restricted children retain parent hooks, not ambient discovery, new
+		// extension inputs, or parent-bound instances. Tool admission stays clamped.
+		extensionsResult = await logger.time(
+			"bindPreparedExtensions",
+			bindPreparedExtensions,
+			options.preloadedPreparedExtensions ?? [],
+			cwd,
+			eventBus,
+		);
+		// The entries bindPreparedExtensions returns carry a scope: a host-built prepared extension without one binds
+		// as `explicit`.
+		extensionPaths = (extensionsResult.preparedExtensions ?? []).map(({ path, scope }) => ({ path, scope }));
+		for (const { path, error } of extensionsResult.errors) {
+			logger.error("Failed to bind extension", { path, error });
+		}
+	} else if (options.preloadedExtensionPaths) {
+		extensionPaths = options.preloadedExtensionPaths.map(entry => toExtensionPathEntry(entry));
+		extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+		for (const { path, error } of extensionsResult.errors) {
+			logger.error("Failed to load extension", { path, error });
+		}
+	} else {
+		extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
+			discoverSessionExtensionPaths(options, cwd, settings),
+		);
+		extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
+		for (const { path, error } of extensionsResult.errors) {
+			logger.error("Failed to load extension", { path, error });
+		}
+	}
+	// File-backed and caller extensions declare their reducers before the first restored-state read.
+	if (!restrictToolNames && options.extensions?.length) {
+		let inlineIndex = 0;
+		for (const extension of extensionsResult.extensions) {
+			const match = /^<inline-(\d+)>$/.exec(extension.path);
+			if (match) inlineIndex = Math.max(inlineIndex, Number(match[1]) + 1);
+		}
+		for (const factory of options.extensions) {
+			const sourceId = `<inline-${inlineIndex++}>`;
+			const extension = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+			extensionsResult.extensions.push(extension);
+			(extensionsResult.preparedExtensions ??= []).push({
+				path: sourceId,
+				scope: "inline",
+				resolvedPath: sourceId,
+				factory,
+				error: null,
+			});
+		}
+	}
+	let deferredExtensionPaths = restrictToolNames ? [] : [...(options.deferredExtensionPaths ?? [])];
+	if (!sessionManager.isHistoryLoaded() && deferredExtensionPaths.length > 0) {
+		const loaded = await loadExtensions(deferredExtensionPaths, cwd, eventBus, extensionsResult.runtime);
+		extensionsResult.extensions.push(...loaded.extensions);
+		extensionsResult.errors.push(...loaded.errors);
+		(extensionsResult.preparedExtensions ??= []).push(...(loaded.preparedExtensions ?? []));
+		extensionPaths.push(...boundExtensionPaths(loaded));
+		deferredExtensionPaths = [];
+	}
+	const customToolPaths: ToolPathWithSource[] = restrictToolNames
+		? []
+		: (options.preloadedCustomToolPaths ??
+			(await logger.time("discoverCustomToolPaths", () => discoverCustomToolPaths([], cwd, agentDir))));
+	// Legacy factories cannot declare reducers before model-dependent tool construction.
+	// Their open-time callbacks receive complete history, without replaying a factory or a hook.
+	if (customToolPaths.length > 0 && !sessionManager.isHistoryLoaded()) {
+		await sessionManager.loadHistory("legacy custom-tool declarations");
+	}
+	await sessionManager.admitHistory();
+	await sessionManager.withHistory(() => sessionManager.readReducer(usageReducer));
+	await sessionManager.withHistory(() =>
+		sessionManager.readReducer(recallReducer, {
+			scope: memoryRecallScope(settings, sessionManager.getCwd(), agentDir),
+		}),
+	);
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);
@@ -2416,24 +2522,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Whether the session held any entry when this launch got it: read before this launch appends to it
 	// (the interrupted-turn records below, the startup `model_change` and settings entries).
-	const sessionHadEntries = sessionManager.getEntries().length > 0;
+	const sessionHadEntries = sessionManager.getLeafEntry() !== undefined || !sessionManager.isHistoryLoaded();
 
 	// An abnormal process exit after a non-terminal message tail is durable
 	// evidence that the old process can no longer finish that turn. Preserve the
 	// partial transcript and append one terminal aborted assistant record before
 	// rebuilding runtime context. The helper is idempotent once that record exists.
-	const interruptedTurnAbort = interruptedTurnAbortOf(sessionManager.readReducer(restorableTurnReducer));
+	const interruptedTurnAbort = await sessionManager.withHistory(() =>
+		interruptedTurnAbortOf(sessionManager.readReducer(restorableTurnReducer)),
+	);
 	if (interruptedTurnAbort) {
 		for (const result of sessionManager.readReducer(turnTailReducer, undefined).interruptedToolResults) {
 			sessionManager.appendMessage(result);
 		}
 		sessionManager.appendMessage(interruptedTurnAbort);
 	}
-	let existingSession = logger.time("loadSessionContext", () =>
-		deobfuscateSessionContext(sessionManager.buildSessionContext(), obfuscator),
+	let existingSession = await sessionManager.withHistory(() =>
+		logger.time("loadSessionContext", () =>
+			deobfuscateSessionContext(sessionManager.buildSessionContext(), obfuscator),
+		),
 	);
 	const hasExistingSession = sessionManager.getLeafEntry() !== undefined;
-	const branchFacts = sessionManager.readReducer(branchFactsReducer);
+	const branchFacts = await sessionManager.withHistory(() => sessionManager.readReducer(branchFactsReducer));
 	const { hasThinkingEntry, hasServiceTierEntry } = branchFacts;
 
 	const deferredModelPatterns = Array.isArray(options.modelPattern)
@@ -2735,7 +2845,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
-	const restrictToolNames = options.restrictToolNames === true;
 	// The session tree shares one cost gate: a subagent is given its parent's; a root
 	// session owns one that follows its session file. Read it per request, so a request
 	// lands on the gate of the session file it was sent for.
@@ -3236,9 +3345,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
 
 		const builtInToolNames = [...toolRegistry.keys()];
-		let customToolPaths: ToolPathWithSource[] = [];
 		const inlineExtensions: ExtensionFactory[] = [];
-		let autoresearchInlineIndex = -1;
 		if (!restrictToolNames) {
 			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
 			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
@@ -3247,9 +3354,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Forwarding the parent's `LoadedCustomTool[]` directly would route tool
 			// execution back through the parent — wrong for isolated tasks and for
 			// pending-action queueing.
-			customToolPaths =
-				options.preloadedCustomToolPaths ??
-				(await logger.time("discoverCustomToolPaths", () => discoverCustomToolPaths([], cwd, agentDir)));
 			const customToolsLoadResult = await logger.time("loadCustomTools", () =>
 				loadCustomTools(customToolPaths, cwd, builtInToolNames, action => queueResolveHandler(toolSession, action)),
 			);
@@ -3266,14 +3370,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 			}
 
-			inlineExtensions.push(...(options.extensions ?? []));
 			// Autoresearch is the only built-in extension that registers `before_agent_start`, and it is only pushed
 			// inside `if (!restrictToolNames)`: an ordinary subagent loads it, and a restricted session has no built-in
 			// handler, such as a plan-mode child, a seance child or a child of a restricted parent, or the commit,
 			// compression and security-review sessions. Its handler returns at once unless autoresearch mode is on, and
 			// its only session call is `api.setActiveTools`; nothing in `src/autoresearch/` switches the model or the
 			// thinking level.
-			autoresearchInlineIndex = inlineExtensions.length;
 			inlineExtensions.push(createAutoresearchExtension);
 			if (customTools.length > 0) {
 				inlineExtensions.push(createCustomToolsExtension(customTools, customToolSourcePaths));
@@ -3283,63 +3385,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// re-bind under their own `CustomToolAPI` while skipping the FS scan.
 		toolSession.customToolPaths = customToolPaths;
 
-		// Load extensions. Four paths:
-		//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the
-		//      Extension instances. Shallow-clone `extensions` so the inline
-		//      push below cannot mutate the caller's array. `runtime` is shared
-		//      so flag values set pre-creation flow into the live session.
-		//   2. `preloadedPreparedExtensions` (subagent): caller imported modules;
-		//      re-bind their factories to THIS session's ExtensionAPI without
-		//      evaluating the same module graph again.
-		//   3. `preloadedExtensionPaths`: compatibility fallback for callers that
-		//      only have paths; imports and binds them for this session.
-		//   4. No preload: run the full session discovery.
-		// `disableExtensionDiscovery` is honored implicitly: a caller that set
-		// the flag and pre-resolved the result already reflects that choice.
-		let extensionPaths: ExtensionPathEntry[];
-		let extensionsResult: LoadExtensionsResult;
-		if (!restrictToolNames && options.preloadedExtensions) {
-			extensionsResult = {
-				...options.preloadedExtensions,
-				extensions: [...options.preloadedExtensions.extensions],
-				preparedExtensions: options.preloadedExtensions.preparedExtensions?.map(prepared =>
-					toExtensionPathEntry(prepared),
-				),
-			};
-			// Capture paths for downstream forwarding; inline-factory entries
-			// (`<inline-N>`) are per-session, not source paths.
-			extensionPaths = boundExtensionPaths(extensionsResult);
-		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
-			// Restricted children retain parent hooks, not ambient discovery, new
-			// extension inputs, or parent-bound instances. Tool admission stays clamped.
-			extensionsResult = await logger.time(
-				"bindPreparedExtensions",
-				bindPreparedExtensions,
-				options.preloadedPreparedExtensions ?? [],
-				cwd,
-				eventBus,
-			);
-			// The entries bindPreparedExtensions returns carry a scope: a host-built prepared extension without one binds
-			// as `explicit`.
-			extensionPaths = (extensionsResult.preparedExtensions ?? []).map(({ path, scope }) => ({ path, scope }));
-			for (const { path, error } of extensionsResult.errors) {
-				logger.error("Failed to bind extension", { path, error });
-			}
-		} else if (options.preloadedExtensionPaths) {
-			extensionPaths = options.preloadedExtensionPaths.map(entry => toExtensionPathEntry(entry));
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
-			for (const { path, error } of extensionsResult.errors) {
-				logger.error("Failed to load extension", { path, error });
-			}
-		} else {
-			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
-				discoverSessionExtensionPaths(options, cwd, settings),
-			);
-			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
-			for (const { path, error } of extensionsResult.errors) {
-				logger.error("Failed to load extension", { path, error });
-			}
-		}
 		// Forward the source-path list (NOT the loaded instances) so subagents
 		// rebuild their own session-scoped extensions.
 		toolSession.extensionPaths = extensionPaths;
@@ -3355,31 +3400,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
-		// Load inline extensions from factories. Caller-provided factories are safe
-		// to rebind, so preserve them with file-backed prepared extensions for
-		// `/tan` and other child sessions.
+		// Built-in adapters bind once; caller-provided factories were already bound before reducer admission.
 		const modelKeepingExtensions = new WeakSet<Extension>();
-		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
-		if (inlineExtensions.length > 0) {
-			for (let i = 0; i < inlineExtensions.length; i++) {
-				const factory = inlineExtensions[i];
-				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
-				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
-				if (i === autoresearchInlineIndex) modelKeepingExtensions.add(loaded);
-				extensionsResult.extensions.push(loaded);
-				if (i < rebindableInlineExtensionCount) {
-					extensionsResult.preparedExtensions ??= [];
-					extensionsResult.preparedExtensions.push({
-						path: sourceId,
-						scope: "inline",
-						resolvedPath: sourceId,
-						factory,
-						error: null,
-					});
-				}
+		for (const factory of inlineExtensions) {
+			const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
+			const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+			// This adapter consumes a core-registered host reducer; declaring its dependency must not transfer ownership.
+			if (factory === createAutoresearchExtension) {
+				(loaded.sessionReducerIds ??= new Set()).add(autoresearchControlReducer.id);
+				modelKeepingExtensions.add(loaded);
 			}
+			extensionsResult.extensions.push(loaded);
 		}
-		const deferredExtensionPaths = restrictToolNames ? [] : (options.deferredExtensionPaths ?? []);
+		await sessionManager.admitHistory();
 		// Deferred extensions append to the forwarded lists after the session
 		// captured them, so subagents and forks still inherit them.
 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
@@ -4702,9 +4735,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (hasSession) {
 				memoryRecall = session.memoryRecall;
 			} else if (!restrictToolNames && recallsIntoConversation(cfgMemoryBackend.get(settings))) {
-				memoryRecall = findConversationRecall(sessionManager.getBranchView(), () =>
-					memoryRecallScope(settings, sessionManager.getCwd(), agentDir),
-				);
+				memoryRecall = sessionManager.readReducer(recallReducer, {
+					scope: memoryRecallScope(settings, sessionManager.getCwd(), agentDir),
+				}).conversation;
 			}
 			const recallBlock = memoryRecall && !memoryRecall.hidden ? memoryRecall.text : undefined;
 			// A caller's prompt that ends with that block already (a `/tan` clone sends its parent's prompt as sent, a
@@ -5550,19 +5583,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Restore messages if session has existing data
 		if (hasExistingSession) {
-			// The restore above built its context before the session model was known: at the default frame
-			// payload budget, standing on the newest compaction. Rebuild only when that model sizes the archive
-			// differently or cannot replay that compaction.
 			const frameBudget = frameDataBytesBudget(model);
-			const branch = sessionManager.getBranch();
-			const restored =
-				frameBudget === DEFAULT_FRAME_DATA_BYTES_BUDGET &&
-				getReadableCompactionEntry(branch, model) === getReadableCompactionEntry(branch, undefined)
-					? existingSession
-					: deobfuscateSessionContext(
-							sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model }),
-							obfuscator,
-						);
+			const restored = await sessionManager.withHistory(() =>
+				deobfuscateSessionContext(
+					sessionManager.buildSessionContext({ maxFrameDataBytes: frameBudget, model }),
+					obfuscator,
+				),
+			);
 			agent.replaceMessages(restored.messages);
 			// Only an explicit role alias re-owns a resumed branch; any other explicit model
 			// (subagent revival, SDK callers) keeps the role its history recorded.

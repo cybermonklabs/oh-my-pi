@@ -1410,6 +1410,8 @@ A `custom` entry or `custom_message` of a type with no rule is copied wherever i
 
 Unknown options, including the removed `fold`, `project`, `limit` and `pathTime`, raise a `TypeError` naming the option and directing the extension to `registerSessionReducer`, even when their value is `undefined`. They are never silently ignored. The `options` argument takes only `key`, `untilField`, `maxAgeMs` and `version`: `rule` and `accepts` belong to a `CarryRuleSpec`, so passing them as options raises the same error instead of replacing the rule name.
 
+Passing `null` as the `options` argument raises a `TypeError` that names `CarryRuleOptions`.
+
 ### Session-entry roles (`message.role` is camelCase)
 
 When you iterate `ctx.sessionManager.getBranch()`, each persisted entry has a `type`

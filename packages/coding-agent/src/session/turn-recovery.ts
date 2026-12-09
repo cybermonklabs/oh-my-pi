@@ -1279,13 +1279,21 @@ export class TurnRecovery {
 	 * own `response.steer`, and the rejected steer drains as ordinary input next.
 	 */
 	handleCommittedTextStreamStall(message: AssistantMessage): boolean {
+		// Only a failure is classified: classification writes `errorId` onto the
+		// reply, and a completed turn's reply is already stored without one. A
+		// steer rejection is a failure by its text, whatever its stop reason.
+		const steerRejected = AIError.isCodexSteerRejection(message);
+		if (message.stopReason !== "error" && !steerRejected) {
+			this.#streamStallContinueCount = 0;
+			return false;
+		}
 		const id = this.#classifyRetryMessage(message);
 		const socketClosed =
 			message.stopReason === "error" &&
 			AIError.retriable(id) &&
 			!this.#host.streamingEditAbortTriggered() &&
 			isUnexpectedSocketCloseMessage(message.errorMessage ?? "");
-		if (!socketClosed && !AIError.isCodexSteerRejection(message) && !this.#isMidStreamTransportFailure(message, id)) {
+		if (!socketClosed && !steerRejected && !this.#isMidStreamTransportFailure(message, id)) {
 			this.#streamStallContinueCount = 0;
 			return false;
 		}
@@ -2485,11 +2493,13 @@ export class TurnRecovery {
 	 * unexecuted call must be reissued.
 	 */
 	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
+		// Only an aborted or failed turn is classified: classification writes
+		// `errorId` onto the reply, and a completed turn's reply is already stored.
+		if (message.stopReason !== "aborted" && message.stopReason !== "error") return undefined;
 		const id = this.#classifyRetryMessage(message);
 		const genericAbort =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
 		const reasonlessAbort =
-			(message.stopReason === "aborted" || message.stopReason === "error") &&
 			!this.#host.abortInProgress() &&
 			!this.#host.isDisposed() &&
 			!this.#host.streamingEditAbortTriggered() &&

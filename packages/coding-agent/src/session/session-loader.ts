@@ -76,6 +76,8 @@ const STREAM_YIELD_BYTES = 1 * 1024 * 1024;
 const STREAM_YIELD_ENTRIES = 8_192;
 /** Initial parse window after a malformed record; see the recovery note in visitEntriesFromFileStream. */
 const RECOVERY_PARSE_WINDOW = 64 * 1024;
+/** Bytes of the UTF-8 byte-order mark (EF BB BF) a line can start with. */
+const BYTE_ORDER_MARK_BYTES = 3;
 const BLOB_READ_CONCURRENCY = 8;
 /** Hash for snapshot freshness digests; collisions must not be producible by ordinary edits. */
 export const SNAPSHOT_DIGEST_ALGORITHM = "sha256";
@@ -147,6 +149,14 @@ export interface VisitEntriesFromFileStreamOptions {
 	yieldEveryEntries?: number;
 	/** Called once for every malformed JSONL record skipped by the stream. */
 	onMalformedRecord?: () => void;
+	/**
+	 * How the parse takes a record whose line starts with a byte-order mark ({@link MarkedRecords}): as the stream
+	 * parse does (`"streamed"`), by default, or as the whole-text parse does (`"skipped"`), for a read of part of a
+	 * transcript whose full load parses its whole text ({@link fullLoadMarkedRecords}).
+	 */
+	markedRecords?: MarkedRecords;
+	/** Called once for every record whose line starts with a byte-order mark, whether the parse read it or skipped it. */
+	onMarkedRecord?: () => void;
 	/** Rethrow missing source instead of visiting nothing (fork backstop). */
 	throwIfMissing?: boolean;
 	/**
@@ -164,8 +174,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	 */
 	storage?: SessionStorage;
 	/**
-	 * The transcript's bytes, e.g. a decompressed archive, read instead of `filePath`; a stored read's start record
-	 * ({@link SessionStorage.readChunks} with its `"stored"` view) gives the title the storage lays over their head.
+	 * The transcript's bytes, read instead of `filePath`: a decompressed archive, or a storage's chunked read, such
+	 * as a stored read ({@link SessionStorage.readChunks} with the `"stored"` view) whose start record gives the title.
 	 */
 	chunks?: AsyncIterable<SessionStorageChunk>;
 }
@@ -363,6 +373,197 @@ function firstRecordFromPrefix(
 }
 
 /**
+ * Bytes from the end a resume's first suffix window reads ({@link visitSessionSuffix}); each later pass reads
+ * {@link SESSION_TAIL_WINDOW_GROWTH} times the one before.
+ */
+export const SESSION_TAIL_FIRST_WINDOW_BYTES = 512 * 1024;
+/** How much larger each suffix window of a resume is than the one before. */
+export const SESSION_TAIL_WINDOW_GROWTH = 4;
+
+/**
+ * Whether a resume may read the session at `filePath`, of `size` bytes, from its newest compaction on
+ * (`SessionManager.open`'s partial read): the storage reads from an offset in chunks (file storage, SQL, Redis; not
+ * memory storage), the path is no archived `.jsonl.gz` copy, and the first suffix window starts no earlier than half
+ * the session.
+ */
+export function canReadSessionTail(storage: SessionStorage, filePath: string, size: number): boolean {
+	return (
+		storage.readChunks !== undefined &&
+		!isArchivedSessionPath(filePath) &&
+		size >= 2 * SESSION_TAIL_FIRST_WINDOW_BYTES
+	);
+}
+
+/**
+ * How a load's parse takes a record whose line starts with a byte-order mark (U+FEFF). `"skipped"`: as the
+ * whole-text parse ({@link parseSessionContent}) takes it, a malformed record wherever it is: Bun's JSONL parse of
+ * text never drops a mark. `"streamed"`: as the stream parse ({@link visitEntriesFromFileStream}) takes it, by where
+ * its line falls: Bun's JSONL parse of bytes drops a mark only at the start of the bytes it is given, so the stream
+ * parse reads the record, the mark dropped, where its line starts one of the parse's inputs (the line a chunk of the
+ * read ends in, the line after a malformed one, the next line of a recovery window), and skips it as malformed
+ * anywhere else. Which lines start an input follows the chunks of the read and the records before them.
+ */
+export type MarkedRecords = "streamed" | "skipped";
+
+/**
+ * The {@link MarkedRecords} of a full load of the transcript at `filePath`, of `size` bytes (the whole transcript's),
+ * from `storage`: `"streamed"` where that load streams it, else `"skipped"`. A resume's read of the entries before a
+ * compaction's cut takes such records as the full load of the whole would, under `"streamed"` from the chunks that
+ * load reads. Its suffix windows cannot tell where the full load's inputs start, so they count every marked line
+ * malformed ({@link visitSessionSuffix}) and the session is read whole.
+ */
+export function fullLoadMarkedRecords(storage: SessionStorage, filePath: string, size: number): MarkedRecords {
+	return shouldStreamEntries(storage, filePath, size) ? "streamed" : "skipped";
+}
+
+/** Whether `bytes` start with the UTF-8 byte-order mark. */
+function startsWithByteOrderMark(bytes: Uint8Array): boolean {
+	return bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+}
+
+/** A session header and the title slot before it, read from the session's first bytes ({@link readSessionHead}). */
+export interface SessionHead {
+	header: SessionHeader;
+	titleSlot: SessionTitleUpdate | undefined;
+}
+
+/**
+ * The header a load of the session at `filePath`, of `size` bytes, adopts, with the title slot folded in, and that
+ * slot, from the first {@link SESSION_HEADER_PROBE_BYTES} of its bytes as that load adopts them and the title the
+ * storage keeps beside them, from one read ({@link readAdoptionSlices}: the stored bytes on a key-indexed store, no
+ * title laid over them, and on file storage bytes adoption-equivalent to the stored ones): no title laid over the
+ * head can hide the header the load adopts, or show another. The lines those bytes end are parsed by the parse the
+ * load runs ({@link headOfLines}), the stream parse for a transcript {@link shouldStreamEntries} streams, else the
+ * whole-text parse, so a title slot of any size, a byte-order mark and a blank first line read as the load reads
+ * them. Undefined, for the load to read the header itself, when those lines hold no whole valid header, or a
+ * malformed record before it, or, under the whole-text parse, after it among them. A missing path rejects as the
+ * storage's read does.
+ */
+export async function readSessionHead(
+	filePath: string,
+	storage: SessionStorage,
+	size: number,
+): Promise<SessionHead | undefined> {
+	const [prefix, , title] = await readAdoptionSlices(storage, filePath, SESSION_HEADER_PROBE_BYTES, 0, size);
+	// The transcript goes on past these bytes, so only the lines they end are whole.
+	const lines = prefix.slice(0, prefix.lastIndexOf("\n") + 1);
+	const head = headOfLines(lines, title, shouldStreamEntries(storage, filePath, size));
+	return head && isValidSessionHeader(head.header) ? { header: head.header, titleSlot: head.titleSlot } : undefined;
+}
+
+/**
+ * The first record and the title slot a load's parse reads from `lines`, whole lines of a transcript's stored head,
+ * with `title`, the title its storage keeps beside them (as a load's start record gives it): the stream parse
+ * ({@link visitEntriesFromChunksSync}, the parse of {@link visitEntriesFromFileStream}) when `streamed`, else
+ * {@link parseSessionContent}. Undefined when the lines hold no record, or a malformed record comes before the first
+ * one, which a load would then take from a later line; under the whole-text parse also when one comes after it, as
+ * that parse counts every line, where the stream parse stops at its first record.
+ */
+function headOfLines(
+	lines: string,
+	title: SessionTitleUpdate | undefined,
+	streamed: boolean,
+): { header: FileEntry; titleSlot: SessionTitleUpdate | undefined } | undefined {
+	if (!lines) return undefined;
+	if (!streamed) {
+		const loaded = parseSessionContent(lines, title);
+		const [header] = loaded.entries;
+		return header && loaded.malformedRecords === 0 ? { header, titleSlot: loaded.titleSlot } : undefined;
+	}
+	const read: { header?: FileEntry; skipped: number } = { skipped: 0 };
+	// The parse stops at its first record: whatever it skipped came before it.
+	const titleSlot = visitEntriesFromChunksSync(
+		[new TextEncoder().encode(lines)],
+		entry => {
+			read.header = entry;
+			return false;
+		},
+		{
+			title,
+			onMalformedRecord: () => {
+				read.skipped++;
+			},
+		},
+	);
+	return read.header && read.skipped === 0 ? { header: read.header, titleSlot } : undefined;
+}
+
+/** What {@link visitSessionSuffix} read besides the records it visited. */
+export interface SessionSuffixVisit {
+	/** The session's size as the read observed it: where its last byte ends. */
+	size: number;
+	/** Lines after the first that held no JSON object. */
+	malformedRecords: number;
+	/** Start byte of the proof range, including the byte before the requested line window. */
+	from: number;
+	/** SHA-256 of the raw bytes in `[from, size)`, for a later snapshot proof. */
+	sha256: string;
+}
+
+/**
+ * Visit the records of the session at `filePath` whose lines start at byte `from` or later, each with the byte
+ * offset its line starts at, in file order, from one chunked read ({@link SessionStorage.readChunks}) to the end:
+ * the read a storage checks against a full rewrite that replaced the session meanwhile
+ * (`SessionReadConflictError`), as every chunked read. The line `from` falls inside is not visited, nor are blank
+ * lines; a last line without a newline is. A line that starts with a byte-order mark counts as malformed: whether the
+ * full load of the whole session reads it depends on where its line falls in that load ({@link MarkedRecords}), which
+ * a read of the suffix cannot tell, so a resume reads the session whole. Returns the raw window's byte range and
+ * SHA-256 as snapshot evidence.
+ * A path removed after bytes were read rejects with `SessionReadConflictError`; a missing one with ENOENT.
+ */
+export async function visitSessionSuffix(
+	filePath: string,
+	storage: SessionStorage,
+	from: number,
+	visit: (entry: FileEntry, offset: number) => void,
+): Promise<SessionSuffixVisit> {
+	if (!storage.readChunks) throw new Error("visitSessionSuffix: the storage cannot read from an offset");
+	// From the byte before `from`: a line that starts at `from` follows the newline there, and is visited.
+	const start = Math.max(0, from - 1);
+	const lines = new ConcatSink();
+	const decoder = new TextDecoder();
+	let position = start;
+	let skipping = start > 0;
+	let size = start;
+	let malformedRecords = 0;
+	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+	const take = (line: Uint8Array, offset: number): void => {
+		if (!hasPayload(line, 0, line.length)) return;
+		if (startsWithByteOrderMark(line)) {
+			malformedRecords++;
+			return;
+		}
+		const entry = tryParseJson<FileEntry>(decoder.decode(line));
+		if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+			malformedRecords++;
+			return;
+		}
+		visit(entry, offset);
+	};
+	try {
+		for await (const chunk of storage.readChunks(filePath, start)) {
+			size += chunk.byteLength;
+			hasher.update(chunk);
+			for (const line of lines.appendAndFlushLines(chunk)) {
+				const offset = position;
+				position += line.byteLength + 1;
+				if (skipping) {
+					skipping = false;
+					continue;
+				}
+				take(line, offset);
+			}
+		}
+	} catch (err) {
+		throwIfReadCutShort(err, filePath, size - start);
+		throw err;
+	}
+	const rest = lines.flush();
+	if (rest && !skipping) take(rest, position);
+	return { size, malformedRecords, from: start, sha256: hasher.digest("hex") };
+}
+
+/**
  * Slices for the load's header adoption, not strict physical-header validation. Non-file storage keeps its stored
  * view and separate title. File storage goes through the original three-argument display read: if a BOM remains,
  * restoring the one its decoder removed gives the physical head. Otherwise zero and one original BOM are
@@ -464,7 +665,7 @@ function firstLoadedRecord(
 		const loaded = parseSessionContent(text);
 		return { entry: loaded.entries[0] ?? HEADER_INCOMPLETE, titleSlot: loaded.titleSlot };
 	}
-	const parser = new TranscriptRecordParser(Number.POSITIVE_INFINITY, undefined);
+	const parser = new TranscriptRecordParser(Number.POSITIVE_INFINITY, {});
 	const bytes = new TextEncoder().encode(head);
 	parser.append(bytes);
 	if (bytes.includes(0x0a)) {
@@ -496,14 +697,19 @@ export async function* transcriptByteChunks(filePath: string, storage: SessionSt
  * ({@link SessionStorage.readChunks} with the `"stored"` view, else
  * {@link readStoredText}); on a storage that lays no title, as
  * {@link transcriptByteChunks} gives them. So a load reads the header the id
- * rows read, and a title over the head is presentation, not a header.
+ * rows read, and a title over the head is presentation, not a header. With
+ * `maxBytes`, a storage with `readChunks` yields at most that many stored
+ * bytes, and fetches past them only as {@link SessionStorage.readChunks}
+ * says; one without it reads the whole text, so a caller that needs the
+ * bound caps what it parses too ({@link VisitEntriesFromFileStreamOptions.maxBytes}).
  */
 export async function* storedTranscriptChunks(
 	filePath: string,
 	storage: SessionStorage,
+	maxBytes?: number,
 ): AsyncGenerator<SessionStorageChunk> {
 	if (storage.readChunks) {
-		yield* storage.readChunks(filePath, 0, "stored");
+		yield* storage.readChunks(filePath, 0, "stored", maxBytes);
 		return;
 	}
 	const { text, title } = await readStoredText(storage, filePath);
@@ -525,7 +731,9 @@ function hasPayload(bytes: Uint8Array, start: number, end: number): boolean {
  * Bytes, not text: a multibyte UTF-8 sequence straddling a chunk boundary
  * stays intact, and Bun.JSONL.parseChunk takes typed arrays directly. Only the
  * unconsumed remainder is held (≤ one record + a chunk), so the ≥8MiB memory
- * guard holds — the file is never fully loaded.
+ * guard holds — the file is never fully loaded. A record whose line starts
+ * with a byte-order mark is taken as {@link MarkedRecords} says: by default
+ * by where its line falls among the inputs parseChunk is given, else skipped.
  */
 class TranscriptRecordParser {
 	titleSlot: SessionTitleUpdate | undefined;
@@ -535,14 +743,21 @@ class TranscriptRecordParser {
 	stopped = false;
 	readonly #maxRecords: number;
 	readonly #onMalformedRecord: (() => void) | undefined;
+	readonly #onMarkedRecord: (() => void) | undefined;
+	readonly #skipsMarkedRecords: boolean;
 	readonly #sink = new ConcatSink();
 	readonly #decoder = new TextDecoder();
 	#sawFirstLine = false;
 	#sawFirstEntry = false;
 
-	constructor(maxRecords: number, onMalformedRecord: (() => void) | undefined) {
+	constructor(
+		maxRecords: number,
+		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onMarkedRecord" | "markedRecords">,
+	) {
 		this.#maxRecords = maxRecords;
-		this.#onMalformedRecord = onMalformedRecord;
+		this.#onMalformedRecord = options.onMalformedRecord;
+		this.#onMarkedRecord = options.onMarkedRecord;
+		this.#skipsMarkedRecords = options.markedRecords === "skipped";
 	}
 
 	append(chunk: Uint8Array): void {
@@ -608,11 +823,32 @@ class TranscriptRecordParser {
 		// quadratic. After a malformed record, parse a newline-cut window that grows
 		// while the input keeps parsing and resets on the next error.
 		let window = Number.POSITIVE_INFINITY;
+		// A marked line is met at the start of an input, or where parseChunk fails on it inside one: heard once.
+		let markedAt = -1;
+		const noteMarked = (at: number): void => {
+			if (at === markedAt) return;
+			markedAt = at;
+			this.#onMarkedRecord?.();
+		};
 		try {
 			while (buffer.length > 0 && !this.stopped) {
 				if (this.recordsSeen >= this.#maxRecords) {
 					this.stopped = true;
 					break;
+				}
+				if (startsWithByteOrderMark(buffer)) {
+					noteMarked(consumed);
+					// At the start of the input parseChunk drops the mark and reads the record, where the whole-text
+					// parse's rule skips it. The first record is the header, which the head read judges by the full
+					// load's own parse.
+					if (this.#skipsMarkedRecords && this.#sawFirstEntry) {
+						const nextNewline = buffer.indexOf(0x0a);
+						if (hasPayload(buffer, BYTE_ORDER_MARK_BYTES, nextNewline)) this.#onMalformedRecord?.();
+						this.recordsSeen++;
+						advance(nextNewline + 1);
+						window = RECOVERY_PARSE_WINDOW;
+						continue;
+					}
 				}
 				let input = buffer;
 				if (window < buffer.length) {
@@ -636,10 +872,14 @@ class TranscriptRecordParser {
 				}
 				if (this.stopped) break;
 				if (error) {
-					// Malformed record: skip past the next newline and continue.
+					// Malformed record: skip past the next newline and continue. A marked line inside the input is one.
 					const nextNewline = buffer.indexOf(0x0a, read);
 					if (nextNewline === -1) break; // rest of the bad line not yet received
-					if (hasPayload(buffer, read, nextNewline)) this.#onMalformedRecord?.();
+					const marked = startsWithByteOrderMark(buffer.subarray(read));
+					if (marked) noteMarked(consumed + read);
+					// The whole-text parse counts a marked line malformed only when more than whitespace follows the mark.
+					const from = marked && this.#skipsMarkedRecords ? read + BYTE_ORDER_MARK_BYTES : read;
+					if (hasPayload(buffer, from, nextNewline)) this.#onMalformedRecord?.();
 					this.recordsSeen++;
 					advance(nextNewline + 1);
 					window = RECOVERY_PARSE_WINDOW;
@@ -709,7 +949,7 @@ export async function visitEntriesFromFileStream(
 	const yieldEveryBytes = Math.max(0, options.yieldEveryBytes ?? STREAM_YIELD_BYTES);
 	const yieldEveryEntries = Math.max(0, options.yieldEveryEntries ?? STREAM_YIELD_ENTRIES);
 	const maxBytes = Math.max(0, options.maxBytes ?? Number.POSITIVE_INFINITY);
-	const parser = new TranscriptRecordParser(maxRecords, options.onMalformedRecord);
+	const parser = new TranscriptRecordParser(maxRecords, options);
 
 	const yieldToMacrotask = async (): Promise<void> => {
 		if (yieldEveryBytes === 0 && yieldEveryEntries === 0) return;
@@ -813,14 +1053,21 @@ export async function visitEntriesFromFileStream(
 /**
  * {@link visitEntriesFromFileStream} for a caller that cannot wait: visit the
  * entries of the transcript bytes `chunks` yields, holding one chunk and the
- * unfinished record at a time. Returns the title slot, if the first line is one.
+ * unfinished record at a time. Returns the title slot, if the first line is
+ * one. With `options.title`, the title a storage keeps beside these stored
+ * bytes, that title is the session's and makes the slot returned, as a stored
+ * read's start record does for {@link visitEntriesFromFileStream}; `onChunk`
+ * still gets each chunk as given.
  */
 export function visitEntriesFromChunksSync(
 	chunks: Iterable<Uint8Array>,
 	visit: (entry: FileEntry) => void | boolean,
-	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk" | "onStoredChunk"> = {},
+	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk" | "onStoredChunk"> & {
+		title?: SessionTitleUpdate;
+	} = {},
 ): SessionTitleUpdate | undefined {
-	const parser = new TranscriptRecordParser(Number.POSITIVE_INFINITY, options.onMalformedRecord);
+	const parser = new TranscriptRecordParser(Number.POSITIVE_INFINITY, options);
+	if (options.title) parser.showTitle(options.title);
 	const visitParsed = (entries: Iterable<FileEntry>): void => {
 		for (const entry of entries) {
 			if (visit(entry) === false) {
@@ -1346,27 +1593,34 @@ export async function visitSessionFile(
  * transcript {@link visitSessionFile} would read whole is loaded and returned
  * too, so a caller need not read it twice; of a streamed one only its first
  * {@link SESSION_HEADER_PROBE_BYTES} are read as a load adopts them
- * ({@link readAdoptionSlices}), which hold the title slot and any ordinary
- * header, with the title a storage lays over their head. A header that is
- * not whole and valid in them is streamed instead, which yields its header
- * and slot alone, read again from its start when a full rewrite or delete
- * raced it (`SessionReadConflictError`). Missing files follow
+ * ({@link readSessionHead}, through {@link readAdoptionSlices}), which hold the
+ * title slot and any ordinary header, with the title a storage lays over their
+ * head, judged by the parse its load runs, and `head` holds what they gave.
+ * With `tail`, so is a transcript a resume may read from its newest compaction
+ * on ({@link canReadSessionTail}), which that read then reads in part. A header
+ * that is not whole and valid in them is read as the load reads it: streamed
+ * from a transcript the load streams, which yields its header and slot alone,
+ * read again from its start when a full rewrite or delete raced it
+ * (`SessionReadConflictError`), and otherwise loaded whole and returned too,
+ * since the partial read judges the same prefix and would leave that
+ * transcript to a whole read as well. Missing files follow
  * {@link loadSessionFile}. With `options.refresh`, the bytes and the
  * storage's view of this path come from the same fresh backend read, even
  * when the view held the path absent, so a streamed one is streamed by its
  * key from its start, with no prefix read first. Without it, a key-indexed
- * store reads `filePath` by its key first, anew even when an earlier load of
- * its directory holds it: that load may predate a file another process
- * committed since, and its view of the path as absent is no proof that the
- * path is missing. A failed read rejects.
+ * store refreshes this exact key before the stat or parse, anew even when an
+ * earlier load of its directory holds it: that load may predate a file
+ * another process committed since, and its view of the path as absent is no
+ * proof that the path is missing. A failed refresh rejects before missing-file
+ * handling.
  */
 export async function probeSessionFile(
 	filePath: string,
 	storage: SessionStorage,
-	options: LoadSessionOptions = {},
-): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined }> {
+	options: LoadSessionOptions & { tail?: boolean } = {},
+): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined; head?: SessionHead }> {
 	let streamed = false;
-	let size = 0;
+	let size: number | undefined;
 	if (options.refresh) {
 		// A path the view does not hold streams by key: the stream's first window gives its stored row.
 		const viewSize = refreshingViewSize(storage, filePath);
@@ -1407,43 +1661,40 @@ export async function probeSessionFile(
 		}
 		streamed = true;
 	}
-	if (!streamed) {
-		const loaded = await loadSessionFile(filePath, storage, options);
-		const first = loaded.entries[0];
-		return { header: isValidSessionHeader(first) ? first : undefined, titleSlot: loaded.titleSlot, loaded };
-	}
-	// A refreshing probe takes the header from the refreshing stream below, whose first window gives the view its row.
-	if (!options.refresh) {
+	// A refreshing probe has no size here: it takes the header from the refreshing stream below, whose first window
+	// gives the view its row.
+	if (size !== undefined && (streamed || (options.tail === true && canReadSessionTail(storage, filePath, size)))) {
 		try {
-			const [prefix, , title] = await readAdoptionSlices(storage, filePath, SESSION_HEADER_PROBE_BYTES, 0, size);
-			// The transcript is 8 MiB or more, so the prefix is never the whole of it.
-			const first = firstRecordFromPrefix(new TextEncoder().encode(prefix), false);
-			if (first !== HEADER_INCOMPLETE && isValidSessionHeader(first.entry)) {
-				// As a load's parse: the title the storage lays over the stored head is the session's, not the stored slot's.
-				const titleSlot = title ? slottedTitle(title) : first.slot;
-				applyTitleSlot(first.entry, titleSlot);
-				return { header: first.entry, titleSlot, loaded: undefined };
-			}
+			// The transcript is 1 MiB or more, so the prefix is never the whole of it.
+			const head = await readSessionHead(filePath, storage, size);
+			if (head) return { header: head.header, titleSlot: head.titleSlot, loaded: undefined, head };
 		} catch (caught) {
 			await missingSessionVisit(caught, filePath, storage, options);
 			return { header: undefined, titleSlot: undefined, loaded: undefined };
 		}
 	}
-	// A header past the prefix, or a first record that is none: the stream skips malformed records as a load does.
-	// A full rewrite or delete can race the stream between its chunks.
-	return retryRacedRead(async () => {
-		const probe: { header?: SessionHeader } = {};
-		const visited = await visitSessionFile(
-			filePath,
-			storage,
-			entry => {
-				probe.header = entry as SessionHeader;
-				return false;
-			},
-			options,
-		);
-		return { header: probe.header, titleSlot: visited.titleSlot, loaded: undefined };
-	});
+	if (streamed) {
+		// A header past the prefix, or a first record that is none, of a transcript its load streams: the stream skips
+		// malformed records as a load does. A full rewrite or delete can race the stream between its chunks.
+		return retryRacedRead(async () => {
+			const probe: { header?: SessionHeader } = {};
+			const visited = await visitSessionFile(
+				filePath,
+				storage,
+				entry => {
+					probe.header = entry as SessionHeader;
+					return false;
+				},
+				options,
+			);
+			return { header: probe.header, titleSlot: visited.titleSlot, loaded: undefined };
+		});
+	}
+	// A transcript its load reads whole, one whose prefix gave no head included: that one read, for the caller to
+	// parse instead of reading the transcript again.
+	const loaded = await loadSessionFile(filePath, storage, options);
+	const first = loaded.entries[0];
+	return { header: isValidSessionHeader(first) ? first : undefined, titleSlot: loaded.titleSlot, loaded };
 }
 
 /**

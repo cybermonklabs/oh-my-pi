@@ -407,6 +407,41 @@ describe("compaction resume records", () => {
 		console.log(`resume record sizes (bytes): ${sizes.join(", ")}`);
 	});
 
+	it("keeps resume ids and full model context through repeated hidden continuations and branches", async () => {
+		const { session } = await generatedSession({ patchBeforeCut: false });
+		const customType = "session-stop-continuation";
+		const body = "hidden context ".repeat(160);
+		const compact = (round: number) => {
+			// Across the three cuts these bodies alone exceed the record cap if copied as extension state.
+			for (let index = 0; index < 48; index++) {
+				session.appendCustomMessageEntry(customType, `${round}/${index}: ${body}`, false, undefined, "agent");
+			}
+			const content = `retained continuation ${round}`;
+			const kept = session.appendCustomMessageEntry(customType, content, false, undefined, "agent");
+			session.appendMessage(assistant(`continued answer ${round}`, "anthropic", NOW + 10_000 + round));
+			const id = session.appendCompaction(`continuation summary ${round}`, undefined, kept, 1000);
+			return { id, content };
+		};
+
+		const first = compact(1);
+		const second = compact(2);
+		session.branch(first.id);
+		const third = compact(3);
+
+		// The branch's record composes from the first, including the second's off-path entries in file scope.
+		for (const { id, content } of [third, second, first]) {
+			session.branch(id);
+			const record = expectResumeMatchesFullRead(session, id);
+			expect(Buffer.byteLength(JSON.stringify(record), "utf8")).toBeLessThan(RESUME_RECORD_MAX_BYTES);
+			expect(record.carried.some(item => isCustom(customType)(item.entry))).toBe(false);
+			const context = readFromRecord(session, id, modelContextReducer, undefined);
+			expect(context).toEqual(buildSessionContext(session.getEntries(), session.getLeafId()));
+			expect(
+				context.messages.filter(message => message.role === "custom" && message.customType === customType),
+			).toEqual([expect.objectContaining({ content, display: false, attribution: "agent" })]);
+		}
+	});
+
 	it("keeps what a fallback restore walks back through, as later changes go on from it", () => {
 		const session = SessionManager.inMemory();
 		session.appendModelChange("anthropic/claude-haiku-4-5", "smol");
@@ -520,6 +555,14 @@ describe("compaction resume records", () => {
 		console.log(
 			`50,000 entries: record ${recordBytes} bytes, id set ${idBytes} bytes in ${record.ids!.filters.length} filters, ` +
 				`false positives ${falsePositives} of ${probes} random 8-hex ids (${(rate * 100).toFixed(2)}%)`,
+		);
+		console.log(
+			"50,000-entry reducer state bytes:",
+			JSON.stringify(
+				Object.fromEntries(
+					Object.entries(record.reducers.states).map(([id, state]) => [id, Buffer.byteLength(state, "utf8")]),
+				),
+			),
 		);
 		expect(rate).toBeLessThan(0.06);
 		expect(recordBytes).toBeLessThan(RESUME_RECORD_MAX_BYTES / 2);

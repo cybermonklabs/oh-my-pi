@@ -76,11 +76,14 @@ function longTranscript(id: string, cwd: string): string {
 
 /**
  * File storage on which another writer replaces `file` with `replacement` right after the header
- * probe read its first bytes (`readTextSlices`): before the chunked read a resume loads from.
+ * probe read its first bytes (`readTextSlices`): before the chunked read a resume loads from. A
+ * chunked read from a byte past the start is the resume's suffix probe, a window read back from the
+ * end to find the newest compaction, and counts in `suffixReads`, apart from the loads in `reads`.
  */
 class ReplacedAfterProbeStorage extends FileSessionStorage {
 	probes = 0;
 	reads = 0;
+	suffixReads = 0;
 
 	constructor(
 		readonly file: string,
@@ -99,9 +102,20 @@ class ReplacedAfterProbeStorage extends FileSessionStorage {
 		return slices;
 	}
 
-	override async *readChunks(filePath: string, fromByte?: number): AsyncGenerator<Uint8Array> {
-		if (filePath === this.file) this.reads++;
-		yield* super.readChunks(filePath, fromByte);
+	override async *readChunks(
+		filePath: string,
+		fromByte = 0,
+		view?: "stored",
+		maxBytes?: number,
+	): AsyncGenerator<Uint8Array> {
+		if (filePath === this.file) {
+			if (fromByte) this.suffixReads++;
+			else this.reads++;
+		}
+		// Each view and limit as asked: the stored view takes the limit.
+		yield* view === "stored"
+			? super.readChunks(filePath, fromByte, view, maxBytes)
+			: super.readChunks(filePath, fromByte);
 	}
 }
 
@@ -252,12 +266,15 @@ describe("SessionManager cwd adoption on resume", () => {
 			sessionDir: manager.getSessionDir(),
 			headerProbes: storage.probes,
 			chunkedReads: storage.reads,
+			suffixReads: storage.suffixReads,
 		}).toEqual({
 			sessionId: "replacement",
 			cwd: path.resolve(launch),
 			sessionDir: SessionManager.getDefaultSessionDir(launch),
 			headerProbes: 1,
 			chunkedReads: 1,
+			// The suffix probe's windows over the replacement, which holds no compaction: 512 KiB, then 2 MiB.
+			suffixReads: 2,
 		});
 		await manager.close();
 	});

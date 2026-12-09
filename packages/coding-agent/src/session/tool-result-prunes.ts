@@ -80,6 +80,15 @@ function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
 }
 
 /**
+ * The ids of the tool results a `tool_result_prune` record names: none for another entry, and none for a malformed
+ * record, which a load skips.
+ */
+export function toolResultPruneTargets(entry: FileEntry): string[] {
+	if (entry.type !== "custom" || entry.customType !== TOOL_RESULT_PRUNE_CUSTOM_TYPE) return [];
+	return isToolResultPruneData(entry.data) ? entry.data.results.map(result => result.entryId) : [];
+}
+
+/**
  * Blank, in place, every tool result a `tool_result_prune` record in
  * `entries` names, so freshly loaded entries rebuild to the context the live
  * session had after its prune passes. `targets` finds the result a record

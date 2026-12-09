@@ -79,6 +79,8 @@ An extension records a failure it classified itself with `ctx.models.recordFailu
 
 Retry classification runs through `AIError.classifyMessage(...)`, using the persisted `errorId`/status when present and augmenting it from provider-aware message classification. It is not solely a regex policy, although legacy/string-only provider failures still use text classification.
 
+Recovery classifies only a failed turn: `stopReason` `"error"`, `"aborted"` for the empty-abort retry and interrupted-turn checks, and a Codex native-lane steer rejection (`AIError.isCodexSteerRejection`), which the committed-text stream-stall continuation admits whatever its `stopReason`. Classification writes its result to the reply's `errorId`, and a completed reply's entry is already stored at `message_end`: writing one there would make the live entry, and the resume record a compaction copies from it, differ from the session file.
+
 Retry additionally requires no replay-unsafe output: committed non-whitespace visible text, images, tool calls, and Anthropic server-tool blocks normally prevent replay. Thinking-only and whitespace-only partials are safe to discard and retry. Classifier refusals use the same veto.
 
 There is one proven-unexecuted-tool exception for classifier refusals, malformed-function responses, and retryable failures: every emitted call must have a later synthetic result with `details.executed === false`, with no images, server tools, or committed text. Any real result or missing proof retains the veto. Recovery preserves these assistant/result pairs so continuation can reissue the unexecuted calls.

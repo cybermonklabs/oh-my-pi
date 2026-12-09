@@ -2044,8 +2044,18 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * whose `return()` then rejects with the conflict; a read that fails runs
 	 * none. Such a read does not see an earlier version's rewrite to more bytes
 	 * that keeps the windows it read and the title.
+	 *
+	 * With `maxBytes` the read yields at most that many bytes from `fromByte`:
+	 * it stops there, or at the size when that is sooner, and a window that
+	 * reaches the stop asks for at most 3 bytes past it. A window ends before
+	 * a character its next byte continues, so those bytes keep the stop's last
+	 * character whole for the text the script returns, and the read cuts its
+	 * byte view at the stop; no window starts past the stop. A read of no
+	 * bytes asks its only window for a byte past any session's end, so the
+	 * script reads the size, the generation and the title and no byte. The
+	 * checks above compare the windows as fetched, those bytes included.
 	 */
-	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 		const key = this.#fileKey(path);
 		const base = [key, this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
 		const wide = [...base, this.#sizesKey(), this.#markKey(), this.#idsKey(), this.#idOrderKey(), this.#pathsKey()];
@@ -2058,12 +2068,22 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		let refused = false;
 		try {
 			let at = Math.max(0, Math.trunc(fromByte));
+			// The byte a read with a limit yields none from.
+			const limit = maxBytes === undefined ? undefined : at + maxBytes;
+			// Where the read stops: the size its first window saw, or the limit when that is sooner.
+			let stop: number;
 			do {
 				const window = await this.#read(
 					READ_WINDOW_SCRIPT,
 					wide,
 					base,
-					[String(at), String(READ_WINDOW_BYTES), first === undefined ? "" : String(first.stop), path],
+					[
+						// A window can only be asked to start at the limit when there is none to read.
+						String(limit !== undefined && at >= limit ? Number.MAX_SAFE_INTEGER : at),
+						String(limit === undefined ? READ_WINDOW_BYTES : Math.min(READ_WINDOW_BYTES, limit - at + 3)),
+						first === undefined ? "" : String(first.stop),
+						path,
+					],
 					!refused,
 				);
 				refused ||= window.refused;
@@ -2084,16 +2104,19 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 					// Without a token at either window both read `UNVERSIONED`, and the check at the read's end decides.
 					throw new SessionReadConflictError(path);
 				}
+				stop = limit === undefined ? first.stop : Math.min(first.stop, limit);
 				const length = Number(reply[2]);
 				if (length === 0) return;
 				// Only a first window from inside a character starts before `at`.
 				const before = Number(reply[5]);
 				if (windows.length === 0) windows.push(String(at - before));
 				windows.push(String(length), String(reply[3]));
-				at += length - before;
 				const bytes = Buffer.from(String(reply[4]), "utf8");
-				yield before > 0 ? bytes.subarray(before) : bytes;
-			} while (at < first.stop);
+				// The window's bytes from `at` up to the stop: a window toward a limit can hold up to 3 bytes past it.
+				const end = Math.min(bytes.byteLength, before + stop - at);
+				at += length - before;
+				if (end > before) yield before > 0 || end < bytes.byteLength ? bytes.subarray(before, end) : bytes;
+			} while (at < stop);
 		} catch (err) {
 			failed = true;
 			throw err;

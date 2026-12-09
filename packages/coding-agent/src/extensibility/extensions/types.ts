@@ -2760,6 +2760,8 @@ export interface Extension {
 	resolvedPath: string;
 	/** Hash of the module bytes when imported, kept when a prepared factory is rebound. */
 	moduleHash?: string;
+	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */
+	sessionReducerIds?: Set<string>;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;

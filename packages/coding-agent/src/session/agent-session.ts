@@ -224,8 +224,7 @@ import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { DaemonCompletionNotification } from "../launch/protocol";
 import {
 	type ConversationRecall,
-	findConversationRecall,
-	findDeliveredRecallChanges,
+	recallReducer,
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 	MEMORY_RECALL_MESSAGE_TYPE,
 } from "../memory-backend/recall-entry";
@@ -410,6 +409,7 @@ import { type BashExecuteOptions, BashRunner, type BashRunnerHost } from "./bash
 import { semanticToolResult } from "./checkpoint-entries";
 import {
 	branchFactsReducer,
+	modeNotesReducer,
 	MODEL_COOLDOWN_ENTRY_TYPE,
 	type ModelCooldownEntryData,
 	sessionFactsReducer,
@@ -503,6 +503,7 @@ import {
 	didSessionMessagesChange,
 	ensureInputThinkingOwner,
 	type FileMentionMessage,
+	GOAL_MODE_CONTEXT_MESSAGE_TYPE,
 	type HookMessage,
 	inputThinkingOwner,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
@@ -517,6 +518,7 @@ import {
 	logProviderTurnError,
 	normalizeCustomMessagePayload,
 	operatorTitleText,
+	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	type PythonExecutionMessage,
 	REWIND_REPORT_MESSAGE_TYPE,
 	SILENT_ABORT_MARKER,
@@ -647,7 +649,12 @@ import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
 import { ToolChoiceQueue } from "./tool-choice-queue";
-import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
+import {
+	planTurnPersistence,
+	sameMessageContent,
+	sessionMessagePersistenceKey,
+	turnPersistenceReducer,
+} from "./turn-persistence";
 import {
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type RetryFallbackStateSnapshot,
@@ -761,8 +768,6 @@ const cfgWorkspacePromptInputs = combine({
 });
 
 const PLAN_MODE_REMINDER_MAX = 3;
-/** Custom message type of the plan mode instructions. */
-const PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
 /** Custom message type of the approved-plan reference. */
 const PLAN_MODE_REFERENCE_MESSAGE_TYPE = "plan-mode-reference";
 /**
@@ -771,8 +776,6 @@ const PLAN_MODE_REFERENCE_MESSAGE_TYPE = "plan-mode-reference";
  * the plan as a reference message would.
  */
 const PLAN_REFERENCE_PROMPT_ENTRY_TYPE = "plan-reference-prompt";
-/** Custom message type of the goal mode instructions. */
-const GOAL_MODE_CONTEXT_MESSAGE_TYPE = "goal-mode-context";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /** Why a background delivery's receipt is discarded when a session transition drops its record unwritten. */
@@ -1312,8 +1315,6 @@ interface PersistedMessageKeys {
 	/** The (session file, leaf id) the index describes; any other means it is stale. */
 	anchor: string;
 	keys: Set<string>;
-	/** How many entries of the branch precede the cut. */
-	cut: number;
 	/**
 	 * The newest timestamp of a message entry before the cut. A key holds its
 	 * message's timestamp, so a message stamped later matches no entry there.
@@ -3819,8 +3820,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memoryAgentDir: config.memoryAgentDir,
 			memoryTaskDepth: config.memoryTaskDepth,
 			createMemoryTools: config.createMemoryTools,
-			recall: scope => findConversationRecall(this.sessionManager.getBranchView(), scope),
-			recallChanges: scope => findDeliveredRecallChanges(this.sessionManager.getBranchView(), scope),
+			recall: scope => this.sessionManager.readReducer(recallReducer, { scope: scope() }).conversation,
+			recallChanges: scope => this.sessionManager.readReducer(recallReducer, { scope: scope() }).changes,
 		});
 		// Resolve the wire service-tier per request so the Fireworks Priority
 		// toggle scopes priority to Fireworks alone, without mutating the shared
@@ -5674,6 +5675,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onModelSelected?: () => void,
 		isCurrent?: () => boolean,
 	): Promise<void> {
+		if (!this.sessionManager.isHistoryLoaded()) {
+			await this.sessionManager.withHistory(() => this.#providerBoundary.readsOtherCompaction(this.model, model));
+			if (isCurrent?.() === false) return;
+		}
 		const { revision, route } = this.#selectModelWithProviderSessionReset(model, onModelSelected);
 		if (!route || revision !== this.#modelSelectionRevision || isCurrent?.() === false) return;
 		await this.#reconcileModelDependentState(route, isCurrent);
@@ -5730,6 +5735,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * for the requested model. Returns whether the serving route changed (`model_changed` went out).
 	 */
 	async #serveRequestedModel(): Promise<boolean> {
+		if (!this.sessionManager.isHistoryLoaded()) {
+			const candidate = this.#likelyRoute();
+			if (candidate)
+				await this.sessionManager.withHistory(() =>
+					this.#providerBoundary.readsOtherCompaction(this.model, candidate.model),
+				);
+		}
 		const previousModel = this.model;
 		const previousEditMode = this.#tools.resolveActiveEditMode();
 		const served = this.#serveRequestedRoute();
@@ -6535,23 +6547,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#buildPersistedMessageKeys(anchor: string): PersistedMessageKeys {
-		const branch = this.sessionManager.getBranchView();
 		const fromCut = this.sessionManager.getBranchFromCut();
-		const cut = branch.length - fromCut.length;
-		let newestBeforeCut = Number.NEGATIVE_INFINITY;
-		for (let index = 0; index < cut; index++) {
-			const entry = branch[index];
-			if (entry.type === "message" && entry.message.timestamp > newestBeforeCut) {
-				newestBeforeCut = entry.message.timestamp;
-			}
-		}
+		const newestBeforeCut =
+			this.sessionManager.readReducer(turnPersistenceReducer, {
+				cutEntryId: fromCut[0]?.id ?? null,
+			}).beforeCut ?? Number.NEGATIVE_INFINITY;
 		const keys = new Set<string>();
 		for (const entry of fromCut) {
 			if (entry.type !== "message") continue;
 			const key = sessionMessagePersistenceKey(entry.message);
 			if (key !== undefined) keys.add(key);
 		}
-		return { anchor, keys, cut, newestBeforeCut };
+		return { anchor, keys, newestBeforeCut };
 	}
 
 	/**
@@ -6564,19 +6571,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#persistedKeyOnBranch(index: PersistedMessageKeys, key: string, message: AgentMessage): boolean {
 		if (index.keys.has(key)) return true;
 		if (message.timestamp > index.newestBeforeCut) return false;
-		const branch = this.sessionManager.getBranchView();
-		for (let position = 0; position < index.cut; position++) {
-			const entry = branch[position];
-			if (entry.type === "message" && sessionMessagePersistenceKey(entry.message) === key) return true;
-		}
-		return false;
+		return this.sessionManager.readReducer(turnPersistenceReducer, { key }).present;
 	}
 
 	/**
 	 * True when {@link message} is structurally identical to a message already
 	 * appended to the current branch. Uses the current branch's memoized
-	 * persistence-key index for the common missing-key case, and only walks the
-	 * branch to verify content when a key hit could be a rare collision.
+	 * persistence-key index for the common missing-key case, and otherwise asks
+	 * the exact content query alone. A key-only query first would add nothing:
+	 * every exact match has the key. After a resume it would load older history
+	 * whenever an earlier message shares the key (the same millisecond and
+	 * attribution) but not the content; the exact query answers that case from
+	 * its stored filters, and loads history only for a possible exact duplicate.
 	 *
 	 * Error turns need one extra discriminator. An empty error turn carries no
 	 * content at all, so every failed attempt of one retry saga serializes to the
@@ -6591,23 +6597,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sessionMessageAlreadyPersisted(message: AgentMessage): boolean {
 		const key = sessionMessagePersistenceKey(message);
 		if (key === undefined) return false;
-		if (!this.#persistedKeyOnBranch(this.#ensurePersistedMessageKeys(), key, message)) return false;
-		const branch = this.sessionManager.getBranchView();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type !== "message") continue;
-			if (sessionMessagePersistenceKey(entry.message) !== key) continue;
-			if (!sameMessageContent(entry.message, message)) continue;
-			if (
-				entry.message.role === "assistant" &&
-				message.role === "assistant" &&
-				entry.message.errorMessage !== message.errorMessage
-			) {
-				continue;
-			}
-			return true;
-		}
-		return false;
+		const index = this.#ensurePersistedMessageKeys();
+		if (!index.keys.has(key) && message.timestamp > index.newestBeforeCut) return false;
+		return this.sessionManager.readReducer(turnPersistenceReducer, { message }).present;
 	}
 
 	#appendSessionMessage(
@@ -6635,7 +6627,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return entryId;
 	}
 
-	#persistSessionMessageIfMissing(message: AgentMessage): void {
+	async #persistSessionMessageIfMissing(message: AgentMessage, generation = this.#promptGeneration): Promise<void> {
 		if (
 			message.role !== "user" &&
 			message.role !== "developer" &&
@@ -6645,7 +6637,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		if (this.#sessionMessageAlreadyPersisted(message)) return;
+		const persisted = await this.sessionManager.withHistory(() => this.#sessionMessageAlreadyPersisted(message));
+		if (this.#promptGeneration !== generation || persisted) return;
 		if (message.role === "assistant") {
 			const assistantMsg = message as AssistantMessage & { [kRequestImagePlaceholder]?: string | null };
 			if (this.#recovery.isClassifierRefusal(assistantMsg)) return;
@@ -6673,7 +6666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// history, which is what the drop exists to prevent), so its result goes
 		// with it. `buildSessionContext` applies the same predicate on load,
 		// which is what heals a session already carrying one.
-		if (isOrphanedSyntheticResult(() => this.sessionManager.getBranchView(), message)) {
+		if (isOrphanedSyntheticResult(() => this.sessionManager.getBranchFromCut(), message)) {
 			logger.debug("Dropping synthetic tool result whose assistant turn was not stored", {
 				toolCallId: message.role === "toolResult" ? message.toolCallId : undefined,
 			});
@@ -6700,7 +6693,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * aborted turn never applies it, so recording "rewind requested" would claim
 	 * a branch cut that never happened.
 	 */
-	#persistToolResultsEndedWhileDisconnected(): void {
+	async #persistToolResultsEndedWhileDisconnected(): Promise<void> {
+		const generation = this.#promptGeneration;
 		const start = this.#disconnectedMessageCount;
 		if (start === undefined) return;
 		// Once per disconnect: the transition may replace the agent's messages next (compaction, reset).
@@ -6716,7 +6710,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const message = messages[index];
 			if (message.role !== "toolResult" || !knownCalls.has(message.toolCallId)) continue;
 			if (!message.isError && semanticToolResult(message.toolName, message)?.toolName === "rewind") continue;
-			this.#persistSessionMessageIfMissing(message);
+			await this.#persistSessionMessageIfMissing(message, generation);
 		}
 	}
 
@@ -6748,7 +6742,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	#persistMessageEnd(message: AgentMessage, promptGeneration: number): void {
+	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
 		if (this.#promptGeneration !== promptGeneration) {
@@ -6788,7 +6782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return;
 		}
-		this.#persistSessionMessageIfMissing(message);
+		await this.#persistSessionMessageIfMissing(message, promptGeneration);
 	}
 
 	/**
@@ -6844,20 +6838,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// JSON-compared every entry per turn message, which on long sessions
 		// turned each `onTurnEnd` into a seconds-long sync block (the
 		// `ui.loop-blocked` warnings tagged `subagent:*` in the bug report).
-		const branchIndex = this.#ensurePersistedMessageKeys();
 		const turnKeys = turnMessages.map(sessionMessagePersistenceKey);
-		const persistedKeys = new Set<string>();
-		for (let index = 0; index < turnMessages.length; index++) {
-			const key = turnKeys[index];
-			if (key === undefined) continue;
-			// Mid-run ordering is keyed by logical identity. A persisted display
-			// variant (for example, redacted/deobfuscated content) must still count;
-			// otherwise the assistant can look missing while later tool results are
-			// present, producing a false out-of-order skip.
-			if (this.#persistedKeyOnBranch(branchIndex, key, turnMessages[index])) {
-				persistedKeys.add(key);
+		const persistedKeys = await this.sessionManager.withHistory(() => {
+			const branchIndex = this.#ensurePersistedMessageKeys();
+			const keys = new Set<string>();
+			for (let index = 0; index < turnMessages.length; index++) {
+				const key = turnKeys[index];
+				if (key !== undefined && this.#persistedKeyOnBranch(branchIndex, key, turnMessages[index])) keys.add(key);
 			}
-		}
+			return keys;
+		});
 		const plan = planTurnPersistence(turnKeys, persistedKeys);
 		if (plan.kind === "out-of-order") {
 			const message = turnMessages[plan.messageIndex];
@@ -6868,7 +6858,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		for (const index of plan.toPersist) {
-			this.#persistSessionMessageIfMissing(turnMessages[index]);
+			await this.#persistSessionMessageIfMissing(turnMessages[index]);
 		}
 		return true;
 	}
@@ -10841,7 +10831,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionFile = this.sessionManager.getSessionFile();
 		let cached = this.#sessionInit;
 		if (!cached || cached.sessionFile !== sessionFile) {
-			cached = { sessionFile, init: extractSessionInit(this.sessionManager.getEntries()) };
+			const entry = this.sessionManager.readReducer(sessionFactsReducer).sessionInit;
+			cached = { sessionFile, init: extractSessionInit(entry ? [entry] : []) };
 			this.#sessionInit = cached;
 		}
 		const { init } = cached;
@@ -11319,13 +11310,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * newest entry; a note goes out at each prompt, so a hit is near the end.
 	 */
 	#branchCarriesCustomMessage(customType: string): boolean {
-		const branch = this.sessionManager.getBranchView();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type === "reset_boundary") return false;
-			if (entry.type === "custom_message" && entry.customType === customType) return true;
-		}
-		return false;
+		return this.sessionManager.readReducer(modeNotesReducer, customType);
 	}
 
 	/**
@@ -11336,7 +11321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#branchCarriesVibeModeNote(): boolean {
 		const after = this.#vibeModeNoteSentAfter;
 		if (after === undefined) return false;
-		const branch = this.sessionManager.getBranchView();
+		const branch = this.sessionManager.getBranchFromCut();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
 			if (entry.id === after) return index < branch.length - 1;
@@ -11441,12 +11426,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.speculationState;
 	}
 	/** Strip image content from the current branch and persist the rewrite. */
-	dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+		// The rewrite writes every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#maintenance.dropImages();
 	}
 
 	/** Reduce stored context with the selected shake strategy. */
-	shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+	async shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+		// A shake rewrites stored entries: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
 	}
 
@@ -12094,7 +12083,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * and one before a compaction or reset is not in the context the requests send.
 	 */
 	#branchCarriesPlanReference(): boolean {
-		const branch = this.sessionManager.getBranchView();
+		const branch = this.sessionManager.getBranchFromCut();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
 			switch (entry.type) {
@@ -17736,7 +17725,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `agent_end` of that run, so what the run's preparation committed ends here: a batch of agent messages that
 			// starts a later run is prepared for that run. A preparation committed since belongs to a later run and stays.
 			if (this.#preparedRun === abortedRun) this.#preparedRun = undefined;
-			this.#persistToolResultsEndedWhileDisconnected();
+			await this.#persistToolResultsEndedWhileDisconnected();
 			// agent_end maintenance can enqueue a retry after the first cancellation.
 			// Keep the abort barrier up until those handlers settle, then cancel
 			// anything they scheduled before making the session revivable. Only
@@ -17980,6 +17969,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// A fork copies every entry, and its entry can be older than the newest compaction's cut: those are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		this.#assertVibeSessionTransitionAllowed("fork the session");
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
@@ -18850,6 +18841,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * changed (`model_changed` went out).
 	 */
 	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<boolean> {
+		if (!this.sessionManager.isHistoryLoaded()) {
+			await this.sessionManager.withHistory(() => this.#providerBoundary.readsOtherCompaction(currentModel, model));
+		}
 		const isChanging = this.#publishModelSwitch(currentModel, model);
 		await this.#reconcileModelDependentState(model);
 		return isChanging;
@@ -19941,6 +19935,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
 		await this.sessionManager.flush();
+		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
 		const previousSessionState = this.sessionManager.captureState();
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
@@ -20037,6 +20032,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}),
 				},
 			});
+			await this.sessionManager.withHistory(() => this.sessionManager.buildSessionContext());
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -20501,6 +20497,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// The entry can be older than the newest compaction's cut: those entries are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 
 		if (selectedEntry?.type !== "message" || selectedEntry.message.role !== "user") {
@@ -20542,6 +20540,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		leafId: string | null,
 		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
 	): Promise<boolean> {
+		// The new session copies the path from its root: the entries before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const previousSessionFile = this.sessionFile;
 		const previousSessionId = this.sessionManager.getSessionId();
 		const requireIdleFor = options?.requireIdleFor;
@@ -20680,6 +20680,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// The branch copies the path from its root: the entries before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const previousSessionFile = this.sessionFile;
 		if (!this.sessionManager.getSessionFile()) {
 			throw new Error("Cannot branch /btw: session is not persisted");
@@ -20869,6 +20871,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// The target and the branch it starts can be older than the newest compaction's cut: those entries are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		await this.#bash.flushPending();
 		const oldLeafId = this.sessionManager.getLeafId();
 
@@ -21943,6 +21947,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param useUserThemes Bundle the dark and light TUI themes selected in settings
 	 */
 	async exportToHtml(outputPath?: string, useUserThemes = false): Promise<string> {
+		// The export shows every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		// Lazy import: the export module embeds the HTML template and pre-built
 		// tool renderers as text; only `/export` should pay that load.
 		const { exportSessionToHtml } = await import("../export/html");
@@ -22067,6 +22073,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async dumpSessionArchiveToTmpDir(): Promise<SessionDumpArchive | undefined> {
 		const messages = this.messages;
 		if (messages.length === 0) return undefined;
+		// The archive holds every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const entries: Array<readonly [string, string]> = [["session.md", `${this.formatSessionAsText()}\n`]];
 		try {
 			entries.push(["llm-request.json", await this.#formatLlmRequestJson(messages)]);
@@ -22122,6 +22130,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async dumpAnonymizedArchiveToTmpDir(): Promise<SessionDumpArchive | undefined> {
 		if (this.messages.length === 0) return undefined;
+		// The archive holds every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const result = await anonymizeSessionTranscripts({
 			header: this.sessionManager.getHeader(),
 			entries: this.sessionManager.getEntries(),

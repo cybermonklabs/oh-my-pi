@@ -2527,6 +2527,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_entries": {
+				// The listing holds every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				try {
 					return success(
 						id,
@@ -2543,6 +2545,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_tree": {
+				// The tree holds every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				return success(id, "get_tree", {
 					tree: session.sessionManager.getTree(),
 					leafId: session.sessionManager.getLeafId(),
@@ -2848,6 +2852,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_session_stats": {
+				// The stats count every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				const stats = session.getSessionStats();
 				return success(id, "get_session_stats", stats);
 			}
@@ -2872,6 +2878,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_branch_messages": {
+				// The branch's user messages reach back before the newest compaction's cut: those entries are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				const messages = session.getUserMessagesForBranching();
 				return success(id, "get_branch_messages", { messages });
 			}

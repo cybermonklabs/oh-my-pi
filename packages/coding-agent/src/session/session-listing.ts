@@ -74,8 +74,8 @@ export interface SessionInfo {
 	messageCount: number;
 	/**
 	 * Persisted assistant turns; zero means the agent never replied (0-turn session).
-	 * A whole-id candidate scan leaves this unset when the file runs past its first 4 KiB and
-	 * the prefix holds no turn.
+	 * A whole-id candidate scan in a project session directory leaves this unset when the file runs
+	 * past its first 4 KiB and the prefix holds no turn.
 	 */
 	assistantTurns?: number;
 	/** File size in bytes on disk; used for compact list rendering. */
@@ -84,7 +84,8 @@ export interface SessionInfo {
 	allMessagesText: string;
 	/**
 	 * Coarse lifecycle status from the session's last persisted message. Optional:
-	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) leave it unset.
+	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) and the match a
+	 * whole session id finds in the session directories leave it unset.
 	 */
 	status?: SessionStatus;
 }
@@ -2050,7 +2051,8 @@ async function recentSessionContinuation(
  * the store's id table names for `id` (`findPathsById`, SQL and Redis storage) under `dir`, whatever
  * their names say and whether or not the store's view held them (a row is a hint, each confirmed by its
  * header), then the other files whose names hold no id (a session resumed by path keeps writing
- * `current.jsonl`, and an older build wrote no row). No other file named for another id is read.
+ * `current.jsonl`, and an older build wrote no row). No other file named for another id is read. A
+ * continuation check is no candidate selection: each file keeps the listing's line pass.
  */
 async function findSessionInDirectory(
 	dir: string,
@@ -2624,10 +2626,11 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
 
 /**
  * The session the first of `groups` to hold one holds under the whole id
- * `sessionArg`: each file's header is read, and within a group the session
- * a listing puts first among those whose header holds the id wins. A file
- * whose header names another session, or no session, is no match. A lookup
- * reads no status and no line pass: only each file's prefix, so a large
+ * `sessionArg`: each file's stored header is read, and within a group the
+ * session a listing puts first among those whose header holds the id wins.
+ * A file whose header names another session, or no session, is no match. A
+ * lookup reads no status and no line pass: only each file's 4 KB prefix (the
+ * stored header window only when the header line runs past it), so a large
  * session costs no read past it before the open that follows reads it.
  */
 async function sessionHoldingId(
@@ -2637,9 +2640,8 @@ async function sessionHoldingId(
 ): Promise<SessionInfo | undefined> {
 	for (const files of groups) {
 		if (files.length === 0) continue;
-		// Judged by the head stored now, never a cached entry another store's equal-size rewrite would leave stale.
-		const matching = await storedHeaderFiles(files, sessionArg, storage, true);
-		const sessions = await collectSessionsFromFiles(matching, storage, {
+		// The fresh scan judges the stored header, even when size and time match a cached listing.
+		const sessions = await collectSessionsFromFiles([...files], storage, {
 			withStatus: false,
 			fresh: true,
 			lineScan: false,
@@ -2896,18 +2898,19 @@ async function resolveKeyPrefix(
  *
  * A whole session id ({@link WHOLE_SESSION_ID_RE}, or any key under
  * `exactId`) is found in the project directories by the file name that
- * records it, or by the store's id table, reading no other session
- * ({@link resolveWholeSessionId}), and
- * there and among the archive copies only the session whose id is that id
- * matches it, with or without `exactId`: the newest archive named for the id
- * whose header holds it. When none does, the newest of them that does not
- * read as a session is handed back by its name. A prefix of a canonical id
- * is looked up through the store's id table and matched by the id a session
- * header names, in the local scope and then in the other project directories
- * ({@link resolveKeyPrefix}, by a range of its index, case aside); any other
- * key is matched against every session the local scope lists, and then
- * against every session; it takes
- * the newest archive it names. Each file a scope or the archive search reads
+ * records it, or by the store's id table, reading no other session and of
+ * that one only the 4 KB that hold its header, or its stored header window
+ * when the header line runs past them ({@link resolveWholeSessionId}), so a
+ * match there has no `status`. There and among the archive copies only the
+ * session whose id is that id matches it, with or without `exactId`: the
+ * newest archive named for the id whose header holds it. When none does, the
+ * newest of them that does not read as a session is handed back by its name.
+ * A prefix of a canonical id is looked up through the store's id table and
+ * matched by the id a session header names, in the local scope and then in
+ * the other project directories ({@link resolveKeyPrefix}, by a range of
+ * its index, case aside); any other key is matched against every session
+ * the local scope lists, and then against every session. It takes the
+ * newest archive it names. Each file a scope or the archive search reads
  * is read again, never taken from the listing's scan cache, so a match is
  * judged by the header of the bytes stored now. `storageOrOptions` is the
  * storage to read (default {@link defaultSessionStorage}) or, in its place,

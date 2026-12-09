@@ -586,10 +586,12 @@ describe("a full rewrite", () => {
 		const file = s.getSessionFile()!;
 		await s.close();
 		const text = await Bun.file(file).text();
+		const fullLoads = SessionManager.transcriptLoads.full;
 		const reopened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
-		// The reducers' states were folded over the entry before the patch: the rewrite writes the compaction without
-		// its record, and the reader folds every entry.
 		expect((reopened.getEntry(c) as CompactionEntry).resume).toBeUndefined();
+		expect(readResumeRecord(reopened.getEntry(c) as CompactionEntry, reopened.getSessionId())).toBeUndefined();
+		expect(SessionManager.transcriptLoads.full).toBe(fullLoads + 1);
+		expect(reopened.isHistoryLoaded()).toBe(true);
 		expect(recallQuery(reopened.readReducer(memoryTranscriptReducer, { recallTurns: 3 }).recallMessages ?? [])).toBe(
 			fullRecallQuery(reopened.getEntries()),
 		);

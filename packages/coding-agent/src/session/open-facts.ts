@@ -11,8 +11,9 @@ import {
 	completedRewindFromEntry,
 	isSuccessfulCheckpointEntry,
 } from "./checkpoint-entries";
-import { approvedPlanFileOf } from "./cold-message";
 import { setOwnField } from "./cold-entries";
+import { approvedPlanFileOf } from "./cold-message";
+import { GOAL_MODE_CONTEXT_MESSAGE_TYPE, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
 import { type ModelCandidates, readModelCandidatesEntry } from "./retry-fallback-chains";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
@@ -299,4 +300,25 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 		typeof state.serviceTierChange === "boolean" &&
 		Number.isSafeInteger(state.messages) &&
 		isRecord(state.checkpoint),
+};
+
+/** Mode notes survive compaction, but not a conversation reset. Only these two core note kinds are queried. */
+export const modeNotesReducer: SessionReducer<{ plan: boolean; goal: boolean }, boolean, string> = {
+	id: "core.mode-notes",
+	version: 1,
+	scope: "path",
+	retains: "whether the current conversation has carried a plan or goal mode note",
+	init: () => ({ plan: false, goal: false }),
+	step(state, entry) {
+		if (entry.type === "reset_boundary") {
+			state.plan = false;
+			state.goal = false;
+		} else if (entry.type === "custom_message") {
+			if (entry.customType === PLAN_MODE_CONTEXT_MESSAGE_TYPE) state.plan = true;
+			if (entry.customType === GOAL_MODE_CONTEXT_MESSAGE_TYPE) state.goal = true;
+		}
+	},
+	read: (state, _now, kind) => (kind === PLAN_MODE_CONTEXT_MESSAGE_TYPE ? state.plan : state.goal),
+	validate: (state): state is { plan: boolean; goal: boolean } =>
+		isRecord(state) && typeof state.plan === "boolean" && typeof state.goal === "boolean",
 };

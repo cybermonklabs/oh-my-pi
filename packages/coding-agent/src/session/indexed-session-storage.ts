@@ -212,11 +212,18 @@ export interface SessionStorageBackend {
 	 * then the stored bytes from byte `fromByte` to the end, as chunks in
 	 * order, all from the snapshot the start record describes (or the read
 	 * fails as a conflict): what {@link readFull} returns from that offset,
-	 * without holding it whole. Iterating rejects with ENOENT when `path`
-	 * holds no session. Optional: without it the storage has no readChunks,
-	 * and its callers read the whole text.
+	 * without holding it whole. With `maxBytes` (a whole number
+	 * {@link byteLimit} gave), at most that many of them, and the store
+	 * fetches no stored byte past them, except Redis, which may fetch up to 3
+	 * so that the last character its window decodes stays whole, and yields
+	 * none of them. A backend that ignores `maxBytes` (one written before it)
+	 * may fetch and yield bytes past it: the storage's stored view yields none
+	 * of them and closes the read at the first chunk that crosses the limit,
+	 * though the backend may have fetched more by then. Iterating rejects
+	 * with ENOENT when `path` holds no session. Optional: without it the
+	 * storage has no readChunks, and its callers read the whole text.
 	 */
-	readChunks?(path: string, fromByte: number): AsyncIterable<SessionStorageChunk>;
+	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`.
@@ -688,6 +695,35 @@ async function* storedChunks(read: AsyncIterable<SessionStorageChunk>): AsyncGen
 }
 
 /**
+ * The items of a backend's stored read (its start record, then its stored
+ * bytes) with at most `maxBytes` stored bytes in all. A read that keeps to
+ * the limit goes through as it is and ends itself, so the checks a backend
+ * runs where its read ends run as they do without this. A read that yields
+ * past it (a backend that ignores the limit) is closed at the first chunk
+ * that crosses it; once the close settles, that chunk's bytes before the
+ * limit follow as a view of it, so a check the close runs fails the read
+ * before they go out.
+ */
+async function* storedChunksWithin(
+	read: AsyncIterable<SessionStorageChunk>,
+	maxBytes: number,
+): AsyncGenerator<SessionStorageChunk> {
+	let left = maxBytes;
+	let last: Uint8Array | undefined;
+	for await (const item of read) {
+		if (item instanceof Uint8Array) {
+			if (item.byteLength > left) {
+				last = item.subarray(0, left);
+				break;
+			}
+			left -= item.byteLength;
+		}
+		yield item;
+	}
+	if (last && last.byteLength > 0) yield last;
+}
+
+/**
  * The bytes from `fromByte` of a backend's chunked read from there (its
  * start record, then its stored chunks), as {@link IndexedSessionStorage}'s
  * `readText` gives them: with the read's title, the title slot it makes is
@@ -729,15 +765,23 @@ export function titledBytes(fromByte: number): (item: SessionStorageChunk) => Ui
 	};
 }
 
-/** {@link SessionStorage.readChunks} of `titled`, the read without a view, and `stored`, the read with `"stored"`. */
+/**
+ * {@link SessionStorage.readChunks} of `titled`, the read without a view, and `stored`, the read with `"stored"`,
+ * which alone takes a limit.
+ */
 function chunkReads(
 	titled: (path: string, fromByte: number) => AsyncIterable<Uint8Array>,
-	stored: (path: string, fromByte: number) => AsyncIterable<SessionStorageChunk>,
+	stored: (path: string, fromByte: number, maxBytes: number | undefined) => AsyncIterable<SessionStorageChunk>,
 ): NonNullable<SessionStorage["readChunks"]> {
 	function reads(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
-	function reads(path: string, fromByte: number, view: "stored"): AsyncIterable<SessionStorageChunk>;
-	function reads(path: string, fromByte = 0, view?: "stored"): AsyncIterable<SessionStorageChunk> {
-		return view === "stored" ? stored(path, fromByte) : titled(path, fromByte);
+	function reads(
+		path: string,
+		fromByte: number,
+		view: "stored",
+		maxBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
+	function reads(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk> {
+		return view === "stored" ? stored(path, fromByte, maxBytes) : titled(path, fromByte);
 	}
 	return reads;
 }
@@ -812,7 +856,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * from there: the title slot the read's title makes stands for the first
 	 * {@link SESSION_TITLE_SLOT_BYTES} stored bytes. With the `"stored"` view,
 	 * the backend's own read: its start record with the title, then the stored
-	 * bytes ({@link SessionStorage.readChunks}).
+	 * bytes, at most `maxBytes` of them with a limit. The backend's read takes
+	 * the limit, so its own fetches stop there, and this read yields no byte
+	 * past it even from a backend that ignores it ({@link SessionStorage.readChunks}).
 	 */
 	readonly readChunks?: SessionStorage["readChunks"];
 	/**
@@ -929,7 +975,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (backend.readChunks) {
 			this.readChunks = chunkReads(
 				(path, fromByte) => this.#readChunks(path, fromByte),
-				(path, fromByte) => this.#readStoredChunks(path, fromByte),
+				(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),
 			);
 		}
 		// A scoped read never becomes a whole one on a backend whose scopes read ranges (see #loadIndex).
@@ -1874,10 +1920,25 @@ export class IndexedSessionStorage implements SessionStorage {
 		yield* titledChunks(this.#backendChunks(path, start), start);
 	}
 
-	/** {@link readChunks} with the `"stored"` view: the backend's start record, then its stored bytes from `fromByte`. */
-	async *#readStoredChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+	/**
+	 * {@link readChunks} with the `"stored"` view: the backend's start record, then its stored bytes from
+	 * `fromByte`, at most `maxBytes` of them, made whole here. The backend's read takes the limit and, when it
+	 * keeps to it, fetches no more; {@link storedChunksWithin} cuts the bytes one that ignores it yields past it
+	 * (see {@link SessionStorageBackend.readChunks}). Without a limit, the backend's read as it is.
+	 */
+	async *#readStoredChunks(
+		path: string,
+		fromByte: number,
+		maxBytes: number | undefined,
+	): AsyncGenerator<SessionStorageChunk> {
 		await this.#prepareChunkRead(path);
-		yield* this.#backendChunks(path, Math.max(0, fromByte));
+		const start = Math.max(0, fromByte);
+		if (maxBytes === undefined) {
+			yield* this.#backendChunks(path, start);
+			return;
+		}
+		const limit = byteLimit(maxBytes);
+		yield* storedChunksWithin(this.#backendChunks(path, start, limit), limit);
 	}
 
 	/** Finish a deferred open and queued writes before either view starts reading backend chunks. */
@@ -1889,11 +1950,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * The backend's chunked read from `fromByte`, from a backend that advertised
-	 * chunked reads in the constructor: the start record, then the stored bytes.
+	 * The backend's chunked read from `fromByte`, asked for at most `maxBytes` bytes when given (a backend that
+	 * ignores the limit reads on), from a backend that advertised chunked reads in the constructor: the start
+	 * record, then the stored bytes.
 	 */
-	#backendChunks(path: string, fromByte: number): AsyncIterable<SessionStorageChunk> {
-		return this.#backend.readChunks!(path, fromByte);
+	#backendChunks(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk> {
+		return this.#backend.readChunks!(path, fromByte, maxBytes);
 	}
 
 	/**

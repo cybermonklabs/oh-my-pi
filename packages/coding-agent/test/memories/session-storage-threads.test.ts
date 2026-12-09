@@ -222,11 +222,11 @@ describe("memories over the session storage", () => {
 		await storage.writeText(rollout, body(result("first output")));
 		const readChunks = storage.readChunks.bind(storage);
 		let reads = 0;
-		spyOn(storage, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+		spyOn(storage, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 			(async function* () {
 				// The full write lands after the first read of the rollout ends, before the second starts.
 				if (chunkPath === rollout && ++reads === 2) await storage.writeText(rollout, body(result("HEAVY"), elided));
-				yield* readChunks(chunkPath, fromByte);
+				yield* Reflect.apply(readChunks, storage, [chunkPath, ...rest]);
 			})(),
 		);
 

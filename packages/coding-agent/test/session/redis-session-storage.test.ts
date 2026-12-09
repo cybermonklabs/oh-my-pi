@@ -1134,6 +1134,73 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(results).toEqual(expected);
 	}, 30_000);
 
+	// If this regresses, the history load of a resumed session on Redis fetches whole windows past its cut, or its
+	// last character comes back split (decoded to U+FFFD), or a reader of a stored range gets bytes outside it.
+	it("reads a stored range with a limit up to it exactly, fetching at most 3 bytes past it to keep a character whole", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		// Each window script's reply that fetched bytes: where its window ends, and whether its text holds them whole.
+		const windows: Array<{ end: number; whole: boolean }> = [];
+		const counting: RedisSessionStorageClient = {
+			...recording(client, []),
+			send: async (command, args) => {
+				const reply = await client.send(command, args);
+				const length = Array.isArray(reply) && reply.length > 1 ? Number(reply[2]) : 0;
+				if (args[0]?.startsWith("-- OMP_READ_WINDOW") && length > 0 && Array.isArray(reply)) {
+					windows.push({
+						end: Number(args[6]) - Number(reply[5]) + length,
+						whole: Buffer.byteLength(String(reply[4])) === length,
+					});
+				}
+				return reply;
+			},
+		};
+		const storage = await RedisSessionStorage.create({ client: counting, prefix });
+		const results: unknown[] = [];
+		const expected: unknown[] = [];
+		for (const lead of [0, 1, 2, 3]) {
+			// Four-byte characters after `lead` bytes: limits fall inside one at each of its bytes.
+			const body = `${"a".repeat(lead)}${"😀".repeat(400_000)}\n`;
+			const bytes = Buffer.from(body);
+			const file = `/s/limited-${lead}.jsonl`;
+			await storage.writeText(file, body);
+			for (const [fromByte, limit] of [
+				[0, 0],
+				[0, 1],
+				[0, lead + 2],
+				[1, MiB + 1],
+				[MiB + 2, 5],
+				[bytes.length - 3, 10],
+				[0, bytes.length],
+				[bytes.length, 4],
+			] as const) {
+				windows.length = 0;
+				const items = await Array.fromAsync(storage.readChunks(file, fromByte, "stored", limit));
+				const read = Buffer.concat(items.filter((item): item is Uint8Array => item instanceof Uint8Array));
+				const stop = Math.min(bytes.length, fromByte + limit);
+				results.push({
+					lead,
+					fromByte,
+					limit,
+					start: items[0],
+					equal: read.equals(bytes.subarray(fromByte, fromByte + limit)),
+					withinThreeBytes: windows.every(window => window.end <= stop + 3),
+					windowsWhole: windows.every(window => window.whole),
+				});
+				expected.push({
+					lead,
+					fromByte,
+					limit,
+					start: { title: undefined },
+					equal: true,
+					withinThreeBytes: true,
+					windowsWhole: true,
+				});
+			}
+		}
+		expect(results).toEqual(expected);
+	}, 30_000);
+
 	it("rejects a chunked read with ENOENT for a key another client deleted", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);

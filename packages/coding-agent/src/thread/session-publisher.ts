@@ -252,7 +252,9 @@ export class SessionPublisher {
 		if (this.#closed) return;
 		try {
 			this.#publishMessages();
-			if (this.#watched && this.#view) this.#publishEntries();
+			// Main's entry list is the whole session's: of one read from its newest compaction on, the entries go
+			// once the older ones are read (see watch).
+			if (this.#watched && this.#view && this.#historyLoaded()) this.#publishEntries();
 			const next = captureSessionState(this.session);
 			const patch: Partial<SessionMirrorState> = {};
 			let changed = false;
@@ -274,6 +276,17 @@ export class SessionPublisher {
 	watch(on: boolean): void {
 		this.#watched = on;
 		if (on) {
+			const manager = this.session.sessionManager;
+			if (!this.#historyLoaded()) {
+				manager.loadHistory().then(
+					() => this.schedule(),
+					(error: unknown) =>
+						logger.warn("SessionPublisher could not read the session's older entries", {
+							key: this.#key,
+							error: String(error),
+						}),
+				);
+			}
 			this.flush();
 			return;
 		}
@@ -380,6 +393,11 @@ export class SessionPublisher {
 		if (delta) this.#bridge.remote.notify("entries", this.#key, delta);
 	}
 
+	/** Whether the session holds every entry, so its entry list can go to main (see {@link watch}). */
+	#historyLoaded(): boolean {
+		return this.session.sessionManager.isHistoryLoaded?.() !== false;
+	}
+
 	/**
 	 * What main's entry list lacks, recorded as sent: the entries appended since
 	 * it last received any, or the whole list once the journal was rewritten
@@ -413,7 +431,7 @@ export class SessionPublisher {
 				...next,
 				activeToolExecutionUpdates: toWireData([...this.session.activeToolExecutionUpdates()]),
 			};
-			this.#bridge.remote.notify("view", this.#key, state, this.#entriesDelta());
+			this.#bridge.remote.notify("view", this.#key, state, this.#historyLoaded() ? this.#entriesDelta() : undefined);
 			return;
 		}
 		const patch: Partial<SessionViewState> = {};

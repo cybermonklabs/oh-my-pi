@@ -460,14 +460,14 @@ interface DialectQueries {
 	readFrom: Statement;
 	/**
 	 * The session's size and title columns, the byte length of the row's own
-	 * content and its bytes from `@offset` on, and the part the read starts
-	 * at: its start (`first_part`, -1 when there is none) and its row identity
-	 * (`first_id`, see {@link partRowids}; null on MySQL, which has none).
-	 * That part is the last one starting at or before `@offset`, or, for a
-	 * read from inside the row's own content, the first one. On MySQL also the
-	 * session's last part, the last one starting before the size: its start
-	 * (`tail_part`) and the SHA-256 in hex of its start in decimal, ":" and
-	 * its bytes (`tail_digest`), both null when there is none.
+	 * content and its bytes from `@offset` on, at most `@take` of them, and the
+	 * part the read starts at: its start (`first_part`, -1 when there is none)
+	 * and its row identity (`first_id`, see {@link partRowids}; null on MySQL,
+	 * which has none). That part is the last one starting at or before
+	 * `@offset`, or, for a read from inside the row's own content, the first
+	 * one. On MySQL also the session's last part, the last one starting before
+	 * the size: its start (`tail_part`) and the SHA-256 in hex of its start in
+	 * decimal, ":" and its bytes (`tail_digest`), both null when there is none.
 	 */
 	readChunksStart: Statement;
 	/**
@@ -477,23 +477,32 @@ interface DialectQueries {
 	 * `@anchor_id`, checked in the same statement. On SQLite it is also empty
 	 * unless the part at `@last` (the last one the read has fetched, -1 before
 	 * the first page) still holds `@last_content`. MySQL checks neither; its
-	 * read checks the session's last part against `tail_digest` when it fetches
-	 * it, and what it yielded, when it ends or is closed, with
+	 * read checks the session's last part against `tail_digest` when it
+	 * fetches it, and what it yielded, when it ends or is closed, with
 	 * {@link readChunksDigest}.
 	 */
 	readParts: Statement;
+	/**
+	 * {@link readParts} for a read with a limit, whose page ends at or before
+	 * `@cut`, the byte the read stops at: the part that runs past it comes back
+	 * as its bytes before it (`cut`, with no `content`), so no byte past the
+	 * limit is fetched; every other part comes back whole as its `content`.
+	 */
+	readPartsTo: Statement;
 	/**
 	 * MySQL only, which has no row identity: the digest of what a chunked read
 	 * yielded, as the parts table holds it now, which the read computes the
 	 * same way over what it fetched ({@link addChunkDigest}). Its items are the
 	 * row's own content from `@offset` on (`@row_from` as in
-	 * {@link readChunksStart}), when `@offset` is inside it, and the parts that
-	 * start from `@first` up to, not including, `@end`: the end of the last
-	 * part the read yielded. An item's digest is the first 128 bits of the
-	 * SHA-256 of its offset in decimal, ":" and its bytes; the digest is their
-	 * XOR, in 32 upper-case hex digits (`digest`). One aggregate, so the server
-	 * never holds the session whole. SHA-256 rather than MD5, which a MySQL
-	 * server in FIPS mode answers with NULL.
+	 * {@link readChunksStart}), at most `@take` bytes of it, when `@offset` is
+	 * inside it, and the parts that start from `@first` up to, not including,
+	 * `@end`, the end of the last part the read yielded, each cut at `@end`: a
+	 * read with a limit fetched the part that holds its limit up to there. An
+	 * item's digest is the first 128 bits of the SHA-256 of its offset in
+	 * decimal, ":" and its bytes; the digest is their XOR, in 32 upper-case
+	 * hex digits (`digest`). One aggregate, so the server never holds the
+	 * session whole. SHA-256 rather than MD5, which a MySQL server in FIPS mode
+	 * answers with NULL.
 	 */
 	readChunksDigest: Statement | undefined;
 	/**
@@ -1029,10 +1038,15 @@ interface ChunksStartRow extends TitleColumns {
 	tail_digest?: string | null;
 }
 
-/** `readParts` row. */
+/**
+ * `readParts` and `readPartsTo` row: `content` holds a whole part; `cut`, which
+ * only `readPartsTo` has, the bytes before the limit of the part a read with
+ * one stops in, whose `content` is then null (see `DialectQueries.readPartsTo`).
+ */
 interface PartRow {
 	start_offset: number | bigint | string;
-	content: string;
+	content: string | null;
+	cut?: Uint8Array | null;
 }
 
 /** `stagedBytes` row. */
@@ -1057,7 +1071,10 @@ interface DataVersionRow {
 
 /** What one pass of a chunked read read (see `SqlSessionStorageBackend.readChunks`), which the checks at its end compare. */
 interface ChunksPass {
-	/** MySQL: the digest of the head and of every part the pass read, each part whole (see `DialectQueries.readChunksDigest`). */
+	/**
+	 * MySQL: the digest of the head and of every part the pass read, each part whole, or up to the pass's limit
+	 * where the part holds it (see `DialectQueries.readChunksDigest`).
+	 */
 	readonly digest?: Buffer;
 	/** SQLite, the read's own pass: the SHA-256 of the bytes the pass yielded. */
 	readonly hash?: Bun.CryptoHasher;
@@ -1679,7 +1696,7 @@ const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
  */
 const MAX_PIECE_BYTES = 0x7fff_ffff;
 
-/** What `readFrom` binds for one window: see {@link readFromBounds}. */
+/** What `readFrom` binds for one window, and a chunked read its row's piece: see {@link readFromBounds}. */
 interface ReadFromBounds {
 	offset: number;
 	end: number;
@@ -1692,7 +1709,9 @@ interface ReadFromBounds {
  * `maxBytes` bytes (to the end without them), both whole numbers, the
  * offset signed: `take`, the bytes each piece reads and the window holds;
  * `end`, at or past which no part is read; and `row_from`, the session row's
- * 1-based position of `offset`, clamped where the row cannot reach.
+ * 1-based position of `offset`, clamped where the row cannot reach. A
+ * chunked read (`readChunks`) takes `take` and `row_from` for the row's own
+ * bytes its first query and its MySQL digest read.
  */
 function readFromBounds(offset: number, maxBytes: number | undefined): ReadFromBounds {
 	const take = Math.min(maxBytes ?? MAX_PIECE_BYTES, MAX_PIECE_BYTES);
@@ -2446,6 +2465,25 @@ function buildQueries(
 	const untitledSession = `coalesce((SELECT ${titleTimeBytes} FROM ${table} WHERE path = @path), 0) = 0`;
 	const windowBound = (name: string, cast: (expr: string) => string): string =>
 		`CASE WHEN ${untitledSession} THEN ${cast(`@${name}`)} ELSE ${cast(`@titled_${name}`)} END`;
+	// One page of a chunked read (see DialectQueries.readParts): the parts from `@next` up to `@end`, with the checks
+	// of the part the read started at and, on SQLite, of the last part it fetched.
+	const pageOfParts =
+		`FROM ${parts} WHERE path = @path AND start_offset >= ${bigint("@next")} ` +
+		`AND start_offset < ${bigint("@end")} ` +
+		(partId
+			? `AND EXISTS (SELECT 1 FROM ${parts} AS p WHERE p.path = @path ` +
+				`AND p.start_offset = ${bigint("@anchor")} AND ${partId} = @anchor_id) `
+			: "") +
+		// PostgreSQL's `xmin` changes with every insert, so the first part's identity is enough there. SQLite
+		// also finds the last part fetched unchanged, as a writer older than its rowid rule reuses rowids, and so
+		// does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
+		(adapter === "sqlite"
+			? `AND (@last < 0 OR EXISTS (SELECT 1 FROM ${parts} AS q WHERE q.path = @path AND q.start_offset = @last ` +
+				"AND q.content = @last_content)) "
+			: "") +
+		"ORDER BY start_offset";
+	// A part of a limited page whose stored bytes run past `@cut`: it comes back as its bytes before the cut.
+	const pastCut = `start_offset + ${contentByteLength} > ${bigint("@cut")}`;
 
 	return {
 		createTable: mysql
@@ -2647,7 +2685,8 @@ function buildQueries(
 		readChunksStart: sql(
 			`SELECT byte_len, ${contentByteLength} AS content_len, title, title_source, title_updated_at, ` +
 				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
-				`THEN substr(${contentBytes}, ${position("@row_from")}) ELSE ${emptyBytes} END AS head, ` +
+				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ` +
+				`ELSE ${emptyBytes} END AS head, ` +
 				`(SELECT coalesce(max(p.start_offset), -1) ${startPart}) AS first_part, ` +
 				`${partId ? `(SELECT ${partId} ${startPart} ORDER BY p.start_offset DESC LIMIT 1)` : "NULL"} AS first_id` +
 				(mysql
@@ -2656,21 +2695,11 @@ function buildQueries(
 					: "") +
 				` FROM ${table} AS r WHERE r.path = @path`,
 		),
-		readParts: sql(
-			`SELECT start_offset, content FROM ${parts} WHERE path = @path AND start_offset >= ${bigint("@next")} ` +
-				`AND start_offset < ${bigint("@end")} ` +
-				(partId
-					? `AND EXISTS (SELECT 1 FROM ${parts} AS p WHERE p.path = @path ` +
-						`AND p.start_offset = ${bigint("@anchor")} AND ${partId} = @anchor_id) `
-					: "") +
-				// PostgreSQL's `xmin` changes with every insert, so the first part's identity is enough there. SQLite
-				// also finds the last part fetched unchanged, as a writer older than its rowid rule reuses rowids, and so
-				// does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
-				(adapter === "sqlite"
-					? `AND (@last < 0 OR EXISTS (SELECT 1 FROM ${parts} AS q WHERE q.path = @path AND q.start_offset = @last ` +
-						"AND q.content = @last_content)) "
-					: "") +
-				"ORDER BY start_offset",
+		readParts: sql(`SELECT start_offset, content ${pageOfParts}`),
+		readPartsTo: sql(
+			`SELECT start_offset, CASE WHEN ${pastCut} THEN NULL ELSE content END AS content, ` +
+				`CASE WHEN ${pastCut} THEN substr(${contentBytes}, 1, ${position(`${bigint("@cut")} - start_offset`)}) ` +
+				`END AS cut ${pageOfParts}`,
 		),
 		// The halves of each item's SHA-256 in hex, read as unsigned 64-bit integers, XORed and printed in hex
 		// again. `CAST(content AS binary)` keeps the bytes (utf8mb4_bin's PAD SPACE only affects comparisons).
@@ -2678,10 +2707,10 @@ function buildQueries(
 			? sql(
 					"SELECT CONCAT(LPAD(HEX(BIT_XOR(CAST(CONV(SUBSTR(d.h, 1, 16), 16, 10) AS UNSIGNED))), 16, '0'), " +
 						"LPAD(HEX(BIT_XOR(CAST(CONV(SUBSTR(d.h, 17, 16), 16, 10) AS UNSIGNED))), 16, '0')) AS digest FROM (" +
-						`SELECT ${partDigestOf("CAST(@offset AS SIGNED)", `substr(${contentBytes}, @row_from)`)} AS h ` +
-						`FROM ${table} WHERE path = @path AND @offset < ${contentByteLength} ` +
-						`UNION ALL SELECT ${partDigestOf("start_offset", contentBytes)} FROM ${parts} ` +
-						"WHERE path = @path AND start_offset >= @first AND start_offset < @end) AS d",
+						`SELECT ${partDigestOf("CAST(@offset AS SIGNED)", `substr(${contentBytes}, @row_from, @take)`)} ` +
+						`AS h FROM ${table} WHERE path = @path AND @offset < ${contentByteLength} ` +
+						`UNION ALL SELECT ${partDigestOf("start_offset", `substr(${contentBytes}, 1, @end - start_offset)`)} ` +
+						`FROM ${parts} WHERE path = @path AND start_offset >= @first AND start_offset < @end) AS d`,
 				)
 			: undefined,
 		partRowids:
@@ -4370,7 +4399,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		});
 	}
 
-	/** {@link SessionStorageBackend.claimsPath}: whether a claim of this store still holds `file`. */
+	/** {@link SessionStorageBackend.claimsPath}: whether a claim of this store still holds `file`, by its key as the claim names it. */
 	claimsPath(file: string): boolean {
 		return this.#leasedPaths.has(file);
 	}
@@ -6075,6 +6104,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * size its first query saw, so an append made meanwhile, which only adds
 	 * parts past it, is left out.
 	 *
+	 * With `maxBytes` the read stops after that many bytes, or at that size
+	 * when it is sooner, and fetches no byte past its stop: the first query
+	 * takes at most that many of the row's own bytes, no page asks for a part
+	 * that starts at or after the stop, and the part that holds the stop comes
+	 * back only up to it (`DialectQueries.readPartsTo`). A read whose stop comes
+	 * before the size fetches nothing of the session's end, so only the checks
+	 * of the session's end that a read to the size makes (its parts reach the
+	 * size; on MySQL, it fetched the last part the first query saw) do not
+	 * apply to it; the page checks and the checks at its end apply as below,
+	 * over the bytes it yielded, so it yields one body's bytes or fails.
+	 *
 	 * A full write or a delete replaces every part of the session, the one the
 	 * read starts at included. So on PostgreSQL and SQLite the query of each
 	 * page also checks, in the same statement, that this part still has the row
@@ -6159,7 +6199,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * check at the read's end runs after it, outside the snapshot, so a
 	 * rewrite made during the read still fails the read.
 	 */
-	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
 		const pass: ChunksPass = {
 			digest: digestQuery ? Buffer.alloc(CHUNKS_DIGEST_BYTES) : undefined,
@@ -6173,9 +6213,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let failed = false;
 		try {
 			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
-				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, pass, snapshot));
+				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot));
 			} else {
-				yield* this.#readChunksIn(path, fromByte, pass, undefined);
+				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined);
 			}
 		} catch (err) {
 			failed = true;
@@ -6185,10 +6225,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// snapshot transaction ended, when it has one (MySQL), so the check reads what the database holds now.
 			if (!failed && pass.sources > 1) {
 				if (digestQuery && pass.digest) {
+					const { row_from, take } = readFromBounds(fromByte, maxBytes);
 					await this.#confirmChunksDigest(path, pass.digest, digestQuery, {
 						path,
 						offset: fromByte,
-						row_from: Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1,
+						row_from,
+						take,
 						first: pass.first,
 						end: pass.next,
 					});
@@ -6200,20 +6242,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * The start record and the bytes of {@link readChunks}, recorded in `pass`;
-	 * its statements in `snapshot` while it has one (MySQL).
+	 * The start record and the bytes of {@link readChunks}, at most `maxBytes` of them with a limit, recorded in
+	 * `pass`; its statements in `snapshot` while it has one (MySQL).
 	 */
 	async *#readChunksIn(
 		path: string,
 		fromByte: number,
+		maxBytes: number | undefined,
 		pass: ChunksPass,
 		snapshot: SqlSessionStorageTransaction | undefined,
 	): AsyncGenerator<SessionStorageChunk> {
 		pass.snapshot = snapshot;
 		try {
-			const start = await this.#startPass(path, fromByte, pass);
+			const start = await this.#startPass(path, fromByte, pass, maxBytes);
 			yield { title: pass.title };
-			yield* this.#passBytes(path, fromByte, pass, start);
+			yield* this.#passBytes(path, fromByte, pass, start, maxBytes);
 		} finally {
 			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
 			pass.snapshot = undefined;
@@ -6319,15 +6362,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * The first query of a pass of {@link readChunks} over `path` from
-	 * `fromByte`: its row, with the session's size, and the title it read,
-	 * recorded in `pass`.
+	 * `fromByte`, of at most `maxBytes` bytes when given ({@link readFromBounds}):
+	 * its row, with the session's size, and the title it read, recorded in
+	 * `pass`.
 	 */
-	async #startPass(path: string, fromByte: number, pass: ChunksPass): Promise<{ row: ChunksStartRow; size: number }> {
-		const rowFrom = Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1;
+	async #startPass(
+		path: string,
+		fromByte: number,
+		pass: ChunksPass,
+		maxBytes?: number,
+	): Promise<{ row: ChunksStartRow; size: number }> {
+		const { row_from, take } = readFromBounds(fromByte, maxBytes);
 		const [row] = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
-			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from: rowFrom });
+			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take });
 		})) as ChunksStartRow[];
 		if (!row) throw enoent(path);
 		const size = this.#measured(path, row.byte_len);
@@ -6337,15 +6386,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** A pass of {@link readChunks} without its start record: what the SQLite end check reads again. */
 	async *#readPass(path: string, fromByte: number, pass: ChunksPass, length: number): AsyncGenerator<Uint8Array> {
-		yield* this.#passBytes(path, fromByte, pass, await this.#startPass(path, fromByte, pass), length);
+		yield* this.#passBytes(path, fromByte, pass, await this.#startPass(path, fromByte, pass, length), length);
 	}
 
 	/**
 	 * The bytes of one pass of {@link readChunks} over `path` from `fromByte`,
 	 * after its first query (`start`), with the checks of every page,
 	 * recording in `pass` what the checks at the read's end compare. It ends
-	 * at the size its first query saw; with `length` (the SQLite end check),
-	 * after `length` bytes, or where the session ends when that is sooner.
+	 * at the size its first query saw; with `length` (a read's limit, or the
+	 * SQLite end check's range), after `length` bytes, or where the session
+	 * ends when that is sooner, and then fetches no byte past its end: no page
+	 * asks for a part that starts there or later, and the part that holds it
+	 * comes back only up to it. Only a pass that ends at the size checks the
+	 * session's end: that its parts reach the size, which a pass with `length`
+	 * reaches by construction (the part that holds its end comes back cut
+	 * there), and on MySQL that it fetched the last part the first query saw.
 	 */
 	async *#passBytes(
 		path: string,
@@ -6354,10 +6409,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		{ row, size }: { row: ChunksStartRow; size: number },
 		length?: number,
 	): AsyncGenerator<Uint8Array> {
-		if (row.tail_digest && row.tail_part !== null && row.tail_part !== undefined) {
+		const stop = length === undefined ? size : Math.min(size, fromByte + length);
+		const toEnd = stop === size;
+		// With `length`, the byte no page fetches a part from or a byte past (`DialectQueries.readPartsTo`).
+		const cut = length === undefined ? null : stop;
+		const page = cut === null ? this.#q.readParts : this.#q.readPartsTo;
+		if (toEnd && row.tail_digest && row.tail_part !== null && row.tail_part !== undefined) {
 			pass.tail = { start: rowNumber(row.tail_part), digest: Buffer.from(row.tail_digest, "hex"), fetched: false };
 		}
-		const stop = length === undefined ? size : Math.min(size, fromByte + length);
 		const firstPart = rowNumber(row.first_part);
 		const anchor = { anchor: firstPart, anchor_id: row.first_id };
 		pass.first = firstPart < 0 ? rowNumber(row.content_len) : firstPart;
@@ -6379,9 +6438,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (fromByte >= stop) return;
 		for (let span = FIRST_PAGE_SPAN_BYTES; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
 			// The first page starts at the part `fromByte` lies in, but spans from `fromByte` itself.
-			const end = Math.max(pass.next, fromByte) + span;
+			const reach = Math.max(pass.next, fromByte) + span;
+			const end = cut === null ? reach : Math.min(reach, cut);
 			const parts = (await this.#exclusive(() =>
-				this.#readChunksOne(pass, this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),
+				this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),
 			)) as PartRow[];
 			if (parts.length === 0) throw new SessionReadConflictError(path);
 			pass.sources++;
@@ -6389,8 +6449,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const start = rowNumber(part.start_offset);
 				if (start !== pass.next) throw new SessionReadConflictError(path);
 				if (start >= stop) break;
-				if (last) last = { last: start, last_content: part.content };
-				const bytes = Buffer.from(part.content, "utf8");
+				// The part that holds the cut, the pass's last, comes back as its bytes before it, which no page follows.
+				if (last && part.content !== null) last = { last: start, last_content: part.content };
+				const bytes: Uint8Array = part.cut ?? Buffer.from(part.content!, "utf8");
 				// MySQL: the part's digest, computed once when the tail check and the read's digest both take it.
 				let digest: Buffer | undefined;
 				if (pass.tail?.start === start) {
@@ -6398,7 +6459,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (!digest.equals(pass.tail.digest)) throw new SessionReadConflictError(path);
 					pass.tail.fetched = true;
 				}
-				// Whole, before the part goes out: the read may be closed at its `yield`.
+				// As fetched (whole, or up to the cut), before the part goes out: the read may be closed at its `yield`.
 				if (pass.digest) addChunkDigest(pass.digest, digest ?? partDigest(start, bytes));
 				pass.next = start + bytes.byteLength;
 				if (skip >= bytes.byteLength) {
@@ -6413,7 +6474,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				yield out;
 			}
 		}
-		if (length === undefined && pass.next !== size) throw new SessionReadConflictError(path);
+		if (toEnd && pass.next !== size) throw new SessionReadConflictError(path);
 		// MySQL: a read that reached the size through another last part than the first query saw read another body.
 		if (pass.tail && !pass.tail.fetched) throw new SessionReadConflictError(path);
 	}

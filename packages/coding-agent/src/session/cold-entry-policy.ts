@@ -299,7 +299,9 @@ function coreCarryCustomTypes(): ReadonlySet<string> {
 		REWIND_REPORT_MESSAGE_TYPE,
 		MODEL_CANDIDATES_ENTRY_TYPE,
 		"provider-fallbacks",
+		"provider-image-drop",
 		"session-transfer",
+		"session-stop-continuation",
 		"model-cooldown",
 		"model_mention",
 		CONTEXT_NOTES_ENTRY_TYPE,
@@ -353,6 +355,7 @@ export function registerCarryRule(
 	options: CarryRuleOptions = {},
 	moduleHash?: string,
 ): void {
+	if (options === null) throw new TypeError("registerCarryRule: CarryRuleOptions must not be null");
 	rejectUnknownCarryFields(options, CARRY_RULE_OPTION_FIELDS, "CarryRuleOptions");
 	if (typeof rule !== "string") rejectUnknownCarryFields(rule, CARRY_RULE_SPEC_FIELDS, "CarryRuleSpec");
 	const spec: CarryRuleSpec = typeof rule === "string" ? { ...options, rule } : rule;

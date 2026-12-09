@@ -475,7 +475,7 @@ export class SessionStatsTracker {
 		const pendingMessages = options?.pendingMessages ?? [];
 		const pendingTokens = this.#tokenizer.countMessages(pendingMessages);
 		const activeMessages = this.#host.agent.state.messages;
-		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), activeMessages);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), activeMessages);
 		const pending = this.#pendingContextSnapshot;
 		let usedTokens: number;
 		let anchored = true;
@@ -541,7 +541,7 @@ export class SessionStatsTracker {
 	 */
 	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined {
 		const messages = this.#host.agent.state.messages;
-		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), messages);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchFromCut(), messages);
 		if (!anchor || !promptTokensOmitOutput(anchor.message.usage)) return undefined;
 		return {
 			message: messages[anchor.index],
@@ -597,7 +597,7 @@ export class SessionStatsTracker {
 	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
 		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
 
-		const branchEntries = this.#host.sessionManager.getBranchView();
+		const branchEntries = this.#host.sessionManager.getBranchFromCut();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
 		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {

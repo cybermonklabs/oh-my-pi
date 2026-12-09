@@ -49,10 +49,10 @@ import {
 	visitEntriesFromFileStream,
 	visitSessionFile,
 } from "./session-loader";
+import { sessionFactsReducer } from "./open-facts";
 import { SessionManager } from "./session-manager";
 import { FileSessionStorage } from "./session-storage";
 import {
-	lastSessionTransfer,
 	SESSION_TRANSFER_MESSAGE_TYPE,
 	type SessionTransferDetails,
 	sessionTransferDetails,
@@ -832,7 +832,7 @@ export async function markSessionMoved(sessionFile: string, label: string): Prom
  * return `manager` itself.
  */
 export async function forkIfMovedAway(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
-	const marker = lastSessionTransfer(manager.getEntries());
+	const marker = await manager.withHistory(() => manager.readReducer(sessionFactsReducer).transfer);
 	if (marker?.kind !== "departed") return manager;
 	const source = manager.getSessionFile();
 	if (!source) return manager;

@@ -76,7 +76,7 @@ export class AppendOnlySystemPrompt {
 	}
 
 	#readBranch(): BranchScan {
-		const branch = this.session.getBranchView();
+		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
 		let scan = this.#scan;
 		if (scan?.branch !== branch) {
 			scan = { branch, scanned: 0, epoch: "", leading: new Map(), legacy: new Map() };

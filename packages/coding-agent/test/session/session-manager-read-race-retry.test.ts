@@ -54,11 +54,19 @@ function fileMissing(file: string): Error {
  * stream that `raced` names (by its 1-based pass number) after its first
  * chunk, as a full rewrite made between two chunks fails a chunked read. A
  * stream of a missing transcript fails with ENOENT before it reads anything.
+ *
+ * A stream from a byte past the start is a resume's suffix probe, a window
+ * read back from the end to find the newest compaction
+ * (`SessionManager.#readTranscriptTail`): it counts in `probes`, apart from
+ * the load's `passes`, and `probeRaced` names the probes raced as above.
  */
 class RacedStorage extends MemorySessionStorage {
 	passes = 0;
+	probes = 0;
 	/** Called with each stream's 1-based pass number before the stream reads anything. */
 	onPass?: (pass: number) => void;
+	/** The probes raced past their first chunk; none unless given. */
+	probeRaced?: (probe: number) => boolean;
 	/** Error a raced stream throws after its first chunk; defaults to `SessionReadConflictError`. */
 	conflict?: (file: string) => Error | Promise<Error>;
 
@@ -66,14 +74,23 @@ class RacedStorage extends MemorySessionStorage {
 		super();
 	}
 
-	async *readChunks(path: string, fromByte = 0): AsyncGenerator<Uint8Array> {
-		const pass = ++this.passes;
-		this.onPass?.(pass);
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
+		// A probe: its own count and race rule. A load pass: the pass's.
+		let raced: boolean;
+		if (fromByte > 0) {
+			const probe = ++this.probes;
+			raced = this.probeRaced?.(probe) ?? false;
+		} else {
+			const pass = ++this.passes;
+			this.onPass?.(pass);
+			raced = this.raced(pass);
+		}
 		if (!this.existsSync(path)) throw fileMissing(path);
-		const bytes = Buffer.from(super.readTextSync(path), "utf8").subarray(fromByte);
+		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		const bytes = Buffer.from(super.readTextSync(path), "utf8").subarray(fromByte, end);
 		for (let start = 0; start < bytes.byteLength; start += MiB) {
-			if (start > 0 && this.raced(pass))
-				throw this.conflict ? await this.conflict(path) : new SessionReadConflictError(path);
+			if (start > 0 && raced) throw this.conflict ? await this.conflict(path) : new SessionReadConflictError(path);
 			yield bytes.subarray(start, start + MiB);
 		}
 	}
@@ -151,6 +168,12 @@ function deleteMidReadWithEnoent(storage: RacedStorage): void {
 	};
 }
 
+/**
+ * The suffix probe's windows a resume of a 9 MiB transcript with no compaction reads before its load
+ * ({@link RacedStorage}): 512 KiB, then 2 MiB; the next, 8 MiB, would start before half the session.
+ */
+const BODY_PROBES = 2;
+
 describe("a session manager's load that a full rewrite races", () => {
 	/** Each entry `manager` holds, as its type and the length of its data. */
 	function held(manager: SessionManager): unknown[] {
@@ -171,8 +194,9 @@ describe("a session manager's load that a full rewrite races", () => {
 			held: held(manager),
 			sessionId: manager.getSessionId(),
 			passes: storage.passes,
+			probes: storage.probes,
 			wholeReads: wholeReads(),
-		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 2, wholeReads: 0 });
+		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 2, probes: BODY_PROBES, wholeReads: 0 });
 	}, 30_000);
 
 	it("opens the session after a race on a header probe that reads past its first chunk", async () => {
@@ -213,8 +237,15 @@ describe("a session manager's load that a full rewrite races", () => {
 			held: held(manager),
 			sessionId: manager.getSessionId(),
 			passes: storage.passes,
+			probes: storage.probes,
 			wholeReads: wholeReads(),
-		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: RACED_READ_RETRIES + 1, wholeReads: 0 });
+		}).toEqual({
+			held: [["custom", 9 * MiB]],
+			sessionId: "raced",
+			passes: RACED_READ_RETRIES + 1,
+			probes: BODY_PROBES,
+			wholeReads: 0,
+		});
 	}, 30_000);
 
 	it("surfaces the read conflict from a switch raced on every pass, after its retries, with no whole-text read", async () => {
@@ -230,8 +261,9 @@ describe("a session manager's load that a full rewrite races", () => {
 		);
 
 		expect(error).toBeInstanceOf(SessionReadConflictError);
-		expect({ passes: storage.passes, wholeReads: wholeReads() }).toEqual({
+		expect({ passes: storage.passes, probes: storage.probes, wholeReads: wholeReads() }).toEqual({
 			passes: RACED_READ_RETRIES + 1,
+			probes: BODY_PROBES,
 			wholeReads: 0,
 		});
 	}, 30_000);
@@ -255,10 +287,67 @@ describe("a session manager's load that a full rewrite races", () => {
 		const closed = closes.mock.calls.length;
 		closes.mockRestore();
 		expect(stats(whole.coldStoreStats()).coldEntries).toBeGreaterThan(0);
-		expect({ closed, stats: stats(manager.coldStoreStats()), passes: storage.passes }).toEqual({
+		expect({
+			closed,
+			stats: stats(manager.coldStoreStats()),
+			passes: storage.passes,
+			probes: storage.probes,
+		}).toEqual({
 			closed: 1,
 			stats: stats(whole.coldStoreStats()),
 			passes: 2,
+			probes: BODY_PROBES,
+		});
+	}, 30_000);
+
+	it("loads the content a full write left between the resume's suffix probe and its load", async () => {
+		// The probe found no compaction; the load reads from the start, so it reads the body the write left.
+		const { storage } = racedStorage(() => false);
+		storage.onPass = pass => {
+			if (pass === 1) storage.writeTextSync(FILE, shortTranscript("rewritten"));
+		};
+
+		const manager = cleanup.adopt(
+			await SessionManager.open(FILE, path.dirname(FILE), storage, { suppressBreadcrumb: true }),
+			opened => opened.close(),
+		);
+
+		expect({
+			sessionId: manager.getSessionId(),
+			ids: manager.getEntries().map(entry => entry.id),
+			passes: storage.passes,
+			probes: storage.probes,
+		}).toEqual({ sessionId: "rewritten", ids: ["rewritten-entry"], passes: 1, probes: BODY_PROBES });
+	}, 30_000);
+
+	it("reads again from the first window when a full write races the resume's suffix probe, and loads the new body", async () => {
+		// The 2 MiB window spans two chunks: the write lands between them, the probe fails as a raced read and starts
+		// again from its first window, now over the new body, and the load reads that body.
+		const { storage, wholeReads } = racedStorage(() => false);
+		storage.probeRaced = probe => probe === 2;
+		storage.conflict = file => {
+			storage.writeTextSync(file, shortTranscript("rewritten"));
+			return new SessionReadConflictError(file);
+		};
+
+		const manager = cleanup.adopt(
+			await SessionManager.open(FILE, path.dirname(FILE), storage, { suppressBreadcrumb: true }),
+			opened => opened.close(),
+		);
+
+		expect({
+			sessionId: manager.getSessionId(),
+			ids: manager.getEntries().map(entry => entry.id),
+			passes: storage.passes,
+			probes: storage.probes,
+			wholeReads: wholeReads(),
+		}).toEqual({
+			sessionId: "rewritten",
+			ids: ["rewritten-entry"],
+			passes: 1,
+			// The raced pair of windows, then the pair over the new body (8 MiB, which also takes 512 KiB and 2 MiB).
+			probes: 2 * BODY_PROBES,
+			wholeReads: 0,
 		});
 	}, 30_000);
 

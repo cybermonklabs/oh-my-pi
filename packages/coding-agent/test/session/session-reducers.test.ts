@@ -391,6 +391,87 @@ it("uses valid record state for partial reads and requires full history when rec
 	expect(readResumeRecord(deferred, session.getSessionId())).toBeUndefined();
 });
 
+it("bounds snapshot validation across readers and rechecks changed bytes, validators and registrations", () => {
+	let validations = 0;
+	let limit = 10;
+	const witness: SessionReducer<{ count: number }, number> = {
+		id: "fixture.snapshot-validation-work",
+		version: 1,
+		scope: "path",
+		retains: "the number of messages before the cut",
+		init: () => ({ count: 0 }),
+		step(state, entry) {
+			if (entry.type === "message") state.count++;
+		},
+		read: state => state.count,
+		validate(state): state is { count: number } {
+			validations++;
+			return (
+				typeof state === "object" &&
+				state !== null &&
+				"count" in state &&
+				typeof state.count === "number" &&
+				Number.isSafeInteger(state.count) &&
+				state.count <= limit
+			);
+		},
+	};
+	const options = { settings: () => ({ limit }) };
+	registerSessionReducer(witness, options);
+	const session = SessionManager.inMemory();
+	session.appendCredentialPin("provider", "prefix-pin");
+	const keep = session.appendMessage({ role: "user", content: "tail", timestamp: 1 });
+	const compaction = session.getEntry(session.appendCompaction("summary", undefined, keep, 100)) as CompactionEntry;
+	const record = structuredClone(compaction.resume!);
+	compaction.resume = record;
+	const entries = session.getEntries().slice(1);
+	const path = session.getBranch().slice(1);
+	const read = () =>
+		reducerRegistry.readSessionReducer(
+			branchFactsReducer,
+			entries,
+			path,
+			Date.now(),
+			undefined,
+			session.getSessionId(),
+		);
+	const encoded = (state: unknown) =>
+		Buffer.from(Bun.zstdCompressSync(Buffer.from(JSON.stringify(state)))).toString("base64");
+	validations = 0;
+	for (let query = 0; query < 3; query++) expect(read().credentialPins.get("provider")?.hash).toBe("prefix-pin");
+	expect(validations, "unchanged non-target state is validated once, not once per reader").toBe(1);
+
+	// A valid target must still be refused when another reducer's state changes to an invalid shape.
+	record.reducers.states[witness.id] = encoded({ count: "invalid" });
+	expect(read).toThrow(SessionHistoryNotLoadedError);
+	record.reducers.states[witness.id] = encoded({ count: 2 });
+	expect(read().credentialPins.get("provider")?.hash).toBe("prefix-pin");
+	expect(validations).toBe(3);
+
+	const validate = witness.validate;
+	try {
+		witness.validate = (_state): _state is { count: number } => false;
+		expect(read).toThrow(SessionHistoryNotLoadedError);
+		witness.validate = validate;
+		expect(read().credentialPins.get("provider")?.hash).toBe("prefix-pin");
+		// Relabeling unchanged bytes with a new settings digest must still revalidate them.
+		limit = 1;
+		record.reducers.digest = sessionReducersDigest();
+		expect(read).toThrow(SessionHistoryNotLoadedError);
+		limit = 10;
+		record.reducers.digest = sessionReducersDigest();
+		expect(read().credentialPins.get("provider")?.hash).toBe("prefix-pin");
+		registerSessionReducer({ ...witness }, options);
+		validations = 0;
+		expect(read().credentialPins.get("provider")?.hash).toBe("prefix-pin");
+		expect(validations, "rebinding the same declaration must revalidate its state").toBe(1);
+	} finally {
+		limit = 10;
+		witness.validate = validate;
+		registerSessionReducer(witness, options);
+	}
+});
+
 it("keeps later in-window uncertainty after an earlier uncertain card or delivery ages out", () => {
 	const start = Date.parse("2026-12-01T00:00:00Z");
 	const entry = (id: string, at: number): SessionEntry => ({

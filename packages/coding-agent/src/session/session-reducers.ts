@@ -83,6 +83,16 @@ const registry = new Map<string, RegisteredReducer>();
 /** Registrations of older reducer objects remain valid only for a rebind of the same owner and declaration. */
 const registrations = new WeakMap<object, RegisteredReducer>();
 
+interface ValidatedReducerState {
+	readonly encoded: string;
+	readonly digest: string;
+	readonly registration: RegisteredReducer;
+	readonly validate: AnySessionReducer["validate"];
+}
+
+/** Encoded states are immutable strings; keep only the latest validation of each state in a live snapshot. */
+const validatedStates = new WeakMap<object, Map<string, ValidatedReducerState>>();
+
 function registered(): Map<string, RegisteredReducer> {
 	loadSessionReducers();
 	return registry;
@@ -180,14 +190,31 @@ export function decodeReducerState(snapshot: SessionReducerSnapshot, id: string)
  * whether every state decodes and its reducer takes it.
  */
 export function validReducerSnapshot(value: unknown, validateStates = false): value is SessionReducerSnapshot {
-	if (!isRecord(value) || value.digest !== sessionReducersDigest() || !isRecord(value.states)) return false;
+	const digest = sessionReducersDigest();
+	if (!isRecord(value) || value.digest !== digest || !isRecord(value.states)) return false;
 	const reducers = registered();
 	if (Object.keys(value.states).length !== reducers.size) return false;
 	for (const id of reducers.keys()) if (typeof value.states[id] !== "string") return false;
 	if (!validateStates) return true;
 	try {
-		for (const [id, { reducer }] of reducers) {
+		let states = validatedStates.get(value.states);
+		for (const [id, registration] of reducers) {
+			const { reducer } = registration;
+			const encoded = value.states[id] as string;
+			const previous = states?.get(id);
+			if (
+				previous?.encoded === encoded &&
+				previous.digest === digest &&
+				previous.registration === registration &&
+				previous.validate === reducer.validate
+			)
+				continue;
 			if (!reducer.validate(decodeReducerState(value as unknown as SessionReducerSnapshot, id))) return false;
+			if (!states) {
+				states = new Map();
+				validatedStates.set(value.states, states);
+			}
+			states.set(id, { encoded, digest, registration, validate: reducer.validate });
 		}
 	} catch {
 		return false;

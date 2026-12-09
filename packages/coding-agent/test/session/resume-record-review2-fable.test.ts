@@ -471,9 +471,12 @@ describe("resume records: a full rewrite after compaction", () => {
 		await s.flush();
 		const file = s.getSessionFile()!;
 		await s.close();
+		const fullLoads = SessionManager.transcriptLoads.full;
 		const reopened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
-		// The reducers' states were folded over the note before the patch: the compaction is written without its record.
 		expect((reopened.getEntry(c) as CompactionEntry).resume).toBeUndefined();
+		expect(readResumeRecord(reopened.getEntry(c) as CompactionEntry, reopened.getSessionId())).toBeUndefined();
+		expect(SessionManager.transcriptLoads.full).toBe(fullLoads + 1);
+		expect(reopened.isHistoryLoaded()).toBe(true);
 		const entry = reopened.getEntry(note);
 		expect(entry?.type === "custom_message" ? entry.content : undefined).toBe("patched");
 		await reopened.close();

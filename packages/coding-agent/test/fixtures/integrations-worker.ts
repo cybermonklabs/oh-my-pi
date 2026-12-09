@@ -11,6 +11,8 @@ import { SessionManager } from "../../src/session/session-manager";
 import { carryRulesDigest } from "../../src/session/cold-entry-policy";
 import { readResumeRecord } from "../../src/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "../../src/session/session-entries";
+import { SessionHistoryNotLoadedError } from "../../src/session/session-history-error";
+import { FileSessionStorage } from "../../src/session/session-storage";
 import * as registry from "../../src/session/session-reducers";
 import { threadCountReducer } from "./integrations-extension";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
@@ -78,6 +80,15 @@ export interface IntegrationsProbe {
 		rulesDigest: string;
 		moduleHash: string | undefined;
 	}>;
+	/** A main-thread tool loads a partial worker session before the worker reads its older entry. */
+	loadOlderFromTool(
+		tool: CustomTool,
+		registry: ModelRegistry,
+		file: string,
+		dir: string,
+		entryId: string,
+		prepared: PreparedExtension[],
+	): Promise<ToolCallOutcome & { before: boolean; fenced: boolean; after: boolean; older: string }>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -120,9 +131,13 @@ async function runTool(
 	}
 }
 
-function workerContext(registry: ModelRegistry, onAbort: () => void): CustomToolContext {
+function workerContext(
+	registry: ModelRegistry,
+	onAbort: () => void,
+	sessionManager = SessionManager.inMemory("/tmp/worker-cwd"),
+): CustomToolContext {
 	return {
-		sessionManager: SessionManager.inMemory("/tmp/worker-cwd"),
+		sessionManager,
 		modelRegistry: registry,
 		model: undefined,
 		isIdle: () => false,
@@ -255,6 +270,37 @@ function buildProbe(): IntegrationsProbe {
 				rulesDigest: carryRulesDigest(),
 				moduleHash: registry.sessionReducerIdentities().find(item => item.id === threadCountReducer.id)?.moduleHash,
 			};
+		},
+		loadOlderFromTool: async (tool, registry, file, dir, entryId, prepared) => {
+			const bound = await bindPreparedExtensions(prepared, dir);
+			if (bound.errors.length > 0) throw new Error(bound.errors.map(item => item.error).join("; "));
+			const session = await SessionManager.open(file, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+			try {
+				await session.admitHistory();
+				const before = session.isHistoryLoaded();
+				let fenced = false;
+				try {
+					session.getEntry(entryId);
+				} catch (error) {
+					if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+					fenced = true;
+				}
+				const outcome = await runTool(
+					tool,
+					workerContext(registry, () => {}, session),
+					{},
+					undefined,
+				);
+				return {
+					...outcome,
+					before,
+					fenced,
+					after: session.isHistoryLoaded(),
+					older: JSON.stringify(session.getEntry(entryId)),
+				};
+			} finally {
+				await session.close();
+			}
 		},
 	};
 }

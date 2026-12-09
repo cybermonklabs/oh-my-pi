@@ -94,11 +94,12 @@ function raceReadBackOfLandedPublish(ours: SqlSessionStorage, theirs: SqlSession
 		landed = { file, content };
 		throw new Error("the store's acknowledgement of the publish was lost");
 	});
-	spyOn(ours, "readChunks").mockImplementation((file: string, fromByte?: number) =>
+	spyOn(ours, "readChunks").mockImplementation((file: string, ...rest: unknown[]) =>
 		(async function* () {
-			for await (const chunk of readChunks(file, fromByte)) {
+			for await (const chunk of Reflect.apply(readChunks, ours, [file, ...rest])) {
 				yield chunk;
-				if (state.raced || landed?.file !== file) continue;
+				// After a chunk of bytes: a stored read's start record holds none.
+				if (state.raced || landed?.file !== file || !(chunk instanceof Uint8Array)) continue;
 				state.raced = true;
 				await theirs.refresh();
 				await theirs.writeTextAtomic(landed.file, landed.content, {

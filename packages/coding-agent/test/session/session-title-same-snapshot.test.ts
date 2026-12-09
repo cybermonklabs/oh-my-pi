@@ -146,7 +146,7 @@ function gatedRedis(client: RedisSessionStorageClient, gate: Gate): RedisSession
 
 /** A store that reads in chunks: SQL or Redis storage. */
 interface ChunkedStorage extends SessionStorage {
-	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	readChunks: NonNullable<SessionStorage["readChunks"]>;
 }
 
 /** The writer and the reader (opened before the race, its statements through `gate`). */

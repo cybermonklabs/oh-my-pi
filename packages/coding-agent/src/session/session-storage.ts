@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-utils/file-lock";
 import { type FsError, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { peekFileEnds } from "@oh-my-pi/pi-utils/peek-file";
+import { peekFileEnds, readFileRange } from "@oh-my-pi/pi-utils/peek-file";
 import { isPidAlive } from "@oh-my-pi/pi-utils/pid";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
@@ -726,9 +726,18 @@ export interface SessionStorage {
 	 * read without `view` lays over the head, then the bytes as stored, with no
 	 * title laid over them, all from one snapshot. A storage that lays no title
 	 * over its bytes gives the bytes of the read without `view`, with no start
-	 * record.
+	 * record. With `maxBytes`, at most that many stored bytes from `fromByte`
+	 * (made whole by {@link byteLimit}'s rule), and the built-in storages
+	 * fetch none past them: file storage reads that range of one open file,
+	 * and SQL storage fetches no part that starts at or after the limit and of
+	 * the part that holds it only the bytes before it. Redis storage alone may
+	 * fetch up to 3 bytes past the limit, so that the last character of its
+	 * last window stays whole, and yields none of them. Indexed storage over
+	 * an SDK backend whose own read ignores the limit yields none past it
+	 * either, but that backend may fetch past it. Wrappers must forward `view`
+	 * and `maxBytes`.
 	 */
-	readChunks?(path: string, fromByte: number, view: "stored"): AsyncIterable<SessionStorageChunk>;
+	readChunks?(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * {@link readText} of `path`, read afresh by its key: the store is read whether or not this storage's view holds
 	 * the path, after this storage's own queued writes of it, and the view takes the path's stored size and time, or
@@ -1719,6 +1728,39 @@ async function writeLinesToFile(target: string, lines: Iterable<string>): Promis
 	await sink.end();
 }
 
+/** Most bytes one positioned read of {@link readFileWindow} reads: one chunk of a file read with a limit. */
+const FILE_WINDOW_READ_BYTES = 1024 * 1024;
+
+/**
+ * At most `limit` bytes of the file at `path` from byte `fromByte` (its whole
+ * part; a negative offset reads from byte 0), as chunks of at most
+ * {@link FILE_WINDOW_READ_BYTES}: positioned reads of one open handle
+ * ({@link readFileRange}), so every chunk comes from the file that handle
+ * opened and no byte past the limit is read. Not the stream of a slice: on
+ * Bun 1.3.14 a slice's stream over a file that continues past the slice
+ * either stays pending after delivering its bytes (macOS) or ignores the
+ * bound and streams the whole file (Windows). A missing file rejects with
+ * ENOENT, also with a limit of 0; the handle closes when the read ends,
+ * fails, or its consumer stops early.
+ */
+async function* readFileWindow(path: string, fromByte: number, limit: number): AsyncGenerator<Uint8Array> {
+	const handle = await fsp.open(path, "r");
+	try {
+		const start = Math.max(0, byteOffset(fromByte));
+		const end = start + limit;
+		for (let at = start; at < end;) {
+			const next = Math.min(end, at + FILE_WINDOW_READ_BYTES);
+			const bytes = await readFileRange(handle, at, next);
+			if (bytes.byteLength > 0) yield bytes;
+			// A short read is the file's end.
+			if (bytes.byteLength < next - at) return;
+			at = next;
+		}
+	} finally {
+		await handle.close();
+	}
+}
+
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
@@ -2162,7 +2204,16 @@ export class FileSessionStorage implements SessionStorage {
 		return { text: utf8DecoderKeepingBom.decode(await Bun.file(path).slice(start, end).bytes()), size };
 	}
 
-	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array> {
+	/** The file's bytes from `fromByte` to its end, as the stream of the file (see {@link SessionStorage.readChunks}). */
+	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	/**
+	 * The stored view: file storage keeps its title in the transcript itself, so the bytes as stored are the bytes
+	 * the display view reads, with no start record; with `maxBytes`, only that many of them, by positioned reads of
+	 * one open file that stop at the limit ({@link readFileWindow}).
+	 */
+	readChunks(path: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<Uint8Array>;
+	readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<Uint8Array> {
+		if (view === "stored" && maxBytes !== undefined) return readFileWindow(path, fromByte, byteLimit(maxBytes));
 		const file = Bun.file(path);
 		// A read from the start streams the file itself, as every whole-file stream here does.
 		return (fromByte ? file.slice(fromByte) : file).stream();

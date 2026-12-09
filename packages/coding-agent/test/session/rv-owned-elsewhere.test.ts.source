@@ -1,0 +1,85 @@
+/**
+ * Resume a session that another writer holds, then append and flush, as a resume next to a live omp process
+ * does.
+ *
+ * `$RV_SESSION` names a session file with a compaction near its end (1 MB, from rv-reads-head.test.ts). A holder
+ * opens a copy by a full read and writes to it, so it holds the session's lease. A guest then opens the same file,
+ * by the storage's default open (the partial read) and by a full read, appends one message and flushes. Prints
+ * what each guest got: the flush's error, whether it moved to a sibling, and what a full read of the sibling and of
+ * the original file then holds, before and after the guest's close.
+ */
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+class WholeReadStorage extends FileSessionStorage {}
+Object.defineProperty(WholeReadStorage.prototype, "readChunks", { value: undefined });
+
+async function wholeEntries(file: string): Promise<string[]> {
+	const manager = await SessionManager.open(file, path.dirname(file), new WholeReadStorage(), {
+		suppressBreadcrumb: true,
+	});
+	try {
+		return manager.getEntries().map(entry => entry.id);
+	} finally {
+		await manager.close();
+	}
+}
+
+describe("append to a resumed session another writer holds", () => {
+	for (const guestRead of ["default", "whole"] as const) {
+		it(`a guest opened by the ${guestRead} read appends and flushes`, async () => {
+			const source = process.env.RV_SESSION;
+			if (!source) throw new Error("Set RV_SESSION");
+			using dir = TempDir.createSync("@rv-owned-elsewhere-");
+			const file = path.join(dir.path(), path.basename(source));
+			fs.copyFileSync(source, file);
+			const holder = await SessionManager.open(file, dir.path(), new WholeReadStorage(), { suppressBreadcrumb: true });
+			holder.appendMessage({ role: "user", content: "the holder's write", timestamp: Date.now() });
+			await holder.flush();
+			const original = await Bun.file(file).bytes();
+			const guest = await SessionManager.open(
+				file,
+				dir.path(),
+				guestRead === "default" ? new FileSessionStorage() : new WholeReadStorage(),
+				{ suppressBreadcrumb: true },
+			);
+			const report: Record<string, unknown> = {
+				guestRead,
+				historyLoadedAtOpen: (guest as { isHistoryLoaded?: () => boolean }).isHistoryLoaded?.() ?? "no such method",
+			};
+			const id = guest.appendMessage({ role: "user", content: "the guest's write", timestamp: Date.now() });
+			let flushError: unknown;
+			try {
+				await guest.flush();
+			} catch (error) {
+				flushError = error;
+			}
+			const sibling = guest.getSessionFile()!;
+			report.flushError = flushError instanceof Error ? `${flushError.name}: ${flushError.message}` : flushError;
+			report.movedToSibling = sibling !== file;
+			report.siblingExistsAfterFlush = fs.existsSync(sibling);
+			report.siblingHoldsGuestWriteAfterFlush =
+				report.siblingExistsAfterFlush && sibling !== file ? (await wholeEntries(sibling)).includes(id) : false;
+			report.originalUnchanged = Buffer.from(await Bun.file(file).bytes()).equals(Buffer.from(original));
+			let closeError: unknown;
+			try {
+				await guest.close();
+			} catch (error) {
+				closeError = error;
+			}
+			report.closeError = closeError instanceof Error ? `${closeError.name}: ${closeError.message}` : closeError;
+			report.siblingHoldsGuestWriteAfterClose =
+				fs.existsSync(sibling) && sibling !== file ? (await wholeEntries(sibling)).includes(id) : false;
+			report.siblingEntriesAfterClose = fs.existsSync(sibling) && sibling !== file ? (await wholeEntries(sibling)).length : 0;
+			report.originalEntries = (await wholeEntries(file)).length;
+			await holder.close();
+			console.log(`RV-OWNED ${JSON.stringify(report)}`);
+			expect(report.flushError).toBeUndefined();
+			expect(report.siblingHoldsGuestWriteAfterFlush).toBe(true);
+		}, 120_000);
+	}
+});

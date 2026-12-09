@@ -7,8 +7,8 @@
  * rebuilds a `CustomToolContext`:
  *
  * - `sessionManager` is a {@link ToolContextSessionView}: the scalar getters (`getCwd`, ids, paths,
- *   leaf id, header) answer from the snapshot; `ensureOnDisk`, `allocateArtifactPath`,
- *   `saveArtifact`, `getArtifactPath` and `putBlob` run on the sender's session manager. Synchronous
+ *   leaf id, header, history-loaded status) answer from the snapshot; `ensureOnDisk`, `loadHistory`,
+ *   `allocateArtifactPath`, `saveArtifact`, `getArtifactPath` and `putBlob` run on the sender's session manager. Synchronous
  *   transcript reads (`getEntries`, `getBranch`, `getTree`, `getEntry`, `getLeafEntry`, `getLabel`,
  *   `getUsageStatistics`, `readReducer`), `putBlobSync` and `getArtifactManager` throw: the receiver can never block
  *   on the sending thread, and shipping the transcript with every call is not viable.
@@ -46,6 +46,8 @@ export interface WireSessionView {
 	readonly artifactsDir: string | null;
 	readonly leafId: string | null;
 	readonly header: SessionHeader | null;
+	readonly historyLoaded: boolean;
+	readonly loadHistory: (reason?: string) => Promise<boolean>;
 	readonly ensureOnDisk: () => Promise<void>;
 	readonly allocateArtifactPath: (toolType: string) => Promise<{ id?: string; path?: string }>;
 	readonly saveArtifact: (content: string, toolType: string) => Promise<string | undefined>;
@@ -77,9 +79,11 @@ export class CrossThreadSessionReadError extends Error {
 /** Receiver-side `ReadonlySessionManager` built from a {@link WireSessionView}; see the module doc. */
 export class ToolContextSessionView implements ReadonlySessionManager {
 	readonly #wire: WireSessionView;
+	#historyLoaded: boolean;
 
 	constructor(wire: WireSessionView) {
 		this.#wire = wire;
+		this.#historyLoaded = wire.historyLoaded;
 	}
 
 	getCwd(): string {
@@ -116,6 +120,14 @@ export class ToolContextSessionView implements ReadonlySessionManager {
 
 	getHeader(): SessionHeader | null {
 		return this.#wire.header;
+	}
+
+	isHistoryLoaded(): boolean {
+		return this.#historyLoaded;
+	}
+
+	async loadHistory(reason?: string): Promise<void> {
+		this.#historyLoaded = await this.#wire.loadHistory(reason);
 	}
 
 	ensureOnDisk(): Promise<void> {
@@ -206,6 +218,11 @@ function wireSessionView(manager: ReadonlySessionManager): WireSessionView {
 		artifactsDir: manager.getArtifactsDir(),
 		leafId: manager.getLeafId(),
 		header: manager.getHeader(),
+		historyLoaded: manager.isHistoryLoaded(),
+		loadHistory: async reason => {
+			await manager.loadHistory(reason);
+			return manager.isHistoryLoaded();
+		},
 		ensureOnDisk: () => manager.ensureOnDisk(),
 		allocateArtifactPath: toolType => manager.allocateArtifactPath(toolType),
 		saveArtifact: (content, toolType) => manager.saveArtifact(content, toolType),

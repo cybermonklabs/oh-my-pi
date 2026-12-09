@@ -279,7 +279,7 @@ export async function reopenParkedSubagent(
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
-	if (!reopened.readReducer(sessionFactsReducer).conversationalHistory) {
+	if (!(await reopened.withHistory(() => reopened.readReducer(sessionFactsReducer))).conversationalHistory) {
 		await reopened.close();
 		throw new Error(
 			`Cannot revive subagent "${id}": session file "${sessionFile}" has no message history ` +

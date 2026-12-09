@@ -53,7 +53,7 @@ export class AppendOnlyResponses {
 	) {}
 
 	#recordFor(modelKey: string, epoch: string): PrefixRecord | undefined {
-		const branch = this.session.getBranchView();
+		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
 		if (this.#branch !== branch || this.#epoch !== epoch) {
 			this.#branch = branch;
 			this.#epoch = epoch;
