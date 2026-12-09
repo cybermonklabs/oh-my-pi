@@ -7,14 +7,18 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Tool } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { RETRY_REPLACED_TURN_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { answer, toolCallAnswer } from "../helpers/anthropic-gateway";
 import {
 	assistant,
 	deterministic,
+	FIXED_NOW,
 	FullReadStorage,
 	type OpenedSession,
 	openAgentSession,
@@ -81,8 +85,15 @@ interface Run<T> {
 	loaded: boolean;
 }
 
-/** `feature` on an `AgentSession` over the fixture, once after a partial resume and once after a full one. */
-async function onBothPaths<T>(f: Fixture, feature: (opened: OpenedSession) => Promise<T>): Promise<[Run<T>, Run<T>]> {
+/**
+ * `feature` on an `AgentSession` over the fixture, once after a partial resume and once after a full one, each opened
+ * with `open`'s SDK options and provider replies ({@link openAgentSession}).
+ */
+async function onBothPaths<T>(
+	f: Fixture,
+	feature: (opened: OpenedSession) => Promise<T>,
+	open: { options?: Partial<CreateAgentSessionOptions>; reply?: (turn: number) => Response } = {},
+): Promise<[Run<T>, Run<T>]> {
 	const runs: Run<T>[] = [];
 	for (const [storage, expected] of [
 		[new FileSessionStorage(), "partial"],
@@ -93,7 +104,7 @@ async function onBothPaths<T>(f: Fixture, feature: (opened: OpenedSession) => Pr
 		const fences = SessionManager.historyFenceHits.total;
 		let opened: OpenedSession | undefined;
 		try {
-			opened = await openAgentSession(f.file, f.dir, storage);
+			opened = await openAgentSession(f.file, f.dir, storage, open.options, open.reply);
 			expect(opened.path).toBe(expected);
 			expect(opened.manager.isHistoryLoaded()).toBe(expected === "full");
 			const result = await feature(opened);
@@ -248,6 +259,26 @@ const DROPS: Record<
 		}),
 };
 
+/** A turn that started a checkpoint: the request, the reply that called `checkpoint`, and the call's result. */
+function appendCheckpointTurn(manager: SessionManager): void {
+	manager.appendMessage(user("explore behind a checkpoint"));
+	manager.appendMessage({
+		...assistant("", "anthropic"),
+		content: [{ type: "toolCall", id: "call-checkpoint", name: "checkpoint", arguments: { goal: "explore" } }],
+		stopReason: "toolUse",
+	});
+	manager.appendMessage({
+		...toolResult("checkpoint", { startedAt: new Date(FIXED_NOW).toISOString() }),
+		toolCallId: "call-checkpoint",
+	});
+}
+
+/** Where the pending checkpoint a resume restores lies: before the newest compaction's cut, or after it. */
+const CHECKPOINT_PLACES: Record<string, FixtureSteps> = {
+	"before the cut": { beforeCut: appendCheckpointTurn },
+	"after the cut": { afterCompaction: appendCheckpointTurn },
+};
+
 describe("release readers after a partial resume", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -354,4 +385,38 @@ describe("release readers after a partial resume", () => {
 		expect(partial.result.outcome).toBe(full.result.outcome);
 		expect(partial.result.requests).toBe(1);
 	}, 120_000);
+
+	// A rewind reads the exploration branch whole and moves back to the checkpoint; it reads the history first, as the
+	// whole-branch walk met the fence, and a checkpoint before the cut was not found and the branch fell back to root.
+	it.each(Object.keys(CHECKPOINT_PLACES))(
+		"rewinds to a checkpoint %s as after a full resume",
+		async place => {
+			using dir = TempDir.createSync("@omp-resume-release-rewind-");
+			const f = await generateCompactedSession(dir.path(), CHECKPOINT_PLACES[place]!);
+			const [partial, full] = await onBothPaths(
+				f,
+				async ({ session, manager, requests }) => {
+					expect(session.getCheckpointState()).toBeDefined();
+					await session.prompt("rewind with the findings");
+					await session.waitForIdle();
+					expect(session.getLastCompletedRewind()?.report).toBe("the findings");
+					return { requests: requests.length, outcome: sessionOutcome(manager, requests) };
+				},
+				{
+					options: {
+						toolNames: ["checkpoint", "rewind"],
+						settings: Settings.isolated({
+							"compaction.enabled": false,
+							"retry.enabled": false,
+							"checkpoint.enabled": true,
+						}),
+					},
+					reply: turn => (turn === 1 ? toolCallAnswer(turn, "rewind", { report: "the findings" }) : answer(turn)),
+				},
+			);
+			expect(partial.result.outcome).toBe(full.result.outcome);
+			expect(partial.result.requests).toBe(2);
+		},
+		120_000,
+	);
 });

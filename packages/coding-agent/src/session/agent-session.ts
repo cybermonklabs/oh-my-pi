@@ -18617,6 +18617,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#waitForSessionMessagePersistence(turn.message);
 			for (const result of turn.toolResults) await this.#waitForSessionMessagePersistence(result);
 		}
+		// The rewind reads the exploration branch whole and moves back to the checkpoint, which can lie before the
+		// newest compaction's cut: the entries before the cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		// The rewound turn's reply is the exploration branch's newest, so these record its prompt and tools.
 		const explorationPromptDigest = this.#tools.recordedPromptDigest();
 		const explorationToolsDigest = this.#tools.recordedToolsDigest();
