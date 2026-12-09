@@ -661,6 +661,24 @@ export function dropsForeignReasoningPayload(
 }
 
 /**
+ * Whether the target's input classifier rejects another model's reasoning.
+ * Claude targets keep only their own thinking, signed or not, redacted or not.
+ * Other models' answers and tool calls stay. Devin's router may pick Claude,
+ * so it follows the same rule. Context estimates use this decision too.
+ */
+export function dropsForeignThinking(
+	turn: Pick<AssistantMessage, "provider" | "api" | "model">,
+	model: CatalogPolicyInputs & { compat?: Model["compat"] },
+): boolean {
+	if (model.api !== "devin-agent" && (DIRECT_REPLAY_APIS as Partial<Record<Api, boolean>>)[model.api] !== true) {
+		return false;
+	}
+	if (isSameModelTurn(turn, model)) return false;
+	const routes = model.compat !== undefined && "modelRouter" in model.compat && model.compat.modelRouter === true;
+	return routes || resolveCatalogPolicy(model).classifierCotExtraction === true;
+}
+
+/**
  * Targets that have proven they read unsigned foreign thinking when replayed
  * natively. This is a semantic-carry allowlist only: OpenAI-compatible
  * `reasoning_content` schema requirements and llama.cpp cache-prefix replay are
@@ -1146,6 +1164,7 @@ export function transformMessages<TApi extends Api>(
 		if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
 			const isSameModel = isSameModelTurn(assistantMsg, model);
+			const dropsThinking = dropsForeignThinking(assistantMsg, model);
 			// The same model on another host (or another id of the same model):
 			// its full plaintext reasoning replays natively where the target has
 			// a native slot, exactly as the target replays its own turns. Errored
@@ -1183,9 +1202,9 @@ export function transformMessages<TApi extends Api>(
 			const isLatestSurvivingAssistant = index === latestSurvivingAssistantIndex;
 			// Signature policy is a second axis. Anthropic cryptographically
 			// binds reasoning signatures to its deployment and model lineage.
-			// First-party deployments now accept same-deployment cross-model
-			// signatures and drop blocks the target model cannot read. Signatures
-			// still must be stripped when a signing endpoint boundary is crossed:
+			// The classifier rule below removes disallowed foreign thinking first.
+			// For the blocks it keeps, signatures must still be stripped when a
+			// signing endpoint boundary is crossed:
 			//   * official Anthropic (source): the 3p target can't reverify a
 			//     foreign signature and keeping it leaks continuation metadata
 			//     for no benefit.
@@ -1289,6 +1308,10 @@ export function transformMessages<TApi extends Api>(
 				!assistantMsg.content.some(anthropicVisibleThinkingSurvivesReplay);
 
 			const transformedContent = assistantMsg.content.flatMap((block, blockIndex) => {
+				// A classifier target receives no other model's thinking, even when signed.
+				if ((block.type === "thinking" || block.type === "redactedThinking") && dropsThinking) {
+					return [];
+				}
 				if (
 					thinkingBound &&
 					(block.type === "redactedThinking" || (block.type === "thinking" && !keepsBoundThinking))
@@ -1305,17 +1328,10 @@ export function transformMessages<TApi extends Api>(
 							? { ...block, thinkingSignature: undefined }
 							: block;
 					if (isAnthropicReplay) {
-						// A signature is only replayable where its issuer can verify it.
-						// Same-provider replays (including cross-model-id switches within
-						// official Anthropic — pinned by the prefill suite) keep the
-						// latest turn byte-for-byte per Anthropic's rule for its own most
-						// recent response. A latest turn minted by a DIFFERENT provider
-						// is not "Anthropic's own response": its signature can never
-						// verify on a signing Anthropic target and wedges the session
-						// with `400 Invalid signature in thinking block` on every
-						// attempt until the poisoned turn ages out of the replay window
-						// (observed live: a kimi-code/k3 turn replayed to official
-						// Anthropic after a session-level model switch mid tool-loop).
+						// A kept same-provider turn preserves its latest signed blocks
+						// byte-for-byte. On classifier targets, foreign-model thinking
+						// has already been dropped. A different provider's signature
+						// cannot verify on a signing endpoint and must be stripped.
 						const crossProviderSource = assistantMsg.provider !== model.provider;
 						// Latest abandoned turn: Anthropic's byte-for-byte rule forbids
 						// even stripping a signature on the latest message — but only
@@ -1327,11 +1343,10 @@ export function transformMessages<TApi extends Api>(
 							if (isSameModel && isSigningAnthropicTarget && !block.thinkingSignature?.trim()) return [];
 							return block;
 						}
-						// Preserve same-deployment signatures and let Anthropic perform
-						// its one-way model compatibility check. Across deployments,
-						// strip stale signatures so the encoder applies the target's
-						// unsigned-thinking policy. 3p ↔ 3p replays keep opaque
-						// signatures as continuation metadata (#2265).
+						// Kept same-deployment blocks retain their signatures. Across
+						// deployments, strip stale signatures so the encoder applies
+						// the target's unsigned-thinking policy. Compatible 3p hosts
+						// retain opaque continuation hints (#2265).
 						const staleSignature =
 							!sameAnthropicDeployment && (isLatestSurvivingAssistant ? crossProviderSource : !isSameModel);
 						if (staleSignature && signingAnthropicInvolved && sanitized.thinkingSignature) {
@@ -1701,7 +1716,13 @@ export function transformMessages<TApi extends Api>(
 			// represent reasoning-only assistant turns used for replay round-trips
 			// (OpenAI completions `reasoning_text`, Google signed thought parts).
 			const originalMsg = messages[i]!;
-			if (originalMsg.role === "assistant" && shouldDropTruncatedThinkingOnlyAssistant(originalMsg)) {
+			if (
+				originalMsg.role === "assistant" &&
+				(shouldDropTruncatedThinkingOnlyAssistant(originalMsg) ||
+					(originalMsg.content.length > 0 &&
+						assistantMsg.content.length === 0 &&
+						dropsForeignThinking(originalMsg, model)))
+			) {
 				continue;
 			}
 

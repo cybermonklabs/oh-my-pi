@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Context estimates for Claude and model routers that may select Claude no longer count another model's thinking, including signed and redacted blocks, which requests leave out
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed
