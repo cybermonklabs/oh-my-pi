@@ -204,17 +204,13 @@ function childEnvironment(environment: string): Readonly<Record<ChildEnvName, st
 	});
 }
 
+/** The runner imports the helper only; the loader child imports the loader after its environment check. */
 function runnerSource(spec: ChildSpec): string {
-	const lines = [`import { runWrapperJsxChild } from ${JSON.stringify(CHILD_PATH)};`];
-	if (spec.side === "loader") {
-		lines.push(
-			`import { __isExtensionParseCacheAvailableForTests, loadLegacyPiModule } from ${JSON.stringify(LOADER_PATH)};`,
-			`await runWrapperJsxChild(${JSON.stringify(spec)}, { load: loadLegacyPiModule, cacheAvailable: __isExtensionParseCacheAvailableForTests });`,
-		);
-	} else {
-		lines.push(`await runWrapperJsxChild(${JSON.stringify(spec)}, null);`);
-	}
-	return `${lines.join("\n")}\n`;
+	return [
+		`import { runWrapperJsxChild } from ${JSON.stringify(CHILD_PATH)};`,
+		`await runWrapperJsxChild(${JSON.stringify(spec)});`,
+		"",
+	].join("\n");
 }
 
 function parseChild(
@@ -251,6 +247,7 @@ async function runChild(cell: CellPlan, side: ChildSide, run: number): Promise<C
 		side,
 		cell: cell.id,
 		executable: process.execPath,
+		loaderPath: side === "loader" ? LOADER_PATH : null,
 		cases: [...(side === "native" ? cell.native : cell.loader)],
 	};
 	const runner = path.join(cell.cwd, ".runners", `${side}-${++runnerCount}.mjs`);

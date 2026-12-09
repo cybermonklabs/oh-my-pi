@@ -1,11 +1,13 @@
 /**
  * Child half of `test/extensibility/legacy-pi-wrapper-jsx.test.ts`.
  *
- * The test writes a runner that imports this module and, in the production-loader child
- * only, `loadLegacyPiModule`. This module imports Node builtins only, so the native child
- * loads no production code. Before it reads anything else, a child compares its complete
- * environment-name set with {@link CHILD_ENV_NAMES}. It records its startup working
- * directory and `process.execArgv`, applies each case's steps (a configuration edit or a
+ * The test writes a runner that imports this module and nothing else. This module imports
+ * Node builtins only, so the native child loads no production code. A child first records
+ * its startup working directory and `process.execArgv` and compares the environment-name set
+ * it was spawned with against {@link CHILD_ENV_NAMES}. Only then does the production-loader
+ * child import `loadLegacyPiModule` from {@link ChildSpec.loaderPath}: a loader module may
+ * write names into `process.env` at run time, and such a name is not part of the spawn
+ * environment. The child then applies each case's steps (a configuration edit or a
  * `process.chdir` after startup), acquires each subject and prints one JSON record after
  * {@link RECORD_MARKER}. The child decides nothing: the test compares the native record
  * with the loader record.
@@ -47,9 +49,16 @@ export type Acquisition =
 	| { label: string; kind: "entry"; path: string; reach: "subject" | "lazy" };
 /** `tokens`: words whose presence in an error message is recorded, never the message itself. */
 export type CaseSpec = { id: string; tokens: string[]; steps: Step[]; acquisitions: Acquisition[] };
-export type ChildSpec = { side: ChildSide; cell: string; executable: string; cases: CaseSpec[] };
+/** `loaderPath` is the loader module the loader child imports after its environment check; null for the native child. */
+export type ChildSpec = {
+	side: ChildSide;
+	cell: string;
+	executable: string;
+	loaderPath: string | null;
+	cases: CaseSpec[];
+};
 export type LoadLegacyPiModule = (entry: string, options?: { reload?: boolean }) => Promise<unknown>;
-export type LoaderHooks = { load: LoadLegacyPiModule; cacheAvailable: () => boolean };
+type LoaderHooks = { load: LoadLegacyPiModule; cacheAvailable: () => boolean };
 
 export type ErrorFacts = {
 	/** A parse rejection: Bun's parser or the engine refused the source, directly or as the cause. */
@@ -72,7 +81,7 @@ type DescribeContext = { returned: unknown; seen: Set<object> };
 const MAX_DEPTH = 8;
 const MAX_CAUSES = 4;
 const hostRequire = createRequire(import.meta.url);
-// A native runtime boundary: the entry is chosen at run time.
+// A native runtime boundary: the entry, and the loader child's loader module, are chosen at run time.
 const nativeImport = new Function("specifier", "return import(specifier)") as (specifier: string) => Promise<unknown>;
 
 function isObjectLike(value: unknown): value is object {
@@ -304,14 +313,46 @@ function cacheAvailability(hooks: LoaderHooks | null): boolean | null {
 	}
 }
 
-export async function runWrapperJsxChild(spec: ChildSpec, hooks: LoaderHooks | null): Promise<void> {
+/** The loader module's entry and parse-cache seam, or why they could not be read. */
+async function importLoader(loaderPath: string): Promise<LoaderHooks | string> {
+	let loaded: unknown;
+	try {
+		loaded = await nativeImport(loaderPath);
+	} catch (error) {
+		const facts = describeError(error, []);
+		return `${facts.name}: ${facts.message}`;
+	}
+	const load = field(loaded, "loadLegacyPiModule");
+	const cacheAvailable = field(loaded, "__isExtensionParseCacheAvailableForTests");
+	if (typeof load !== "function" || typeof cacheAvailable !== "function") {
+		return "the module exports no loadLegacyPiModule or parse-cache seam";
+	}
+	return { load: load as LoadLegacyPiModule, cacheAvailable: cacheAvailable as () => boolean };
+}
+
+/**
+ * The environment check runs before any loader module is imported, so it reads the names
+ * the child was spawned with, not names a loader module writes into `process.env` later.
+ */
+export async function runWrapperJsxChild(spec: ChildSpec): Promise<void> {
 	const startup = { cwd: process.cwd(), execArgv: [...process.execArgv] };
 	let setup = checkEnvironmentNames();
+	let hooks: LoaderHooks | null = null;
 	const requiresDirectly = spec.cases.some(item =>
 		item.acquisitions.some(acquisition => acquisition.kind === "require"),
 	);
-	if (setup.ok && ((spec.side === "loader") !== (hooks !== null) || (hooks !== null && requiresDirectly))) {
+	const entryApiMismatch =
+		spec.side === "native" ? spec.loaderPath !== null : spec.loaderPath === null || requiresDirectly;
+	if (setup.ok && entryApiMismatch) {
 		setup = { ok: false, reason: "entry-api", unexpected: [], missing: [] };
+	}
+	if (setup.ok && spec.side === "loader" && spec.loaderPath !== null) {
+		const imported = await importLoader(spec.loaderPath);
+		if (typeof imported === "string") {
+			setup = { ok: false, reason: `loader-import (${imported})`, unexpected: [], missing: [] };
+		} else {
+			hooks = imported;
+		}
 	}
 	sink();
 	const cases: CaseRecord[] = [];
