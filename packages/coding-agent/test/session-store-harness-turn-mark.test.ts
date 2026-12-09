@@ -20,8 +20,8 @@ import { diffDumps, type MemorySummary, summarizeCounters } from "../scripts/ses
  * address and a listing. Then its first chat request to the mock and, while the
  * request is out and before its event loop runs again, a walk of the sessions
  * root; then a second chat request to the mock and a listing. It outlives
- * SIGUSR2, the signal the round-4 driver sent the process as the mock heard
- * the first chat request.
+ * SIGUSR2, which the mock sends the process as it hears the first chat
+ * request; the walk runs before the process can handle that signal.
  */
 const FAKE = `
 process.on("SIGUSR2", () => {});
@@ -73,7 +73,7 @@ describe("session store harness: the in-memory turn mark", () => {
 		fs.writeFileSync(fake, FAKE);
 
 		let receivedAt: number | undefined;
-		// The mock provider: notes when the first chat request arrived, and signals the process as the round-4 driver did
+		// The mock provider: notes when the first chat request arrived, and sends the process SIGUSR2 at that moment
 		// (the process is spawned below, before it can make the request).
 		using server = Bun.serve({
 			hostname: "127.0.0.1",

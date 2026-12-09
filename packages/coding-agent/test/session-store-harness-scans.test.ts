@@ -205,7 +205,7 @@ describe("session store harness: planned scans against the server's count", () =
 	it.skipIf(!ADMIN_URL)(
 		"on a server: a statement planned with its first, selective values against later broad runs reads not measured",
 		async () => {
-			// The reviewer's case: one selective value first, then broad ones. The plan of the first values is an index
+			// One selective value first, then broad ones. The plan of the first values is an index
 			// scan; the broad runs scan the table.
 			const { server, perPhase, seqScanPlans } = await measure(
 				async client => {
