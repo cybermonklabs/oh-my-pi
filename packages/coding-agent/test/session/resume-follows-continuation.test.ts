@@ -201,6 +201,8 @@ async function moveOff({
 		const { type, id, timestamp, parentSession, ...carried } = header;
 		lines[index] = JSON.stringify({ type, id, timestamp, parentSession, continuationOf: continuedFrom, ...carried });
 		await Bun.write(files.continuation, lines.join("\n"));
+		// The holder's next write must land after this rewrite, as the canonical test's sleep keeps it.
+		await tick();
 		await afterMove?.(holder, files);
 		return files;
 	} finally {
