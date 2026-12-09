@@ -395,7 +395,7 @@ describe("extendRecallWithLegacyBanks known-legacy candidate past the scan cap",
 // isolated per-project bank. Ports the Hindsight backend's `projectLabel`
 // fix for #2232 into `projectBank`/`resolveProjectRoot`, which resolve the
 // primary root through the shared native `vcs.repo(directory)?.primaryRoot()`
-// (`@oh-my-pi/pi-natives/vcs`, backed by `crates/pi-vcs`).
+// (`@oh-my-pi/pi-natives/vcs`, backed by `crates/vcs`).
 describe("computeMnemopiBankScope worktree/workspace collapsing", () => {
 	let baseDir: TempDir;
 	let primaryRoot: string;
@@ -458,7 +458,7 @@ describe("computeMnemopiBankScope worktree/workspace collapsing", () => {
 });
 
 // Regression: a pure jj workspace nested under an *unrelated* outer Git
-// checkout (the topology `is_pure_jj` in `crates/pi-vcs` reports as a pure
+// checkout (the topology `is_pure_jj` in `crates/vcs` reports as a pure
 // Jujutsu workspace) used to derive its bank from the outer checkout,
 // because `resolveProjectRoot` always tried Git resolution before Jujutsu.
 // The nearer VCS root (the jj workspace, since it sits deeper than the
@@ -508,7 +508,7 @@ describe("computeMnemopiBankScope pure jj nested under an unrelated outer git ch
 // all. That false rejection made the nearer jj workspace lose to the
 // unrelated outer git checkout, the topology above with a dotdot-prefixed
 // workspace directory name. The check now lives in native discovery
-// (`is_strict_descendant` in `crates/pi-vcs`), which compares path
+// (`is_strict_descendant` in `crates/vcs`), which compares path
 // components.
 describe("computeMnemopiBankScope nested jj workspace name starting with '..'", () => {
 	let baseDir: TempDir;
