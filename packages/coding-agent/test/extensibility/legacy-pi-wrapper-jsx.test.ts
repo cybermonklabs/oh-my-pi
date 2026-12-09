@@ -944,12 +944,18 @@ const JSX_BUNFIG: readonly JsxCellInput[] = [
 	{
 		id: "config-space",
 		files: { "bunfig.toml": classicBunfig("Wrong"), "configs/bunfig.toml": classicBunfig("Bunfig") },
-		flags: root => ["-c", path.join(root, "configs", "bunfig.toml")],
+		// Bun 1.4.5 refuses `-c <path>` as two words: it reads the path as the script ("Cannot run <path>").
+		flags: root => ["--config", path.join(root, "configs", "bunfig.toml")],
 	},
 	{
 		id: "config-equals",
 		files: { "bunfig.toml": classicBunfig("Wrong"), "configs/bunfig.toml": classicBunfig("Bunfig") },
 		flags: root => [`--config=${path.join(root, "configs", "bunfig.toml")}`],
+	},
+	{
+		id: "config-short-equals",
+		files: { "bunfig.toml": classicBunfig("Wrong"), "configs/bunfig.toml": classicBunfig("Bunfig") },
+		flags: root => [`-c=${path.join(root, "configs", "bunfig.toml")}`],
 	},
 	{ id: "user", home: { ".bunfig.toml": classicBunfig("User") } },
 	{
@@ -1047,7 +1053,8 @@ const CHDIR: readonly JsxCellInput[] = [
 			"configs/bunfig.toml": classicBunfig("Start"),
 			"other/configs/bunfig.toml": classicBunfig("Moved"),
 		},
-		flags: () => ["-c", "configs/bunfig.toml"],
+		// Bun 1.4.5 refuses `-c <path>` as two words: it reads the path as the script ("Cannot run <path>").
+		flags: () => ["--config=configs/bunfig.toml"],
 		steps: root => [{ kind: "chdir", path: path.join(root, "other") }],
 	},
 ];
