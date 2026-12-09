@@ -70,7 +70,8 @@ export class SpawnRun {
 
 	/**
 	 * Acquire a permit, then run `body` and release the permit when it settles.
-	 * `retire` kills the agent a discarded run registered, once that run settles.
+	 * `retire` kills the agent a discarded run registered once that run settles, unless
+	 * `discard()` received a cut-off abort reason (`turnAbortKind(abortReason) === "cutOff"`).
 	 */
 	constructor(
 		permit: SpawnPermit,
@@ -132,13 +133,14 @@ export class SpawnRun {
 	}
 
 	/**
-	 * Abort an unadopted run, drop anything it retained, and retire its agent
-	 * once the run settles: nothing ever consumes its result, so the agent must
-	 * not stay behind as a resumable (later `parked`) agent nobody reports on.
-	 * The run aborts with `abortReason`, by default an error naming `reason`.
-	 * A discard caused by the call's abort passes that reason through so a sync
-	 * run stops or is cut off with its parent's turn. A cut-off adopted run stays
-	 * revivable for the parent's restored call instead of being retired as unowned.
+	 * Abort the run and drop anything it retained. By default, `abortReason` is
+	 * an error naming `reason`, which stops the run.
+	 * Retirement is skipped whenever `turnAbortKind(abortReason) === "cutOff"`.
+	 * For example, `task/index.ts` passes the parent's process-exit reason when
+	 * discarding an adopted run the call never invoked. `task/restore.ts` resumes
+	 * its subagent as a continuing background job, without replaying the parent's call.
+	 * Unadopted speculative discards and stop-kind discards still retire their
+	 * agents once the run settles, so unowned launches do not remain resumable.
 	 */
 	discard(reason: string, abortReason: unknown = new Error(reason)): void {
 		if (this.#discarded) return;

@@ -563,6 +563,8 @@ function agentsLeftUnder(ancestorId: string): string[] {
  * the reader waits out its key backoff. The reader keeps that run and its registry status running
  * even after the model loop answers. With `wakeTurnWaitsOnKey`, the model loop instead goes on to
  * wait out a key backoff of its own. Returns the planner's and the reader's agent ids.
+ * The park-path test calls `park(plannerId)` directly; it does not prove automatic idle-TTL
+ * selection while the reader keeps the planner's run open.
  */
 async function openWokenPlannerOwningWaitingReader(options: { wakeTurnWaitsOnKey?: boolean } = {}) {
 	IrcBus.resetGlobalForTests();
@@ -618,6 +620,8 @@ describe("omp --restore after the parent's process exit released an idle subagen
 	}, 30_000);
 });
 
+// This directly exercises park(); the idle-TTL label below names the lifecycle path,
+// not automatic TTL selection while the reader keeps the planner's run open.
 describe("omp --restore after the idle TTL parked a subagent whose eval agent() job's subagent waited to retry its key", () => {
 	it("stops the job's subagent, which stays revivable and records no process exit, so --restore relaunches nothing", async () => {
 		// If this regresses, the park, which happens while the process runs, cuts the parked subagent's jobs off as
@@ -625,7 +629,8 @@ describe("omp --restore after the idle TTL parked a subagent whose eval agent() 
 		// registry, and `omp --restore` relaunches its turn.
 		const { parent, runs, backoff, plannerId, readerId } = await openWokenPlannerOwningWaitingReader();
 
-		// The park the idle TTL (`task.agentIdleTtlMs`) fires.
+		// Invoke park() directly rather than waiting for `task.agentIdleTtlMs`.
+		// The running reader keeps the planner's run open, so automatic idle-TTL selection is not tested.
 		await AgentLifecycleManager.global().park(plannerId);
 		await Promise.all(runs);
 		expect(AgentRegistry.global().get(plannerId)?.status).toBe("parked");
