@@ -2,6 +2,57 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `WeakValueMap`, a map that holds its values weakly, so holders of one large derived value share one copy and the map keeps none alive ([#21576](https://github.com/can1357/oh-my-pi/pull/21576) by [@sjawhar](https://github.com/sjawhar))
+- Added a `ref` option to `sleepLong()`: `{ ref: false }` arms every chunk unreferenced, so a day-scale deadline does not by itself keep the process alive ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar))
+- Added `expandTilde(path, home?)` (`@oh-my-pi/pi-utils/path`), which expands a leading `~` to the home directory; `@oh-my-pi/pi-coding-agent/tools/path-utils` re-exports it ([#17931](https://github.com/can1357/oh-my-pi/pull/17931) by [@will-bogusz](https://github.com/will-bogusz))
+- Added `stderrSharesStdoutTerminal()`, which reports whether stderr is the terminal stdout writes to ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Added `headerRetryAfterMs` to `RetryHintOptions`: `extractRetryHint` merges an already parsed response-header delay with the body's signals, longest first ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Added `writeTarArchive` to write a plain tar member by member, streaming `Blob` members such as `Bun.file`, with the same bytes as `writeArchive`; unlike `writeArchive` it empties `destPath` before it writes, so a failure leaves a truncated file there (write to a staging file and rename it on success)
+- Added `ArchiveReader.readFileChunks` to read an archive member in bounded chunks; plain tar files on disk yield reads of at most 1 MiB
+- Added `readByteSourceChunks` to read a byte range of a `ByteSource` as reads of at most 1 MiB
+- Added the optional `MemberSource.chunks` so a format can serve a member in bounded chunks, and `chunksOrWhole` to read a source through it or, without it, as one chunk
+- Added `writeChunksToFile` to write an async iterable of byte chunks to a file one awaited write at a time
+- Added `OMP_CONFIG_ROOT`, an absolute config root that replaces `~/.omp` on every OS (profiles, the default agent directory, and all state, data and caches move under it), and `OMP_DOWNLOAD_ROOT`, a config root that holds only the version-fixed downloads (the managed Chromium, the native addon and its grammars, FastEmbed models and runtime, tiny models), so several config roots share one copy; added `getConfigRootOverride()` and `getBrowserStateDir()`. The test preload gives every test process a config root of its own and shares only the developer's downloads
+- Added `@oh-my-pi/pi-utils/event-loop-slice` (`sliceExpired`, `nextSlice`, `mapInSlices`, `runInSlices`, `runToCompletion`, `parseJsonBytesInSlices`, `readJsonInSlices`) for CPU-bound background work that must give the event loop a turn after each 10 ms slice; concurrent passes share the budget and take it in turn, one pass through the event loop holds at most one slice, and a fetched JSON payload is decoded and parsed in slices of its own
+- `postmortem.register()` takes `afterOthers: true`: the callback starts only once every other callback of the same cleanup pass has settled, resolved or rejected, late registrations included, under the pass's one deadline, so it can release what the others would have released and find only what they left. A pass that ends at its deadline first does not start it. One without a `deadlineMs` of its own gets no time past the 10 s deadline: when another callback's `deadlineMs` held the pass open that long, it starts once that callback settles and the pass ends at once. With a `deadlineMs` of its own, the pass waits for it that long once it starts, also past the 10 s deadline. A `deadlineMs` callback's `waitMessage` does not wait for `afterOthers` callbacks.
+- `postmortem.exitAfterCleanup(code, { exit })`: runs every cleanup callback, then exits, and does not return, for a caller that must not go on; unlike `process.exit`, it waits for asynchronous cleanup callbacks first, and unlike `exitProcess`, it runs them at all. `exit: "native"` ends through `exitProcess`, past the extension-load guard, for a host-owned exit that can come while extensions load.
+- Added `stringifyDeepJson` and `stringifyJsonIteratively`, which write `JSON.stringify`'s bytes for a value nested deeper than it can reach
+- Added `isStringList()`, a type guard for an array whose every item is a string
+- Added a `bigintAsString` option to `stringifyDeepJson` and `stringifyJsonIteratively`, which writes a bigint as its decimal string
+- Added `jsonDeepEquals`, `Bun.deepEquals` for JSON-shaped values of any depth, including a cycle through arrays and plain objects
+- Added a `space` option to `stringifyDeepJson`, which indents a value up to `INDENTED_JSON_LEVELS` (1,000) levels deep and writes a deeper one on one line, and `nestsDeeperThan`, the depth check it uses
+- Added `probeDepth` and `deep` options to `stringifyDeepJson`, which write a value nested past `DEEP_JSON_LEVELS` (10,000), or one the caller knows is deep, without first trying `JSON.stringify`
+- Added a `limit` option to `stringifyJsonIteratively`, which stops writing once the text passes that many characters
+- Added `structuredCloneDeep`, `structuredClone` for a value nested deeper than it can reach; a `Map`, `Set`, `Date` or class instance in such a value is copied by a `structuredClone` call of its own, so an object it shares with the rest of the value becomes two copies
+- Added `isStackOverflow`, which tells the engine's stack overflow from a `RangeError` a value's own code throws
+- Added the `isNonNullObject` and `isJsonRecord` type guards
+- Added `@oh-my-pi/pi-utils/entry-patches`, which applies a session transcript's `entry_patch` records for any reader of the file: `applyEntryPatches` over a whole transcript, `EntryPatchReplay` over windows read one after another (a record reaches a target from an earlier window, and one read before its target waits for it), and `entryPatchesOf`, `entryAcceptsPatch` and `setPatchedFields` for results a reader stored earlier. It uses no Node API, so a browser bundle can use it; `cloneJsonTree`, `structuredCloneJSON` and `structuredCloneDeep` moved to `@oh-my-pi/pi-utils/json-clone` for the same reason and are still exported from the package root
+- Added `ptree.spawnToolProcess`, `ptree.exec`'s `toolOomScore` option, and `setToolOomScore`/`toolShellScript` (`@oh-my-pi/pi-utils/oom-score`) to start Linux tool processes with `oom_score_adj` 1000
+- Added `getPrivateTempDir(prefix, uid)` for an account's own directory (`<tmpdir>/<prefix>-<uid>`) under the OS temp dir
+- Added `readFileRange(handle, start, end)`, which reads a byte range of an open file by position, so every read sees the file the handle opened
+
+### Changed
+
+- `spawn(cmd, { subreaper: true })` on Linux now starts the subreaper as the leader of its own process group and session, as `detached: true` does, and `subreaper` with `detached: false` is refused on every platform. The new session has no controlling terminal, so such a command cannot open `/dev/tty`, and terminal job control (Ctrl-C, Ctrl-Z) and a terminal hangup (SIGHUP) no longer reach it directly; stop it with `kill()`, `signal` or `timeout`
+
+### Fixed
+
+- `readByteSourceChunks` rejects a reversed, negative or non-integer range with an `ArchiveError` before any read, instead of yielding nothing, and a chunked read of a plain tar member holds each range to its own length, so a source that returns one range short and the next one long fails the read instead of yielding shifted bytes
+- `writeTarArchive` holds a `Blob` member's stream and padding to the size its header records, so a file that grows or shrinks while it is packed fails the write instead of being written under a header with its old size
+- `structuredCloneJSON` copies a value of any depth `JSON.parse` reads: an array or plain object goes through `structuredCloneDeep`, which copies past `structuredClone`'s stack, and the JSON copy it falls back to for a value `structuredClone` refuses is written by `stringifyDeepJson`; before, either step failed with `Maximum call stack size exceeded` near 40,000 levels
+- Fixed `cloneJsonTree` failing with `Maximum call stack size exceeded` on a tree nested more than about 22,500 levels deep; a cycle now throws a `TypeError`
+- Fixed the ACP `ndJsonStream` transport failing with `Maximum call stack size exceeded` on a message nested more than about 40,000 levels deep
+- Fixed `stringifyDeepJson` writing a value a second time, and so calling its `toJSON` methods and getters again, when one of them threw a `RangeError`; only the engine's stack overflow (`Maximum call stack size exceeded`) now falls back to the iterative writer
+- Fixed `nestsDeeperThan`, and so `stringifyDeepJson`'s `space` and `probeDepth`, calling a value's getters: a getter ran twice and a second read could answer differently, one behind a `toJSON` that `JSON.stringify` never reads could throw, and an array was read through an iterator `JSON.stringify` never calls. The check now reads own data properties only, and skips an object whose `toJSON` is a function, as `JSON.stringify` does; a field named `toJSON` that holds data, as `JSON.parse` makes of one, is a key like any other
+- Fixed `extractRetryHint` ignoring a wait or reset window stated as a Go duration such as `try again in 6m0s`, `try again in 1m30s` or `resets in 1h30m`: its parts now add up, so a caller waits the time the provider states instead of its own backoff
+- Fixed test processes (`PI_TEST_RUNTIME=1` or a Bun test entrypoint) loading `~/.env` and the config root's `.env` (`~/.omp/.env`), which put the developer's auth broker, tokens and provider keys back into a test's environment; the agent directory's and project's `.env` files still load
+- `getNativesDir()` and `getNativeGrammarsDir()` now name the directory the addon loader uses, the same for every profile, instead of a per-profile directory. It still follows `PI_NATIVES_DIR`, `OMP_DOWNLOAD_ROOT`, `OMP_CONFIG_ROOT` and `PI_CONFIG_DIR`, so two omp processes started with different values of those name different directories
+- Fixed `ChildProcess.kill()` and disposing a `ChildProcess` reporting the process's exit as an unhandled rejection when the process exits before anyone waits on it
+- Fixed a kill of a command run with `spawn(cmd, { subreaper: true })` (Linux, not `detached`) letting the command run on when the kill came while the subreaper was launching it. SIGSTOP does not end a fork in progress, and the stop signalled only the subreaper, so a command the fork added after the stop's last look survived the kill. The stop's freeze and kill now also reach the process group the subreaper leads, and Linux delivers a group signal to a child that a fork in progress adds. One gap remains: a command that leaves the group with `setsid()` or `setpgid()` (as coreutils `timeout` and job-control shells do) after its fork and before the kill escapes it, which needs another process to resume the frozen subreaper in that window
+- Fixed `extractRetryHint` ignoring a wait stated in seconds (`Try again in 90 seconds.`, `try again in 45 secs`) or as `Please retry after 20 seconds.`, so a caller waits the time the provider states instead of its own backoff
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

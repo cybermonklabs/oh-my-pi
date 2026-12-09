@@ -11,6 +11,7 @@
  */
 import mrDoc from "../prompts/internal-urls/mr.md" with { type: "text" };
 import { parsePositiveDecimalInt } from "../tools/gh";
+import { keepSharedCopy } from "../tools/github-cache";
 import {
 	GITLAB_HOST_PATTERN,
 	GITLAB_PATH_SEGMENT_PATTERN,
@@ -111,11 +112,15 @@ export class MrProtocolHandler implements ProtocolHandler {
 				signal: context?.signal,
 				settings: context?.settings,
 			});
-			return renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
-				baseUrl: `mr://${project}/${parsed.iid}`,
-				heading: `Merge Request Diff: ${project}!${parsed.iid}`,
-				noun: "MR",
-			});
+			// Copies of this resource, including the router's, keep the shared decoded copy alive.
+			return keepSharedCopy(
+				renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
+					baseUrl: `mr://${project}/${parsed.iid}`,
+					heading: `Merge Request Diff: ${project}!${parsed.iid}`,
+					noun: "MR",
+				}),
+				lookup.payload,
+			);
 		} catch (err) {
 			const message = err instanceof Error ? err.message : String(err);
 			throw new Error(`mr:// diff resolution failed: ${message}`);

@@ -119,9 +119,9 @@ describe("RPC queued-message editing", () => {
 			expect(updates.at(-1)?.followUp).toEqual(["second"]);
 			expect((await client.getState()).queuedMessages).toEqual(updates.at(-1)!);
 
-			// Snapshot-string-removal invariant: every chip string in a snapshot,
+			// Snapshot-string-removal invariant: every untagged chip string in a snapshot,
 			// passed back verbatim to remove_queued_message with its queue, removes
-			// that message.
+			// that message (tagged sendUserInput chips are listed but never removable).
 			const snapshot = (await client.getState()).queuedMessages;
 			for (const text of snapshot.steering) {
 				expect(await client.removeQueuedMessage(text, "steering")).toEqual({ removed: true });
@@ -426,5 +426,140 @@ describe("RPC queued-message editing", () => {
 			const maxBytes = Buffer.byteLength(JSON.stringify(expected));
 			expect(fitAbortAndRestoreQueueResponse("stop", restored, maxBytes)).toEqual(expected);
 		});
+	});
+
+	describe("prompt_result with input left queued", () => {
+		type Frame = RpcPromptResultFrame | { type: "session_settled" };
+		const FOLLOW_UP = "keep me queued";
+		const QUEUED = "queued own";
+
+		/** Starts the fixture under `script` and returns its first prompt's id once that prompt's turn
+		 *  streams, past the loop's initial steering poll, so queue edits target the live run. */
+		async function startStreamingPrompt(script: "hold" | "until-steer"): Promise<string> {
+			client = createClient(script);
+			await client.start();
+			const turnStarted = Promise.withResolvers<void>();
+			const unsubscribe = client.onEvent(event => {
+				if (event.type === "turn_start") turnStarted.resolve();
+			});
+			try {
+				const id = await client.prompt("start a long turn");
+				await withTimeout(turnStarted.promise, 10_000, "First turn never started streaming");
+				return id;
+			} finally {
+				unsubscribe();
+			}
+		}
+
+		/** Records `prompt_result` and `session_settled` frames in arrival order, for the rest of the test. */
+		function recordFrames() {
+			const frames: Frame[] = [];
+			let arrival = Promise.withResolvers<void>();
+			const record = (frame: Frame) => {
+				frames.push(frame);
+				arrival.resolve();
+				arrival = Promise.withResolvers<void>();
+			};
+			client.onPromptResult(record);
+			client.onSessionSettled(() => record({ type: "session_settled" }));
+			const isResultOf = (id: string) => (frame: Frame) => frame.type === "prompt_result" && frame.id === id;
+			return {
+				resultsOf: (id: string) => frames.filter(isResultOf(id)),
+				/** Waits up to `ms` for the first `prompt_result` of `id`. */
+				untilResult: (id: string, ms: number) =>
+					withTimeout(
+						(async () => {
+							while (!frames.some(isResultOf(id))) await arrival.promise;
+						})(),
+						ms,
+						`No prompt_result for ${id} within ${ms} ms`,
+					),
+				/** Whether a `session_settled` arrived before the first `prompt_result` of `id`. */
+				settledBefore: (id: string) =>
+					frames.slice(0, frames.findIndex(isResultOf(id))).some(frame => frame.type === "session_settled"),
+			};
+		}
+
+		/** Shared steps: P's run streams, `queue` puts one message behind it, and `abort` ends that run
+		 *  while holding the message on the queue. */
+		async function abortHolding<T>(queue: () => Promise<T>) {
+			const promptId = await startStreamingPrompt("hold");
+			const frames = recordFrames();
+			const queued = await queue();
+			await client.abort();
+			expect((await client.getState()).queuedMessageCount).toBe(1);
+			return { promptId, queued, frames };
+		}
+
+		// A regression leaves the aborted prompt's result owed, so a host awaiting it hangs.
+		test.each<[string, () => Promise<unknown>, unknown]>([
+			["remove_queued_message", () => client.removeQueuedMessage(FOLLOW_UP, "followUp"), { removed: true }],
+			[
+				"abort_and_restore_queue",
+				() => client.abortAndRestoreQueue(),
+				{ steering: [], followUp: [{ text: FOLLOW_UP }] },
+			],
+		])(
+			"reports an aborted prompt at its own run's end, before %s takes back the follow-up the abort held",
+			async (_command, takeBack, takenBack) => {
+				const { promptId, frames } = await abortHolding(() => client.followUp(FOLLOW_UP));
+				await frames.untilResult(promptId, 2_000);
+				expect(frames.resultsOf(promptId)).toMatchObject([
+					{ status: "aborted", agentInvoked: true, sessionSettled: false },
+				]);
+
+				expect(await takeBack()).toEqual(takenBack);
+				await client.getState();
+				expect(frames.resultsOf(promptId)).toHaveLength(1);
+				expect(frames.settledBefore(promptId)).toBe(false);
+			},
+			30_000,
+		);
+
+		test("gives an aborted prompt its own run's outcome, not that of the run a promotion starts for the held follow-up", async () => {
+			const { promptId, frames } = await abortHolding(() => client.followUp(FOLLOW_UP));
+			// The promoted follow-up is a steer, which resumes the stopped session.
+			expect(await client.promoteQueuedMessage(FOLLOW_UP)).toEqual({ promoted: true });
+			await client.waitForSettled(10_000);
+			expect(frames.resultsOf(promptId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			const userTurns = (await client.getMessages()).filter(message => message.role === "user");
+			expect(userTurns.at(-1)?.content).toEqual([{ type: "text", text: FOLLOW_UP }]);
+		}, 30_000);
+
+		// A regression leaves the queued prompt's result owed, so a host awaiting it hangs.
+		test.each<[string, () => Promise<unknown>, unknown]>([
+			["remove_queued_message", () => client.removeQueuedMessage(QUEUED, "followUp"), { removed: true }],
+			[
+				"abort_and_restore_queue",
+				() => client.abortAndRestoreQueue(),
+				{ steering: [], followUp: [{ text: QUEUED }] },
+			],
+		])(
+			"reports a queued prompt aborted once %s takes back its message, which the abort held",
+			async (_command, takeBack, takenBack) => {
+				const { queued: qId, frames } = await abortHolding(() => client.prompt(QUEUED, undefined, "followUp"));
+				expect(frames.resultsOf(qId)).toEqual([]);
+
+				expect(await takeBack()).toEqual(takenBack);
+				await frames.untilResult(qId, 2_000);
+				await client.getState();
+				expect(frames.resultsOf(qId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+				expect(frames.settledBefore(qId)).toBe(false);
+			},
+			30_000,
+		);
+
+		test("reports a queued prompt aborted when the host removes its message during the live run, not that run's outcome", async () => {
+			const promptId = await startStreamingPrompt("until-steer");
+			const frames = recordFrames();
+			const qId = await client.prompt(QUEUED, undefined, "followUp");
+			expect(await client.removeQueuedMessage(QUEUED, "followUp")).toEqual({ removed: true });
+			// The steer releases the held model call; the run then takes it and ends.
+			await client.steer("go");
+			await client.waitForSettled(10_000);
+			await frames.untilResult(promptId, 10_000);
+			expect(frames.resultsOf(qId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			expect(frames.resultsOf(promptId)).toMatchObject([{ status: "completed" }]);
+		}, 30_000);
 	});
 });
