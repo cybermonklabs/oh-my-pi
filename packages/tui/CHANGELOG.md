@@ -9,6 +9,7 @@
 ### Fixed
 
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- The debug socket's `quit` operation waits for process cleanup before exiting, including SQL session lease release, even while extensions load.
 
 ## [19.4.8] - 2026-12-07
 

@@ -4,6 +4,7 @@
 
 import { Command } from "@oh-my-pi/pi-utils/cli";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { exitAfterCleanup } from "@oh-my-pi/pi-utils/postmortem";
 import { type Args as ParsedArgs, parseArgs, reportCliUsageError } from "../cli/args";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { launchHelp } from "./launch-help";
@@ -42,9 +43,10 @@ export default class Index extends Command {
 			await runRootCommand(parsed, args);
 		} catch (error) {
 			// Usage errors found after startup (e.g. `--tools` checked against the
-			// discovered registry) may leave live handles; exit instead of draining.
+			// discovered registry) may leave live handles; exit instead of draining,
+			// after the cleanup that gives back a session lease the launch holds.
 			if (reportCliUsageError(error)) {
-				process.exit(2);
+				return exitAfterCleanup(2);
 			}
 			throw error;
 		}

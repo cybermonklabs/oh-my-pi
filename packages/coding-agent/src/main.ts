@@ -286,16 +286,16 @@ function writeStartupWarning(warning: string): void {
 	process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
 }
 
-function exitWithError(message: string, code = 1): never {
+function exitWithError(message: string, code = 1): Promise<never> {
 	process.stderr.write(`${chalk.red(message)}\n`);
-	process.exit(code);
+	return postmortem.exitAfterCleanup(code);
 }
 
 /** Writes `text` dimmed and quits: startup armed long-lived handles that would keep the process alive. */
-function exitWithNotice(parsedArgs: Pick<Args, "mode">, text: string): never {
+function exitWithNotice(parsedArgs: Pick<Args, "mode">, text: string): Promise<never> {
 	writeStartupNotice(parsedArgs, `${chalk.dim(text)}\n`);
 	stopStartupWatchdog();
-	process.exit(0);
+	return postmortem.exitAfterCleanup(0);
 }
 
 function unknownErrorMessage(error: unknown): string {
@@ -337,18 +337,24 @@ function applyProtocolDefaults(host: ProtocolHost, targetSettings: Settings): vo
 	}
 }
 
+// From `createSessionManager` on, a launch may hold its session's lease (SQL storage). Its exits go through
+// `postmortem.exitAfterCleanup`, whose cleanup gives the lease back before the process ends, and never through a
+// bare `process.exit`, which starts that cleanup without waiting for it and leaves the row until it expires.
+
 /** `--no-ui` only applies to RPC modes; reject it elsewhere (exit 1). */
-function rejectNoUiWithoutRpc(args: Pick<Args, "noUi" | "mode">): void {
-	if (args.noUi && !isRpcMode(args.mode)) exitWithError("Error: --no-ui requires --mode rpc or --mode rpc-ui");
+async function rejectNoUiWithoutRpc(args: Pick<Args, "noUi" | "mode">): Promise<void> {
+	if (args.noUi && !isRpcMode(args.mode)) {
+		await exitWithError("Error: --no-ui requires --mode rpc or --mode rpc-ui");
+	}
 }
 
 /** Fail an interactive launch whose stdin is not a terminal: the TUI cannot run there. */
-function exitWithoutTerminal(): never {
+function exitWithoutTerminal(): Promise<never> {
 	process.stderr.write(
 		`${chalk.red("Error: interactive mode requires a terminal, but stdin is not a TTY.")}\n` +
 			`Pass a prompt (\`${APP_NAME} -p "…"\`), pipe one on stdin, or use \`--mode rpc\`.\n`,
 	);
-	process.exit(2);
+	return postmortem.exitAfterCleanup(2);
 }
 
 /** Reads a non-TTY stdin stream as prompt text. */
@@ -972,7 +978,7 @@ async function exitOnSessionResolutionError<T>(fn: () => T | Promise<T>): Promis
 		if (!(error instanceof SessionResolutionError)) throw error;
 		process.stderr.write(`${chalk.red(`Error: ${error.message}`)}\n`);
 		if (error.hint) process.stderr.write(`${chalk.dim(error.hint)}\n`);
-		process.exit(1);
+		return postmortem.exitAfterCleanup(1);
 	}
 }
 
@@ -1671,7 +1677,7 @@ export async function buildSessionOptions(
 		if (resolved.warning) warn(resolved.warning);
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
 		if (resolved.disabledProvider !== undefined) {
-			exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+			return exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
@@ -1694,11 +1700,11 @@ export async function buildSessionOptions(
 				// Extensions may still register the model: defer resolution until they load.
 				options.modelPattern = selector;
 			} else {
-				exitWithError(resolved.error);
+				return exitWithError(resolved.error);
 			}
 		} else if (resolved.model) {
 			const speedError = speed && modelSpeedError(resolved.model, speed);
-			if (speedError) exitWithError(speedError);
+			if (speedError) return exitWithError(speedError);
 			options.model = resolved.model;
 			if (resolved.configuredRole) options.modelRole = resolved.configuredRole;
 			options.rebindModelAfterDiscovery = true;
@@ -1850,7 +1856,7 @@ export async function runRootCommand(
 		try {
 			await logger.time("applyStartupCwd", applyStartupCwd, parsedArgs);
 		} catch (error: unknown) {
-			exitWithError(`Error: ${errorMessage(error)}`);
+			return exitWithError(`Error: ${errorMessage(error)}`);
 		}
 
 		const notifs: (InteractiveModeNotify | null)[] = [];
@@ -1879,17 +1885,17 @@ export async function runRootCommand(
 				const { exportFromFile } = await import("./export/html");
 				result = await exportFromFile(parsedArgs.export, parsedArgs.messages[0]);
 			} catch (error: unknown) {
-				exitWithError(`Error: ${error instanceof Error ? error.message : "Failed to export session"}`);
+				return exitWithError(`Error: ${error instanceof Error ? error.message : "Failed to export session"}`);
 			}
 			writeStartupNotice(parsedArgs, `Exported to: ${result}\n`);
 			process.exit(0);
 		}
 
 		if (isRpcMode(parsedArgs.mode) && parsedArgs.fileArgs.length > 0) {
-			exitWithError("Error: @file arguments are not supported in RPC mode");
+			return exitWithError("Error: @file arguments are not supported in RPC mode");
 		}
 		// A pending invalid `--mode` leaves `mode` unset: the post-extension recheck reports it first.
-		if (parsedArgs.invalidFlagValues.length === 0) rejectNoUiWithoutRpc(parsedArgs);
+		if (parsedArgs.invalidFlagValues.length === 0) await rejectNoUiWithoutRpc(parsedArgs);
 		if (!parsedArgs.help && !isBunTestRuntime()) {
 			syncRelayInstallsOnStartup();
 			// Sessions answer `omp debug <action> <pid>`; one-shot subcommands never advertise it.
@@ -1945,7 +1951,7 @@ export async function runRootCommand(
 			parsedArgs.unrecognizedFlags.length === 0 &&
 			parsedArgs.invalidFlagValues.length === 0
 		) {
-			exitWithoutTerminal();
+			return exitWithoutTerminal();
 		}
 		setInteractiveHost(isInteractive);
 		if (!isInteractive) stopPendingStartupComposer();
@@ -1964,7 +1970,7 @@ export async function runRootCommand(
 		} catch (error) {
 			const message = await describeAuthBrokerStartupError(error);
 			if (message === null) throw error;
-			exitWithError(`Error: ${message}`);
+			return exitWithError(`Error: ${message}`);
 		}
 
 		// Runtime overrides (not persisted). `--auto-approve`/`--yolo` without `--approval-mode` sets yolo so
@@ -2014,7 +2020,7 @@ export async function runRootCommand(
 						? `Model preset not found: ${parsedArgs.preset}`
 						: `Model preset "${parsedArgs.preset}" is malformed: ${presetResult.reason}`;
 				// The flag value and a malformed project role key reach the terminal verbatim: sanitize them.
-				exitWithError(sanitizeDisplayWarnings([rawMessage])[0] ?? rawMessage);
+				return exitWithError(sanitizeDisplayWarnings([rawMessage])[0] ?? rawMessage);
 			}
 			presetThinkingLevel = presetResult.defaultThinkingLevel;
 		}
@@ -2110,7 +2116,7 @@ export async function runRootCommand(
 			} catch (error) {
 				throw new SessionResolutionError(`Failed to list ${sourceName} sessions: ${errorMessage(error)}`);
 			}
-			if (foreignSessions.length === 0) exitWithNotice(parsedArgs, `No ${sourceName} sessions found`);
+			if (foreignSessions.length === 0) return exitWithNotice(parsedArgs, `No ${sourceName} sessions found`);
 			pauseStartupWatchdog();
 			let selected: SessionInfo | null;
 			try {
@@ -2131,7 +2137,7 @@ export async function runRootCommand(
 			} finally {
 				resumeStartupWatchdog();
 			}
-			if (!selected) exitWithNotice(parsedArgs, `No ${sourceName} session selected`);
+			if (!selected) return exitWithNotice(parsedArgs, `No ${sourceName} session selected`);
 			const foreignSession = foreignSessions.find(
 				session => session.id === selected.id && session.path === selected.path,
 			);
@@ -2193,7 +2199,7 @@ export async function runRootCommand(
 
 		// The user declined the missing-directory move: exit instead of falling through to a new session.
 		if (typeof parsedArgs.resume === "string" && !sessionManager) {
-			exitWithNotice(parsedArgs, "Resume cancelled: session was not moved.");
+			return exitWithNotice(parsedArgs, "Resume cancelled: session was not moved.");
 		}
 
 		// `--resume` without a value opens the picker. Under --no-session the deferred persistence check
@@ -2215,7 +2221,7 @@ export async function runRootCommand(
 					"SessionManager.listAllForPicker",
 					SessionManager.listAllForPicker,
 				);
-				if (preloadedAllSessions.sessions.length === 0) exitWithNotice(parsedArgs, "No sessions found");
+				if (preloadedAllSessions.sessions.length === 0) return exitWithNotice(parsedArgs, "No sessions found");
 			}
 			pauseStartupWatchdog();
 			const selectSessionImpl = deps.selectSession ?? (await loadSessionPicker());
@@ -2224,22 +2230,30 @@ export async function runRootCommand(
 				allSessions: preloadedAllSessions,
 			});
 			resumeStartupWatchdog();
-			if (!picked) exitWithNotice(parsedArgs, "No session selected");
+			if (!picked) return exitWithNotice(parsedArgs, "No session selected");
 			// A preliminary row (indexed title, no content read) lacks the recorded cwd the stranded check needs.
 			const selected = (await readSessionInfo(picked.path)) ?? picked;
 			const continuation = await findSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
-			const manager = await exitOnSessionResolutionError(async () =>
-				claimOpenedSession(
-					await forkIfMovedAwayUnlessExclusive(
-						(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
-							? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-							: await SessionManager.open(chosen.path),
-						parsedArgs.sessionDir,
+			// Reuse the auto-resumed manager when picked again; otherwise claim the pick before closing the old one.
+			const replaced = sessionManager;
+			let manager: SessionManager;
+			if (replaced !== undefined && replaced.getSessionFile() === chosen.path) {
+				manager = replaced;
+			} else {
+				manager = await exitOnSessionResolutionError(async () =>
+					claimOpenedSession(
+						await forkIfMovedAwayUnlessExclusive(
+							(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
+								? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
+								: await SessionManager.open(chosen.path),
+							parsedArgs.sessionDir,
+						),
 					),
-				),
-			);
+				);
+				if (replaced) await replaced.close();
+			}
 			sessionManager = manager;
 			// A relocated session's `chosen.cwd` is its gone directory: missing, so the launch cwd stays.
 			await adoptResumedProject(manager, chosen.cwd || manager.getRecordedCwd() || manager.getCwd());
@@ -2342,7 +2356,7 @@ export async function runRootCommand(
 								hydrateLaunchModelCaches,
 							)
 						: { error: API_KEY_REQUIRES_MODEL };
-				if ("error" in launchKey) exitWithError(launchKey.error);
+				if ("error" in launchKey) return exitWithError(launchKey.error);
 				apiKeyProvider = launchKey.provider;
 			}
 			if (apiKeyProvider) authStorage.keys.setRuntime(apiKeyProvider, parsedArgs.apiKey);
@@ -2372,7 +2386,7 @@ export async function runRootCommand(
 				(sessionOptions.additionalExtensionPaths?.length ?? 0) === 0 &&
 				reportInvalidFlagValues(parsedArgs)
 			) {
-				process.exit(2);
+				return postmortem.exitAfterCleanup(2);
 			}
 			const createAcpSession = createAcpSessionFactory({
 				baseOptions: sessionOptions,
@@ -2433,8 +2447,8 @@ export async function runRootCommand(
 		// unrecognized token would otherwise leak a positional as the prompt and start a real session (#2459).
 		const invalidValues = reportInvalidFlagValues(initialArgs);
 		const unknownFlags = reportUnrecognizedFlags(initialArgs);
-		if (invalidValues || unknownFlags) process.exit(2);
-		rejectNoUiWithoutRpc(parsedArgs);
+		if (invalidValues || unknownFlags) return postmortem.exitAfterCleanup(2);
+		await rejectNoUiWithoutRpc(parsedArgs);
 		validateRestorePrompt(initialArgs);
 		if (initialArgs.goal !== undefined) {
 			validateGoalStartup(
@@ -2445,7 +2459,7 @@ export async function runRootCommand(
 			);
 		}
 		if (autoPrintNeedsArgPrompt && initialArgs.messages.length === 0 && initialArgs.fileArgs.length === 0) {
-			exitWithoutTerminal();
+			return exitWithoutTerminal();
 		}
 		const processedFiles =
 			initialArgs.fileArgs.length > 0
@@ -2716,12 +2730,12 @@ export async function runRootCommand(
 				process.stderr.write(
 					`\nRun \`${APP_NAME} models find <pattern>\` to search, or \`${APP_NAME} models\` to list all.\n`,
 				);
-				process.exit(1);
+				return postmortem.exitAfterCleanup(1);
 			}
 			process.stderr.write(`${chalk.yellow("\nSet an API key environment variable:")}\n`);
 			process.stderr.write("  ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, etc.\n");
 			process.stderr.write(`${chalk.yellow(`\nOr create ${ModelsConfigFile.path()}`)}\n`);
-			process.exit(1);
+			return postmortem.exitAfterCleanup(1);
 		}
 
 		if (isRpcMode(mode) || isInteractive) {
@@ -2755,7 +2769,7 @@ export async function runRootCommand(
 
 			if ($env.PI_TIMING) {
 				logger.printTimings("interactive handoff, before TUI");
-				if (logger.shouldExitAfterTimings()) process.exit(0);
+				if (logger.shouldExitAfterTimings()) return postmortem.exitAfterCleanup(0);
 			}
 			const startupLease = takeStartupComposerLease();
 			try {
