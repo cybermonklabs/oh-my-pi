@@ -32,6 +32,7 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
 import { TIER_RANK } from "../tools/approval";
 import { UrlContainmentError } from "./filesystem-resource";
 import { parseInternalUrl } from "./parse";
@@ -223,6 +224,28 @@ function childEntries(leaves: Iterable<string>, url: string): Map<string, ShellF
 		}
 	}
 	return entries;
+}
+
+/** Texts at least this long (in UTF-16 units) share their encoded bytes; see {@link encodeResourceText}. */
+const SHARED_BYTES_MIN_LENGTH = 1024 * 1024;
+
+/**
+ * The encoded bytes of each large resource text that a node holds, by the text itself. Concurrent
+ * greps of one large resource (a pull request's whole diff) look its node up several times each;
+ * they share one copy of its bytes instead of encoding the text again at every lookup. The map
+ * keeps no bytes alive, and an entry leaves once its bytes are collected, so the map keeps no
+ * text alive past the nodes that hold its bytes.
+ */
+const sharedTextBytes = new WeakValueMap<string, Uint8Array>();
+
+/** A resource text's UTF-8 bytes. A large text's bytes are shared while a node holds them; nodes never write their bytes. */
+function encodeResourceText(text: string): Uint8Array {
+	if (text.length < SHARED_BYTES_MIN_LENGTH) return Buffer.from(text, "utf-8");
+	const held = sharedTextBytes.get(text);
+	if (held) return held;
+	const bytes = Buffer.from(text, "utf-8");
+	sharedTextBytes.set(text, bytes);
+	return bytes;
 }
 
 async function isHostDirectory(hostPath: string): Promise<boolean> {
@@ -727,7 +750,7 @@ export class InternalUrlFilesystem {
 			const leaves = await this.#enumerated(target.scheme);
 			const content = leaves.get(url);
 			if (content !== undefined) {
-				return { kind: "virtual", url, spec, directory: false, bytes: Buffer.from(content, "utf-8") };
+				return { kind: "virtual", url, spec, directory: false, bytes: encodeResourceText(content) };
 			}
 			const entries = childEntries(leaves.keys(), url);
 			if (entries.size > 0 || url === `${target.scheme}://`) {
@@ -753,7 +776,7 @@ export class InternalUrlFilesystem {
 				sourcePath: resource.sourcePath,
 			};
 		}
-		return { kind: "virtual", url, spec, directory: false, bytes: Buffer.from(resource.content, "utf-8") };
+		return { kind: "virtual", url, spec, directory: false, bytes: encodeResourceText(resource.content) };
 	}
 
 	#enumerated(scheme: string): Promise<Map<string, string>> {
