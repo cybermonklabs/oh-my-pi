@@ -204,14 +204,14 @@ describe("a copy of a session that holds a change disabling a tool", () => {
 			showWarning: () => {},
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
-		const parentRequests = gateway.requests.length;
 		setClock(2 * MINUTE_MS);
 		await new TanCommandController(context).start("Check the deploy host");
+		const cloneRequests = gateway.requests.length;
 		if (!runJob) throw new Error("Tan did not register its job");
 		await runJob();
 
 		const [first] = gateway.requests;
-		const clone = gateway.requests[parentRequests];
+		const clone = gateway.requests[cloneRequests];
 		if (!clone) throw new Error("Expected the clone's request");
 		// Preconditions: the session's first prompt lists and declares `grep`; the clone, under the gate, declares no
 		// `grep`.
