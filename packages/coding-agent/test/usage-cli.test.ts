@@ -737,15 +737,20 @@ describe("formatUsageBreakdown", () => {
 				cause: "oauth refresh failed: expired subscription",
 			},
 		];
-		const text = stripVTControlCharacters(formatUsageBreakdown([], [active], Date.now(), undefined, disabled));
+		const text = stripVTControlCharacters(
+			formatUsageBreakdown([], [active], Date.now(), undefined, actionableDisables(disabled, [active])),
+		);
 		expect(text).toContain("✗ shared@example.test · org-dead — disabled");
+		const restoredAccounts = [
+			{ ...active, orgId: "org-dead", identityKey: resolveCredentialIdentityKey("anthropic", failed)! },
+		];
 		const restored = stripVTControlCharacters(
 			formatUsageBreakdown(
 				[],
-				[{ ...active, orgId: "org-dead", identityKey: resolveCredentialIdentityKey("anthropic", failed)! }],
+				restoredAccounts,
 				Date.now(),
 				undefined,
-				disabled,
+				actionableDisables(disabled, restoredAccounts),
 			),
 		);
 		expect(restored).not.toContain("— disabled");
