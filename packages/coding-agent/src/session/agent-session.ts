@@ -280,6 +280,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
 import rewindReportTemplate from "../prompts/system/rewind-report.md" with { type: "text" };
 import sessionStopBlockedPrompt from "../prompts/system/session-stop-blocked.md" with { type: "text" };
+import sessionPersistenceErrorPrompt from "../prompts/system/session-persistence-error.md" with { type: "text" };
 import sideChannelNoToolsReminder from "../prompts/system/side-channel-no-tools.md" with { type: "text" };
 import titleCardPrompt from "../prompts/system/title-card.md" with { type: "text" };
 import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text" };
@@ -3896,6 +3897,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
+		this.addDisposer(this.sessionManager.onPersistenceError(() => this.#queuePersistenceFailureMessage()));
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
@@ -8458,9 +8460,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// superseding queued tail work and fencing already-running atomic
 		// rewrites at their commit guard; hot-path appends drained above are
 		// already durable, and close() (scheduled post-seal) still flushes and
-		// closes the writer.
-		this.sessionManager.seal();
-		await this.sessionManager.close();
+		// closes the writer. A caller that stays open after a failed close seals
+		// with keepEntries, so the end of a held close's send leaves the manager's
+		// entries too (see SessionManager.seal); after a close that lands, the
+		// release below still drops them.
+		this.sessionManager.seal({ keepEntries: options.keepTranscriptAfterFailedClose === true });
+		let closeError: { error: unknown } | undefined;
+		try {
+			await this.sessionManager.close();
+		} catch (error) {
+			closeError = { error };
+		}
 
 		// Release retained conversation memory. dispose() is terminal, and every
 		// revival path reopens the transcript from disk (AgentLifecycleManager
@@ -8468,7 +8478,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// dead weight from here on. Dropping it lets a parked subagent's session
 		// graph shed its heavy payloads even while the lifecycle adoption record's
 		// reviver closure still references the session object. Fixes #8003.
-		this.#releaseRetainedSessionMemory();
+		// A close that failed releases the same: nothing writes a sealed manager's
+		// entries, except the send of a transcript a close the store refused for
+		// an outage holds (SessionManager.holdsTranscript), which keeps the
+		// manager's entries until it lands or ends. A caller that stays open
+		// after a failed close (the interactive mode, whose user may still
+		// `/export` or `/dump` the session) keeps both copies instead, the
+		// manager's also after a held send ends (the keepEntries seal above).
+		const keepAll = closeError !== undefined && options.keepTranscriptAfterFailedClose === true;
+		if (!keepAll) this.#releaseRetainedSessionMemory({ keepTranscript: this.sessionManager.holdsTranscript() });
 		// A run past the deadline may still resolve keys, so the account pools
 		// are lifted only once the run has settled: here when it drained,
 		// otherwise in the deferred pass below. Each lease lifts only the
@@ -8489,21 +8507,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void (async () => {
 				await this.agent.waitForIdle();
 				await this.#drainInFlightEventHandlers();
-				this.#releaseRetainedSessionMemory();
+				if (!keepAll) {
+					this.#releaseRetainedSessionMemory({ keepTranscript: this.sessionManager.holdsTranscript() });
+				}
 				this.#accountPoolScope?.release();
 			})().catch(error => logger.warn("Deferred dispose finalization failed", { error: String(error) }));
 		}
+		if (closeError) throw closeError.error;
 	}
 
-	/** Drop the in-memory conversation state and edit snapshots after the terminal dispose flush. */
-	#releaseRetainedSessionMemory(): void {
+	/**
+	 * Drop the in-memory conversation state and edit snapshots after the terminal dispose flush. With
+	 * `keepTranscript`, the session manager keeps its entries: a close the store refused holds them for a
+	 * later send.
+	 */
+	#releaseRetainedSessionMemory(options: { keepTranscript?: boolean } = {}): void {
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
 		this.#prunedTerminalFailure = undefined;
 		this.#tools.releaseRestoredTranscript();
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
-		this.sessionManager.releaseRetainedEntries();
+		if (!options.keepTranscript) this.sessionManager.releaseRetainedEntries();
 		(this.editStore ??= new EditStore()).close();
 		for (const release of this.#retainedMemoryReleases) release();
 		this.#lastRequestArm = undefined;
@@ -8657,6 +8682,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
 		this.sessionManager.appendResetBoundary();
+		// The manager reports a latched persistence failure once. A clear removes
+		// its previous hidden warning with the old context. Check only after the
+		// boundary append, whose full rewrite may already have recovered.
+		if (this.sessionManager.getPersistenceFailure()) this.#queuePersistenceFailureMessage();
 
 		resetCapabilities();
 		this.#transcriptEpoch++;
@@ -11721,8 +11750,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Reserve a position for notices derived from the context after maintenance.
 			const hiddenNoticeIndex = messages.length;
 			messages.push(message);
-			// Inject any pending "nextTurn" messages as context alongside the user message
+			// Inject pending "nextTurn" messages as context alongside the user message.
 			for (const msg of this.#pendingNextTurnMessages) {
+				if (msg.customType === "session-persistence-error" && !this.sessionManager.getPersistenceFailure())
+					continue;
 				messages.push(msg);
 			}
 			this.#pendingNextTurnMessages = [];
@@ -12788,6 +12819,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	queueDeferredMessage(message: CustomMessage): void {
 		this.#queueHiddenNextTurnMessage(message, true);
+	}
+
+	#queuePersistenceFailureMessage(): void {
+		// The failure observer and the post-/clear check can both report one
+		// failure (a reset boundary whose own append is the first to fail).
+		if (this.#pendingNextTurnMessages.some(message => message.customType === "session-persistence-error")) return;
+		this.#queueHiddenNextTurnMessage(
+			{
+				role: "custom",
+				customType: "session-persistence-error",
+				content: prompt.render(sessionPersistenceErrorPrompt),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			},
+			false,
+		);
 	}
 
 	/**

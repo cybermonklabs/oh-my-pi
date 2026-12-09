@@ -15,6 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getTestModel } from "./helpers/model-fixtures";
+import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
 
 const openaiModel = getTestModel("openai", model => model.api === "openai-responses" && model.reasoning);
 const alternateOpenaiModel = getTestModel(
@@ -171,7 +172,7 @@ async function persist(dir: string, populate: (sm: SessionManager) => void): Pro
 }
 
 async function editExternally(file: string, dir: string, edit: (sm: SessionManager) => void): Promise<void> {
-	const sm = await SessionManager.open(file, dir);
+	const sm = await SessionManager.open(file, dir, new UnleasedSessionStorage());
 	edit(sm);
 	await sm.flush();
 	await sm.close();

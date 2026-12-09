@@ -16,7 +16,7 @@ import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import type { Settings } from "../config/settings";
 import { worktreeFamily } from "../worktree/worktrees";
-import { defaultSessionStorage, type SessionStorage } from "./session-storage";
+import { defaultSessionStorage, isSessionStoreWriteRefusal, type SessionStorage } from "./session-storage";
 
 const migratedSessionRoots = new Set<string>();
 const migratingSessionRoots = new Map<string, Promise<void>>();
@@ -404,7 +404,14 @@ function* prepareProjectSessionDir(
 	if (requestedRoot !== sessionsRoot && path.resolve(requestedRoot) === sessionsRoot) {
 		sessionDir = path.join(requestedRoot, encodedDirName);
 	}
-	storage.ensureDirSync(sessionDir);
+	try {
+		storage.ensureDirSync(sessionDir);
+	} catch (error) {
+		// A store that refuses the directory refuses the session's writes too;
+		// the first one makes it, and its refusal is reported and retried as any
+		// refused write is. Any other error stops the caller, as before.
+		if (!isSessionStoreWriteRefusal(error)) throw error;
+	}
 	return sessionDir;
 }
 

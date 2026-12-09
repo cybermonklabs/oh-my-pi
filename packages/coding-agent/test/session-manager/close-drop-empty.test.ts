@@ -7,6 +7,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { UnleasedSessionStorage } from "../helpers/unleased-session-storage";
 
 const MODEL = "hai-proxy/anthropic--claude-4.6-opus";
 
@@ -124,7 +125,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			keepDraft: "draft A",
 			storage: new SignalingDeleteStorage(attemptPath),
 		});
-		const termB = SessionManager.create(tempDir.path(), tempDir.path());
+		const termB = SessionManager.create(tempDir.path(), tempDir.path(), new UnleasedSessionStorage());
 		await termB.setSessionFile(file);
 		expect(await termB.consumeDraft()).toBe("draft A");
 

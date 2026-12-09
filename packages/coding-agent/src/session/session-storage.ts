@@ -214,6 +214,22 @@ export function sessionLeaseRoot(file: string): { id: string; stem: string } | u
 
 /** How a caller holds a session's ownership claim; see {@link SessionStorage.claimSession}. */
 export interface SessionClaimOptions {
+	/**
+	 * The caller appends to the journal for as long as it holds the claim, so
+	 * it is the journal's one writer: a second writer in this process is
+	 * refused rather than admitted beside the first.
+	 */
+	writer?: boolean;
+	/**
+	 * Take a writer slot beside the writer that already holds this journal,
+	 * for a manager taking the journal over from it rather than opening the
+	 * session a second time ({@link SessionManager.cloneCurrentSession}).
+	 * Honoured only when the current writer appends to the same file: a second
+	 * writer on another path under one session id is the copy this refuses.
+	 * Each holder releases its own slot, so the journal reads live until the
+	 * last of them lets go.
+	 */
+	handover?: boolean;
 	/** Working directory of an unpublished file session, recorded for draft moves. */
 	draftCwd?: string;
 	/** Additional directories of that unpublished file session. */
@@ -233,6 +249,140 @@ export interface SessionAcquireOptions {
 	onWait?: (holder: SessionClaimHolder) => void;
 	/** Called when the claim, once held, is lost to another holder. */
 	onLost?: () => void;
+}
+
+/**
+ * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
+ * now) ends when the store comes back, so a session waits for a write to land on the same store. A
+ * permission refusal (a directory or database the process may not write, a read-only mount) ends only
+ * when someone changes the permission, which no write of another session shows: the session starts, and
+ * only its own writes try again.
+ */
+type StoreRefusal = "outage" | "permission";
+
+/**
+ * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
+ * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
+ * closed or not answered; and a SQLite database that is full, or read-only.
+ */
+const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
+	ENOSPC: "outage",
+	EDQUOT: "outage",
+	EROFS: "permission",
+	EACCES: "permission",
+	EPERM: "permission",
+	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
+	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
+	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	SQLITE_FULL: "outage",
+	SQLITE_READONLY: "permission",
+};
+/**
+ * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
+ * read-only transaction (25006, a pooled backend left read-only), a full disk (53100), too many
+ * connections (53300), and a server that ends or refuses connections (57P01-57P03). PgBouncer forwards a
+ * server's login error to its clients with the server's SQLSTATE, except 57P03, for which they wait.
+ */
+const STORE_REFUSED_SQLSTATES: Record<string, true> = {
+	"25006": true,
+	"53100": true,
+	"53300": true,
+	"57P01": true,
+	"57P02": true,
+	"57P03": true,
+};
+/**
+ * PgBouncer sends every error of its own as SQLSTATE 08P01 (protocol violation), which PostgreSQL
+ * sends for a malformed message. These texts mean it cannot reach the server, has no room for the
+ * client or the query, lost the server connection mid-query, or is shutting down, for now; every other
+ * 08P01 is not a refusal. Read from PgBouncer's source at every release from 1.22.0 to 1.26.1; each
+ * text names the releases that send it and where it is in 1.26.1.
+ */
+const PGBOUNCER_REFUSALS: readonly string[] = [
+	// 1.22.0 and later, janitor.c:344: a query waited query_wait_timeout for a server.
+	"query_wait_timeout",
+	// 1.22.0 and later, janitor.c:369: a login waited client_login_timeout for a server that is down.
+	"client_login_timeout (server down)",
+	// Client limits: max_client_conn since 1.22.0 (client.c:1088), the per-database and per-user
+	// limits since 1.24.0 (client.c:478, :514).
+	"no more connections allowed (max_client_conn)",
+	"client connections exceeded (max_db_client_connections)",
+	"client connections exceeded (max_user_client_connections)",
+	// 1.22.0 and later, server.c:812: the server connection ended mid-query.
+	"server conn crashed?",
+	// 1.23.0 and later, janitor.c:340 and objects.c:811: a client waiting for a server while PgBouncer
+	// shuts down after its servers (SIGINT, SHUTDOWN WAIT_FOR_SERVERS).
+	"server shutting down",
+	// 1.25.0 and later, objects.c:2061: a login while PgBouncer shuts down.
+	"pooler is shutting down",
+];
+/**
+ * The start of the error a client gets while PgBouncer's logins to the server have been failing
+ * (server_login_retry, objects.c:888 in 1.26.1). 1.22.0 to 1.23.1 send "server login has been failing,
+ * try again later (server_login_retry)"; 1.24.0 and later "server login has been failing, cached error:
+ * <the last failed server connection's reason> (server_login_retry)". Outside a replication pool, a
+ * login the server rejects leaves the server's own error text as that reason (server.c:193-194 in
+ * 1.26.1), a wrong password's among them, so a write that meets this text reads as a store that is
+ * down, as with the 1.22.0 text. The clients waiting when the server rejects the login get the server's
+ * own SQLSTATE first (kill_pool_logins, server.c:74-117): 28P01 for a wrong password, which is no
+ * refusal, so a close that meets it is not held.
+ */
+const PGBOUNCER_LOGIN_RETRY = "server login has been failing";
+
+/** Whether PgBouncer's 08P01 text `message` is one of {@link PGBOUNCER_REFUSALS} or a login retry. */
+function isPgBouncerRefusal(message: string): boolean {
+	return message.startsWith(PGBOUNCER_LOGIN_RETRY) || PGBOUNCER_REFUSALS.includes(message);
+}
+
+/** A write conflict and a held publish lock are faults in who writes, never the store refusing. */
+function isWriterFault(error: unknown): boolean {
+	return error instanceof SessionWriteConflictError || error instanceof SessionLockError;
+}
+
+/**
+ * Whether `error` is the session store refusing a write, as opposed to a fault in the write itself or
+ * in who writes. A session keeps its entries in memory through a refusal and writes them once the store
+ * accepts writes again (see {@link isSessionStoreOutage} for which refusals other sessions' writes end).
+ * A write conflict, a held publish lock, a database permission or schema error, a missing path, and
+ * every other error are not refusals. An error that wraps others counts by what it wraps: a failed
+ * repair (an `AggregateError`, such as `SessionPersistenceIndeterminateError`) is a refusal when the
+ * store refused one of the writes it met and none of them was a writer's fault, and an uncoded error is
+ * a refusal when its `cause` is.
+ */
+export function isSessionStoreWriteRefusal(error: unknown): boolean {
+	return refusalOf(error, 0) !== undefined;
+}
+
+/**
+ * Whether `error` is a refusal that ends when the store comes back (a full disk, a store that is down,
+ * busy or read-only for now), so a later write that lands on the same store is the time to try again.
+ * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`) is a refusal but not an outage.
+ */
+export function isSessionStoreOutage(error: unknown): boolean {
+	return refusalOf(error, 0) === "outage";
+}
+
+/** The kind of refusal `error` is, `depth` wrappers in; deeper than four is none. */
+function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
+	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return undefined;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		if (errors.some(isWriterFault)) return undefined;
+		const kinds = errors.map(inner => refusalOf(inner, depth + 1));
+		return kinds.includes("outage") ? "outage" : kinds.includes("permission") ? "permission" : undefined;
+	}
+	const { code } = error as { code?: unknown };
+	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
+	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
+	return code === "ERR_POSTGRES_SERVER_ERROR" && pgSqlStateRefusal(error) ? "outage" : undefined;
+}
+
+/** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
+function pgSqlStateRefusal(error: Error): boolean {
+	const { errno } = error as { errno?: unknown };
+	if (typeof errno !== "string") return false;
+	if (errno === "08P01") return isPgBouncerRefusal(error.message);
+	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 
 /**
@@ -290,7 +440,7 @@ export interface SessionStorage {
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?(path: string, lines: readonly string[], options?: SessionStorageWriteOptions): void;
+	writeLinesSync?(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -342,6 +492,13 @@ export interface SessionStorage {
 	 * them, and reports the conflict instead on backends without it.
 	 */
 	readTextSync?(path: string): string;
+	/**
+	 * Synchronously read the UTF-8 bytes `[start, end)` of the file, or fewer
+	 * when it ends sooner. Optional: `SessionManager` reads back only what
+	 * another writer appended past the bytes it accounts for, and republishes
+	 * instead on backends without it.
+	 */
+	readTextRangeSync?(path: string, start: number, end: number): string;
 	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
 	/**
@@ -361,7 +518,7 @@ export interface SessionStorage {
 	writeText(path: string, content: string): Promise<void>;
 	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?(path: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void>;
+	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
 	rename(path: string, nextPath: string): Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
@@ -393,6 +550,15 @@ export interface SessionStorage {
 	 * holds a different session (another session was moved onto it), so the
 	 * caller's appends would land in that session's journal; `SessionManager`
 	 * then moves its session to a sibling instead of writing that file.
+	 *
+	 * `options.writer` claims as the journal's one writer: it is refused while
+	 * another writer in THIS process holds the session, so two session managers
+	 * can never append to one journal. The one exception is
+	 * {@link SessionClaimOptions.handover}, for a clone taking the same journal
+	 * over from the writer that holds it. Claims without `writer` (a transfer
+	 * guard held across an operation that then opens the session) keep sharing
+	 * the process's lease.
+	 *
 	 * Optional because only backends with a process-owned lock can tell that
 	 * another process writes a session. A backend that can learn only later
 	 * that the claim is not held (SQL storage on PostgreSQL or MySQL, whose
@@ -438,6 +604,15 @@ export interface SessionStorage {
 	 */
 	isSessionOwnedElsewhere?(sessionPath: string): boolean;
 	/**
+	 * Point this process's writer claim for `sessionId` at the file it appends
+	 * to now, after a move carried the journal to a new path. The claim is kept
+	 * (a move must not give the lease up for an instant), only its path
+	 * changes, so a liveness probe still reads the moved journal as the one a
+	 * session here is running rather than a copy of it. Optional, like
+	 * {@link claimSession}, whose claims it retargets.
+	 */
+	retargetWriterClaim?(sessionId: string, sessionPath: string): void;
+	/**
 	 * Give back every claim this process still holds through this storage, whoever took it, within the release's
 	 * bound: for a caller about to end the process by `process.exit`, which runs no asynchronous cleanup. A claim
 	 * found lost or never held deletes nothing. Only SQL storage implements it.
@@ -456,9 +631,14 @@ export interface SessionStorage {
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
 	 * driving a graceful shutdown does not exit while a fire-and-forget
-	 * `writeTextSync` publish is still on the wire.
+	 * `writeTextSync` publish is still on the wire. Rejects with a failure of
+	 * such a publish not reported before: one to `path`, or one to another
+	 * path while no write has landed on the store since it (it may be the
+	 * store refusing every write); with `path` omitted, the first to any path.
+	 * Once a later write lands, another session's failed write is never
+	 * reported to `path`'s drain.
 	 */
-	drain(): Promise<void>;
+	drain(path?: string): Promise<void>;
 }
 
 // FinalizationRegistry to clean up leaked file descriptors
@@ -762,11 +942,24 @@ function publishLockPid(content: string): number | undefined {
 
 /**
  * This process's ownership leases by session id, shared by every
- * `FileSessionStorage` instance: managers in one process share one lease per
- * session and only ever contend with other processes. The OS reclaims a lease
- * when its process exits, so a crashed owner never blocks a later claim.
+ * `FileSessionStorage` instance: one lease per session, so this process only
+ * ever contends with other processes for it. The OS reclaims a lease when its
+ * process exits, so a crashed owner never blocks a later claim.
+ *
+ * `writers` counts the holders that append to the journal while they hold it
+ * (see {@link SessionClaimOptions.writer}), and `writerPath` is the file that
+ * writer appends to. The lease is shared, the writer slot is not: one journal
+ * has one writer in this process, exactly as it has one across processes.
  */
-const sessionLeases = new Map<string, { lease: FileLockHandle; holders: number; draftMarker?: string }>();
+interface SessionLease {
+	lease: FileLockHandle;
+	holders: number;
+	writers: number;
+	writerPath?: string;
+	draftMarker?: string;
+}
+
+const sessionLeases = new Map<string, SessionLease>();
 
 const TEST_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
 
@@ -792,6 +985,69 @@ testSessionOwnersDir();
 
 function sessionOwnersDir(): string {
 	return testSessionOwnersDir() ?? getSessionOwnersDir();
+}
+
+/**
+ * Whether both paths name one file: the same journal reached through a
+ * symlinked session directory, a `--session-dir` that points into the same
+ * tree, or a hard link. Path equality answers the usual case, the inode pair
+ * the rest. A copy of a journal is a different file however much content it
+ * shares, so this — not {@link sessionJournalLiveness}, which is keyed by the
+ * session id both copies carry — is the test for "the journal that session is
+ * writing".
+ */
+export function isSameJournalFile(sessionPath: string, otherPath: string): boolean {
+	if (path.resolve(sessionPath) === path.resolve(otherPath)) return true;
+	try {
+		const here = fs.statSync(sessionPath);
+		const there = fs.statSync(otherPath);
+		return here.ino === there.ino && here.dev === there.dev;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Where the agent loop that writes a journal runs: nowhere (`free`), in this
+ * process on this very file (`here`), in this process on another file that
+ * carries the same session id (`copy`), or in another omp process
+ * (`elsewhere`).
+ */
+export type SessionJournalLiveness = "free" | "here" | "copy" | "elsewhere";
+
+/**
+ * Whether a live agent loop writes the session in the journal at
+ * `sessionPath`, and where it runs. A `free` journal is a parked transcript:
+ * it can be reopened, revived, and offered to peers as revivable. Anything
+ * else belongs to a running session, so a registry ref derived from it would
+ * offer a running agent as a revivable transcript.
+ *
+ * Keyed by the session id in the header — the identity the ownership lease
+ * uses — so one journal reached through a symlink, a hard link, or after a
+ * move gives one answer. A plain copy of a live journal carries that same id,
+ * so it reads as live too; `copy` separates it from the journal this process
+ * actually writes, which `here` names, because only the latter is a session
+ * running here. Across processes the lease carries no path, so a copy of a
+ * journal another process runs is `elsewhere` like the original: nothing may
+ * run a second loop under a session id while the first loop holds it.
+ */
+export function sessionJournalLiveness(sessionPath: string): SessionJournalLiveness {
+	const id = readSessionHeaderIdSync(sessionPath);
+	if (id === undefined) return "free";
+	const held = sessionLeases.get(id);
+	// This process holds the lease. Only a writer is an agent loop appending to
+	// the journal — a transfer guard or a collab replica claim is not — and the
+	// lock below answers "held" for this process's own lease anyway.
+	if (held) {
+		if (held.writers === 0) return "free";
+		return held.writerPath !== undefined && isSameJournalFile(held.writerPath, sessionPath) ? "here" : "copy";
+	}
+	// Observe without taking the lease: a roster probe must not make a
+	// concurrent owner's claim fail and divert its next write to a sibling.
+	// A lock this process cannot probe (`null`, logged with this path) says
+	// nothing about the journal: keep the answer every caller had before the
+	// probe existed rather than hide a transcript behind a broken lock directory.
+	return isSessionLeaseHeld(id, sessionPath) === true ? "elsewhere" : "free";
 }
 
 /**
@@ -848,12 +1104,16 @@ export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null
  * Whether a process, this one included, holds a session's ownership lease,
  * observed without taking it, so it never makes a concurrent claim fork the
  * session (see `isFileLockHeld`). `null` when
- * the lease cannot be probed. Never throws.
+ * the lease cannot be probed; when the caller passes the journal's
+ * `sessionPath`, a debug log records the failure with that path. Never throws.
  */
-export function isSessionLeaseHeld(sessionId: string): boolean | null {
+export function isSessionLeaseHeld(sessionId: string, sessionPath?: string): boolean | null {
 	try {
 		return isFileLockHeld(sessionLeasePath(sessionId, false));
-	} catch {
+	} catch (err) {
+		if (sessionPath !== undefined) {
+			logger.debug("Session ownership lease probe failed", { sessionPath, error: toError(err).message });
+		}
 		return null;
 	}
 }
@@ -946,12 +1206,18 @@ const LINE_STREAM_CHUNK = 1 << 20;
  * Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation.
  * Runs as the `session.rewrite` loop phase.
  */
-function writeLinesToFileSync(target: string, lines: readonly string[]): void {
+function writeLinesToFileSync(target: string, lines: Iterable<string>): void {
 	withLoopPhase("session.rewrite", () => {
 		const fd = fs.openSync(target, "w");
 		try {
 			let chunk = "";
 			for (const line of lines) {
+				if (line.length >= LINE_STREAM_CHUNK) {
+					if (chunk.length > 0) fs.writeFileSync(fd, chunk);
+					chunk = "";
+					fs.writeFileSync(fd, line);
+					continue;
+				}
 				chunk += line;
 				if (chunk.length < LINE_STREAM_CHUNK) continue;
 				fs.writeFileSync(fd, chunk);
@@ -970,15 +1236,24 @@ function writeLinesToFileSync(target: string, lines: readonly string[]): void {
  * A file sink flushes synchronously once its buffer fills, so each run of
  * writes between backpressure waits is a `session.rewrite` loop phase.
  */
-async function writeLinesToFile(target: string, lines: readonly string[]): Promise<void> {
+async function writeLinesToFile(target: string, lines: Iterable<string>): Promise<void> {
 	const sink = Bun.file(target).writer({ highWaterMark: LINE_STREAM_CHUNK });
 	try {
-		let next = 0;
-		while (next < lines.length) {
+		const iterator = lines[Symbol.iterator]();
+		let done = false;
+		while (!done) {
 			let written: number | Promise<number> = 0;
 			pushLoopPhase("session.rewrite");
 			try {
-				while (next < lines.length && typeof written === "number") written = sink.write(lines[next++]);
+				for (;;) {
+					const next = iterator.next();
+					if (next.done) {
+						done = true;
+						break;
+					}
+					written = sink.write(next.value);
+					if (typeof written !== "number") break;
+				}
 			} finally {
 				popLoopPhase();
 			}
@@ -1283,9 +1558,9 @@ export class FileSessionStorage implements SessionStorage {
 	 * spy that intercepts {@link writeTextSync} still sees every full rewrite:
 	 * the lines are then joined and routed through it.
 	 */
-	writeLinesSync(fpath: string, lines: readonly string[], options?: SessionStorageWriteOptions): void {
+	writeLinesSync(fpath: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
 		if (this.writeTextSync !== FileSessionStorage.prototype.writeTextSync) {
-			this.writeTextSync(fpath, lines.join(""), options);
+			this.writeTextSync(fpath, Array.from(lines).join(""), options);
 			return;
 		}
 		this.#publishSync(fpath, tempPath => writeLinesToFileSync(tempPath, lines), options);
@@ -1406,6 +1681,22 @@ export class FileSessionStorage implements SessionStorage {
 		return fs.readFileSync(path, "utf8");
 	}
 
+	readTextRangeSync(path: string, start: number, end: number): string {
+		const fd = fs.openSync(path, "r");
+		try {
+			const buffer = Buffer.allocUnsafe(Math.max(0, end - start));
+			let read = 0;
+			while (read < buffer.length) {
+				const n = fs.readSync(fd, buffer, read, buffer.length - read, start + read);
+				if (n === 0) break;
+				read += n;
+			}
+			return buffer.toString("utf8", 0, read);
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+
 	/** Cut by {@link byteWindow}; a negative offset reads nothing, as Bun's file slice from one always has here. */
 	async readTextFrom(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }> {
 		const { size } = await fsp.stat(path);
@@ -1445,9 +1736,9 @@ export class FileSessionStorage implements SessionStorage {
 	 * subclass or spy that intercepts {@link writeTextAtomic} still sees every
 	 * full rewrite: the lines are then joined and routed through it.
 	 */
-	async writeLinesAtomic(fpath: string, lines: readonly string[], options?: WriteTextAtomicOptions): Promise<void> {
+	async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
 		if (this.writeTextAtomic !== FileSessionStorage.prototype.writeTextAtomic) {
-			return this.writeTextAtomic(fpath, lines.join(""), options);
+			return this.writeTextAtomic(fpath, Array.from(lines).join(""), options);
 		}
 		await this.#publishAtomic(fpath, tempPath => writeLinesToFile(tempPath, lines), options);
 	}
@@ -1647,13 +1938,30 @@ export class FileSessionStorage implements SessionStorage {
 	 * drops a dead owner's claim.
 	 * Never throws: a lock that cannot be taken for another reason counts as
 	 * owned, so it never moves a session off its file.
+	 *
+	 * A writer claim is refused while this process already has a writer on the
+	 * journal, so the caller is diverted to a sibling file exactly as a second
+	 * process is, instead of appending into a journal another session here is
+	 * writing.
 	 */
 	claimSession(sessionId: string, sessionPath: string, options?: SessionClaimOptions): (() => void) | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
+		const writer = options?.writer === true;
 		let held = sessionLeases.get(sessionId);
 		let draftMarker: string | undefined;
-		if (!held) {
+		if (held) {
+			// A handover takes a slot beside the writer of the SAME journal, and
+			// only that: the manager being cloned keeps appending until it moves
+			// on, and each of the two releases its own slot, so the journal reads
+			// live throughout. A writer on any other path under this session id
+			// is the copy the one-writer rule exists to refuse.
+			const handover =
+				options?.handover === true &&
+				held.writerPath !== undefined &&
+				isSameJournalFile(held.writerPath, sessionPath);
+			if (writer && held.writers > 0 && !handover) return null;
+		} else {
 			let lease: FileLockHandle | null;
 			const draftCwd = onDisk === undefined ? options?.draftCwd : undefined;
 			const moveLock = draftCwd === undefined ? undefined : acquireDraftMoveLock();
@@ -1682,15 +1990,25 @@ export class FileSessionStorage implements SessionStorage {
 				moveLock?.release();
 			}
 			if (!lease) return null;
-			held = { lease, holders: 0, draftMarker };
+			held = { lease, holders: 0, writers: 0, draftMarker };
 			sessionLeases.set(sessionId, held);
 		}
 		const claim = held;
 		claim.holders++;
+		if (writer) {
+			claim.writers++;
+			// One writer per journal, so one path: it tells a journal this
+			// process is running from a copy of it that shares the session id.
+			claim.writerPath = sessionPath;
+		}
 		let released = false;
 		return () => {
 			if (released) return;
 			released = true;
+			if (writer) {
+				claim.writers--;
+				if (claim.writers === 0) claim.writerPath = undefined;
+			}
 			if (--claim.holders > 0) return;
 			sessionLeases.delete(sessionId);
 			try {
@@ -1708,6 +2026,11 @@ export class FileSessionStorage implements SessionStorage {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
 		if (sessionId === undefined || sessionLeases.has(sessionId)) return false;
 		return isSessionLeaseHeld(sessionId) === true;
+	}
+
+	retargetWriterClaim(sessionId: string, sessionPath: string): void {
+		const held = sessionLeases.get(sessionId);
+		if (held && held.writers > 0) held.writerPath = sessionPath;
 	}
 
 	/**
@@ -2277,6 +2600,26 @@ export class MemorySessionStorage implements SessionStorage {
 		const entry = this.#files.get(path);
 		if (!entry) throw memoryFileNotFound(path);
 		return materializeMemoryEntry(entry);
+	}
+
+	readTextRangeSync(path: string, start: number, end: number): string {
+		const entry = this.#files.get(path);
+		if (!entry) throw memoryFileNotFound(path);
+		const from = Math.max(0, Math.min(start, entry.size));
+		const to = Math.max(from, Math.min(end, entry.size));
+		let text = "";
+		for (let i = upperBound(entry.cumulativeBytes, from); i < entry.chunks.length; i++) {
+			const chunkStart = i === 0 ? 0 : entry.cumulativeBytes[i - 1];
+			if (chunkStart >= to) break;
+			const chunkEnd = entry.cumulativeBytes[i];
+			text += decodeChunkByteRange(
+				entry.chunks[i],
+				Math.max(from, chunkStart) - chunkStart,
+				Math.min(to, chunkEnd) - chunkStart,
+				chunkEnd - chunkStart,
+			);
+		}
+		return text;
 	}
 
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {

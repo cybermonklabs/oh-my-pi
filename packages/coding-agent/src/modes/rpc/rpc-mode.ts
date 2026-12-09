@@ -2222,13 +2222,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await outputWriter.close();
 				return postmortem.exitAfterCleanup(1);
 			}
-			if (!persistenceFailure || error !== persistenceFailure) throw error;
+			// The latch holds the latest failure, which may not be the one the observer first heard.
+			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+			if (!latched || error !== latched) throw error;
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();
 			try {
-				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
+				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(latched.message));
 			} catch {
 				// A mirror that cannot be written must not cost the exit code.
 			}

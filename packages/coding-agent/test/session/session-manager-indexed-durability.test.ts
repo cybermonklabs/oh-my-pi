@@ -5,34 +5,42 @@
  * next recovery rewrite an impossible `expectedSize` and the CAS rejects it, losing in-memory entries.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SESSION_TAIL_APPEND_CHUNK_BYTES, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { createAssistantMessage } from "../helpers/agent-session-setup";
-
-const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
-const unused = async (): Promise<never> => {
-	throw new Error("not exercised by these tests");
-};
+import { createAssistantMessage as assistantMessage } from "../helpers/agent-session-setup";
+import * as piUtils from "@oh-my-pi/pi-utils";
 
 /** In-memory backend driving the REAL `IndexedSessionStorage` path, with injectable transient failures. */
 class FakeBackend implements SessionStorageBackend {
 	readonly files = new Map<string, string>();
+	/** Number of append publishes the remote backend observed. */
+	appendCalls = 0;
+	/** Number of whole-journal publishes the remote backend observed. */
+	fullWriteCalls = 0;
+	/** Reject the next N append calls with a transient failure. */
 	failAppends = 0;
+	/** When set, let this many append calls land, then reject the next one. */
+	rejectAppendAfter: number | undefined;
+	/** UTF-8 bytes of every append publish that landed. */
+	readonly appendBytes: number[] = [];
+	/** Reject the next N whole-file publishes with a transient failure. */
 	failWrites = 0;
+	/** When set, the next whole-journal publish waits for it before landing; `writeHeld` resolves once one waits. */
 	holdNextWrite: PromiseWithResolvers<void> | undefined;
 	readonly writeHeld = Promise.withResolvers<void>();
 
 	async init(): Promise<void> {}
-	// The backend starts empty, and nothing here reads a session back by slices.
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		return [];
+		return [...this.files].map(([path, content]) => ({ path, size: Buffer.byteLength(content, "utf8"), mtimeMs: 0 }));
 	}
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
@@ -48,11 +56,30 @@ class FakeBackend implements SessionStorageBackend {
 	}
 
 	async append(path: string, line: string): Promise<void> {
-		if (this.failAppends-- > 0) throw new Error("transient backend append failure");
+		this.appendCalls += 1;
+		if (this.failAppends > 0) {
+			this.failAppends -= 1;
+			throw new Error("transient backend append failure");
+		}
+		if (this.rejectAppendAfter !== undefined && this.rejectAppendAfter-- === 0) {
+			this.rejectAppendAfter = undefined;
+			throw new Error("transient backend append failure");
+		}
+		this.appendBytes.push(Buffer.byteLength(line, "utf8"));
 		this.files.set(path, (this.files.get(path) ?? "") + line);
 	}
-	async writeFull(path: string, content: string, _mtimeMs: number, _t?: unknown, expectedSize?: number | null) {
-		if (this.failWrites-- > 0) throw new Error("transient backend write failure");
+	async writeFull(
+		path: string,
+		content: string,
+		_mtimeMs: number,
+		_title?: unknown,
+		expectedSize?: number | null,
+	): Promise<void> {
+		this.fullWriteCalls += 1;
+		if (this.failWrites > 0) {
+			this.failWrites -= 1;
+			throw new Error("transient backend write failure");
+		}
 		const hold = this.holdNextWrite;
 		if (hold) {
 			this.holdNextWrite = undefined;
@@ -60,17 +87,48 @@ class FakeBackend implements SessionStorageBackend {
 			await hold.promise;
 		}
 		const current = this.files.get(path);
-		const actualSize = current === undefined ? null : byteLength(current);
+		const actualSize = current === undefined ? null : Buffer.byteLength(current, "utf8");
 		if (expectedSize !== undefined && actualSize !== expectedSize) {
 			throw new SessionWriteConflictError(path, expectedSize, actualSize);
 		}
 		this.files.set(path, content);
 	}
-	// The manager paths under test never title, truncate, remove, or move a session.
-	updateSessionTitle = unused;
-	truncate = unused;
-	remove = unused;
-	move = unused;
+	// Title changes are represented by journal entries; no separate title metadata is needed in this fixture.
+	async updateSessionTitle(): Promise<void> {}
+	async truncate(path: string): Promise<void> {
+		this.files.set(path, "");
+	}
+	async remove(paths: string[]): Promise<void> {
+		for (const path of paths) this.files.delete(path);
+	}
+	async move(src: string, dst: string): Promise<void> {
+		const content = this.files.get(src);
+		if (content === undefined) throw new Error(`ENOENT: ${src}`);
+		this.files.delete(src);
+		this.files.set(dst, content);
+	}
+}
+
+/** An indexed writer whose accepted append rejects only when a switch drains and closes it. */
+class DrainRejectingIndexedStorage extends IndexedSessionStorage {
+	#publication = Promise.withResolvers<void>();
+	#failure = new Error("transient backend append failure");
+
+	override openWriter(_path: string, _options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) {
+		let open = true;
+		return {
+			append: async (_line: string) => await this.#publication.promise,
+			appendSync: (_line: string) => {},
+			flush: () => this.#publication.promise,
+			isOpen: () => open,
+			close: async () => {
+				open = false;
+				this.#publication.reject(this.#failure);
+				await this.#publication.promise;
+			},
+			getError: () => undefined,
+		};
+	}
 }
 
 /** `materialize` puts the file on disk first; otherwise the first assistant message materializes it. */
@@ -87,7 +145,7 @@ async function setup(materialize: boolean) {
 	const user = (...texts: string[]) => {
 		for (const content of texts) manager.appendMessage({ role: "user", content, timestamp: Date.now() });
 	};
-	const assistant = (text: string) => manager.appendMessage(createAssistantMessage(text));
+	const assistant = (text: string) => manager.appendMessage(assistantMessage(text));
 	/** Flush and drain, tolerating the injected failures. */
 	const settle = async () => {
 		await manager.flush().catch(() => {});
@@ -98,26 +156,117 @@ async function setup(materialize: boolean) {
 	const expectDurable = async (...texts: string[]) => {
 		const body = backend.files.get(sessionFile) ?? "";
 		for (const text of texts) expect(body).toContain(text);
-		expect(durableSize()).toBe(byteLength(body));
+		expect(durableSize()).toBe(Buffer.byteLength(body, "utf8"));
 		await manager.close();
 	};
-	return { backend, manager, sessionFile, user, assistant, settle, durableSize, expectDurable };
+	return { backend, storage, manager, sessionFile, user, assistant, settle, durableSize, expectDurable };
+}
+
+/** Ids of records in `content` whose `parentId` names a record the journal does not hold. */
+function orphanedRecords(content: string): string[] {
+	const records = parseSessionContent(content).entries.slice(1) as SessionEntry[];
+	const ids = new Set(records.map(record => record.id));
+	return records.filter(record => record.parentId !== null && !ids.has(record.parentId)).map(record => record.id);
 }
 
 describe("SessionManager + indexed backend durability", () => {
-	it("counts an append durable only once the backend confirms it, recovering a failed one", async () => {
-		const { backend, user, settle, durableSize, expectDurable } = await setup(true);
+	it("does not advance the durable size before the backend confirms the append", async () => {
+		const { backend, storage, manager } = await setup(true);
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a session file");
+		const before = manager.captureState().expectedDiskSize;
+
+		manager.appendMessage({ role: "user", content: "queued turn", timestamp: Date.now() });
+		// The publish is still on the wire: the durable record must not lead it.
+		expect(manager.captureState().expectedDiskSize).toBe(before);
+
+		await manager.flush();
+		await storage.drain();
+		expect(manager.captureState().expectedDiskSize).toBe(
+			Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8"),
+		);
+		await manager.close();
+	});
+
+	it("keeps a rejected append out of the durable size until a later turn recovers it", async () => {
+		const { backend, storage, manager, sessionFile, user, durableSize } = await setup(true);
 		const before = durableSize();
+		const storedBefore = backend.files.get(sessionFile);
 		backend.failAppends = 1;
 		user("lost turn");
-		// The publish is still on the wire: the durable record must not lead it.
+
+		// Settle the backend rejection without flush()'s missing-entry recovery.
+		await expect(storage.drain()).rejects.toThrow("transient backend append failure");
+		expect(backend.appendCalls).toBe(1);
 		expect(durableSize()).toBe(before);
-		await settle();
-		expect(durableSize()).toBe(before);
-		// The next entry retries the whole in-memory transcript.
+		expect(backend.files.get(sessionFile)).toBe(storedBefore);
+
 		user("recovered turn");
-		await settle();
-		await expectDurable("lost turn", "recovered turn");
+		await manager.flush();
+		await storage.drain();
+		expect(durableSize()).toBe(Buffer.byteLength(backend.files.get(sessionFile) ?? "", "utf8"));
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["lost turn", "recovered turn"]);
+		expect(userTurnsOf(reopened.getEntries())).toEqual(["lost turn", "recovered turn"]);
+		await reopened.close();
+		await manager.close();
+	});
+
+	it("refuses one switch when an indexed append rejects during its writer drain", async () => {
+		const backend = new FakeBackend();
+		const storage = new DrainRejectingIndexedStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		await manager.ensureOnDisk();
+		await storage.drain();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a session file");
+		manager.appendMessage({ role: "user", content: "pending turn", timestamp: Date.now() });
+
+		await expect(manager.newSession()).rejects.toThrow("transient backend append failure");
+
+		const nextSessionFile = await manager.newSession();
+		expect(nextSessionFile).not.toBe(sessionFile);
+	});
+
+	it("continues appending after a rejected maintenance rewrite when earlier turns are durable", async () => {
+		const { backend, storage, manager } = await setup(true);
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a session file");
+
+		manager.appendMessage({ role: "user", content: "durable turn", timestamp: Date.now() });
+		await manager.flush();
+		await storage.drain();
+		const durableEntry = manager
+			.getEntries()
+			.find(entry => entry.type === "message" && entry.message.role === "user");
+		if (!durableEntry || durableEntry.type !== "message" || durableEntry.message.role !== "user") {
+			throw new Error("expected durable user entry");
+		}
+		// Maintenance mutates a turn in place before it requests a full rewrite.
+		durableEntry.message.content = "rewritten durable turn";
+
+		backend.failWrites = 1;
+		await expect(manager.rewriteEntries()).rejects.toThrow("transient backend write failure");
+		await storage.drain().catch(() => {});
+		const fullWritesBeforeRecovery = backend.fullWriteCalls;
+		const appendsBeforeRecovery = backend.appendCalls;
+
+		// Every append-only entry predates the failed rewrite. The next turn must
+		// reach the backend as an append, rather than republishing the journal.
+		manager.appendMessage({ role: "user", content: "recovered turn", timestamp: Date.now() });
+		await manager.flush().catch(() => {});
+		await storage.drain().catch(() => {});
+
+		expect(backend.fullWriteCalls).toBe(fullWritesBeforeRecovery);
+		expect(backend.appendCalls).toBe(appendsBeforeRecovery + 1);
+		const body = backend.files.get(sessionFile) ?? "";
+		expect(body).toContain("durable turn");
+		expect(body).toContain("recovered turn");
+		expect(manager.captureState().expectedDiskSize).toBe(Buffer.byteLength(body, "utf8"));
+		manager.seal();
+		await manager.close();
+		expect(backend.fullWriteCalls).toBe(fullWritesBeforeRecovery);
 	});
 
 	it("keeps a hot append durable through a following atomic batch", async () => {
@@ -201,5 +350,534 @@ describe("SessionManager + indexed backend durability", () => {
 		// The rejected append this test is named for ran.
 		expect(backend.failAppends).toBeLessThanOrEqual(0);
 		await expectDurable("fenced append", "after fenced append", "later turn 1", "later turn 2");
+	});
+
+	// Indexed appends wait for a fenced publish on U instead of racing its
+	// optimistic index with a synchronous rewrite. Both rejection and a
+	// size-changing successful publish must preserve their successors.
+	it.each([
+		{ outcome: "the backend rejects the held publish", rejectPublish: true },
+		{ outcome: "the edited publish succeeds without a self-conflict", rejectPublish: false },
+	])("keeps fenced entries and their successors when $outcome", async ({ rejectPublish }) => {
+		const { backend, storage, manager } = await setup(true);
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a session file");
+		const errors: Error[] = [];
+		manager.onPersistenceError(error => errors.push(error));
+		manager.appendMessage(assistantMessage("seed turn"));
+		manager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
+		await manager.flush();
+		await storage.drain();
+		// An unchanged body is already durable on readback even when its publish
+		// rejects. Publish an edit so the rejection row reaches a real failure.
+		const durable = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "user");
+		if (!durable || durable.type !== "message" || durable.message.role !== "user") {
+			throw new Error("expected durable user entry");
+		}
+		durable.message.content = "pruned before rewrite";
+
+		const fullWritesBefore = backend.fullWriteCalls;
+		const hold = Promise.withResolvers<void>();
+		backend.holdNextWrite = hold;
+		const rewritePublished = manager.rewriteEntries();
+		await backend.writeHeld.promise;
+		manager.appendMessage({ role: "user", content: "fenced append", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "after fenced append", timestamp: Date.now() });
+		if (rejectPublish) hold.reject(new Error("transient backend write failure"));
+		else hold.resolve();
+		if (rejectPublish) await expect(rewritePublished).rejects.toThrow("transient backend write failure");
+		else await rewritePublished;
+		await manager.flush().catch(() => {});
+		await storage.drain().catch(() => {});
+		manager.appendMessage({ role: "user", content: "next turn", timestamp: Date.now() });
+		await manager.flush().catch(() => {});
+		await storage.drain().catch(() => {});
+		await manager.close().catch(() => {});
+
+		expect(orphanedRecords(backend.files.get(sessionFile) ?? "")).toEqual([]);
+		const turns = userTurnsOf((await reopenIndexed(backend, sessionFile)).getBranch());
+		expect(turns.slice(-3)).toEqual(["fenced append", "after fenced append", "next turn"]);
+		if (rejectPublish) expect(errors.length).toBeGreaterThan(0);
+		else {
+			expect(errors).toEqual([]);
+			expect(backend.fullWriteCalls).toBe(fullWritesBefore + 1);
+			expect(turns).toEqual(["pruned before rewrite", "fenced append", "after fenced append", "next turn"]);
+		}
+	});
+
+	it.each(["confirmed", "rejected once"] as const)(
+		"reopens the stored title when seal supersedes the rename's second rewrite and close is %s",
+		async outcome => {
+			const { backend, storage, manager, sessionFile, user } = await setup(true);
+			user("before rewrite");
+			await manager.flush();
+			const hold = Promise.withResolvers<void>();
+			const secondWriteStarted = Promise.withResolvers<void>();
+			const sealed = Promise.withResolvers<void>();
+			const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+			let fullWrites = 0;
+			const publish = spyOn(storage, "writeTextAtomic").mockImplementation(async (requested, content, options) => {
+				if (requested === sessionFile && ++fullWrites === 2) {
+					secondWriteStarted.resolve();
+					await sealed.promise;
+				}
+				return writeTextAtomic(requested, content, options);
+			});
+			backend.holdNextWrite = hold;
+			const rewrite = manager.rewriteEntries();
+			try {
+				await backend.writeHeld.promise;
+				user("waiting turn");
+				const renamed = manager.setSessionName("renamed during the rewrite", "user").catch(() => false);
+				hold.resolve();
+				const sealedAtSecondWrite = await Promise.race([
+					secondWriteStarted.promise.then(() => true),
+					rewrite.then(() => false),
+				]);
+				manager.seal();
+				sealed.resolve();
+				await rewrite;
+				expect(await renamed).toBe(true);
+				expect(sealedAtSecondWrite).toBe(true);
+				if (outcome === "rejected once") {
+					backend.failWrites = 1;
+					await expect(manager.close()).rejects.toThrow("indeterminate");
+				}
+				await manager.close();
+
+				const body = backend.files.get(sessionFile) ?? "";
+				const stored = parseSessionContent(body);
+				expect(stored.titleSlot).toMatchObject({ title: "renamed during the rewrite", source: "user" });
+				// The parser overlays the slot on the header, so inspect the physical header separately.
+				expect(JSON.parse(body.split("\n")[1]!)).toMatchObject({
+					type: "session",
+					title: "renamed during the rewrite",
+					titleSource: "user",
+				});
+				const reopened = await reopenIndexed(backend, sessionFile);
+				expect(reopened.getSessionName()).toBe("renamed during the rewrite");
+				expect(reopened.getHeader()).toMatchObject({
+					title: "renamed during the rewrite",
+					titleSource: "user",
+				});
+				expect(userTurnsOf(reopened.getBranch())).toEqual(["before rewrite", "waiting turn"]);
+				expect(reopened.getEntries().filter(entry => entry.type === "title_change")).toHaveLength(1);
+				expect(orphanedRecords(body)).toEqual([]);
+				await reopened.close();
+			} finally {
+				hold.resolve();
+				sealed.resolve();
+				await rewrite.catch(() => undefined);
+				publish.mockRestore();
+				await manager.close().catch(() => undefined);
+			}
+		},
+	);
+
+	it("refuses a fail-closed open whose row another process deleted during the cwd probe", async () => {
+		const { backend, storage, manager } = await setup(true);
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a session file");
+		manager.appendMessage(assistantMessage("parked turn"));
+		await manager.flush();
+		await storage.drain();
+		await manager.close();
+
+		// A reviver in another process loads its index while the row still exists.
+		const reviverStorage = new IndexedSessionStorage(backend);
+		await reviverStorage.initialize();
+		// The row is deleted while open() awaits the recorded-cwd probe.
+		const probe = spyOn(piUtils, "directoryIsEnterable").mockImplementationOnce(async () => {
+			backend.files.delete(sessionFile);
+			return true;
+		});
+		let failure: unknown;
+		let probes = 0;
+		try {
+			await SessionManager.open(sessionFile, "/sessions/proj", reviverStorage, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+		} catch (error) {
+			failure = error;
+		} finally {
+			probes = probe.mock.calls.length;
+			probe.mockRestore();
+		}
+		expect(probes).toBe(1);
+		expect(piUtils.isEnoent(failure), String(failure)).toBe(true);
+		// Failing closed mints nothing at the deleted path.
+		await reviverStorage.drain();
+		expect(backend.files.has(sessionFile)).toBe(false);
+	});
+});
+
+/** What a restart of `sessionFile` reads from `backend`, through a fresh index. */
+async function reopenIndexed(backend: FakeBackend, sessionFile: string): Promise<SessionManager> {
+	const storage = new IndexedSessionStorage(backend);
+	await storage.initialize();
+	return SessionManager.open(sessionFile, "/sessions/proj", storage, { suppressBreadcrumb: true });
+}
+
+const userTurnsOf = (entries: readonly SessionEntry[]) =>
+	entries.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []));
+
+/** An indexed session whose backend holds an assistant turn and the user turn "before". */
+async function seededIndexedSession() {
+	const made = await setup(true);
+	made.manager.appendMessage(assistantMessage("seed"));
+	made.manager.appendMessage({ role: "user", content: "before", timestamp: Date.now() });
+	await made.manager.flush();
+	await made.storage.drain();
+	const sessionFile = made.manager.getSessionFile();
+	if (!sessionFile) throw new Error("expected a session file");
+	return { ...made, sessionFile };
+}
+
+async function settle(manager: SessionManager, storage: IndexedSessionStorage): Promise<void> {
+	await manager.flush().catch(() => {});
+	await storage.drain().catch(() => {});
+}
+
+describe("indexed session turns while every whole-journal publish fails", () => {
+	it.each([
+		{
+			change: "an in-place entry edit followed by rewriteEntries()",
+			apply: async (manager: SessionManager) => {
+				const entry = manager.getEntries().find(e => e.type === "message" && e.message.role === "user");
+				if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("expected a user entry");
+				entry.message.content = "edited in place";
+				await manager.rewriteEntries().catch(() => {});
+			},
+		},
+		{
+			change: "a header change",
+			apply: async (manager: SessionManager) => {
+				await manager.addWorkspaceDirectory("/extra-workspace-root").catch(() => {});
+			},
+		},
+	])("saves the next turns after $change", async ({ apply }) => {
+		const { backend, storage, manager, sessionFile } = await seededIndexedSession();
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		await apply(manager);
+		await storage.drain().catch(() => {});
+
+		for (const turn of ["t1", "t2", "t3"])
+			manager.appendMessage({ role: "user", content: turn, timestamp: Date.now() });
+		await settle(manager, storage);
+
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getBranch()).slice(-3)).toEqual(["t1", "t2", "t3"]);
+	});
+});
+
+describe("indexed entries that missed the backend while whole-journal publishes fail", () => {
+	it("appends a turn whose append the backend rejected before the next turn", async () => {
+		const { backend, storage, manager, sessionFile } = await seededIndexedSession();
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		backend.failAppends = 1;
+		manager.appendMessage({ role: "user", content: "missing", timestamp: Date.now() });
+		await settle(manager, storage);
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["before", "missing", "after"]);
+		expect(orphanedRecords(backend.files.get(sessionFile) ?? "")).toEqual([]);
+	});
+
+	it("records two turns appended before the first confirms exactly once each", async () => {
+		const { backend, storage, manager, sessionFile } = await seededIndexedSession();
+		manager.appendMessage({ role: "user", content: "t1", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "t2", timestamp: Date.now() });
+		await settle(manager, storage);
+		manager.appendMessage({ role: "user", content: "t3", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getEntries())).toEqual(["before", "t1", "t2", "t3"]);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["before", "t1", "t2", "t3"]);
+	});
+
+	it("re-appends both of two unconfirmed turns once the first one's append is rejected", async () => {
+		const { backend, storage, manager, sessionFile } = await seededIndexedSession();
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		backend.failAppends = 1;
+		manager.appendMessage({ role: "user", content: "t1", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "t2", timestamp: Date.now() });
+		await settle(manager, storage);
+		manager.appendMessage({ role: "user", content: "t3", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getEntries())).toEqual(["before", "t1", "t2", "t3"]);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["before", "t1", "t2", "t3"]);
+	});
+
+	it("lets close() append a turn whose append the backend rejected, while whole-journal publishes fail", async () => {
+		const { backend, manager, sessionFile } = await seededIndexedSession();
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		backend.failAppends = 1;
+		manager.appendMessage({ role: "user", content: "missing", timestamp: Date.now() });
+
+		await expect(manager.close()).resolves.toBeUndefined();
+		const reopened = await reopenIndexed(backend, sessionFile);
+		expect(userTurnsOf(reopened.getBranch())).toEqual(["before", "missing"]);
+	});
+
+	it("keeps a title change on the branch after its append and fallback publish both failed", async () => {
+		const { backend, storage, manager, sessionFile } = await seededIndexedSession();
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		backend.failAppends = 1;
+		await manager.setSessionName("new title", "user").catch(() => false);
+		await settle(manager, storage);
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		const branch = (await reopenIndexed(backend, sessionFile)).getBranch();
+		expect(userTurnsOf(branch)).toEqual(["before", "after"]);
+		expect(branch.at(-2)).toMatchObject({ type: "title_change", title: "new title" });
+	});
+});
+
+describe("an indexed session started while the previous session's publish is still on the wire", () => {
+	it("keeps saving its turns after the previous session's publish confirms, while whole-journal publishes fail", async () => {
+		const backend = new FakeBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		const hold = Promise.withResolvers<void>();
+		backend.holdNextWrite = hold;
+		manager.appendMessage(assistantMessage("previous session"));
+		await backend.writeHeld.promise;
+
+		const next = await manager.newSession();
+		if (!next) throw new Error("expected a new session file");
+		manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		await storage.confirmWrites(next);
+		// The previous session's publish confirms only now, after the new
+		// session has its own durable frontier.
+		hold.resolve();
+		await storage.drain().catch(() => {});
+
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		manager.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+		await expect(manager.flush()).resolves.toBeUndefined();
+		expect(userTurnsOf((await reopenIndexed(backend, next)).getBranch())).toEqual(["first", "second"]);
+	});
+});
+
+/**
+ * Holds the next writer flush's confirmation until released, after the append
+ * itself landed; `undelayedConfirmed` resolves once a flush confirms while
+ * that one is held. `confirmations` holds every flush the manager awaited.
+ */
+class DelayedConfirmationStorage extends IndexedSessionStorage {
+	delayNextConfirmation = false;
+	readonly confirmationHeld = Promise.withResolvers<void>();
+	readonly releaseConfirmation = Promise.withResolvers<void>();
+	readonly undelayedConfirmed = Promise.withResolvers<void>();
+	readonly confirmations: Promise<void>[] = [];
+	#holding = false;
+
+	override openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) {
+		const writer = super.openWriter(path, options);
+		const flush = writer.flush.bind(writer);
+		writer.flush = () => {
+			const delayed = this.delayNextConfirmation;
+			this.delayNextConfirmation = false;
+			const confirmation = (async () => {
+				await flush();
+				if (!delayed) {
+					if (this.#holding) queueMicrotask(() => this.undelayedConfirmed.resolve());
+					return;
+				}
+				this.#holding = true;
+				this.confirmationHeld.resolve();
+				await this.releaseConfirmation.promise;
+				this.#holding = false;
+			})();
+			this.confirmations.push(confirmation);
+			return confirmation;
+		};
+		return writer;
+	}
+}
+
+describe("indexed append confirmations that arrive out of order", () => {
+	it("keep both confirmed turns when a later append fails and whole-journal publishes fail", async () => {
+		const backend = new FakeBackend();
+		const storage = new DelayedConfirmationStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		await manager.ensureOnDisk();
+		manager.appendMessage(assistantMessage("seed"));
+		await manager.flush();
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("expected a session file");
+
+		storage.delayNextConfirmation = true;
+		manager.appendMessage({ role: "user", content: "confirmed late", timestamp: Date.now() });
+		await storage.confirmationHeld.promise;
+		manager.appendMessage({ role: "user", content: "confirmed early", timestamp: Date.now() });
+		// The second append's confirmation settles before the first one's.
+		await storage.undelayedConfirmed.promise;
+		storage.releaseConfirmation.resolve();
+		await manager.flush();
+
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		backend.failAppends = 1;
+		manager.appendMessage({ role: "user", content: "rejected", timestamp: Date.now() });
+		await storage.drain().catch(() => {});
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+
+		await expect(manager.flush()).resolves.toBeUndefined();
+		expect(userTurnsOf((await reopenIndexed(backend, sessionFile)).getBranch())).toEqual([
+			"confirmed late",
+			"confirmed early",
+			"rejected",
+			"after",
+		]);
+	});
+
+	it.each(["working", "failing"] as const)(
+		"keep a turn that confirmed ahead of a held one when a later append is rejected (whole-journal publishes %s)",
+		async rewrites => {
+			const backend = new FakeBackend();
+			const storage = new DelayedConfirmationStorage(backend);
+			await storage.initialize();
+			const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+			await manager.ensureOnDisk();
+			manager.appendMessage(assistantMessage("seed"));
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("expected a session file");
+			if (rewrites === "failing") backend.failWrites = Number.POSITIVE_INFINITY;
+
+			storage.delayNextConfirmation = true;
+			manager.appendMessage({ role: "user", content: "confirmed late", timestamp: Date.now() });
+			await storage.confirmationHeld.promise;
+			manager.appendMessage({ role: "user", content: "confirmed early", timestamp: Date.now() });
+			await storage.undelayedConfirmed.promise;
+			// The backend rejects the next append while the first confirmation is still held.
+			const held = storage.confirmations.length - 2;
+			backend.failAppends = 1;
+			manager.appendMessage({ role: "user", content: "rejected", timestamp: Date.now() });
+			await Promise.allSettled(storage.confirmations.slice(held + 1));
+			storage.releaseConfirmation.resolve();
+			await Promise.allSettled(storage.confirmations);
+
+			manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+			await settle(manager, storage);
+			manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
+			await expect(manager.flush()).resolves.toBeUndefined();
+			expect(userTurnsOf((await reopenIndexed(backend, sessionFile)).getBranch())).toEqual([
+				"confirmed late",
+				"confirmed early",
+				"rejected",
+				"after",
+				"after2",
+			]);
+		},
+	);
+});
+
+describe("an indexed durably discarded entry", () => {
+	async function sessionWithDiscardableTurn() {
+		const session = await seededIndexedSession();
+		const discardedId = session.manager.appendMessage(assistantMessage("discarded turn"));
+		session.manager.appendServiceTierChange({ openai: "priority" });
+		await settle(session.manager, session.storage);
+		return { ...session, discardedId };
+	}
+
+	async function expectDiscardSurvivesRestart(backend: FakeBackend, sessionFile: string, discardedId: string) {
+		const branch = (await reopenIndexed(backend, sessionFile)).getBranch();
+		expect(branch.some(entry => entry.id === discardedId)).toBe(false);
+		expect(branch.flatMap(entry => (entry.type === "service_tier_change" ? [entry.serviceTier] : []))).toContainEqual(
+			{
+				openai: "priority",
+			},
+		);
+		expect(userTurnsOf(branch)).toEqual(["before", "after", "after2"]);
+	}
+
+	it("stays discarded after its publish failed once and the backend healed", async () => {
+		const { backend, storage, manager, sessionFile, discardedId } = await sessionWithDiscardableTurn();
+		backend.failWrites = 1;
+		await manager.discardEntryDurably(discardedId).catch(() => {});
+		await settle(manager, storage);
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId);
+	});
+
+	it("stays discarded when queued behind a held publish and its own publish failed", async () => {
+		const { backend, storage, manager, sessionFile, discardedId } = await sessionWithDiscardableTurn();
+		const hold = Promise.withResolvers<void>();
+		backend.holdNextWrite = hold;
+		const unrelated = manager.rewriteEntries();
+		await backend.writeHeld.promise;
+		const discard = manager.discardEntryDurably(discardedId);
+		backend.failWrites = 1;
+		hold.resolve();
+		await unrelated.catch(() => {});
+		await discard.catch(() => {});
+		await settle(manager, storage);
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		manager.appendMessage({ role: "user", content: "after2", timestamp: Date.now() });
+		await settle(manager, storage);
+
+		await expectDiscardSurvivesRestart(backend, sessionFile, discardedId);
+	});
+});
+
+describe("an indexed backlog of entries the backend rejected", () => {
+	/** About half a MiB serialized: whole entries, several to a chunk. */
+	const payload = "x".repeat(499_000);
+	/** Enough entries for about three chunks. */
+	const backlog = Math.ceil((3 * SESSION_TAIL_APPEND_CHUNK_BYTES) / payload.length);
+	const wholeBacklog = Array.from({ length: backlog }, (_, i) => i);
+
+	/** The backlog indexes the backend holds, in file order, duplicates included. */
+	function backlogOnBackend(backend: FakeBackend, sessionFile: string): number[] {
+		return parseSessionContent(backend.files.get(sessionFile) ?? "").entries.flatMap(entry => {
+			if (entry.type !== "custom" || entry.customType !== "backlog") return [];
+			const data = entry.data;
+			return data && typeof data === "object" && "i" in data && typeof data.i === "number" ? [data.i] : [];
+		});
+	}
+
+	it("is appended in confirmed chunks, and a rejected middle chunk is re-sent from the last confirmed one", async () => {
+		const { backend, storage, manager, sessionFile } = await seededIndexedSession();
+		backend.failWrites = Number.POSITIVE_INFINITY;
+		backend.failAppends = 1;
+		for (let i = 0; i < backlog; i++) manager.appendCustomEntry("backlog", { i, payload });
+		backend.appendBytes.length = 0;
+		// The heal's first chunk lands and its second is rejected.
+		backend.rejectAppendAfter = 1;
+
+		await expect(manager.flush()).rejects.toThrow("transient backend append failure");
+		const kept = backlogOnBackend(backend, sessionFile);
+		expect(kept.length).toBeGreaterThan(0);
+		expect(kept.length).toBeLessThan(backlog);
+		expect(kept).toEqual(wholeBacklog.slice(0, kept.length));
+
+		await expect(manager.flush()).resolves.toBeUndefined();
+		expect(backlogOnBackend(backend, sessionFile)).toEqual(wholeBacklog);
+		expect(Math.max(...backend.appendBytes)).toBeLessThanOrEqual(
+			SESSION_TAIL_APPEND_CHUNK_BYTES + payload.length + 1024,
+		);
+
+		// The frontier covers the whole journal, so the next turn is a plain
+		// append although every whole-journal publish still fails.
+		manager.appendMessage({ role: "user", content: "after", timestamp: Date.now() });
+		await expect(manager.flush()).resolves.toBeUndefined();
+		await storage.drain();
+		const branch = (await reopenIndexed(backend, sessionFile)).getBranch();
+		expect(userTurnsOf(branch)).toEqual(["before", "after"]);
+		expect(branch.at(-2)).toMatchObject({ type: "custom", data: { i: backlog - 1 } });
 	});
 });

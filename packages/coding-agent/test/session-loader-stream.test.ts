@@ -186,8 +186,8 @@ describe("visitEntriesFromFileStream", () => {
 		let bytesRead = 0;
 		await sessionLoader.visitEntriesFromFileStream(file, () => {}, {
 			maxBytes: 1024 * 1024,
-			onBytesConsumed: bytes => {
-				bytesRead += bytes;
+			onChunk: (chunk: Uint8Array) => {
+				bytesRead += chunk.byteLength;
 			},
 		});
 		expect(bytesRead).toBe(1024 * 1024);
@@ -210,9 +210,9 @@ describe("visitEntriesFromFileStream", () => {
 		const visited: FileEntry[] = [];
 		await sessionLoader.visitEntriesFromFileStream(writeTemp(content), entry => void visited.push(entry), {
 			maxRecords: 0,
-			onBytesConsumed: bytes => {
+			onChunk: chunk => {
 				reads++;
-				bytesRead += bytes;
+				bytesRead += chunk.byteLength;
 			},
 		});
 		expect(visited).toEqual([]);
