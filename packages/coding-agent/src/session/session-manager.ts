@@ -1205,6 +1205,26 @@ export interface SessionPersistenceNotice {
 }
 
 /**
+ * What {@link SessionManager.flush}, {@link SessionManager.flushSync} and {@link SessionManager.close} reject with
+ * once an `OMP_SESSION_EXCLUSIVE=1` stop sealed a session whose storage does not hold every entry: the stop writes
+ * nothing more, so those entries are never saved, and the process ends. {@link SessionManager.setSessionFile}
+ * rejects with one after any stop: a stopped session opens no other.
+ */
+export class SessionExclusiveStopError extends Error {
+	constructor(
+		readonly sessionId: string,
+		readonly reason: SessionPersistenceNotice["reason"],
+		readonly why: string,
+		consequence = "the entries its storage does not hold are not saved",
+	) {
+		super(
+			`Session ${sessionId} stops (${reason}): ${why}. OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id, so ${consequence}.`,
+		);
+		this.name = "SessionExclusiveStopError";
+	}
+}
+
+/**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
  * (this module must not import `main.ts`, where `SessionResolutionError` lives).
@@ -1427,8 +1447,14 @@ export class SessionManager {
 	 * up, so a manager closed in the middle of a switch keeps no lease.
 	 */
 	readonly #switchClaims = new Map<SessionClaimHandle, OwnedSessionClaim>();
-	/** Set once an `OMP_SESSION_EXCLUSIVE=1` session began to stop (see {@link #stopExclusive}). */
-	#exclusiveStopping = false;
+	/** The exclusive stop, announced before a failed flush or close reports its unsaved entries. */
+	#exclusiveStop: { error: SessionExclusiveStopError; announced: Promise<void>; dropped: boolean } | undefined;
+	/** Entries read from storage or confirmed by a write; a load proves entries even when it owes migration. */
+	#storedEntries:
+		| { file: string; entries: readonly SessionEntry[]; count: number; lastEntry: SessionEntry | undefined }
+		| undefined;
+	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
+	readonly #leftSessions = new Map<string, string>();
 	/** How many times {@link close} has begun: a file-lease wait that began before a close ends without the claim. */
 	#closes = 0;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
@@ -1510,12 +1536,25 @@ export class SessionManager {
 	}
 
 	#noteDiskFailure(errorLike: unknown): Error {
-		// A write the lease fence refused is no storage failure: the claim is
-		// lost, and the loss moves or stops the session (see #onSessionClaimLost).
+		// A write the lease fence refused is no storage failure: the claim is lost, and the loss moves or stops the
+		// session (see #onSessionClaimLost); a subagent transcript follows its parent. Once a main session is sealed
+		// (a dispose's close), nothing moves or stops it any more, so the entries a write of its file carried are lost:
+		// that refusal is the failure close() reports. A stopped session reports through its stop. A subagent
+		// transcript (its path under its parent's stem) never takes that path, sealed or not: its claim is its parent's
+		// lease, which it neither moves off nor stops.
 		if (errorLike instanceof SessionLeaseLostError) {
-			// A subagent transcript follows its parent; a main session's loss reaches it through the lease.
-			this.#followParentMove();
-			return errorLike;
+			const file = this.#sessionFile;
+			const root = file ? sessionLeaseRoot(file) : undefined;
+			const subagent = !!file && !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
+			if (
+				this.#followParentMove() ||
+				subagent ||
+				!this.#released ||
+				this.#exclusiveStop ||
+				path.resolve(errorLike.path) !== file
+			) {
+				return errorLike;
+			}
 		}
 		// A queued write's conflict a recovery took over is no failure either (see #recoverQueuedConflict).
 		if (errorLike instanceof Error && this.#takenOverConflicts.has(errorLike)) return errorLike;
@@ -1897,52 +1936,101 @@ export class SessionManager {
 	 * and pid. The launcher that named the session restarts it under the
 	 * same id. The holder is looked up for at most
 	 * {@link EXCLUSIVE_STOP_HOLDER_LOOKUP_MS}: a database that stopped
-	 * answering must not keep a sealed session's process alive.
+	 * answering must not keep a sealed session's process alive. Until the
+	 * process ends, a flush or close that finds an entry storage does not hold
+	 * rejects with the stop instead of reporting it saved.
 	 */
 	#stopExclusive(
 		reason: SessionPersistenceNotice["reason"],
 		detail: { holder?: SessionClaimHolder; why?: string },
 	): void {
-		if (this.#exclusiveStopping) return;
-		this.#exclusiveStopping = true;
-		this.seal();
+		if (this.#exclusiveStop) return;
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
+		const why =
+			detail.why ??
+			{
+				contested: "another writer changed its file",
+				replaced: "its file now holds another session",
+				"open-elsewhere": "another omp process holds it",
+			}[reason];
+		const announced = Promise.withResolvers<void>();
+		this.#exclusiveStop = {
+			error: new SessionExclusiveStopError(sessionId, reason, why),
+			announced: announced.promise,
+			dropped: false,
+		};
+		this.seal();
 		void (async () => {
-			const lookup =
-				detail.holder === undefined && reason === "open-elsewhere"
-					? this.#storage.sessionClaimHolder?.(this.#leaseId())
-					: undefined;
-			const holder =
-				detail.holder ??
-				(lookup &&
-					(await Promise.race([
-						lookup.catch(() => undefined),
-						Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined),
-					])));
-			const why =
-				detail.why ??
-				{
-					contested: "another writer changed its file",
-					replaced: "its file now holds another session",
-					"open-elsewhere": "another omp process holds it",
-				}[reason];
-			const by = holder ? ` (host ${holder.host}, pid ${holder.pid})` : "";
-			logger.error("Session stops: OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id", {
-				sessionId,
-				sessionFile,
-				reason,
-				holder,
-			});
-			process.stderr.write(
-				`Session ${sessionId} stops (${reason}): ${why}${by}. OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id.\n`,
-			);
+			try {
+				const lookup =
+					detail.holder === undefined && reason === "open-elsewhere"
+						? this.#storage.sessionClaimHolder?.(this.#leaseId())
+						: undefined;
+				const holder =
+					detail.holder ??
+					(lookup &&
+						(await Promise.race([
+							lookup.catch(() => undefined),
+							Bun.sleep(EXCLUSIVE_STOP_HOLDER_LOOKUP_MS).then(() => undefined),
+						])));
+				const by = holder ? ` (host ${holder.host}, pid ${holder.pid})` : "";
+				logger.error("Session stops: OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id", {
+					sessionId,
+					sessionFile,
+					reason,
+					holder,
+				});
+				process.stderr.write(
+					`Session ${sessionId} stops (${reason}): ${why}${by}. OMP_SESSION_EXCLUSIVE=1 keeps it from moving to another id.\n`,
+				);
+			} finally {
+				announced.resolve();
+			}
 			// The stop ends the process at once, without postmortem's cleanup, so nothing more of the session runs; a
 			// claim the store still holds (a subagent's, the session's own when a write found the file changed) goes
 			// back first, within the release's bound. The session's lost or refused claim deletes nothing.
 			await this.#storage.releaseHeldClaims?.().catch(() => undefined);
 			process.exit(1);
 		})();
+	}
+
+	/** Whether the stop dropped an entry or left one outside the last confirmed write or load. */
+	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
+		const stored = this.#storedEntries;
+		const holdsAll =
+			stored !== undefined &&
+			stored.file === this.#sessionFile &&
+			stored.entries === this.#entries &&
+			stored.count === this.#entries.length &&
+			stored.lastEntry === this.#entries.at(-1);
+		return stop.dropped || (!holdsAll && this.#shouldHaveSessionFile());
+	}
+
+	/**
+	 * A switch (or reread) of a session that stopped under `OMP_SESSION_EXCLUSIVE=1` rejects once the stop line is on
+	 * stderr, before it sets a new file: the stop is judged against the session that stopped, which stays this
+	 * manager's until the process ends.
+	 */
+	async #refuseSwitchAfterStop(stop: { error: SessionExclusiveStopError; announced: Promise<void> }): Promise<never> {
+		await stop.announced;
+		const { sessionId, reason, why } = stop.error;
+		throw new SessionExclusiveStopError(sessionId, reason, why, "it opens no other session");
+	}
+
+	/**
+	 * After an `OMP_SESSION_EXCLUSIVE=1` stop, reject with it when storage does not hold every entry, once the
+	 * writes still queued and the append confirmations settled and the stop line is on stderr: no caller may take an
+	 * entry for saved while the process ends without it, and none acts on the rejection before the stop is named.
+	 */
+	async #rejectIfStopLeftEntriesUnsaved(): Promise<void> {
+		const stop = this.#exclusiveStop;
+		if (!stop) return;
+		await this.#storage.drain().catch(() => undefined);
+		await Promise.all(this.#pendingAppendConfirmations);
+		if (!this.#stopLeftEntriesUnsaved(stop)) return;
+		await stop.announced;
+		throw stop.error;
 	}
 
 	/**
@@ -1966,7 +2054,7 @@ export class SessionManager {
 			!this.#persist ||
 			this.#released ||
 			this.#sessionFileRelocating ||
-			this.#exclusiveStopping ||
+			this.#exclusiveStop ||
 			(this.#storage.defersSyncPublish && !(queued && this.#recoversQueuedConflicts()))
 		) {
 			return undefined;
@@ -2126,7 +2214,7 @@ export class SessionManager {
 		const recoveries = this.#queuedConflictRecoveries++;
 		const recovery: Promise<void> = this.#recoverFromWriteConflict(error, recoveries, true)
 			.then(async retryPath => {
-				if (this.#exclusiveStopping || this.#entriesReleased) return;
+				if (this.#exclusiveStop || this.#entriesReleased) return;
 				if (!retryPath) {
 					this.#takenOverConflicts.delete(error);
 					this.#noteDiskFailure(error);
@@ -2183,6 +2271,7 @@ export class SessionManager {
 			return undefined;
 		}
 		const previousSessionId = this.#sessionId;
+		this.#recordLeftSession(previousSessionId, from);
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
 		this.#taskSiblingCandidate = undefined;
@@ -2236,9 +2325,10 @@ export class SessionManager {
 		const reported = scheduled.catch(err => {
 			// A write the lease fence refused is republished in the sibling the
 			// loss moved this session to, or the session stops (see
-			// #onSessionClaimLost): nothing failed.
+			// #onSessionClaimLost): nothing failed, unless the session was sealed
+			// (see #noteDiskFailure).
 			if (err instanceof SessionLeaseLostError) {
-				this.#followParentMove();
+				this.#noteDiskFailure(err);
 				return;
 			}
 			// The same error the store's drain reports again, for a conflict a recovery took over.
@@ -2466,7 +2556,7 @@ export class SessionManager {
 				throw this.#latchIndeterminate(operationError, recoveryErrors);
 			}
 		}
-		this.#recordFullRewrite(body.bytes);
+		this.#recordFullRewrite(body.bytes, body.stamp, target);
 	}
 
 	#appendWriter(): SessionStorageWriter {
@@ -2488,12 +2578,30 @@ export class SessionManager {
 	#lineFor(entry: FileEntry): string {
 		return `${stringifyJson(prepareEntryForPersistence(entry, this.#blobs)) ?? "null"}\n`;
 	}
-	#recordDurableAppend(line: string): void {
+	#recordDurableAppend(
+		line: string,
+		file: string,
+		entries: readonly SessionEntry[],
+		first: number,
+		count: number,
+		lastEntry: SessionEntry | undefined,
+	): void {
 		this.#expectedDiskSize = (this.#expectedDiskSize ?? 0) + Buffer.byteLength(line, "utf8");
+		const stored = this.#storedEntries;
+		if (stored?.file === file && stored.entries === entries && stored.count === first) {
+			stored.count = count;
+			stored.lastEntry = lastEntry;
+		}
 	}
 
-	#recordFullRewrite(bytes: number): void {
+	#recordFullRewrite(bytes: number, stamp: SessionBodyStamp, file: string): void {
 		this.#expectedDiskSize = bytes;
+		this.#storedEntries = {
+			file,
+			entries: stamp.entries,
+			count: stamp.entryCount,
+			lastEntry: stamp.lastEntry,
+		};
 	}
 
 	/**
@@ -2527,9 +2635,9 @@ export class SessionManager {
 			})
 			.catch(err => {
 				if (generation === this.#deferredPublishGen) this.#unconfirmedPublishPath = undefined;
-				// The loss already moved this session and republished it, or stopped it (see #onSessionClaimLost).
+				// A sealed main session must report a fenced refusal through close; subagents follow their parent.
 				if (err instanceof SessionLeaseLostError) {
-					this.#followParentMove();
+					this.#noteDiskFailure(err);
 					return;
 				}
 				// Another writer changed the file: recover as a write-time conflict does.
@@ -2666,11 +2774,11 @@ export class SessionManager {
 				this.#fileIsCurrent = false;
 				const generation = ++this.#deferredPublishGen;
 				const { bytes, stamp } = body;
-				this.#confirmDeferredPublish(targetPath, generation, () => {
-					this.#recordFullRewrite(bytes);
+				const confirmedPath = targetPath;
+				this.#confirmDeferredPublish(confirmedPath, generation, () => {
+					this.#recordFullRewrite(bytes, stamp, confirmedPath);
 					const bodyIsCurrent = this.#entriesRecordedSince(stamp)?.length === 0;
 					if (!bodyIsCurrent) {
-						// Entries raced the unconfirmed publish: the confirmed
 						// body predates them. Stay non-current and re-issue the
 						// full transcript instead of declaring it durable
 						// (rvEW); the re-issued publish carries the
@@ -2691,7 +2799,7 @@ export class SessionManager {
 				});
 				return;
 			}
-			this.#recordFullRewrite(body.bytes);
+			this.#recordFullRewrite(body.bytes, body.stamp, targetPath);
 			// Only mark the manager current when writing the active session path.
 			// Mid-move writes update the live relocation path; `#sessionFile` is
 			// still the pre-repoint source until moveTo repoints it.
@@ -2811,7 +2919,7 @@ export class SessionManager {
 					}
 					try {
 						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+							this.#recordFullRewrite(body.bytes, body.stamp, sessionFile);
 						}
 					} catch {
 						// Preserve the publish error when durable state cannot be read back.
@@ -2821,14 +2929,14 @@ export class SessionManager {
 				if (this.#diskEpoch !== epoch) {
 					try {
 						if (textMatchesLines(await this.#storage.readText(sessionFile), body.lines)) {
-							this.#recordFullRewrite(body.bytes);
+							this.#recordFullRewrite(body.bytes, body.stamp, sessionFile);
 						}
 					} catch {
 						// A superseding rewrite owns the durability record when its body cannot be read back.
 					}
 					return false;
 				}
-				this.#recordFullRewrite(body.bytes);
+				this.#recordFullRewrite(body.bytes, body.stamp, sessionFile);
 				this.#landedRewrite = { sessionFile, entryCount: body.stamp.entryCount, lastEntry: body.stamp.lastEntry };
 				if (this.#unsavedWaitingEntry === waitingInBody) this.#unsavedWaitingEntry = undefined;
 				if (this.#atomicRewriteDirty && this.#appendEntriesRecordedSince(sessionFile, body.stamp)) {
@@ -2996,11 +3104,16 @@ export class SessionManager {
 	#appendEntriesToWriter(entries: readonly SessionEntry[]): void {
 		try {
 			const writer = this.#appendWriter();
+			const file = this.#sessionFile ?? "";
+			const journal = this.#entries;
+			const count = journal.length;
+			const first = count - entries.length;
+			const lastEntry = entries.at(-1);
 			let text = "";
 			for (const entry of entries) text += this.#lineFor(entry);
 			if (writer.appendSync && !this.#storage.defersSyncPublish) {
 				writer.appendSync(text);
-				this.#recordDurableAppend(text);
+				this.#recordDurableAppend(text, file, journal, first, count, lastEntry);
 			} else {
 				// A backend that only queues the publish (indexed) has no synchronous
 				// durability, so the durable size may advance only once it confirms
@@ -3010,15 +3123,19 @@ export class SessionManager {
 				if (writer.appendSync) writer.appendSync(text);
 				const appendedTo = this.#sessionFile ?? "";
 				const confirmed = writer.appendSync ? writer.flush() : writer.append(text);
-				void confirmed
-					.then(() => this.#recordDurableAppend(text))
+				const confirmation = confirmed
+					.then(() => this.#recordDurableAppend(text, file, journal, first, count, lastEntry))
 					.catch(err => {
 						this.#fileIsCurrent = false;
 						this.#rewriteRequired = true;
 						// Another writer changed the file under the append: recover as a write-time conflict does.
 						if (this.#recoverQueuedConflict(err, appendedTo)) return;
 						this.#noteDiskFailure(err);
+					})
+					.finally(() => {
+						this.#pendingAppendConfirmations.delete(confirmation);
 					});
+				this.#pendingAppendConfirmations.add(confirmation);
 			}
 		} catch (err) {
 			this.#fileIsCurrent = false;
@@ -3091,7 +3208,8 @@ export class SessionManager {
 					// title changed while its body published.
 					if (!this.#landedRewriteHolds(sessionFile, entry)) {
 						await this.#appendWriter().append(line);
-						this.#recordDurableAppend(line);
+						const count = this.#entries.lastIndexOf(entry) + 1;
+						this.#recordDurableAppend(line, sessionFile, this.#entries, count - 1, count, entry);
 					}
 					await this.#storage.updateSessionTitle(sessionFile, update);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
@@ -3166,6 +3284,7 @@ export class SessionManager {
 		this.#titleUpdatedAt = timestamp;
 
 		this.#entries = [];
+		this.#storedEntries = undefined;
 		this.#index.clear();
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
@@ -3226,6 +3345,8 @@ export class SessionManager {
 	#recordEntry(entry: SessionEntry): void {
 		if (this.#released) {
 			logger.warn("Dropped session entry appended after terminal release", { type: entry.type });
+			// A flush or close of a stopped session reports it unsaved (see #stopLeftEntriesUnsaved).
+			if (this.#exclusiveStop) this.#exclusiveStop.dropped = true;
 			return;
 		}
 		if (entry.type === "message" && entry.message.role === "assistant" && normalizeAssistantUsage(entry.message)) {
@@ -3619,12 +3740,16 @@ export class SessionManager {
 	 * manager still reports the session it had. A session another process
 	 * still holds then moves to a sibling with a new id in the same step (or,
 	 * under `OMP_SESSION_EXCLUSIVE=1`, stops), so the held id is never this
-	 * manager's.
+	 * manager's. A session that stopped under `OMP_SESSION_EXCLUSIVE=1`, also
+	 * during this switch, opens no other: the switch rejects with
+	 * {@link SessionExclusiveStopError} and records no session as left.
 	 */
 	async setSessionFile(
 		sessionFile: string,
 		options?: { claim?: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } },
 	): Promise<void> {
+		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
 		const claim = options?.claim;
 		const storage = this.#storage;
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) return this.#setSessionFile(sessionFile);
@@ -3670,7 +3795,8 @@ export class SessionManager {
 			};
 		},
 	): Promise<void> {
-		await this.#drainAndCloseWriter();
+		if (!loadedSession) await SessionManager.#pendingAppends.get(path.resolve(sessionFile));
+		await this.#drainBeforeSwitch();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
 		const resolvedSessionFile = path.resolve(sessionFile);
@@ -3687,18 +3813,28 @@ export class SessionManager {
 			);
 		}
 
-		// Give up the previous file only once the target has loaded with a valid header.
-		// Inspection claims nothing; a reload under an acquired claim keeps it.
+		const { entries: fileEntries, titleSlot } = loaded;
+		const migrated = fileEntries.length > 0 && migrateToCurrentVersion(fileEntries);
+		if (fileEntries.length > 0) await resolveBlobRefsInEntries(fileEntries, this.#blobs, resolvedSessionFile);
+		const header = fileEntries[0] as SessionHeader | undefined;
+		const headerCwd = header?.cwd ? path.resolve(header.cwd) : undefined;
+		const headerCwdEnterable =
+			headerCwd !== undefined && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd));
+		// A load can yield while the outgoing session appends. Settle it, including conflict recovery,
+		// before releasing its claim or adopting any target state.
+		await this.#drainBeforeSwitch();
 		if (!options?.keepClaim) {
 			SessionManager.#releaseClaimRef(this.#sessionClaim);
 			this.#sessionClaim = undefined;
 			this.#forgetMoveOffs();
 		}
-
+		const previousFile = this.#sessionFile;
+		const previousId = this.#sessionId;
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
-
-		const { entries: fileEntries, titleSlot } = loaded;
+		if (previousFile && previousFile !== resolvedSessionFile && previousId !== header?.id) {
+			this.#recordLeftSession(previousId, previousFile);
+		}
 		if (fileEntries.length === 0) {
 			if (options?.throwIfMissing) {
 				throw new Error(
@@ -3715,11 +3851,8 @@ export class SessionManager {
 			return;
 		}
 
-		const migrated = migrateToCurrentVersion(fileEntries);
-		// The blobs this session names get its reference rows, so another session's delete keeps them.
-		await resolveBlobRefsInEntries(fileEntries, this.#blobs, resolvedSessionFile);
-		// loadEntriesFromFile guarantees entries[0] is a valid session header.
-		const header = fileEntries[0] as SessionHeader;
+		// The target's asynchronous preparation finished before its file and entries are adopted.
+		if (!header) throw new Error("Expected a loaded session header.");
 
 		// Adopt the loaded session's working directory only when it is verifiably
 		// accessible. Sessions live in a dir keyed by their cwd, so resuming a
@@ -3729,8 +3862,7 @@ export class SessionManager {
 		// (extension UI, RPC) would otherwise track a directory the process
 		// cannot enter. Keep the current cwd so the session stays where the
 		// user already is.
-		const headerCwd = header.cwd ? path.resolve(header.cwd) : undefined;
-		if (headerCwd && headerCwd !== path.resolve(this.#cwd) && (await directoryIsEnterable(headerCwd))) {
+		if (headerCwdEnterable && headerCwd) {
 			this.#cwd = headerCwd;
 			this.#sessionDir = path.dirname(resolvedSessionFile);
 			this.#fallbackRuntimeOnly = false;
@@ -3745,6 +3877,12 @@ export class SessionManager {
 		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
+		this.#storedEntries = {
+			file: resolvedSessionFile,
+			entries: this.#entries,
+			count: this.#entries.length,
+			lastEntry: this.#entries.at(-1),
+		};
 		this.#expectedDiskSize = sourceSize;
 		this.#additionalDirectories = header.additionalDirectories ?? [];
 		this.#titleUpdatedAt = titleSlot?.updatedAt ?? header.timestamp;
@@ -3773,6 +3911,24 @@ export class SessionManager {
 		}
 	}
 
+	/** Settle outgoing writes and their bounded conflict recoveries without releasing a stopped session's claim. */
+	async #drainBeforeSwitch(): Promise<void> {
+		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+		for (let pass = 0; pass <= MAX_WRITE_CONFLICT_RECOVERIES; pass++) {
+			try {
+				await this.#drainAndCloseWriter();
+				await this.#storage.drain();
+			} catch (error) {
+				if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+				if (!this.#queuedConflictRecovery) throw error;
+			}
+			await Promise.all(this.#pendingAppendConfirmations);
+			await this.#queuedConflictRecovery;
+			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+			if (!this.#queuedConflictRecovery) return;
+		}
+	}
+
 	/**
 	 * Start a new session and persist its header before returning, except for a
 	 * `drop` (/delete) successor.
@@ -3793,6 +3949,7 @@ export class SessionManager {
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#drainAndCloseWriter();
+		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options, undefined, origin);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
@@ -3926,6 +4083,7 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
+		this.#recordLeftSession(parentSessionId, oldSessionFile);
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -4370,6 +4528,7 @@ export class SessionManager {
 	/** Flush pending writes. Call before switching sessions or on shutdown. */
 	async flush(): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
+		if (this.#exclusiveStop) return this.#rejectIfStopLeftEntriesUnsaved();
 		// A refused write found while draining may start a parent follow (see
 		// #followParentMove); its publish in the parent's sibling is flushed too.
 		for (let pass = 0; pass < 4; pass++) {
@@ -4387,6 +4546,7 @@ export class SessionManager {
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 		}
+		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure) throw this.#diskFailure;
 	}
 
@@ -4405,6 +4565,11 @@ export class SessionManager {
 	flushSync(): void {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
+		const stop = this.#exclusiveStop;
+		if (stop) {
+			if (this.#stopLeftEntriesUnsaved(stop)) throw stop.error;
+			return;
+		}
 		if (this.#diskFailure) throw this.#diskFailure;
 		if (this.#fileIsCurrent && !this.#rewriteRequired) {
 			this.#writer?.flushSync?.();
@@ -4424,6 +4589,7 @@ export class SessionManager {
 	 * handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
+		if (this.#exclusiveStop) return;
 		if (!this.#draftOnlySessionCleanupArmed) return;
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile || !this.#storage.existsSync(sessionFile)) {
@@ -4475,6 +4641,11 @@ export class SessionManager {
 		this.#closes++;
 		if (!this.#persist) return;
 		try {
+			if (this.#exclusiveStop) {
+				await this.#closeWriterHandle().catch(() => undefined);
+				await this.#rejectIfStopLeftEntriesUnsaved();
+				return;
+			}
 			// Close and drain despite a latched failure, so a queued publish can
 			// still confirm before we give up on the transcript.
 			await this.#scheduleDiskWork(
@@ -4515,7 +4686,7 @@ export class SessionManager {
 				!this.#entriesReleased &&
 				// A session that stopped under OMP_SESSION_EXCLUSIVE=1 writes nothing more: another process holds its
 				// file, and a signal's teardown may close it during the stop's wait.
-				!this.#exclusiveStopping &&
+				!this.#exclusiveStop &&
 				this.#shouldHaveSessionFile()
 			) {
 				// Deferred-publish only: a synchronous backend's drain() is a
@@ -4537,7 +4708,9 @@ export class SessionManager {
 					{ ignorePriorError: true },
 				).catch(() => undefined);
 			}
-			if (this.#diskFailure) throw this.#diskFailure;
+			await this.#pendingArtifactCopy?.done;
+			await this.#rejectIfStopLeftEntriesUnsaved();
+			if (this.#diskFailure && !this.#exclusiveStop) throw this.#diskFailure;
 		} finally {
 			// Release every claim, including switches in flight, only after the
 			// final publish so no closing write can land after another holder acquires.
@@ -4599,6 +4772,7 @@ export class SessionManager {
 	releaseRetainedEntries(): void {
 		this.seal();
 		this.#entries = [];
+		this.#storedEntries = undefined;
 		this.#index.clear();
 		this.#unsavedWaitingEntry = undefined;
 		this.#landedRewrite = undefined;
@@ -4817,6 +4991,26 @@ export class SessionManager {
 
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
+	}
+
+	/** Sessions this manager left, in leave order, each at the last path it left that id. */
+	getLeftSessions(): Array<{ id: string; file: string }> {
+		return [...this.#leftSessions].map(([id, file]) => ({ id, file }));
+	}
+
+	#recordLeftSession(id: string, file: string | undefined): void {
+		if (!id || !file) return;
+		this.#leftSessions.delete(id);
+		this.#leftSessions.set(id, file);
+	}
+
+	/**
+	 * Whether this session began an `OMP_SESSION_EXCLUSIVE=1` stop: it is sealed, writes nothing more, and the process
+	 * ends. An entry appended now is dropped and counts as unsaved (see {@link flush}), so bookkeeping a teardown
+	 * would record (the session exit marker) is skipped instead.
+	 */
+	isExclusiveStopped(): boolean {
+		return this.#exclusiveStop !== undefined;
 	}
 
 	/**
@@ -5110,6 +5304,71 @@ export class SessionManager {
 			}
 		}
 	}
+
+	/** Append to an earlier session through this store, but write nothing after an exclusive stop. */
+	appendCustomEntriesToSession(
+		sessionId: string,
+		sessionPath: string,
+		entries: ReadonlyArray<{ customType: string; data: unknown }>,
+		options?: { holding?: readonly string[] },
+	): Promise<"appended" | "no-records" | "refused"> {
+		if (this.#exclusiveStop) return Promise.resolve("refused");
+		return SessionManager.appendCustomEntriesToFile(sessionId, sessionPath, entries, this.#storage, options);
+	}
+
+	/** Claim before loading so custom records follow the current leaf, and serialize appends to one path. */
+	static appendCustomEntriesToFile(
+		sessionId: string,
+		sessionPath: string,
+		entries: ReadonlyArray<{ customType: string; data: unknown }>,
+		storage: SessionStorage = defaultSessionStorage(),
+		options?: { holding?: readonly string[] },
+	): Promise<"appended" | "no-records" | "refused"> {
+		const resolvedPath = path.resolve(sessionPath);
+		const append = async (): Promise<"appended" | "no-records" | "refused"> => {
+			const release = storage.acquireSessionClaim
+				? await storage.acquireSessionClaim(sessionId, resolvedPath)
+				: storage.claimSession
+					? storage.claimSession(sessionId, resolvedPath)
+					: () => {};
+			if (!release) return "refused";
+			let manager: SessionManager | undefined;
+			try {
+				manager = await SessionManager.#open(
+					resolvedPath,
+					undefined,
+					storage,
+					{ suppressBreadcrumb: true, throwIfMissing: true },
+					false,
+				);
+				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== resolvedPath) return "refused";
+				const holding = options?.holding;
+				if (holding && !holding.some(entryId => manager?.getEntry(entryId) !== undefined)) return "no-records";
+				for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
+				await manager.flush();
+				return "appended";
+			} finally {
+				try {
+					await manager?.close();
+				} finally {
+					release();
+				}
+			}
+		};
+		const appended = (SessionManager.#pendingAppends.get(resolvedPath) ?? Promise.resolve()).then(append);
+		const settled = appended.then(
+			() => {},
+			() => {},
+		);
+		SessionManager.#pendingAppends.set(resolvedPath, settled);
+		void settled.then(() => {
+			if (SessionManager.#pendingAppends.get(resolvedPath) === settled)
+				SessionManager.#pendingAppends.delete(resolvedPath);
+		});
+		return appended;
+	}
+
+	static readonly #pendingAppends = new Map<string, Promise<void>>();
 
 	/**
 	 * Journal an idle recap for this session in its recap journal
@@ -5868,6 +6127,7 @@ export class SessionManager {
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
+		this.#recordLeftSession(this.#sessionId, sourceSessionFile);
 		this.#sessionId = newSessionId;
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = header.title;
@@ -6119,6 +6379,25 @@ export class SessionManager {
 			throwIfMissing?: boolean;
 		},
 	): Promise<SessionManager> {
+		return SessionManager.#open(filePath, sessionDir, storage, options, true);
+	}
+
+	static async #open(
+		filePath: string,
+		sessionDir: string | undefined,
+		storage: SessionStorage,
+		options:
+			| {
+					initialCwd?: string;
+					parentSession?: string;
+					forkTrigger?: SessionForkTrigger;
+					suppressBreadcrumb?: boolean;
+					throwIfMissing?: boolean;
+			  }
+			| undefined,
+		awaitPendingAppends: boolean,
+	): Promise<SessionManager> {
+		if (awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
 		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
 		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		// Resume into the session's recorded cwd only when it is verifiably

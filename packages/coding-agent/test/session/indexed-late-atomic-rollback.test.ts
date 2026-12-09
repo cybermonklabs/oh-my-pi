@@ -1,72 +1,184 @@
 // F1 late-rollback repro: `writeTextAtomic`'s failure path awaits `backend.readFull` outside the
 // path queue. A sync write B committing while that readback is parked must stay durable: the old
 // frame must not restore the pre-A snapshot, and `statSync` must describe B.
-import { expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageFullRead,
+	type SessionStorageIndexEntry,
+	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 const byteLength = (text: string) => Buffer.byteLength(text, "utf8");
 
-/** In-memory backend whose `readFull` parks until released and whose next `writeFull` can fail. */
+/** Backend with gated read-back, refused writes, and committed writes whose acknowledgement is lost. */
 class GatedBackend implements SessionStorageBackend {
 	readonly files = new Map<string, string>();
-	failNextWrite = false;
+	readonly titles = new Map<string, SessionTitleUpdate>();
+	failWrites = 0;
+	storeThenFail = 0;
+	titleAfterStore: SessionTitleUpdate | undefined;
+	gateReadFull = false;
 	readonly writeFullAttempted = Promise.withResolvers<void>();
 	readonly readFullGated = Promise.withResolvers<void>();
-	readonly readGate = Promise.withResolvers<void>();
+	readonly #readGate = Promise.withResolvers<void>();
 
-	async init() {}
-	async loadIndex() {
+	async init(): Promise<void> {}
+	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
 		return [...this.files].map(([path, content]) => ({ path, size: byteLength(content), mtimeMs: 0 }));
 	}
-	async readFull(path: string) {
-		this.readFullGated.resolve();
-		await this.readGate.promise;
-		return this.files.get(path) ?? null;
+	async readFull(path: string): Promise<SessionStorageFullRead | null> {
+		if (this.gateReadFull) {
+			this.readFullGated.resolve();
+			await this.#readGate.promise;
+		}
+		const text = this.files.get(path);
+		return text === undefined ? null : { text, title: this.titles.get(path) };
 	}
-	async writeFull(path: string, content: string) {
+	releaseReadFull(): void {
+		this.#readGate.resolve();
+	}
+	async readSlices(path: string, prefix: number, suffix: number): Promise<[string, string, SessionStorageReadTitle]> {
+		const bytes = Buffer.from(this.files.get(path) ?? "");
+		return [
+			bytes.subarray(0, prefix).toString(),
+			suffix > 0 ? bytes.subarray(-suffix).toString() : "",
+			this.titles.get(path),
+		];
+	}
+	async writeFull(
+		path: string,
+		content: string,
+		_mtime: number,
+		title?: SessionTitleUpdate,
+		expectedSize?: number | null,
+	): Promise<void> {
 		this.writeFullAttempted.resolve();
-		if (this.failNextWrite) {
-			this.failNextWrite = false;
+		if (this.failWrites > 0) {
+			this.failWrites--;
 			throw new Error("transient backend write failure");
 		}
+		if (expectedSize !== undefined) {
+			const current = this.files.get(path);
+			const actual = current === undefined ? null : byteLength(current);
+			if (actual !== expectedSize) {
+				throw new Error(`backend conflict for ${path}: expected ${expectedSize}, found ${actual}`);
+			}
+		}
 		this.files.set(path, content);
+		if (title) this.titles.set(path, title);
+		else this.titles.delete(path);
+		if (this.storeThenFail > 0) {
+			this.storeThenFail--;
+			if (this.titleAfterStore) this.titles.set(path, this.titleAfterStore);
+			throw new Error("the stored write's answer was lost");
+		}
 	}
-	async append(path: string, line: string) {
+	async append(path: string, line: string): Promise<void> {
 		this.files.set(path, (this.files.get(path) ?? "") + line);
 	}
-	// Not reached by this repro.
-	async readSlices(): Promise<[string, string]> {
-		throw new Error("unused");
+	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+		this.titles.set(path, title);
 	}
-	async updateSessionTitle() {}
-	async truncate() {}
-	async remove() {}
-	async move() {}
+	async truncate(path: string): Promise<void> {
+		this.files.set(path, "");
+		this.titles.delete(path);
+	}
+	async remove(paths: string[]): Promise<void> {
+		for (const path of paths) {
+			this.files.delete(path);
+			this.titles.delete(path);
+		}
+	}
+	async move(src: string, dst: string): Promise<void> {
+		const content = this.files.get(src);
+		if (content === undefined) throw new Error(`ENOENT: ${src}`);
+		const title = this.titles.get(src);
+		this.files.delete(src);
+		this.titles.delete(src);
+		this.files.set(dst, content);
+		if (title) this.titles.set(dst, title);
+		else this.titles.delete(dst);
+	}
 }
+describe("late atomic rollback preserves a newer durable write", () => {
+	it("keeps B durable when A's gated readback settles after B commits", async () => {
+		const backend = new GatedBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const path = "session.jsonl";
+		const base = "base-line\n";
+		storage.writeTextSync(path, base);
+		await storage.drain();
+		const baseSize = Buffer.byteLength(base, "utf8");
 
-it("keeps B durable when A's gated readback settles after B commits", async () => {
-	const backend = new GatedBackend();
-	const storage = new IndexedSessionStorage(backend);
-	await storage.initialize();
-	const path = "session.jsonl";
-	storage.writeTextSync(path, "base-line\n");
-	await storage.drain();
+		backend.failWrites = 1;
+		backend.gateReadFull = true;
+		// Never rejects, so the case waits for the write however it ends, after its read-back is let through.
+		const outcome = storage.writeTextAtomic(path, "atomic-A-body\n", { expectedSize: baseSize }).then(
+			() => "landed",
+			(err: unknown) => (err instanceof Error ? err.message : String(err)),
+		);
+		const bBody = "B-replacement-with-a-different-size\n";
+		try {
+			await backend.writeFullAttempted.promise;
+			await backend.readFullGated.promise;
+			storage.writeTextSync(path, bBody);
+			await storage.confirmWrites(path);
+		} finally {
+			backend.releaseReadFull();
+		}
+		expect(await outcome).toBe("transient backend write failure");
 
-	backend.failNextWrite = true;
-	const atomic = storage.writeTextAtomic(path, "atomic-A-body\n", { expectedSize: byteLength("base-line\n") });
-	await backend.writeFullAttempted.promise;
-	await backend.readFullGated.promise;
+		const bSize = Buffer.byteLength(bBody, "utf8");
+		expect(backend.files.get(path)).toBe(bBody);
+		expect(storage.statSync(path).size).toBe(bSize);
+		storage.writeTextSync(path, "C\n", { expectedSize: bSize });
+	}, 10_000);
+});
 
-	const bBody = "B-replacement-with-a-different-size\n";
-	storage.writeTextSync(path, bBody);
-	await storage.confirmWrites(path);
-	backend.readGate.resolve();
-	await expect(atomic).rejects.toThrow("transient backend write failure");
+describe("a failed atomic publish's read-back compares the stored bytes, not the title over them", () => {
+	// If this regresses, an atomic rewrite whose answer is lost after it stored its body (a dropped connection)
+	// counts as failed whenever the session's title metadata differs from the title slot the body carries (another
+	// store renamed the session meanwhile): the index rolls back to the old size, and the next guarded write of the
+	// session is refused as a conflict with what is stored.
+	it("keeps the stored body of writeTextAtomic when the session was renamed right after it stored", async () => {
+		const backend = new GatedBackend();
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const path = "titled.jsonl";
+		const base = "base-line\n";
+		await storage.writeText(path, base);
+		const body = [
+			serializeTitleSlot({ title: "Title in the body", source: "auto", updatedAt: "2026-11-01T00:00:00.000Z" }),
+			`${JSON.stringify({ type: "session", version: 3, id: "rollback", timestamp: "t0", cwd: "/cwd" })}\n`,
+			`${JSON.stringify({ type: "custom", customType: "pad", id: "p", parentId: null, data: "x".repeat(300) })}\n`,
+		].join("");
+		const renamed: SessionTitleUpdate = {
+			title: "Renamed by a peer",
+			source: "user",
+			updatedAt: "2026-11-02T00:00:00.000Z",
+		};
 
-	expect(backend.files.get(path)).toBe(bBody);
-	expect(storage.statSync(path).size).toBe(byteLength(bBody));
-	storage.writeTextSync(path, "C\n", { expectedSize: byteLength(bBody) });
+		backend.storeThenFail = 1;
+		backend.titleAfterStore = renamed;
+		const outcome = await storage.writeTextAtomic(path, body, { expectedSize: Buffer.byteLength(base) }).then(
+			() => "landed",
+			(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
+		);
+
+		const size = Buffer.byteLength(body);
+		expect({
+			outcome,
+			stored: backend.files.get(path) === body,
+			size: storage.statSync(path).size,
+			// Every reader lays the peer's title over the stored body.
+			title: (await storage.readText(path)).slice(0, serializeTitleSlot(renamed).length),
+		}).toEqual({ outcome: "landed", stored: true, size, title: serializeTitleSlot(renamed) });
+		storage.writeTextSync(path, "next\n", { expectedSize: size });
+		await storage.drain();
+		expect(backend.files.get(path)).toBe("next\n");
+	}, 10_000);
 });

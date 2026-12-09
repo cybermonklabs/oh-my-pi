@@ -593,6 +593,7 @@ import {
 	copySessionArtifacts,
 	extractSessionInit,
 	type SessionClaimHandle,
+	SessionExclusiveStopError,
 	SessionManager,
 } from "./session-manager";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
@@ -4831,10 +4832,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return;
 		}
-		// Another live process owns the session, so this process wrote nothing to
-		// it (its first write would have moved it to a sibling it owns). Writing
-		// the marker would fork the conversation into an "open-elsewhere" copy
-		// just to say a reader exited, and any pending tool calls are the owner's.
+		// A stopped session writes no exit marker: its seal would drop it and report that marker unsaved.
+		if (this.sessionManager.isExclusiveStopped()) return;
+		// A reader of another live owner's session must not fork just to record its exit.
 		if (this.sessionManager.isOwnedElsewhere()) return;
 		const kind: SessionExitData["kind"] =
 			reason === "dispose" || reason === postmortem.Reason.MANUAL
@@ -16258,12 +16258,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			return true;
 		} catch (error) {
-			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back
-			// only while the file the rollback returns to still holds the outgoing session.
-			if (claimTaken) {
-				this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+			// The stop keeps the manager's entries, including turns appended during the switch.
+			// Its outgoing claim stays held until the stop releases the store's claims.
+			if (!(error instanceof SessionExclusiveStopError)) {
+				if (claimTaken) {
+					this.sessionManager.restoreSessionClaim(previousSessionClaim, previousSessionState.sessionFile);
+				}
+				this.sessionManager.restoreState(previousSessionState);
 			}
-			this.sessionManager.restoreState(previousSessionState);
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
 			this.#freshProviderSessionId = previousFreshProviderSessionId;

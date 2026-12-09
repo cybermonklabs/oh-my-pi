@@ -144,6 +144,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * live in.
 	 */
 	storage?: SessionStorage;
+	/** The transcript's bytes, read instead of `filePath` (e.g. a bounded prefix of it). */
+	chunks?: AsyncIterable<Uint8Array>;
 }
 
 /** Controls how a missing session file is handled. */
@@ -401,7 +403,13 @@ export async function visitEntriesFromFileStream(
 	};
 
 	try {
-		for await (const chunk of transcriptByteChunks(filePath, options.storage ?? defaultSessionStorage(), maxBytes)) {
+		const chunks =
+			options.chunks ?? transcriptByteChunks(filePath, options.storage ?? defaultSessionStorage(), maxBytes);
+		let unread = maxBytes;
+		for await (const streamed of chunks) {
+			if (stopped || unread <= 0) break;
+			const chunk = streamed.byteLength > unread ? streamed.subarray(0, unread) : streamed;
+			unread -= chunk.byteLength;
 			bytesSinceYield += chunk.byteLength;
 			options.onBytesConsumed?.(chunk.byteLength);
 			// Parsing before the chunk closes a line re-scans the unfinished record
@@ -416,6 +424,7 @@ export async function visitEntriesFromFileStream(
 				}
 				sink.append(chunk);
 				await yieldToMacrotask();
+				if (unread === 0) break;
 				continue;
 			}
 			sink.append(chunk);
@@ -442,8 +451,10 @@ export async function visitEntriesFromFileStream(
 			// parseChunk can leave a value unfinished even after a newline; the
 			// sink keeps that remainder for the next chunk.
 			await drain();
-			await yieldToMacrotask();
+			// Stop before the loop pulls another chunk: a stopped visitor reads no further.
 			if (stopped) break;
+			await yieldToMacrotask();
+			if (unread === 0) break;
 		}
 		// A trailing record without a final newline: terminate it so the parser
 		// can complete it (readline yielded it; parseChunk needs the delimiter).
