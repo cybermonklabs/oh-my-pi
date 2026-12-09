@@ -1927,7 +1927,12 @@ it("keeps an override base's full stored sources after a different mid-turn base
 		expect(before.at(-1)?.systemPromptSources).toEqual(originalSources);
 
 		env.turns = { ...env.turns, wakeToolCall: { name: "refresh_context", arguments: {} } };
-		const request = await env.wake(session, id);
+		// A peer wake skips before_agent_start; start a prompt so this turn owns an active override.
+		const requestStart = env.requests.length;
+		const nextRequest = env.nextRequest();
+		await session.prompt("Refresh the context and report done.");
+		const request = await nextRequest;
+		expect(env.requests).toHaveLength(requestStart + 2);
 		expect(request.system.at(-1)).toBe("Extension policy for this turn.");
 		expect(env.requests.at(-1)?.system).toEqual(request.system);
 		expect(session.baseSystemPrompt).not.toEqual(originalBlocks);
@@ -1938,6 +1943,7 @@ it("keeps an override base's full stored sources after a different mid-turn base
 		await session.sessionManager.flush();
 		const after = await sessionInitRecords(spawned.sessionFile);
 		expect(after).toHaveLength(before.length);
+		expect(after.at(-1)?.systemPrompt).toEqual(originalBlocks);
 		expect(after.at(-1)?.systemPromptSources).toEqual(originalSources);
 	} finally {
 		await env.close();
