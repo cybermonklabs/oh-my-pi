@@ -91,6 +91,7 @@ interface CellRecord {
 	completeCount: number;
 	entry?: Json;
 	value?: Json;
+	/** `value === again` within one load; in an oracle order, whether the import's value is the required value. */
 	identity?: boolean;
 	error?: ErrorInfo;
 	extra: Json;
@@ -329,6 +330,12 @@ async function runCell(record: CellRecord, plan: ChildPlan, side: Side, loader: 
 		}
 		record.first = describe(field(pair, "first"));
 		record.second = describe(field(pair, "second"));
+		const importFirst = plan.oracleOrder === "import-first";
+		const imported = field(pair, importFirst ? "first" : "second");
+		const required = field(pair, importFirst ? "second" : "first");
+		// The import's value is its namespace's own default when it has one, else the namespace itself.
+		const hasDefault = typeof imported === "object" && imported !== null && Object.hasOwn(imported, "default");
+		record.identity = (hasDefault ? field(imported, "default") : imported) === required;
 		record.outcome = "ok";
 		return;
 	}

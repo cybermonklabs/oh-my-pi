@@ -14,8 +14,10 @@
  * (`?mtime=<rank>` for a default load, `?omp-context=<rank>` for a `reload: false` load),
  * which it asserts apart: every key in the family the load gives, and, for a successful load
  * of a discovered graph file, a key of the observed file with the rank of the entry's key and
- * no plain key. It never compares a native object with a loader object. Negative controls
- * plant one wrong observable at a time into real captured records and require `verdictOf`
+ * no plain key. It never compares a native object with a loader object. The NK-ORACLE rows
+ * hold an observed body and its empty-body twin to the same key relations and identity, and
+ * each body to its own native shape. Negative controls plant one wrong observable at a time
+ * into real captured records and require `verdictOf`, or the NK-ORACLE neutrality comparison,
  * to reject each with a difference, never with a setup failure.
  *
  * Approved loader exceptions replace parity for the exact cells listed in
@@ -117,7 +119,10 @@ const FROZEN_FAMILY_COUNTS: Readonly<Record<string, number>> = {
 };
 /** The frozen W1 subject: `"use strict"` before the neutral observation. */
 const W1_SUBJECT_SHA256 = "98a2f5bcf97296610ef4e0ea631892431a30777debf7849988c6a3e28b753e10";
-/** The observables the comparison covers; identity is the within-load `value === again`. */
+/**
+ * The observables the comparison covers; identity is the within-load `value === again`, or, in an
+ * oracle walk order, whether the import's value is the required value.
+ */
 const COMPARED = [
 	"outcome",
 	"events",
@@ -353,6 +358,18 @@ function companionsOf(cell: NativeCell): Companion[] {
 	];
 }
 
+/** Whether a cell's exception expects a native twin: kind-open, own-entry and a CommonJS walk merge. */
+function isTwinned(cell: NativeCell): boolean {
+	const kind = exceptionOf(cell.id);
+	if (kind === "walk-merge") return WALK_MERGE_KIND[cell.id] === "commonjs";
+	return kind === "kind-open" || kind === "own-entry";
+}
+
+/** The native record that a parity or twinned cell's loader record must equal: its twin, else the native cell. */
+function expectationOf(cell: NativeCell, run: Run): SideResult | undefined {
+	return run.native.get(isTwinned(cell) ? `${cell.id}${TWIN_SUFFIX}` : cell.id);
+}
+
 /** The key family of a cell's loader acquisition: `?omp-context=` for a `reload: false` entry load, else `?mtime=`. */
 function keyFamilyOf(cell: NativeCell): "mtime" | "omp-context" {
 	return cell.mode === "entry" ? "omp-context" : "mtime";
@@ -536,7 +553,7 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 		const commonJs = WALK_MERGE_KIND[cell.id] === "commonjs";
 		const twinId = `${cell.id}${TWIN_SUFFIX}`;
 		const orders = [
-			["own walk order", commonJs ? run.native.get(twinId) : native, loader, native],
+			["own walk order", expectationOf(cell, run), loader, native],
 			[
 				"other walk order",
 				run.native.get(commonJs ? `${twinId}${OTHER_ORDER_SUFFIX}` : otherOrder(cell).id),
@@ -559,12 +576,10 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 		}
 		return { setup, differences: found };
 	}
-	const twin = run.native.get(`${cell.id}${TWIN_SUFFIX}`);
+	const twin = expectationOf(cell, run);
 	if (!twin?.record) return { setup: ["native twin: no record"], differences: [] };
-	const renames: (readonly [string, string])[] =
-		exception === "kind-open" && reachOf(cell) === "require" ? [["subject.cjs", path.basename(reachedOf(cell))]] : [];
 	const label = `${exception} twin -> loader`;
-	const twinView = withFixtureReads(cellView(twin, twin.record, renames), cellView(native, native.record));
+	const twinView = withFixtureReads(cellView(twin, twin.record, twinRenames(cell)), cellView(native, native.record));
 	differences(twinView, cellView(loader, loader.record), label, found);
 	return { setup, differences: found };
 }
@@ -610,6 +625,15 @@ function twinPlacement(cell: NativeCell, kind: ExceptionKind): Placement {
 		files[rename(name)] = path.basename(name) === original ? text : text.split(original).join("subject.cjs");
 	}
 	return { files, subject: rename(cell.subject), reached: rename(reachedOf(cell)) };
+}
+
+/**
+ * The renames that name a native twin's file as its cell does: a kind-open file that a
+ * require reaches is `subject.cjs` in its twin.
+ */
+function twinRenames(cell: NativeCell): (readonly [string, string])[] {
+	if (exceptionOf(cell.id) !== "kind-open" || reachOf(cell) !== "require") return [];
+	return [["subject.cjs", path.basename(reachedOf(cell))]];
 }
 
 /** The loader's runner entry for a route or order cell: the observer's own reach, held by an extension entry. */
@@ -822,11 +846,7 @@ async function runGroup(
 			const placement = { files: other.files, subject: other.subject, reached: reachedOf(other) };
 			await place(other, `${cell.id}${OTHER_ORDER_SUFFIX}`, `${root}-other`, placement);
 		}
-		const twinned =
-			kind === "kind-open" ||
-			kind === "own-entry" ||
-			(kind === "walk-merge" && WALK_MERGE_KIND[cell.id] === "commonjs");
-		if (side === "native" && kind && twinned) {
+		if (side === "native" && kind && isTwinned(cell)) {
 			await place(cell, `${cell.id}${TWIN_SUFFIX}`, `${root}-twin`, twinPlacement(cell, kind));
 			if (kind === "walk-merge") {
 				const other = otherOrder(cell);
@@ -945,7 +965,8 @@ async function writeFailures(entries: readonly JsonObject[]): Promise<void> {
 	await fs.appendFile(file, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
 }
 
-async function assertVerdict(cell: NativeCell, result: Verdict): Promise<void> {
+/** Asserts a cell's verdict; `context` follows its differences in the failure message. */
+async function assertVerdict(cell: NativeCell, result: Verdict, context = ""): Promise<void> {
 	const exception = exceptionOf(cell.id);
 	if ((result.setup.length > 0 || result.differences.length > 0) && !writtenVerdicts.has(cell.id)) {
 		writtenVerdicts.add(cell.id);
@@ -962,25 +983,70 @@ async function assertVerdict(cell: NativeCell, result: Verdict): Promise<void> {
 	}
 	const label = exception ? `${cell.id} (${EXCEPTION_AUTHORITY[exception]})` : cell.id;
 	expect(result.setup, `failed setup, not a comparison, for ${label}:\n${result.setup.join("\n")}`).toEqual([]);
-	expect(result.differences, `${label} differs:\n${result.differences.join("\n")}`).toEqual([]);
+	expect(result.differences, `${label} differs:\n${result.differences.join("\n")}${context}`).toEqual([]);
 }
 
-/** A loader record's subject keys and value shapes, with the cell root and rank removed and the key family kept. */
-function neutralView(result: SideResult | undefined, fields: readonly string[]): Json {
-	if (!result?.record) return null;
-	const view: JsonObject = {};
-	for (const name of ["recordKeys", ...fields]) view[name] = result.record[name] ?? null;
-	const keyed = normalize(view, [[result.root, "<cell>"], rootReplacement(result)], keyUse());
-	const withFamily = JSON.stringify(view).replace(KEY_PATTERN, "?$1=<rank>");
-	return { keyed, families: [...new Set(withFamily.match(/\?(?:mtime|omp-context)=<rank>/g) ?? [])].sort() };
+/**
+ * A loader record's keys as relations to its own load, since two loads have their own numeric
+ * ranks: each `?<family>=<rank>` key of the observed file shows a rank of the load's entry key
+ * as `<load rank>` and any other as `<another rank>`. With them, every key family and untagged
+ * key anywhere in the record, and the within-load identity the record holds.
+ */
+function keyRelations(cell: NativeCell, result: SideResult, record: JsonObject): JsonObject {
+	const entry = path.join(result.root, entryFileOf(cell, result.root));
+	const own = new Set(["mtime", "omp-context"].flatMap(family => keyRanks(record.entryKeys, entry, family)));
+	const relate = (key: Json): Json => {
+		if (typeof key !== "string") return key;
+		const cellKey = key.split(result.root).join("<cell>");
+		return cellKey.replace(KEY_PATTERN, (_match, family: string, rank: string) => {
+			return `?${family}=${own.has(rank) ? "<load rank>" : "<another rank>"}`;
+		});
+	};
+	const keys = keyUse();
+	normalize(record, [], keys);
+	return {
+		families: [...keys.families].sort(),
+		untagged: keys.untagged,
+		recordKeys: Array.isArray(record.recordKeys) ? record.recordKeys.map(relate) : null,
+		identity: record.identity,
+	};
 }
 
-/** A loader copy of a real native record, or its expected twin, with the load's keys added. */
-function conformingRecord(cell: NativeCell, native: SideResult, expected: SideResult = native): JsonObject {
+/**
+ * Production-hook neutrality between an observed body and its empty-body twin, which reach the
+ * same files the same way: the same key relations and identity ({@link keyRelations}). A record
+ * that holds no observed identity is a failed setup, never an equal absence. It compares no
+ * returned shape, which each body's own native comparison decides ({@link verdictOf}).
+ */
+function neutralityOf(observation: NativeCell, empty: NativeCell, run: Run): Verdict {
+	const observed = run.loader.get(observation.id);
+	const bare = run.loader.get(empty.id);
+	const setup = [...setupOf(observation, "observed loader", observed), ...setupOf(empty, "empty loader", bare)];
+	for (const [label, result] of [
+		["observed loader", observed],
+		["empty loader", bare],
+	] as const) {
+		if (result?.record && typeof result.record.identity !== "boolean") setup.push(`${label}: no observed identity`);
+	}
+	if (setup.length > 0 || !observed?.record || !bare?.record) return { setup, differences: [] };
+	const emptyKeys = keyRelations(empty, bare, bare.record);
+	const observedKeys = keyRelations(observation, observed, observed.record);
+	const found: string[] = [];
+	differences(emptyKeys, observedKeys, "neutrality empty -> observation", found);
+	return { setup, differences: found };
+}
+
+/** A loader copy of a real native record, or its expected twin, with the keys of a load of `rank` added. */
+function conformingRecord(
+	cell: NativeCell,
+	native: SideResult,
+	expected: SideResult = native,
+	rank = CONTROL_RANK,
+): JsonObject {
 	if (!native.record || !expected.record) throw new Error(`failed setup: no native baseline of ${cell.id}`);
 	const source = normalize(expected.record, [[expected.root, native.root]], keyUse());
 	if (!isJsonObject(source)) throw new Error(`failed setup: no native object of ${cell.id}`);
-	const suffix = `?${keyFamilyOf(cell)}=${CONTROL_RANK}`;
+	const suffix = `?${keyFamilyOf(cell)}=${rank}`;
 	const record: JsonObject = {
 		...native.record,
 		side: "loader",
@@ -1006,6 +1072,20 @@ function without(record: JsonObject, name: string): JsonObject {
 	const copy = { ...record };
 	delete copy[name];
 	return copy;
+}
+
+/** The plants that `judge` lets through: each must give a difference naming its text, never a setup failure. */
+function escapes(plants: readonly Plant[], record: JsonObject, judge: (planted: JsonObject) => Verdict): string[] {
+	const escaped: string[] = [];
+	for (const { label, names, plant } of plants) {
+		// A setup refusal is never the planted failure.
+		const result = judge(plant(structuredClone(record)));
+		if (result.setup.length > 0) escaped.push(`${label}: failed setup (${result.setup.join("; ")})`);
+		else if (!result.differences.some(difference => difference.includes(names))) {
+			escaped.push(`${label}: no difference names ${names}: ${brief(result.differences)}`);
+		}
+	}
+	return escaped;
 }
 
 /**
@@ -1143,6 +1223,32 @@ const CELLS = physicalNativeCells();
 const FAMILIES = [...new Set(CELLS.map(cell => cell.family))].sort();
 const cellById = new Map(CELLS.map(cell => [cell.id, cell]));
 
+/** An NK-ORACLE row: an observed body, its empty-body twin reached the same way, and their returned-shape fields. */
+type OraclePair = { label: string; observation: string; empty: string; shapes: readonly string[] };
+
+const ORACLE_PAIRS: readonly OraclePair[] = [
+	...(["E", "R", "entry"] as const).map(mode => ({
+		label: `${mode} mode`,
+		observation: `NK-ORACLE/observation-only/js/typeless/${mode}`,
+		empty: `NK-ORACLE/empty/js/typeless/${mode}`,
+		shapes: ["entry", "value"],
+	})),
+	...(["import-first", "require-first"] as const).map(order => ({
+		label: `the ${order} walk order`,
+		observation: `NK-ORACLE-ADDITIONAL/${order}-observation/js/typeless/entry`,
+		empty: `NK-ORACLE-ADDITIONAL/${order}-empty/js/typeless/entry`,
+		shapes: ["first", "second"],
+	})),
+];
+
+/** The two cells of an NK-ORACLE row: its observed body and its empty body. */
+function oracleCells(pair: OraclePair): [NativeCell, NativeCell] {
+	const observation = cellById.get(pair.observation);
+	const empty = cellById.get(pair.empty);
+	if (!observation || !empty) throw new Error(`failed setup: no cells ${pair.observation} and ${pair.empty}`);
+	return [observation, empty];
+}
+
 describe("native-kind cells against native Bun", () => {
 	it(
 		"inventories every physical native cell",
@@ -1241,43 +1347,46 @@ describe("W1 and W2 strict subjects", () => {
 });
 
 describe("NK-ORACLE production-hook neutrality against the empty-body twin", () => {
-	const twins = (observation: string, empty: string, fields: readonly string[]) => async () => {
-		const run = await nativeKindRun();
-		const observed = run.loader.get(observation);
-		const bare = run.loader.get(empty);
-		expect(observed?.record?.bodyCount, `${observation} ran no observed body`).toBe(1);
-		expect(bare?.record?.bodyCount, `${empty} is not an empty body`).toBe(0);
-		// Equal key lists prove nothing when both are empty or plain: each record holds its load's key.
-		for (const [id, result] of [
-			[observation, observed],
-			[empty, bare],
-		] as const) {
-			const cell = cellById.get(id);
-			if (!cell || !result) throw new Error(`failed setup: no loader record of ${id}`);
-			expect(contextKeyDifferences(cell, result, "loader"), `${id} holds its load's key`).toEqual([]);
-		}
-		// The observation statement changes no key, key family or returned shape of the loader's record.
-		expect(neutralView(observed, fields)).toEqual(neutralView(bare, fields));
-	};
-	for (const mode of ["E", "R", "entry"] as const) {
+	for (const pair of ORACLE_PAIRS) {
 		it(
-			`the observation and empty subjects get the same keys and shapes in ${mode} mode`,
-			twins(`NK-ORACLE/observation-only/js/typeless/${mode}`, `NK-ORACLE/empty/js/typeless/${mode}`, [
-				"entry",
-				"value",
-				"identity",
-			]),
-			RUN_TIMEOUT_MS,
-		);
-	}
-	for (const order of ["import-first", "require-first"] as const) {
-		it(
-			`the observation and empty subjects get the same keys and shapes in the ${order} walk order`,
-			twins(
-				`NK-ORACLE-ADDITIONAL/${order}-observation/js/typeless/entry`,
-				`NK-ORACLE-ADDITIONAL/${order}-empty/js/typeless/entry`,
-				["first", "second"],
-			),
+			`the observation and empty subjects get the same key relations and identity and their own native shapes in ${pair.label}`,
+			async () => {
+				const run = await nativeKindRun();
+				const observed = run.loader.get(pair.observation);
+				const bare = run.loader.get(pair.empty);
+				expect(observed?.record?.bodyCount, `${pair.observation} ran no observed body`).toBe(1);
+				expect(bare?.record?.bodyCount, `${pair.empty} is not an empty body`).toBe(0);
+				const [observation, empty] = oracleCells(pair);
+				// Equal key lists prove nothing when both are empty or plain: each record holds its load's key.
+				for (const [cell, result] of [
+					[observation, observed],
+					[empty, bare],
+				] as const) {
+					if (!result) throw new Error(`failed setup: no loader record of ${cell.id}`);
+					expect(contextKeyDifferences(cell, result, "loader"), `${cell.id} holds its load's key`).toEqual([]);
+				}
+				// The observation statement changes no key family, no rank or tag against the record's own
+				// load and no within-load identity.
+				const neutral = neutralityOf(observation, empty, run);
+				expect(neutral.setup, `failed setup, not a comparison: ${neutral.setup.join("; ")}`).toEqual([]);
+				expect(neutral.differences, neutral.differences.join("\n")).toEqual([]);
+				// Native Bun can give the two bodies different returned shapes, such as a `default` on one only.
+				// A failure below shows how this Bun's native expectations of the two bodies differ.
+				const nativeShape = (cell: NativeCell): JsonObject => {
+					const expected = expectationOf(cell, run);
+					if (!expected?.record) throw new Error(`failed setup: no native expectation of ${cell.id}`);
+					return cellView(expected, expected.record, twinRenames(cell));
+				};
+				const before = nativeShape(empty);
+				const after = nativeShape(observation);
+				const shapeDifference: string[] = [];
+				for (const name of pair.shapes) {
+					differences(before[name], after[name], `native empty -> observation.${name}`, shapeDifference);
+				}
+				const context = `\nnative shape differences between the bodies:\n${shapeDifference.join("\n") || "none"}`;
+				// Each body's shape is its own same-mode native expectation's, in both walk orders.
+				for (const cell of [observation, empty]) await assertVerdict(cell, await verdict(cell), context);
+			},
 			RUN_TIMEOUT_MS,
 		);
 	}
@@ -1355,15 +1464,7 @@ describe("native-kind comparator negative controls", () => {
 						base === "loader"
 							? preparationPlants(cell, record)
 							: [...keyPlants(cell, captured.root, record), ...observablePlants(record)];
-					const escaped: string[] = [];
-					for (const { label, names, plant } of plants) {
-						// A setup refusal is never the planted failure.
-						const result = control(target, plant(structuredClone(record)));
-						if (result.setup.length > 0) escaped.push(`${label}: failed setup (${result.setup.join("; ")})`);
-						else if (!result.differences.some(difference => difference.includes(names))) {
-							escaped.push(`${label}: no difference names ${names}: ${brief(result.differences)}`);
-						}
-					}
+					const escaped = escapes(plants, record, planted => control(target, planted));
 					expect(plants.length, `${target} has planted observables`).toBeGreaterThan(0);
 					expect(escaped, `${escaped.length} of ${plants.length} plants of ${target} passed verdictOf`).toEqual(
 						[],
@@ -1373,6 +1474,111 @@ describe("native-kind comparator negative controls", () => {
 			RUN_TIMEOUT_MS,
 		);
 	}
+	/** The rank of the empty body's conforming copy in an NK-ORACLE control: another load's rank. */
+	const EMPTY_RANK = String(Number(CONTROL_RANK) + 1);
+	/**
+	 * Conforming copies of both bodies of an NK-ORACLE row and of their other walk order, each body
+	 * at its own load's rank, after the clean copies pass their native and neutrality comparisons.
+	 */
+	const oracleControl = (run: Run, pair: OraclePair) => {
+		const [observation, empty] = oracleCells(pair);
+		const loader = new Map<string, SideResult>();
+		/** The body whose own native comparison reads each copy. */
+		const owners = new Map<string, NativeCell>();
+		for (const [cell, rank] of [
+			[observation, CONTROL_RANK],
+			[empty, EMPTY_RANK],
+		] as const) {
+			const native = run.native.get(cell.id);
+			const expected = expectationOf(cell, run);
+			if (!native?.record || !expected?.record) throw new Error(`failed setup: no native records of ${cell.id}`);
+			loader.set(cell.id, { ...native, record: conformingRecord(cell, native, expected, rank) });
+			owners.set(cell.id, cell);
+			if (exceptionOf(cell.id) !== "walk-merge") continue;
+			// The other walk order also starts from its native twin, not from a possibly wrong loader companion.
+			const other = otherOrder(cell);
+			const otherNative = run.native.get(other.id);
+			const otherTwin = run.native.get(`${cell.id}${TWIN_SUFFIX}${OTHER_ORDER_SUFFIX}`);
+			if (!otherNative?.record || !otherTwin?.record) {
+				throw new Error(`failed setup: no other-order native records of ${cell.id}`);
+			}
+			const id = `${cell.id}${OTHER_ORDER_SUFFIX}`;
+			loader.set(id, { ...otherNative, record: conformingRecord(other, otherNative, otherTwin, rank) });
+			owners.set(id, cell);
+		}
+		/** The run with `target`'s copy replaced by `record`. */
+		const withCopy = (target: string, record: JsonObject): Run => {
+			const records = new Map(loader);
+			const original = records.get(target);
+			if (!original) throw new Error(`failed setup: no control record of ${target}`);
+			records.set(target, { ...original, record });
+			return { ...run, loader: records };
+		};
+		for (const cell of [observation, empty]) {
+			const clean = verdictOf(cell, { ...run, loader });
+			expect(clean.setup, `failed setup, not a control: ${clean.setup.join("; ")}`).toEqual([]);
+			expect(clean.differences, `unplanted: ${clean.differences.join("; ")}`).toEqual([]);
+		}
+		const neutral = neutralityOf(observation, empty, { ...run, loader });
+		expect(neutral.setup, `failed setup, not a control: ${neutral.setup.join("; ")}`).toEqual([]);
+		expect(neutral.differences, `unplanted: ${neutral.differences.join("; ")}`).toEqual([]);
+		return { observation, empty, loader, owners, withCopy };
+	};
+	it(
+		"verdictOf rejects a planted default presence on each NK-ORACLE body's conforming copy",
+		async () => {
+			const run = await nativeKindRun();
+			const escaped: string[] = [];
+			for (const pair of ORACLE_PAIRS) {
+				const { loader, owners, withCopy } = oracleControl(run, pair);
+				for (const [target, captured] of loader) {
+					const owner = owners.get(target);
+					const record = captured.record;
+					if (!owner || !record) throw new Error(`failed setup: no control record of ${target}`);
+					const plants = pair.shapes.map(name => {
+						const described = record[name];
+						if (!isJsonObject(described)) throw new Error(`failed setup: ${target} populates no ${name}`);
+						const flipped: JsonObject = { ...described, defaultPresent: described.defaultPresent !== true };
+						const label = `${target}: the other default presence of ${name}`;
+						return patchPlant(label, `loader.${name}.defaultPresent`, { [name]: flipped });
+					});
+					escaped.push(...escapes(plants, record, copy => verdictOf(owner, withCopy(target, copy))));
+				}
+			}
+			expect(escaped, `${escaped.length} planted default presences passed verdictOf`).toEqual([]);
+		},
+		RUN_TIMEOUT_MS,
+	);
+	it(
+		"the neutrality comparison rejects another key family or load rank on each NK-ORACLE observed body",
+		async () => {
+			const run = await nativeKindRun();
+			const escaped: string[] = [];
+			for (const pair of ORACLE_PAIRS) {
+				const { observation, empty, loader, withCopy } = oracleControl(run, pair);
+				const target = observation.id;
+				const captured = loader.get(target);
+				if (!captured?.record) throw new Error(`failed setup: no control record of ${target}`);
+				const record = captured.record;
+				const family = keyFamilyOf(observation);
+				const other = family === "mtime" ? "omp-context" : "mtime";
+				const file = path.join(captured.root, reachedOf(observation));
+				const entry = path.join(captured.root, entryFileOf(observation, captured.root));
+				const plants = [
+					patchPlant(`${pair.label}: a ?${other}= load`, "neutrality empty -> observation.families", {
+						recordKeys: [`${file}?${other}=${CONTROL_RANK}`],
+						entryKeys: [`${entry}?${other}=${CONTROL_RANK}`],
+					}),
+					patchPlant(`${pair.label}: the empty body's rank`, "neutrality empty -> observation.recordKeys", {
+						recordKeys: [`${file}?${family}=${EMPTY_RANK}`],
+					}),
+				];
+				escaped.push(...escapes(plants, record, copy => neutralityOf(observation, empty, withCopy(target, copy))));
+			}
+			expect(escaped, `${escaped.length} planted keys passed the neutrality comparison`).toEqual([]);
+		},
+		RUN_TIMEOUT_MS,
+	);
 });
 
 describe("NC-REVISION persistent extension_parse_cache", () => {
