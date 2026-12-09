@@ -1995,6 +1995,7 @@ export async function restoreArchivedSession(
 		if (error instanceof Error && error.message.startsWith("GC already running")) {
 			throw new Error(
 				`Cannot finish restoring the transcript or artifacts from "${archiveFile}": storage maintenance is holding ${path.join(dir, "gc.lock")}. Retry once it finishes with \`${archiveRestoreCommand(archiveFile)}\`.`,
+				{ cause: error },
 			);
 		}
 		throw error;

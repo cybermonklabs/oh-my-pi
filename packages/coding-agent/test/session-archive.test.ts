@@ -56,6 +56,23 @@ function openSession(file: string): Promise<SessionManager> {
 	return SessionManager.open(file, undefined, undefined, { suppressBreadcrumb: true, throwIfMissing: true });
 }
 
+type LiveSessionRoute = "required open" | "plain open" | "switch";
+
+async function openLiveSessionRoute(
+	route: LiveSessionRoute,
+	file: string,
+	previous: SessionManager,
+): Promise<SessionManager> {
+	if (route === "switch") {
+		await previous.setSessionFile(file);
+		return previous;
+	}
+	return SessionManager.open(file, undefined, undefined, {
+		suppressBreadcrumb: true,
+		throwIfMissing: route === "required open",
+	});
+}
+
 /** Collect the current archive notice and later notices without copying the live array. */
 function archiveNotices(manager: SessionManager): SessionStorageNotice[] {
 	const notices: SessionStorageNotice[] = [];
@@ -2836,4 +2853,226 @@ test.each([
 	expect(await fs.readFile(sessionFile)).toEqual(live);
 	const conflict = path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt");
 	expect((await fs.stat(conflict)).isDirectory()).toBe(true);
+});
+
+test.each([
+	["required open", "lock busy"],
+	["plain open", "lock busy"],
+	["switch", "lock busy"],
+	["required open", "damaged archive"],
+	["plain open", "damaged archive"],
+	["switch", "damaged archive"],
+	["required open", "inaccessible archive"],
+	["plain open", "inaccessible archive"],
+	["switch", "inaccessible archive"],
+] as const)("%s never creates a blank over missing archived A after %s", async (route, problem) => {
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	await Bun.write(path.join(artifacts, "retained.txt"), "ARCHIVED-FAILURE-SOURCE\n");
+	expect((await archiveEverything()).archive).toMatchObject({ archived: 1, errors: [] });
+	if (problem === "damaged archive") {
+		await Bun.write(archiveFile, (await fs.readFile(archiveFile)).subarray(0, -4));
+	}
+	const archived = await fs.readFile(archiveFile);
+	const source = path.join(archiveFile.slice(0, -".jsonl.gz".length), "retained.txt");
+	const previousFile = await writeSession("2026-01-02T00-00-00-000Z", "failure-control", "PREVIOUS-SESSION\n");
+	const previous = await openSession(previousFile);
+	const previousBytes = await fs.readFile(previousFile);
+	const previousState = previous.captureState();
+	const injected = Object.assign(
+		new Error(problem === "lock busy" ? "GC already running: injected holder" : "archive access denied"),
+		{ code: "EACCES", path: archiveFile },
+	);
+	const lock = problem === "lock busy" ? spyOn(gcLock, "withGcLock").mockRejectedValue(injected) : undefined;
+	const access = fsSync.promises.access.bind(fsSync.promises);
+	const inaccessible =
+		problem === "inaccessible archive"
+			? spyOn(fsSync.promises, "access").mockImplementation(async (file, mode) => {
+					if (String(file) === archiveFile) throw injected;
+					return access(file, mode);
+				})
+			: undefined;
+	try {
+		const result: unknown = await openLiveSessionRoute(route, sessionFile, previous).then(
+			manager => {
+				if (manager !== previous) return manager.close().then(() => undefined);
+				return undefined;
+			},
+			(error: unknown) => error,
+		);
+		expect(result).toBeInstanceOf(Error);
+		if (!(result instanceof Error)) throw new Error("Opening missing archived A unexpectedly succeeded");
+		expect(result.message).toContain(archiveRestoreCommand(archiveFile));
+		expect(result.message).toContain("Cannot finish archive recovery");
+		if (problem === "lock busy") {
+			expect(result.cause).toMatchObject({ cause: injected });
+			expect(lock).toHaveBeenCalledTimes(1);
+		} else if (problem === "inaccessible archive") {
+			expect(result.cause).toBe(injected);
+			expect(inaccessible).toHaveBeenCalled();
+		} else {
+			expect(result.cause).toBeInstanceOf(Error);
+			expect(String(result.cause)).toContain("damaged");
+		}
+		expect(previous.getSessionFile()).toBe(previousFile);
+		expect(previous.getSessionId()).toBe("failure-control");
+		expect(previous.captureState()).toEqual(previousState);
+		expect(await fs.readFile(previousFile)).toEqual(previousBytes);
+		expect(await Bun.file(sessionFile).exists()).toBe(false);
+		expect(await fs.readFile(archiveFile)).toEqual(archived);
+		expect(await Bun.file(source).text()).toBe("ARCHIVED-FAILURE-SOURCE\n");
+		expect(await Bun.file(pendingPath()).exists()).toBe(false);
+	} finally {
+		lock?.mockRestore();
+		inaccessible?.mockRestore();
+		await previous.close();
+	}
+});
+
+test.each(["plain open", "switch"] as const)(
+	"%s finds moved A through a missing original and offline archive without creating a blank",
+	async route => {
+		const partial = await openIncompleteArchive();
+		const original = sessionFile;
+		try {
+			await partial.manager.moveTo(root, path.join(getSessionsDir(root), "--offline-route--"));
+			sessionFile = partial.manager.getSessionFile()!;
+		} finally {
+			await partial.manager.close();
+		}
+		const live = await fs.readFile(sessionFile);
+		const pending = await fs.readFile(pendingPath());
+		const offline = `${archiveFile}.offline`;
+		await fs.rename(archiveFile, offline);
+		const previousFile = await writeSession("2026-01-02T00-00-00-000Z", "offline-control");
+		const previous = await openSession(previousFile);
+		const previousBytes = await fs.readFile(previousFile);
+		let opened: SessionManager | undefined;
+		try {
+			opened = await openLiveSessionRoute(route, original, previous);
+			expect(opened.getSessionFile()).toBe(sessionFile);
+			expect(opened.getSessionId()).toBe(SESSION_ID);
+			expect(archiveNotices(opened)).toMatchObject([{ reason: "archive-recovery", sessionFile, archiveFile }]);
+			expect(await Bun.file(original).exists()).toBe(false);
+			expect(await fs.readFile(sessionFile)).toEqual(live);
+			expect(await fs.readFile(offline)).toEqual(partial.archived);
+			expect(await fs.readFile(pendingPath())).toEqual(pending);
+			expect(await Bun.file(partial.source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+			const conflict = path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt");
+			expect((await fs.stat(conflict)).isDirectory()).toBe(true);
+			expect(await fs.readFile(previousFile)).toEqual(previousBytes);
+		} finally {
+			if (opened && opened !== previous) await opened.close();
+			await previous.close();
+		}
+	},
+);
+
+test.each(["plain open", "switch"] as const)(
+	"%s keeps ordinary new-session behavior for a genuinely missing path without acquiring GC",
+	async route => {
+		await fs.unlink(sessionFile);
+		const previousFile = await writeSession("2026-01-02T00-00-00-000Z", "new-session-control");
+		const previous = await openSession(previousFile);
+		const previousBytes = await fs.readFile(previousFile);
+		const lock = spyOn(gcLock, "withGcLock").mockImplementation(async () => {
+			throw new Error("A genuinely missing path must not acquire the GC lock");
+		});
+		let opened: SessionManager | undefined;
+		try {
+			opened = await openLiveSessionRoute(route, sessionFile, previous);
+			expect(opened.getSessionFile()).toBe(sessionFile);
+			expect(opened.getSessionId()).not.toBe(SESSION_ID);
+			expect(await Bun.file(sessionFile).exists()).toBe(true);
+			expect(archiveNotices(opened)).toEqual([]);
+			expect(lock).not.toHaveBeenCalled();
+			expect(await Bun.file(archiveFile).exists()).toBe(false);
+			expect(await Bun.file(pendingPath()).exists()).toBe(false);
+			expect(await fs.readFile(previousFile)).toEqual(previousBytes);
+		} finally {
+			lock.mockRestore();
+			if (opened && opened !== previous) await opened.close();
+			await previous.close();
+		}
+	},
+);
+
+test.each(["plain open", "switch"] as const)(
+	"%s opens only direct B and leaves archived A and its pending untouched",
+	async route => {
+		const partial = await openIncompleteArchive();
+		await partial.manager.close();
+		const pending = await fs.readFile(pendingPath());
+		const b = sessionBody("route-B", "DIRECT-B-ONLY\n", root);
+		await Bun.write(sessionFile, b);
+		const previousFile = await writeSession("2026-01-02T00-00-00-000Z", "b-control");
+		const previous = await openSession(previousFile);
+		const previousBytes = await fs.readFile(previousFile);
+		let opened: SessionManager | undefined;
+		try {
+			opened = await openLiveSessionRoute(route, sessionFile, previous);
+			expect(opened.getSessionId()).toBe("route-B");
+			expect(archiveNotices(opened)).toEqual([]);
+			expect(opened.captureState().archiveLineage).toBeUndefined();
+			expect(await Bun.file(sessionFile).text()).toBe(b);
+			expect(await fs.readFile(pendingPath())).toEqual(pending);
+			expect(await fs.readFile(archiveFile)).toEqual(partial.archived);
+			expect(await Bun.file(partial.source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+			expect(await fs.readFile(previousFile)).toEqual(previousBytes);
+		} finally {
+			if (opened && opened !== previous) await opened.close();
+			await previous.close();
+		}
+	},
+);
+
+test.each(["plain open", "switch"] as const)(
+	"%s preserves the recovery failure if the readable live fallback disappears before its fresh load",
+	async route => {
+		const original = await fs.readFile(sessionFile);
+		await archiveEverything();
+		await Bun.write(sessionFile, original);
+		await Bun.write(archiveFile, (await fs.readFile(archiveFile)).subarray(0, -4));
+		const archived = await fs.readFile(archiveFile);
+		const previousFile = await writeSession("2026-01-02T00-00-00-000Z", "fallback-control");
+		const previous = await openSession(previousFile);
+		const previousState = previous.captureState();
+		const previousBytes = await fs.readFile(previousFile);
+		const warning = spyOn(logger, "warn").mockImplementation(() => {
+			fsSync.unlinkSync(sessionFile);
+		});
+		try {
+			const result = openLiveSessionRoute(route, sessionFile, previous);
+			await expect(result).rejects.toThrow(archiveRestoreCommand(archiveFile));
+			await expect(result).rejects.toMatchObject({ cause: expect.any(Error) });
+			expect(warning).toHaveBeenCalledTimes(1);
+			expect(previous.captureState()).toEqual(previousState);
+			expect(await fs.readFile(previousFile)).toEqual(previousBytes);
+			expect(await Bun.file(sessionFile).exists()).toBe(false);
+			expect(await fs.readFile(archiveFile)).toEqual(archived);
+			expect(await Bun.file(pendingPath()).exists()).toBe(false);
+		} finally {
+			warning.mockRestore();
+			await previous.close();
+		}
+	},
+);
+
+test("plain open restores missing archived A and its artifacts without minting another identity", async () => {
+	const artifacts = sessionFile.slice(0, -".jsonl".length);
+	await Bun.write(path.join(artifacts, "restored.txt"), "PLAIN-OPEN-ARCHIVED-ARTIFACT\n");
+	const original = await fs.readFile(sessionFile);
+	expect((await archiveEverything()).archive).toMatchObject({ archived: 1, errors: [] });
+	expect(await Bun.file(sessionFile).exists()).toBe(false);
+	const opened = await SessionManager.open(sessionFile, undefined, undefined, { suppressBreadcrumb: true });
+	try {
+		expect(opened.getSessionId()).toBe(SESSION_ID);
+		expect(opened.getSessionFile()).toBe(sessionFile);
+		expect(await fs.readFile(sessionFile)).toEqual(original);
+		expect(await Bun.file(path.join(artifacts, "restored.txt")).text()).toBe("PLAIN-OPEN-ARCHIVED-ARTIFACT\n");
+		expect(archiveNotices(opened)).toEqual([]);
+		expect(await Bun.file(archiveFile).exists()).toBe(false);
+		expect(await Bun.file(pendingPath()).exists()).toBe(false);
+	} finally {
+		await opened.close();
+	}
 });
