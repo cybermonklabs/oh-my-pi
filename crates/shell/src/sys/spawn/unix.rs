@@ -1594,7 +1594,7 @@ fn wait_exit(pid: i32, tracker: &Tracker) -> ExitStatus {
 /// unreaped, so no failure means it is gone: each leaves it to a waiter.
 #[cfg(target_os = "linux")]
 fn pidfd_open(pid: i32) -> Option<OwnedFd> {
-	match crate::sys::proc::pidfd_open(pid, None) {
+	match crate::sys::proc::pidfd_open(pid) {
 		Ok(omp_builtins::proc_sys::Pidfd::Open(fd)) => Some(fd),
 		_ => None,
 	}
