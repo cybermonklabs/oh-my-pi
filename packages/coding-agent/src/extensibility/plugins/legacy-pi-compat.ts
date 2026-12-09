@@ -22,7 +22,12 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 import { assertBunCanImport } from "../module-path";
-import { type StartupLoader, startupTranspiler } from "./startup-tsconfig";
+import {
+	STARTUP_COMPILER_OPTIONS,
+	type StartupCompilerOptions,
+	type StartupLoader,
+	startupTranspiler,
+} from "./startup-tsconfig";
 
 const USE_BUNDLED_PI_MODULES = isCompiledBinary() || Boolean(process.env.PI_BUNDLED);
 
@@ -227,10 +232,6 @@ function parseExtensionSource(source: string, importerPath: string): ParseResult
 	}
 }
 
-const REQUIRE_BINDING = 1 << 0;
-const EXPORTS_BINDING = 1 << 1;
-const MODULE_BINDING = 1 << 2;
-
 interface StructuralAstNode {
 	readonly type: string;
 	readonly [key: string]: unknown;
@@ -241,7 +242,6 @@ interface BindingScope {
 	readonly ownsVarBindings: boolean;
 	/** An arrow function's, which has no `arguments` of its own. */
 	readonly arrow: boolean;
-	bindings: number;
 	/** Every name the scope declares, as Babel binds it, when the walk resolves names ({@link collectScopedAstNodes}). */
 	readonly names: Set<string> | undefined;
 	/**
@@ -313,19 +313,6 @@ function isIdentifier(node: StructuralAstNode | null, name: string): boolean {
 	return node?.type === "Identifier" && node.name === name;
 }
 
-function trackedBinding(name: unknown): number {
-	switch (name) {
-		case "require":
-			return REQUIRE_BINDING;
-		case "exports":
-			return EXPORTS_BINDING;
-		case "module":
-			return MODULE_BINDING;
-		default:
-			return 0;
-	}
-}
-
 /** Call `visit` with each identifier name that a binding or assignment `pattern` writes. */
 function forEachPatternName(pattern: unknown, visit: (name: string) => void): void {
 	const stack: unknown[] = [pattern];
@@ -366,7 +353,6 @@ function forEachPatternName(pattern: unknown, visit: (name: string) => void): vo
 
 function addPatternBindings(scope: BindingScope, pattern: unknown, erased = false): void {
 	forEachPatternName(pattern, name => {
-		scope.bindings |= trackedBinding(name);
 		scope.names?.add(name);
 		if (!erased) scope.valueNames?.add(name);
 	});
@@ -416,10 +402,29 @@ function scopeKind(node: StructuralAstNode, parent: StructuralAstNode | null, pa
 	) {
 		return 1;
 	}
-	if (node.type === "BlockStatement" && !(parent && isFunctionScopeNode(parent) && parentKey === "body")) {
+	if (node.type === "BlockStatement") {
+		if (parent && isFunctionScopeNode(parent) && parentKey === "body") {
+			return functionHasParameterExpressions(parent) ? 2 : 0;
+		}
 		return 1;
 	}
 	return 0;
+}
+
+/** Default values and computed pattern keys run before the function body's var environment exists. */
+function functionHasParameterExpressions(node: StructuralAstNode): boolean {
+	const pending = [...(nodeArray(node, "params") ?? [])];
+	while (pending.length) {
+		const parameter = asAstNode(pending.pop());
+		if (!parameter) continue;
+		if (parameter.type === "AssignmentPattern" || parameter.computed === true) return true;
+		if (parameter.type === "ObjectPattern") pending.push(...(nodeArray(parameter, "properties") ?? []));
+		else if (parameter.type === "ArrayPattern") pending.push(...(nodeArray(parameter, "elements") ?? []));
+		else if (parameter.type === "ObjectProperty") pending.push(parameter.value);
+		else if (parameter.type === "RestElement") pending.push(parameter.argument);
+		else if (parameter.type === "TSParameterProperty") pending.push(parameter.parameter);
+	}
+	return false;
 }
 
 function nearestVarScope(scope: BindingScope): BindingScope {
@@ -454,6 +459,28 @@ function declaresValue(node: StructuralAstNode): boolean {
 	return node.declare !== true && node.importKind !== "type" && node.importKind !== "typeof";
 }
 
+/** A namespace with executable declarations emits a value; an ambient or type-only namespace does not. */
+function namespaceEmitsValue(node: StructuralAstNode): boolean {
+	if (node.declare === true || node.global === true) return false;
+	const body = asAstNode(node.body);
+	if (body?.type === "TSModuleDeclaration") return namespaceEmitsValue(body);
+	return (
+		(body &&
+			nodeArray(body, "body")?.some(value => {
+				let statement = asAstNode(value);
+				if (statement?.type === "ExportNamedDeclaration") statement = asAstNode(statement.declaration);
+				if (!statement || statement.declare === true) return false;
+				if (statement.type === "TSModuleDeclaration") return namespaceEmitsValue(statement);
+				return (
+					statement.type !== "EmptyStatement" &&
+					(!statement.type.startsWith("TS") ||
+						statement.type === "TSEnumDeclaration" ||
+						statement.type === "TSImportEqualsDeclaration")
+				);
+			})) === true
+	);
+}
+
 function registerScopeBindings(node: StructuralAstNode, scope: BindingScope): void {
 	if (isFunctionScopeNode(node)) {
 		addPatternBindings(scope, node.id);
@@ -464,6 +491,8 @@ function registerScopeBindings(node: StructuralAstNode, scope: BindingScope): vo
 	}
 	if (isClassScopeNode(node)) addPatternBindings(scope, node.id);
 	if (node.type === "CatchClause") addPatternBindings(scope, node.param);
+	if (node.type === "TSEnumDeclaration") addPatternBindings(scope, node.id, node.declare === true);
+	if (node.type === "TSModuleDeclaration") addPatternBindings(scope, node.id, !namespaceEmitsValue(node));
 	const erased = !declaresValue(node);
 
 	if (node.type === "ImportDeclaration") {
@@ -560,8 +589,9 @@ function collectScopedAstNodes(
 				: {
 						parent: item.scope,
 						ownsVarBindings: kind === 2,
-						arrow: item.node.type === "ArrowFunctionExpression",
-						bindings: 0,
+						arrow:
+							item.node.type === "ArrowFunctionExpression" ||
+							(item.node.type === "BlockStatement" && item.parent?.type === "ArrowFunctionExpression"),
 						names: trackNames ? new Set() : undefined,
 						valueNames: trackNames ? new Set() : undefined,
 					};
@@ -981,9 +1011,22 @@ function collectCommonJsMetaSpans(ast: ParseResult): CommonJsMetaSpan[] {
 	return spans;
 }
 
-/** The edits that spell a CommonJS body's original `import.meta` forms and top-level `this` as Bun prints them. */
-function commonJsMetaEdits({ commonJsMetaSpans }: Pick<ExtensionSourceAnalysis, "commonJsMetaSpans">): SourceEdit[] {
-	return commonJsMetaSpans.map(({ start, end, form }) => ({ start, end, text: COMMONJS_META_TEXT[form] }));
+/** Original-source edits for CJS metadata, lexical this, and an already wrapped Bun bundle. */
+function commonJsMetaEdits({
+	commonJsMetaSpans,
+	kindFacts,
+}: Pick<ExtensionSourceAnalysis, "commonJsMetaSpans" | "kindFacts">): SourceEdit[] {
+	const edits: SourceEdit[] = commonJsMetaSpans.map(({ start, end, form }) => ({
+		start,
+		end,
+		text: COMMONJS_META_TEXT[form],
+	}));
+	if (kindFacts.commonJsWrapper) {
+		edits.push(
+			...wrapEdits(kindFacts.commonJsWrapper, "(", ").call(this, exports, require, module, __filename, __dirname)"),
+		);
+	}
+	return edits;
 }
 
 /** `node:module` or its unprefixed name. */
@@ -1959,6 +2002,477 @@ function collectExtensionSpecifierReferences(
 	};
 }
 
+const COMMON_JS_NAMES = ["require", "exports", "module", "__filename", "__dirname"] as const;
+type CommonJsName = (typeof COMMON_JS_NAMES)[number];
+type KindUseRole = "read" | "typeof" | "write" | "update" | "pattern";
+
+interface KindNameUse {
+	readonly name: CommonJsName;
+	readonly binding: "ambient" | "module-var" | "local" | "erased";
+	readonly role: KindUseRole;
+	readonly consumed: boolean;
+	readonly guarded: boolean;
+	readonly live: boolean;
+}
+
+interface KindImport {
+	readonly typeOnly: boolean;
+	readonly bare: boolean;
+	readonly used: boolean;
+	/** Local value names, including a possible classic JSX factory or fragment. */
+	readonly names: readonly string[];
+}
+
+/** Original syntax only. No package, reach, environment or compiler-setting verdict is cached here. */
+interface ExtensionKindFacts {
+	readonly esExport: boolean;
+	readonly commonJsExport: boolean;
+	readonly commonJsImport: boolean;
+	readonly importDeclaration: boolean;
+	readonly imports: readonly KindImport[];
+	readonly dynamicImport: boolean;
+	readonly importMeta: boolean;
+	readonly topLevelAwait: boolean;
+	readonly topLevelThis: boolean;
+	readonly withStatement: boolean;
+	readonly topLevelReturn: boolean;
+	readonly strictDirective: boolean;
+	readonly hasJsx: boolean;
+	/** Bun's pre-parser empty-file shortcut, not general JavaScript whitespace. */
+	readonly nativeEmpty: boolean;
+	readonly moduleShadows: readonly string[];
+	readonly ambientUses: readonly KindNameUse[];
+	readonly deadMarker: boolean;
+	readonly namedCommonJsExports: boolean;
+	readonly deoptimizedCommonJsExports: boolean;
+	readonly shebang: boolean;
+	readonly pragma: "none" | "bun" | "commonjs";
+	/** The original function expression of a pre-wrapped CommonJS bundle. */
+	readonly commonJsWrapper: SourceSpan | null;
+}
+
+function isCommonJsName(name: unknown): name is CommonJsName {
+	return typeof name === "string" && COMMON_JS_NAMES.some(candidate => candidate === name);
+}
+
+interface KindNodeContext {
+	readonly runtime: boolean;
+	readonly live: boolean;
+	readonly guarded: boolean;
+	readonly thisNested: boolean;
+	readonly functionNested: boolean;
+}
+
+/**
+ * Only the observed literal branches are dead here. In particular this does
+ * not fold environment checks or discard code after a return or throw.
+ */
+function kindNodeContext(
+	scoped: ScopedAstNode,
+	nodes: ReadonlyMap<StructuralAstNode, ScopedAstNode>,
+	contexts: ReadonlyMap<StructuralAstNode, KindNodeContext>,
+): KindNodeContext {
+	let runtime = scoped.node.declare !== true;
+	let live = true;
+	let guarded = false;
+	let thisNested = false;
+	let functionNested = false;
+	for (let child: ScopedAstNode | undefined = scoped; child?.parent; child = nodes.get(child.parent)) {
+		const parent = child.parent;
+		const key = child.parentKey;
+		if (
+			parent.declare === true ||
+			key === "typeAnnotation" ||
+			key === "typeParameters" ||
+			key === "typeArguments" ||
+			key === "returnType" ||
+			key === "implements" ||
+			(parent.type.startsWith("TS") &&
+				!(isErasedValueWrapper(parent.type) && key === "expression") &&
+				parent.type !== "TSExportAssignment" &&
+				parent.type !== "TSEnumDeclaration" &&
+				parent.type !== "TSEnumMember" &&
+				parent.type !== "TSModuleDeclaration" &&
+				parent.type !== "TSModuleBlock" &&
+				parent.type !== "TSParameterProperty" &&
+				parent.type !== "TSImportEqualsDeclaration")
+		) {
+			runtime = false;
+		}
+		if (parent.type === "IfStatement" || parent.type === "ConditionalExpression") {
+			const test = asAstNode(parent.test);
+			if (key === "consequent" && test?.type === "BooleanLiteral" && test.value === false) live = false;
+			if (key !== "test" && test?.type !== "BooleanLiteral") guarded = true;
+		}
+		if (parent.type === "LogicalExpression" && key === "right") {
+			const left = asAstNode(parent.left);
+			if (parent.operator === "&&" && left?.type === "BooleanLiteral" && left.value === false) live = false;
+			if (left?.type !== "BooleanLiteral") guarded = true;
+		}
+		if (key !== null && bindsOwnThis(parent, key)) thisNested = true;
+		if (isFunctionScopeNode(parent) && key !== "key" && key !== "decorators") functionNested = true;
+		const outer = contexts.get(parent);
+		if (outer) {
+			runtime &&= outer.runtime;
+			live &&= outer.live;
+			guarded ||= outer.guarded;
+			thisNested ||= outer.thisNested;
+			functionNested ||= outer.functionNested;
+			break;
+		}
+	}
+	return { runtime, live, guarded, thisNested, functionNested };
+}
+
+/** A kind use includes writes and assignment patterns, unlike specifier value-reference discovery. */
+function kindUseRole(scoped: ScopedAstNode, nodes: ReadonlyMap<StructuralAstNode, ScopedAstNode>): KindUseRole | null {
+	let child = scoped;
+	while (child.parent) {
+		const parent = child.parent;
+		const key = child.parentKey;
+		if (
+			(parent.type === "ObjectProperty" && key === "value" && child.inPattern) ||
+			parent.type === "ObjectPattern" ||
+			parent.type === "ArrayPattern" ||
+			(parent.type === "RestElement" && key === "argument") ||
+			(parent.type === "AssignmentPattern" && key === "left") ||
+			(isErasedValueWrapper(parent.type) && key === "expression")
+		) {
+			const next = nodes.get(parent);
+			if (!next) return null;
+			child = next;
+			continue;
+		}
+		if (
+			key === "left" &&
+			(parent.type === "AssignmentExpression" ||
+				parent.type === "ForInStatement" ||
+				parent.type === "ForOfStatement")
+		) {
+			return child === scoped ? "write" : "pattern";
+		}
+		if (parent.type === "UpdateExpression" && key === "argument") return "update";
+		if (!isValueReference(child)) return null;
+		return parent.type === "UnaryExpression" && parent.operator === "typeof" ? "typeof" : "read";
+	}
+	return null;
+}
+
+/** Follow only value-preserving/discarding expression containers, not arbitrary execution flow. */
+function kindValueIsConsumed(scoped: ScopedAstNode, nodes: ReadonlyMap<StructuralAstNode, ScopedAstNode>): boolean {
+	for (let child: ScopedAstNode | undefined = scoped; child?.parent; child = nodes.get(child.parent)) {
+		const parent = child.parent;
+		if (parent.type === "ExpressionStatement") return false;
+		if (parent.type === "UnaryExpression") {
+			if (parent.operator === "void") return false;
+			if (parent.operator === "typeof") continue;
+			return true;
+		}
+		if (parent.type === "ObjectProperty" && child.parentKey === "value") continue;
+		if (parent.type === "ObjectExpression") continue;
+		if (isErasedValueWrapper(parent.type) && child.parentKey === "expression") continue;
+		if (parent.type === "SequenceExpression") {
+			if (asAstNode(nodeArray(parent, "expressions")?.at(-1)) !== child.node) return false;
+			continue;
+		}
+		return true;
+	}
+	return true;
+}
+
+const NATIVE_EMPTY_SOURCE = /^[\n\r ]*$/;
+
+/** The accepted characters are ASCII, so their character and UTF-8 byte counts agree. */
+function isNativeEmptySource(source: string): boolean {
+	return source.length < 33 && NATIVE_EMPTY_SOURCE.test(source);
+}
+
+function collectExtensionKindFacts(
+	source: string,
+	ast: ParseResult,
+	references: ExtensionSourceReferences,
+): ExtensionKindFacts {
+	const scopedNodes = collectScopedAstNodes(ast, () => true, true);
+	const nodes = new Map(scopedNodes.map(scoped => [scoped.node, scoped]));
+	const program = scopedNodes.find(({ node }) => node.type === "Program");
+	const moduleScope = program?.scope;
+	const moduleVars = new Set<string>();
+	const otherModuleBindings = new Set<string>();
+	const runtimeUses = new Map<BindingScope, Set<string>>();
+	const contexts = new Map<StructuralAstNode, KindNodeContext>();
+	const contextOf = (scoped: ScopedAstNode): KindNodeContext => {
+		let context = contexts.get(scoped.node);
+		if (!context) {
+			context = kindNodeContext(scoped, nodes, contexts);
+			contexts.set(scoped.node, context);
+		}
+		return context;
+	};
+	// Distinguish the two native wrapper var merges from lexical, function,
+	// class, pattern and emitted TypeScript bindings in the same scope.
+	for (const scoped of scopedNodes) {
+		const { node, scope } = scoped;
+		if (!contextOf(scoped).runtime) continue;
+		if (node.type === "VariableDeclaration") {
+			const target = node.kind === "var" ? nearestVarScope(scope) : scope;
+			if (target !== moduleScope) continue;
+			for (const value of nodeArray(node, "declarations") ?? []) {
+				const id = asAstNode(asAstNode(value)?.id);
+				forEachPatternName(id, name => {
+					if (node.kind === "var" && id?.type === "Identifier") moduleVars.add(name);
+					else otherModuleBindings.add(name);
+				});
+			}
+		} else if (
+			(isFunctionDeclarationNode(node) || node.type === "ClassDeclaration") &&
+			scope.parent === moduleScope
+		) {
+			forEachPatternName(node.id, name => otherModuleBindings.add(name));
+		} else if (
+			scope === moduleScope &&
+			(node.type === "TSEnumDeclaration" ||
+				node.type === "TSModuleDeclaration" ||
+				node.type === "TSImportEqualsDeclaration")
+		) {
+			forEachPatternName(node.id, name => otherModuleBindings.add(name));
+		}
+		if (node.type === "Identifier" && typeof node.name === "string" && kindUseRole(scoped, nodes) !== null) {
+			const binding = bindingScopeOf(scope, node.name, "valueNames");
+			if (binding) {
+				let uses = runtimeUses.get(binding);
+				if (!uses) runtimeUses.set(binding, (uses = new Set()));
+				uses.add(node.name);
+			}
+		}
+		if (
+			node.type === "JSXIdentifier" &&
+			typeof node.name === "string" &&
+			((scoped.parentKey === "name" &&
+				(scoped.parent?.type === "JSXOpeningElement" || scoped.parent?.type === "JSXClosingElement") &&
+				node.name[0]?.toUpperCase() === node.name[0]) ||
+				(scoped.parent?.type === "JSXMemberExpression" && scoped.parentKey === "object"))
+		) {
+			const binding = bindingScopeOf(scope, node.name, "valueNames");
+			if (binding) {
+				let uses = runtimeUses.get(binding);
+				if (!uses) runtimeUses.set(binding, (uses = new Set()));
+				uses.add(node.name);
+			}
+		}
+	}
+	const imports: KindImport[] = [];
+	const ambientUses: KindNameUse[] = [];
+	let esExport = false;
+	let commonJsExport = false;
+	let commonJsImport = false;
+	let importDeclaration = false;
+	let dynamicImport = false;
+	let topLevelAwait = false;
+	let topLevelThis = false;
+	let withStatement = false;
+	let topLevelReturn = false;
+	let deadMarker = false;
+	let namedCommonJsExports = false;
+	let deoptimizedCommonJsExports = false;
+	for (const scoped of scopedNodes) {
+		const { node, scope, parent, parentKey } = scoped;
+		const context = contextOf(scoped);
+		if (
+			scope === moduleScope &&
+			(node.type === "ExportNamedDeclaration" ||
+				node.type === "ExportDefaultDeclaration" ||
+				node.type === "ExportAllDeclaration")
+		) {
+			esExport = true;
+		}
+		if (node.type === "ImportDeclaration") {
+			importDeclaration = true;
+			const specifiers = nodeArray(node, "specifiers") ?? [];
+			const names: string[] = [];
+			for (const value of specifiers) {
+				const specifier = asAstNode(value);
+				const local = asAstNode(specifier?.local);
+				if (specifier && declaresValue(specifier) && typeof local?.name === "string") names.push(local.name);
+			}
+			imports.push({
+				typeOnly: !declaresValue(node) || (specifiers.length > 0 && names.length === 0),
+				bare: specifiers.length === 0,
+				used: names.some(name => runtimeUses.get(scope)?.has(name)),
+				names,
+			});
+		}
+		if (!context.runtime) continue;
+		if (node.type === "TSExportAssignment") commonJsExport = true;
+		if (
+			node.type === "TSImportEqualsDeclaration" &&
+			declaresValue(node) &&
+			asAstNode(node.moduleReference)?.type === "TSExternalModuleReference"
+		) {
+			const id = asAstNode(node.id);
+			if (typeof id?.name === "string" && runtimeUses.get(scope)?.has(id.name)) commonJsImport = true;
+		}
+		if (
+			node.type === "ImportExpression" ||
+			(node.type === "CallExpression" && asAstNode(node.callee)?.type === "Import")
+		) {
+			dynamicImport = true;
+		}
+		if (
+			!context.functionNested &&
+			(node.type === "AwaitExpression" ||
+				(node.type === "ForOfStatement" && node.await === true) ||
+				(node.type === "VariableDeclaration" && node.kind === "await using"))
+		) {
+			topLevelAwait = true;
+		}
+		if (node.type === "ReturnStatement" && !context.functionNested) topLevelReturn = true;
+		if (node.type === "WithStatement") withStatement = true;
+		if (node.type === "ThisExpression" && !context.thisNested && context.live) topLevelThis = true;
+		if (node.type !== "Identifier" || !isCommonJsName(node.name)) continue;
+		const role = kindUseRole(scoped, nodes);
+		if (role === null) continue;
+		const binding = bindingScopeOf(scope, node.name, "valueNames");
+		const mergedVar = binding === moduleScope && moduleVars.has(node.name) && !otherModuleBindings.has(node.name);
+		const use: KindNameUse = {
+			name: node.name,
+			binding: binding
+				? mergedVar
+					? "module-var"
+					: "local"
+				: bindingScopeOf(scope, node.name, "names")
+					? "erased"
+					: "ambient",
+			role,
+			consumed: kindValueIsConsumed(scoped, nodes),
+			guarded: context.guarded,
+			live: context.live,
+		};
+		ambientUses.push(use);
+		if (!context.live && use.binding !== "local") deadMarker = true;
+		if (use.binding === "local" || !context.live) continue;
+		if ((node.name === "exports" || node.name === "module") && isMemberNode(parent) && parentKey === "object") {
+			const name = parent && staticMemberPropertyName(parent);
+			if (node.name === "exports" && name !== null) namedCommonJsExports = true;
+			else if (node.name === "exports" || name !== "exports") deoptimizedCommonJsExports = true;
+			const memberParent = (parent && nodes.get(parent)?.parent) ?? null;
+			if (isCallNode(memberParent) || memberParent?.type === "TaggedTemplateExpression") {
+				deoptimizedCommonJsExports = true;
+			}
+		} else if (node.name === "exports" || node.name === "module") {
+			if (use.consumed || role !== "read") deoptimizedCommonJsExports = true;
+		}
+	}
+	const first = asAstNode(ast.program.body[0]);
+	let pragma: ExtensionKindFacts["pragma"] = "none";
+	for (const comment of ast.comments ?? []) {
+		if (first && typeof first.start === "number" && (comment.end ?? 0) > first.start) continue;
+		if (!/^\s*@bun(?:\s|$)/.test(comment.value)) continue;
+		pragma = /(?:^|\s)@bun-cjs(?:\s|$)/.test(comment.value) ? "commonjs" : "bun";
+		break;
+	}
+	const expression = first?.type === "ExpressionStatement" ? asAstNode(first.expression) : null;
+	const commonJsWrapper =
+		pragma === "commonjs" &&
+		expression?.type === "FunctionExpression" &&
+		typeof expression.start === "number" &&
+		typeof expression.end === "number"
+			? { start: expression.start, end: expression.end }
+			: null;
+	return {
+		esExport,
+		commonJsExport,
+		commonJsImport,
+		importDeclaration,
+		imports,
+		dynamicImport,
+		importMeta: references.hasImportMeta,
+		topLevelAwait,
+		topLevelThis,
+		withStatement,
+		topLevelReturn,
+		strictDirective: references.strictDirective,
+		hasJsx: references.hasJsx,
+		nativeEmpty: isNativeEmptySource(source),
+		moduleShadows: COMMON_JS_NAMES.filter(name => moduleScope?.valueNames?.has(name)),
+		ambientUses,
+		deadMarker,
+		namedCommonJsExports,
+		deoptimizedCommonJsExports,
+		shebang: ast.program.interpreter !== null && ast.program.interpreter !== undefined,
+		pragma,
+		commonJsWrapper,
+	};
+}
+
+/** Validate the syntax facts at either cache boundary; no absent field receives a guessed value. */
+function isExtensionKindFacts(value: unknown, source: string): value is ExtensionKindFacts {
+	if (!isRecord(value)) return false;
+	for (const field of [
+		"esExport",
+		"commonJsExport",
+		"commonJsImport",
+		"importDeclaration",
+		"dynamicImport",
+		"importMeta",
+		"topLevelAwait",
+		"topLevelThis",
+		"withStatement",
+		"topLevelReturn",
+		"strictDirective",
+		"hasJsx",
+		"nativeEmpty",
+		"deadMarker",
+		"namedCommonJsExports",
+		"deoptimizedCommonJsExports",
+		"shebang",
+	] as const) {
+		if (typeof value[field] !== "boolean") return false;
+	}
+	if (value.nativeEmpty !== isNativeEmptySource(source)) return false;
+	return (
+		isStringList(value.moduleShadows) &&
+		value.moduleShadows.every(isCommonJsName) &&
+		Array.isArray(value.imports) &&
+		value.imports.every(
+			record =>
+				isRecord(record) &&
+				typeof record.typeOnly === "boolean" &&
+				typeof record.bare === "boolean" &&
+				typeof record.used === "boolean" &&
+				isStringList(record.names),
+		) &&
+		Array.isArray(value.ambientUses) &&
+		value.ambientUses.every(
+			use =>
+				isRecord(use) &&
+				isCommonJsName(use.name) &&
+				(use.binding === "ambient" ||
+					use.binding === "module-var" ||
+					use.binding === "local" ||
+					use.binding === "erased") &&
+				(use.role === "read" ||
+					use.role === "typeof" ||
+					use.role === "write" ||
+					use.role === "update" ||
+					use.role === "pattern") &&
+				typeof use.consumed === "boolean" &&
+				typeof use.guarded === "boolean" &&
+				typeof use.live === "boolean",
+		) &&
+		(value.pragma === "none" || value.pragma === "bun" || value.pragma === "commonjs") &&
+		(value.commonJsWrapper === null ||
+			(value.pragma === "commonjs" &&
+				isRecord(value.commonJsWrapper) &&
+				Number.isSafeInteger(value.commonJsWrapper.start) &&
+				Number.isSafeInteger(value.commonJsWrapper.end) &&
+				typeof value.commonJsWrapper.start === "number" &&
+				value.commonJsWrapper.start >= 0 &&
+				typeof value.commonJsWrapper.end === "number" &&
+				value.commonJsWrapper.end > value.commonJsWrapper.start &&
+				value.commonJsWrapper.end <= source.length))
+	);
+}
+
 const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
 // Part of every cache key, raised by one whenever what the analysis records
 // for the same source changes (a field, or what one means), so that an
@@ -1974,11 +2488,7 @@ const EXTENSION_PARSE_CACHE_MAX_ENTRIES = 10_000;
 
 interface ExtensionSourceAnalysis extends ExtensionSourceReferences {
 	readonly sourceType: "script" | "module";
-	/**
-	 * Script source with a free `require`, `exports`, `module`, `__filename`, or
-	 * `__dirname` reference or assignment. Always false for modules.
-	 */
-	readonly hasCommonJsSyntax: boolean;
+	readonly kindFacts: ExtensionKindFacts;
 }
 
 interface ExtensionParseCacheRow {
@@ -2068,7 +2578,7 @@ export function __closeExtensionParseCacheForTests(): void {
 	extensionParseCacheDb = undefined;
 }
 
-function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalysis | null {
+function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): ExtensionSourceAnalysis | null {
 	try {
 		if (row.source_type !== "script" && row.source_type !== "module") return null;
 		const stored = JSON.parse(row.references) as unknown;
@@ -2093,6 +2603,7 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 			commonJsMetaSpans,
 			strictDirective,
 			hasJsx,
+			kindFacts,
 		} = stored;
 		const isSpan = (value: unknown): boolean =>
 			isRecord(value) && typeof value.start === "number" && typeof value.end === "number";
@@ -2160,7 +2671,11 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 				span => isSpan(span) && typeof span.form === "string" && Object.hasOwn(COMMONJS_META_TEXT, span.form),
 			) ||
 			typeof strictDirective !== "boolean" ||
-			typeof hasJsx !== "boolean"
+			typeof hasJsx !== "boolean" ||
+			!isExtensionKindFacts(kindFacts, source) ||
+			kindFacts.importMeta !== hasImportMeta ||
+			kindFacts.strictDirective !== strictDirective ||
+			kindFacts.hasJsx !== hasJsx
 		) {
 			return null;
 		}
@@ -2185,7 +2700,7 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 			commonJsMetaSpans: commonJsMetaSpans as CommonJsMetaSpan[],
 			strictDirective,
 			hasJsx,
-			hasCommonJsSyntax: row.commonjs_syntax === 1,
+			kindFacts,
 		};
 	} catch {
 		return null;
@@ -2197,11 +2712,17 @@ function writeExtensionSourceAnalysis(cacheKey: string, analysis: ExtensionSourc
 		.then(() => {
 			const db = getExtensionParseCacheDb();
 			if (!db) return;
-			// The `references` column holds every other field of the analysis.
-			const { sourceType, hasCommonJsSyntax, ...stored } = analysis;
+			// Retain the legacy columns for builds sharing this schema; only
+			// the validated original-source facts decide kind in this build.
+			const { sourceType, ...stored } = analysis;
 			db.run(
 				"INSERT OR REPLACE INTO extension_parse_cache (cache_key, source_type, [references], commonjs_syntax) VALUES (?, ?, ?, ?)",
-				[cacheKey, sourceType, JSON.stringify(stored), hasCommonJsSyntax ? 1 : 0],
+				[
+					cacheKey,
+					sourceType,
+					JSON.stringify(stored),
+					analysis.kindFacts.ambientUses.some(isLiveCommonJsUse) ? 1 : 0,
+				],
 			);
 			const count =
 				db.query<{ count: number }, []>("SELECT count(*) AS count FROM extension_parse_cache").get()?.count ?? 0;
@@ -2219,7 +2740,16 @@ function writeExtensionSourceAnalysis(cacheKey: string, analysis: ExtensionSourc
 function getExtensionSourceAnalysis(source: string, importerPath: string): ExtensionSourceAnalysis {
 	const cacheKey = extensionParseCacheKey(source, importerPath);
 	const memoryCached = extensionSourceAnalysisCache.get(cacheKey);
-	if (memoryCached) return memoryCached;
+	if (
+		memoryCached &&
+		isExtensionKindFacts(memoryCached.kindFacts, source) &&
+		memoryCached.kindFacts.importMeta === memoryCached.hasImportMeta &&
+		memoryCached.kindFacts.strictDirective === memoryCached.strictDirective &&
+		memoryCached.kindFacts.hasJsx === memoryCached.hasJsx
+	) {
+		return memoryCached;
+	}
+	if (memoryCached) extensionSourceAnalysisCache.delete(cacheKey);
 
 	const db = getExtensionParseCacheDb();
 	try {
@@ -2229,7 +2759,7 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 			)
 			.get(cacheKey);
 		if (row) {
-			const cached = parseCachedAnalysis(row);
+			const cached = parseCachedAnalysis(row, source);
 			if (cached) {
 				extensionSourceAnalysisCache.set(cacheKey, cached);
 				return cached;
@@ -2242,24 +2772,18 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 	}
 
 	const ast = parseExtensionSource(source, importerPath);
-	const sourceType = ast.program.sourceType;
+	const references = collectExtensionSpecifierReferences(source, importerPath, ast);
+	const kindFacts = collectExtensionKindFacts(source, ast, references);
 	const analysis: ExtensionSourceAnalysis = {
-		sourceType,
-		...collectExtensionSpecifierReferences(source, importerPath, ast),
-		hasCommonJsSyntax:
-			sourceType === "script" &&
-			collectScopedAstNodes(ast, node => node.type === "Identifier", true).some(
-				scoped =>
-					typeof scoped.node.name === "string" &&
-					(scoped.node.name === "require" ||
-						scoped.node.name === "exports" ||
-						scoped.node.name === "module" ||
-						scoped.node.name === "__filename" ||
-						scoped.node.name === "__dirname") &&
-					(isValueReference(scoped) ||
-						(scoped.parent?.type === "AssignmentExpression" && scoped.parentKey === "left")) &&
-					!bindingScopeOf(scoped.scope, scoped.node.name, "valueNames"),
-			),
+		sourceType: ast.program.sourceType,
+		...references,
+		kindFacts,
+		commonJsMetaSpans:
+			!references.hasImportMeta &&
+			kindFacts.topLevelThis &&
+			(kindFacts.importDeclaration || kindFacts.esExport || kindFacts.topLevelAwait)
+				? collectCommonJsMetaSpans(ast)
+				: references.commonJsMetaSpans,
 	};
 	extensionSourceAnalysisCache.set(cacheKey, analysis);
 	writeExtensionSourceAnalysis(cacheKey, analysis);
@@ -2865,7 +3389,7 @@ type FactoryBindings = Pick<
  * The original-source facts that shape a CommonJS definition: its wrapper
  * ({@link CommonJsDefinition}) and its transform ({@link prepareGraphCommonJsDefinition}).
  */
-type CommonJsFlags = Pick<ExtensionSourceAnalysis, "hasImportMeta" | "strictDirective" | "hasJsx">;
+type CommonJsFlags = Pick<ExtensionSourceAnalysis, "hasImportMeta" | "strictDirective" | "hasJsx" | "kindFacts">;
 
 /** What a CommonJS rewrite reads of its module's analysis: what it binds, and how its body spells `import.meta`. */
 type CommonJsBindings = FactoryBindings & CommonJsFlags & Pick<ExtensionSourceAnalysis, "commonJsMetaSpans">;
@@ -3646,63 +4170,145 @@ class ExtensionGraphSources {
 	isRequiredCommonJs(modulePath: string): Promise<boolean> {
 		let verdict = this.#commonJsVerdicts.get(modulePath);
 		if (!verdict) {
-			verdict = isCommonJsModulePath(this, modulePath, undefined, "commonjs");
+			verdict = isCommonJsModulePath(this, modulePath, "commonjs", "require");
 			this.#commonJsVerdicts.set(modulePath, verdict);
 		}
 		return verdict;
 	}
 }
 
+type NativeModuleReach = "import" | "require" | "entry";
+
+/** Whether Bun retains a use of a wrapper name after the observed unused-expression rules. */
+function isLiveCommonJsUse(use: KindNameUse): boolean {
+	if (!use.live || use.binding === "local") return false;
+	if (use.role === "write" || use.role === "update" || use.role === "pattern") return true;
+	if (use.role === "typeof") return use.consumed;
+	return (
+		use.consumed || use.guarded || use.name === "require" || use.name === "__filename" || use.name === "__dirname"
+	);
+}
+
+/** Original syntax that rules out the retained kind-open/own-entry exception. */
+function hasDecidingKindFact(facts: ExtensionKindFacts): boolean {
+	return (
+		facts.esExport ||
+		facts.commonJsExport ||
+		facts.commonJsImport ||
+		facts.importDeclaration ||
+		facts.importMeta ||
+		facts.topLevelAwait ||
+		facts.topLevelThis ||
+		facts.withStatement ||
+		facts.topLevelReturn ||
+		facts.strictDirective ||
+		facts.moduleShadows.length > 0 ||
+		facts.deadMarker ||
+		facts.shebang ||
+		facts.pragma !== "none" ||
+		facts.ambientUses.some(isLiveCommonJsUse)
+	);
+}
+
+interface NativeKindContext {
+	readonly extension: string;
+	readonly packageType: "module" | "commonjs" | undefined;
+	readonly reach: NativeModuleReach;
+	readonly compilerOptions: StartupCompilerOptions;
+}
+
 /**
- * The kind that the own facts of the source file at `modulePath` give it,
- * whatever walk reaches it: its extension (`.cjs` and `.cts` are CommonJS,
- * any other but `.js` and `.jsx` an ES module), its package's `type`, and its
- * own syntax as the walk's analysis reads it (module syntax gives an ES
- * module; a free `require`, `exports`, `module`, `__filename`, or `__dirname`
- * reference or assignment, CommonJS). None for a `.js` or `.jsx` file with
- * neither syntax in a package with no `type`: its kind is open, and each walk
- * classes it by the edge that reaches it ({@link isCommonJsModulePath}).
+ * Bun 1.4.5's runtime case table, before ownership and the deterministic walk
+ * merge. An undefined answer is reserved for kind-open .js/.jsx source.
+ * Runtime TS imports depend on original uses and the startup JSX factory,
+ * never on transpiled text. Native runtime parsing fixes
+ * preserve_unused_imports_ts=false (bundler/transpiler.rs:1464-1505), even
+ * when a tsconfig spells verbatimModuleSyntax.
  */
+function nativeModuleKind(
+	facts: ExtensionKindFacts,
+	{ extension, packageType, reach, compilerOptions }: NativeKindContext,
+): ExtensionModuleKind | undefined {
+	const typescript = extension === ".ts" || extension === ".tsx" || extension === ".mts" || extension === ".cts";
+	const classicJsx = compilerOptions.jsx === "react" || compilerOptions.jsx === "classic";
+	const factoryPath = compilerOptions.jsxFactory ?? "React";
+	const fragmentPath = compilerOptions.jsxFragmentFactory ?? "React";
+	const factoryDot = factoryPath.indexOf(".");
+	const fragmentDot = fragmentPath.indexOf(".");
+	const factory = factoryDot < 0 ? factoryPath : factoryPath.slice(0, factoryDot);
+	const fragment = fragmentDot < 0 ? fragmentPath : fragmentPath.slice(0, fragmentDot);
+	const runtimeImport = facts.imports.some(
+		record =>
+			!record.typeOnly &&
+			(record.bare ||
+				!typescript ||
+				record.used ||
+				(facts.hasJsx && classicJsx && record.names.some(name => name === factory || name === fragment))),
+	);
+	// The runtime parser deoptimizes mixed named/CommonJS exports. They keep
+	// their ES bindings and their native errors, not a successful CJS wrapper.
+	if (facts.esExport && (facts.namedCommonJsExports || facts.deoptimizedCommonJsExports)) return "esm";
+	if (facts.esExport || facts.topLevelAwait || runtimeImport) return "esm";
+	if (facts.commonJsExport || facts.commonJsImport) return "commonjs";
+	const esSyntax = facts.esExport || facts.importDeclaration || facts.importMeta || facts.topLevelAwait;
+	if (
+		facts.commonJsWrapper !== null ||
+		facts.ambientUses.some(
+			use =>
+				isLiveCommonJsUse(use) &&
+				(use.binding !== "module-var" || (!esSyntax && (use.name === "module" || use.name === "exports"))),
+		)
+	) {
+		return "commonjs";
+	}
+	if (!esSyntax && (facts.topLevelThis || facts.withStatement)) return "commonjs";
+	// require() forces the .mjs/.mts module hint, clears it for .jsx/.tsx,
+	// and supplies the CommonJS fallback for .cjs/.cts. E/entry reaches use
+	// the package hint instead; none of these suffixes beats a live marker.
+	const forcedEsm = reach === "require" && (extension === ".mjs" || extension === ".mts");
+	const ignorePackage = reach === "require" && (extension === ".jsx" || extension === ".tsx");
+	const hint = ignorePackage ? undefined : packageType;
+	if (facts.strictDirective && !facts.importDeclaration && !facts.importMeta && !forcedEsm && hint !== "module") {
+		return "commonjs";
+	}
+	// A strict directive plus import.meta selects CJS only without a package
+	// hint (the W1/meta-strict controls); with a hint, import.meta wins.
+	if (facts.strictDirective && facts.importMeta && !facts.importDeclaration && hint === undefined && !forcedEsm) {
+		return "commonjs";
+	}
+	if (facts.importMeta || facts.importDeclaration) return "esm";
+	if (forcedEsm) return "esm";
+	if (reach === "require" && (extension === ".cjs" || extension === ".cts")) return "commonjs";
+	if (hint === "module") return "esm";
+	if (hint === "commonjs") return "commonjs";
+	if ((extension === ".js" || extension === ".jsx") && !hasDecidingKindFact(facts)) return undefined;
+	return "esm";
+}
+
+/** A contextual source decision, with no runtime key or other load's record as an input. */
 async function ownModuleKind(
 	sources: ExtensionGraphSources,
 	modulePath: string,
-	sourceType?: "script" | "module",
+	reach: NativeModuleReach = "import",
 ): Promise<ExtensionModuleKind | undefined> {
-	const extension = path.extname(modulePath).toLowerCase();
-	if (extension === ".cjs" || extension === ".cts") {
-		return "commonjs";
-	}
-	if (extension !== ".js" && extension !== ".jsx") {
-		return "esm";
-	}
-
 	const packageRoot = findPackageRoot(modulePath);
 	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
-	if (manifest?.type === "module") {
-		return "esm";
-	}
-	if (manifest?.type === "commonjs") {
-		return "commonjs";
-	}
-	// A caller-supplied `module` verdict is final; any other outcome needs the
-	// cached analysis (source type plus CommonJS syntax), so read the file once.
-	if (sourceType === "module") {
-		return "esm";
-	}
-	const analysis = await sources.analyze(modulePath);
-	if ((sourceType ?? analysis.sourceType) === "module") {
-		return "esm";
-	}
-	return analysis.hasCommonJsSyntax ? "commonjs" : undefined;
+	const packageType = manifest?.type === "module" || manifest?.type === "commonjs" ? manifest.type : undefined;
+	return nativeModuleKind((await sources.analyze(modulePath)).kindFacts, {
+		extension: path.extname(modulePath).toLowerCase(),
+		packageType,
+		reach,
+		compilerOptions: STARTUP_COMPILER_OPTIONS,
+	});
 }
 
 async function isCommonJsModulePath(
 	sources: ExtensionGraphSources,
 	modulePath: string,
-	sourceType?: "script" | "module",
 	inheritedKind?: ExtensionModuleKind,
+	reach: NativeModuleReach = "import",
 ): Promise<boolean> {
-	const ownKind = await ownModuleKind(sources, modulePath, sourceType);
+	const ownKind = await ownModuleKind(sources, modulePath, reach);
 	if (ownKind) {
 		return ownKind === "commonjs";
 	}
@@ -3722,14 +4328,16 @@ async function isGraphOwnedCommonJsModule(
 	sources: ExtensionGraphSources,
 	modulePath: string,
 	entryRealPath: string,
-	sourceType?: "script" | "module",
 	inheritedKind?: ExtensionModuleKind,
 ): Promise<boolean> {
-	const extension = path.extname(modulePath).toLowerCase();
-	if (modulePath === entryRealPath && extension !== ".cjs" && extension !== ".cts") {
-		return false;
+	if (modulePath !== entryRealPath) {
+		// The queue already merged each edge's contextual candidate. Do not
+		// replace that result with the reach mode of whichever edge ran last.
+		return inheritedKind ? inheritedKind === "commonjs" : isCommonJsModulePath(sources, modulePath);
 	}
-	return isCommonJsModulePath(sources, modulePath, sourceType, inheritedKind);
+	const facts = (await sources.analyze(modulePath)).kindFacts;
+	if (path.extname(modulePath).toLowerCase() === ".js" && !hasDecidingKindFact(facts)) return false;
+	return (await ownModuleKind(sources, modulePath, "entry")) === "commonjs";
 }
 
 function resolveNodePackageExport(
@@ -4376,6 +4984,8 @@ interface CommonJsModuleMetadata {
 	readonly key: string;
 	targetPath: string;
 	readonly specifierTargets: Map<string, string>;
+	/** Saved independently of the prepared body, which evaluation releases. */
+	nativeEmpty: boolean;
 	definition?: CommonJsDefinition;
 }
 
@@ -5228,7 +5838,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	const borrowedEdges = new Map<string, Array<readonly [string, ExtensionGraphEdge]>>();
 	const pendingHosts = new Map<
 		string,
-		Array<{ readonly target: string; readonly origin: string; readonly qualifies: boolean; commit(): void }>
+		Array<{ readonly target: string; readonly origin: string; readonly qualifies: boolean; commit(): Promise<void> }>
 	>();
 	const queuedModuleKinds = new Map<string, ExtensionModuleKind>([[entryRealPath, "esm"]]);
 	const queuedEsmBranchPaths = new Set<string>();
@@ -5273,17 +5883,20 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		}
 		return merged ?? edges;
 	};
-	const admitOwnedHostFiles = (): boolean => {
+	const admitOwnedHostFiles = async (): Promise<boolean> => {
 		if (pendingHosts.size === 0) return false;
 		const own = extensionOwnModules(entryRealPath, modules, mergedEdges());
 		let admitted = false;
 		for (const [caller, pending] of pendingHosts) {
-			const remaining = pending.filter(reach => {
-				if (!modules.has(reach.target) && !(reach.qualifies && own.has(reach.origin))) return true;
-				reach.commit();
+			const remaining: typeof pending = [];
+			for (const reach of pending) {
+				if (!modules.has(reach.target) && !(reach.qualifies && own.has(reach.origin))) {
+					remaining.push(reach);
+					continue;
+				}
+				await reach.commit();
 				admitted = true;
-				return false;
-			});
+			}
 			if (remaining.length) pendingHosts.set(caller, remaining);
 			else pendingHosts.delete(caller);
 		}
@@ -5305,7 +5918,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		}
 		return queued;
 	};
-	while (queue.length || admitOwnedHostFiles() || (await queueCommonJsPackagesReachingGraph())) {
+	while (queue.length || (await admitOwnedHostFiles()) || (await queueCommonJsPackagesReachingGraph())) {
 		const file = queue.pop();
 		if (!file || modules.has(file)) continue;
 		let source: string;
@@ -5340,7 +5953,6 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			sources,
 			file,
 			entryRealPath,
-			analysis.sourceType,
 			queuedModuleKinds.get(file),
 		);
 		if (sourceIsCommonJs) commonJsPaths.add(file);
@@ -5409,20 +6021,6 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				}
 			};
 			const runtimeOnly = reference.runtimeImport !== undefined;
-			if (isCanonicalHostFile(target) && !modules.has(target)) {
-				const pending = pendingHosts.get(file) ?? [];
-				pending.push({
-					target,
-					origin,
-					qualifies: spelling === "relative" || spelling === "imports",
-					commit() {
-						recordEdges();
-						queueTarget(target, sourceIsCommonJs ? "commonjs" : undefined, esmBranch, runtimeOnly);
-					},
-				});
-				pendingHosts.set(file, pending);
-				continue;
-			}
 			const selectedEsmBranch =
 				spelling === "package" && !isRequired && isSelectedNoTypeEsmPackageBranch(specifier, file, target);
 			let inheritedTargetKind: ExtensionModuleKind | undefined;
@@ -5432,9 +6030,47 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			} else if (selectedEsmBranch) {
 				inheritedTargetKind = "esm";
 			}
+			if (isCanonicalHostFile(target) && !modules.has(target)) {
+				const pending = pendingHosts.get(file) ?? [];
+				pending.push({
+					target,
+					origin,
+					qualifies: spelling === "relative" || spelling === "imports",
+					async commit() {
+						// Do not parse a host file before ownership admits this
+						// reach. Its actual acquisition mode still decides kind.
+						let commonJs: boolean;
+						try {
+							commonJs = await isCommonJsModulePath(
+								sources,
+								target,
+								inheritedTargetKind,
+								isRequired ? "require" : "import",
+							);
+						} catch (error) {
+							if (isEnoent(error) || isEnotdir(error)) return;
+							if (runtimeOnly && error instanceof Error && error.cause instanceof SyntaxError) {
+								recordEdges();
+								queueTarget(target, undefined, false, true);
+								return;
+							}
+							throw error;
+						}
+						recordEdges();
+						queueTarget(target, commonJs ? "commonjs" : "esm", esmBranch, runtimeOnly);
+					},
+				});
+				pendingHosts.set(file, pending);
+				continue;
+			}
 			let targetIsCommonJs: boolean;
 			try {
-				targetIsCommonJs = await isCommonJsModulePath(sources, target, undefined, inheritedTargetKind);
+				targetIsCommonJs = await isCommonJsModulePath(
+					sources,
+					target,
+					inheritedTargetKind,
+					isRequired ? "require" : "import",
+				);
 			} catch (error) {
 				if (isEnoent(error) || isEnotdir(error)) continue;
 				if (runtimeOnly && error instanceof Error && error.cause instanceof SyntaxError) {
@@ -5565,6 +6201,7 @@ function prepareGraphCommonJsDefinition(
 		hasImportMeta: flags.hasImportMeta,
 	};
 	metadata.definition = definition;
+	metadata.nativeEmpty = flags.kindFacts.nativeEmpty;
 	return definition;
 }
 
@@ -5677,10 +6314,14 @@ function isObjectValue(value: unknown): value is object {
 /**
  * A CommonJS module as Bun's synchronous object loader takes it: its
  * `module.exports` as the default export, and each of its own properties but
- * `default` as a named one.
+ * `default` as a named one. A native empty parse result contributes no exports.
  */
-function commonJsObjectModule(moduleExports: unknown): { exports: Record<string, unknown>; loader: "object" } {
+function commonJsObjectModule(
+	moduleExports: unknown,
+	nativeEmpty = false,
+): { exports: Record<string, unknown>; loader: "object" } {
 	const moduleNamespace: Record<string, unknown> = Object.create(null);
+	if (nativeEmpty) return { exports: moduleNamespace, loader: "object" };
 	moduleNamespace.default = moduleExports;
 	if (isObjectValue(moduleExports)) {
 		for (const key of Object.getOwnPropertyNames(moduleExports)) {
@@ -5714,7 +6355,10 @@ function serveGraphCommonJsModule(
 		}
 		primitives.add(moduleExports);
 	}
-	return commonJsObjectModule(moduleExports);
+	// Bun returns an empty parse result before kind parsing for these exact
+	// bytes (bundler/transpiler.rs:1420-1430). Keep the CJS record and require
+	// value, but no synthetic default on its import facade.
+	return commonJsObjectModule(moduleExports, owner.commonJs.modules.get(served.sourcePath)?.nativeEmpty === true);
 }
 
 /** Unknown keyed reaches use the plain record, without adopting it into a context. */
@@ -5798,7 +6442,10 @@ async function ensureExtensionGraphHook(
 	const { modules, commonJsModules, files } = graph;
 	const ownKinds = new Map<string, ExtensionModuleKind | undefined>();
 	for (const modulePath of modules.keys()) {
-		if (!commonJsModules.has(modulePath)) ownKinds.set(modulePath, await ownModuleKind(graph.sources, modulePath));
+		if (!commonJsModules.has(modulePath)) {
+			const ownKind = await ownModuleKind(graph.sources, modulePath);
+			ownKinds.set(modulePath, ownKind === undefined ? undefined : "esm");
+		}
 	}
 	const load: LegacyPiLoad = {
 		rank,
@@ -5819,6 +6466,7 @@ async function ensureExtensionGraphHook(
 			key: loadRecordKey(load, modulePath),
 			targetPath: modulePath,
 			specifierTargets: pinned.specifierTargets,
+			nativeEmpty: bindings.kindFacts.nativeEmpty,
 		};
 		load.commonJs.modules.set(modulePath, metadata);
 		await prepareGraphCommonJsModule(metadata, modulePath, pinned);
@@ -5954,7 +6602,7 @@ function getLoader(path: string): "js" | "jsx" | "ts" | "tsx" {
 	if (path.endsWith(".tsx")) {
 		return "tsx";
 	}
-	if (path.endsWith(".jsx")) {
+	if (path.endsWith(".js") || path.endsWith(".jsx")) {
 		return "jsx";
 	}
 	if (path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts")) {
