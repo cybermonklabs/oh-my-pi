@@ -16,7 +16,7 @@ import { imageDropsReducer } from "./provider-image-budget";
 import { modelContextReducer } from "./session-context";
 import { addSessionReducerLoader } from "./session-reducer-loaders";
 import { type AnySessionReducer, registerSessionReducer, type SessionReducerOptions } from "./session-reducers";
-import { promptHoldWritesReducer, promptRecordsReducer } from "./session-tools";
+import { promptHoldWritesReducer, promptRecordsReducer, toolDefinitionsReducer } from "./session-tools";
 import { turnPersistenceReducer } from "./turn-persistence";
 import { usageReducer } from "./session-usage";
 
@@ -34,6 +34,7 @@ export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions
 		[todoReducer, {}],
 		[recallReducer, {}],
 		[promptRecordsReducer, {}],
+		[toolDefinitionsReducer, {}],
 		[promptCacheReducer, {}],
 		[sessionFactsReducer, {}],
 		[branchFactsReducer, {}],

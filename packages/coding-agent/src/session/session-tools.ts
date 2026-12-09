@@ -1288,6 +1288,34 @@ export const promptHoldWritesReducer: SessionReducer<
 		),
 };
 
+/** State of {@link toolDefinitionsReducer}: the newest definition the branch stores for each tool name. */
+interface ToolDefinitionsState {
+	/** Each name in the place its first definition took, holding its newest definition. */
+	tools: Tool[];
+}
+
+/**
+ * `SessionTools.#storedToolDefinitions` as a fold: the newest definition the branch stores for each tool name
+ * ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}).
+ */
+export const toolDefinitionsReducer: SessionReducer<ToolDefinitionsState, ReadonlyMap<string, Tool>> = {
+	id: "core.tool-definitions",
+	version: 1,
+	scope: "path",
+	retains: "the newest definition the branch stores for each tool name",
+	init: () => ({ tools: [] }),
+	step(state, entry) {
+		for (const tool of toolDefinitionsOfEntry(entry) ?? []) {
+			const at = state.tools.findIndex(held => held.name === tool.name);
+			if (at === -1) state.tools.push(tool);
+			else state.tools[at] = tool;
+		}
+	},
+	read: state => new Map(state.tools.map(tool => [tool.name, tool])),
+	validate: (state): state is ToolDefinitionsState =>
+		isRecord(state) && Array.isArray(state.tools) && state.tools.every(isStoredToolDefinition),
+};
+
 /** Tools one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message announced or withdrew. */
 interface ToolRosterNoticeDetails {
 	added: string[];
@@ -2037,11 +2065,6 @@ export class SessionTools {
 	 * ({@link #prepareBaseSystemPrompt}).
 	 */
 	#baseStandIn: BaseStandIn | undefined;
-	/**
-	 * Newest definition a branch view stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}), and how much of
-	 * it was scanned.
-	 */
-	#storedToolDefinitionsScans = new WeakMap<readonly SessionEntry[], { scanned: number; tools: Map<string, Tool> }>();
 	/**
 	 * What the session's startup prompt listed: the top-level tools and `xd://` devices it was constructed with. A
 	 * per-turn `before_agent_start` override stands in for that prompt ({@link #promptListing}).
@@ -4203,16 +4226,7 @@ export class SessionTools {
 
 	/** The newest definition the current branch stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}). */
 	#storedToolDefinitions(): ReadonlyMap<string, Tool> {
-		const branch = this.#host.sessionManager.getBranchView();
-		let scan = this.#storedToolDefinitionsScans.get(branch);
-		if (!scan) {
-			scan = { scanned: 0, tools: new Map() };
-			this.#storedToolDefinitionsScans.set(branch, scan);
-		}
-		for (; scan.scanned < branch.length; scan.scanned++) {
-			for (const tool of toolDefinitionsOfEntry(branch[scan.scanned]) ?? []) scan.tools.set(tool.name, tool);
-		}
-		return scan.tools;
+		return this.#host.sessionManager.readReducer(toolDefinitionsReducer);
 	}
 
 	/**
@@ -4873,7 +4887,6 @@ export class SessionTools {
 	/** Drops retained transcript references when the session is disposed. */
 	releaseRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
-		this.#storedToolDefinitionsScans = new WeakMap();
 		this.appendOnlyPrompt.clear();
 	}
 

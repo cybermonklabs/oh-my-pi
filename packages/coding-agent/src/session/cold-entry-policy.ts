@@ -308,6 +308,7 @@ function coreCarryCustomTypes(): ReadonlySet<string> {
 		DATE_CWD_REMINDER_CUSTOM_TYPE,
 		"system-prompt",
 		"system-prompt-digest",
+		"tool-definitions",
 		"tool-definitions-digest",
 		"system-prompt-hold",
 		"system-prompt-hold-end",
