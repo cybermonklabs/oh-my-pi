@@ -63,7 +63,7 @@ function view(session: SessionManager, compactionId: string) {
 	return { all, path, resumed, partialPath, r, fileCut };
 }
 
-describe("resume record, round 2 review", () => {
+describe("resume records: record readers agree with the full read", () => {
 	it("keeps the turn after a memory recall when the compaction keeps no entry", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/m");

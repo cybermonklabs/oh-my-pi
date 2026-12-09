@@ -1,5 +1,5 @@
 /**
- * Review of member 5 round 5: the round 4 findings asked through the API of bb193a60. A "resumed" answer is the
+ * Cases where a resumed read could differ from a full read, asked through the session API. A "resumed" answer is the
  * reducer read from the compaction's record plus the entries from its cut on (`readSessionReducer`), or, for the kinds
  * extensions still carry by rule, the record's copies plus the tail; the "full" answer is every entry. A read that
  * throws SessionHistoryNotLoadedError is reported as "fenced" (the open then reads every entry), never as an answer.
@@ -94,7 +94,7 @@ const seq = (e: SessionEntry): number[] => {
 	if (!details || typeof details !== "object" || !("seq" in details) || !Array.isArray(details.seq)) return [];
 	return details.seq.filter((n): n is number => typeof n === "number");
 };
-/** F1's fold, declared the way the head asks for one: a reducer over every result of the tool, on every branch. */
+/** F1's fold, declared as the reducer API asks: a reducer over every result of the tool, on every branch. */
 const toolFold: SessionReducer<{ seq: number[] }, number[]> = {
 	id: "rv5.tool-fold",
 	version: 1,
@@ -110,7 +110,7 @@ const toolFold: SessionReducer<{ seq: number[] }, number[]> = {
 };
 registerSessionReducer(toolFold);
 
-describe("Sol round 4, at the head", () => {
+describe("resumed reads match full reads: folds, newest rules, exits, turn totals and Hindsight", () => {
 	it("F1 a tool-result fold is not counted twice (reducer from the record, and an 'all' rule's copies plus the tail)", () => {
 		setSystemTime(NOW);
 		registerCarryRule(TOOL, "all");
@@ -293,7 +293,7 @@ describe("Sol round 4, at the head", () => {
 	});
 });
 
-describe("Claude round 4, at the head", () => {
+describe("resumed reads match full reads: newest-until holders and a changed carry rule", () => {
 	const KIND = "rv4.holder.newest-until";
 	registerCarryRule(KIND, { rule: "newest", key: "k", untilField: "until" });
 	const START = Date.parse("2026-12-01T00:00:00.000Z");

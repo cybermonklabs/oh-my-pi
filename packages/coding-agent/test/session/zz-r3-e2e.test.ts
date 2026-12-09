@@ -1,5 +1,5 @@
 /**
- * Round 3 review: the real open path (`SessionManager.open` + `createAgentSession` of sdk.ts) on a whole session
+ * The real open path (`SessionManager.open` + `createAgentSession` of sdk.ts) on a whole session
  * file and on the header + the record's copies + the entries from the cut on, with a mock provider. Compared: the
  * entries the open appends, and the first request the provider receives.
  */
@@ -138,7 +138,7 @@ async function openAndPrompt(tempDir: TempDir, sessionFile: string, text: string
 	}
 }
 
-describe("round 3 review: the real open path", () => {
+describe("the real open path: a whole session file against its resume record", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});

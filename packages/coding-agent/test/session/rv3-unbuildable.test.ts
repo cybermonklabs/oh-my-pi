@@ -1,5 +1,5 @@
 /**
- * Round 3 review, the "record cannot be built" path: a compaction still lands, carries no record, and a resume of it
+ * The "record cannot be built" path: a compaction still lands, carries no record, and a resume of it
  * reads the whole session; the next compaction, once the cause is gone, builds its record from every entry. Then the
  * same for a cause the path does not name: an extension's carry rule function that throws.
  */
