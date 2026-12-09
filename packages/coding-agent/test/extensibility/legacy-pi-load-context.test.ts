@@ -3601,8 +3601,10 @@ describe("H2 parser inputs", () => {
 		{ name: "top-return", file: "bad.ts", body: "return;" },
 		{ name: "js-undeclared-export", file: "bad.js", body: "export { ompMissing };" },
 	] as const;
+	// A source that native also rejects: a mandatory preparation failure under R1's loader
+	// policy. Both sides reject; the loader's error class is not compared with native's.
 	for (const form of invalidForms)
-		it(`RF-PARSER.${form.name} rejects invalid graph source during preparation with one joined error, eviction and a new-rank retry`, async () => {
+		it(`RF-PARSER.${form.name} rejects invalid graph source during preparation with one joined error naming the file and its cause, a private graph, eviction and a new-rank retry`, async () => {
 			const id = `RF-PARSER.${form.name}`;
 			const invalid = (name: string) =>
 				`${event(name, "BAD", "es", "invalid")}\n${form.body}\nexport const version = "invalid";\n`;
@@ -3616,47 +3618,87 @@ describe("H2 parser inputs", () => {
 			).toBe(false);
 			const root = await writePackage({
 				"package.json": pkg(id),
-				"e.ts": `${event(id, "E", "es")}export const lazy=()=>import("./${form.file}");export const key=import.meta.url;`,
+				"c.ts": source(id, "C"),
+				"e.ts": `${event(id, "E", "es")}export const lazy=()=>import("./${form.file}");export const c=()=>import("./c.ts");export const key=import.meta.url;`,
 				[form.file]: invalid(id),
-				"rank.ts": "export const key=import.meta.url;",
+				"x.ts": "export const key=import.meta.url;",
 			});
 			const bad = path.join(root, form.file);
+			const cPath = path.join(root, "c.ts");
 			const reads = readCounter(root);
 			const clock = spyOn(Date, "now").mockReturnValue(Date.now());
-			const pending: Promise<unknown>[] = [];
+			const joined: Promise<{ ok: boolean; value?: unknown; error?: unknown }>[] = [];
 			const g = preparationGate(bad);
 			try {
-				const first = outcome(() => load(path.join(root, "e.ts"), "memo"));
-				pending.push(first);
-				await Promise.race([g.entered, first]);
-				const second = outcome(() => load(path.join(root, "e.ts"), "memo"));
-				pending.push(second);
+				joined.push(outcome(() => load(path.join(root, "e.ts"), "memo")));
+				await Promise.race([g.entered, joined[0]]);
+				joined.push(outcome(() => load(path.join(root, "e.ts"), "memo")));
+				// While the preparation is pending: a load that does not discover C, host code's
+				// native reach of C, and one more call that joins the pending load.
+				const x = await load(path.join(root, "x.ts"), "memo");
+				const native = record(hostRequire(cPath));
+				joined.push(outcome(() => load(path.join(root, "e.ts"), "memo")));
 				g.release();
-				const [a, b] = await Promise.all([first, second]);
+				const results = await Promise.all(joined);
+				const error = results[0]?.error;
 				expect(
-					{ first: a.ok, second: b.ok, sameError: a.error === b.error, reads: g.reads() },
-					`${id}: one joined preparation failure`,
-				).toEqual({ first: false, second: false, sameError: true, reads: 1 });
+					{
+						rejected: results.map(result => result.ok),
+						sameError: results.map(result => result.error === error),
+						reads: g.reads(),
+					},
+					`${id}: every joined call gets the one preparation failure`,
+				).toEqual({
+					rejected: results.map(() => false),
+					sameError: results.map(() => true),
+					reads: 1,
+				});
+				// The error names the file and carries its parse cause, whose text it repeats.
+				const failure = record(error);
+				const message = String(failure.message);
+				const cause = failure.cause;
+				expect(
+					{
+						namesFile: message.includes(bad),
+						namesCause: isRecord(cause) && message.includes(String(cause.message)),
+					},
+					`${id}: the error names the invalid file and its parse cause`,
+				).toEqual({ namesFile: true, namesCause: true });
 				expect(events(id, "E"), `${id}: the entry never evaluates`).toEqual([]);
-				expect(codeKeys(path.join(root, "e.ts")), `${id}: the failed graph publishes no record`).toEqual([]);
-				g.restore();
-				const intervening = await load(path.join(root, "rank.ts"), "memo");
-				await editFile(bad, `${event(id, "BAD", "es", "fixed")}\nexport const version = "fixed";\n`);
-				const fixed = await load(path.join(root, "e.ts"), "memo");
-				expect(rank(String(fixed.key)), `${id}: the retry takes a new rank`).toBe(
-					Number(rank(String(intervening.key))) + 1,
-				);
-				expect(record(await call(fixed, "lazy")).version).toBe("fixed");
-				const snapshot = reads.snapshot();
-				expect(await load(path.join(root, "e.ts"), "memo")).toBe(fixed);
-				expect(reads.snapshot()).toBe(snapshot);
 				expect(
 					events(id, "BAD").filter(e => e.version === "invalid"),
 					`${id}: the invalid source never runs`,
 				).toEqual([]);
+				expect(codeKeys(path.join(root, "e.ts")), `${id}: the failed graph publishes no record`).toEqual([]);
+				expect(
+					events(id, "C").filter(e => rank(e.key) !== null),
+					`${id}: the private failed graph never evaluates C`,
+				).toEqual([]);
+				const failedRank = Number(rank(String(x.key))) - 1;
+				expect(
+					Object.keys(hostRequire.cache).filter(key => key.startsWith(root) && rank(key) === failedRank),
+					`${id}: no record keeps the failed rank`,
+				).toEqual([]);
+				g.restore();
+				await editFile(bad, `${event(id, "BAD", "es", "fixed")}\nexport const version = "fixed";\n`);
+				const fixed = await load(path.join(root, "e.ts"), "memo");
+				expect(rank(String(fixed.key)), `${id}: the retry takes a new rank`).toBe(Number(rank(String(x.key))) + 1);
+				expect(record(await call(fixed, "lazy")).version).toBe("fixed");
+				const c = record(await call(fixed, "c"));
+				expect(c.obj, `${id}: the retry owns its own C, not the host record`).not.toBe(native.obj);
+				expect(events(id, "C").filter(e => rank(e.key) === rank(String(fixed.key)))).toHaveLength(1);
+				const snapshot = reads.snapshot();
+				expect(await load(path.join(root, "e.ts"), "memo")).toBe(fixed);
+				expect(reads.snapshot()).toBe(snapshot);
+				const after = record(hostRequire(cPath));
+				expect(after.obj).not.toBeUndefined();
+				expect(
+					events(id, "C").filter(e => rank(e.key) === failedRank),
+					`${id}: the failed rank never evaluates C`,
+				).toEqual([]);
 			} finally {
 				g.release();
-				await Promise.allSettled(pending);
+				await Promise.allSettled(joined);
 				g.restore();
 				reads.restore();
 				clock.mockRestore();
