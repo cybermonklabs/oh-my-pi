@@ -2718,15 +2718,16 @@ test.each(["explicit directory", "managed default"] as const)(
 test("a completion marker naming another restore generation is rejected and keeps every source", async () => {
 	const partial = await openIncompleteArchive();
 	await partial.manager.close();
+	const pending: { restoreId: string; archiveDigest: string } = await Bun.file(pendingPath()).json();
 	const marker = `${generationKey()}.restore-complete.json`;
 	await Bun.write(
 		marker,
 		JSON.stringify({
 			version: 1,
 			sessionId: SESSION_ID,
-			restoreId: crypto.randomUUID(),
+			restoreId: `${pending.restoreId.slice(0, -1)}${pending.restoreId.endsWith("0") ? "1" : "0"}`,
 			sessionPath: sessionFile,
-			archiveDigest: "0".repeat(64),
+			archiveDigest: pending.archiveDigest,
 		}),
 	);
 	await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("Invalid completed archive restore record");
