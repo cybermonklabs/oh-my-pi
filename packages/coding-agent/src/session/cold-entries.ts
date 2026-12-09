@@ -27,13 +27,17 @@ import { isBlobRef } from "./blob-store";
 import {
 	approvedPlanFileOf,
 	COLD_APPROVED_PLAN_FILE,
+	COLD_EVAL_CALL,
 	COLD_OWNER,
 	COLD_ROLLOVER_REQUEST,
+	type ColdAssistantEntrySlots,
 	type ColdCustomMessageSlots,
 	type ColdMessageSlots,
 	type ColdModeChangeSlots,
 	coldApprovedPlanFileMark,
+	coldEvalCallMark,
 	coldRolloverRequestMark,
+	isEvalActivityEntry,
 } from "./cold-message";
 import { belongsCold, type ColdBoundary, coldKindOf } from "./cold-entry-policy";
 import { type ColdEntryStore, type ColdRecord, paceCollection } from "./cold-entry-store";
@@ -335,6 +339,8 @@ export function hydrateColdEntry(entry: object, options?: { resolveBlobs?: boole
 	delete markSlots[COLD_ROLLOVER_REQUEST];
 	const modeChangeSlots: ColdModeChangeSlots = entry;
 	delete modeChangeSlots[COLD_APPROVED_PLAN_FILE];
+	const assistantSlots: ColdAssistantEntrySlots = entry;
+	delete assistantSlots[COLD_EVAL_CALL];
 	setHiddenSlot(entry, COLD_FORMER, record);
 	record.store.noteHydration();
 	return true;
@@ -446,6 +452,8 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
 	if (mark !== undefined) setHiddenSlot(copy, COLD_ROLLOVER_REQUEST, mark);
 	const planFile = coldApprovedPlanFileMark(entry);
 	if (planFile !== undefined) setHiddenSlot(copy, COLD_APPROVED_PLAN_FILE, planFile);
+	const evalCall = coldEvalCallMark(entry);
+	if (evalCall !== undefined) setHiddenSlot(copy, COLD_EVAL_CALL, evalCall);
 	return copy as unknown as SessionEntry;
 }
 
@@ -508,9 +516,13 @@ export function convertToColdEntry(
 	const former = slots[COLD_FORMER];
 	const record = former && store.holds(former, data) ? former : store.append(data);
 	delete slots[COLD_FORMER];
-	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST and COLD_APPROVED_PLAN_FILE.
+	// Decided while every value is still in memory; see COLD_ROLLOVER_REQUEST, COLD_APPROVED_PLAN_FILE and
+	// COLD_EVAL_CALL.
 	if (entry.type === "custom_message") setHiddenSlot(entry, COLD_ROLLOVER_REQUEST, isRolloverRequestEntry(entry));
 	else if (entry.type === "mode_change") setHiddenSlot(entry, COLD_APPROVED_PLAN_FILE, approvedPlanFileOf(entry));
+	else if (entry.type === "message" && isRecord(message) && message.role === "assistant") {
+		setHiddenSlot(entry, COLD_EVAL_CALL, isEvalActivityEntry(entry));
+	}
 	setRecordSlots(entry, record);
 	for (const key of entryKeys) Object.defineProperty(entry, key, entryFieldAccessor(key));
 	if (shell && messageKeys.length > 0) {

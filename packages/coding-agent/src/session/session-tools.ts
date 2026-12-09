@@ -1905,11 +1905,12 @@ export class SessionTools {
 	 * ({@link #prepareBaseSystemPrompt}).
 	 */
 	#baseStandIn: BaseStandIn | undefined;
-	/** Newest prompt a branch view stores for each digest, and how much of it was scanned (as {@link #recordedDigestScans}). */
-	#storedPromptScans = new WeakMap<
-		readonly SessionEntry[],
-		{ scanned: number; prompts: Map<string, StoredSystemPrompt> }
-	>();
+	/**
+	 * Index in a branch view of the newest valid prompt record it stores for each digest, and how much of it was scanned
+	 * (as {@link #recordedDigestScans}). The index names the entry, not its prompt: a record that went cold keeps its
+	 * blocks in the store, and {@link #storedPrompt} reads them from the entry when asked.
+	 */
+	#storedPromptScans = new WeakMap<readonly SessionEntry[], { scanned: number; indexes: Map<string, number> }>();
 	/**
 	 * Newest definition a branch view stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}), and how much of
 	 * it was scanned (as {@link #storedPromptScans}).
@@ -4124,7 +4125,7 @@ export class SessionTools {
 		const operatorDigest = this.#operatorPromptDigest;
 		const model = this.#host.model();
 		if (operatorDigest === undefined || model?.thinking?.prefixBinding !== true || isAppendOnlyModel(model)) return;
-		if (this.#storedPrompt(digest) !== undefined || digest !== this.currentPromptDigest()) return;
+		if (this.#storedPromptIndex(digest) !== undefined || digest !== this.currentPromptDigest()) return;
 		const stored: StoredSystemPrompt = {
 			digest,
 			blocks: [...this.baseOfSystemPrompt(this.#host.agent.state.systemPrompt)],
@@ -4138,19 +4139,26 @@ export class SessionTools {
 		this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, stored);
 	}
 
-	/** The newest prompt the current branch stores for `digest`. */
+	/** The newest prompt the current branch stores for `digest`, read from its record ({@link #storedPromptIndex}). */
 	#storedPrompt(digest: string): StoredSystemPrompt | undefined {
+		const index = this.#storedPromptIndex(digest);
+		if (index === undefined) return undefined;
+		return storedPromptOfEntry(this.#host.sessionManager.getBranchView()[index]);
+	}
+
+	/** Index in the current branch view of the newest valid prompt record it stores for `digest`. */
+	#storedPromptIndex(digest: string): number | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
 		let scan = this.#storedPromptScans.get(branch);
 		if (!scan) {
-			scan = { scanned: 0, prompts: new Map() };
+			scan = { scanned: 0, indexes: new Map() };
 			this.#storedPromptScans.set(branch, scan);
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
 			const stored = storedPromptOfEntry(branch[scan.scanned]);
-			if (stored) scan.prompts.set(stored.digest, stored);
+			if (stored) scan.indexes.set(stored.digest, scan.scanned);
 		}
-		return scan.prompts.get(digest);
+		return scan.indexes.get(digest);
 	}
 
 	/**

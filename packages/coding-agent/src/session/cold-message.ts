@@ -1,4 +1,5 @@
-import type { ModeChangeEntry } from "./session-entries";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { ModeChangeEntry, SessionMessageEntry } from "./session-entries";
 
 /**
  * The mark a cold session entry's message carries (`convertToColdEntry` in
@@ -71,4 +72,50 @@ export function approvedPlanFileOf(entry: ModeChangeEntry): string | null {
 	if (mark !== undefined) return mark;
 	const planFile = entry.data?.approvedPlanFilePath;
 	return typeof planFile === "string" ? planFile : null;
+}
+
+/**
+ * The mark a cold `message` entry of an assistant turn carries: whether the
+ * turn calls `eval` ({@link isEvalActivity}), decided as the entry went cold.
+ * A session tells the model that the eval state of an earlier process was not
+ * restored when its branch holds eval activity, which it checks on every
+ * display-context rebuild; a call is told by the turn's `content`, which a
+ * cold entry reads back from the store, and a call its process died in left
+ * no result to tell it by. The mark answers for it from memory. Kept here, as
+ * {@link COLD_OWNER} is, so the session can read it without importing the
+ * store.
+ */
+export const COLD_EVAL_CALL = Symbol("omp.coldEvalCall");
+
+/** The hidden slot of a cold `message` entry of an assistant turn. */
+export interface ColdAssistantEntrySlots {
+	[COLD_EVAL_CALL]?: boolean;
+}
+
+/** {@link COLD_EVAL_CALL} of `entry`; undefined unless it is a cold `message` entry of an assistant turn. */
+export function coldEvalCallMark(entry: object): boolean | undefined {
+	const slots: ColdAssistantEntrySlots = entry;
+	return slots[COLD_EVAL_CALL];
+}
+
+/** True for transcript messages that create, use, or report on eval runtime state. */
+export function isEvalActivity(message: AgentMessage): boolean {
+	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
+		return true;
+	}
+	return (
+		message.role === "assistant" &&
+		Array.isArray(message.content) &&
+		message.content.some(block => block.type === "toolCall" && block.name === "eval")
+	);
+}
+
+/**
+ * {@link isEvalActivity} of the message `entry` holds: for a cold assistant turn from its mark, so no record is read.
+ * Every other message tells it by its `role` and `toolName`, which a cold message keeps in memory.
+ */
+export function isEvalActivityEntry(entry: SessionMessageEntry): boolean {
+	const mark = coldEvalCallMark(entry);
+	if (mark !== undefined) return mark;
+	return isEvalActivity(entry.message);
 }

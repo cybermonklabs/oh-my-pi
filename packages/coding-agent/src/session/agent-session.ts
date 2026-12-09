@@ -439,7 +439,7 @@ import {
 	shouldEvaluateCodexAutoRedeem,
 	shouldPromptCodexAutoRedeem,
 } from "./codex-auto-reset";
-import { approvedPlanFileOf } from "./cold-message";
+import { approvedPlanFileOf, isEvalActivity, isEvalActivityEntry } from "./cold-message";
 import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import { COST_GATE_NOTICE_SOURCE, CostCapError, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
@@ -1511,16 +1511,6 @@ function ephemeralMaxTokensRejection(model: Model): string | undefined {
 	// policy says the output limit will be omitted or overwritten.
 	if (!supportsOutputTokenLimit(model)) return "does not support maxTokens for ephemeral turns";
 	return undefined;
-}
-
-/** True for transcript messages that create, use, or report on eval runtime state. */
-function isEvalActivity(message: AgentMessage): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
-		return true;
-	}
-	return (
-		message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "eval")
-	);
 }
 
 /**
@@ -11748,9 +11738,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
+		// A cold entry's body stays in the store: its mark, or its role and tool name, kept in memory, tell its eval
+		// activity (`isEvalActivityEntry`).
 		const historyHasEval = this.sessionManager
-			.getBranch()
-			.some(entry => entry.type === "message" && isEvalActivity(entry.message));
+			.getBranchView()
+			.some(entry => entry.type === "message" && isEvalActivityEntry(entry));
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {

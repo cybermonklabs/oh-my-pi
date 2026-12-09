@@ -88,7 +88,9 @@
 
 ### Fixed
 
-- An extension's `context` hook no longer makes each model request copy the text of the whole conversation, so requests in long sessions take less time and memory
+- Context hooks allocate less memory when processing long conversations without changing their message isolation
+- Eval-state notices no longer reread compacted message bodies on each context rebuild
+- Stored system prompts before the current compaction can leave memory, and append-only ones are not reread on resume
 - A session or task subagent that serves on a fallback model goes back to its requested model at the first turn after that model can serve again (its cooldown ended, its key present, its usage admitted, no hold of the turn's walk), in the same task with no new prompt, where it used to stay on the fallback until the run ended, which in an autonomous task lasted hours. The run on the fallback ends before that turn's request, with the turn's tool results, steers, follow-ups and asides recorded once, and the task goes on in a new run on the requested model with its own prompt, tools, prompt cache key and a history fitted to it (or a `context_overflow` stop that sends nothing). The route still stays fixed within each run; the return records no failure, cooldown, retry or `model_change`, and an aborted, capped or superseded session starts no new run for it. An advisor goes back to its requested model at its next batch, as before: each batch chooses its route and keeps it to the batch's end.
 - A cost cap set while a run is in flight now stops that run at its next request (the session's turn-boundary gate is registered for every session, so the gates are in place from the run's start), where it used to be enforced only when the request was sent.
 - Recovery and checkpoint-rewind copies keep their usage and cache-refresh state without billing the same call twice. Journal-wide totals count each serialized `copyOf ?? id` once, including repeated copies and forks without the original; older readers still double-count copies.

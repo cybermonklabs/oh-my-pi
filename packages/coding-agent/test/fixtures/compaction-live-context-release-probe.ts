@@ -58,13 +58,16 @@ const STEERED_TURNS = new Set([1, 2]);
 const BODY_BYTES = 32 * 1024;
 /** A heap string this large is a body or a copy of one. */
 const LARGE_STRING_BYTES = BODY_BYTES;
-/**
- * Kinds of body no heap string may hold once the messages are before the cut. The assistant's (ANSWER,
- * CALL, ARGS) are left out: the cold store keeps the records it read last (`ColdEntryStore.materialize`,
- * 8 at most), and each context rebuild reads every assistant entry's content (the eval state snapshot looks
- * for eval calls in the whole branch).
- */
-const RELEASED_STRING_KINDS: Record<string, true> = { PROMPT: true, RESULT: true, STEER: true, NOTE: true };
+/** Kinds of body no heap string may hold once the messages are before the cut. */
+const RELEASED_STRING_KINDS: Record<string, true> = {
+	PROMPT: true,
+	RESULT: true,
+	STEER: true,
+	NOTE: true,
+	ANSWER: true,
+	CALL: true,
+	ARGS: true,
+};
 /** How long a release reading polls for every expected value to be collected. */
 const RELEASE_DEADLINE_MS = 10_000;
 const MARKER = /\[\[([A-Z]+)-(\d+)\]\]/;

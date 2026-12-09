@@ -79,7 +79,10 @@ export class AppendOnlySystemPrompt {
 		const branch = this.session.getBranchView();
 		let scan = this.#scan;
 		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, epoch: "", leading: new Map(), legacy: new Map() };
+			// From the last compaction or reset, which drops all the loop below read before it: no older record is
+			// read, so their bodies stay in the store.
+			const start = branch.findLastIndex(entry => entry.type === "compaction" || entry.type === "reset_boundary");
+			scan = { branch, scanned: Math.max(start, 0), epoch: "", leading: new Map(), legacy: new Map() };
 			this.#scan = scan;
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
