@@ -436,12 +436,12 @@ function rowFailures(results: readonly CellResult[]): string[] {
 }
 
 /**
- * The evidence record of a row: when `OMP_WRAPPER_FAILURES_OUT` names a directory, the row's
+ * The evidence record of a row: when `OMP_TEST_WRAPPER_FAILURES_OUT` names a directory, the row's
  * complete failure list, uncapped, is appended as one JSON line to `<dir>/failures.jsonl`.
  * The printed list stays capped; a report counts from this complete list.
  */
 async function recordFailures(row: string, failures: readonly string[]): Promise<void> {
-	const dir = process.env.OMP_WRAPPER_FAILURES_OUT;
+	const dir = process.env.OMP_TEST_WRAPPER_FAILURES_OUT;
 	if (!dir) return;
 	await fs.promises.mkdir(dir, { recursive: true });
 	await fs.promises.appendFile(
