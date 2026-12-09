@@ -12,6 +12,7 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
@@ -131,6 +132,7 @@ interface ContextOptions {
 	extensionPaths?: unknown;
 	messages?: AgentMessage[];
 	generateTitle?: (context: string) => Promise<string | null>;
+	settings?: Settings;
 }
 
 function createContext(overrides: ContextOptions = {}) {
@@ -193,7 +195,7 @@ function createContext(overrides: ContextOptions = {}) {
 		session,
 		sessionManager,
 		eventBus,
-		settings: Settings.isolated({ "task.enableLsp": true }),
+		settings: overrides.settings ?? Settings.isolated({ "task.enableLsp": true }),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
 		showError: vi.fn(),
@@ -558,6 +560,28 @@ describe("TanCommandController", () => {
 		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
 		expect(await Bun.file(published).text()).toBe(report);
 	});
+
+	it.each([true, false])(
+		"applies the owner's secret masking setting (%s) to its published report only",
+		async maskOn => {
+			const secret = "synthetic-tan-api-key-4821";
+			const report = `Deploy with ${secret}.`;
+			const tan = await dispatch("review the deployment", {
+				context: { settings: Settings.isolated({ "secrets.maskSessionStore": maskOn }) },
+				clone: { lastAssistantText: report },
+			});
+			vi.spyOn(storeMask, "processSessionStoreMasker").mockReturnValue(
+				new storeMask.SessionStoreMasker({
+					env: () => ({ TAN_API_KEY: secret }),
+					agentDir: tan.harness.tempDir.path(),
+				}),
+			);
+
+			expect(await tan.run()).toEqual({ text: report, agentOutputPublished: true });
+			const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+			expect(await Bun.file(published).text()).toBe(maskOn ? "Deploy with [REDACTED:env:TAN_API_KEY]." : report);
+		},
+	);
 
 	// Regression: id allocation skips `.json` files, so an orphan `<id>.json` paired with the
 	// published `<id>.md` and `agent://<id>/<field>` answered with another agent's data.

@@ -3,10 +3,12 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import type { Settings } from "../../config/settings";
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import * as sdk from "../../sdk";
+import { settingsStoreMask } from "../../secrets/session-store-mask";
 import type { AgentSession } from "../../session/agent-session";
 import { writeArtifact } from "../../session/artifacts";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../../session/messages";
@@ -101,13 +103,21 @@ async function generateTanName(session: AgentSession, work: string): Promise<str
  * Publish a finished tan's report as its `<id>.md` in `dir`, which `agent://<id>` serves as a
  * subagent's output; `false` when the write failed or the tan was cancelled during it.
  */
-async function publishTanReport(dir: string, id: string, report: string, signal: AbortSignal): Promise<boolean> {
+async function publishTanReport(
+	dir: string,
+	id: string,
+	report: string,
+	signal: AbortSignal,
+	settings: Settings,
+	cwd: string,
+): Promise<boolean> {
 	const file = path.join(dir, `${id}.md`);
 	try {
 		// A message output has no sidecar; an orphan `<id>.json` left beside it would
 		// answer `agent://<id>/<field>` with another agent's data.
 		await fs.rm(path.join(dir, `${id}.json`), { force: true });
-		await writeArtifact(file, report);
+		const storedReport = settingsStoreMask(settings, cwd)?.maskText(report) ?? report;
+		await writeArtifact(file, storedReport);
 		// Cancelled while the report was written: the tan ends aborted and publishes nothing.
 		if (signal.aborted) {
 			await fs.rm(file, { force: true });
@@ -459,7 +469,7 @@ export class TanCommandController {
 							const report = observed.report()?.trim();
 							const agentOutputPublished =
 								ended === "completed" && !signal.aborted && report
-									? await publishTanReport(sessionDir, cloneId, report, signal)
+									? await publishTanReport(sessionDir, cloneId, report, signal, this.ctx.settings, cwd)
 									: false;
 							return { text: report || "(no output)", agentOutputPublished };
 						} finally {
