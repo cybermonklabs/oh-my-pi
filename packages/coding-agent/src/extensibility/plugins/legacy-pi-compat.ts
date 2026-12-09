@@ -2944,9 +2944,10 @@ const MODULE_REQUIRE_BINDING = "__ompLegacyPiRequire";
  * Keep the original call text, including comma calls, but bind the module's
  * capabilities to its context. The binding is a hoisted `var`, so that a read
  * before the module's body runs, from a function that another module of an ES
- * cycle calls, builds it then. Every read of `import.meta.require`, written
- * or through `import.meta`, gives that one function, laid out as Bun lays out
- * its own ({@link requireOfNativeLayout}). Bun creates a lexical require only
+ * cycle calls, builds it then. Every written read of `import.meta.require`
+ * gives that one function, laid out as Bun lays out its own
+ * ({@link requireOfNativeLayout}); a read through `import.meta` gives Bun's
+ * own `require` of the module. Bun creates a lexical require only
  * for a static unshadowed reference: an eval-only file must not acquire a
  * binding that native Bun lacks.
  */
@@ -2974,7 +2975,6 @@ function bindModuleRequire(
 	const statement = [
 		...(bindsRequire ? [`function require() { return ${owned}.apply(this, arguments); }`] : []),
 		`var ${MODULE_REQUIRE_BINDING}; ${MODULE_REQUIRE_BINDING} ??= ${build};`,
-		`import.meta.require = ${MODULE_REQUIRE_BINDING};`,
 	].join(" ");
 	return [
 		...importMetaRequires.map(({ start, end }) => ({ start, end, text: owned })),
@@ -4536,8 +4536,14 @@ const peekStatus = Bun.peek.status;
  * is its own, apart from that of the CommonJS wrapper's `require`.
  */
 function requireOfNativeLayout(nativeRequire: NodeJS.Require, call: (specifier: string) => unknown): NodeJS.Require {
-	const target = { require: (specifier: string): unknown => call(specifier) }.require;
-	const owned = target.bind(undefined);
+	// A method takes the name of its key. Read through `layout`, it keeps the
+	// name `require`, so the bound function is named `bound require`.
+	const layout = {
+		require(specifier: string): unknown {
+			return call(specifier);
+		},
+	};
+	const owned = layout.require.bind(undefined);
 	for (const key of Reflect.ownKeys(nativeRequire)) {
 		if (key === "length" || key === "name") continue;
 		const descriptor = Reflect.getOwnPropertyDescriptor(nativeRequire, key);
@@ -4550,12 +4556,12 @@ function requireOfNativeLayout(nativeRequire: NodeJS.Require, call: (specifier: 
 /**
  * Mint the native `ImportMeta` of one CommonJS evaluation of the record
  * `contextKey`: the `import.meta` that Bun creates, as it creates one for every
- * module, for a `node:vm` module with that identifier, whose `require` is then
- * the record's own, `metaGraphRequire`. It runs synchronously: an evaluation
- * of that module that has not fulfilled when it returns throws, its rejection
- * handled before any microtask runs.
+ * module, for a `node:vm` module with that identifier. Its `require` is Bun's
+ * own, which Bun creates from that identifier when it is first read. It runs
+ * synchronously: an evaluation of that module that has not fulfilled when it
+ * returns throws, its rejection handled before any microtask runs.
  */
-function mintNativeImportMeta(contextKey: string, metaGraphRequire: NodeJS.Require): ImportMeta {
+function mintNativeImportMeta(contextKey: string): ImportMeta {
 	let meta: ImportMeta | undefined;
 	// No `context`: the global of a context gives a module no native `import.meta`.
 	const carrier = new SourceTextModule("export default import.meta;", {
@@ -4574,7 +4580,6 @@ function mintNativeImportMeta(contextKey: string, metaGraphRequire: NodeJS.Requi
 		throw new Error(`omp:legacy-pi-shim: the import.meta of ${contextKey} did not settle synchronously`);
 	}
 	if (!meta) throw new Error(`omp:legacy-pi-shim: Bun delivered no import.meta for ${contextKey}`);
-	meta.require = metaGraphRequire;
 	return meta;
 }
 
@@ -4623,7 +4628,7 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad): unknown
 		const { filename, dirname } = definition;
 		if (definition.hasImportMeta) {
 			// The sixth argument, which Bun passes only to a file with `import.meta`.
-			const meta = mintNativeImportMeta(metadata.key, requireOfNativeLayout(nativeRequire, graphRequire));
+			const meta = mintNativeImportMeta(metadata.key);
 			execute.call(module.exports, module.exports, graphRequire, module, filename, dirname, meta);
 		} else {
 			execute.call(module.exports, module.exports, graphRequire, module, filename, dirname);
