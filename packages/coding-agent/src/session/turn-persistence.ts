@@ -241,6 +241,47 @@ export const turnPersistenceReducer: SessionReducer<
 };
 
 /**
+ * The last message of a branch, tool results aside: its entry id and, for an assistant reply, its
+ * {@link sessionMessagePersistenceKey}. A rebuilt context keeps a continue reminder only right after the turn it
+ * continues, so this message decides whether the reminder is recorded (`TurnRecovery`).
+ */
+export interface LastMessage {
+	entryId: string;
+	assistantKey?: string;
+}
+
+/** The {@link LastMessage} `entry` makes when it ends a branch, `undefined` for an entry that does not count. */
+export function lastMessageOf(entry: SessionEntry): LastMessage | undefined {
+	if (entry.type === "custom_message") return { entryId: entry.id };
+	if (entry.type !== "message" || entry.message.role === "toolResult") return undefined;
+	if (entry.message.role !== "assistant") return { entryId: entry.id };
+	return { entryId: entry.id, assistantKey: sessionMessagePersistenceKey(entry.message) };
+}
+
+/**
+ * {@link LastMessage} as a fold over the branch, so a session read from its newest compaction on reads it from the
+ * compaction's resume record and the entries after the cut, without a walk past the cut.
+ */
+export const lastMessageReducer: SessionReducer<{ last?: LastMessage }, LastMessage | undefined> = {
+	id: "core.last-message",
+	version: 1,
+	scope: "path",
+	retains: "the entry id of the branch's last message, tool results aside, and an assistant reply's persistence key",
+	init: () => ({}),
+	step(state, entry) {
+		const last = lastMessageOf(entry);
+		if (last) state.last = last;
+	},
+	read: state => state.last,
+	validate: (state): state is { last?: LastMessage } =>
+		isRecord(state) &&
+		(state.last === undefined ||
+			(isRecord(state.last) &&
+				typeof state.last.entryId === "string" &&
+				(state.last.assistantKey === undefined || typeof state.last.assistantKey === "string"))),
+};
+
+/**
  * Outcome of {@link planTurnPersistence}.
  *
  * `ok` lists the turn-message indices that still need to be appended (in

@@ -576,6 +576,62 @@ const RECOVERED_REPLIES: Record<string, () => Response> = {
 	"a rate limit after visible text": () => sse(MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME),
 };
 
+/**
+ * A compaction an embedder appends through the public `SessionManager` while a turn runs: the session event it is
+ * appended at, the kind of entry appended right before it that it keeps from (so its cut lies past the turn), and
+ * whether the live context is rebuilt from it.
+ */
+interface PublicCompaction {
+	at: "turn_end" | "auto_retry_start";
+	keptFrom: "custom" | "custom_message";
+	rebuild: boolean;
+}
+
+/** Appends `compaction` on `manager` and, when it says so, rebuilds the live context of `session` from it. */
+function appendPublicCompaction(compaction: PublicCompaction, session: AgentSession, manager: SessionManager): void {
+	const cut =
+		compaction.keptFrom === "custom"
+			? manager.appendCustomEntry("test.cut", { note: "after the turn" })
+			: manager.appendCustomMessageEntry("test.cut", "a note after the turn", false);
+	manager.appendCompaction("a summary written while the turn runs", undefined, cut, 1000);
+	if (compaction.rebuild) session.agent.replaceMessages(manager.buildSessionContext().messages);
+}
+
+/**
+ * Public compactions during a turn whose reply a rate limit cut after visible text, each putting the newest cut past
+ * an entry another recovery reads, and the stored mark that recovery writes (`turn-recovery.ts`).
+ */
+const RETRY_COMPACTIONS: Record<string, PublicCompaction & { mark: string }> = {
+	// The saga's close marks the pending error recovered (`#markPendingRetryErrors`).
+	"while the retry waits, kept from a hidden message": {
+		at: "auto_retry_start",
+		keptFrom: "custom_message",
+		rebuild: true,
+		mark: '"status":"recovered"',
+	},
+	// No message follows the failed turn, so the continue reminder still follows it (`#recordContinueReminder`).
+	"while the retry waits, kept from a custom entry": {
+		at: "auto_retry_start",
+		keptFrom: "custom",
+		rebuild: true,
+		mark: '"customType":"continue-reminder"',
+	},
+	// The live context keeps the failed turn, which the saga's success marks continued (`#continuedStamps`).
+	"while the retry waits, the live context kept": {
+		at: "auto_retry_start",
+		keptFrom: "custom_message",
+		rebuild: false,
+		mark: '"continued":true',
+	},
+	// The failed turn's error is found to be pending after the turn ended (`#recordPendingRetryError`).
+	"at the failed turn's end": {
+		at: "turn_end",
+		keptFrom: "custom_message",
+		rebuild: false,
+		mark: '"status":"recovered"',
+	},
+};
+
 describe("release readers after a partial resume", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -831,49 +887,47 @@ describe("release readers after a partial resume", () => {
 		120_000,
 	);
 
-	// A retry saga marks its pending errors when it closes. A compaction during the saga can move the newest cut past a
-	// pending error's entry: the close then reads the history and marks the entry on the whole branch, as a full open
-	// does. Without such a compaction it reads no history.
-	it("marks a recovered error behind a compaction made during its saga as after a full resume, retry on", async () => {
-		using dir = TempDir.createSync("@omp-resume-release-mid-saga-");
-		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
-		const compactDuringSaga = true;
-		const [partial, full] = await onBothPaths(
-			f,
-			async ({ session, manager, requests }) => {
-				// While the saga waits to retry: what a compaction does, a summary whose cut lies past the failed turn, and
-				// the live context rebuilt from it. The cut is a hidden message after the failed turn, so the branch no
-				// longer ends on that turn and no continue reminder follows it, in either run.
-				const unsubscribe = session.subscribe(event => {
-					if (event.type !== "auto_retry_start" || !compactDuringSaga) return;
-					const after = manager.appendCustomMessageEntry(
-						"test.during-saga",
-						"a note after the failed turn",
-						false,
-					);
-					manager.appendCompaction("a summary written while the retry waits", undefined, after, 1000);
-					session.agent.replaceMessages(manager.buildSessionContext().messages);
-				});
-				try {
-					await session.prompt("the next request");
-					await session.waitForIdle();
-				} finally {
-					unsubscribe();
-				}
-				return withMintedIdsNamed(requests);
-			},
-			{
-				options: retryOn(),
-				reply: turn => (turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
-				reopen: true,
-			},
-		);
-		expect(partial.stored).toBe(full.stored);
-		expect(partial.result).toBe(full.result);
-		expect(partial).toMatchObject({ fences: 0, loaded: compactDuringSaga });
-		// The saga's close marked the failed turn's entry recovered, in both runs.
-		expect(partial.stored).toContain('"status":"recovered"');
-	}, 120_000);
+	// A compaction an embedder appends through the public `SessionManager` while a retried turn runs can move the newest
+	// cut past an entry a recovery searches for: the failed turn's, its pending error's, a kept turn's. The recovery
+	// then reads the history and finds the entry on the whole branch, as a full open does, and writes the same mark.
+	// Without such a compaction it reads no history.
+	it.each(Object.keys(RETRY_COMPACTIONS))(
+		"marks the stored turns past a public compaction %s as after a full resume, retry on",
+		async kind => {
+			const { mark, ...compaction } = RETRY_COMPACTIONS[kind]!;
+			using dir = TempDir.createSync("@omp-resume-release-public-compaction-");
+			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+			const compact = true;
+			const [partial, full] = await onBothPaths(
+				f,
+				async ({ session, manager, requests }) => {
+					let compacted = !compact;
+					const unsubscribe = session.subscribe(event => {
+						if (event.type !== compaction.at || compacted) return;
+						compacted = true;
+						appendPublicCompaction(compaction, session, manager);
+					});
+					try {
+						await session.prompt("the next request");
+						await session.waitForIdle();
+					} finally {
+						unsubscribe();
+					}
+					return withMintedIdsNamed(requests);
+				},
+				{
+					options: retryOn(),
+					reply: turn => (turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
+					reopen: true,
+				},
+			);
+			expect(partial.stored).toBe(full.stored);
+			expect(partial.result).toBe(full.result);
+			expect(partial).toMatchObject({ fences: 0, loaded: compact });
+			expect(full.stored).toContain(mark);
+		},
+		120_000,
+	);
 
 	// An advisor message that accepts an empty stop discards the empty reply, moving the branch back past it and its
 	// prompt; the reply's entry and its parent are the branch's newest. A whole-branch walk met the fence.
@@ -896,6 +950,41 @@ describe("release readers after a partial resume", () => {
 		expect(partial.result).toBe(full.result);
 		expect(partial).toMatchObject({ fences: 0, loaded: false });
 		expect(partial.stored).toContain("accepted-terminal-empty-stop");
+	}, 120_000);
+
+	// A compaction appended at the empty reply's turn end, kept from an entry after it, puts the cut past the reply and
+	// its prompt: the discard reads the history and moves the branch back past them on the whole branch, as a full
+	// open does.
+	it("discards an accepted empty stop past a public compaction as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-empty-stop-compaction-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const compact = true;
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				let compacted = !compact;
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "turn_end" || compacted) return;
+					compacted = true;
+					appendPublicCompaction({ at: "turn_end", keptFrom: "custom", rebuild: false }, session, manager);
+				});
+				try {
+					await session.sendCustomMessage(
+						{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
+						{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+					);
+					await session.waitForIdle();
+				} finally {
+					unsubscribe();
+				}
+				return withMintedIdsNamed(requests);
+			},
+			{ options: retryOn(), reply: () => sse(EMPTY_STOP_FRAMES), reopen: true },
+		);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toBe(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: compact });
+		expect(full.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
 
 	describe("after a refused request", () => {

@@ -17,7 +17,7 @@ import { modelContextReducer } from "./session-context";
 import { addSessionReducerLoader } from "./session-reducer-loaders";
 import { type AnySessionReducer, registerSessionReducer, type SessionReducerOptions } from "./session-reducers";
 import { promptHoldWritesReducer, promptRecordsReducer, toolDefinitionsReducer } from "./session-tools";
-import { turnPersistenceReducer } from "./turn-persistence";
+import { lastMessageReducer, turnPersistenceReducer } from "./turn-persistence";
 import { usageReducer } from "./session-usage";
 
 /** The core reducers, each with the options it registers with (the settings its bound reads). */
@@ -31,6 +31,7 @@ export function coreSessionReducers(): [AnySessionReducer, SessionReducerOptions
 		[usageReducer, {}],
 		[restorableTurnReducer, {}],
 		[turnTailReducer, {}],
+		[lastMessageReducer, {}],
 		[todoReducer, {}],
 		[recallReducer, {}],
 		[promptRecordsReducer, {}],

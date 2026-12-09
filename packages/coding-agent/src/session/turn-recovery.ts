@@ -111,11 +111,17 @@ import {
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import { describeUsageFallback } from "./retry-fallback-reason";
-import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry, isTranscriptEntry } from "./session-context";
+import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
-import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
+import {
+	type LastMessage,
+	lastMessageOf,
+	lastMessageReducer,
+	sameMessageContent,
+	sessionMessagePersistenceKey,
+} from "./turn-persistence";
 import { journalJudgmentUsage } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 
@@ -690,36 +696,44 @@ function branchAssistantEntry(
 }
 
 /**
- * Whether the last message of `branch`, tool results aside, is the assistant
- * entry `entryId` names or one whose message has `persistenceKey`: a rebuilt
- * context keeps a continue reminder only right after the turn it continues.
+ * The {@link LastMessage} of the stored branch. Of a session read from its newest compaction on whose older entries
+ * are not read, the resume record's fold gives it (`core.last-message`): a compaction appended while the turn runs can
+ * put its cut past every message (the cut may be any entry, and `SessionManager.appendCompaction` is public), and a
+ * read of the history here would race the turn going on, since the continue reminder is recorded unawaited.
  */
-function branchEndsOnTurn(
-	branch: readonly SessionEntry[],
-	entryId: string | undefined,
-	persistenceKey: string,
-): boolean {
+function storedLastMessage(sessionManager: SessionManager): LastMessage | undefined {
+	if (sessionManager.isHistoryLoaded?.() === false) return sessionManager.readReducer(lastMessageReducer);
+	const branch = sessionManager.getBranchView();
 	for (let index = branch.length - 1; index >= 0; index--) {
-		const entry = branch[index]!;
-		if (!isTranscriptEntry(entry) || (entry.type === "message" && entry.message.role === "toolResult")) continue;
-		if (entry.type !== "message" || entry.message.role !== "assistant") return false;
-		return entry.id === entryId || sessionMessagePersistenceKey(entry.message) === persistenceKey;
+		const last = lastMessageOf(branch[index]!);
+		if (last) return last;
 	}
-	return false;
+	return undefined;
+}
+
+/** Whether `last` is the assistant entry `entryId` names or one whose message has `persistenceKey`. */
+function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, persistenceKey: string): boolean {
+	return last?.assistantKey !== undefined && (last.entryId === entryId || last.assistantKey === persistenceKey);
 }
 
 /**
- * The stored branch a recovery of the turn running now reads on a normal turn: the whole branch, or, of a session read
- * from its newest compaction on whose older entries are not read, the branch from the newest compaction's cut on
- * (`SessionManager.getBranchFromCut`). That part is the branch's newest end, and holds every entry of the live context
- * and of the turn running now; a search from the leaf back for those entries ({@link branchEndsOnTurn},
- * {@link branchAssistantEntry}, a newest match by persistence key) gives the answer the whole branch gives. Reading the
- * history first is no option here: the recoveries run while the turn goes on, and one runs unawaited.
+ * The stored branch a recovery of the turn running now searches from the leaf back for an entry
+ * ({@link branchAssistantEntry}, a newest match by persistence key), so that the search gives the answer the whole
+ * branch gives. That is the whole branch; of a session read from its newest compaction on whose older entries are not
+ * read, it is the branch from the newest compaction's cut on (`SessionManager.getBranchFromCut`) when that part holds
+ * what `holds` looks for: the search then stops inside it. The turn running now is usually written after that cut, but
+ * a compaction appended while it runs can put its cut past the turn's entries. When the newest part does not hold the
+ * entry, the history is read first and the whole branch is searched: each caller awaits this before the turn goes on.
  */
-function newestBranch(sessionManager: SessionManager): readonly SessionEntry[] {
-	return sessionManager.isHistoryLoaded?.() === false
-		? sessionManager.getBranchFromCut()
-		: sessionManager.getBranchView();
+async function storedBranchFor(
+	sessionManager: SessionManager,
+	holds: (newest: readonly SessionEntry[]) => boolean,
+): Promise<readonly SessionEntry[]> {
+	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView();
+	const newest = sessionManager.getBranchFromCut();
+	if (holds(newest)) return newest;
+	await sessionManager.loadHistory();
+	return sessionManager.getBranchView();
 }
 
 /** How a retry saga's pending error entries are annotated when it closes. */
@@ -1403,9 +1417,9 @@ export class TurnRecovery {
 	 * result after it) are written. In AgentSession their persistence slots
 	 * have settled by the time the run's `agent_end` gets here; the wait guards
 	 * a host where a slot has not, so the reminder never lands in front of the
-	 * turn. Nothing is recorded when the branch no longer ends on the turn (it
-	 * was never written, or the session changed), since the reminder would
-	 * follow something else.
+	 * turn. Nothing is recorded when the branch's last message, tool results
+	 * aside, is not the turn (it was never written, or the session changed),
+	 * since the reminder would follow something else.
 	 */
 	async #recordContinueReminder(
 		turn: AssistantMessage,
@@ -1418,8 +1432,7 @@ export class TurnRecovery {
 		if (persistenceKey === undefined) return;
 		const sessionManager = this.#host.sessionManager;
 		const entryId = this.#host.persistedAssistantEntryId(turn);
-		// The turn's entry, if written, is the newest transcript entry of the branch: the newest part decides.
-		if (!branchEndsOnTurn(newestBranch(sessionManager), entryId, persistenceKey)) return;
+		if (!endsOnTurn(storedLastMessage(sessionManager), entryId, persistenceKey)) return;
 		sessionManager.appendCustomMessageEntry(
 			reminder.customType,
 			reminder.content,
@@ -1773,15 +1786,15 @@ export class TurnRecovery {
 		await this.persistTerminalEmptyErrorTurn(message);
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
-		// The failed turn was written by this run: its entry, if any, is among the branch's newest.
-		const branch = newestBranch(this.#host.sessionManager);
-		const branchEntry = branch.findLast(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				sessionMessagePersistenceKey(entry.message) === persistenceKey &&
-				(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message)),
-		);
+		const isFailedTurnEntry = (entry: SessionEntry): boolean =>
+			entry.type === "message" &&
+			entry.message.role === "assistant" &&
+			sessionMessagePersistenceKey(entry.message) === persistenceKey &&
+			(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message));
+		// The failed turn was written by this run, in the branch's newest part unless a compaction appended since put the
+		// cut past it.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest => newest.some(isFailedTurnEntry));
+		const branchEntry = branch.findLast(isFailedTurnEntry);
 		if (!branchEntry) return;
 		if (this.#pendingRetryErrors.some(error => error.entryId === branchEntry.id)) return;
 		const rateLimited = AIError.is(id, AIError.Flag.UsageLimit);
@@ -1806,16 +1819,11 @@ export class TurnRecovery {
 		completion: RetryErrorCompletion,
 	): Promise<RetryErrorUpdate[]> {
 		const stamps = completion.status === "recovered" ? await this.#continuedStamps() : [];
-		let branch = newestBranch(this.#host.sessionManager);
-		// Each pending entry was found in the newest part when its turn failed. A compaction this saga appended since
-		// can leave it before the newest cut: the whole branch is read for it then, as a full open reads it.
-		if (
-			this.#host.sessionManager.isHistoryLoaded?.() === false &&
-			pendingRetryErrors.some(pending => !branchAssistantEntry(branch, pending.entryId, pending.persistenceKey))
-		) {
-			await this.#host.sessionManager.loadHistory();
-			branch = this.#host.sessionManager.getBranchView();
-		}
+		// Each pending entry was found when its turn failed. A compaction this saga appended since can leave it before
+		// the newest cut: the whole branch is read for it then, as a full open reads it.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
+			pendingRetryErrors.every(pending => branchAssistantEntry(newest, pending.entryId, pending.persistenceKey)),
+		);
 		const retryErrors: RetryErrorUpdate[] = [];
 		for (const pending of pendingRetryErrors) {
 			const target = branchAssistantEntry(branch, pending.entryId, pending.persistenceKey);
@@ -1894,12 +1902,16 @@ export class TurnRecovery {
 			await this.#host.waitForSessionMessagePersistence(turn);
 			held.push({ turn, persistenceKey });
 		}
-		// Each held turn is in the live context, which starts at the newest compaction's cut: its entry, if written, is
-		// in the branch's newest part.
-		const branch = newestBranch(this.#host.sessionManager);
+		const targetOf = (branch: readonly SessionEntry[], { turn, persistenceKey }: (typeof held)[number]) =>
+			branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey);
+		// A held turn's entry, if written, is in the branch's newest part unless a compaction appended since put the cut
+		// past it while the live context kept the turn.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
+			held.every(turn => targetOf(newest, turn)),
+		);
 		const stamps: RecoveryStamp[] = [];
-		for (const { turn, persistenceKey } of held) {
-			const target = branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey);
+		for (const turn of held) {
+			const target = targetOf(branch, turn);
 			if (target && !stamps.some(stamp => stamp.entryId === target.entryId)) {
 				stamps.push({ ...target, continued: true });
 			}
@@ -1939,7 +1951,7 @@ export class TurnRecovery {
 
 		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
 			this.#acceptTerminalEmptyStopForPrompt = false;
-			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+			await this.#discardAcceptedTerminalEmptyStop(assistantMessage);
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
@@ -2212,15 +2224,18 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(assistantMessage);
 	}
 
-	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
-		// The empty reply and the prompt before it were written by this run: they are the branch's newest entries.
-		const branch = newestBranch(this.#host.sessionManager);
-		const branchIndex = branch.findLastIndex(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				this.#isSameAssistantMessage(entry.message, assistantMessage),
-		);
+	async #discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): Promise<void> {
+		const replyIndex = (branch: readonly SessionEntry[]) =>
+			branch.findLastIndex(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					this.#isSameAssistantMessage(entry.message, assistantMessage),
+			);
+		// The empty reply and the prompt before it were written by this run, as the branch's newest entries unless a
+		// compaction appended since put the cut past them.
+		const branch = await storedBranchFor(this.#host.sessionManager, newest => replyIndex(newest) > 0);
+		const branchIndex = replyIndex(branch);
 		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
 		// A branch entry's parent is the entry before it on the branch.
 		const parentEntry =
