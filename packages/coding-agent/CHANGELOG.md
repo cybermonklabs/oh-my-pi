@@ -70,7 +70,7 @@
 - A Redis writer that read its prefix's path index as filling or enabled and is then refused the index's keys writes nothing and fails with a `NOPERM` error naming the prefix and telling you to restart the writer; to narrow writers to the base's keys, run `disablePathIndex`, restart every writer, then narrow
 - `omp gc --blobs --backfill-refs` writes the blob references of every stored session and then a mark; once the mark is there, `omp gc --blobs` takes the blobs database-stored sessions name from the references and reads no database-stored transcript
 - SQL session storage that claims sessions deletes expired lease rows with heartbeats at least 24 hours old and past configured lease expiry. A database's stores make at most one sweep per hour. On MySQL and MariaDB, sweeps retry deadlocks and MariaDB snapshot conflicts for at most five attempts. Exhaustion fails with the last database error unchanged. On MariaDB before 10.6, later candidate-read or per-row conflicts end the sweep without an error
-- PostgreSQL directory loads use a valid default-opclass `path COLLATE "C"` B-tree index; without one they warn and load every row once. MySQL and SQLite use primary-key ranges; Redis currently scans matching keys.
+- PostgreSQL directory loads use a valid default-opclass `path COLLATE "C"` B-tree index; without one they warn and load every row once. MySQL and SQLite use primary-key ranges; Redis scans matching keys while its path index is off or filling, or when the client's grants refuse the indexed read.
 
 ### Changed
 
