@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Synthetic results for tools that never ran now keep provider errors only in metadata, including aborted turns, while preserving local cancellation instructions through replay and custom converters (INFRA-1191).
+- Synthetic results for tools that never ran now keep provider errors only in metadata, including aborted turns, while preserving local cancellation instructions through replay and custom converters.
 
 ## [19.4.8] - 2026-12-07
 
