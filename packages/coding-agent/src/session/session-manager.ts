@@ -89,6 +89,7 @@ import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
@@ -112,6 +113,7 @@ import {
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
 	type ResetBoundaryEntry,
+	type ResumeRecord,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
 	type SessionEntry,
@@ -163,6 +165,11 @@ import {
 	visitSessionFile,
 } from "./session-loader";
 import { generateId, lacksEntryId, SessionEntryMigration, UnindexedCount } from "./session-migrations";
+import { buildResumeRecord, holdResumeRecord, refreshedResumeRecord } from "./resume-record";
+import { changesBeforeCut, type SessionReducer, SessionReducerReads } from "./session-reducers";
+import "./core-reducers";
+import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
+import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
@@ -576,37 +583,6 @@ function resolveBreadcrumbToInteractiveRoot(sessionFile: string, storage: Sessio
 	return current;
 }
 
-function emptyUsageStatistics(): UsageStatistics {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		orchestrationInput: 0,
-		orchestrationOutput: 0,
-		orchestrationCacheRead: 0,
-		premiumRequests: 0,
-		cost: 0,
-		subagentCost: 0,
-	};
-}
-
-function taskUsageFrom(details: unknown): Usage | undefined {
-	if (details === null || typeof details !== "object") return undefined;
-	const maybeUsage = (details as Record<string, unknown>).usage;
-	return maybeUsage !== null && typeof maybeUsage === "object" ? (maybeUsage as Usage) : undefined;
-}
-
-function entryUsage(entry: SessionEntry): Usage | undefined {
-	if (entry.type === "model_usage") return entry.usage;
-	if (entry.type !== "message") return undefined;
-	const message = entry.message;
-	if (message.role === "assistant") return message.usage;
-	if (message.role === "toolResult" && message.toolName === "task") return taskUsageFrom(message.details);
-	return undefined;
-}
-
 /** Complete incomplete assistant usage in loaded history; returns how many messages were repaired. */
 function normalizeLoadedUsage(entries: SessionEntry[]): number {
 	let repaired = 0;
@@ -621,20 +597,6 @@ function normalizeLoadedUsage(entries: SessionEntry[]): number {
 /** Report the assistant messages a load completed the usage of. */
 function warnRepairedUsage(count: number): void {
 	if (count > 0) logger.warn("Loaded assistant messages with incomplete usage", { count });
-}
-
-function addUsage(target: UsageStatistics, usage: Usage | undefined): void {
-	if (!usage) return;
-	target.input += usage.input;
-	target.output += usage.output;
-	target.cacheRead += usage.cacheRead;
-	target.cacheWrite += usage.cacheWrite;
-	target.totalTokens += usage.totalTokens;
-	target.orchestrationInput += usage.orchestration?.input ?? 0;
-	target.orchestrationOutput += usage.orchestration?.output ?? 0;
-	target.orchestrationCacheRead += usage.orchestration?.cacheRead ?? 0;
-	target.premiumRequests += usage.premiumRequests ?? 0;
-	target.cost += usage.cost.total;
 }
 
 /**
@@ -787,7 +749,8 @@ export class SessionEntryIndex {
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
-	readonly #usageOrigins = new Set<string>();
+	/** The origins whose usage {@link #usage} counted ({@link addEntryUsage}). */
+	#usageOrigins: Record<string, true> = {};
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -804,7 +767,7 @@ export class SessionEntryIndex {
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
-		this.#usageOrigins.clear();
+		this.#usageOrigins = {};
 		this.#generation++;
 		this.#branchCache = undefined;
 	}
@@ -857,18 +820,7 @@ export class SessionEntryIndex {
 			else this.#labels.delete(entry.targetId);
 		}
 
-		const usage = entryUsage(entry);
-		if (usage) {
-			const origin = entry.copyOf ?? entry.id;
-			if (!this.#usageOrigins.has(origin)) {
-				this.#usageOrigins.add(origin);
-				addUsage(this.#usage, usage);
-				// Completed task results include the child's spend; keep it separate from own-session cost.
-				if (entry.type === "message" && entry.message.role === "toolResult") {
-					this.#usage.subagentCost += usage.cost.total;
-				}
-			}
-		}
+		addEntryUsage(this.#usage, entry, this.#usageOrigins);
 	}
 
 	has(id: string): boolean {
@@ -1024,6 +976,7 @@ export type ReadonlySessionManager = Pick<
 	| "getEntries"
 	| "getTree"
 	| "getUsageStatistics"
+	| "readReducer"
 	| "putBlob"
 	| "putBlobSync"
 >;
@@ -1614,6 +1567,8 @@ export class SessionManager {
 	#bodyRevision = 0;
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
+	/** The session reducers' states over this session's entries ({@link readReducer}). */
+	readonly #reducerReads = new SessionReducerReads();
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -3532,12 +3487,27 @@ export class SessionManager {
 	 * that form, so the store gets the same bytes whether the entry is cold or
 	 * whole ({@link maskSessionEntry}). An `entry_patch` record stays one line,
 	 * each of its patches masked by the rules of the entry this manager holds
-	 * under its id ({@link maskEntryPatchRecord}).
+	 * under its id ({@link maskEntryPatchRecord}). Without its patches (a full
+	 * rewrite, which writes each patch into its target's line), a compaction's
+	 * resume record copies again each entry this manager holds, as that entry's
+	 * line now holds it ({@link refreshedResumeRecord}).
 	 */
 	#lineFor(entry: FileEntry, mask = this.storeMask(), withoutPatches = false): string {
 		const record = coldEntryForPersistence(entry);
 		const read = record ?? entry;
-		const source = withoutPatches ? withoutEntryPatches(read) : read;
+		let source = withoutPatches ? withoutEntryPatches(read) : read;
+		if (withoutPatches && source.type === "compaction" && source.resume) {
+			const stored = source.resume;
+			const cut = this.#entries.findIndex(candidate => candidate.id === stored.cutEntryId);
+			const resume = refreshedResumeRecord(
+				stored,
+				id => this.#index.get(id),
+				target => JSON.parse(this.#lineFor(target, mask)) as SessionEntry,
+				cut === -1 || changesBeforeCut(this.#entries, cut),
+			);
+			const { resume: _stale, ...compaction } = source;
+			source = resume ? { ...compaction, resume } : compaction;
+		}
 		const form = record === undefined ? "live" : "record";
 		const masked = isEntryPatchRecord(source)
 			? maskEntryPatchRecord(source, this.#index, mask, form)
@@ -5349,6 +5319,9 @@ export class SessionManager {
 					repairedUsage++;
 				}
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
+				// A resume record holds the source's spend and copies of its entries as the source holds them, which
+				// these forks change: the copy goes without it, and a resume of it reads its entries in whole.
+				if ((fork?.resetInheritedCost || fork?.seance) && entry.type === "compaction") delete entry.resume;
 				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
 				// The source's list candidates belong to its requested model, not to the consult, whose own model list
 				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
@@ -6966,7 +6939,37 @@ export class SessionManager {
 	}
 
 	getUsageStatistics(): UsageStatistics {
-		return this.#index.usageSnapshot();
+		return this.readReducer(usageReducer).totals;
+	}
+
+	/**
+	 * `reducer`'s answer for `query` at `now`: from the newest resume record on the branch that stores its state, plus
+	 * the entries from that record's cut on, else from every entry; a read past what the record's state retains folds
+	 * every entry instead, as this manager holds them all. A record's states are folded from the entries as the store
+	 * holds them, so they start no fold while the store masks the entries this manager holds. Each entry is folded once
+	 * while the session only grows.
+	 */
+	readReducer<State, Answer>(reducer: SessionReducer<State, Answer, void>, query?: void, now?: number): Answer;
+	readReducer<State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query, now?: number): Answer;
+	readReducer<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		now = Date.now(),
+	): Answer {
+		const revision = `${this.#bodyRevision}:${this.#loadRevision}`;
+		const branch = this.#index.branchView();
+		const unmasked = () => this.storeMask() === null;
+		return this.#reducerReads.read(
+			reducer,
+			this.#entries,
+			branch,
+			revision,
+			now,
+			query,
+			true,
+			unmasked,
+			this.#header.id,
+		);
 	}
 
 	/**
@@ -7662,6 +7665,10 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/**
+	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries
+	 * its resume record, built before any reader sees the entry ({@link #resumeRecordFor}).
+	 */
 	appendCompaction<T = unknown>(
 		summary: string,
 		shortSummary: string | undefined,
@@ -7690,8 +7697,30 @@ export class SessionManager {
 			fromExtension: options.fromExtension,
 			preserveData: options.preserveData,
 		};
+		const resume = this.#resumeRecordFor(entry);
+		if (resume) holdResumeRecord(entry, resume);
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/**
+	 * The resume record of `compaction`, about to be appended at the leaf ({@link buildResumeRecord}), for the session
+	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
+	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
+	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
+	 * record, with a warning naming the cause, and a resume reads the whole session.
+	 */
+	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
+		if (this.#released || this.#entriesReleased) return undefined;
+		const mask = this.storeMask();
+		return buildResumeRecord({
+			sessionId: this.#header.id,
+			entries: this.#entries,
+			path: this.#index.branchView(),
+			compaction,
+			copy: entry => JSON.parse(this.#lineFor(entry, mask)) as SessionEntry,
+			held: id => this.#index.get(id),
+		});
 	}
 
 	/**
@@ -7879,16 +7908,7 @@ export class SessionManager {
 	 * the last turn seeds a warm sticky instead of a stale one.
 	 */
 	getCredentialPins(): Map<string, { hash: string; lastUsedAt: number }> {
-		const pins = new Map<string, { hash: string; lastUsedAt: number }>();
-		for (const entry of this.getBranch()) {
-			if (entry.type === "credential_pin") {
-				pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				const pin = pins.get(entry.message.provider);
-				if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
-			}
-		}
-		return pins;
+		return this.readReducer(branchFactsReducer).credentialPins;
 	}
 
 	getLeafId(): string | null {
@@ -7906,7 +7926,8 @@ export class SessionManager {
 	 * role the session was last assigned.
 	 */
 	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
-		return lastModelChangeRole(this.#index.branchView(), options);
+		const facts = this.readReducer(branchFactsReducer);
+		return options?.skipEphemeral ? facts.assignedRole : facts.lastModelChangeRole;
 	}
 
 	/**
@@ -7915,13 +7936,7 @@ export class SessionManager {
 	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
-		const branch = this.getBranch();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type !== "model_change") continue;
-			return entry.role === "temporary" || entry.role === PREWALK_MODEL_CHANGE_ROLE ? entry : undefined;
-		}
-		return undefined;
+		return this.readReducer(branchFactsReducer).sessionLocalModelChange;
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
@@ -7990,10 +8005,11 @@ export class SessionManager {
 		// the ones it leaves behind go cold once the context no longer holds them.
 		const boundary = this.#staleColdBoundary(options);
 		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
-		const context = buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
-			resolveFrameData: data => this.resolveFrameData(data),
-			...options,
-		});
+		const buildOptions = { resolveFrameData: (data: string) => this.resolveFrameData(data), ...options };
+		// A transcript reads every entry; the model context is a reducer, read from the newest record and the tail.
+		const context = options?.transcript
+			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), buildOptions)
+			: this.readReducer(modelContextReducer, buildOptions);
 		if (boundary) {
 			// Applied: a hydration or a build that throws leaves the cut stale, so
 			// the next build applies it again instead of reading the entries it
@@ -8141,7 +8157,7 @@ export class SessionManager {
 
 	/** {@link conversationTip} of the session at its active leaf. */
 	getConversationTip(): SessionEntry | undefined {
-		return conversationTip(this.#entries, this.#index.branchView());
+		return this.readReducer(sessionFactsReducer).conversationTip;
 	}
 
 	/**
@@ -8212,8 +8228,9 @@ export class SessionManager {
 	 * compaction keeps the region it kept (`compactionKeptStart`). Its `firstKeptEntryId` names the copy of a
 	 * copied entry, and the first copy in place of an entry left off the branch (the dropped turn); its
 	 * `providerReplayThroughEntryId` names the copy of a copied entry, and the entry the copies follow in
-	 * place of one left off the branch. `copyOf` names the original entry, even for a copy of a copy.
-	 * Usage stays intact for branch readers; journal-wide totals count the first row for each origin.
+	 * place of one left off the branch, and it goes without its resume record. `copyOf` names the original
+	 * entry, even for a copy of a copy. Usage stays intact for branch readers; journal-wide totals count the
+	 * first row for each origin.
 	 */
 	appendEntryCopies(entries: readonly SessionEntry[]): void {
 		const leafBefore = this.#index.leafId();
@@ -8235,6 +8252,9 @@ export class SessionManager {
 				if (throughId && leftOff(throughId)) {
 					copy.providerReplayThroughEntryId = copyIds.get(throughId) ?? leafBefore ?? undefined;
 				}
+				// The original's resume record names its own cut and was folded on its own branch, which a copy whose
+				// kept entry is left off does not hold: the copy goes without it, as a fork's copy does.
+				delete copy.resume;
 			}
 			this.#recordEntry(copy);
 		}
@@ -8301,13 +8321,16 @@ export class SessionManager {
 				continue;
 			}
 			const reparented = parentId !== entry.parentId;
-			if (!reparented && entry.activeLeafId === undefined) {
+			// A compaction's resume record covers every branch of the source, which the copy leaves: it goes without it.
+			const dropsRecord = entry.type === "compaction" && Object.hasOwn(entry, "resume");
+			if (!reparented && entry.activeLeafId === undefined && !dropsRecord) {
 				entriesToKeep.push(entry);
 				continue;
 			}
-			const overrides: { parentId?: string | null; activeLeafId?: undefined } = {};
+			const overrides: { parentId?: string | null; activeLeafId?: undefined; resume?: undefined } = {};
 			if (reparented) overrides.parentId = parentId;
 			if (entry.activeLeafId !== undefined) overrides.activeLeafId = undefined;
+			if (dropsRecord) overrides.resume = undefined;
 			// A cold entry is copied as a new cold entry over the same record; a whole one as a shallow copy.
 			entriesToKeep.push(isColdEntry(entry) ? copyColdEntry(entry, overrides) : { ...entry, ...overrides });
 		}

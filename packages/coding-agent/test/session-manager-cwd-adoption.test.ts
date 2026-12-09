@@ -75,10 +75,11 @@ function longTranscript(id: string, cwd: string): string {
 }
 
 /**
- * File storage on which another writer replaces `file` with `replacement` right before the
- * second chunked read of it: the read a resume loads from, after the one its header probe made.
+ * File storage on which another writer replaces `file` with `replacement` right after the header
+ * probe read its first bytes (`readTextSlices`): before the chunked read a resume loads from.
  */
 class ReplacedAfterProbeStorage extends FileSessionStorage {
+	probes = 0;
 	reads = 0;
 
 	constructor(
@@ -88,8 +89,18 @@ class ReplacedAfterProbeStorage extends FileSessionStorage {
 		super();
 	}
 
+	override async readTextSlices(
+		filePath: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[string, string]> {
+		const slices = await super.readTextSlices(filePath, prefixBytes, suffixBytes);
+		if (filePath === this.file && ++this.probes === 1) await Bun.write(filePath, this.replacement);
+		return slices;
+	}
+
 	override async *readChunks(filePath: string, fromByte?: number): AsyncGenerator<Uint8Array> {
-		if (filePath === this.file && ++this.reads === 2) await Bun.write(filePath, this.replacement);
+		if (filePath === this.file) this.reads++;
 		yield* super.readChunks(filePath, fromByte);
 	}
 }
@@ -239,12 +250,14 @@ describe("SessionManager cwd adoption on resume", () => {
 			sessionId: manager.getSessionId(),
 			cwd: manager.getCwd(),
 			sessionDir: manager.getSessionDir(),
+			headerProbes: storage.probes,
 			chunkedReads: storage.reads,
 		}).toEqual({
 			sessionId: "replacement",
 			cwd: path.resolve(launch),
 			sessionDir: SessionManager.getDefaultSessionDir(launch),
-			chunkedReads: 2,
+			headerProbes: 1,
+			chunkedReads: 1,
 		});
 		await manager.close();
 	});

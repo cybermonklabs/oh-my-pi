@@ -51,12 +51,15 @@ import {
 } from "./session-loader";
 import { SessionManager } from "./session-manager";
 import { FileSessionStorage } from "./session-storage";
+import {
+	lastSessionTransfer,
+	SESSION_TRANSFER_MESSAGE_TYPE,
+	type SessionTransferDetails,
+	sessionTransferDetails,
+} from "./session-transfer-marker";
 
 /** Archive format version written by {@link packSession} and the only one {@link unpackSession} reads. */
 export const SESSION_ARCHIVE_VERSION = 1;
-
-/** `customType` of the transcript entries that record a session moving between machines. */
-export const SESSION_TRANSFER_MESSAGE_TYPE = "session-transfer";
 
 /** `manifest.json` of a session archive. */
 export interface SessionArchiveManifest {
@@ -69,17 +72,6 @@ export interface SessionArchiveManifest {
 	/** omp version that wrote the archive. */
 	omp: string;
 }
-
-/**
- * Structured details of a {@link SESSION_TRANSFER_MESSAGE_TYPE} entry:
- * - `arrived` — unpacked here from `fromCwd` on another machine into `cwd`;
- * - `departed` — this copy was handed to `to` and is stale from here on;
- * - `forked` — a stale copy (`source`) was resumed, so it continued as a fork.
- */
-export type SessionTransferDetails =
-	| { kind: "arrived"; fromCwd: string; cwd: string }
-	| { kind: "departed"; to: string }
-	| { kind: "forked"; source: string; to: string };
 
 /** User-facing failure of a pack, unpack, or move marker: missing input, bad archive, live owner. */
 export class SessionTransferError extends Error {
@@ -139,36 +131,6 @@ const TEXT_DECODER = new TextDecoder();
 
 function isBodyEntry(entry: FileEntry): entry is SessionEntry {
 	return entry.type !== "session";
-}
-
-/** Transfer details of `entry`, or `undefined` when it is not a session-transfer marker. */
-export function sessionTransferDetails(entry: FileEntry): SessionTransferDetails | undefined {
-	if (entry.type !== "custom_message" || entry.customType !== SESSION_TRANSFER_MESSAGE_TYPE) return undefined;
-	const details = entry.details;
-	if (!isRecord(details)) return undefined;
-	switch (details.kind) {
-		case "arrived":
-			return typeof details.fromCwd === "string" && typeof details.cwd === "string"
-				? { kind: "arrived", fromCwd: details.fromCwd, cwd: details.cwd }
-				: undefined;
-		case "departed":
-			return typeof details.to === "string" ? { kind: "departed", to: details.to } : undefined;
-		case "forked":
-			return typeof details.source === "string" && typeof details.to === "string"
-				? { kind: "forked", source: details.source, to: details.to }
-				: undefined;
-		default:
-			return undefined;
-	}
-}
-
-/** The latest session-transfer marker in append order, if any. */
-export function lastSessionTransfer(entries: readonly FileEntry[]): SessionTransferDetails | undefined {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const details = sessionTransferDetails(entries[index]);
-		if (details) return details;
-	}
-	return undefined;
 }
 
 function renderTransferNotice(details: SessionTransferDetails): string {

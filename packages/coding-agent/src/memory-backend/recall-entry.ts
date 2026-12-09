@@ -9,9 +9,11 @@
  * the block holds, so a resume can report what changed since as a new message
  * rather than rewriting the block.
  */
-import { once } from "@oh-my-pi/pi-utils";
+import { isRecord, once } from "@oh-my-pi/pi-utils";
+import { setOwnField } from "../session/cold-entries";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
+import { pastReducerBound, type SessionReducer } from "../session/session-reducers";
 import type { MemoryBackendId } from "./types";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
@@ -348,3 +350,177 @@ export function withoutDeliveredRecall(instructions: string | undefined, recall:
 	const rest = `${instructions.slice(0, index).trimEnd()}${instructions.slice(index + recall.length)}`.trim();
 	return rest || undefined;
 }
+
+/** A recall {@link recallReducer} holds: its text and memories, the newest change report after it, its place. */
+interface HeldRecall {
+	text: string;
+	memories: RecalledMemory[];
+	report?: RecalledMemory[];
+	at: number;
+}
+
+/** What {@link recallReducer} holds of one scope since the last context reset. */
+interface RecallScopeState {
+	/** The newest recall of the scope, and whether a message followed it. */
+	newest?: HeldRecall;
+	newestFollowed: boolean;
+	/** The newest recall of the scope a message followed, where the newest is not followed yet. */
+	followed?: HeldRecall;
+	/** The scope's change reports since its newest recall, oldest first, each text once. */
+	reports: RecallChangesReport[];
+	/** The newest hidden recall message the newest recall of its text, of this scope, resolves. */
+	hidden?: { text: string; at: number };
+}
+
+/** State of {@link recallReducer}: the branch's recalls since its last context reset, as the recall readers read them. */
+export interface RecallState {
+	/** Entries folded: the place of each held recall and message. */
+	at: number;
+	scopes: Record<string, RecallScopeState>;
+	/** By recall text, the scope of the newest recall recorded with it. */
+	texts: Record<string, string>;
+	/** Whether a bounded state dropped texts of older recalls. */
+	textsTrimmed: boolean;
+	/** The newest hidden recall message, of any scope. */
+	newestHidden?: { text: string; at: number };
+	/** The newest hidden recall message no recorded recall resolves: of every scope. */
+	unresolved?: { text: string; at: number };
+	/** The place of the newest hidden recall message whose scope a bounded state cannot tell. */
+	unknown?: number;
+}
+
+/** What the readers of the branch's memory recalls give, for `scope` and for each of `texts`. */
+export interface RecallAnswer {
+	/** {@link findPersistedRecall}. */
+	persisted: PersistedRecall | undefined;
+	/** {@link findConversationRecall}. */
+	conversation: ConversationRecall | undefined;
+	/** {@link findDeliveredRecall} with the scope. */
+	delivered: string | undefined;
+	/** {@link findDeliveredRecall} without a scope. */
+	newestDelivered: string | undefined;
+	/** {@link findDeliveredRecallChanges}. */
+	changes: RecallChangesReport[];
+	/** {@link isRecordedRecall} of each text. */
+	recorded: boolean[];
+}
+
+function scopeState(state: RecallState, scope: string): RecallScopeState {
+	if (!Object.hasOwn(state.scopes, scope)) setOwnField(state.scopes, scope, { newestFollowed: false, reports: [] });
+	return state.scopes[scope]!;
+}
+
+/** The newer of two places, either absent. */
+function newer<T extends { at: number }>(a: T | undefined, b: T | undefined): T | undefined {
+	if (!a) return b;
+	if (!b) return a;
+	return a.at > b.at ? a : b;
+}
+
+/**
+ * The memory recall readers ({@link findPersistedRecall}, {@link findConversationRecall}, {@link findDeliveredRecall},
+ * {@link findDeliveredRecallChanges}, {@link isRecordedRecall}) as a fold over the branch since its last context reset.
+ * Read with the scope the live backend's recall reads and the texts to look up.
+ */
+export const recallReducer: SessionReducer<
+	RecallState,
+	RecallAnswer,
+	{ readonly scope: string | undefined; readonly texts?: readonly string[] }
+> = {
+	id: "core.memory-recall",
+	version: 1,
+	scope: "path",
+	retains:
+		"since the last context reset: per scope the newest recall, the newest one a turn followed, the change reports " +
+		"since the newest and the newest hidden recall message; the newest hidden message; the texts of the newest recalls",
+	init: () => ({ at: 0, scopes: {}, texts: {}, textsTrimmed: false }),
+	step(state, entry) {
+		state.at++;
+		if (entry.type === "reset_boundary") {
+			const at = state.at;
+			for (const key of Object.keys(state)) delete (state as unknown as Record<string, unknown>)[key];
+			Object.assign(state, recallReducer.init(), { at });
+			return;
+		}
+		if (entry.type === "message") {
+			for (const scope of Object.values(state.scopes)) {
+				if (scope.newest && !scope.newestFollowed) {
+					scope.newestFollowed = true;
+					delete scope.followed;
+				}
+			}
+			return;
+		}
+		const recall = recordedRecall(entry);
+		if (recall) {
+			const scope = scopeState(state, recall.scope);
+			if (scope.newestFollowed) scope.followed = scope.newest;
+			scope.newest = { text: recall.text, memories: recall.memories, at: state.at };
+			scope.newestFollowed = false;
+			scope.reports = [];
+			setOwnField(state.texts, recall.text, recall.scope);
+			return;
+		}
+		if (entry.type !== "custom_message" || typeof entry.content !== "string") return;
+		if (entry.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE) {
+			if (!isMemoryRecallChangesDetails(entry.details)) return;
+			const scope = scopeState(state, entry.details.scope);
+			if (scope.newest) scope.newest.report = entry.details.memories;
+			if (scope.followed) scope.followed.report = entry.details.memories;
+			if (!scope.reports.some(report => report.content === entry.content)) {
+				scope.reports.push({ content: entry.content, details: entry.details });
+			}
+			return;
+		}
+		if (entry.customType !== MEMORY_RECALL_MESSAGE_TYPE) return;
+		const hidden = { text: entry.content, at: state.at };
+		state.newestHidden = hidden;
+		if (Object.hasOwn(state.texts, entry.content)) scopeState(state, state.texts[entry.content]!).hidden = hidden;
+		else if (state.textsTrimmed) state.unknown = state.at;
+		else state.unresolved = hidden;
+	},
+	bound(state) {
+		const kept = new Set<string>();
+		for (const scope of Object.values(state.scopes)) {
+			if (scope.newest) kept.add(scope.newest.text);
+			if (scope.followed) kept.add(scope.followed.text);
+		}
+		const texts: Record<string, string> = {};
+		for (const [text, scope] of Object.entries(state.texts)) if (kept.has(text)) setOwnField(texts, text, scope);
+		return { ...state, texts, textsTrimmed: state.textsTrimmed || kept.size < Object.keys(state.texts).length };
+	},
+	read(state, _now, { scope, texts = [] }) {
+		const held = scope !== undefined && Object.hasOwn(state.scopes, scope) ? state.scopes[scope] : undefined;
+		const followed = held?.newestFollowed ? held.newest : held?.followed;
+		const hidden = newer(held?.hidden, state.unresolved);
+		if (state.unknown !== undefined && state.unknown > (hidden?.at ?? -1)) {
+			throw pastReducerBound(recallReducer, "a hidden recall message repeats a recall from before the cut");
+		}
+		const conversation = newer(hidden, followed);
+		return {
+			persisted: followed && { text: followed.text, memories: followed.report ?? followed.memories },
+			conversation:
+				conversation === undefined
+					? undefined
+					: conversation === hidden
+						? { text: hidden.text, hidden: true }
+						: conversation.text
+							? { text: conversation.text, hidden: false }
+							: undefined,
+			delivered: hidden?.text,
+			newestDelivered: state.newestHidden?.text,
+			changes: held ? [...held.reports] : [],
+			recorded: texts.map(text => {
+				if (Object.hasOwn(state.texts, text)) return true;
+				if (state.textsTrimmed) throw pastReducerBound(recallReducer, "a recall text from before the cut");
+				return false;
+			}),
+		};
+	},
+	validate: (state): state is RecallState =>
+		isRecord(state) &&
+		Number.isSafeInteger(state.at) &&
+		isRecord(state.scopes) &&
+		isRecord(state.texts) &&
+		typeof state.textsTrimmed === "boolean",
+};

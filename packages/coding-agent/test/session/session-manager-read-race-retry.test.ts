@@ -157,10 +157,10 @@ describe("a session manager's load that a full rewrite races", () => {
 		return manager.getEntries().map(entry => [entry.type, entry.type === "custom" ? String(entry.data).length : 0]);
 	}
 
-	it("opens the session with every entry, its header probe reading one chunk and its load streamed again", async () => {
-		// The first stream is the header probe, which stops in its first chunk, so no race reaches it;
-		// the second is the load's first pass, raced past that chunk.
-		const { storage, wholeReads } = racedStorage(pass => pass <= 2);
+	it("opens the session with every entry, its header probe reading one slice and its load streamed again", async () => {
+		// The header probe reads a prefix slice, not a stream, so no race reaches it; the first stream is the
+		// load's first pass, raced past its first chunk.
+		const { storage, wholeReads } = racedStorage(pass => pass === 1);
 
 		const manager = cleanup.adopt(
 			await SessionManager.open(FILE, path.dirname(FILE), storage, { suppressBreadcrumb: true }),
@@ -172,7 +172,7 @@ describe("a session manager's load that a full rewrite races", () => {
 			sessionId: manager.getSessionId(),
 			passes: storage.passes,
 			wholeReads: wholeReads(),
-		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 3, wholeReads: 0 });
+		}).toEqual({ held: [["custom", 9 * MiB]], sessionId: "raced", passes: 2, wholeReads: 0 });
 	}, 30_000);
 
 	it("opens the session after a race on a header probe that reads past its first chunk", async () => {
@@ -243,8 +243,8 @@ describe("a session manager's load that a full rewrite races", () => {
 			opened => opened.close(),
 		);
 		const closes = spyOn(ColdEntryStore.prototype, "close");
-		// The first stream is the header probe, the second the load's first.
-		const { storage } = racedStorage(pass => pass === 2, COMPACTED_BODY);
+		// The header probe reads a prefix slice; the first stream is the load's first.
+		const { storage } = racedStorage(pass => pass === 1, COMPACTED_BODY);
 
 		const manager = cleanup.adopt(
 			await SessionManager.open(FILE, path.dirname(FILE), storage, { suppressBreadcrumb: true }),
@@ -258,7 +258,7 @@ describe("a session manager's load that a full rewrite races", () => {
 		expect({ closed, stats: stats(manager.coldStoreStats()), passes: storage.passes }).toEqual({
 			closed: 1,
 			stats: stats(whole.coldStoreStats()),
-			passes: 3,
+			passes: 2,
 		});
 	}, 30_000);
 
@@ -283,10 +283,10 @@ describe("a session manager's load that a full rewrite races", () => {
 			{ type: "custom", customType: "note", id: "n1", parentId: "p0", timestamp: TIMESTAMP },
 		]);
 		const { storage } = racedStorage(() => false, unindexed);
-		// The streams: the header probe, the load's first pass (which stops at the
+		// The streams (the header probe reads a prefix slice): the load's first pass (which stops at the
 		// first entry, without an id), the check that reads every entry, then the load.
 		storage.onPass = pass => {
-			if (pass === 4) storage.writeTextSync(FILE, indexed);
+			if (pass === 3) storage.writeTextSync(FILE, indexed);
 		};
 
 		const manager = cleanup.adopt(
@@ -322,8 +322,9 @@ describe("a session manager's load that a full rewrite races", () => {
 			`${JSON.stringify({ type: "session", version: 3, id, timestamp: TIMESTAMP, cwd })}\n${"\n".repeat(8 * MiB)}`;
 		const replacement = bodyAt("replacement", missingCwd);
 		const { storage } = racedStorage(() => false, bodyAt("original", originalCwd));
+		// The header probe reads a prefix slice of the original; the first stream is the load's.
 		storage.onPass = pass => {
-			if (pass === 2) storage.writeTextSync(FILE, replacement);
+			if (pass === 1) storage.writeTextSync(FILE, replacement);
 		};
 		const options = { initialCwd: launch, suppressBreadcrumb: true };
 		const direct = cleanup.adopt(
@@ -348,7 +349,7 @@ describe("a session manager's load that a full rewrite races", () => {
 	}, 30_000);
 
 	it("retries from the start after ENOENT follows a valid streamed prefix", async () => {
-		const { storage, wholeReads } = racedStorage(pass => pass === 2, shortTranscript("partial"));
+		const { storage, wholeReads } = racedStorage(pass => pass === 1, shortTranscript("partial"));
 		replaceMidReadWithEnoent(storage, shortTranscript("replacement"));
 
 		const manager = cleanup.adopt(

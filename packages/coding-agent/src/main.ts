@@ -140,7 +140,8 @@ import {
 } from "./session/session-manager";
 import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
-import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
+import { forkIfMovedAway } from "./session/session-transfer";
+import { sessionFactsReducer } from "./session/open-facts";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {
@@ -1590,7 +1591,7 @@ export async function createSessionManager(
  */
 async function forkIfMovedAwayUnlessExclusive(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
 	if (!isSessionExclusive()) return forkIfMovedAway(manager, sessionDir);
-	const marker = lastSessionTransfer(manager.getEntries());
+	const marker = manager.readReducer(sessionFactsReducer).transfer;
 	if (marker?.kind !== "departed") return manager;
 	logger.warn("Session holds a departed entry; OMP_SESSION_EXCLUSIVE=1 opens it anyway", {
 		sessionId: manager.getSessionId(),

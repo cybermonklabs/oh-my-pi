@@ -66,6 +66,7 @@ import {
 	type ReplicatedEntry,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
+	withoutResumeRecord,
 } from "./replication-shrink";
 
 /** Events that change the footer state guests render. */
@@ -197,9 +198,9 @@ function firstKeptIdForGuests(compaction: ReplicatedEntry & { type: "compaction"
 }
 
 /**
- * `entry` as guests are sent it: its parent, and a compaction's kept-history
- * ids, name entries guests hold. A changed link goes on a shallow copy; the
- * host's entry never changes.
+ * `entry` as guests are sent it, on the live path and in the welcome snapshot: its parent, and a compaction's
+ * kept-history ids, name entries guests hold, and a compaction goes without its resume record. A changed field goes on
+ * a shallow copy; the host's entry never changes.
  */
 function entryForGuests(
 	entry: ReplicatedEntry,
@@ -207,7 +208,8 @@ function entryForGuests(
 	anchors?: Map<string, string | null>,
 ): ReplicatedEntry {
 	const parentId = nearestReplicatedId(entry.parentId, getEntry, anchors);
-	const sent = parentId === entry.parentId ? entry : { ...entry, parentId };
+	const linked = parentId === entry.parentId ? entry : { ...entry, parentId };
+	const sent = withoutResumeRecord(linked);
 	if (sent.type !== "compaction") return sent;
 	const firstKeptEntryId = firstKeptIdForGuests(sent, getEntry);
 	const replayThrough = sent.providerReplayThroughEntryId;

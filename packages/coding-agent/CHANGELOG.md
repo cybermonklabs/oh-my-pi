@@ -56,11 +56,13 @@
 - `SessionManager.create()` takes the `{ suppressBreadcrumb }` option `SessionManager.open()` takes, for a session that writes no terminal breadcrumb
 - `task.namedModelFallback` (default `true`): set it to `false` and a subagent whose model is named by selector (agent `model`, `task.agentModelOverrides`, SDK `modelOverride`) runs only on the models it names, in order, and fails instead of substituting the parent's model on missing credentials or moving to a `retry.fallbackChains`, context promotion or prewalk model; role aliases such as `@task` keep their role's chain
 - `retry.fallbackNotice` (default `false`): with it on, a session whose model changed through a retry fallback, or that returned to its primary, gets one hidden notice naming the model now serving it and why, once a turn has been served on it; a running session sees it on its next model request
+- Compactions store bounded reducer states and extension carry entries for partial-history resumes. Readers load complete history when needed. Reducer ids have extension ownership, and unknown carry options raise `TypeError`.
 
 ### Changed
 
 - Secret obfuscation and the stream redaction of `omp stream` and `/record` no longer take `GIT_CONFIG_KEY_<n>` and `SSH_ASKPASS` from the environment: they hold git configuration key names and an askpass program path, not secrets, so text that holds those common strings reaches the model provider, stream viewers and recordings unchanged
 - `async.maxJobs` now sets the cap on background jobs running at once in a session and its subagents without the fixed 100 ceiling, and `0` means no limit; the default stays 100
+- Opening a session of 8 MiB or more reads its header from the first 4 KiB instead of a first page of the storage's chunks (about 1 MiB on SQL storage)
 - A session left working in a detached tmux pane no longer spends a slice of a core animating a screen nobody can see: the status line drops to one frame a second and the terminal-title spinner pauses until a client is watching again ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
 - When saving pruned tool output fails, the pruning now stays applied in the live context, and the session file catches up on the next successful save.
 - Recovered retries, compaction stamps and elide passes append a small record instead of rewriting the whole session file, so they stay fast on long sessions; when an entry they change has a line of 4 MiB or more, the file is still rewritten, so a collab guest can fetch that entry. With session-store masking on, each record is masked by the rules of the entry it changes.

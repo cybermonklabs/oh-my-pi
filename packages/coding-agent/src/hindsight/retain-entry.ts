@@ -146,7 +146,7 @@ function markerOf(entry: SessionEntry, scope: string): HindsightRetainEntryData 
 }
 
 /** The entry a marker of `scope` names, of either type; undefined for any other entry. */
-function markerPosition(entry: SessionEntry, scope: string): string | undefined {
+export function markerPosition(entry: SessionEntry, scope: string): string | undefined {
 	const marker = markerOf(entry, scope);
 	if (marker) return marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
 	const appendMarker = appendMarkerOf(entry, scope);
@@ -292,6 +292,21 @@ export type PendingRecord =
 	| { kind: "append"; data: HindsightAppendPendingEntryData };
 
 /**
+ * The pending record of `scope` that `entry` is, of either mode, whatever entries the session holds; undefined for
+ * any other entry.
+ */
+export function pendingRecordOf(entry: SessionEntry, scope: string): PendingRecord | undefined {
+	if (entry.type === "custom" && entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) {
+		const data = entry.data;
+		return isHindsightRetainPendingEntryData(data) && codesMatch(data.scopeCodes, scope)
+			? { kind: "retain", data }
+			: undefined;
+	}
+	const data = appendClaimOf(entry, scope);
+	return data ? { kind: "append", data } : undefined;
+}
+
+/**
  * A pending record of `scope` counts only while the session still holds its window's last entry.
  * Finding the unfinished window and completing a record both read it, so they cannot disagree.
  */
@@ -300,15 +315,7 @@ function countedPending(
 	entries: readonly SessionEntry[],
 	scope: string,
 ): (PendingRecord & { lastIndex: number }) | undefined {
-	let record: PendingRecord | undefined;
-	if (entry.type === "custom" && entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) {
-		const data = entry.data;
-		if (isHindsightRetainPendingEntryData(data) && codesMatch(data.scopeCodes, scope))
-			record = { kind: "retain", data };
-	} else {
-		const data = appendClaimOf(entry, scope);
-		if (data) record = { kind: "append", data };
-	}
+	const record = pendingRecordOf(entry, scope);
 	if (!record) return undefined;
 	const lastEntryId = fromCodes(record.data.lastEntryCodes);
 	const lastIndex = entries.findIndex(candidate => candidate.id === lastEntryId);
@@ -373,7 +380,7 @@ export function nextDocumentTime(entries: readonly SessionEntry[], now: number):
 }
 
 /** Each scope that a marker or a pending record of either mode names, and whether a marker names it. */
-function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
+export function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
 	const scopes = new Map<string, boolean>();
 	for (const entry of entries) {
 		if (entry.type !== "custom") continue;
