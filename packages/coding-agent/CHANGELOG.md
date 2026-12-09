@@ -23,7 +23,7 @@
 ### Fixed
 
 - Fixed peer messages, Agent Hub focus and task resumes reviving a second loop on a running session's transcript. Transcript names now reach the local session that runs them; journals held by another process and copies of live journals are not offered for revival ([#17257](https://github.com/can1357/oh-my-pi/pull/17257) by [@sjawhar](https://github.com/sjawhar)).
-- Fixed attached worker-thread subagents being mistaken for foreign sessions during roster scans and transcript-name lookups, losing history and original-session cost attribution, or sending transcript aliases to worker sessions that have already closed ([#17257](https://github.com/can1357/oh-my-pi/pull/17257) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed worker-thread subagents losing history or original-session cost attribution during roster scans, and transcript aliases reaching sessions that already closed.
 - Fixed running subagent costs disappearing from the original session after returning from a fork.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
