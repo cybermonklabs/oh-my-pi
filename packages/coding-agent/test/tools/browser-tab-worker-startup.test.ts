@@ -971,7 +971,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 				if (reopening) return;
 				reopening = true;
 				await releaseTab(name, { kill: true });
-				await acquireTab(name, await headless(), {
+				if (!tab.browser.browser.connected) throw new Error("The scenario's browser disconnected");
+				await acquireTab(name, tab.browser, {
 					url: `data:text/html,<title>${name}-new</title>`,
 					timeoutMs: 30_000,
 				});
