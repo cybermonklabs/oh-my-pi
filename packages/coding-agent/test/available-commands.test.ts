@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
+import {
+	buildAvailableSlashCommands,
+	toAcpAvailableCommands,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 
 type FileCommand = { name: string; description: string; content: string; source: string; argumentHint?: string };
 const custom = (name: string, description: string, path?: string, source = "project") => ({
@@ -95,5 +98,22 @@ describe("buildAvailableSlashCommands", () => {
 		expect(byName.models).toBeUndefined();
 		expect(byName.plugins.source).toBe("builtin");
 		expect(byName.plugins.aliases).toEqual(["plugin"]);
+	});
+
+	test("offers /live to RPC clients but not to ACP clients, which answer it as not available", async () => {
+		const commands = await buildAvailableSlashCommands(
+			{
+				customCommands: [],
+				skills: [],
+				sessionManager: { getCwd: () => process.cwd() },
+				setSlashCommands: () => {},
+			} as never,
+			async () => [],
+		);
+		expect(commands.find(command => command.name === "live")?.source).toBe("builtin");
+		const acp = toAcpAvailableCommands(commands).map(command => command.name);
+		expect(acp).not.toContain("live");
+		expect(acp).toContain("compact");
+		expect(acp).toHaveLength(commands.length - 1);
 	});
 });

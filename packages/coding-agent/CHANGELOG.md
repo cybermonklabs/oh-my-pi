@@ -25,7 +25,11 @@
 
 ### Added
 
+- Added `live.provider: openai` (or `OMP_LIVE_PROVIDER=openai`, which overrides settings files): `/live`, RPC `live_start`/`live_connect`, and extension `startLive` run GPT-Live on OpenAI's API with the `openai` provider's key and base URL instead of the ChatGPT (Codex) subscription. Delegations use labelled speech-to-text before their `offset_ms`, waiting at most 1 s for the user's transcript and never dropping a delegation. `codex` remains the default and keeps custom `live.endpoint` support.
+- In RPC mode, `/live on`, `/live off` and `/live status` typed as a `prompt` or sent through an extension's `sendUserInput` run at once, even during a turn, drive the same live session as `live_start`/`live_stop`, and answer in one `command_output` line (`sendUserInput` also returns it as `output`). A prompt's `/live on` connects in the background so `/live off` or `abort` can stop it. Dictation, session-change and shutdown checks apply to both start paths.
 - Sessions can now be stored in PostgreSQL, MySQL, or SQLite instead of JSONL files: set `session.storage: sql` and point `session.sql.dsnFile` at a file holding the connection string (or set `OMP_SESSION_STORAGE=sql` and `OMP_SESSION_SQL_DSN_FILE`); `--resume`, `--continue`, the session picker, and listing follow the same store, and joining a collab session needs file storage. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))
+- Custom messages and custom transcript entries retain the caller's optional `tag` when a session is rebuilt ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar))
+- Extensions can run text as if the user typed it with `pi.sendUserInput(text, { deliverAs?, tag? })`: `/skill:<name>`, headless built-in slash commands, extension and custom commands, file slash commands and prompt templates run as they do in RPC mode, and the call reports how the text was handled (`prompt`, `command` with any output, `skill`, `terminal-only`, or `unavailable`). `tag` is recorded on the message the input submits, so a bridge can match it on `message_start` ([#14323](https://github.com/can1357/oh-my-pi/pull/14323) by [@sjawhar](https://github.com/sjawhar)).
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
 - Mixed-unit comparison tables now draw as scorecards, with the original figures, separately scaled bars, and the best result marked for each measure with a known direction.
 - Markdown tables that split a total across many categories can now draw a treemap, with tile area showing each category's share.
@@ -59,6 +63,9 @@
 
 ### Fixed
 
+- A stop during a live connect (`/live off`, RPC `abort` or `live_stop`) cancels the pending session request at once. The start answers `The live call was stopped while it connected`, and `live_end` has no error; no close message is sent before the transport is connected.
+- ACP clients no longer see `/live` in their command list; typing it there still reports that live voice is not available.
+- GPT-Live's API route obeys the session tree's cyber-policy hold before resolving its key, before the session request, before each sideband attach (without retrying a held attach), after connect, and before every frame except `session.close`. A call that connects while a hold starts closes before any audio or session text.
 - Automatic Hindsight recall now pauses after a failure for `hindsight.recallCooldownMs` (`HINDSIGHT_RECALL_COOLDOWN_MS`, default 30 minutes), doubling after further failures up to 16 times that value, including for compaction and resumed sessions; `0` or less disables the pause.
 - Fixed held-tool refusal messages failing to render, and disabled commands losing their refusal route during an unrelated tool refresh.
 - Per-turn prompt overrides and revived subagents no longer repeat command notices for catalog or route blocks they keep, or discard stored source attribution after a different mid-turn base commits.
@@ -193,6 +200,7 @@
 - Cold-revived subagents restore their recorded skill allowlist, including hidden autoloaded skills and skills from the live owner's extension roots, instead of rediscovering an unrestricted list.
 - Cold-revived restricted subagents retain the live owner's extension-tool opt-in without enabling tools absent from their recorded roster.
 - A failed session switch restores Mnemopi's conversation tracking and reloads its retained-turn cursor from the bank instead of reusing the failed target's cursor.
+- Input an extension forwarded with `pi.sendUserInput(text, { tag })` keeps that tag while it waits in the queue: Esc on a busy session (and RPC `abort_and_restore_queue`) records it in the transcript instead of merging it into the editor, and Alt+Up and RPC `remove_queued_message` step over it, so it stays queued (its chip still shows) and is delivered with its tag
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

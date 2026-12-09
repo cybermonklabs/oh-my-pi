@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { toError } from "@oh-my-pi/pi-utils";
 import { runExtensionCompact, runExtensionSetModel } from "../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../extensibility/extensions/get-commands-handler";
+import { sendSessionUserInput } from "../extensibility/extensions/send-user-input-handler";
 import type {
 	ExtensionActions,
 	ExtensionAgentInfo,
@@ -28,6 +29,7 @@ import {
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
 import { computeSessionContextBreakdownWithSavings } from "../session/context-usage-runtime";
+import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionStorage } from "../session/session-storage";
 
@@ -321,6 +323,13 @@ export interface InitializeExtensionsOptions {
 	 * Retained on the session for same-lineage re-initialization and descendant task spawns.
 	 */
 	agentActionsScope?: Pick<ExtensionAgentActionsScope, "reviverFactory" | "idleTtlMs">;
+	/**
+	 * How the built-ins an extension runs through `sendUserInput` reach the host's client: the
+	 * {@link SlashCommandHost} the host's own typed input passes them (RPC; print mode passes the
+	 * headless host with its MCP hooks). Omitted (subagents), a built-in's output only returns to the
+	 * extension.
+	 */
+	slashCommandHost?: SlashCommandHost;
 }
 
 /**
@@ -348,6 +357,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		afterStartupDiscovery,
 		drainSends = true,
 		agentActionsScope = session.agentActionsScope,
+		slashCommandHost,
 	} = options;
 	const shutdown = onShutdown ?? (() => {});
 
@@ -404,6 +414,27 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				});
 				runner.sends.track(trackedSend);
 				return sendTask;
+			},
+			sendUserInput: (text, inputOptions) => {
+				const inputTask = sendSessionUserInput(session, text, inputOptions, slashCommandHost);
+				trackExtensionSend?.(inputTask);
+				// A submitted prompt or skill starts a turn, and so does a built-in that reports one (`/retry`);
+				// the rest handle the text locally.
+				const invokingTask = inputTask.then(result => {
+					if (result.handled !== "prompt" && result.handled !== "skill" && !result.agentInvoked) {
+						throw new Error("input did not invoke the agent");
+					}
+				});
+				invokingTask.catch(() => {});
+				if (trackAgentInvokingMessage) {
+					trackAgentInvokingMessage(invokingTask);
+				} else {
+					invokingTask.then(
+						() => markAgentInvokingMessage?.(),
+						() => {},
+					);
+				}
+				return inputTask;
 			},
 			appendEntry: (customType, data) => {
 				session.sessionManager.appendCustomEntry(customType, data);
