@@ -301,6 +301,8 @@ interface AttachAttempt {
 	cancelled: boolean;
 	/** Retry when this canceled attempt finally settles, if its tab revived. */
 	retryAfterDiscard: boolean;
+	/** Set once, if the user's cancel on Chrome's debugging bar ended this attempt: the cause its success reports. */
+	invalidatedCause?: string;
 }
 
 /** One attach consumer's join of its key's acquisition; it decides exactly once. */
@@ -529,6 +531,8 @@ const AFFINE_RECONNECT_WAIT_MS = 12_000;
 const DETACHED_COMMAND_ERROR = /Detached while handling command/;
 /** How long such a failure waits for the extension to report the detach itself. */
 const CHROME_DETACH_REPORT_MS = 1_000;
+/** The refusal the user's cancel on Chrome's debugging bar sets on a tab, and the cause of the attach it ended. */
+const USER_CANCEL_REFUSAL = "the user cancelled Chrome's debugging bar";
 /** {@link RelayBridge.#rpc}'s failure when the extension sent no answer within the deadline. */
 class RpcTimeoutError extends Error {}
 /**
@@ -1630,7 +1634,8 @@ export class RelayBridge {
 	 * relay's browser handlers instead, which reply (or throw to `cdpMessage`) themselves: they resolve `true`.
 	 * `auth` is the command's authority when the caller took it before queueing; else it is taken here, at entry. The
 	 * keyed lookup reads only which tab the command reaches now. A tab-wide switch the extension may have applied
-	 * before its failure stays unsettled for the next reconciliation; one never sent leaves no such mark.
+	 * before its failure, or one that found the extension offline, stays unsettled for the next reconciliation; one
+	 * the fence refused before sending leaves no mark.
 	 */
 	async #forwardToTab(
 		conn: CdpConnection,
@@ -2338,15 +2343,17 @@ export class RelayBridge {
 			return;
 		}
 		this.#log("tab detached", { tabKey, reason });
-		// Chrome holds no attachment of this tab now, whatever an attach in flight answers (#attach).
+		const cancelledByUser = reason === "canceled_by_user";
+		// Chrome holds no attachment of this tab now, whatever an attach in flight answers (#attach). One the user's
+		// cancel ended answers with that cancel, never with a refusal the tab took since.
 		tab.attached = false;
+		if (cancelledByUser && tab.attempt) tab.attempt.invalidatedCause ??= USER_CANCEL_REFUSAL;
 		tab.attempt = null;
 		this.#resetRuntime(tab);
 		// Only the user pressing Cancel on Chrome's debugging bar is a refusal. Chrome also detaches when
 		// another extension's frame (a password manager's inline menu) starts loading in the tab: that tab
 		// stays adoptable and is announced again at once; an attach Chrome refuses still bans it (#attach).
-		const cancelledByUser = reason === "canceled_by_user";
-		if (cancelledByUser) tab.refusal = "the user cancelled Chrome's debugging bar";
+		if (cancelledByUser) tab.refusal = USER_CANCEL_REFUSAL;
 		// A user cancel releases the tab's omp-group membership; any other detach keeps it.
 		this.#syncTabGrouping(tab);
 		// Relay-private event, ahead of the sessions' detach: a client driving the tab learns that Chrome
@@ -3213,14 +3220,15 @@ export class RelayBridge {
 		const request = call.then(
 			(): AttachOutcome => {
 				// Chrome reported a detach of this key, the user's cancel among them, after this call went out, or the
-				// run ended: the answer stands for no attachment.
+				// run ended: the answer stands for no attachment. Its cause is this attempt's own, never a refusal the
+				// tab took since.
 				if (this.#keys.get(tab.tabKey) !== entry || entry.detachRev !== rev0) {
 					return {
 						attached: false,
 						socketLost: false,
 						stale: false,
 						sendFailed: false,
-						cause: tab.refusal ?? "Chrome detached the tab during the attach",
+						cause: attempt.invalidatedCause ?? "Chrome detached the tab during the attach",
 					};
 				}
 				tab.attached = true;
