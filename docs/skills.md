@@ -24,7 +24,7 @@ The capability validator only requires `name` and `path`; individual providers i
 
 ### Directory layout
 
-For conventional provider roots and `skills.customDirectories`, skills are discovered as **one level under `skills/`**, with one additional namespace level tolerated when that top-level directory has no `SKILL.md` of its own:
+For conventional provider roots (native/Claude/Codex/Agents/plugins) and `skills.customDirectories`, skills are discovered as **one level under `skills/`**, with one additional namespace level tolerated when that top-level directory has no `SKILL.md` of its own:
 
 - `<skills-root>/<skill-name>/SKILL.md`
 - `<skills-root>/<namespace>/<skill-name>/SKILL.md` — only when `<skills-root>/<namespace>/SKILL.md` is absent

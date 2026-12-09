@@ -24,13 +24,13 @@ import {
 
 afterEach(() => vi.restoreAllMocks());
 
-function childSession(prompted = () => {}, skills: () => Skill[] = () => []) {
+function childSession(prompted = () => {}, skills: (forwarded: Skill[]) => Skill[] = () => []) {
 	const { emit, subscribe } = sessionEvents();
 	const sendCustomMessage = vi.fn<AgentSession["sendCustomMessage"]>(async () => true);
 	const session = {
 		...childSessionDefaults(),
 		get skills() {
-			return skills();
+			return skills(create.mock.calls.at(-1)?.[0]?.skills ?? []);
 		},
 		subscribe,
 		sendCustomMessage,
@@ -40,7 +40,7 @@ function childSession(prompted = () => {}, skills: () => Skill[] = () => []) {
 			return true;
 		},
 	};
-	mockCreateAgentSession(session as unknown as AgentSession);
+	const create = mockCreateAgentSession(session as unknown as AgentSession);
 	return sendCustomMessage;
 }
 
@@ -138,7 +138,7 @@ it("delivers a skill added after the parent session's skill list was loaded", as
 		});
 		const send = childSession(
 			() => {},
-			() => parentSkills,
+			forwarded => forwarded,
 		);
 
 		await runStructuredSubagent({
