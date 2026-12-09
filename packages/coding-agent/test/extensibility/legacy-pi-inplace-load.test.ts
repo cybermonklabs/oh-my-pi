@@ -91,7 +91,16 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 			"index.ts": 'export { default as value } from "#private/secret";',
 		});
 
-		await expect(loadLegacyPiModule(path.join(dir, "index.ts"))).rejects.toThrow(/excluded/);
+		// The observed native diagnostic of an excluded specific target, not the loader's own wording.
+		const failure: unknown = await loadLegacyPiModule(path.join(dir, "index.ts")).then(
+			() => null,
+			(error: unknown) => error,
+		);
+		assert(isRecord(failure), "the excluded specific target rejects the load");
+		expect({ code: failure.code, message: String(failure.message) }).toMatchObject({
+			code: "ERR_MODULE_NOT_FOUND",
+			message: expect.stringContaining("Cannot find package '#private'"),
+		});
 	});
 
 	it("loads in place with ESM-to-CommonJS default, named, and require interop", async () => {

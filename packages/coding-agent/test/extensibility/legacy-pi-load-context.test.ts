@@ -7,8 +7,11 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
-import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
-import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
+import {
+	__rewriteLegacyExtensionSourceForTests,
+	loadLegacyPiModule,
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { isEnoent, isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 // The v18 group names are
 // frozen external selectors. Only the public loader is used, including at the
@@ -2926,3 +2929,737 @@ async function unknownKindCache(): Promise<void> {
 	expect(hostRequire.cache[target]).toBe(original);
 	expect(events(id, "P")).toHaveLength(3);
 }
+
+// H2 resolver corrections and parser inputs. Each row runs beside a native twin: a separate
+// fixture root of the same shape that native `import()` or a native child loads. A failure
+// compares its category (a parse rejection, or the error's class and code) and whether its
+// message names the row's specifier, never paths or whole messages.
+const BOM_SHEBANG = "\ufeff#!/usr/bin/env bun\n";
+/** A subject that throws on its first evaluation in a process, then evaluates its body. */
+const PARSER_RETRY_GUARD = [
+	'const ompAttempt = Symbol.for("omp.test.parser-input.attempt:" + __filename);',
+	"if (globalThis[ompAttempt] !== true) {",
+	"\tglobalThis[ompAttempt] = true;",
+	'\tthrow new Error("omp first attempt");',
+	"}",
+	"",
+].join("\n");
+
+function failureCategory(result: { ok: boolean; error?: unknown }, token?: string): Mod {
+	if (result.ok) return { ok: true };
+	const read = (target: unknown, key: string): unknown =>
+		typeof target === "object" && target !== null ? Reflect.get(target, key) : undefined;
+	const error = result.error;
+	const name = String(read(error, "name") ?? typeof error);
+	const causeName = String(read(read(error, "cause"), "name") ?? "");
+	if ([name, causeName].some(value => value === "SyntaxError" || value === "BuildMessage")) {
+		return { ok: false, syntax: true };
+	}
+	return {
+		ok: false,
+		name,
+		code: read(error, "code") ?? null,
+		...(token === undefined ? {} : { namesToken: String(read(error, "message")).includes(token) }),
+	};
+}
+
+function primitiveExports(mod: Mod): Mod {
+	return Object.fromEntries(
+		Object.entries(mod).filter(([, value]) => typeof value !== "object" && typeof value !== "function"),
+	);
+}
+
+/**
+ * Native entry mode: the subject runs as the main module of a child with a frozen
+ * environment. A preload installs the subject's log and writes its events when the
+ * process exits.
+ */
+async function nativeEntry(root: string, file: string, id: string): Promise<{ ok: boolean; phases: string[] }> {
+	const work = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-context-entry-")));
+	roots.push(work);
+	const preload = path.join(work, "preload.mjs");
+	const output = path.join(work, "events.json");
+	await Bun.write(
+		preload,
+		[
+			'import { writeFileSync } from "node:fs";',
+			"const log = { events: [], gates: {}, observations: [] };",
+			`globalThis[Symbol.for(${JSON.stringify(`${LOG}.${id}`)})] = log;`,
+			`process.on("exit", () => writeFileSync(${JSON.stringify(output)}, JSON.stringify(log.events)));`,
+			"",
+		].join("\n"),
+	);
+	for (const name of ["home", "tmp"]) await fs.promises.mkdir(path.join(work, name));
+	const child = Bun.spawn(
+		[process.execPath, "--no-env-file", "--no-install", "--preload", preload, path.join(root, file)],
+		{
+			cwd: root,
+			env: Object.freeze({
+				HOME: path.join(work, "home"),
+				TMPDIR: path.join(work, "tmp"),
+				BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+				NO_COLOR: "1",
+				TZ: "UTC",
+				LANG: "C.UTF-8",
+				LC_ALL: "C.UTF-8",
+			}),
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 60_000,
+			killSignal: "SIGKILL",
+		},
+	);
+	const [, , exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	let logged: unknown = [];
+	try {
+		logged = JSON.parse(await Bun.file(output).text());
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	const phases = (Array.isArray(logged) ? logged : [])
+		.filter(entry => isRecord(entry) && entry.file === "body")
+		.map(entry => String(record(entry).phase));
+	return { ok: exitCode === 0, phases };
+}
+
+function bodyPhases(id: string): string[] {
+	return state(id)
+		.events.filter(entry => entry.file === "body")
+		.map(entry => entry.phase);
+}
+
+describe("H2 resolver corrections", () => {
+	const excludedCases = [
+		{
+			name: "static-import",
+			file: "subject.js",
+			body: 'import "#blocked";\nexport { value as validValue } from "#valid";',
+		},
+		{
+			name: "named-reexport",
+			file: "subject.js",
+			body: 'export { default as value } from "#blocked";\nexport { value as validValue } from "#valid";',
+		},
+		{
+			name: "star-reexport",
+			file: "subject.js",
+			body: 'export * from "#blocked";\nexport { value as validValue } from "#valid";',
+		},
+		{
+			name: "require-called",
+			file: "subject.cjs",
+			body: 'let blocked = null;\ntry {\n\trequire("#blocked");\n} catch (error) {\n\tblocked = error;\n}\nmodule.exports = { blocked, validValue: require("#valid").value };',
+		},
+		{
+			name: "dynamic-uncalled-es",
+			file: "subject.js",
+			body: 'export const later = () => import("#blocked");\nexport { value as validValue } from "#valid";',
+		},
+		{
+			name: "dynamic-uncalled-cjs",
+			file: "subject.cjs",
+			body: 'module.exports = { later: () => import("#blocked"), validValue: require("#valid").value };',
+		},
+		{
+			name: "dynamic-called",
+			file: "subject.js",
+			body: 'export const blocked = await import("#blocked").then(() => null, error => error);\nexport { value as validValue } from "#valid";',
+		},
+		{ name: "broader-control", file: "subject.js", body: 'export { value } from "#other";' },
+	] as const;
+	const blockedCategory = (value: unknown): Mod | null =>
+		value === null || value === undefined ? null : failureCategory({ ok: false, error: value }, "#blocked");
+	for (const item of excludedCases)
+		it(`RF-EXCLUDED.${item.name} leaves an excluded #imports edge to native loading without the broader pattern and pins the later valid edge`, async () => {
+			const id = `RF-EXCLUDED.${item.name}`;
+			const kind: Kind = item.file.endsWith(".cjs") ? "cjs" : "es";
+			const fixture = (name: string) =>
+				writePackage({
+					"package.json": JSON.stringify({
+						name: "rf-excluded",
+						version: "1.0.0",
+						imports: { "#*": "./fallback.js", "#blocked": null, "#valid": "./valid.js" },
+					}),
+					"fallback.js": `${event(name, "fallback", "es")}\nexport const value = "fallback";\nexport default "must not load";`,
+					"valid.js": `${event(name, "valid", "es")}\nexport const value = "valid";`,
+					[item.file]: `${event(name, "subject", kind)}\n${item.body}`,
+				});
+			const nativeRoot = await fixture(`${id}.native`);
+			const root = await fixture(id);
+			const native = await outcome(() => nativeImport(path.join(nativeRoot, item.file)));
+			const owned = await outcome(() => load(path.join(root, item.file)));
+			expect(failureCategory(owned, "#blocked"), `${id}: the load's outcome`).toEqual(
+				failureCategory(native, "#blocked"),
+			);
+			if (native.ok && owned.ok) {
+				const nativeValue = valueOf(native.value, kind);
+				const ownedValue = valueOf(owned.value, kind);
+				expect(Object.keys(ownedValue).sort(), `${id}: export names`).toEqual(Object.keys(nativeValue).sort());
+				expect(primitiveExports(ownedValue), `${id}: exported values, the later valid pin included`).toEqual(
+					primitiveExports(nativeValue),
+				);
+				expect(blockedCategory(ownedValue.blocked), `${id}: the caught excluded reach`).toEqual(
+					blockedCategory(nativeValue.blocked),
+				);
+				if (typeof nativeValue.later === "function") {
+					const nativeLater = await outcome(() => call(nativeValue, "later"));
+					const ownedLater = await outcome(() => call(ownedValue, "later"));
+					expect(failureCategory(ownedLater, "#blocked"), `${id}: the called dynamic reach`).toEqual(
+						failureCategory(nativeLater, "#blocked"),
+					);
+				}
+				expect(
+					codeKeys(path.join(root, "valid.js")).filter(key => rank(key) === null),
+					`${id}: the later valid pin never takes the plain key`,
+				).toEqual([]);
+			}
+			for (const file of ["subject", "valid"])
+				expect(events(id, file).length, `${id}: ${file} evaluations`).toBe(events(`${id}.native`, file).length);
+			const fallback = { native: events(`${id}.native`, "fallback").length, loader: events(id, "fallback").length };
+			expect(fallback.loader, `${id}: broader-pattern evaluations equal native`).toBe(fallback.native);
+			if (item.name === "broader-control") {
+				expect(fallback.native, `${id}: the sensor records a broader-pattern evaluation`).toBeGreaterThan(0);
+			} else {
+				expect(fallback.loader, `${id}: an excluded edge never evaluates the broader target`).toBe(0);
+			}
+		});
+
+	it("RF-WORKSPACE a failed advisory workspace scan still reaches the installed ancestor dependency, once", async () => {
+		const id = "RF-WORKSPACE";
+		const fixture = (name: string) =>
+			writePackage({
+				"package.json": JSON.stringify({ name: "rf-workspace-root", version: "1.0.0" }),
+				"pkgA/package.json": '{"name":"pkgA","workspaces":["a\\u0000b"]}\n',
+				"pkgA/subject.mjs": `${event(name, "subject", "es")}\nimport value from "dep";\nexport { value };\nexport const resolved = import.meta.resolve("dep");`,
+				"node_modules/dep/package.json": '{"name":"dep","main":"index.cjs"}\n',
+				"node_modules/dep/index.cjs": `${event(name, "dep", "cjs")}\nmodule.exports = { value: 42 };`,
+			});
+		const nativeRoot = await fixture(`${id}.native`);
+		const root = await fixture(id);
+		const scan = await outcome(() => [
+			...new Bun.Glob(path.join("a\u0000b", "package.json")).scanSync({
+				cwd: path.join(root, "pkgA"),
+				onlyFiles: true,
+			}),
+		]);
+		expect(scan.ok, `${id}: the workspace pattern's scan actually fails`).toBe(false);
+		const native = await outcome(() => nativeImport(path.join(nativeRoot, "pkgA/subject.mjs")));
+		const owned = await outcome(() => load(path.join(root, "pkgA/subject.mjs")));
+		expect(native.ok, `${id}: native resolves the ancestor dependency`).toBe(true);
+		expect(failureCategory(owned), `${id}: the load's outcome`).toEqual(failureCategory(native));
+		assert(native.ok && owned.ok);
+		const nativeMod = record(native.value);
+		const ownedMod = record(owned.value);
+		expect(record(ownedMod.value).value, `${id}: the dependency's object`).toBe(record(nativeMod.value).value);
+		expect(path.relative(root, url.fileURLToPath(String(ownedMod.resolved))), `${id}: the dependency's path`).toBe(
+			path.relative(nativeRoot, url.fileURLToPath(String(nativeMod.resolved))),
+		);
+		expect(events(id, "dep"), `${id}: one evaluation of the dependency`).toHaveLength(
+			events(`${id}.native`, "dep").length,
+		);
+		expect(events(id, "subject")).toHaveLength(1);
+	});
+
+	const manifestVariants = [
+		"jsonc-comment",
+		"jsonc-trailing",
+		"bom",
+		"array",
+		"malformed",
+		"unnamed",
+		"unknown-type",
+		"unreadable",
+		"directory",
+		"repaired",
+	] as const;
+	/** The nested manifest; a parsed one names the type opposite its parent's, so parsing shows in the kind. */
+	const nestedManifest = (variant: (typeof manifestVariants)[number], parent: string): string | null => {
+		const child = parent === "module" ? "commonjs" : "module";
+		switch (variant) {
+			case "jsonc-comment":
+				return `{/* nested */"type":"${child}"}\n`;
+			case "jsonc-trailing":
+				return `{"type":"${child}",}\n`;
+			case "bom":
+				return `\ufeff{"type":"${child}"}\n`;
+			case "array":
+				return "[]\n";
+			case "malformed":
+			case "repaired":
+				return "{\n";
+			case "unnamed":
+			case "unreadable":
+				return `{"type":"${child}"}\n`;
+			case "unknown-type":
+				return '{"type":"unrecognized"}\n';
+			case "directory":
+				return null;
+		}
+	};
+	const kindsOf = (id: string): unknown[] =>
+		state(id)
+			.observations.filter(entry => isRecord(entry) && entry.file === "subject")
+			.map(entry => record(entry).argumentsType);
+	for (const parent of ["module", "commonjs"] as const)
+		for (const variant of manifestVariants)
+			it(`RF-MANIFEST.${parent}.${variant} gives a nested .js file the module kind of its native twin`, async () => {
+				const id = `RF-MANIFEST.${parent}.${variant}`;
+				const fixture = async (name: string, manifest: string | null) => {
+					const root = await writePackage({
+						"package.json": JSON.stringify({ name: "rf-manifest", version: "1.0.0", type: parent }),
+						"entry.ts": 'import "./nested/subject.js";\nexport const key = import.meta.url;',
+						"nested/subject.js": `${ref(name)}.observations.push({ file: "subject", argumentsType: typeof arguments });`,
+						...(manifest === null ? {} : { "nested/package.json": manifest }),
+					});
+					const manifestPath = path.join(root, "nested/package.json");
+					if (manifest === null) await fs.promises.mkdir(manifestPath);
+					if (variant === "unreadable") await fs.promises.chmod(manifestPath, 0o000);
+					return root;
+				};
+				const manifest = nestedManifest(variant, parent);
+				const nativeRoot = await fixture(`${id}.native`, manifest);
+				const root = await fixture(id, manifest);
+				const native = await outcome(() => nativeImport(path.join(nativeRoot, "entry.ts")));
+				const owned = await outcome(() => load(path.join(root, "entry.ts")));
+				expect({ outcome: failureCategory(owned), kinds: kindsOf(id) }, `${id}: outcome and kind`).toEqual({
+					outcome: failureCategory(native),
+					kinds: kindsOf(`${id}.native`),
+				});
+				if (variant !== "repaired") return;
+				// The repaired manifest is visible to a later load in the same process. Native
+				// keeps the manifest it read, so its twin is a new fixture with the repaired bytes.
+				const repaired = `{"type":"${parent === "module" ? "commonjs" : "module"}"}\n`;
+				await editFile(path.join(root, "nested/package.json"), repaired);
+				const repairedNative = await fixture(`${id}.repaired-native`, repaired);
+				const nativeAgain = await outcome(() => nativeImport(path.join(repairedNative, "entry.ts")));
+				const before = kindsOf(id).length;
+				const ownedAgain = await outcome(() => load(path.join(root, "entry.ts")));
+				expect(
+					{ outcome: failureCategory(ownedAgain), kinds: kindsOf(id).slice(before) },
+					`${id}: the same-process load after the repair`,
+				).toEqual({ outcome: failureCategory(nativeAgain), kinds: kindsOf(`${id}.repaired-native`) });
+			});
+
+	it("RF-REALPATH a missing alias is not remembered: the created symlink then shares the real record", async () => {
+		const id = "RF-REALPATH";
+		const fixture = (name: string) =>
+			writePackage({
+				"package.json": pkg(name),
+				"real/value.ts": source(name, "value"),
+				"real/e.ts":
+					'import * as viaAlias from "../alias/value.ts";\nimport * as viaReal from "./value.ts";\nexport { viaAlias, viaReal };\nexport const physical = import.meta.path;\nexport const key = import.meta.url;',
+			});
+		const link = (root: string) => fs.promises.symlink(path.join(root, "real"), path.join(root, "alias"), "dir");
+		const entries = ["real/e.ts", "alias/e.ts"] as const;
+		const root = await fixture(id);
+		const missingNative = await fixture(`${id}.missing`);
+		// Both entries fail while the alias is missing; the load's answers about the alias must not outlive that.
+		for (const entry of entries) {
+			const owned = await outcome(() => load(path.join(root, entry)));
+			const native = await outcome(() => nativeImport(path.join(missingNative, entry)));
+			expect(owned.ok, `${id}: ${entry} while the alias is missing`).toBe(native.ok);
+		}
+		await link(root);
+		const createdNative = await fixture(`${id}.created`);
+		await link(createdNative);
+		for (const entry of entries) {
+			const native = await outcome(() => nativeImport(path.join(createdNative, entry)));
+			const owned = await outcome(() => load(path.join(root, entry)));
+			expect(failureCategory(owned), `${id}: ${entry} after the symlink is created`).toEqual(
+				failureCategory(native),
+			);
+			assert(native.ok && owned.ok);
+			const nativeMod = record(native.value);
+			const mod = record(owned.value);
+			expect(record(nativeMod.viaAlias).obj, `${id}: native gives the alias and the real path one record`).toBe(
+				record(nativeMod.viaReal).obj,
+			);
+			expect(record(mod.viaAlias).obj, `${id}: ${entry} gives the alias and the real path one record`).toBe(
+				record(mod.viaReal).obj,
+			);
+			expect(path.relative(root, String(mod.physical)), `${id}: ${entry} physical path`).toBe(
+				path.relative(createdNative, String(nativeMod.physical)),
+			);
+			expect(
+				events(id, "value").filter(e => rank(e.key) === rank(String(mod.key))),
+				`${id}: ${entry} evaluates the value once in its load`,
+			).toHaveLength(1);
+		}
+	});
+
+	for (const mutation of ["delete", "invalid", "unreadable", "add-default", "remove-default"] as const)
+		for (const extension of ["mjs", "cjs"] as const)
+			it(`RF-DEFAULT.${mutation}.${extension} a lazy import reads its target's current source and default shape as native does`, async () => {
+				const id = `RF-DEFAULT.${mutation}.${extension}`;
+				const kind: Kind = extension === "cjs" ? "cjs" : "es";
+				const lazySource = (name: string, withDefault: boolean) =>
+					`${event(name, "lazy", "es")}\nexport const named = 1;${withDefault ? "\nexport default 42;" : ""}\n`;
+				const fixture = (name: string) =>
+					writePackage({
+						"package.json": pkg(name, { type: undefined }),
+						[`subject.${extension}`]:
+							extension === "mjs"
+								? 'export const later = () => import("./lazy.js");'
+								: 'module.exports = { later: () => import("./lazy.js") };',
+						"lazy.js": lazySource(name, mutation !== "add-default"),
+					});
+				const observe = async (name: string, loadEntry: (entry: string) => Promise<unknown>) => {
+					const root = await fixture(name);
+					const entry = await outcome(() => loadEntry(path.join(root, `subject.${extension}`)));
+					if (!entry.ok) return { entry: failureCategory(entry) };
+					const lazy = path.join(root, "lazy.js");
+					if (mutation === "delete") await fs.promises.rm(lazy);
+					else if (mutation === "invalid") await editFile(lazy, "export const broken = ;\n");
+					else if (mutation === "unreadable") await fs.promises.chmod(lazy, 0o000);
+					else await editFile(lazy, lazySource(name, mutation === "add-default"));
+					const reached = await outcome(() => call(valueOf(entry.value, kind), "later"));
+					if (!reached.ok) return { entry: { ok: true }, reached: failureCategory(reached) };
+					const namespace = record(reached.value);
+					return {
+						entry: { ok: true },
+						reached: { ok: true },
+						names: Object.keys(namespace).sort(),
+						hasDefault: "default" in namespace,
+						defaultValue: namespace.default ?? null,
+						named: namespace.named ?? null,
+						evaluations: events(name, "lazy").length,
+					};
+				};
+				const native = await observe(`${id}.native`, entry => nativeImport(entry));
+				const owned = await observe(id, entry => load(entry));
+				expect(owned, `${id}: the lazy reach after the edit`).toEqual(native);
+			});
+});
+
+describe("H2 parser inputs", () => {
+	it("PI-BOM.member a BOM-plus-shebang member keeps its served placement, physical path and context key, eagerly and as a settled lazy record", async () => {
+		const id = "PI-BOM.member";
+		const fixture = (name: string) =>
+			writePackage({
+				"package.json": pkg(name),
+				"member.cjs": `${BOM_SHEBANG}${event(name, "member", "cjs")}\nmodule.exports = { sibling: require("./sibling.cjs"), filename: __filename };\n`,
+				"sibling.cjs": `${event(name, "sibling", "cjs")}\nmodule.exports = { obj: {} };\n`,
+				"member-es.ts": `${BOM_SHEBANG}${event(name, "member-es", "es")}\nimport { value } from "./sibling-es.ts";\nexport const sibling = value;\nexport const physical = import.meta.path;\nexport const key = import.meta.url;\n`,
+				"sibling-es.ts": `${event(name, "sibling-es", "es")}\nexport const value = "sibling";\n`,
+				"lazy-es.ts": `${BOM_SHEBANG}${event(name, "lazy-es", "es")}\nexport const physical = import.meta.path;\nexport const key = import.meta.url;\n`,
+				"e.ts":
+					'import member from "./member.cjs";\nimport * as memberEs from "./member-es.ts";\nexport { member, memberEs };\nexport const lazyEs = () => import("./lazy-es.ts");\nexport const key = import.meta.url;\n',
+			});
+		const nativeRoot = await fixture(`${id}.native`);
+		const root = await fixture(id);
+		const native = await outcome(() => nativeImport(path.join(nativeRoot, "e.ts")));
+		const owned = await outcome(() => load(path.join(root, "e.ts")));
+		expect(native.ok, `${id}: native loads the member graph`).toBe(true);
+		expect(failureCategory(owned), `${id}: the load's outcome`).toEqual(failureCategory(native));
+		assert(native.ok && owned.ok);
+		const observe = async (mod: Mod, base: string) => {
+			const member = record(mod.member);
+			const memberEs = record(mod.memberEs);
+			const lazy = await outcome(() => call(mod, "lazyEs"));
+			return {
+				member: {
+					filename: path.relative(base, String(member.filename)),
+					sibling: Object.keys(record(member.sibling)),
+				},
+				memberEs: { sibling: memberEs.sibling, physical: path.relative(base, String(memberEs.physical)) },
+				lazy: lazy.ok
+					? { physical: path.relative(base, String(record(lazy.value).physical)) }
+					: failureCategory(lazy),
+			};
+		};
+		const mod = record(owned.value);
+		expect(await observe(mod, root), `${id}: served members and the settled lazy record`).toEqual(
+			await observe(record(native.value), nativeRoot),
+		);
+		for (const file of ["member", "sibling", "member-es", "sibling-es", "lazy-es"])
+			expect(events(id, file), `${id}: ${file} evaluations`).toHaveLength(events(`${id}.native`, file).length);
+		const loadRank = rank(String(mod.key));
+		expect(rank(String(record(mod.memberEs).key)), `${id}: the ES member's context key`).toBe(loadRank);
+		expect(rank(String(record(await call(mod, "lazyEs")).key)), `${id}: the lazy member's context key`).toBe(
+			loadRank,
+		);
+		const memberKeys = codeKeys(path.join(root, "member.cjs"));
+		expect(
+			memberKeys.filter(key => rank(key) === null),
+			`${id}: the CommonJS member takes no plain key`,
+		).toEqual([]);
+		expect(
+			memberKeys.filter(key => rank(key) === loadRank),
+			`${id}: the CommonJS member's record key`,
+		).toHaveLength(1);
+	});
+
+	it("PI-BOM.rebuild a BOM-plus-shebang CommonJS body rebuilt after a failed first evaluation runs as its native twin", async () => {
+		const id = "PI-BOM.rebuild";
+		const fixture = (name: string) =>
+			writePackage({
+				"package.json": pkg(name),
+				"rebuild.cjs": `${BOM_SHEBANG}${PARSER_RETRY_GUARD}${event(name, "rebuild", "cjs")}\nmodule.exports = { sibling: require("./sibling.cjs"), filename: __filename };\n`,
+				"sibling.cjs": `${event(name, "sibling", "cjs")}\nmodule.exports = { obj: {} };\n`,
+				"e.ts": 'export const reach = () => require("./rebuild.cjs");\nexport const key = import.meta.url;\n',
+			});
+		const attempts = async (mod: Mod, base: string) => {
+			const results: Mod[] = [];
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const result = await outcome(() => call(mod, "reach"));
+				results.push(
+					result.ok
+						? {
+								ok: true,
+								filename: path.relative(base, String(record(result.value).filename)),
+								sibling: Object.keys(record(record(result.value).sibling)),
+							}
+						: failureCategory(result, "omp first attempt"),
+				);
+			}
+			return results;
+		};
+		const nativeRoot = await fixture(`${id}.native`);
+		const root = await fixture(id);
+		try {
+			const native = record(await nativeImport(path.join(nativeRoot, "e.ts")));
+			const mod = await load(path.join(root, "e.ts"));
+			expect(await attempts(mod, root), `${id}: the failed and the rebuilt evaluation`).toEqual(
+				await attempts(native, nativeRoot),
+			);
+			for (const file of ["rebuild", "sibling"])
+				expect(events(id, file), `${id}: ${file} evaluations`).toHaveLength(events(`${id}.native`, file).length);
+			const keys = codeKeys(path.join(root, "rebuild.cjs"));
+			expect(
+				keys.filter(key => rank(key) === null),
+				`${id}: the rebuilt body takes no plain key`,
+			).toEqual([]);
+			expect(
+				keys.filter(key => rank(key) === rank(String(mod.key))),
+				`${id}: the rebuilt body's record key`,
+			).toHaveLength(1);
+		} finally {
+			// The retry guard's first-attempt flags are process globals keyed by each physical subject.
+			for (const base of [root, nativeRoot]) {
+				Reflect.deleteProperty(
+					globalThis,
+					Symbol.for(`omp.test.parser-input.attempt:${path.join(base, "rebuild.cjs")}`),
+				);
+			}
+		}
+	});
+
+	it("PI-BOM.rewrite a source-only rewrite of retained BOM-plus-shebang text edits original offsets and keeps the prefix in place", async () => {
+		const body = 'import { value } from "./sibling.ts";\nexport const read = () => value;\n';
+		const root = await writePackage({
+			"package.json": pkg("PI-BOM.rewrite"),
+			"importer.ts": `${BOM_SHEBANG}${body}`,
+			"sibling.ts": "export const value = 1;\n",
+		});
+		const importer = path.join(root, "importer.ts");
+		const retained = fs.readFileSync(importer, "utf8");
+		const stripped = await Bun.file(importer).text();
+		expect(
+			[retained.charCodeAt(0), stripped.charCodeAt(0)],
+			"the synchronous read keeps the BOM and the Bun.file read drops it",
+		).toEqual([0xfeff, "#".charCodeAt(0)]);
+		const plain = await __rewriteLegacyExtensionSourceForTests(body, importer, "7");
+		expect(plain, "the body holds an edit at a source offset").not.toBe(body);
+		expect(await outcome(() => __rewriteLegacyExtensionSourceForTests(retained, importer, "7"))).toEqual({
+			ok: true,
+			value: `${BOM_SHEBANG}${plain}`,
+		});
+		expect(await __rewriteLegacyExtensionSourceForTests(stripped, importer, "7")).toBe(
+			`#!/usr/bin/env bun\n${plain}`,
+		);
+	});
+
+	for (const shape of ["addon-probe", "ownership-closure"] as const)
+		for (const invoke of [false, true])
+			it(`RF-NONMEMBER.${shape}.${invoke ? "invoked" : "uninvoked"} a BOM-plus-shebang package file outside the graph stays native, with no graph back-edge`, async () => {
+				const id = `RF-NONMEMBER.${shape}.${invoke}`;
+				const leaf = (name: string, file: string) =>
+					`${BOM_SHEBANG}${event(name, file, "cjs")}\nmodule.exports = { argumentsType: typeof arguments };\n`;
+				const fixture = (name: string) =>
+					writePackage({
+						"package.json": pkg(name),
+						"entry.mjs":
+							'export const read = () => require("probe-only");\nexport const key = import.meta.url;\n',
+						"node_modules/probe-only/package.json": '{"name":"probe-only","main":"target.cjs"}\n',
+						"node_modules/probe-only/target.cjs":
+							shape === "addon-probe"
+								? leaf(name, "target")
+								: `${event(name, "target", "cjs")}\nmodule.exports = { inner: require("./inner.cjs") };\n`,
+						...(shape === "ownership-closure"
+							? { "node_modules/probe-only/inner.cjs": leaf(name, "inner") }
+							: {}),
+					});
+				const observe = async (name: string, loadEntry: (entry: string) => Promise<unknown>) => {
+					const root = await fixture(name);
+					const entry = await outcome(() => loadEntry(path.join(root, "entry.mjs")));
+					const reached = invoke && entry.ok ? await outcome(() => call(record(entry.value), "read")) : null;
+					return {
+						entry: failureCategory(entry),
+						reached: reached === null ? null : reached.ok ? reached.value : failureCategory(reached),
+						evaluations: ["target", "inner"].map(file => events(name, file).length),
+						keys: ["target.cjs", "inner.cjs"].map(file =>
+							codeKeys(path.join(root, "node_modules/probe-only", file)).map(key => key.slice(root.length)),
+						),
+					};
+				};
+				const native = await observe(`${id}.native`, entry => nativeImport(entry));
+				const owned = await observe(id, entry => load(entry));
+				expect(owned, `${id}: the non-member's outcome, evaluations and record keys`).toEqual(native);
+			});
+
+	const validityForms = [
+		{ name: "cjs-top-return", file: "subject.cjs", body: "return;" },
+		{ name: "cjs-new-target", file: "subject.cjs", body: "void new.target;" },
+		{ name: "ts-undeclared-export", file: "subject.ts", body: "export { ompMissing };" },
+	] as const;
+	for (const form of validityForms)
+		for (const mode of ["E", "R", "entry"] as const)
+			it(`RF-PARSER.${form.name}.${mode} keeps the native outcome of contextually valid source`, async () => {
+				const id = `RF-PARSER.${form.name}.${mode}`;
+				const kind: Kind = form.file.endsWith(".cjs") ? "cjs" : "es";
+				const fixture = (name: string) =>
+					writePackage({
+						"package.json": pkg(name),
+						[form.file]: `${event(name, "body", kind, "v1", "start")}\n${form.body}\n${event(name, "body", kind)}\n`,
+						"wrap-e.ts": `import * as subject from "./${form.file}";\nexport { subject };\n`,
+						"wrap-r.ts": `export const subject = require("./${form.file}");\n`,
+					});
+				const nativeRoot = await fixture(`${id}.native`);
+				const root = await fixture(id);
+				const entry = mode === "E" ? "wrap-e.ts" : mode === "R" ? "wrap-r.ts" : form.file;
+				const owned = await outcome(() => load(path.join(root, entry)));
+				if (mode === "entry") {
+					const native = await nativeEntry(nativeRoot, form.file, `${id}.native`);
+					expect(
+						{ ok: owned.ok, phases: bodyPhases(id) },
+						`${id}: the entry's outcome and completed phases`,
+					).toEqual(native);
+					return;
+				}
+				const native = await outcome(() => nativeImport(path.join(nativeRoot, entry)));
+				expect(
+					{ outcome: failureCategory(owned), phases: bodyPhases(id) },
+					`${id}: the outcome and completed phases`,
+				).toEqual({ outcome: failureCategory(native), phases: bodyPhases(`${id}.native`) });
+			});
+
+	const admittedForms = [
+		{ name: "ts-undeclared-export", file: "admitted.ts", body: "export { ompMissing };", reach: "import" },
+		{
+			name: "cjs-top-return",
+			file: "admitted.cjs",
+			body: 'module.exports = { version: "admitted" };\nreturn;',
+			reach: "require",
+		},
+		{
+			name: "cjs-new-target",
+			file: "admitted.cjs",
+			body: 'void new.target;\nmodule.exports = { version: "admitted" };',
+			reach: "require",
+		},
+	] as const;
+	for (const form of admittedForms)
+		it(`RF-PARSER.admitted.${form.name} prepares a natively admitted lazy target and runs it as native does`, async () => {
+			const id = `RF-PARSER.admitted.${form.name}`;
+			const kind: Kind = form.file.endsWith(".cjs") ? "cjs" : "es";
+			const reach = form.reach === "import" ? `import("./${form.file}")` : `require("./${form.file}")`;
+			const fixture = (name: string) =>
+				writePackage({
+					"package.json": pkg(name),
+					[form.file]: `${event(name, "ADMITTED", kind)}\n${form.body}${kind === "es" ? '\nexport const version = "admitted";' : ""}\n`,
+					"e.ts": `export const lazy = () => ${reach};\nexport const key = import.meta.url;\n`,
+				});
+			const nativeRoot = await fixture(`${id}.native`);
+			const root = await fixture(id);
+			const native = await outcome(async () =>
+				call(record(await nativeImport(path.join(nativeRoot, "e.ts"))), "lazy"),
+			);
+			const owned = await outcome(async () => call(await load(path.join(root, "e.ts")), "lazy"));
+			expect(native.ok, `${id}: native admits the source`).toBe(true);
+			expect(failureCategory(owned), `${id}: preparation admits it too`).toEqual(failureCategory(native));
+			assert(native.ok && owned.ok);
+			expect(record(owned.value).version).toBe(record(native.value).version);
+			expect(events(id, "ADMITTED")).toHaveLength(events(`${id}.native`, "ADMITTED").length);
+		});
+
+	const invalidForms = [
+		{ name: "duplicate-lexical", file: "bad.ts", body: "let ompDuplicate;\nlet ompDuplicate;" },
+		{ name: "const-no-initializer", file: "bad.ts", body: "const ompMissing;" },
+		{
+			name: "duplicate-constructor",
+			file: "bad.ts",
+			body: "class OmpClass {\n\tconstructor() {}\n\tconstructor() {}\n}",
+		},
+		{ name: "new-target", file: "bad.ts", body: "void new.target;" },
+		{ name: "super-outside", file: "bad.ts", body: "super.ompValue;" },
+		{ name: "nested-import", file: "bad.ts", body: 'if (true) {\n\timport "node:fs";\n}' },
+		{ name: "duplicate-default", file: "bad.ts", body: "export default 1;\nexport default 2;" },
+		{ name: "top-return", file: "bad.ts", body: "return;" },
+		{ name: "js-undeclared-export", file: "bad.js", body: "export { ompMissing };" },
+	] as const;
+	for (const form of invalidForms)
+		it(`RF-PARSER.${form.name} rejects invalid graph source during preparation with one joined error, eviction and a new-rank retry`, async () => {
+			const id = `RF-PARSER.${form.name}`;
+			const invalid = (name: string) =>
+				`${event(name, "BAD", "es", "invalid")}\n${form.body}\nexport const version = "invalid";\n`;
+			const nativeRoot = await writePackage({
+				"package.json": pkg(`${id}.native`),
+				[form.file]: invalid(`${id}.native`),
+			});
+			expect(
+				(await outcome(() => nativeImport(path.join(nativeRoot, form.file)))).ok,
+				`${id}: native loading rejects this source`,
+			).toBe(false);
+			const root = await writePackage({
+				"package.json": pkg(id),
+				"e.ts": `${event(id, "E", "es")}export const lazy=()=>import("./${form.file}");export const key=import.meta.url;`,
+				[form.file]: invalid(id),
+				"rank.ts": "export const key=import.meta.url;",
+			});
+			const bad = path.join(root, form.file);
+			const reads = readCounter(root);
+			const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+			const pending: Promise<unknown>[] = [];
+			const g = preparationGate(bad);
+			try {
+				const first = outcome(() => load(path.join(root, "e.ts"), "memo"));
+				pending.push(first);
+				await Promise.race([g.entered, first]);
+				const second = outcome(() => load(path.join(root, "e.ts"), "memo"));
+				pending.push(second);
+				g.release();
+				const [a, b] = await Promise.all([first, second]);
+				expect(
+					{ first: a.ok, second: b.ok, sameError: a.error === b.error, reads: g.reads() },
+					`${id}: one joined preparation failure`,
+				).toEqual({ first: false, second: false, sameError: true, reads: 1 });
+				expect(events(id, "E"), `${id}: the entry never evaluates`).toEqual([]);
+				expect(codeKeys(path.join(root, "e.ts")), `${id}: the failed graph publishes no record`).toEqual([]);
+				g.restore();
+				const intervening = await load(path.join(root, "rank.ts"), "memo");
+				await editFile(bad, `${event(id, "BAD", "es", "fixed")}\nexport const version = "fixed";\n`);
+				const fixed = await load(path.join(root, "e.ts"), "memo");
+				expect(rank(String(fixed.key)), `${id}: the retry takes a new rank`).toBe(
+					Number(rank(String(intervening.key))) + 1,
+				);
+				expect(record(await call(fixed, "lazy")).version).toBe("fixed");
+				const snapshot = reads.snapshot();
+				expect(await load(path.join(root, "e.ts"), "memo")).toBe(fixed);
+				expect(reads.snapshot()).toBe(snapshot);
+				expect(
+					events(id, "BAD").filter(e => e.version === "invalid"),
+					`${id}: the invalid source never runs`,
+				).toEqual([]);
+			} finally {
+				g.release();
+				await Promise.allSettled(pending);
+				g.restore();
+				reads.restore();
+				clock.mockRestore();
+			}
+		});
+});
