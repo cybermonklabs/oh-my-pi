@@ -364,17 +364,16 @@ async fn list(
 
 /// Puts `listing` in `order`.
 fn sort(listing: &mut Listing, order: Order) {
-	let Listing { records, names } = listing;
-	let names = names.as_slice();
+	let (records, names) = listing.parts_mut();
 	match order {
 		Order::Listing => {},
 		Order::Names => {
-			records.sort_unstable_by(|a, b| record_name(names, a).cmp(record_name(names, b)));
+			records.sort_unstable_by(|a, b| a.name_in(names).cmp(b.name_in(names)));
 		},
 		Order::Paths => {
 			let key = |record: &Record| {
 				let slash = (record.file_type == FileType::Dir).then_some(&b'/');
-				record_name(names, record).iter().chain(slash)
+				record.name_in(names).iter().chain(slash)
 			};
 			records.sort_unstable_by(|a, b| key(a).cmp(key(b)));
 		},
@@ -1012,11 +1011,6 @@ fn as_path(bytes: &[u8]) -> &Path {
 /// walk was below it.
 fn moved() -> io::Error {
 	io::Error::other("the directory was moved or replaced during the walk")
-}
-
-fn record_name<'n>(names: &'n [u8], record: &Record) -> &'n [u8] {
-	let start = record.name_off as usize;
-	&names[start..start + record.name_len as usize]
 }
 
 impl Cx {

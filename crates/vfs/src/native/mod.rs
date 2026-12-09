@@ -18,7 +18,7 @@ pub(crate) use self::unix::{
 	Stamp, access, allocated_size, chown, close, file_id, file_id_of, file_is_locked, file_metadata,
 	file_set_permissions, file_set_times, fstat_fs, get_xattr, link_count, list_xattr, make_node,
 	read_at, regular_stamp, remove_xattr, set_dir_mode, set_permissions, set_times, set_xattr,
-	stamp, stat_fs, symlink, write_at,
+	stamp, stat_fs, symlink, timespec, write_at,
 };
 #[cfg(windows)]
 pub(crate) use self::windows::{
