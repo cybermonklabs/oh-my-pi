@@ -961,11 +961,12 @@ export class SessionMaintenance {
 	/**
 	 * Commit a prune pass: append its `tool_result_prune` record, whose size
 	 * follows the pruned results rather than the transcript, then rebuild the
-	 * state derived from the pruned history. Resume and file-based forks
-	 * (`/fork`, `/tan`) replay the record, so they rebuild the live prefix and
-	 * keep the provider prompt cache warm.
+	 * state derived from the pruned history. The body revision also invalidates
+	 * worker-session mirrors. Resume and file-based forks (`/fork`, `/tan`)
+	 * replay the record, rebuilding the live prefix to keep the provider cache warm.
 	 */
 	#commitPrune(result: PruneResult, advisorRebaseReason: string): void {
+		this.#host.sessionManager.notifyBodyMutated();
 		this.#host.sessionManager.appendCustomEntry(TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData(result.pruned));
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);

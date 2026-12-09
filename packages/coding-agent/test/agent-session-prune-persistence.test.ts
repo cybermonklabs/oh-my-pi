@@ -20,6 +20,8 @@ import {
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
+import type { SessionBridgeClient } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
+import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -211,6 +213,47 @@ describe("AgentSession per-turn prune persistence", () => {
 			readOnly: USELESS_NOTICE,
 			htmlSubSession: USELESS_NOTICE,
 		});
+	});
+
+	it("replaces already-published worker transcript entries when a turn prunes them in place", async () => {
+		const { session } = setup();
+		const notify = vi.fn();
+		const publisher = new SessionPublisher(session, { remote: { notify } } as unknown as SessionBridgeClient);
+		try {
+			publisher.watch(true);
+			expect(notify).toHaveBeenCalledWith(
+				"view",
+				session.instanceKey,
+				expect.anything(),
+				expect.objectContaining({ entries: expect.any(Array) }),
+				expect.anything(),
+			);
+			expect(resultText(session.buildTranscriptSessionContext().messages)).toBe(BIG_TEXT);
+			notify.mockClear();
+
+			await commitTurn(session);
+			publisher.flush();
+
+			expect(notify).toHaveBeenCalledWith(
+				"entries",
+				session.instanceKey,
+				expect.objectContaining({
+					kind: "replace",
+					entries: expect.arrayContaining([
+						expect.objectContaining({
+							type: "message",
+							message: expect.objectContaining({
+								role: "toolResult",
+								toolCallId: BIG_CALL_ID,
+								content: [{ type: "text", text: USELESS_NOTICE }],
+							}),
+						}),
+					]),
+				}),
+			);
+		} finally {
+			publisher.close();
+		}
 	});
 
 	it("persists a prune in bytes that do not grow with the transcript", async () => {

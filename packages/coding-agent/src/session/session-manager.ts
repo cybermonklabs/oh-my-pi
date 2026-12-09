@@ -1051,8 +1051,8 @@ interface AtomicEntryBatch {
 /**
  * The state a full-file body was serialized from, cheap to compare against
  * the live state. Entries change only by append, array replacement, or an
- * in-place update announced through `rewriteEntries()` (which bumps the
- * revision); the title slot and header are small and compared by value.
+ * in-place update announced through `notifyBodyMutated()` (also called by
+ * `rewriteEntries()`); the title slot and header are small and compared by value.
  */
 interface SessionBodyStamp {
 	entries: readonly SessionEntry[];
@@ -4063,7 +4063,7 @@ export class SessionManager {
 		return this.#titleSource;
 	}
 
-	/** Bumped when entries are rewritten in place (`rewriteEntries`, replay sanitizing); appends do not bump it. */
+	/** Bumped when entries change in place (`notifyBodyMutated`, `rewriteEntries`, replay sanitizing); not on append. */
 	get bodyRevision(): number {
 		return this.#bodyRevision;
 	}
@@ -4483,12 +4483,17 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Announce in-place entry updates whose persistence is handled separately, such as append-only prune records. */
+	notifyBodyMutated(): void {
+		this.#bodyRevision++;
+	}
+
 	/**
 	 * Rewrite the whole session file after in-place entry updates that have no
 	 * append-only record. Costs the full transcript in bytes; use sparingly.
 	 */
 	async rewriteEntries(): Promise<void> {
-		this.#bodyRevision++;
+		this.notifyBodyMutated();
 		if (!this.#persist || !this.#sessionFile) return;
 		await this.#rewriteAtomically();
 	}
