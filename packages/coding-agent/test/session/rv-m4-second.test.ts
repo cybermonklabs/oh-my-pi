@@ -108,7 +108,7 @@ async function claimedStore(db: LeaseDb, n: number, text: string) {
 	};
 }
 
-describe.skipIf(!URL_ENV)("PostgreSQL appends in three round trips: answers and stored bytes", () => {
+describe.skipIf(!URL_ENV)("PostgreSQL appends: answers and stored bytes", () => {
 	const url = URL_ENV ?? "";
 	const originalAgentDir = getAgentDir();
 	let agentDir: TempDir | undefined;
