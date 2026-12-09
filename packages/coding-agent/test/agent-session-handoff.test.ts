@@ -763,10 +763,13 @@ describe("AgentSession handoff", () => {
 			details: {},
 		}));
 
+		// The provider's prompt, and the answer at the output it reported for it: the
+		// opaque reasoning payload is not charged at its byte size.
+		const anchoredTokens = 1_000 + seedAssistant.usage.output;
 		expect(session.getContextUsage({ contextWindow: 10_000 })).toMatchObject({
-			tokens: 1_000,
+			tokens: anchoredTokens,
 			contextWindow: 10_000,
-			percent: 10,
+			percent: (anchoredTokens / 10_000) * 100,
 		});
 
 		await session.prompt("small pending prompt");
@@ -848,9 +851,10 @@ describe("AgentSession handoff", () => {
 			details: {},
 		}));
 
-		// Display still shows the provider-anchored (deflated) usage — only the
-		// compaction decision takes the local floor.
-		expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000);
+		// Display still shows the provider-anchored (deflated) usage, the answer
+		// counted at the output the provider reported for it — only the compaction
+		// decision takes the local floor.
+		expect(session.getContextUsage({ contextWindow: 10_000 })?.tokens).toBe(1_000 + seedAssistant.usage.output);
 
 		await session.prompt("small pending prompt");
 
@@ -1186,7 +1190,7 @@ describe("AgentSession handoff", () => {
 			expect.objectContaining({ type: "agent_end", isTerminal: true, yielded: true }),
 		]);
 	});
-	it("resets to the base system prompt before generating a handoff", async () => {
+	it("sends the handoff with the system prompt of the run before it, so it reads that run's cache", async () => {
 		const model = session.model;
 		if (!model) {
 			throw new Error("Expected model to be set");
@@ -1261,7 +1265,7 @@ describe("AgentSession handoff", () => {
 		expect(mock.calls.map(c => c.context.systemPrompt?.join("\n\n") ?? "")).toEqual(["Hook override"]);
 		const handoffCall = generateHandoffSpy.mock.calls[0];
 		if (!handoffCall) throw new Error("Expected generateHandoffFromContext call");
-		expect(handoffCall[0].systemPrompt).toEqual(["Test"]);
+		expect(handoffCall[0].systemPrompt).toEqual(["Hook override"]);
 	});
 
 	it("forwards the agent's provider prompt-cache key to the handoff request", async () => {

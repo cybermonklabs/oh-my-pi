@@ -10,7 +10,7 @@ use std::{
 	io,
 	path::{Path, PathBuf},
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, Ordering},
 	},
 };
@@ -22,7 +22,10 @@ use tokio::sync::mpsc;
 
 use super::{
 	Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
-	scan::{STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, scan_reader},
+	scan::{
+		STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, StreamCollector, scan_reader,
+		stream_searcher,
+	},
 	types::TypeFilter,
 };
 use crate::{
@@ -37,6 +40,11 @@ const SINK_BATCH: usize = 1024;
 
 /// Error text when the sink's receiver is gone.
 const SINK_CLOSED: &str = "grep sink closed";
+
+/// The bytes asked of a provider per read when a file root streams. It is
+/// grep-searcher's own buffer capacity, so a provider file is read in the
+/// steps a host file is.
+const STREAM_READ_BYTES: usize = 64 * 1024;
 
 /// Which entries a directory search reads.
 struct PathFilter {
@@ -284,9 +292,13 @@ async fn file_root<M: Matcher + Sync>(
 	Ok(result)
 }
 
-/// Searches `file` line by line: a native file through grep-searcher's
-/// bounded reader (lines up to [`STREAM_LINE_LIMIT`]), ending once `halt`
-/// is raised; a provider file read in full.
+/// Searches `file` line by line through grep-searcher's bounded line buffer
+/// (lines up to [`STREAM_LINE_LIMIT`]), ending once `halt` is raised. Both
+/// kinds of file stream, so a call holds one read's bytes and the line
+/// buffer, never the whole file. A native file is read by a synchronous
+/// reader. A provider file is read asynchronously, [`STREAM_READ_BYTES`] at
+/// a time, each chunk pushed to the same search: no thread blocks on a read,
+/// so the search does not depend on the runtime the caller runs on.
 async fn stream_file<M: Matcher + Sync>(
 	matcher: &M,
 	file: &mut File,
@@ -297,11 +309,26 @@ async fn stream_file<M: Matcher + Sync>(
 	if let Some(reader) = file.native_reader() {
 		return scan_reader(matcher, Halting { reader, halt }, params, matches);
 	}
-	let mut buf = Vec::new();
-	file.read_into(&mut buf, u64::MAX).await?;
-	Scanner::default()
-		.scan(matcher, false, false, &buf, params, matches)
-		.map_err(|err| io::Error::other(err.to_string()))
+	let mut searcher = stream_searcher(params);
+	let mut sink = StreamCollector::new(matcher, params, matches);
+	let mut search = searcher.search_push(matcher, &mut sink);
+	let mut chunk = vec![0; STREAM_READ_BYTES];
+	loop {
+		if halt.load(Ordering::Relaxed) {
+			return Err(io::Error::other("grep stopped"));
+		}
+		let read = match file.read(&mut chunk).await {
+			Ok(0) => break,
+			Ok(read) => read,
+			Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+			Err(err) => return Err(err),
+		};
+		if !search.push(&chunk[..read])? {
+			break;
+		}
+	}
+	search.finish()?;
+	Ok(sink.outcome())
 }
 
 /// A reader that fails once the search is halted.
@@ -522,6 +549,9 @@ struct Shared {
 	filter:    PathFilter,
 	opts:      GrepOptions,
 	halt:      Arc<AtomicBool>,
+	/// The budgeted pass's walk root, open once its traversal has listed it;
+	/// candidates open below it.
+	root_dir:  OnceLock<Arc<Dir>>,
 }
 
 /// A search worker's state, kept across the files it searches.
@@ -640,6 +670,7 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 		filter,
 		opts,
 		halt,
+		root_dir: OnceLock::new(),
 	});
 	if file_type == Some(FileType::File) {
 		// Its own task: a streamed native file is searched by a synchronous
@@ -685,13 +716,19 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 	}
 }
 
-/// Opens the file at walk-relative `rel` for a budgeted pass, by path.
+/// Opens the file at walk-relative `rel` for a budgeted pass below the walk
+/// root's handle, following no symlink on the way: grep never follows links
+/// (`follow_links: false` above), so it reads only files below the root.
 async fn open_candidate(
 	shared: &Shared,
 	session: &mut Session,
 	rel: &[u8],
 ) -> io::Result<(File, FileInfo)> {
-	session.open_file(&shared.fs.join(&shared.root, rel)).await
+	let root = shared
+		.root_dir
+		.get()
+		.ok_or_else(|| io::Error::other("the walk root is not open"))?;
+	session.open_file_beneath(root, rel).await
 }
 
 /// A file the unbounded walk found worth searching.
@@ -786,8 +823,9 @@ impl walk::Sink for SearchSink {
 }
 
 /// Searches one directory's candidates on the worker that listed it: opened
-/// relative to `dir` while the walk holds the listed directory, otherwise by
-/// absolute path.
+/// relative to `dir` while the walk holds the listed directory, otherwise
+/// below the walk root's handle ([`Worker::open_file`]), never following a
+/// symlink (grep never follows links).
 async fn search_directory<M: Matcher + Sync>(
 	search: &Search<'_, M>,
 	shared: &Shared,
@@ -803,8 +841,8 @@ async fn search_directory<M: Matcher + Sync>(
 			break;
 		}
 		let opened = match dir {
-			Some(dir) => session.open_file_at(dir, candidate.name()).await,
-			None => session.open_file(worker.abs_rel(&candidate.rel)).await,
+			Some(dir) => session.open_file_at(dir, candidate.name(), false).await,
+			None => worker.open_file(session, &candidate.rel).await,
 		};
 		let Ok((mut file, info)) = opened else {
 			continue;
@@ -976,7 +1014,16 @@ fn candidates(
 				};
 				match step {
 					Step::Prune => tree.skip_dir(),
-					Step::Candidate(rel) => return Some((rel, (tree, shared, failure, abs_root))),
+					Step::Candidate(rel) => {
+						// Candidates exist only once the root is open; publish it
+						// for the workers before the first one leaves.
+						if shared.root_dir.get().is_none()
+							&& let Some(root) = tree.root_dir()
+						{
+							let _ = shared.root_dir.set(Arc::clone(root));
+						}
+						return Some((rel, (tree, shared, failure, abs_root)));
+					},
 					Step::Other => {},
 				}
 			}
