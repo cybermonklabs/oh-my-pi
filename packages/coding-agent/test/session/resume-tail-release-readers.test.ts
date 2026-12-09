@@ -32,7 +32,9 @@ import {
 	convertToLlm,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -181,13 +183,32 @@ function failedTurn(text: string): AssistantMessage {
 const TIMINGS: Record<string, true> = { duration: true, ttft: true };
 
 /**
- * What a recovery left of the stored session: the shape of every entry, the newest entries whole but for their
- * {@link TIMINGS}, and the leaf.
+ * `entry` as its JSON gives it, the reducer states of a compaction's resume record decoded from their compressed
+ * text, so the replies those states hold are compared as the entries themselves are, and without the bits of its id
+ * filter: those hash the ids the run minted, which {@link withMintedIdsNamed} names in the text but cannot in the bits
+ * (the entries' shape compares the ids themselves).
+ */
+function withRecordStatesDecoded(entry: SessionEntry): unknown {
+	const plain = JSON.parse(JSON.stringify(entry));
+	if (entry.type !== "compaction" || !entry.resume) return plain;
+	const { reducers } = entry.resume;
+	plain.resume.reducers.states = Object.fromEntries(
+		Object.keys(reducers.states).map(id => [id, decodeReducerState(reducers, id)]),
+	);
+	for (const filter of plain.resume.ids?.filters ?? []) delete filter.bits;
+	return plain;
+}
+
+/**
+ * What a recovery left of the stored session: the shape of every entry, the newest entries whole
+ * ({@link withRecordStatesDecoded}) but for their {@link TIMINGS}, and the leaf.
  */
 function storedOutcome(manager: SessionManager): unknown {
 	const entries = manager.getEntries();
 	const newest = JSON.parse(
-		JSON.stringify(entries.slice(-6), (key, value) => (Object.hasOwn(TIMINGS, key) ? undefined : value)),
+		JSON.stringify(entries.slice(-6).map(withRecordStatesDecoded), (key, value) =>
+			Object.hasOwn(TIMINGS, key) ? undefined : value,
+		),
 	);
 	return { shape: shapeOf(entries), newest, leaf: manager.getLeafId() };
 }
@@ -784,6 +805,50 @@ describe("release readers after a partial resume", () => {
 		},
 		120_000,
 	);
+
+	// A retry saga marks its pending errors when it closes. A compaction during the saga can move the newest cut past a
+	// pending error's entry: the close then reads the history and marks the entry on the whole branch, as a full open
+	// does. Without such a compaction it reads no history.
+	it("marks a recovered error behind a compaction made during its saga as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-mid-saga-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const compactDuringSaga = true;
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				// While the saga waits to retry: what a compaction does, a summary whose cut lies past the failed turn, and
+				// the live context rebuilt from it. The cut is a hidden message after the failed turn, so the branch no
+				// longer ends on that turn and no continue reminder follows it, in either run.
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "auto_retry_start" || !compactDuringSaga) return;
+					const after = manager.appendCustomMessageEntry(
+						"test.during-saga",
+						"a note after the failed turn",
+						false,
+					);
+					manager.appendCompaction("a summary written while the retry waits", undefined, after, 1000);
+					session.agent.replaceMessages(manager.buildSessionContext().messages);
+				});
+				try {
+					await session.prompt("the next request");
+					await session.waitForIdle();
+				} finally {
+					unsubscribe();
+				}
+				return withMintedIdsNamed(requests);
+			},
+			{
+				options: retryOn(),
+				reply: turn => (turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
+				reopen: true,
+			},
+		);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toBe(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: compactDuringSaga });
+		// The saga's close marked the failed turn's entry recovered, in both runs.
+		expect(partial.stored).toContain('"status":"recovered"');
+	}, 120_000);
 
 	// An advisor message that accepts an empty stop discards the empty reply, moving the branch back past it and its
 	// prompt; the reply's entry and its parent are the branch's newest. A whole-branch walk met the fence.
