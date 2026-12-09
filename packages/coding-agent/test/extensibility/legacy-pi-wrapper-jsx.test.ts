@@ -958,14 +958,9 @@ const JSX_BUNFIG: readonly JsxCellInput[] = [
 	},
 	{ id: "jsxdev", files: { "bunfig.toml": bunfigText({ jsx: "react-jsxDEV", jsxImportSource: "omp-jsx" }) } },
 	{
-		id: "config-space",
-		files: { "bunfig.toml": classicBunfig("Wrong"), "configs/bunfig.toml": classicBunfig("Bunfig") },
-		// Bun 1.4.5 refuses `-c <path>` as two words: it reads the path as the script ("Cannot run <path>").
-		flags: root => ["--config", path.join(root, "configs", "bunfig.toml")],
-	},
-	{
 		id: "config-equals",
 		files: { "bunfig.toml": classicBunfig("Wrong"), "configs/bunfig.toml": classicBunfig("Bunfig") },
+		// Bun 1.4.5 takes the config path only in the `=` form: `-c <path>` and `--config <path>` as two words run the path as the script (observed).
 		flags: root => [`--config=${path.join(root, "configs", "bunfig.toml")}`],
 	},
 	{
