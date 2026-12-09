@@ -163,6 +163,16 @@ class ExtensionSocketLostError extends Error {
 	}
 }
 
+/**
+ * A request whose frame the extension socket threw on sending: nothing reached the extension, so Chrome assessed
+ * nothing. It keeps the thrown error's message, and is never taken for Chrome refusing a tab.
+ */
+class TransportSendError extends Error {
+	constructor(err: unknown) {
+		super(err instanceof Error ? err.message : String(err), { cause: err });
+	}
+}
+
 /** A request whose browser run, removed tab id or tab object is no longer current: the relay never sent it. */
 class StaleSendError extends Error {
 	constructor(readonly reason: "object" | "run" | "removed") {
@@ -197,17 +207,43 @@ interface SendAuthority {
 
 /**
  * How an attach came out. A failure is exactly one of: the operation's original socket was lost (`cause` is that
- * loss), its authority went stale before the relay sent anything, or neither (`cause` is Chrome's refusal, or Chrome
- * ending the attachment while the call was in flight).
+ * loss), its authority went stale before the relay sent anything, the socket threw on sending the attach frame so
+ * Chrome never saw it (`cause` is that error), or none of these (`cause` is Chrome's refusal, or Chrome ending the
+ * attachment while the call was in flight). Every outcome carries `sendFailed`, so a reader can test it unnarrowed.
  */
 type AttachOutcome =
-	| { readonly attached: true }
-	| { readonly attached: false; readonly socketLost: true; readonly stale: false; readonly cause: string }
-	| { readonly attached: false; readonly socketLost: false; readonly stale: true; readonly cause: string }
-	| { readonly attached: false; readonly socketLost: false; readonly stale: false; readonly cause?: string };
+	| { readonly attached: true; readonly sendFailed: false }
+	| {
+			readonly attached: false;
+			readonly socketLost: true;
+			readonly stale: false;
+			readonly sendFailed: false;
+			readonly cause: string;
+	  }
+	| {
+			readonly attached: false;
+			readonly socketLost: false;
+			readonly stale: true;
+			readonly sendFailed: false;
+			readonly cause: string;
+	  }
+	| {
+			readonly attached: false;
+			readonly socketLost: false;
+			readonly stale: false;
+			readonly sendFailed: true;
+			readonly cause: string;
+	  }
+	| {
+			readonly attached: false;
+			readonly socketLost: false;
+			readonly stale: false;
+			readonly sendFailed: false;
+			readonly cause?: string;
+	  };
 
-const ATTACHED: AttachOutcome = { attached: true };
-const NOT_ATTACHED: AttachOutcome = { attached: false, socketLost: false, stale: false };
+const ATTACHED: AttachOutcome = { attached: true, sendFailed: false };
+const NOT_ATTACHED: AttachOutcome = { attached: false, socketLost: false, stale: false, sendFailed: false };
 
 /** A relay `detach` RPC committed for a browser-run tab key; releases of the key bind to it until it settles. */
 interface CommittedDetach {
@@ -281,9 +317,15 @@ function newAttachConsumer(): AttachConsumer {
 /** The outcome of an attach the fence refused before anything was sent: its socket's first loss, or stale authority. */
 function refusedOutcome(err: unknown): AttachOutcome {
 	if (err instanceof ExtensionSocketLostError) {
-		return { attached: false, socketLost: true, stale: false, cause: err.message };
+		return { attached: false, socketLost: true, stale: false, sendFailed: false, cause: err.message };
 	}
-	return { attached: false, socketLost: false, stale: true, cause: err instanceof Error ? err.message : String(err) };
+	return {
+		attached: false,
+		socketLost: false,
+		stale: true,
+		sendFailed: false,
+		cause: err instanceof Error ? err.message : String(err),
+	};
 }
 
 /** A queued group request; the tab's `grouping` names the entry that owns its grouping state. */
@@ -1829,12 +1871,15 @@ export class RelayBridge {
 					);
 					for (const [index, { tab, consumer }] of offers.entries()) {
 						const outcome = outcomes[index];
-						// Each captured entry decides for itself: an obsolete object, a lost socket or a superseded
-						// attempt gives no authority to retire or offer the target now at its key.
+						// Each captured entry decides for itself: an obsolete object, a lost socket, a send that threw or a
+						// superseded attempt gives no authority to retire or offer the target now at its key.
 						if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) continue;
 						if (
 							!outcome.attached &&
-							(outcome.socketLost || outcome.stale || this.#superseded(tab, consumer.attempt))
+							(outcome.socketLost ||
+								outcome.stale ||
+								outcome.sendFailed ||
+								this.#superseded(tab, consumer.attempt))
 						)
 							continue;
 						if (tab.discarded || !this.#eligible(tab)) {
@@ -1875,16 +1920,22 @@ export class RelayBridge {
 				try {
 					const outcome = await this.#attach(tab, auth, consumer);
 					if (!outcome.attached) {
-						// Chrome's refusal, or the extension's socket lost before Chrome answered, which refuses nothing:
-						// the caller can call again. Only this current object's own genuine refusal retires it, for the
-						// connections that knew it. The cause is this operation's own, never a refusal read afresh.
+						// Chrome's refusal; or the extension's socket lost before Chrome answered, or a send that threw,
+						// which refuse nothing: the caller can call again. Only this current object's own genuine refusal
+						// retires it, for the connections that knew it. The cause is this operation's own, never a refusal
+						// read afresh.
 						const cause = outcome.cause;
 						this.#replyError(
 							conn,
 							msg,
 							`Cannot attach to tab ${tab.tabKey} (${attemptedUrl})${cause ? `: ${cause}` : ""}`,
 						);
-						if (!outcome.socketLost && !outcome.stale && this.#currentRefusal(tab, consumer.attempt))
+						if (
+							!outcome.socketLost &&
+							!outcome.stale &&
+							!outcome.sendFailed &&
+							this.#currentRefusal(tab, consumer.attempt)
+						)
 							this.#retractTab(tab);
 						return;
 					}
@@ -2133,7 +2184,7 @@ export class RelayBridge {
 					);
 					return;
 				}
-				if (current && live) {
+				if (current && live && !outcome.sendFailed) {
 					// An older attempt's failure after the tab navigated: the target stays eligible, and usable later.
 					this.#replyError(
 						conn,
@@ -2142,10 +2193,11 @@ export class RelayBridge {
 					);
 					return;
 				}
-				// The created target is refused, hidden, discarded, or gone with no replacement in its run; its late
-				// unheld attachment is released once this command has decided.
+				// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its attach
+				// frame's send threw, which Chrome never saw and so never refused; its late unheld attachment is released
+				// once this command has decided.
 				reason =
-					current && this.#currentRefusal(current, attempt)
+					current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
 						? `Chrome refused to attach to the new tab: ${current.refusal}`
 						: `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`;
 				if (current) {
@@ -2429,9 +2481,14 @@ export class RelayBridge {
 			// An obsolete object acts on nothing at its key, and transport loss is no reason to retire anything.
 			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
 			if (!outcome.attached) {
-				// Only this current object's own genuine refusal retires the target. A lost socket, or an attempt a
-				// newer one superseded, cannot turn an older failure into authority over its sessions.
-				if (!outcome.socketLost && !outcome.stale && this.#currentRefusal(tab, consumer.attempt))
+				// Only this current object's own genuine refusal retires the target. A lost socket, a send that threw, or
+				// an attempt a newer one superseded, cannot turn its failure into authority over its sessions.
+				if (
+					!outcome.socketLost &&
+					!outcome.stale &&
+					!outcome.sendFailed &&
+					this.#currentRefusal(tab, consumer.attempt)
+				)
 					this.#retractTab(tab);
 				return;
 			}
@@ -2455,8 +2512,14 @@ export class RelayBridge {
 			const outcome = await this.#attach(tab, auth, consumer);
 			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
 			if (!outcome.attached) {
-				// A transport loss or superseded attempt is not Chrome refusing this current attachment.
-				if (!outcome.socketLost && !outcome.stale && this.#currentRefusal(tab, consumer.attempt))
+				// A transport loss, a send that threw or a superseded attempt is not Chrome refusing this current
+				// attachment.
+				if (
+					!outcome.socketLost &&
+					!outcome.stale &&
+					!outcome.sendFailed &&
+					this.#currentRefusal(tab, consumer.attempt)
+				)
 					this.#onTabDetached(tab.tabKey, "reattach_failed", false);
 				return;
 			}
@@ -3095,7 +3158,8 @@ export class RelayBridge {
 	 * attachment the tab has, join the attempt in flight, or send one attach RPC; each joins the consumer to the key's
 	 * acquisition. It first waits out this object's release and the key's committed detach, and after each wait checks
 	 * the operation's original socket, run, removal and object before any shortcut, join or RPC. A failure says why:
-	 * Chrome refused, the original socket was lost (its first cause), or the authority went stale.
+	 * Chrome refused, the original socket was lost (its first cause), the authority went stale, or the socket threw on
+	 * sending the attach frame, which records no refusal.
 	 */
 	async #attach(
 		tab: TabState,
@@ -3122,7 +3186,7 @@ export class RelayBridge {
 			// Refused before: that refusal, read as this attempt decides, is why it sends nothing.
 			return tab.refusal === undefined
 				? NOT_ATTACHED
-				: { attached: false, socketLost: false, stale: false, cause: tab.refusal };
+				: { attached: false, socketLost: false, stale: false, sendFailed: false, cause: tab.refusal };
 		}
 		const inFlight = tab.attempt;
 		if (inFlight) {
@@ -3155,6 +3219,7 @@ export class RelayBridge {
 						attached: false,
 						socketLost: false,
 						stale: false,
+						sendFailed: false,
 						cause: tab.refusal ?? "Chrome detached the tab during the attach",
 					};
 				}
@@ -3177,13 +3242,18 @@ export class RelayBridge {
 				const error = err instanceof Error ? err.message : String(err);
 				this.#log("attach failed", { tabKey: tab.tabKey, url: attemptedUrl, error });
 				if (err instanceof ExtensionSocketLostError) {
-					return { attached: false, socketLost: true, stale: false, cause: err.message };
+					return { attached: false, socketLost: true, stale: false, sendFailed: false, cause: err.message };
+				}
+				// The attach frame never reached the extension, so Chrome assessed nothing: no refusal is recorded, and
+				// the tab stays attachable.
+				if (err instanceof TransportSendError) {
+					return { attached: false, socketLost: false, stale: false, sendFailed: true, cause: error };
 				}
 				const cause = error || "Chrome refused the attach";
 				// Chrome refused this page: only while no navigation, Chrome detach or run change came since.
 				if (generation === tab.attachGeneration && this.#keys.get(tab.tabKey) === entry && entry.detachRev === rev0)
 					tab.refusal = cause;
-				return { attached: false, socketLost: false, stale: false, cause };
+				return { attached: false, socketLost: false, stale: false, sendFailed: false, cause };
 			},
 		);
 		const settled = request.then(outcome => {
@@ -3383,7 +3453,8 @@ export class RelayBridge {
 	 * with a rejected promise, never a throw, and nothing else happens. Then `commit`, if given, reads what the request
 	 * still needs and publishes its own state in the same synchronous block as the send: it runs only for an admitted
 	 * request, and `false` skips it, which resolves `undefined` with nothing sent. Only then are the id, timer and
-	 * pending entry registered and the frame sent; a send that throws removes them again and rejects with its error.
+	 * pending entry registered and the frame sent; a send that throws removes them again and rejects with a
+	 * {@link TransportSendError} that keeps the thrown error's message.
 	 */
 	#rpc(
 		auth: SendAuthority,
@@ -3434,10 +3505,11 @@ export class RelayBridge {
 		try {
 			socket.send(JSON.stringify({ t: "rpc", id, ...sent } satisfies RelayToExtMessage));
 		} catch (err) {
-			// Nothing reached the extension: no deadline or pending entry may outlive this request.
+			// Nothing reached the extension: no deadline or pending entry may outlive this request, and its failure is
+			// the transport's, never an answer from Chrome.
 			clearTimeout(timer);
 			this.#pendingRpc.delete(key);
-			reject(err instanceof Error ? err : new Error(String(err)));
+			reject(new TransportSendError(err));
 		}
 		return promise;
 	}
