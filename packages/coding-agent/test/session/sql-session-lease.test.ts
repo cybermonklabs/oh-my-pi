@@ -105,7 +105,10 @@ function processConfig(db: LeaseDb, lease = STILL): LeaseProcessConfig {
 /**
  * `client`, which answers the store's own fence statement with a held row
  * while `forging()` holds, as if that write's fence were gone: a write that
- * then lands proves its fence, not an earlier check, is what refuses it.
+ * then lands proves its fence, not an earlier check, is what refuses it. On
+ * PostgreSQL an append sends its fence in its first round trip, one simple
+ * query with its opening, which answers one result per statement: the
+ * query runs, and the fence's result is forged.
  */
 function forgingFence(
 	client: SqlSessionStorageClient,
@@ -114,8 +117,14 @@ function forgingFence(
 ): SqlSessionStorageClient {
 	const fence = new RegExp(`^SELECT holder FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id = .* AND holder = `);
 	const forged = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-		unsafe: (query, values) =>
-			forging() && fence.test(query) ? Promise.resolve([{ holder: "forged" }]) : executor.unsafe(query, values),
+		async unsafe(query, values) {
+			if (!forging()) return executor.unsafe(query, values);
+			if (fence.test(query)) return [{ holder: "forged" }];
+			const statements = values === undefined ? query.split("; ") : [];
+			if (!statements.some(statement => fence.test(statement))) return executor.unsafe(query, values);
+			const results = await executor.unsafe(query, values);
+			return statements.map((statement, index) => (fence.test(statement) ? [{ holder: "forged" }] : results[index]));
+		},
 	});
 	return {
 		options: client.options,
@@ -472,8 +481,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				async () => {
 					await using db = await openLeaseDb(adapter, url ?? "");
 					let gate: GatedClient | undefined;
+					// On PostgreSQL an append's fence goes in its first round trip, with its opening: the append is held
+					// there, before that round trip opens its transaction.
 					const fence = new RegExp(
-						`^SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
+						`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
 					);
 					const owner = await db.open({
 						lease: STILL,
@@ -517,8 +528,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			it(`makes a takeover wait for ${write.name} once its fence ran, so the new holder sees it`, async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				let gate: GatedClient | undefined;
+				// On PostgreSQL an append's fence goes in its first round trip, with its opening.
 				const fence = new RegExp(
-					`^SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
+					`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `,
 				);
 				const owner = await db.open({
 					lease: STILL,
