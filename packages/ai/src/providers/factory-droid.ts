@@ -41,6 +41,7 @@ import { createProviderErrorMessage } from "./error-message";
 import droidIdentity from "./factory-droid/droid-identity.md" with { type: "text" };
 import { streamFactoryDroidGemini } from "./factory-droid/gemini";
 import { encodeFactoryDroidCompletionsToolName } from "./factory-droid/tool-names";
+import { conversationSessionId } from "./inference-headers";
 import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from "./register-builtins";
 
 /**
@@ -122,6 +123,21 @@ interface AccountScope {
 }
 
 /**
+ * The upstream and host a request without an OAuth identity takes: the discovered upstream (undefined without one), and
+ * the model's host, else the wire's default.
+ */
+function unidentifiedScope(
+	model: Model<"factory-droid-agent">,
+	registry: FactoryDroidModelPolicy | undefined,
+	wire: FactoryDroidWire,
+): { upstream: string | undefined; baseUrl: string } {
+	return {
+		upstream: defaultUpstream(model, registry),
+		baseUrl: model.baseUrl || factoryDroidWireBaseUrl(wire, undefined),
+	};
+}
+
+/**
  * Bind one attempt to the credential that serves it: host, organization,
  * eligible upstream and native limits all follow that account. Without an
  * OAuth identity the discovered scope applies. Cached live routing may encode
@@ -136,11 +152,12 @@ function scopeToAccount(
 	token: string,
 ): AccountScope {
 	if (!identity) {
+		const { upstream, baseUrl } = unidentifiedScope(model, registry, wire);
 		return {
 			model,
-			upstream: requireUpstream(defaultUpstream(model, registry)),
+			upstream: requireUpstream(upstream),
 			orgId: factoryDroidOrgIdFromToken(token) ?? model.factoryDroidOrgId,
-			baseUrl: model.baseUrl || factoryDroidWireBaseUrl(wire, undefined),
+			baseUrl,
 		};
 	}
 	// Custom gateways keep their URL; Factory's own hosts follow residency.
@@ -231,6 +248,20 @@ function resolveRoute(
 	}
 	routes.set(key, route);
 	return route;
+}
+
+/**
+ * The model a request on `model` goes out as: the shared transport's model for its route ({@link resolveRoute}), with
+ * the API and compat of the wire, as a request without an OAuth identity resolves the route (the discovered upstream
+ * and host; an account whose region narrows the upstream can resolve another), or `model` itself on the native Gemini
+ * client and without an upstream.
+ */
+export function factoryDroidRouteModel(model: Model<"factory-droid-agent">): Model<Api> {
+	const registry = resolveFactoryDroidPolicy(model);
+	const wire = registry?.wire ?? "openai-completions";
+	const { upstream, baseUrl } = unidentifiedScope(model, registry, wire);
+	if (wire === "google-generate" || upstream === undefined) return model;
+	return resolveRoute(model, { model, upstream, orgId: model.factoryDroidOrgId, baseUrl }, wire).inner ?? model;
 }
 
 /** The attempt's effort: undefined when reasoning is off. */
@@ -376,7 +407,10 @@ interface Attempt {
 	orgId: string | undefined;
 	effort: Effort | undefined;
 	disabled: boolean;
+	/** Provider-state identity of this request (its own `sessionId`). */
 	sessionUuid: string;
+	/** Conversation identity on the wire: a side request's parent (`conversationSessionId`). */
+	affinityUuid: string;
 	context: Context;
 	options: FactoryDroidOptions | undefined;
 	forwarded: ForwardedOptions;
@@ -496,6 +530,7 @@ function streamMessagesWire(a: Attempt, inner: Model<"anthropic-messages">): Ass
 		stopSequences: options?.stopSequences,
 		serviceTier: options?.serviceTier,
 		toolChoice: mapAnthropicToolChoice(options?.toolChoice),
+		toolFreeTurn: options?.toolFreeTurn,
 	});
 }
 
@@ -515,13 +550,14 @@ function servedByAnotherModel(requestedId: string, servedId: string, baseVariant
 
 function streamResponsesWire(a: Attempt, inner: Model<"openai-responses">): AssistantMessageEventStream {
 	const { policy } = a.route;
-	const { effort, disabled, options, sessionUuid } = a;
+	const { effort, disabled, options, sessionUuid, affinityUuid } = a;
 	const verbosity = options?.textVerbosity ?? policy.responsesVerbosity;
 	// Native declares every function tool non-strict; OpenAI treats an absent flag as strict.
 	const tools = a.context.tools?.map(tool => ({ ...tool, strict: false }));
 	return streamOpenAIResponses(inner, tools ? { ...a.context, tools } : a.context, {
 		...a.forwarded,
 		sessionId: sessionUuid,
+		parentSessionId: affinityUuid,
 		omitStainlessTimeoutHeader: true,
 		reasoning: effort,
 		// Hosts without reasoning-summary support (xai-routed models) get the
@@ -538,7 +574,7 @@ function streamResponsesWire(a: Attempt, inner: Model<"openai-responses">): Assi
 		// family defaults tool_choice to auto; the transport emits it only with tools.
 		toolChoice: options?.toolChoice ?? (policy.responsesToolChoiceAuto ? "auto" : undefined),
 		extraBody: {
-			prompt_cache_key: sessionUuid,
+			prompt_cache_key: affinityUuid,
 			...(policy.responsesCacheRetention ? { prompt_cache_retention: "24h" } : {}),
 			// Native always states parallel tool calls when tools ride the request.
 			...(a.context.tools?.length ? { parallel_tool_calls: policy.responsesParallelToolCalls !== false } : {}),
@@ -546,7 +582,7 @@ function streamResponsesWire(a: Attempt, inner: Model<"openai-responses">): Assi
 			...(verbosity ? { text: { verbosity } } : {}),
 			// Native computes userId ?? sessionId and never passes userId, so the
 			// wire value is the session id rather than the stable WorkOS user id.
-			...(policy.responsesSafetyIdentifier ? { safety_identifier: sessionUuid } : {}),
+			...(policy.responsesSafetyIdentifier ? { safety_identifier: affinityUuid } : {}),
 		},
 	});
 }
@@ -588,6 +624,7 @@ function streamCompletionsWire(a: Attempt, inner: Model<"openai-completions">): 
 		{
 			...a.forwarded,
 			sessionId: a.sessionUuid,
+			parentSessionId: a.affinityUuid,
 			omitStainlessTimeoutHeader: true,
 			temperature: options?.temperature ?? FACTORY_DROID_COMPLETIONS_TEMPERATURE,
 			topP: options?.topP,
@@ -732,6 +769,8 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 			// stable per session.
 			const requestId = crypto.randomUUID();
 			const sessionUuid = options?.sessionId ? deterministicUuid(options.sessionId) : requestId;
+			const conversation = conversationSessionId(options);
+			const affinityUuid = conversation ? deterministicUuid(conversation) : requestId;
 			const systemPrompt = context.systemPrompt ?? [];
 			const route = resolveRoute(model, scope, wire);
 			const attempt: Attempt = {
@@ -742,6 +781,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				baseUrl: scope.baseUrl,
 				...selectEffort(scope.model, registry, options),
 				sessionUuid,
+				affinityUuid,
 				context: {
 					...context,
 					systemPrompt: [DROID_SYSTEM_PREFIX, ...systemPrompt],
@@ -773,7 +813,7 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 								context.messages.some(message => message.role === "assistant")
 									? "session_lock"
 									: (scope.model.factoryDroidRoutingSource ?? "registry_default"),
-							sessionUuid,
+							sessionUuid: affinityUuid,
 							requestId,
 							orgId: scope.orgId,
 							wire,
@@ -794,16 +834,17 @@ export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 				if (event.type === "error") {
 					const regionMessage = asRegionUnavailableError(model, event.error.errorMessage);
 					if (regionMessage != null) {
-						stream.push({ ...event, error: { ...event.error, errorMessage: regionMessage } });
+						stream.push({ ...event, error: { ...event.error, errorDisplayMessage: regionMessage } });
 						continue;
 					}
 				}
 				stream.push(event);
 			}
 		} catch (error) {
-			const message = createProviderErrorMessage(model, error);
+			const message: AssistantMessage = createProviderErrorMessage(model, error);
 			const regionMessage = asRegionUnavailableError(model, message.errorMessage);
-			if (regionMessage != null) message.errorMessage = regionMessage;
+			// omp's explanation is display text; `errorMessage` keeps the provider's rejection.
+			if (regionMessage != null) message.errorDisplayMessage = regionMessage;
 			stream.push({ type: "error", reason: "error", error: message });
 			stream.end();
 		}

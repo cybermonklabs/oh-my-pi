@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/cli/images-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { FetchImpl } from "@oh-my-pi/pi-utils";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
 
 interface CapturedRequest {
 	readonly method: string;
@@ -142,6 +143,8 @@ afterEach(async () => {
 	process.exitCode = originalExitCode;
 	await fs.rm(root, { recursive: true, force: true });
 });
+
+withOfficialVendorEndpoints();
 
 async function unixJson<T>(pathname: string, method: "GET" | "POST", body?: unknown): Promise<T | null> {
 	try {
