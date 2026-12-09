@@ -113,6 +113,15 @@ function codeKey(moduleUrl: string): { rank: string | null; family: "mtime" | "o
 	return { rank: null, family: query.size ? "other" : null };
 }
 
+/**
+ * The URL of a logged evaluation, for {@link codeKey}: an ES module logs its
+ * `import.meta.url`; a CommonJS file logs its `__filename`, a path that carries
+ * no record key, given here as its file URL.
+ */
+function evaluatedUrl(logged: string): string {
+	return path.isAbsolute(logged) ? url.pathToFileURL(logged).href : logged;
+}
+
 interface Reaches {
 	/** The file under test, as the messages name it. */
 	readonly file: string;
@@ -9938,9 +9947,22 @@ describe("one legacy extension load evaluates each source file once", () => {
 			{ id: "I129", reload: "L28", kind: "absoluteImport", label: "literal absolute-path imports" },
 			{ id: "I130", reload: "L29", kind: "fileUrlImport", label: "literal file URL imports" },
 			{ id: "I131", reload: "L30", kind: "absoluteRequire", label: "owned literal absolute-path requires" },
+			{ id: "I138", reload: "L31", kind: "fileUrlRequire", label: "owned literal file URL requires" },
+			{
+				id: "I139",
+				reload: "L32",
+				kind: "fileUrlRequireCjs",
+				label: "owned literal file URL requires of a CommonJS file",
+			},
+			{
+				id: "I142",
+				reload: "L33",
+				kind: "esmFileUrlRequire",
+				label: "Bun's owned literal file URL requires in an ES entry",
+			},
 		] as const;
 
-		// No graph file gives b.ts a relative, #imports or package-name seed.
+		// No graph file gives the target a relative, #imports or package-name seed.
 		// Each fixture uses only its row's literal spelling, including its later reach.
 		// Absolute-path-only and file-URL-only targets are package dependencies,
 		// not own files: discovery and contextual identity do not imply an own path.
@@ -9949,43 +9971,71 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// an edited reload keeps v1 instead of evaluating v2.
 		// The exact first failing assertion remains unobserved.
 		// Predicted at a corrected candidate: I129-I131 and L28-L30 pass.
+		// I138 (b.ts) and I139 (b.cjs) require their target from a CommonJS entry,
+		// and I142 (b.ts) through Bun's require in an ES entry, only by a literal file URL.
+		// UNEXECUTED source prediction at 152d79abf14f: discovery resolves the require
+		// of an absolute path but not the require of a file URL, so it adds no edge,
+		// and the owned require falls through to Bun's native require, which accepts
+		// the URL. Each first load evaluates the target's plain record once, so
+		// I138, I139 and I142 are expected to fail first at the second load's
+		// expectReachesOneModule ("expected one evaluation of <target> in the load",
+		// with no evaluation), and L31, L32 and L33 at the reload's expectReachesEdited
+		// ("expected one evaluation of the edited <target> in the second load").
+		// Predicted at a corrected candidate: I138, I139, I142 and L31-L33 pass.
+		// Their computed controls, I140 and I141 below, are predicted to pass at both.
 		for (const row of rows) {
 			describe(row.label, () => {
+				const commonJsTarget = row.kind === "fileUrlRequireCjs";
+				const file = commonJsTarget ? "b.cjs" : "b.ts";
+				const fileUnderTest = commonJsTarget ? commonJsFileUnderTest : esmFileUnderTest;
+				const requires = row.kind !== "absoluteImport" && row.kind !== "fileUrlImport";
+				const commonJsEntry = requires && row.kind !== "esmFileUrlRequire";
+				const fileUrl = row.kind !== "absoluteImport" && row.kind !== "absoluteRequire";
+				const spelling = fileUrl ? "file URL" : "absolute-path";
 				const reaches: ReachDescriptions = {
-					later:
-						row.kind === "absoluteRequire"
-							? "the owned literal absolute-path require called after the load returned"
-							: "the literal import() called after the load returned",
+					later: requires
+						? `the owned literal ${spelling} require called after the load returned`
+						: "the literal import() called after the load returned",
 				};
 
 				async function writeEntry(fixtureId: string): Promise<string> {
 					const dir = await fs.realpath(
 						await writePackage({
 							"package.json": rootPackageJson(`literal-only-discovery-${fixtureId}`),
-							"b.ts": esmFileUnderTest(fixtureId),
+							[file]: fileUnderTest(fixtureId),
 						}),
 					);
-					const target = path.join(dir, "b.ts");
-					const specifier = JSON.stringify(row.kind === "fileUrlImport" ? url.pathToFileURL(target).href : target);
-					const source =
-						row.kind === "absoluteRequire"
-							? [
-									`const { obj, version } = require(${specifier});`,
-									"module.exports = {",
-									"\tdirect: obj, directVersion: version,",
-									`\tallReaches: () => ({ later: require(${specifier}) }),`,
-									"};",
-								].join("\n")
-							: [
-									`import { obj, version } from ${specifier};`,
-									"export const direct = obj;",
-									"export const directVersion = version;",
-									`export async function allReaches() { return { later: await import(${specifier}) }; }`,
-									ENTRY_DEFAULT_EXPORT,
-								].join("\n");
-					const entry = path.join(dir, row.kind === "absoluteRequire" ? "index.cjs" : "index.ts");
-					await Bun.write(entry, source);
+					const target = path.join(dir, file);
+					const specifier = JSON.stringify(fileUrl ? url.pathToFileURL(target).href : target);
+					const entry = path.join(dir, commonJsEntry ? "index.cjs" : "index.ts");
+					await Bun.write(entry, entrySource(specifier));
 					return entry;
+				}
+
+				/** The entry's source, which reaches the target only by `specifier`, directly and in its later reach. */
+				function entrySource(specifier: string): string {
+					if (commonJsEntry) {
+						return [
+							`const { obj, version } = require(${specifier});`,
+							"module.exports = {",
+							"\tdirect: obj, directVersion: version,",
+							`\tallReaches: () => ({ later: require(${specifier}) }),`,
+							"};",
+						].join("\n");
+					}
+					const direct = requires
+						? `const { obj, version } = require(${specifier});`
+						: `import { obj, version } from ${specifier};`;
+					const later = requires
+						? `export function allReaches() { return { later: require(${specifier}) }; }`
+						: `export async function allReaches() { return { later: await import(${specifier}) }; }`;
+					return [
+						direct,
+						"export const direct = obj;",
+						"export const directVersion = version;",
+						later,
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n");
 				}
 
 				async function loadAndReach(entry: string): Promise<Record<string, unknown>> {
@@ -9999,17 +10049,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 					const second = await counting(row.id, () => loadAndReach(entry));
 
 					for (const { result: mod, added } of [first, second]) {
-						expectReachesOneModule(added, mod, "b.ts", reaches);
+						expectReachesOneModule(added, mod, file, reaches);
 						expect(mod.directVersion).toBe("v1");
 						expect(reachedThrough(mod, "later").version).toBe("v1");
 					}
-					expect(second.result.direct, "The second load must allocate its own b.ts object").not.toBe(
+					expect(second.result.direct, `The second load must allocate its own ${file} object`).not.toBe(
 						first.result.direct,
 					);
-					const plain = await counting(row.id, async () => hostRequire(path.join(path.dirname(entry), "b.ts")));
+					const plain = await counting(row.id, async () => hostRequire(path.join(path.dirname(entry), file)));
 					expect(plain.added, "The package exception evaluates one owner-free plain record").toHaveLength(1);
 					expect(
-						codeKey(String(plain.added[0])),
+						codeKey(evaluatedUrl(String(plain.added[0]))),
 						"An absolute/file-only dependency has a query-free owner-free record",
 					).toEqual({ rank: null, family: null });
 					expect(plain.result.obj, "The plain record is not the first context's target").not.toBe(
@@ -10023,24 +10073,22 @@ describe("one legacy extension load evaluates each source file once", () => {
 				it(`gives every owned reach the edited target's object and version with one evaluation on reload (${row.reload})`, async () => {
 					const entry = await writeEntry(row.reload);
 					const first = await counting(row.reload, () => loadAndReach(entry));
-					await editFile(path.join(path.dirname(entry), "b.ts"), esmFileUnderTest(row.reload, "v2"));
+					await editFile(path.join(path.dirname(entry), file), fileUnderTest(row.reload, "v2"));
 					const second = await counting(row.reload, () => loadAndReach(entry));
 
-					expectReachesOneModule(first.added, first.result, "b.ts", reaches);
+					expectReachesOneModule(first.added, first.result, file, reaches);
 					expect(first.result.directVersion).toBe("v1");
 					expect(reachedThrough(first.result, "later").version).toBe("v1");
-					expectReachesEdited(second.added, second.result, "b.ts", reaches);
+					expectReachesEdited(second.added, second.result, file, reaches);
 					expect(second.result.direct, "The edited target must allocate a new object on reload").not.toBe(
 						first.result.direct,
 					);
-					const plain = await counting(row.reload, async () =>
-						hostRequire(path.join(path.dirname(entry), "b.ts")),
-					);
+					const plain = await counting(row.reload, async () => hostRequire(path.join(path.dirname(entry), file)));
 					expect(plain.added, "The edited package dependency gets one owner-free plain evaluation").toHaveLength(
 						1,
 					);
 					expect(
-						codeKey(String(plain.added[0])),
+						codeKey(evaluatedUrl(String(plain.added[0]))),
 						"Absolute/file-only discovery preserves the package plain exception",
 					).toEqual({ rank: null, family: null });
 					expect(plain.result.version, "The first host reach reads the edited dependency").toBe("v2");
@@ -10051,6 +10099,72 @@ describe("one legacy extension load evaluates each source file once", () => {
 						second.result.direct,
 					);
 				});
+			});
+		}
+	});
+
+	describe("a target reached only through a computed file URL require", () => {
+		// The negative controls of I138 (b.ts) and I139 (b.cjs): index.cjs reads its
+		// target's path from target.json and builds the file URL at run time, so no
+		// require names the target by a literal specifier and the walk adds no edge.
+		// UNEXECUTED source prediction: I140 and I141 pass at 152d79abf14f and at a
+		// corrected candidate, so the literal rows above tell a discovery edge from none.
+		const controls = [
+			{ id: "I140", file: "b.ts", subject: "", fileUnderTest: esmFileUnderTest },
+			{ id: "I141", file: "b.cjs", subject: " of a CommonJS file", fileUnderTest: commonJsFileUnderTest },
+		] as const;
+
+		async function loadAndReach(entry: string): Promise<Record<string, unknown>> {
+			const mod = await loadRecord(entry);
+			return { ...mod, reached: await callImport(mod, "allReaches") };
+		}
+
+		for (const { id, file, subject, fileUnderTest } of controls) {
+			it(`${id} a computed file URL require${subject} adds no discovery edge and keeps the target's native record`, async () => {
+				const dir = await fs.realpath(
+					await writePackage({
+						"package.json": rootPackageJson(`computed-file-url-require-${id}`),
+						[file]: fileUnderTest(id),
+						"index.cjs": [
+							'const fs = require("node:fs");',
+							'const path = require("node:path");',
+							'const url = require("node:url");',
+							'const { target } = JSON.parse(fs.readFileSync(path.join(__dirname, "target.json"), "utf8"));',
+							"const fileUrl = () => url.pathToFileURL(target).href;",
+							"const { obj, version } = require(fileUrl());",
+							"module.exports = {",
+							"\tdirect: obj, directVersion: version,",
+							"\tallReaches: () => ({ later: require(fileUrl()) }),",
+							"};",
+						].join("\n"),
+					}),
+				);
+				const target = path.join(dir, file);
+				await Bun.write(path.join(dir, "target.json"), JSON.stringify({ target }));
+				const entry = path.join(dir, "index.cjs");
+				const first = await counting(id, () => loadAndReach(entry));
+				const plain = await counting(id, async () => hostRequire(target));
+				const second = await counting(id, () => loadAndReach(entry));
+				const log = JSON.stringify([...first.added, ...plain.added, ...second.added]);
+
+				expect(first.added, `The first load evaluates ${file} once: ${log}`).toHaveLength(1);
+				expect(
+					codeKey(evaluatedUrl(String(first.added[0]))),
+					`No key of the load's rank reaches ${file}: the walk did not class it. Evaluations: ${log}`,
+				).toEqual({ rank: null, family: null });
+				expect(first.result.directVersion).toBe("v1");
+				expect(
+					reachedThrough(first.result, "later").obj,
+					`The later computed require gets the first require's ${file} object`,
+				).toBe(first.result.direct);
+				expect(plain.added, `Host code's require of ${file} evaluates nothing: ${log}`).toEqual([]);
+				expect(plain.result.obj, `The require got ${file}'s native plain record`).toBe(first.result.direct);
+				expect(second.added, `The second load evaluates ${file} no more: ${log}`).toEqual([]);
+				expect(second.result.direct, `The second load gets the native ${file} object`).toBe(first.result.direct);
+				expect(
+					reachedThrough(second.result, "later").obj,
+					`The second load's later computed require gets the same native ${file} object`,
+				).toBe(first.result.direct);
 			});
 		}
 	});
