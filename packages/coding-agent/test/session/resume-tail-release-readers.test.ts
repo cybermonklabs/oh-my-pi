@@ -4,7 +4,7 @@
  * walk past the cut (the fence), and the readers that run at open or every turn read no entry before the cut. Ids and
  * the clock are fixed, and each open starts from the same bytes.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
@@ -33,7 +33,7 @@ import {
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -50,7 +50,9 @@ import {
 	FullReadStorage,
 	type OpenedSession,
 	openAgentSession,
+	recordsWithOffsets,
 	REOPEN_IDS,
+	rewriteCompaction,
 	shapeOf,
 	toolResult,
 	user,
@@ -985,6 +987,140 @@ describe("release readers after a partial resume", () => {
 		expect(partial.result).toBe(full.result);
 		expect(partial).toMatchObject({ fences: 0, loaded: compact });
 		expect(full.stored).toContain("accepted-terminal-empty-stop");
+	}, 120_000);
+
+	// A public compaction whose cut is the accepted empty reply itself. The reply is then the first entry of the newest
+	// part and its parent, the prompt, lies before the cut: the case above cuts at a custom entry after the reply, so the
+	// reply is not in the newest part at all and the `replyIndex(newest) > 0` guard of
+	// `#discardAcceptedTerminalEmptyStop` is never what decides.
+	it("discards an accepted empty stop that a public compaction keeps from, as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-empty-reply-cut-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const cutKinds: string[] = [];
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				let compacted = false;
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "turn_end" || compacted) return;
+					compacted = true;
+					const reply = manager.getLeafId()!;
+					const entry = manager.getEntry(reply);
+					cutKinds.push(entry?.type === "message" ? entry.message.role : String(entry?.type));
+					manager.appendCompaction("a summary written while the turn runs", undefined, reply, 1000);
+				});
+				try {
+					await session.sendCustomMessage(
+						{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
+						{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+					);
+					await session.waitForIdle();
+				} finally {
+					unsubscribe();
+				}
+				return withMintedIdsNamed(requests);
+			},
+			{ options: retryOn(), reply: () => sse(EMPTY_STOP_FRAMES), reopen: true },
+		);
+		// The cut was the empty reply, an assistant entry, in both runs.
+		expect(cutKinds).toEqual(["assistant", "assistant"]);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toBe(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: true });
+		expect(full.stored).toContain("accepted-terminal-empty-stop");
+	}, 120_000);
+
+	// Two failed turns the live context keeps, a public compaction between them. The first lies before the cut, the
+	// second after it: the newest part holds one of the two kept turns, so the `held.every(...)` guard of
+	// `#continuedStamps` is what decides. The cases above keep one failed turn.
+	it("stamps two kept turns that a public compaction splits as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-split-kept-turns-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				let starts = 0;
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "auto_retry_start") return;
+					starts++;
+					// Each failed turn gets a timestamp of its own, so that no persistence key matches another turn's.
+					setSystemTime(new Date(FIXED_NOW + starts * 1000));
+					if (starts !== 1) return;
+					appendPublicCompaction(
+						{ at: "auto_retry_start", keptFrom: "custom_message", rebuild: false },
+						session,
+						manager,
+					);
+				});
+				try {
+					await session.prompt("the next request");
+					await session.waitForIdle();
+				} finally {
+					unsubscribe();
+				}
+				return withMintedIdsNamed(requests);
+			},
+			{
+				options: retryOn(),
+				reply: turn => (turn <= 2 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
+				reopen: true,
+			},
+		);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toBe(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: true });
+		// Both failed turns were stamped continued and recovered in the full run (a stamp shows twice: in the entry the
+		// reopen patched and in the `entry_patch` record that names it).
+		expect((full.stored.match(/"continued":true/g) ?? []).length).toBe(4);
+		expect((full.stored.match(/"status":"recovered"/g) ?? []).length).toBeGreaterThanOrEqual(2);
+	}, 120_000);
+
+	// A resume record as the build before `core.last-message` wrote it, without that reducer's state and under the
+	// digest of that build's reducers. The open must read the session whole (the SDK's `admitHistory` refuses the
+	// record), so that the reminder decision reads the branch and not a state the record lacks; the continue reminder
+	// is then stored as after a full resume.
+	it("opens a resume record from before core.last-message whole, and stores the reminder as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-older-record-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const compactions = (await recordsWithOffsets(f.file)).filter(record => record.entry.type === "compaction");
+		expect(compactions).toHaveLength(1);
+		await rewriteCompaction(f.file, (compactions[0]!.entry as CompactionEntry).id, entry => {
+			delete entry.resume!.reducers.states["core.last-message"];
+			entry.resume!.reducers.digest = "the-digest-of-an-older-build";
+		});
+		f.bytes = await Bun.file(f.file).bytes();
+		const runs: { path: string; loadedAtOpen: boolean; fences: number; requests: string; stored: string }[] = [];
+		for (const storage of [new FileSessionStorage(), new FullReadStorage()]) {
+			await Bun.write(f.file, f.bytes);
+			const undo = deterministic(REOPEN_IDS);
+			const fences = SessionManager.historyFenceHits.total;
+			const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), turn =>
+				turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn),
+			);
+			try {
+				const loadedAtOpen = opened.manager.isHistoryLoaded();
+				await opened.session.prompt("the next request");
+				await opened.session.waitForIdle();
+				runs.push({
+					path: opened.path,
+					loadedAtOpen,
+					fences: SessionManager.historyFenceHits.total - fences,
+					requests: withMintedIdsNamed(opened.requests),
+					stored: "",
+				});
+			} finally {
+				await opened.close();
+				undo();
+			}
+			runs.at(-1)!.stored = await reopenedOutcome(f);
+		}
+		const [partial, full] = runs as [(typeof runs)[0], (typeof runs)[0]];
+		// The file storage tried the partial read; the record's refusal then read the session whole.
+		expect(partial).toMatchObject({ path: "partial", loadedAtOpen: true, fences: 0 });
+		expect(full).toMatchObject({ path: "full", loadedAtOpen: true });
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.requests).toBe(full.requests);
+		expect(full.stored).toContain('"customType":"continue-reminder"');
 	}, 120_000);
 
 	describe("after a refused request", () => {
