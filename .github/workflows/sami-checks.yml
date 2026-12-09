@@ -269,6 +269,11 @@ on:
         required: false
         default: ""
         type: string
+      chrome_absent:
+        description: "Control (INFRA-8685): 1 points PUPPETEER_EXECUTABLE_PATH at a path that holds no Chrome, so the tests' probe finds Chromium unavailable; with control_files only"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -791,6 +796,11 @@ jobs:
         env:
           SC_CHROME_FIRST_START_DELAY: ${{ needs.plan.outputs.chrome_first_start_delay }}
         run: bash tool/.github/sami-checks/control-chrome.sh install
+      # INFRA-8685's control: PUPPETEER_EXECUTABLE_PATH names a path that holds no Chrome, so the tests'
+      # probe finds Chromium unavailable; the path is logged to sc/res/control-chrome.log.
+      - name: Control Chrome absent (INFRA-8685)
+        if: ${{ inputs.chrome_absent == '1' }}
+        run: bash tool/.github/sami-checks/control-chrome.sh absent
       - name: Tests
         env:
           SC_BROWSER_EXIT_AT_RECOVERY: ${{ needs.plan.outputs.browser_exit_at_recovery }}

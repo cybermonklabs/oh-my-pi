@@ -10,6 +10,11 @@
 #                             $SC/res/control-chrome.log, which the job's sc-res artifact uploads. The
 #                             wrapper changes no argument and passes every file descriptor through:
 #                             Chrome's pipe launch reads and writes fds 3 and 4.
+# control-chrome.sh absent    points PUPPETEER_EXECUTABLE_PATH for the later steps at
+#                             $SC/control-chrome/absent/google-chrome, a path that holds no Chrome,
+#                             so the tests' probe finds Chromium unavailable. It requires that the
+#                             path does not exist, creates nothing at it, and logs it to
+#                             $SC/res/control-chrome.log.
 set -euo pipefail
 case "${1:-}" in
 install)
@@ -64,8 +69,22 @@ WRAPPER
 	while [[ "$wrapper" == *"$delimiter"* ]]; do delimiter+=_; done
 	printf 'PUPPETEER_EXECUTABLE_PATH<<%s\n%s\n%s\n' "$delimiter" "$wrapper" "$delimiter" >> "$GITHUB_ENV"
 	;;
+absent)
+	dir=$SC/control-chrome
+	log=$SC/res/control-chrome.log
+	absent=$dir/absent/google-chrome
+	mkdir -p "$dir" "$SC/res"
+	[ ! -e "$absent" ] && [ ! -L "$absent" ] ||
+		{ echo "::error title=Control Chrome::$absent exists, so it is no absent Chrome"; exit 1; }
+	printf '%s absent path=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" "$absent" >> "$log"
+	echo "CONTROL CHROME absent PUPPETEER_EXECUTABLE_PATH=$absent holds no Chrome; log $log"
+	# The same form as install: a delimiter the path does not hold.
+	delimiter=OMP_BROWSER_PATH
+	while [[ "$absent" == *"$delimiter"* ]]; do delimiter+=_; done
+	printf 'PUPPETEER_EXECUTABLE_PATH<<%s\n%s\n%s\n' "$delimiter" "$absent" "$delimiter" >> "$GITHUB_ENV"
+	;;
 *)
-	echo "usage: control-chrome.sh install" >&2
+	echo "usage: control-chrome.sh install|absent" >&2
 	exit 2
 	;;
 esac
