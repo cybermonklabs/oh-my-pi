@@ -883,7 +883,7 @@ export class RelayBridge {
 			if (!key.startsWith(`${inst.code}:`)) continue;
 			this.#closeOnHello.delete(key);
 			const closed = this.#tabs.get(key);
-			if (closed?.url === url) void this.#closeTab(key, closed.tabId, inst).catch(() => undefined);
+			if (closed?.url === url) void this.#closeTab(key, closed.tabId, inst, url).catch(() => undefined);
 		}
 		// A tab the hello brings that no client was told about, such as one a browser opened before its extension
 		// connected, is announced now: no later change has to happen for Puppeteer to see it.
@@ -1568,8 +1568,9 @@ export class RelayBridge {
 				const active = msg.params?.background === true ? false : undefined;
 				// Chrome can still create the tab after the RPC timed out: close it then, since nobody learns its id.
 				const result = (await this.#rpc({ op: "createTab", url, active }, inst, RPC_TIMEOUT_MS, late => {
-					const tabId = (late as { tab: TabSnapshot }).tab.tabId;
-					this.#closeTab(tabKeyOf(inst.code, tabId), tabId, inst).catch(err => {
+					const { tab: lateTab } = late as { tab: TabSnapshot };
+					const tabId = lateTab.tabId;
+					this.#closeTab(tabKeyOf(inst.code, tabId), tabId, inst, lateTab.url).catch(err => {
 						this.#log("late relay tab close waits for the next hello", {
 							tabId,
 							error: err instanceof Error ? err.message : String(err),
@@ -1589,7 +1590,8 @@ export class RelayBridge {
 				// The client left while Chrome created the tab (omp gave up on a slow open), so nobody
 				// can learn its id to close it later: close it now instead of leaving it in the user's browser.
 				if (this.#conns.get(conn.id) !== conn) {
-					await this.#closeTab(createdKey, result.tab.tabId, inst);
+					const closeUrl = this.#tabs.get(createdKey)?.url ?? result.tab.url;
+					await this.#closeTab(createdKey, result.tab.tabId, inst, closeUrl);
 					return;
 				}
 				// Creating a tab is an explicit act of driving it.
@@ -1597,9 +1599,11 @@ export class RelayBridge {
 				// Puppeteer waits for the new page's auto-attach. Answer once it settled: a tab Chrome refuses (an
 				// extension debugger policy refuses every tab) would otherwise hold the open for its whole timeout.
 				const created = this.#tabs.get(createdKey);
+				const createdUrl = created?.url ?? result.tab.url;
 				if (conn.autoAttach && created && !(await this.#ensureAttached(created)) && created.refusal) {
 					const refusal = created.refusal;
-					await this.#closeTab(createdKey, created.tabId, inst).catch(() => undefined);
+					const closeUrl = this.#tabs.get(createdKey) === created ? created.url : createdUrl;
+					await this.#closeTab(createdKey, created.tabId, inst, closeUrl).catch(() => undefined);
 					this.#replyError(conn, msg, `Chrome refused to attach to the new tab: ${refusal}`);
 					return;
 				}
@@ -1617,7 +1621,7 @@ export class RelayBridge {
 					this.#replyError(conn, msg, `No target with id ${String(msg.params?.targetId)}`);
 					return;
 				}
-				await this.#closeTab(parsed.key, removedTab.tabId, this.#instanceFor(removedTab));
+				await this.#closeTab(parsed.key, removedTab.tabId, this.#instanceFor(removedTab), removedTab.url);
 				this.#reply(conn, msg, { success: true });
 				return;
 			}
@@ -2408,7 +2412,7 @@ export class RelayBridge {
 	 * its relay lease through the retry. One whose close still fails (its browser offline, the socket dropping
 	 * mid-call, or Chrome refusing every try) is closed at that browser's next hello, unless the user closed it.
 	 */
-	async #closeTab(key: string, tabId: number, inst: ExtInstance): Promise<void> {
+	async #closeTab(key: string, tabId: number, inst: ExtInstance, closeUrl: string): Promise<void> {
 		const tab = this.#tabs.get(key);
 		if (tab) tab.closing = true;
 		try {
@@ -2416,7 +2420,7 @@ export class RelayBridge {
 		} catch (err) {
 			// The tab stays open, so a later detach is Chrome's own again.
 			if (tab) tab.closing = false;
-			this.#closeOnHello.set(key, tab?.url ?? "");
+			this.#closeOnHello.set(key, closeUrl);
 			throw err;
 		}
 	}
