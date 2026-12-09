@@ -157,6 +157,17 @@ rust_test(
 )
 
 rust_test(
+    name = "background_negation_test",
+    srcs = ["tests/background_negation.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/background_negation.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
     name = "break_in_a_pipeline_element_test",
     srcs = ["tests/break_in_a_pipeline_element.rs"] + glob(["tests/obash_support/**/*.rs"]),
     crate_root = "tests/break_in_a_pipeline_element.rs",
@@ -182,6 +193,17 @@ rust_test(
     name = "file_substitution_test",
     srcs = ["tests/file_substitution.rs"] + glob(["tests/obash_support/**/*.rs"]),
     crate_root = "tests/file_substitution.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "forked_redirection_errors_test",
+    srcs = ["tests/forked_redirection_errors.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/forked_redirection_errors.rs",
     data = [":obash"],
     edition = "2024",
     env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
