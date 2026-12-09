@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as events from "node:events";
-import { getEventListeners } from "node:events";
+import { getEventListeners, once } from "node:events";
 import * as http from "node:http";
 import * as https from "node:https";
 import * as net from "node:net";
@@ -194,7 +193,7 @@ describe("coworkFetch abort listener retention", () => {
 			await response.text();
 			// The removal runs from the message's 'close', which can land a tick
 			// after the body resolves; await the event itself, never a delay.
-			if (!message.closed) await events.once(message, "close");
+			if (!message.closed) await once(message, "close");
 		}
 
 		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
