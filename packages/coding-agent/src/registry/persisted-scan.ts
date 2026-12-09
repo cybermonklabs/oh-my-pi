@@ -33,7 +33,7 @@ const MAX_METADATA_LINES = 64;
 const METADATA_FIRST_READ_BYTES = 64 * 1024;
 /** Bytes of the bounded prefix read after it, and of each window read past it. */
 const MAX_METADATA_PREFIX_BYTES = 1024 * 1024;
-/** Times a window read that met a rewritten transcript starts again before the row is left as read. */
+/** Retries after a rewrite. Exhaustion throws so the roster latch permits a later scan. */
 const METADATA_WINDOW_RETRIES = 3;
 /**
  * Upper bound on records scanned to compute an advisor transcript's Hub metrics.
@@ -393,6 +393,7 @@ async function readPersistedAgentMetadata(
 				if (!record) return;
 				if (record.type === "session") {
 					createdAt ??= timestampOf(record.timestamp);
+					// Advisor discovery needs only the header, not the growing conversation.
 					if (advisor) return false;
 					return;
 				}
@@ -440,6 +441,7 @@ async function readPersistedAgentMetadata(
 				await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
 			}
 			// A record longer than a MiB can precede the init, such as a large tool output.
+			// With ranged reads, fetch one window at a time until the init or record bound is reached.
 			if (!advisor && !hasSessionInit && records < MAX_METADATA_LINES) {
 				const windows = storage.readTextFrom
 					? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)

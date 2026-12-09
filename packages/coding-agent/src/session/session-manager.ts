@@ -2779,6 +2779,7 @@ export class SessionManager {
 					this.#recordFullRewrite(bytes, stamp, confirmedPath);
 					const bodyIsCurrent = this.#entriesRecordedSince(stamp)?.length === 0;
 					if (!bodyIsCurrent) {
+						// Entries raced the unconfirmed publish: the confirmed
 						// body predates them. Stay non-current and re-issue the
 						// full transcript instead of declaring it durable
 						// (rvEW); the re-issued publish carries the

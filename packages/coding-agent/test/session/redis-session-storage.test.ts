@@ -794,10 +794,11 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 
 		await storage.deleteSessionWithArtifacts("/s/p.jsonl");
 
-		// U captures the transcript once before removal so history/stats purge after deletion;
-		// the removal itself stays one atomic EVAL command removing every key and metadata entry.
+		// Capture the transcript once before removal for the history/stats purge.
+		// The removal itself stays one atomic EVAL command removing every key and metadata entry.
 		expect(commands).toEqual(["EVAL", "EVAL"]);
 		expect(scripts).toEqual(["-- OMP_READ_FULL", "-- OMP_REMOVE"]);
+		expect(await client.exists(`${prefix}file:/s/p.jsonl`)).toBe(false);
 		expect(await client.exists(`${prefix}file:/s/p/Late*[x].jsonl`)).toBe(false);
 		expect(await client.hget(`${prefix}meta`, "/s/p/Late*[x].jsonl")).toBeNull();
 		expect(await client.get(`${prefix}file:/s/p-sibling.jsonl`)).toBe("sibling\n");
