@@ -6,6 +6,7 @@ import { LiveSessionController, type LiveSessionControllerOptions } from "@oh-my
 import type { LiveServerEvent } from "@oh-my-pi/pi-coding-agent/live/protocol";
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
+import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import {
 	convertMessagesForContextView,
 	convertToLlm,
@@ -102,6 +103,8 @@ function fakeSession() {
 		model: { provider: "openai-codex" },
 		settings: Settings.isolated({}),
 		sessionId: "s1",
+		// Every AgentSession has its tree's cyber-policy closure; none holds this call.
+		cyberPolicyClosure: new CyberPolicyClosure(),
 		subscribe: () => () => {},
 		sendCustomMessage: (message: { customType: string; content: string; attribution: "user" | "agent" }) => {
 			const target = current;
