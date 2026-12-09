@@ -124,7 +124,7 @@ Important edge behavior from runtime:
 - Malformed JSON and synchronous dispatch failures emit `command: "parse"` without an `id`. Exceptions while handling a recognized command emit a failure with that command's `type` and `id`.
 - Ordinary `prompt` handling acknowledges after the message is admitted (queued, given an idle turn slot, or routed to an extension command), not before native `input` handlers or image preparation finish, and without waiting for the agent run. `abort_and_prompt` first awaits the abort, then acknowledges. A failure before admission is the command's error response. A failure after admission can still emit a later error response with the same `id`.
 - An accepted `prompt` or `abort_and_prompt` completes exactly once: either its success response carries `data.agentInvoked: false` (finished locally), or a later `prompt_result` frame with the same `id` reports how its work ended. `prompt_result` is always written after the response for that `id`.
-- A `prompt` or `abort_and_prompt` that is refused or fails because the agent is busy carries `code: "session_busy"` on its error response and `error.code: "session_busy"` on its `prompt_result`. No other `prompt` or `abort_and_prompt` failure carries that code. A builtin slash command that declines to run while the agent streams (such as `/handoff`, `/retry` or `/move`) is not refused: it answers `success: true` with `data.agentInvoked: false` and no `code`.
+- A `prompt` or `abort_and_prompt` that is refused or fails because the agent is busy carries `code: "session_busy"` on its error response and `error.code: "session_busy"` on its `prompt_result`. No other `prompt` or `abort_and_prompt` failure carries that code. A builtin slash command that declines to run while the agent streams (such as `/retry`) is not refused: it answers `success: true` with `data.agentInvoked: false` and no `code`.
 
 ## Command Schema (canonical)
 
@@ -493,6 +493,8 @@ The TUI's empty Enter and its `.`/`c` continue shortcut:
 `abort_and_deliver_queue` interrupts a streaming run that has queued user input (or steering the in-flight response took live) and continues it with that input. With no run streaming or nothing queued it does nothing and answers `aborted: false`.
 
 `resume` continues the agent. A running turn is interrupted first; when input is queued, that input continues the run instead of the continue directive. A prompt the model has not answered yet runs again as is. It answers once the continuation is under way, or fails with `Nothing to resume` when the session has no conversation to continue.
+
+A late `resume` failure caused by a busy agent emits an error response with the same `id` and `code: "session_busy"`, even after the success response. `resume` does not emit a `prompt_result` frame.
 
 Both wait behind user input received before them, so a `prompt` sent just before is queued by the time they run and is the input they deliver. Unlike `abort`, they cancel no earlier input and leave goal continuation running; an `abort` received after them cancels them if they have not started. Older runtimes reject both. The TypeScript client exposes `abortAndDeliverQueue(): Promise<boolean>` and `resume(): Promise<void>`.
 
