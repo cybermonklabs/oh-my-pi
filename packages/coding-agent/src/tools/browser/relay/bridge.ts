@@ -190,6 +190,8 @@ interface ExtInstance {
 	extensionId: string | null;
 	/** The relay is rewriting this extension's files to reload it: not ready meanwhile (its socket closes after). */
 	updating: boolean;
+	/** Counts updater launches: a completion acts only while its own launch is the latest. */
+	updateGeneration: number;
 	/** `Date.now()` when its socket closed; null while connected. */
 	goneSince: number | null;
 	/** Settles at its next hello; created by the first caller that waits for one. */
@@ -778,6 +780,7 @@ export class RelayBridge {
 				reconnected: null,
 				extensionId: null,
 				updating: false,
+				updateGeneration: 0,
 				removedTabIds: new Set(),
 			};
 			this.#instances.set(instanceId, inst);
@@ -981,6 +984,7 @@ export class RelayBridge {
 			return;
 		}
 		const socket = inst.socket!;
+		const generation = ++inst.updateGeneration;
 		// Not ready while the files change: a client waits for the reloaded extension instead of connecting.
 		inst.updating = true;
 		void updateExtension(inst.extensionId!)
@@ -989,7 +993,8 @@ export class RelayBridge {
 				return false;
 			})
 			.then(updated => {
-				if (inst.socket !== socket || !inst.updating) return;
+				// A hello or socket close since then ended this update, or a later launch replaced it.
+				if (inst.socket !== socket || !inst.updating || inst.updateGeneration !== generation) return;
 				// A client may have connected or a tab attached while the files were written.
 				const busy = updated ? this.#reloadBlocker(inst) : "files not rewritten";
 				if (busy !== null) {
