@@ -3790,11 +3790,11 @@ export class SessionManager {
 	 * rename as landed (source gone, destination present) while its backend can
 	 * still refuse it, because a peer wrote the destination; a write to either
 	 * path queued then lands after the rename, onto a destination the move does
-	 * not have or a source it vacated. The move's own rewrite at the destination
-	 * publishes the waiting entries once the rename lands, and after a refusal
-	 * the next append, `flush()` or `close()` writes them to the source. File
-	 * storage answers existence from the filesystem: there the source stays the
-	 * live path while it exists and a cross-device copy runs, an existing path
+	 * not have or a source it vacated. Before moveTo settles, it stores the
+	 * waiting entries at the destination after success or at the source after
+	 * refusal or successful rollback. File storage answers existence from the
+	 * filesystem: there the source stays the live path while it exists and a
+	 * cross-device copy runs, an existing path
 	 * is written otherwise, and its rename replaces what it moves onto, so
 	 * writes go to an existing destination there.
 	 */
@@ -5858,7 +5858,11 @@ export class SessionManager {
 		}
 	}
 
-	/** Move the session to a new working directory. */
+	/**
+	 * Move the session to a new working directory. Entries held during its
+	 * rename are stored before this settles: at the destination on success,
+	 * at the source on refusal or successful rollback.
+	 */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
 		const previousSessionFile = this.#sessionFile;
 		const resolvedCwd = path.resolve(newCwd);
@@ -6131,9 +6135,25 @@ export class SessionManager {
 			if (this.#persist && this.#sessionFile && (sessionFileExisted || hasAssistant)) {
 				this.#forceFileCreation = true;
 				await this.#rewriteAtomically();
+				// The rewrite can queue appends for entries recorded while it
+				// published. Confirm those too before reporting the move complete.
+				await this.flush();
 			}
 
 			if (this.#sessionFile) this.#rememberBreadcrumb(resolvedCwd, this.#sessionFile);
+		} catch (error) {
+			const relocating = this.#sessionFileRelocating;
+			if (relocating?.phase === "source" && this.#sessionFile === relocating.source && this.#hasUnsavedEntries()) {
+				// A refused rename or a completed rollback left our journal at
+				// the source. Release the routing fence so its normal append /
+				// rewrite path sends entries held while the rename ran.
+				this.#sessionFileRelocating = null;
+				this.#appendToCurrentSessionFile();
+				// Persistence failures are already latched and reported by the
+				// write path. Keep the move error rather than replacing it.
+				await this.flush().catch(() => undefined);
+			}
+			throw error;
 		} finally {
 			this.#sessionFileRelocating = null;
 			// The destination is ours or untouched now.
