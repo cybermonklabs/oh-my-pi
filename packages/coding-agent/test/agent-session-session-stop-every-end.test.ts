@@ -1306,15 +1306,55 @@ it("speculative states: retryable error retries before any stop notification", a
 it("speculative states: grace-band stop notifies without starting a threshold handoff", () =>
 	runningSpeculation("openai-responses", "observe", GRACE_BAND));
 
-it.each<{ name: string; content: AssistantMessage["content"] }>([
+it.each<{ name: string; content: AssistantMessage["content"]; keptInContext: boolean }>([
 	{
 		name: "unsigned thinking-only",
 		content: [{ type: "thinking", thinking: "Unfinished reasoning." }],
+		keptInContext: false,
 	},
 	{
 		name: "signed thinking-only",
 		content: [{ type: "thinking", thinking: "Unfinished reasoning.", thinkingSignature: "sig" }],
+		keptInContext: true,
 	},
+])("recovers $name stops while speculative handoff is still running", async ({ content, keptInContext }) => {
+	const f = await setup([reply(SEED, BAND)], "observe", {
+		family: "anthropic-messages",
+		settings: { "features.unexpectedStopDetection": "mechanical" },
+	});
+	const held = holdHandoff();
+	await startSpeculation(f, held.started.promise, "Earlier context to summarize. ".repeat(100));
+	const seed = f.session.getLastAssistantMessage();
+	if (!seed) throw new Error("Expected the earlier assistant reply");
+	// Inject provider-native blocks the mock stream cannot encode.
+	const message: AssistantMessage = { ...seed, content, timestamp: seed.timestamp + 1 };
+	const continueSpy = vi.spyOn(f.session.agent, "continue").mockResolvedValue();
+	f.session.agent.appendMessage(message);
+	f.session.agent.emitExternalEvent({ type: "message_end", message });
+	await scheduler.yield();
+	f.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	await idle(f);
+
+	expect(held.spy).toHaveBeenCalledTimes(1);
+	expect(f.session.compactionSpeculation).toBe("running");
+
+	expect(continueSpy).toHaveBeenCalledTimes(1);
+	// The mocked continuation starts no turn, so the deferred stop hook runs before the run ends.
+	expect(f.events).toEqual([end("", true), stop(""), end("")]);
+	// Empty-stop recovery drops an unsigned stop; unexpected-stop recovery keeps a signed one.
+	expect(
+		f.session.agent.state.messages.some(
+			candidate => candidate.role === "assistant" && candidate.timestamp === message.timestamp,
+		),
+	).toBe(keptInContext);
+	if (!keptInContext) {
+		expect(f.session.sessionManager.getBranch()).not.toContainEqual(
+			expect.objectContaining({ type: "message", message }),
+		);
+	}
+});
+
+it.each<{ name: string; content: AssistantMessage["content"] }>([
 	{
 		name: "signed thinking with completed server-tool output",
 		content: [
