@@ -16,6 +16,8 @@ function registerSession(id: string, kind: "main" | "sub", backend: "local" | "o
 			getSessionId: () => id,
 			getSessionFile: () => undefined,
 			getArtifactsDir: () => null,
+			getSeanceSourceFile: () => undefined,
+			getSeanceSourceArtifactsDir: () => null,
 		},
 		settings: Settings.isolated({ "memory.backend": backend }),
 	} as unknown as AgentSession;

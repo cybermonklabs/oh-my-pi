@@ -89,6 +89,8 @@ export interface SessionSelectorProps {
 	readonly scopeLabel?: string;
 	/** Heading in place of `Resume Session (…)` (an import picker's). */
 	readonly title?: string;
+	/** Primary action label; defaults to "Resume". Selection-only callers use "Select". */
+	readonly actionLabel?: string;
 	/** Name each session's folder even without an All projects toggle (foreign imports). */
 	readonly showCwd?: boolean;
 	readonly projectName?: string;
@@ -1081,7 +1083,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 			/>
 			<row key="graph-actions" gap="sm" justify="end">
 				<ActionButton id="back" label="Back" keys={actionKbd("app.session.family", "alt+e")} />
-				<ActionButton id="resume" label="Resume" keys={confirmKbd()} tone="accent" />
+				<ActionButton id="resume" label={props.actionLabel ?? "Resume"} keys={confirmKbd()} tone="accent" />
 			</row>
 		</overlay>
 	);
@@ -1135,7 +1137,7 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 	const familyLabel = (root: string): string =>
 		graphMode() ? (familyShown(root) ? "Hide graph" : "Show graph") : familyShown(root) ? "Fold forks" : "Show forks";
 	const actions = (): TspPickerAction[] => {
-		const out = [pickerAction("resume", "Resume", confirmKbd(), { primary: true })];
+		const out = [pickerAction("resume", props.actionLabel ?? "Resume", confirmKbd(), { primary: true })];
 		const [deleteKey] = getKeybindings().keysFor("app.session.delete");
 		if (props.onDelete && deleteKey) out.push(pickerAction("delete", "Delete", kbdOf(deleteKey)));
 		if (props.onRename) out.push(pickerAction("rename", "Rename", "f2"));

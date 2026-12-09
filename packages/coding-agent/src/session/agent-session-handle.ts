@@ -174,6 +174,8 @@ export interface AgentSessionHandle {
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
+		/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+		cutOff?: boolean;
 		preserveCompaction?: boolean;
 		deliverQueuedMessages?: boolean;
 		detachTools?: boolean;
@@ -200,6 +202,10 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getCompactionCount(): number;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
+	/** The consulted source transcript, including sources without an artifacts namespace. */
+	getSeanceSourceFile(): string | undefined;
+	/** Artifacts directory of the consulted seance source, when this is a seance session. */
+	getSeanceSourceArtifactsDir(): string | null;
 	/**
 	 * history.db holding the session's idle recap journal; undefined: the process agent dir's. Absent on a
 	 * session homed on a subagent worker, which the task executor creates under the process agent dir.

@@ -31,6 +31,7 @@ The `archive` object exists in JavaScript and Python Eval; it is not a standalon
 - Python: same names, keyword options: `await archive.sessions(project="*", limit=50)`.
 - Prompt history holds prompts typed into the interactive editor, one row per unique prompt tagged with its latest submission's project and session; subagent tasks and SDK/RPC prompts are absent.
 - Recaps are short summaries written when an interactive session goes idle; many sessions have none.
+- For what a session concluded or verified, spawn the `seance` agent with `sourceSession` when the task tool lists it; `transcript` and `messages` keep that session's text in this context.
 - Older work? You SHOULD `search` instead of paging through `sessions`.
 - A `search` listing ending in "Transcript index is still catching up" may miss messages of recent sessions; search again shortly.
 </instruction>

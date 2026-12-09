@@ -62,6 +62,8 @@ export interface ModelPickerOptions {
 	taskModeKeys?: readonly KeyId[];
 	/** `provider/id` highlighted and preselected in task mode (current Task subagent model). */
 	taskSelector?: string;
+	/** Selection-only chrome; the caller handles the chosen selector without changing a session. */
+	selectOnly?: boolean;
 	/**
 	 * Level the untouched slider shows for `model` (clamped to its ladder): the
 	 * session's current level. An untouched pick carries the session's own

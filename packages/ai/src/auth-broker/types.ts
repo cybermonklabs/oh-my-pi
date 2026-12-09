@@ -197,6 +197,13 @@ export const AUTH_BROKER_CLIENT_VERSION_HEADER = "x-omp-version";
 /** Response header carrying the broker's omp version on every response. */
 export const AUTH_BROKER_VERSION_HEADER = "OMP-Auth-Broker-Version";
 
+/**
+ * Client accepts `identityKey` on disabled-credential summaries (`GET /v1/credentials/disabled`).
+ * Clients that predate the field validate summaries strictly and reject it, so the broker leaves
+ * it out for them.
+ */
+export const AUTH_BROKER_CAPABILITY_DISABLED_IDENTITY_KEY = "disabled-identity-key";
+
 /** Default port when none is configured. Loopback-only, no external exposure. */
 export const DEFAULT_AUTH_BROKER_BIND = "127.0.0.1:8765";
 

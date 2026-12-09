@@ -148,7 +148,7 @@ Bundled agents are embedded at build time (`src/task/agents.ts`) using text impo
 
 `EMBEDDED_AGENT_DEFS` defines:
 
-- `scout`, `reviewer`, and `security-reviewer` from prompt files
+- `scout`, `reviewer`, `security-reviewer`, and the read-only historical consultant `seance` from prompt files
 - `task` and `sonic` from the shared `task.md` body plus injected frontmatter; no bundled agent sets `prewalk` — the generic `task` agent's hand-off is armed by the `task.prewalk` setting (default off), or per agent via `/agents` / `task.agentPrewalk` / user agent frontmatter, or judged per assignment via `task.agentPrewalkAuto`
 
 Loading path:
@@ -245,13 +245,15 @@ For task dispatch, model precedence is:
 
 A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
 
+The bundled `seance` agent is separate from that routing hierarchy: its optional `model` replaces the saved source's active-role/default selectors and can be an ordered array. With no available saved selector it fails closed, without the parent's model fallback. `sourceSession` and this override are advertised only while the bundled consult is spawnable outside plan mode. A project/user agent shadowing the name is ordinary and remains subject to every per-call rule below. See [Seance](tools/task.md#seance) for source isolation and lifetime.
+
 ### Per-call `model`
 
 `task.perCallModel` decides where a model-facing call may pick its model:
 
 | Value           | Behavior                                                                                                                                                                                                    |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `off` (default) | A task item, flat call, `agent()` or `workpool()` that passes `model` fails preflight. The task schema does not advertise the field, but a sent one still reaches preflight; an empty task `model` (`""`) counts as omitted. |
+| `off` (default) | Ordinary task items, flat calls, `agent()` and `workpool()` calls passing `model` fail preflight. The bundled seance's saved-source override is separate. Hidden fields still reach preflight; a blank string or empty array counts as omitted. |
 | `eval`          | Accepted by eval `agent()` and `workpool()` only; task items behave as `off`. Use it to route a specialist (e.g. a pinned `reviewer`) from a script while ordinary delegation keeps its configured routing. |
 | `on`            | Accepted everywhere.                                                                                                                                                                                        |
 
@@ -284,6 +286,8 @@ The operator's own files stay trusted: the global config, `--config` files and u
 When per-call selection is enabled for a surface, the task/eval tool descriptions list approved role models and the narrowing allowlist. Provider-qualified role values are listed as configured, without checking availability; bare values are resolved through the current registry to exact `provider/model-id` selectors and omitted without one. Glob role values grant nothing and are not listed. The advertisement uses the same literal allowlist comparison as dispatch.
 
 A `model` for an agent with a `task.agentModelOverrides` entry fails preflight with a conflict error, so the operator's override is never silently replaced. A `model` for a mention agent whose tag names a level fails the same way, even when it repeats the tagged selector, because per-call selection would cap the user's chosen effort at `task.maxEffort` ([effort level suffix](#effort-level-suffix)).
+
+The shared per-call-model path is not accepted for the bundled seance. Its source override uses the consultation resolver instead; the exception is based on the resolved bundled definition, never the raw agent-name text.
 
 A per-call worker never moves to an unapproved main-loop model. Retry fallback, context promotion and agent prewalk are off, and an unavailable requested model or missing working credentials fails the call rather than using the parent's model. Its requests never carry a server-side fallback chain, including one a caller supplies. Factory models whose provider attaches a server-side fallback chain are not refused: the per-call request omits the chain, and a response served by another model (or carrying a fallback handoff block) fails the worker before any of its content is forwarded. Every main-loop request is checked against the current operator grants, so an extension replacement or settings change cannot move the worker to an unapproved model; a decision is reused until the settings or the model catalog change. A cold registry at preflight, or a model not yet found during background discovery, is checked again before child-session creation once discovery settles.
 
@@ -331,7 +335,10 @@ passes, credential rotation, and saved-reset restores stay inside the pool, and 
 environment, and stored API keys
 are not used; a `models.yml` `apiKey` for the provider fails the request instead of sending a pooled
 token to that endpoint. When no pooled account can serve, the request fails with `No API key for
-provider: … restricted to its OAuth account pool` instead of borrowing another account; an empty
+provider: … restricted to its OAuth account pool` instead of borrowing another account; an agent
+turn retries that failure with backoff while one of the pool's accounts is stored and active, or was
+disabled by a failure and not removed or logged out since, because such an account can come back. A
+pool whose accounts the user removed or logged out fails at once and is not retried. An empty
 list allows no account. Saved resets about to expire are still salvaged on every account, because
 salvage serves the account that holds the reset. Pools do not pick models, so model and retry-fallback policy still decide
 which provider the child calls. The pool covers every key lookup the agent makes, whatever provider

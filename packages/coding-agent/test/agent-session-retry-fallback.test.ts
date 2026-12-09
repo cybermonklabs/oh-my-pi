@@ -2079,19 +2079,13 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	describe("when a fallback candidate's provider is outside the session's account pool", () => {
-		// A session restricted to an OAuth account pool (`task.agentAccountPools`) gets a
-		// MissingApiKeyError, not `undefined`, for any provider whose pooled accounts are
-		// all unavailable. The fallback walk must treat that candidate as unavailable.
+		// A temporarily unavailable scoped OAuth pool is a MissingApiKeyError subtype.
+		// Fallback skips it just as it skips other missing credentials.
 		function poolBlockedFallback(chain: string[], settings: Record<string, unknown> = {}): FallbackRun {
 			const getApiKey = h.registry.getApiKey.bind(h.registry);
 			vi.spyOn(h.registry, "getApiKey").mockImplementation((model, sessionId, options) =>
 				model.provider === "openai-codex"
-					? Promise.reject(
-							new AIError.MissingApiKeyError(
-								model.provider,
-								`No API key for provider: ${model.provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
-							),
-						)
+					? Promise.reject(new AIError.AccountPoolUnavailableError(model.provider, sessionId))
 					: getApiKey(model, sessionId, options),
 			);
 			return h.fallback({ chains: chain, settings, respond: { [SONNET]: OVERLOADED_THROW } });

@@ -84,6 +84,7 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
+import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthropic-state";
@@ -142,13 +143,7 @@ import {
 } from "./transcript/tool-execution";
 import { formatUsageResetWindow } from "./usage-display";
 import { loadAdvisorTranscriptCosts } from "../advisor/transcript-costs";
-import {
-	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
-	type AsyncJob,
-	AsyncJobManager,
-	type AsyncJobManagerApi,
-	type NotifyBatch,
-} from "../async";
+import { type AsyncJob, AsyncJobManager, type AsyncJobManagerApi, type NotifyBatch } from "../async";
 import { planParallel } from "../auto-parallel/planner";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
@@ -240,7 +235,6 @@ import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { DaemonCompletionEvent } from "../daemon/protocol";
 import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "../memory-backend/recall-entry";
-import { shutdownMnemopiEmbedClient } from "../mnemopi/embed-client";
 import { getMnemopiSessionState, type MnemopiSessionState, setMnemopiSessionState } from "../mnemopi/state";
 import { MAGIC_KEYWORDS, type MagicKeywordContext, type MagicKeywordId } from "../modes/magic-keywords";
 import { containsMagicKeyword } from "./magic-keywords";
@@ -383,6 +377,7 @@ import type {
 	FreshSessionResult,
 	HandedOffJob,
 	ModelCycleResult,
+	OwnedJobsEnd,
 	Prewalk,
 	PromptFollowUp,
 	PromptOptions,
@@ -448,6 +443,7 @@ import {
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
+import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -462,6 +458,8 @@ import {
 	lastBatchStarted,
 	recordSessionActivation,
 	restoreTerminatedBashJobs,
+	ownedJobsAbortReason,
+	plainTurnAbortReason,
 	SESSION_EXIT_CUSTOM_TYPE,
 	type SessionExitData,
 	summarizeToolArguments,
@@ -4248,8 +4246,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * The transition also abandons an open run: nothing left can resume it, and the
 	 * transcript it belonged to is being replaced, so it closes without `agent_end`.
+	 *
+	 * Each job aborts with `reason`, so its subagents stop on a lifecycle
+	 * transition or end as `AgentSessionDisposeOptions.ownedJobsEnd` specifies.
 	 */
-	#cancelOwnAsyncJobs(reason?: unknown): void {
+	#cancelOwnAsyncJobs(reason: unknown): void {
 		if (this.#runActive) this.#closeRun();
 		if (!this.#agentId) return;
 		releaseCompletionHandles(this.#agentId);
@@ -5967,16 +5968,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// a short backoff without touching the credential pool. Model-policy 403s
 			// (plan, model policy, org restriction) also preserve the credential: the
 			// token is valid, and wiping it hides the provider from `/model` (#11275).
+			// A lookup that produced no key sent nothing to reject: the turn retries
+			// it, and wiping the stored credential would make that retry fail.
 			if (msg.stopReason === "error" && msg.provider === "github-copilot") {
 				const errorId = AIError.classifyMessage(msg);
 				const isConcurrencyCap = AIError.parseRateLimitReason(msg.errorMessage ?? "") === "CONCURRENT_LIMIT";
 				if (
 					AIError.is(errorId, AIError.Flag.AuthFailed) &&
+					msg.credentialUnavailable !== true &&
 					!AIError.is(errorId, AIError.Flag.UsageLimit) &&
 					!isConcurrencyCap &&
 					!AIError.isGitHubCopilotPolicyDenial(msg.provider, msg.errorStatus, msg.errorMessage)
 				) {
-					await this.#modelRegistry.authStorage.credentials.remove("github-copilot");
+					try {
+						await this.#modelRegistry.authStorage.credentials.remove("github-copilot");
+					} catch (error) {
+						// An auth broker older than this client cannot record the removal on a login a
+						// failure disabled: say so, and let the rest of the turn's maintenance run. The
+						// error's own text asks the user to remove the login again, but the user removed nothing.
+						if (!(error instanceof AuthBrokerRemovalNotRecordedError)) throw error;
+						this.emitNotice(
+							"warning",
+							"The auth broker must be upgraded before it can record that the rejected GitHub Copilot login was removed.",
+							CREDENTIAL_DISABLED_NOTICE_SOURCE,
+						);
+					}
 				}
 			}
 
@@ -6623,8 +6639,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return true;
 	}
 
-	/** Cancel scheduled continuations; `reason` labels a continuation already running, as `agent.abort(reason)` does. */
-	async #cancelPostPromptTasks(reason?: string): Promise<void> {
+	/**
+	 * Cancel scheduled continuations. `reason` is the abort reason of a continuation already
+	 * running, as `agent.abort(reason)` gives its turn: its text labels the turn's end, and its
+	 * kind ({@link turnAbortKind}) stops a sync subagent of that turn or cuts it off. Give the
+	 * reason the turn's own abort gives, or the platform's reason marked with its kind.
+	 */
+	async #cancelPostPromptTasks(reason: string | DOMException): Promise<void> {
 		this.#postPromptTasksAbortController.abort(reason);
 		this.#postPromptTasksAbortController = new AbortController();
 		this.#ttsr.resolveResume();
@@ -7725,20 +7746,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#disposeCall;
 	}
 
-	async #disposeOwnedAsyncJobs(): Promise<void> {
+	/** Ends the jobs this session owns as it is disposed, the way `ownedJobsEnd` says ({@link OwnedJobsEnd}). */
+	async #disposeOwnedAsyncJobs(ownedJobsEnd: OwnedJobsEnd | undefined): Promise<void> {
 		// Unregister before cancelling: a job completing during teardown must
 		// dead-letter rather than enqueue a follow-up into a disposing session.
 		this.#unregisterAsyncDeliverySink?.();
 		this.#unregisterAsyncDeliverySink = undefined;
 		const manager = this.#ownedAsyncJobManager;
-		// The shutdown reason is reserved for the top-level session that OWNS the
-		// manager — the genuine process/handled-shutdown path — so the task
-		// executor parks (rather than tombstones) interrupted subagents. A
-		// subagent session dispose (e.g. `release({ tombstone: true })` during an
-		// explicit hard kill) leaves `#ownedAsyncJobManager` undefined and must
-		// propagate a generic cancellation so its nested children stay terminal.
-		this.#cancelOwnAsyncJobs(manager ? ASYNC_JOB_MANAGER_SHUTDOWN_REASON : undefined);
+		// The kind of the session's end reaches the subagents of its jobs (eval `agent()`
+		// handles, workpool batches; {@link turnAbortKind}): the dispose says it
+		// ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
+		const reason = ownedJobsAbortReason(ownedJobsEnd);
+		this.#cancelOwnAsyncJobs(reason);
 		if (!manager) return;
+		// A stop ends every job still running on the manager this session owns, its subagents'
+		// own jobs too: the manager's dispose would cut them off with its shutdown reason before
+		// each subagent's own stop reaches them.
+		if (ownedJobsEnd === "stop") manager.cancelAll(undefined, reason);
 
 		try {
 			const drained = await manager.dispose({ timeoutMs: 3_000 });
@@ -7850,18 +7874,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #disposeMnemopi(
-		state: MnemopiSessionState | undefined,
-		consolidateTimeoutMs: number | undefined,
-	): Promise<void> {
-		try {
-			await state?.dispose({ timeoutMs: consolidateTimeoutMs });
-		} finally {
-			// Consolidation may embed final memories, so drop the embedding-server connection only afterward.
-			await shutdownMnemopiEmbedClient();
-		}
-	}
-
 	/**
 	 * Retains the turns Hindsight's auto-retain left behind (it waits for `retainEveryNTurns`
 	 * new turns). Bounded like Mnemopi's consolidation, by default the interactive shutdown
@@ -7919,11 +7931,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
 		this.#fallbackExtensionTimers?.clearAll();
-		this.abortRetry();
+		// A dispose that says `"stop"` stops the turn, also one waiting to retry, so `omp --restore`
+		// leaves it ({@link AgentSessionDisposeOptions.ownedJobsEnd}). Any other dispose cuts it off,
+		// so `omp --restore` goes on with it: a turn waiting to retry keeps its failed attempt, and a
+		// process exit labels a turn still in flight as interrupted. The reason says the kind to a
+		// sync subagent of the turn or of a continuation already running.
+		const stop = options.ownedJobsEnd === "stop";
+		this.#recovery.abortRetry({ cutOff: !stop });
 		this.abortCompaction();
-		// A process ending under a turn still in flight cuts it off instead of
-		// stopping it: label it as interrupted so `omp --restore` goes on with it.
-		const abortReason = cutsTurnOff(options.reason) ? INTERRUPTED_TURN_ERROR : undefined;
+		const abortReason = stop
+			? plainTurnAbortReason("stop")
+			: cutsTurnOff(options.reason)
+				? INTERRUPTED_TURN_ERROR
+				: plainTurnAbortReason("cutOff");
 		const postPromptDrain = this.#cancelPostPromptTasks(abortReason);
 		this.agent.abort(abortReason);
 		try {
@@ -7958,14 +7978,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		releaseShellSessions(this.sessionManager.getSessionId());
 		const results = await Promise.allSettled([
-			this.#disposeOwnedAsyncJobs(),
+			this.#disposeOwnedAsyncJobs(options.ownedJobsEnd),
 			this.#eval.disposeKernels(),
 			this.#releaseOwnedBrowserTabs(this.#eval.getKernelOwnerId()),
 			this.#releaseOwnedComputerSessions(this.#eval.getKernelOwnerId()),
 			this.#disconnectOwnedMcp(),
 			advisorRecorderClosed,
 			hindsightState?.flushRetainQueue() ?? Promise.resolve(),
-			this.#disposeMnemopi(mnemopiState, options.mnemopiConsolidateTimeoutMs),
+			mnemopiState?.dispose({ timeoutMs: options.mnemopiConsolidateTimeoutMs }) ?? Promise.resolve(),
 			sharpshooterFlushed,
 		]);
 		for (const result of results) {
@@ -8182,8 +8202,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		//     re-deliver stale tool output into the cleared conversation
 		//     (mirrors newSession()).
 		this.#promptGeneration++;
-		await this.#cancelPostPromptTasks();
-		this.#cancelOwnAsyncJobs();
+		await this.#cancelPostPromptTasks(plainTurnAbortReason("stop"));
+		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 
 		// Drop the conversation: messages, queued steers/follow-ups, pending tool
 		// calls, and error state. agent.reset() keeps the model and system prompt.
@@ -10375,7 +10395,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 		} catch (error) {
 			turnError = error;
-			if (error instanceof AgentStartPolicyChangedError || error instanceof PromptPreflightError) {
+			// A refusal before dispatch hands the prompt back; a pool's refusal is its own error.
+			if (
+				error instanceof AgentStartPolicyChangedError ||
+				error instanceof PromptPreflightError ||
+				error instanceof AIError.AccountPoolUnavailableError
+			) {
 				this.#reportDroppedPrompt(typedText, options, followUps);
 			}
 			throw error;
@@ -10941,16 +10966,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 
-			// Validate API key; a provider without one walks the retry fallback chain first.
-			// A `!command` key that produced nothing is left to the turn, whose resolver
-			// fails retryably so auto-retry covers the helper.
-			const apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+			// Validate API key. A key that may come back without the user configuring
+			// one (a `!command` apiKey that produced nothing, stored credentials that
+			// cannot serve now, including an OAuth account pool none of whose accounts
+			// can) is left to the turn, whose resolver fails retryably so auto-retry
+			// covers it. Any other provider without a key, a pool whose credentials the
+			// user removed included, walks the retry fallback chain first; a pool that
+			// refuses then names itself, not the provider.
+			let apiKey: string | undefined;
+			let poolRefusal: AIError.AccountPoolUnavailableError | undefined;
+			try {
+				apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+			} catch (error) {
+				if (!(error instanceof AIError.AccountPoolUnavailableError)) throw error;
+				poolRefusal = error;
+			}
 			if (
 				!apiKey &&
-				!this.#modelRegistry.retriesFailedCommandKey(model.provider) &&
+				!(await this.#modelRegistry.missingKeyMayRecover(model.provider, this.sessionId, setupAbort.signal)) &&
 				!(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))
 			) {
 				if (setupAbort.signal.aborted) return false;
+				if (poolRefusal) throw poolRefusal;
 				throw new PromptPreflightError(
 					`No API key found for ${model.provider}.\n\n` +
 						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
@@ -13837,7 +13874,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abortForRewind(): Promise<void> {
 		await this.withQueueDrainPaused(async () => {
 			await this.abort({ reason: USER_INTERRUPT_LABEL });
-			this.#cancelOwnAsyncJobs();
+			this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 			await Promise.all([
 				this.waitForIdle(),
 				this.waitForAdmittedSubmissions(),
@@ -13865,10 +13902,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * message's `errorMessage`. Interrupt reasons (`USER_INTERRUPT_LABEL` for a person and
 	 * `AGENT_KILL_LABEL` for a parent agent's kill) also flag the abort as deliberate. Omit it for
 	 * internal/lifecycle aborts.
+	 *
+	 * The abort stops a turn waiting to retry: the turn ends with an aborted record
+	 * after its failed attempt, and `omp --restore` leaves it. That is right when
+	 * whoever aborts takes the aborted result: the user's stop, or an owner whose
+	 * own turn goes on. `cutOff` is for a session that is going away instead. The
+	 * agent's abort reason tells the turn's tools which it is ({@link turnAbortKind}),
+	 * so a sync subagent stops or is cut off with its parent.
 	 */
 	async abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
+		/**
+		 * The session's process is going away (an exit, a signal, a shutdown): a turn
+		 * waiting to retry is cut off, not stopped, and keeps its failed attempt as its
+		 * tail, so `omp --restore` goes on with it. The interrupted-turn reason
+		 * (`INTERRUPTED_TURN_ERROR`), which a shutdown gives, cuts the turn off too; a
+		 * cut-off gives no other reason.
+		 */
+		cutOff?: boolean;
 		/** Force queued user follow-ups into the continuation after a user interrupt. */
 		deliverQueuedMessages?: boolean;
 		/**
@@ -13881,6 +13933,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		preserveCompaction?: boolean;
 	}): Promise<void> {
 		const userInterrupt = isInterruptReason(options?.reason);
+		const cutOff = options?.cutOff === true || options?.reason === INTERRUPTED_TURN_ERROR;
 		this.#pendingAbortErrorId = userInterrupt ? AIError.create(AIError.Flag.UserInterrupt) : undefined;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session. A paused run counts:
@@ -13912,7 +13965,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#abortAutolearnCapture();
 			for (const controller of this.#usagePreflightAbortControllers) controller.abort();
 			for (const controller of this.#commandAbortControllers) controller.abort(options?.reason);
-			this.abortRetry();
+			this.#recovery.abortRetry({ cutOff });
 			this.#promptGeneration++;
 			// Cancel any awaited pre-dispatch setup (e.g. Hindsight auto-recall) so the
 			// admitted submission unwinds now instead of at the recall timeout (#12668).
@@ -13930,11 +13983,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} else {
 				manualCompactionCleanup = this.#maintenance.abortCompaction(options?.reason);
 			}
+			// Without a reason of the caller's, the reason still says whether this stops the turn or cuts it off,
+			// to the turn and to a continuation already running, which aborts first (`AbortSignal.any` keeps it).
+			// An eval cell of the turn aborts first too, from the eval abort below: it gets the same reason.
+			const turnAbortReason = options?.reason ?? plainTurnAbortReason(cutOff ? "cutOff" : "stop");
 			this.abortBash();
-			this.abortEval();
+			this.abortEval(turnAbortReason);
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
-			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
-			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
+			const postPromptDrain = this.#cancelPostPromptTasks(turnAbortReason);
+			this.agent.abort(turnAbortReason, { detachTools: options?.detachTools });
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
@@ -13944,8 +14001,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// agent_end is awaited: a message_end stalled in an extension hook would
 			// otherwise hold /new and every abort for the full handler timeout.
 			await this.#drainAgentEndMaintenance();
-			this.abortRetry();
-			await this.#cancelPostPromptTasks();
+			this.#recovery.abortRetry({ cutOff });
+			await this.#cancelPostPromptTasks(turnAbortReason);
 			// `/compact` disconnects the agent subscription until its finally block.
 			// Do not let abort-and-replace callers start a new prompt before that cleanup
 			// finishes, or the replacement turn's events are neither forwarded nor persisted.
@@ -14037,7 +14094,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const disconnectGeneration = this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
 		await this.abort();
-		this.#cancelOwnAsyncJobs();
+		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -15237,7 +15294,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	// Auto-Retry
 	// =========================================================================
 
-	/** Cancel an in-progress retry. */
+	/** Cancel an in-progress retry: the user stops the turn, so it ends as aborted and `omp --restore` leaves it. */
 	abortRetry(): void {
 		this.#recovery.abortRetry();
 	}
@@ -15287,8 +15344,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * runs again: its effects may have landed (a `pkill` that took this process down
 	 * would take the restored one down too). Nor does a batch holding a call whose
 	 * subagents go on as background jobs (`continuing`); a hidden notice names those
-	 * subagents instead. A turn that finished, failed, or the user interrupted stays
-	 * as it is.
+	 * subagents instead. A turn whose provider key could not be resolved is retried
+	 * the same way, even after a normal exit: nothing was sent, and a worker that
+	 * exits on it has nothing else to resume it. A turn that finished, failed
+	 * otherwise, or the user interrupted stays as it is.
 	 *
 	 * @returns whether a continuation was scheduled; false while a turn runs, without
 	 * a model, or with nothing left unfinished.
@@ -15401,10 +15460,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Cancel running Python execution.
+	 * Cancel running eval executions (user Python, eval tool cells) with `reason`, by
+	 * default the platform's reason marked as a stop: a sync subagent a cell started
+	 * stops or is cut off by its kind ({@link turnAbortKind}).
 	 */
-	abortEval(): void {
-		this.#eval.abort();
+	abortEval(reason: unknown = plainTurnAbortReason("stop")): void {
+		this.#eval.abort(reason);
 	}
 
 	/** Whether a Python execution is currently running */
@@ -16088,7 +16149,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// results would otherwise land in the resumed transcript. Cancelled after the cwd and
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
-			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
@@ -16467,7 +16528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 
 		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
+		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -16601,7 +16662,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const promotedImages = await this.#normalizeImagesForModel(images);
 
 		await withTimeout(
-			this.#cancelPostPromptTasks(),
+			this.#cancelPostPromptTasks(plainTurnAbortReason("stop")),
 			POST_PROMPT_DRAIN_TIMEOUT_MS,
 			"Timed out draining post-prompt tasks before /btw branch",
 		);
@@ -16617,7 +16678,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();
 		const bashTransition = this.#bash.beginSessionTransition();
-		this.#cancelOwnAsyncJobs();
+		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -17144,7 +17205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isIdle: () => !this.isStreaming,
 			hasQueuedMessages: () => this.queuedMessageCount > 0,
 			abort: () => {
-				this.agent.abort();
+				this.agent.abort(plainTurnAbortReason("stop"));
 			},
 			settings: this.settings,
 			ui: uiContext,

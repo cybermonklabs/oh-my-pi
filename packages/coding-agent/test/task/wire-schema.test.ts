@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
 import { getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
+import { seanceTaskSchemaFields } from "@oh-my-pi/pi-coding-agent/task/seance";
 import { oneLineLabel } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
 
@@ -52,7 +53,7 @@ describe("task wire schema", () => {
 		expect(taskSchema({ ...payload, ...stale, agent: "scout" })).toEqual({ ...payload, agent: "scout" });
 	});
 
-	it("rejects model arrays for the per-call model field", () => {
+	it("rejects model arrays outside the seance fields", () => {
 		const schema = getTaskSchema({
 			isolationEnabled: false,
 			batchEnabled: false,
@@ -67,22 +68,44 @@ describe("task wire schema", () => {
 		["isolated fast path", { isolationEnabled: true, batchEnabled: true }],
 		["custom default agent", { isolationEnabled: false, batchEnabled: true, defaultAgent: "scout" }],
 		["isolated custom default agent", { isolationEnabled: true, batchEnabled: true, defaultAgent: "scout" }],
-	] as const)("deletes stale keys from batch items but keeps model (%s)", (_path, options) => {
-		const batch = getTaskSchema(options);
-		const task = { name: "DbMigrator", task: "x", solutionSpace: "c", model: "p/m" };
-		const items = parsedItems(
-			batch({
-				context: "ctx",
-				tasks: [
-					{ ...task, role: "stale" },
-					{ agent: "reviewer", task: "y", solutionSpace: "c" },
-				],
-			}),
-		);
-		expect(items).toEqual([
-			{ ...task, agent: "defaultAgent" in options ? options.defaultAgent : "task" },
-			{ agent: "reviewer", task: "y", solutionSpace: "c" },
-		]);
+	] as const)(
+		"deletes stale batch keys but retains gated model and sourceSession for preflight (%s)",
+		(_path, options) => {
+			const batch = getTaskSchema(options);
+			const task = { name: "DbMigrator", task: "x", solutionSpace: "c", model: "p/m", sourceSession: "source-id" };
+			const items = parsedItems(
+				batch({
+					context: "ctx",
+					tasks: [
+						{ ...task, role: "stale" },
+						{ agent: "reviewer", task: "y", solutionSpace: "c" },
+					],
+				}),
+			);
+			expect(items).toEqual([
+				{ ...task, agent: "defaultAgent" in options ? options.defaultAgent : "task" },
+				{ agent: "reviewer", task: "y", solutionSpace: "c" },
+			]);
+		},
+	);
+
+	it("advertises model arrays only with the consultation source fields", () => {
+		const schema = getTaskSchema({
+			isolationEnabled: false,
+			batchEnabled: false,
+			seanceFields: seanceTaskSchemaFields,
+		});
+		const payload = {
+			agent: "seance",
+			task: "Read the source.",
+			solutionSpace: "c",
+			sourceSession: "source-id",
+			model: ["p/a", "p/b"],
+		};
+		expect(schema(payload)).toEqual(payload);
+		const wire = schema.toJsonSchema();
+		expect(wire.properties).toHaveProperty("sourceSession");
+		expect(wire.properties).toHaveProperty("model");
 	});
 
 	it("rejects a batch-level specialist instead of silently spawning the default agent", () => {

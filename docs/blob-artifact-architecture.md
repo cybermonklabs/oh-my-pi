@@ -49,6 +49,8 @@ The spill root is `resolveLocalRoot()`: `<session-dir>/local`, except that Windo
 
 Subagents adopt the parent `ArtifactManager`; parent and subagent tree share one `local://` root and one numeric spill ID space.
 
+The bundled seance consult is the exception: its transcript points at `seanceSource`, and it never adopts the caller's artifact manager or copies source artifacts. Its own spill manager reserves the ids already in the source's `local://` root. Reads missing in the consult's own root fall back to that source root read-only; creation and writes stay in the consult's own root. Its `history://` and `agent://` readers are source-scoped, including same-id collisions with live agents.
+
 ## ID and name allocation schemes
 
 ### Blob IDs: content hash
@@ -217,6 +219,8 @@ ID implications after fork:
 Blob implications after fork:
 
 - blobs are global and content-addressed, so no blob directory copy is required.
+
+`SessionManager.forkFrom(..., { seance: true })` does not copy artifacts, irrespective of `copyArtifacts`; source initialization is made inert and additional roots are dropped. Persistent callers retain one consult transcript/result alongside sibling outputs. With a temporary caller artifacts lease, `releaseAfterRunEnd` holds lifecycle removal until result publication and deferred session shutdown are finished, then removes/unregisters the directory once. The release path does not also retain a second cleanup closure.
 
 ### Move to new cwd
 

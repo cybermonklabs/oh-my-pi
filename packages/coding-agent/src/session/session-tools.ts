@@ -86,6 +86,8 @@ import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridg
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveToolWireName } from "../utils/tool-wire-name";
+import { plainTurnAbortReason } from "./exit-diagnostics";
+
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionEntry } from "./session-entries";
@@ -611,7 +613,7 @@ export class SessionTools {
 		isIdle: () => !this.#host.isStreaming(),
 		hasQueuedMessages: () => this.#host.queuedMessageCount() > 0,
 		abort: () => {
-			this.#host.agent.abort();
+			this.#host.agent.abort(plainTurnAbortReason("stop"));
 		},
 		settings: this.#host.settings,
 		localProtocolOptions: this.#host.localProtocolOptions(),

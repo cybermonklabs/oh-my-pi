@@ -180,6 +180,88 @@ describe("SessionManager.forkFrom", () => {
 		expect(await Bun.file(path.join(skipped.artifactsDir, "1.read.log")).exists()).toBe(false);
 	});
 
+	it("forks a seance in place: source untouched, history kept, startup contracts inert, artifacts not copied", async () => {
+		// If this regresses, a consult revives with the source's unrestricted startup contract, copies or writes the
+		// source's artifacts, inherits its workspace roots, or names one of its own spills like an inherited one.
+		using tempDir = TempDir.createSync("@omp-session-seance-fork-");
+		const cwd = path.join(tempDir.path(), "project");
+		await fs.mkdir(cwd, { recursive: true });
+		const sourceFile = path.join(tempDir.path(), "sessions", "source.jsonl");
+		const sourceArtifactsDir = sourceFile.slice(0, -".jsonl".length);
+		await Bun.write(path.join(sourceArtifactsDir, "local", "0.log"), "source spill 0");
+		await Bun.write(path.join(sourceArtifactsDir, "local", "4.log"), "source spill 4");
+		const sourceHeader: SessionHeader = {
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "source-session",
+			timestamp,
+			cwd,
+			additionalDirectories: [path.join(tempDir.path(), "parent-workspace")],
+		};
+		const inheritedInit = {
+			type: "session_init",
+			id: "inherited-init",
+			parentId: null,
+			timestamp,
+			systemPrompt: ["unrestricted source prompt"],
+			task: "unrestricted source task",
+			tools: ["read", "write", "task"],
+			agent: "task",
+			spawns: "*",
+		};
+		const request = message("witness-request", "inherited-init", user("early request before resume"));
+		const laterInit = {
+			...inheritedInit,
+			id: "later-inherited-init",
+			parentId: "witness-request",
+			systemPrompt: ["later unrestricted resume prompt"],
+		};
+		const laterMessage = message("later-source-message", "later-inherited-init", user("later source turn"));
+		const sourceText = `${[sourceHeader, inheritedInit, request, laterInit, laterMessage]
+			.map(entry => JSON.stringify(entry))
+			.join("\n")}\n`;
+		await Bun.write(sourceFile, sourceText);
+
+		const forkFile = path.join(tempDir.path(), "forks", "seance.jsonl");
+		const forked = await SessionManager.forkFrom(sourceFile, cwd, undefined, undefined, {
+			seance: true,
+			trigger: "task",
+			suppressBreadcrumb: true,
+			sessionFile: forkFile,
+			resetInheritedCost: true,
+			repairInterruptedTail: true,
+		});
+		try {
+			expect(await fs.readFile(sourceFile, "utf8")).toBe(sourceText);
+			const asSourceInit = { type: "custom", customType: "source_session_init" };
+			expect(await loadHistory(forkFile)).toEqual([
+				{ ...asSourceInit, id: inheritedInit.id, parentId: null, timestamp, data: inheritedInit },
+				request,
+				{ ...asSourceInit, id: laterInit.id, parentId: laterInit.parentId, timestamp, data: laterInit },
+				laterMessage,
+			] as unknown as SessionEntry[]);
+			// Revival reads the header's source pointer and finds no inherited contract to resurrect.
+			expect(await SessionManager.peekSessionInit(forkFile)).toMatchObject({
+				seanceSource: path.resolve(sourceFile),
+				init: null,
+			});
+			expect(forked.getSeanceSourceArtifactsDir()).toBe(sourceArtifactsDir);
+			expect(forked.getSeanceSourceLocalRoot()).toBe(path.join(sourceArtifactsDir, "local"));
+			expect(forked.getAdditionalDirectories()).toEqual([]);
+			await expect(fs.stat(forkFile.slice(0, -".jsonl".length))).rejects.toMatchObject({ code: "ENOENT" });
+
+			// The consult's own spill goes past the source's ids into its own root; the source root is unchanged.
+			expect(await forked.saveArtifact("consult spill")).toBe("5");
+			expect(await Bun.file(path.join(forkFile.slice(0, -".jsonl".length), "local", "5.log")).text()).toBe(
+				"consult spill",
+			);
+			expect((await fs.readdir(path.join(sourceArtifactsDir, "local"))).toSorted()).toEqual(["0.log", "4.log"]);
+		} finally {
+			await forked.close();
+		}
+		expect(await fs.readFile(sourceFile, "utf8")).toBe(sourceText);
+	});
+
 	it("does not treat an extensionless source's parent directory as artifacts", async () => {
 		using tempDir = TempDir.createSync("@omp-session-fork-extensionless-");
 		const source = await writeSource(tempDir.path(), "extensionless-source", [], "source");

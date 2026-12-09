@@ -6,6 +6,7 @@ This document describes operator-visible behavior for session export, sharing, c
 
 - [`src/slash-commands/builtin-collaboration.ts`](../packages/coding-agent/src/slash-commands/builtin-collaboration.ts) — export/dump/share command specs
 - [`src/slash-commands/builtin-lifecycle.ts`](../packages/coding-agent/src/slash-commands/builtin-lifecycle.ts) — lifecycle command specs
+- [`src/slash-commands/seance.ts`](../packages/coding-agent/src/slash-commands/seance.ts) — historical consultation and selection-only pickers
 - [`src/modes/controllers/command-controller.ts`](../packages/coding-agent/src/modes/controllers/command-controller.ts) — TUI execution
 - [`src/modes/controllers/selector-controller.ts`](../packages/coding-agent/src/modes/controllers/selector-controller.ts) — resume/import picker and cwd transition
 - [`src/session/agent-session.ts`](../packages/coding-agent/src/session/agent-session.ts)
@@ -31,6 +32,7 @@ This document describes operator-visible behavior for session export, sharing, c
 | `/fork`                                   | Interactive slash command    | Yes (active session identity changes)         | Creates new session file and switches current session to it (persistent mode only)                                                                                           | Copies artifact directory to new session namespace when present                     |
 | `/fork pane`, `/fork window`, `/fork tab` | Interactive slash command    | No (parent session retained)                  | Opens a child OMP process from the flushed current transcript in a multiplexer pane/group (tmux window, Zellij/Herdr/Orca tab, or CMUX workspace)                            | Child receives a separate forked session                                            |
 | `--fork <id\|path>`                       | CLI startup                  | Yes after session creation                    | Creates a new session fork from the selected source into current cwd/session dir                                                                                             | Copies source artifacts recursively by default                                      |
+| `/seance [id\|path] [--model selector]` | Interactive slash command | No (active session and model unchanged) | Forks only the selected saved transcript into a read-only consultant under the caller | Reads source artifacts in place; publishes one consult result |
 | `/resume [id\|@claude\|@codex]`           | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                | None                                                                                |
 | `--resume`                                | CLI startup picker           | Yes after session creation                    | Opens selected existing session file (picker opens in current-folder scope; the global list is preloaded only for the empty-everything early exit and instant Tab switching) | None                                                                                |
 | `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory (protocol modes open it in place, except a session from a removed worktree)       | None                                                                                |
@@ -415,6 +417,16 @@ Startup `--fork` is resolved before normal session creation:
 
 Use `--prompt-cache-key <key>` to pin the provider prompt-cache identity explicitly and independently from both the OMP session id and `--provider-session-id`. `--provider-session-id` continues to control provider session/routing headers and sticky credential selection; `--prompt-cache-key` controls the OpenAI Responses `prompt_cache_key` payload where supported.
 
+## Seance
+
+`/seance [id|path] [--model selector]` consults a saved session without resuming it. With no source it opens a selection-only session picker: selecting closes that picker before model choice, without rename/delete/pin actions or changing the active session. A source with a saved model offers that choice or a one-off model picker; a source without one opens the one-off picker directly. Picking or cancelling there never changes the host's active model, thinking level, quick roles, or Task defaults.
+
+Source reads are lock-free. Resolution checks the caller's artifact tree, current-project session ids, then cross-project filenames; ambiguous selectors fail. The source's selected branch supplies active-role/default model fallbacks. Explicit `--model` overrides them; unavailable saved models require an available explicit choice, never the host's model fallback.
+
+The consult forks only the source transcript, records `seanceSource`, and reads source descendant histories, saved outputs, and inherited `local://` spills in place. Every inherited startup contract becomes an inert `source_session_init` entry. Additional roots and caller/source capabilities are excluded; ready consults persist their own restricted prompt/model/tools for revival. Source bytes and artifacts stay unchanged. Repeated consults add one transcript/result each rather than recursively copying the artifact tree.
+
+The task entry point is `agent: "seance", sourceSession: ...`; see [task consultation](tools/task.md#seance) for validation, usage attribution, follow-ups, and release ownership. Temporary consult artifacts are removed once, after final result publication and any deferred session cleanup, when their agent is released.
+
 ## Resume and continue
 
 ## Interactive `/resume [value]`
@@ -486,30 +498,113 @@ foreground `task` call like the job manager's shutdown of a background one: it
 aborts the subagent's run the same way and disposes it with a process exit, as the
 lifecycle teardown does for a revived agent's turn.
 
+A top-level session that ends while the process goes on (an ACP session's close,
+the end of a `/security` scan) stops the turns of the subagents under it, a first run's or a
+revived agent's, then releases those subagents: no process exit is recorded,
+`--restore` leaves them, and none of them stays live after the session's end.
+The subagents of the other sessions the process serves go on.
+
 1. **Subagents first.** Every persisted subagent transcript under the session
    (`<session>/<AgentId>.jsonl`, nested ones included) that its process left
-   mid-turn, that was not killed (no tombstone) and that a cold revive can rebuild
+   mid-turn, or whose turn ended because its provider key could not be resolved
+   (see below), that was not killed (no tombstone), that has no subagent above it
+   that was killed or stopped (see below), and that a cold revive can rebuild
    (a `session_init` contract, not isolated) runs one more monitored turn as a
    background job of its parent, under the subagent's id. The lifecycle reviver
    rebuilds it from its transcript, the turn goes on as below, and the parent
    receives the result as the job's ordinary `async-result`, so a parent waiting on
-   that job finds it again.
+   that job finds it again. A subagent is judged by the branch its transcript
+   selects, as its own session reopens it: a turn on another branch (an abandoned
+   turn, or a `/clear` that was rolled back) does not count. It must also belong to
+   its parent's current conversation: a `task` result on the parent's active branch,
+   after the parent's last `/clear`, names it. A subagent whose `task` result sits
+   before that `/clear`, or on a branch the parent left, is work the parent left
+   behind: it is not relaunched, and neither are the subagents it spawned. When no
+   `task` result names a subagent (the parent's process ended inside the call that
+   spawned it), it belongs when its transcript began after that `/clear`.
 2. **Then the session's own turn** (`AgentSession.restoreInterruptedTurn`). A turn
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
-   abort ends it. That turn is then retried as `/retry` does: a batch whose every
-   call was cut off runs again; otherwise the model answers from where the
+   abort ends it. That turn is then retried as `/retry` does: a batch whose calls
+   were all cut off before any started runs again; otherwise the model answers from where the
    transcript stops. A batch holding a `task` call whose subagents went on in step 1
    (matched through the `parentToolCallId` in their `session_init`) never runs
    again, which would spawn them twice: a hidden `restored-subagents` notice names
    them, and the model answers from the cut-off results. Restored subagents get the
    same rule for their own children.
 
-Nothing is continued when the last turn finished, failed, or the user interrupted
+A turn that ended because no request could resolve its provider key, even after
+its retries (a `!command` apiKey that produced nothing, stored credentials that
+were disabled or cannot serve, or that could not be read, an OAuth account pool
+with no account that can serve, a failed OAuth refresh), is retried too,
+whatever exit followed it: nothing was sent, and a subagent's process exits
+normally on such a turn. Such a subagent's parent got the failed result at once,
+so the subagent is relaunched only while its parent still waits on it, judged
+by its own parent's current conversation (after that parent's last `/clear`, on
+its active branch): a sync subagent while no `task` result there settles it, a
+background one while no delivery of its job's result (an `async-result` message,
+or a `wait` that returned the settled job) is there. When the parent's process
+ended inside a sync call, the call recorded no result, or one that settles
+nothing: the result of a run that exit cut off (`aborted`) or that was lost with
+its worker thread (`workerLost`), followed at most by the record that ends the
+turn as the process goes away. That record is the interrupted-turn abort, which
+exit recovery writes and a dispose for the process exit leaves, or an abort
+without a reason (`Request was aborted`), which a dispose for a quit, `/restart`
+or a signal leaves. Any other assistant message after such a result (a reply, an
+error, the user's stop) is a turn the parent took after reading it, as when a
+worker crashed while the parent ran on: the result then settles the subagent.
+The `task` result that only started a background job settles nothing, nor does
+a result written before the subagent's last turn began (its task prompt, or the
+message that woke it again): that result answered an earlier turn, and the
+parent waits on this one. A parent that holds the failed result acts on it
+itself.
+
+An abort while such a turn waits to retry ends it or leaves it by who gets its
+result:
+
+- A stop by whoever gets the result ends the turn with an aborted record ("Retry
+  cancelled") after its failed attempt, and `--restore` leaves it: the user's stop
+  (Esc, or an RPC `abort` or `abort_retry`), or the task executor ending a
+  subagent's run (its request budget, its time limit, or a `yield` that waits on
+  its jobs), whose parent gets the aborted result. The owner's cancel of a
+  background job stops the subagent the job runs. A dispose while the process goes
+  on stops it too: a kill, a park, or the end of a top-level session whose process
+  goes on, with the subagents under it that the end releases.
+- A process exit or shutdown cuts the turn off instead, and `--restore` goes on
+  with it: the session's dispose (a quit, a signal, `/restart`), an abort with
+  `cutOff` or with `INTERRUPTED_TURN_ERROR` (the reason a shutdown gives), and the
+  owner's shutdown of its subagents.
+- A sync subagent follows its parent's turn, whose abort reason says which it is:
+  any stop of the parent (the user's, one the session makes itself such as `/new`,
+  or the task executor's stop of a parent subagent) stops it too, and the
+  parent's process exit or shutdown cuts it off. An abort reason that says
+  neither cuts it off.
+- A subagent's own jobs (its eval `agent()` handles, its workpool batches) follow
+  how it ended: its kill, its park, or the end of its run after a stop or a finish,
+  stops their subagents; its parent's process exit cuts them off, whether the
+  subagent is idle or running (which also cuts off the jobs that a follow-up or IRC
+  wake turn of an idle subagent started). Only the process exit cuts them off: a
+  top-level session that ends while the process goes on (an ACP session's close,
+  the end of a `/security` scan or another helper session, a headless session that
+  a failed `/move` ends) stops them instead, and a turn such a subagent still runs,
+  its own background jobs and their subagents' jobs too, so no process exit is
+  recorded for their subagents and `--restore` does not relaunch them. A vibe
+  worker's turn and its own jobs stop at its parent's teardown and at a
+  switch of the parent session, so `--restore` does not relaunch a vibe turn. A
+  `/tan` clone's own jobs follow its background job: a cancel of the job, or the
+  tan's finish, stops them, and the parent's process exit cuts them off.
+  `--restore` also leaves every subagent under a subagent that was
+  killed or whose last turn a stop ended (the user's interrupt, or "Retry
+  cancelled"), even one that a cancel without a reason cut off. The session itself
+  is no such ancestor: its own stop leaves its background jobs running.
+
+Nothing else is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it
-interrupted). `--restore` is interactive only, takes no prompt, and cannot be
-combined with `--continue`, `--fork`, imports, `--goal` or `--no-session`.
+interrupted). Nothing behind a `/clear` is restored, not even a turn whose key
+could not be resolved: the user ended that conversation. `--restore` is
+interactive only, takes no prompt, and cannot be combined with `--continue`,
+`--fork`, imports, `--goal` or `--no-session`.
 `/restart` drops a launch `--restore` like the other one-shot selectors and adds
 its own for the current session.
 

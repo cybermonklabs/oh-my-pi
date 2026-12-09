@@ -88,7 +88,7 @@ Run one agent synchronously.
 {% endif %}
 {% endif %}
 
-Shared edits need one integration owner; give each task its files{% if not batchEnabled %} and interfaces{% endif %}.
+{% if seanceGuidance %}{{ seanceGuidance }}{% endif %}Shared edits need one integration owner; give each task its files{% if not batchEnabled %} and interfaces{% endif %}.
 Tasks NEVER run full builds or whole test suites mid-flight; you run those once at the join. A check scoped to the task's own files that finishes in seconds is fine.
 
 # Available Agents

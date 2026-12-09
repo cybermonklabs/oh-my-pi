@@ -38,6 +38,42 @@ export function isTaskToolDetails(value: unknown): value is TaskToolDetails {
 	);
 }
 
+/** Subagent ids in persisted task results and nested in-flight snapshots. */
+export function taskCardAgentIds(details: unknown): string[] {
+	if (typeof details !== "object" || details === null) return [];
+	const ids: string[] = [];
+	const seen = new Set<unknown>();
+	const pushId = (item: unknown): void => {
+		if (typeof item !== "object" || item === null || !("id" in item)) return;
+		const id = item.id;
+		if (typeof id === "string" && id.length > 0 && !ids.includes(id)) ids.push(id);
+	};
+	const collectDetails = (value: unknown, depth: number): void => {
+		if (typeof value !== "object" || value === null || depth > 8) return;
+		if (seen.has(value)) return;
+		seen.add(value);
+		collectList("results" in value ? value.results : undefined, depth);
+		collectList("progress" in value ? value.progress : undefined, depth);
+	};
+	const collectList = (value: unknown, depth: number): void => {
+		if (!Array.isArray(value)) return;
+		for (const item of value) {
+			pushId(item);
+			if (typeof item !== "object" || item === null || seen.has(item)) continue;
+			seen.add(item);
+			const nested: unknown = "extractedToolData" in item ? item.extractedToolData : undefined;
+			if (typeof nested === "object" && nested !== null && "task" in nested) {
+				const tasks = nested.task;
+				if (Array.isArray(tasks)) for (const task of tasks) collectDetails(task, depth + 1);
+			}
+			collectDetails("inflightTaskDetails" in item ? item.inflightTaskDetails : undefined, depth + 1);
+		}
+	};
+	collectList("progress" in details ? details.progress : undefined, 0);
+	collectList("results" in details ? details.results : undefined, 0);
+	return ids;
+}
+
 /** Source of an agent definition */
 export type AgentSource = "bundled" | "user" | "project";
 
@@ -80,8 +116,10 @@ export interface TaskItem {
 	name?: string;
 	/** Agent type to run this item (e.g. "scout"). Defaults to the spawn policy's default agent. */
 	agent?: string;
-	/** One exact per-call model, gated by `task.perCallModel`. */
-	model?: string;
+	/** Historical source session selected by the bundled consult agent. */
+	sourceSession?: string;
+	/** Bundled seance: override for the source session's saved model. Any other agent: one exact per-call model, gated by `task.perCallModel`. */
+	model?: string | string[];
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;
 	/** Ordered stages sent instead of `task` (`task.steps`), each once the child delivered the previous (several share a prompt past four). */
@@ -111,8 +149,10 @@ export interface TaskParams {
 	name?: string;
 	/** Agent type to spawn (flat form); omitted values resolve from the session spawn policy. */
 	agent?: string;
+	/** Historical source session selected by the bundled consult agent. */
+	sourceSession?: string;
 	/** See {@link TaskItem.model}. */
-	model?: string;
+	model?: string | string[];
 	/** The work (flat form). */
 	task?: string;
 	/** Ordered stages (flat form); see {@link TaskItem.steps}. */
@@ -340,6 +380,11 @@ export interface SingleResult {
 	error?: string;
 	aborted?: boolean;
 	abortReason?: string;
+	/**
+	 * The worker thread died before settlement; `error` names the worker.
+	 * Its transcript retains the turn exactly as the worker left it.
+	 */
+	workerLost?: boolean;
 	/** Aggregated usage from the subprocess, accumulated incrementally from message_end events. */
 	usage?: Usage;
 	/** Output path for the task result */

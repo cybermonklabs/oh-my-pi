@@ -3,10 +3,11 @@ import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
-import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { loadBundledAgents, parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { seanceTaskSchemaFields } from "@oh-my-pi/pi-coding-agent/task/seance";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { mockDiscovery, taskSession } from "../helpers/Ucodingagen10";
 
@@ -120,6 +121,70 @@ describe("task schema per-call model field", () => {
 	});
 
 	afterEach(() => vi.restoreAllMocks());
+});
+
+describe("task schema consultation fields", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it.each([
+		{ batchEnabled: false, isolationEnabled: false },
+		{ batchEnabled: false, isolationEnabled: true },
+		{ batchEnabled: true, isolationEnabled: false },
+		{ batchEnabled: true, isolationEnabled: true },
+	])("keeps source/model selectors in the advertised shape: %j", options => {
+		const schema = getTaskSchema({ ...options, evalToolsEnabled: false, seanceFields: seanceTaskSchemaFields });
+		const item = {
+			agent: "seance",
+			task: "Read historical context.",
+			solutionSpace: "focused inspection",
+			sourceSession: "/sessions/source.jsonl",
+			model: ["anthropic/claude-sonnet-4-6", "anthropic/claude-sonnet-4-5"],
+		};
+		const parsed: unknown = schema(options.batchEnabled ? { context: "shared", tasks: [item] } : item);
+		if (parsed instanceof type.errors) throw new Error(parsed.summary);
+		expect(parsed).toEqual(options.batchEnabled ? { context: "shared", tasks: [item] } : item);
+		// A previous seance schema must not make the plain cached schema advertise its fields.
+		expect(JSON.stringify(getTaskSchema(options).toJsonSchema())).not.toContain('"sourceSession"');
+	});
+
+	it("advertises consultation only for the spawnable bundled definition, never a same-name custom agent", async () => {
+		const bundled = loadBundledAgents().find(agent => agent.name === "seance");
+		if (!bundled) throw new Error("Expected the bundled seance agent");
+		const discovery = mockDiscovery([bundled]);
+		const build = async (spawns: string, config: Record<string, unknown> = {}, planMode = false) => {
+			const caller = createSession(config);
+			Object.assign(caller, {
+				getSessionSpawns: () => spawns,
+				getPlanModeState: () => (planMode ? { enabled: true } : undefined),
+			});
+			return TaskTool.create(caller);
+		};
+		const allowed = await build("task,seance");
+		expect(JSON.stringify(allowed.parameters.toJsonSchema())).toContain('"sourceSession"');
+		for (const denied of [
+			await build("task"),
+			await build("task,seance", { "task.disabledAgents": ["seance"] }),
+			await build("task,seance", {}, true),
+		]) {
+			expect(JSON.stringify(denied.parameters.toJsonSchema())).not.toContain('"sourceSession"');
+		}
+		const planned = await build("task,seance", {}, true);
+		expect(planned.description).not.toContain("`seance`");
+		expect(planned.description).not.toContain("Historical consults");
+		discovery.mockResolvedValue({ agents: [], projectAgentsDir: null });
+		expect(JSON.stringify((await build("task,seance")).parameters.toJsonSchema())).not.toContain('"sourceSession"');
+		discovery.mockResolvedValue({
+			agents: [
+				parseAgent(
+					"project-seance.md",
+					"---\nname: seance\ndescription: Custom agent.\n---\nCustom prompt.",
+					"project",
+				),
+			],
+			projectAgentsDir: null,
+		});
+		expect(JSON.stringify((await build("task,seance")).parameters.toJsonSchema())).not.toContain('"sourceSession"');
+	});
 });
 
 describe("task spawn validation", () => {

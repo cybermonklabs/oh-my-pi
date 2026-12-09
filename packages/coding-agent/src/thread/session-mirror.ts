@@ -269,6 +269,8 @@ export interface SessionViewState {
 	/** Provider-facing session id (`AgentSession.sessionId`). */
 	providerSessionId: string;
 	sessionName: string | undefined;
+	seanceSource: string | undefined;
+	seanceSourceArtifactsDir: string | null;
 	leafId: string | null;
 	/** Effort applied to the agent loop (`agent.state.thinkingLevel`). */
 	agentEffort: Effort | undefined;
@@ -336,6 +338,8 @@ export interface SessionOpened {
 export interface SessionAbortOptions {
 	goalReason?: "interrupted" | "internal";
 	reason?: string;
+	/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+	cutOff?: boolean;
 	preserveCompaction?: boolean;
 	deliverQueuedMessages?: boolean;
 	detachTools?: boolean;

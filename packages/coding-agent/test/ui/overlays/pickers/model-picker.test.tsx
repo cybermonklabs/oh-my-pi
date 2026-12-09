@@ -1,4 +1,7 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { expect, it, vi } from "bun:test";
+import { nativeShell } from "../../../helpers/native-shell";
+import { initTheme } from "../../../../src/ui/theme/service";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { KeyId } from "../../../../src/config/keybindings/key-id";
 import type { ModelPickerOptions, ResolvedRoleModel } from "../../../../src/modes/view-model/overlays/model-picker";
@@ -108,4 +111,39 @@ pickerSuite({
 			},
 		};
 	},
+});
+
+it("selects a one-off model without role/task switching, a host-context warning, or keeping a changed thinking level", async () => {
+	initTheme();
+	await using ui = await nativeShell();
+	const onPick = vi.fn();
+	const onPickRole = vi.fn();
+	const onPickTask = vi.fn();
+	const onKeepThinking = vi.fn();
+	const onCancel = vi.fn();
+	ui.shell.overlays.show(() => (
+		<ModelPicker
+			source={source({}, [])}
+			registry={registry(MODELS, async () => false)}
+			scopedModels={MODELS.map(model => ({ model }))}
+			options={{ ...full, selectOnly: true }}
+			callbacks={{ onPick, onPickRole, onPickTask, onKeepThinking, onCancel }}
+		/>
+	));
+	let picker = ui.node("picker");
+	expect(picker.p.level == null).toBe(true);
+	ui.type("@");
+	picker = ui.node("picker");
+	expect(picker.p.noun).toBe("models");
+	ui.type("\x1b"); // Clear the query, not close the picker.
+	picker = ui.node("picker");
+	ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "task" });
+	ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: "level", value: "low" });
+	ui.send({ ev: "activate", sf: ui.sf, id: picker.id, item: "local/tiny" });
+	expect(onPick).toHaveBeenCalledWith(MODELS[6], "local/tiny", { overContext: false });
+	expect(onPickRole).not.toHaveBeenCalled();
+	expect(onPickTask).not.toHaveBeenCalled();
+	ui.type("\x1b");
+	expect(onKeepThinking).not.toHaveBeenCalled();
+	expect(onCancel).toHaveBeenCalledTimes(1);
 });

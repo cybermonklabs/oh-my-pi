@@ -134,11 +134,14 @@ export class SpawnRun {
 	 * Abort an unadopted run, drop anything it retained, and retire its agent
 	 * once the run settles: nothing ever consumes its result, so the agent must
 	 * not stay behind as a resumable (later `parked`) agent nobody reports on.
+	 * The run aborts with `abortReason`, by default an error naming `reason`.
+	 * A discard caused by the call's abort passes that reason through so a sync
+	 * run stops or is cut off with its parent's turn.
 	 */
-	discard(reason: string): void {
+	discard(reason: string, abortReason: unknown = new Error(reason)): void {
 		if (this.#discarded) return;
 		this.#discarded = true;
-		this.#controller.abort(new Error(reason));
+		this.#controller.abort(abortReason);
 		const retained = this.#retainedCleanup;
 		this.#retainedCleanup = undefined;
 		if (retained) void retained();

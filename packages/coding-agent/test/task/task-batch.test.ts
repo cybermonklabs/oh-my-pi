@@ -15,6 +15,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentTool, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -29,7 +31,9 @@ import { cfgTaskDisabledAgents, cfgTaskEnableEffort, cfgTaskStructured } from "@
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -311,49 +315,65 @@ describe("task.batch validation", () => {
 	});
 
 	it.each([
-		{ batch: false, structured: true, isolation: false, model: "" },
-		{ batch: true, structured: false, isolation: true, model: [] },
-	])("routes empty model placeholders through the agent loop: $batch $structured $isolation", async options => {
-		mockDiscovery({ ...taskAgent, model: ["default/route"] });
-		const spawns = captureSpawns();
-		const tool = await taskTool({
-			"async.enabled": false,
-			"task.batch": options.batch,
-			"task.structured": options.structured,
-			"task.isolation.enabled": options.isolation,
-			"task.perCallModel": "off",
-		});
-		const wrap = (item: Record<string, unknown>) => (options.batch ? { context: "ctx", tasks: [item] } : item);
-
-		const placeholder = await callThroughAgentLoop(
-			tool,
-			wrap({ agent: "task", task: "Do A.", solutionSpace: "bounded", model: options.model }),
-		);
-		const omitted = await tool.execute(
-			"omitted-model",
-			wrap({ agent: "task", task: "Do B.", solutionSpace: "bounded" }),
-		);
-
-		expect(placeholder.isError).toBe(false);
-		expect(omitted.isError).not.toBe(true);
-		expect(spawns.map(({ modelOverride, perCallModelGrants }) => ({ modelOverride, perCallModelGrants }))).toEqual([
-			{ modelOverride: ["default/route"], perCallModelGrants: undefined },
-			{ modelOverride: ["default/route"], perCallModelGrants: undefined },
-		]);
-	});
-
-	// The agent loop validates arguments against the wire schema, which deletes undeclared keys. With per-call
-	// model off, `model` must still be refused by every call form instead of being silently dropped.
-	// `task.structured` and `task.isolation.enabled` choose between the prebuilt and generated batch schemas.
-	it.each([
-		{ batch: true, structured: false, isolation: false },
-		{ batch: true, structured: true, isolation: false },
-		{ batch: true, structured: false, isolation: true },
-		{ batch: true, structured: true, isolation: true },
-		{ batch: false, structured: false, isolation: false },
+		{ batch: false, structured: true, isolation: false, seance: false, model: "" },
+		{ batch: true, structured: false, isolation: true, seance: true, model: [] },
 	])(
-		"refuses model on an ordinary agent (batch: $batch, structured: $structured, isolation: $isolation)",
+		"routes empty model placeholders through the agent loop: $batch $structured $isolation $seance",
 		async options => {
+			const configured = { ...taskAgent, model: ["default/route"] };
+			const bundledSeance = getBundledAgent("seance");
+			if (!bundledSeance) throw new Error("Expected bundled seance");
+			mockDiscovery(options.seance ? [configured, bundledSeance] : configured);
+			const spawns = captureSpawns();
+			const tool = await taskTool({
+				"async.enabled": false,
+				"task.batch": options.batch,
+				"task.structured": options.structured,
+				"task.isolation.enabled": options.isolation,
+				"task.perCallModel": "off",
+			});
+			const wrap = (item: Record<string, unknown>) => (options.batch ? { context: "ctx", tasks: [item] } : item);
+
+			const placeholder = await callThroughAgentLoop(
+				tool,
+				wrap({ agent: "task", task: "Do A.", solutionSpace: "bounded", model: options.model }),
+			);
+			const omitted = await tool.execute(
+				"omitted-model",
+				wrap({ agent: "task", task: "Do B.", solutionSpace: "bounded" }),
+			);
+
+			expect(placeholder.isError).toBe(false);
+			expect(omitted.isError).not.toBe(true);
+			expect(spawns.map(({ modelOverride, perCallModelGrants }) => ({ modelOverride, perCallModelGrants }))).toEqual(
+				[
+					{ modelOverride: ["default/route"], perCallModelGrants: undefined },
+					{ modelOverride: ["default/route"], perCallModelGrants: undefined },
+				],
+			);
+		},
+	);
+
+	// The agent loop must not delete an unadvertised sourceSession or model before preflight can refuse it.
+	it.each([
+		{ batch: true, structured: false, isolation: false, field: "model", advertised: false },
+		{ batch: true, structured: true, isolation: false, field: "model", advertised: false },
+		{ batch: true, structured: false, isolation: true, field: "model", advertised: false },
+		{ batch: true, structured: true, isolation: true, field: "model", advertised: false },
+		{ batch: false, structured: false, isolation: false, field: "model", advertised: false },
+		{ batch: true, structured: false, isolation: false, field: "sourceSession", advertised: false },
+		{ batch: true, structured: true, isolation: false, field: "sourceSession", advertised: false },
+		{ batch: true, structured: false, isolation: true, field: "sourceSession", advertised: false },
+		{ batch: true, structured: true, isolation: true, field: "sourceSession", advertised: false },
+		{ batch: true, structured: false, isolation: false, field: "model", advertised: true },
+	])(
+		"refuses $field on an ordinary agent (batch: $batch, structured: $structured, isolation: $isolation, seance: $advertised)",
+		async options => {
+			if (options.advertised) {
+				const bundled = getBundledAgent("seance");
+				if (!bundled) throw new Error("Expected bundled seance");
+				mockDiscovery([taskAgent, bundled]);
+			}
 			const spawns = captureSpawns();
 			const tool = await taskTool({
 				"async.enabled": false,
@@ -361,18 +381,135 @@ describe("task.batch validation", () => {
 				"task.structured": options.structured,
 				"task.isolation.enabled": options.isolation,
 			});
-			const item = { name: "Alpha", agent: "task", task: "Do A.", solutionSpace: "c", model: "stub/model-b" };
+			const item = {
+				name: "Alpha",
+				agent: "task",
+				task: "Do A.",
+				solutionSpace: "c",
+				[options.field]: "stub/model-b",
+			};
 
 			const toolResult = await callThroughAgentLoop(
 				tool,
 				options.batch ? { context: "# Goal\nX", tasks: [item] } : item,
 			);
 
-			expect(firstText(toolResult)).toContain("Per-call model is disabled for task calls (task.perCallModel: off).");
+			expect(firstText(toolResult)).toContain(
+				options.field === "model"
+					? "Per-call model is disabled for task calls (task.perCallModel: off)."
+					: "`sourceSession` is only accepted for the `seance` agent.",
+			);
 			expect(toolResult.isError).toBe(true);
 			expect(spawns.spy).not.toHaveBeenCalled();
 		},
 	);
+});
+
+describe("consultation task dispatch", () => {
+	it.each([
+		{ batch: false, named: false },
+		{ batch: false, named: true },
+		{ batch: true, named: false },
+		{ batch: true, named: true },
+	])(
+		"resolves source/model selectors after the agent loop, including default and whitespace names: %j",
+		async options => {
+			using dir = TempDir.createSync("@omp-seance-task-dispatch-");
+			const source = dir.join("source.jsonl");
+			const header = {
+				type: "session",
+				version: 3,
+				id: "source",
+				timestamp: "2026-10-01T00:00:00Z",
+				cwd: dir.path(),
+			};
+			await Bun.write(source, `${JSON.stringify(header)}\n`);
+			const authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			const bundled = getBundledAgent("seance");
+			if (!bundled) throw new Error("Expected bundled seance");
+			mockDiscovery(bundled);
+			const spawns = captureSpawns(options => makeResult(options.id, { agent: options.agent.name }));
+			const caller = Object.assign(createSession({ "async.enabled": false, "task.batch": options.batch }), {
+				cwd: dir.path(),
+				modelRegistry: new ModelRegistry(authStorage),
+				getSessionFile: () => dir.join("caller.jsonl"),
+				getSessionSpawns: () => "seance",
+			});
+			const selectors = ["anthropic/claude-sonnet-4-5", "anthropic/claude-sonnet-4-6"];
+			try {
+				const tool = await TaskTool.create(caller);
+				const item = {
+					task: "What was decided?",
+					solutionSpace: "historical evidence",
+					sourceSession: source,
+					model: selectors,
+					...(options.named ? { agent: " seance " } : {}),
+				};
+				const result = await callThroughAgentLoop(tool, options.batch ? { context: "c", tasks: [item] } : item);
+				expect(result.isError).toBe(false);
+				expect(spawns).toHaveLength(1);
+				expect(spawns[0]?.preparedSession?.fork.sourceFile).toBe(source);
+				expect(spawns[0]?.modelOverride).toEqual(selectors);
+				expect(spawns[0]?.perCallModelGrants).toBeUndefined();
+				expect(spawns[0]?.agent.name).toBe("seance");
+			} finally {
+				authStorage.close();
+			}
+		},
+	);
+});
+
+describe("plan-mode consultation default", () => {
+	const workspace = useMockWorkspace("@omp-plan-default-scout-", "test/plan-default-scout", { irc: true });
+	it("runs the remaining permitted scout when plan mode hides the default seance", async () => {
+		const mock = createMockModel({
+			id: "plan-default-scout",
+			responses: [{ content: ["The permitted scout answered."] }],
+		});
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("mock", "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, workspace.join("models.yml"));
+		const available = modelRegistry.getAvailable.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [mock, ...available(kind)]);
+		const seance = getBundledAgent("seance");
+		const scout = getBundledAgent("scout");
+		if (!seance || !scout) throw new Error("Expected bundled seance and scout");
+		mockDiscovery([seance, { ...scout, model: [`mock/${mock.id}`], tools: ["read"] }]);
+		const caller = Object.assign(createSession({}, { planMode: true }), {
+			cwd: workspace.join("home", "work"),
+			settings: quietWorkerSettings({
+				"async.enabled": false,
+				"task.batch": false,
+				"task.structured": false,
+				"task.completionProbe": false,
+				"task.enableLsp": false,
+				"task.isolation.enabled": false,
+			}),
+			getSessionSpawns: () => "seance,scout",
+			getSessionFile: () => workspace.join("parent.jsonl"),
+			authStorage,
+			modelRegistry,
+			restrictToolNames: true,
+			enableMCP: false,
+			enableLsp: false,
+			enableIrc: false,
+		});
+		try {
+			const tool = await TaskTool.create(caller);
+			const result = await tool.execute("plan-default-scout", {
+				name: "PlanModeDefaultScout",
+				task: "Return the plan-mode scout answer.",
+				solutionSpace: "one permitted alternative",
+			});
+			expect(result.details?.results).toHaveLength(1);
+			expect(result.details?.results[0]?.agent).toBe("scout");
+			expect(firstText(result)).toContain("The permitted scout answered.");
+		} finally {
+			await AgentLifecycleManager.global().release("PlanModeDefaultScout");
+			authStorage.close();
+		}
+	}, 30_000);
 });
 
 describe("task.batch spawning", () => {
