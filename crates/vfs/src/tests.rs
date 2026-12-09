@@ -1806,3 +1806,55 @@ fn open_native_at_fifo_waits_observes_cancel_and_runs_before_fifo() {
 	assert_eq!(late_writer.raw_os_error(), Some(libc::ENXIO), "a reader was left open");
 	assert_eq!(Arc::strong_count(&parent_fd), 1);
 }
+
+/// Ordinary and nonblocking opens do not retire a traversal's cursors. A
+/// failing FIFO hook is returned before any helper can take a connection.
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_path_hook_only_precedes_a_cancellable_wait() {
+	use std::os::unix::fs::OpenOptionsExt as _;
+
+	let dir = TempDir::new("fifo-path-hook");
+	let path = dir.0.join("file");
+	let fifo = dir.0.join("fifo");
+	std::fs::write(&path, "payload").unwrap();
+	BlockingFs::native().make_fifo(&fifo, 0o600).unwrap();
+	let fs = Fs::native().with_cancellation(CancellationToken::new());
+	let hooks = AtomicUsize::new(0);
+	let before_fifo = || {
+		hooks.fetch_add(1, Ordering::Relaxed);
+		Err(io::Error::from_raw_os_error(libc::EIO))
+	};
+	let mut read = OpenOptions::new();
+	read.read(true);
+	let file = fs
+		.open_with_before_fifo(&path, &read, before_fifo)
+		.await
+		.unwrap();
+	let mut data = String::new();
+	file.read_to_string_async(&mut data).await.unwrap();
+	assert_eq!(data, "payload");
+	let mut nonblocking = read.clone();
+	nonblocking.custom_flags(libc::O_NONBLOCK);
+	let file = fs
+		.open_with_before_fifo(&fifo, &nonblocking, before_fifo)
+		.await
+		.unwrap();
+	drop(file);
+	assert_eq!(hooks.load(Ordering::Relaxed), 0);
+	let error = fs
+		.open_with_before_fifo(&fifo, &read, before_fifo)
+		.await
+		.unwrap_err();
+	assert_eq!(error.raw_os_error(), Some(libc::EIO));
+	assert_eq!(hooks.load(Ordering::Relaxed), 1);
+	let late_writer = std::fs::OpenOptions::new()
+		.write(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo);
+	assert_eq!(
+		late_writer.unwrap_err().raw_os_error(),
+		Some(libc::ENXIO),
+		"the failed hook started no reader"
+	);
+}

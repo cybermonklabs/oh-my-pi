@@ -5232,9 +5232,19 @@ fn backup_path(
 
 #[cfg(unix)]
 fn bind_native_socket(host: &Host, path: &Path) -> io::Result<()> {
+	const SOCKET_PATH_MAX: usize = {
+		// SAFETY: sockaddr_un contains only integer fields.
+		let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+		address.sun_path.len()
+	};
 	if !host.native.handles(path) {
 		let result = std::os::unix::net::UnixListener::bind(path).map(drop);
-		if !host.native.retry_at(path, &result) {
+		// std rejects an address that exceeds sun_path with InvalidInput,
+		// before a syscall can report ENAMETOOLONG.
+		let address_too_long = result.as_ref().is_err_and(|error| {
+			error.kind() == io::ErrorKind::InvalidInput && path.as_os_str().len() >= SOCKET_PATH_MAX
+		});
+		if !address_too_long && !host.native.retry_at(path, &result) {
 			return result;
 		}
 	}
@@ -5518,7 +5528,21 @@ mod native_copy {
 
 		async fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
 			if !self.handles(path) {
-				let result = self.base.as_async().open_with(path, options).await;
+				let result = self
+					.base
+					.as_async()
+					.open_with_before_fifo(path, options, || {
+						// A short FIFO needs no parent authority. Retire both
+						// cursors before its helper and release can overlap the
+						// caller's source; open_at_path retires the other parent.
+						let mut cursors = self
+							.cursors
+							.lock()
+							.map_err(|_| io::Error::other("copy directory lock poisoned"))?;
+						*cursors = [None, None];
+						Ok(())
+					})
+					.await;
 				if !self.retry_at(path, &result) {
 					return result;
 				}
@@ -5592,12 +5616,20 @@ mod native_copy {
 		}
 
 		async fn canonicalize(&self, path: &Path, options: &CanonicalizeOptions) -> io::Result<PathBuf> {
-			if !self.handles(path) {
-				let result = self.base.as_async().canonicalize_with(path, options).await;
-				if !self.retry_at(path, &result) {
-					return result;
-				}
+			if !self.base.is_native_local(path) {
+				return self.base.as_async().canonicalize_with(path, options).await;
 			}
+			// Retry each lookup before the default walk applies Missing/Normal:
+			// those modes may otherwise swallow ENAMETOOLONG as a missing leaf
+			// and leave a final symlink unresolved. Successful short lookups
+			// still use the base filesystem without opening directory cursors.
+			let absolute;
+			let path = if path.is_absolute() {
+				path
+			} else {
+				absolute = std::env::current_dir()?.join(path);
+				&absolute
+			};
 			DefaultWalk(self.clone()).canonicalize(path, options).await
 		}
 
@@ -5668,12 +5700,13 @@ mod native_copy {
 		}
 
 		async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-			let native = self.base.is_native_local(from) && self.base.is_native_local(to);
-			if !native || (!self.handles(from) && !self.handles(to)) {
+			if !self.handles(from) && !self.handles(to) {
 				let result = self.base.as_async().rename(from, to).await;
-				if !native || !self.retry_at(from, &result) {
+				if !self.retry_at(from, &result) || !self.base.is_native_local(to) {
 					return result;
 				}
+			} else if !self.base.is_native_local(from) || !self.base.is_native_local(to) {
+				return self.base.as_async().rename(from, to).await;
 			}
 			self.base.note_change(from);
 			self.base.note_change(to);
@@ -5681,12 +5714,13 @@ mod native_copy {
 		}
 
 		async fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
-			let native = self.base.is_native_local(from) && self.base.is_native_local(to);
-			if !native || (!self.handles(from) && !self.handles(to)) {
+			if !self.handles(from) && !self.handles(to) {
 				let result = self.base.as_async().hard_link(from, to).await;
-				if !native || !self.retry_at(from, &result) {
+				if !self.retry_at(from, &result) || !self.base.is_native_local(to) {
 					return result;
 				}
+			} else if !self.base.is_native_local(from) || !self.base.is_native_local(to) {
+				return self.base.as_async().hard_link(from, to).await;
 			}
 			self.base.note_change(to);
 			self.pair(from, to, |a, x, b, y| sys::linkat(Some(a), x, Some(b), y))
@@ -8343,6 +8377,87 @@ mod tests {
 		}
 	}
 
+	/// A short FIFO after deep-path work must cancel, close its helper and
+	/// leave every slot reusable with only four command-owned descriptors.
+	#[cfg(unix)]
+	#[test]
+	fn cancels_a_short_fifo_with_populated_cursors_and_four_free_descriptors() {
+		use std::{
+			os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _},
+			task::{Context, Poll, Waker},
+		};
+
+		use omp_vfs::{BlockingFs, FileSystem as _, OpenOptions};
+		use tokio_util::sync::CancellationToken;
+
+		if !crate::own_process::own_process() {
+			return;
+		}
+		let fixture = crate::deep_tree::tempdir();
+		let a = fixture.path().join("a");
+		let b = fixture.path().join("b");
+		fs::create_dir(&a).unwrap();
+		fs::create_dir(&b).unwrap();
+		fs::write(a.join("source"), b"kept").unwrap();
+		let fifo = b.join("fifo");
+		BlockingFs::native().make_fifo(&fifo, 0o600).unwrap();
+		assert!(fifo.as_os_str().len() < libc::PATH_MAX as usize);
+		let _limit = crate::deep_tree::limit_descriptors(32);
+		let mut held = Vec::new();
+		loop {
+			match fs::File::open("/dev/null") {
+				Ok(file) => held.push(file),
+				Err(error) => {
+					assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+					break;
+				},
+			}
+		}
+		for _ in 0..4 {
+			drop(held.pop().expect("one command-owned descriptor slot"));
+		}
+
+		for read in [true, false] {
+			let token = CancellationToken::new();
+			let base = BlockingFs::native().with_cancellation(token.clone());
+			let native = super::native_copy::NativeCopy::new(base.clone());
+			let first = native.at(&a.join("source"), |dir, _| Ok(dir.as_raw_fd())).unwrap();
+			let second = native.at(&fifo, |dir, _| Ok(dir.as_raw_fd())).unwrap();
+			assert_ne!(first, second, "both retained cursor slots are populated");
+			let source = base.open(a.join("source")).unwrap().into_native().unwrap();
+			let last_slot = fs::File::open("/dev/null").unwrap();
+			assert_eq!(fs::File::open("/dev/null").unwrap_err().raw_os_error(), Some(libc::EMFILE));
+			drop(last_slot);
+
+			let mut options = OpenOptions::new();
+			if read {
+				options.read(true);
+			} else {
+				options.write(true);
+			}
+			let mut opening = native.open(&fifo, &options);
+			let mut context = Context::from_waker(Waker::noop());
+			assert!(matches!(opening.as_mut().poll(&mut context), Poll::Pending), "the FIFO is actually waiting");
+			token.cancel();
+			let error = match opening.as_mut().poll(&mut context) {
+				Poll::Ready(result) => result.unwrap_err(),
+				Poll::Pending => panic!("the cancelled FIFO did not settle"),
+			};
+			assert!(omp_vfs::is_cancelled(&error), "{error}");
+			drop(opening);
+			if read {
+				let late_writer = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo);
+				assert_eq!(late_writer.unwrap_err().raw_os_error(), Some(libc::ENXIO), "a FIFO helper reader survived cancellation");
+			}
+			assert_eq!(source.metadata().unwrap().len(), 4, "the caller's source stayed open");
+			drop(source);
+			drop(native);
+			let recovered: Vec<_> = (0..4).map(|_| fs::File::open("/dev/null").unwrap()).collect();
+			assert_eq!(fs::File::open("/dev/null").unwrap_err().raw_os_error(), Some(libc::EMFILE));
+			drop(recovered);
+		}
+	}
+
 	/// `cp -r` copies a tree deeper than the open-file limit, as GNU cp does:
 	/// the walk reads each directory whole before it goes below, so it holds
 	/// no descriptor per level (300 levels under a limit of 32). In a process
@@ -8489,6 +8604,167 @@ mod tests {
 		let (code, capture) = run_util::<Cp>(&["-r", "alias/src", "alias/dst"], "", fixture.path());
 		assert_eq!((code, capture.err().as_str()), (0, ""));
 		assert_file_chain(&target.join("dst"), depth);
+	}
+
+	/// Canonicalization must resolve the final symlink even when its expanded
+	/// spelling is too long. Otherwise `-Ll` hard-links the symlink itself.
+	#[cfg(unix)]
+	#[test]
+	fn expanded_symlinks_keep_hard_links_and_parent_attributes() {
+		use std::{
+			io::Write as _,
+			os::{
+				fd::AsFd as _,
+				unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
+			},
+			path::PathBuf,
+		};
+
+		use omp_vfs::{BlockingFs, CanonicalizeOptions, MissingHandling, ResolveMode};
+
+		use super::copy_sys as sys;
+
+		let fixture = crate::deep_tree::tempdir();
+		let real = fixture.path().join("real");
+		fs::create_dir(&real).unwrap();
+		let _tree = crate::deep_tree::RemoveTree(real.clone());
+		let path_max = libc::PATH_MAX as usize;
+		let mut target = fs::canonicalize(&real).unwrap();
+		let component = "p".repeat(120);
+		while target.as_os_str().len() + component.len() + 1 < path_max - 128 {
+			target.push(&component);
+		}
+		fs::create_dir_all(&target).unwrap();
+		let depth = (path_max - target.as_os_str().len()) / 2 + 8;
+		crate::deep_tree::file_chain(&target.join("src"), depth);
+		symlink(&target, fixture.path().join("alias")).unwrap();
+		let mut physical = target.join("src");
+		physical.extend(std::iter::repeat_n("d", depth));
+		let mut relative = PathBuf::from("alias/src");
+		relative.extend(std::iter::repeat_n("d", depth));
+		let target_name = sys::cstr(target.as_os_str().as_encoded_bytes()).unwrap();
+		let mut directory = sys::openat(None, &target_name, sys::TRAVERSE, 0).unwrap();
+		for name in std::iter::once(c"src").chain(std::iter::repeat_n(c"d", depth)) {
+			directory = sys::openat(Some(directory.as_fd()), name, sys::TRAVERSE, 0).unwrap();
+		}
+		let mut file = fs::File::from(
+			sys::openat(Some(directory.as_fd()), c"f", libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o751).unwrap(),
+		);
+		file.write_all(b"payload").unwrap();
+		file.set_permissions(fs::Permissions::from_mode(0o751)).unwrap();
+		let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+		file.set_modified(past).unwrap();
+		sys::symlinkat(c"f", Some(directory.as_fd()), c"link").unwrap();
+		sys::mkdirat(Some(directory.as_fd()), c"parent", 0o751).unwrap();
+		let parent = fs::File::from(
+			sys::openat(Some(directory.as_fd()), c"parent", libc::O_RDONLY | libc::O_DIRECTORY, 0).unwrap(),
+		);
+		let mut child = fs::File::from(
+			sys::openat(Some(parent.as_fd()), c"file", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o640).unwrap(),
+		);
+		child.write_all(b"child").unwrap();
+		drop(child);
+		parent.set_permissions(fs::Permissions::from_mode(0o751)).unwrap();
+		parent.set_modified(past).unwrap();
+		sys::symlinkat(c"parent", Some(directory.as_fd()), c"parent-link").unwrap();
+		let source = relative.join("link");
+		let spelled = fixture.path().join(&source);
+		assert!(spelled.as_os_str().len() < path_max, "the input spelling fits PATH_MAX");
+		assert_eq!(
+			fs::symlink_metadata(physical.join("link")).unwrap_err().raw_os_error(),
+			Some(libc::ENAMETOOLONG)
+		);
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		assert_eq!(
+			fs::symlink_metadata(&spelled).unwrap_err().raw_os_error(),
+			Some(libc::ENAMETOOLONG),
+			"Darwin rejects the symlink expansion too"
+		);
+		let missing = CanonicalizeOptions::new(MissingHandling::Missing, ResolveMode::Physical);
+		assert_eq!(
+			BlockingFs::native().canonicalize_with(&spelled, &missing).unwrap(),
+			physical.join("link"),
+			"the permissive base walk leaves the final symlink unresolved"
+		);
+		let source = source.to_str().unwrap();
+		let (code, capture) = run_util::<Cp>(&["-Llpv", source, "linked"], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_eq!(capture.out(), format!("'{source}' -> 'linked'\n"));
+		let linked = fs::symlink_metadata(fixture.path().join("linked")).unwrap();
+		assert!(!linked.is_symlink(), "-Ll must link the referent, not the source symlink");
+		assert_eq!(linked.ino(), file.metadata().unwrap().ino());
+		assert_eq!(linked.permissions().mode() & 0o777, 0o751);
+		assert_eq!(linked.modified().unwrap(), past);
+		assert_eq!(fs::read(fixture.path().join("linked")).unwrap(), b"payload");
+
+		fs::create_dir(fixture.path().join("parents")).unwrap();
+		let child = relative.join("parent-link/file");
+		let child = child.to_str().unwrap();
+		let (code, capture) = run_util::<Cp>(&["--parents", "-pv", child, "parents"], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		let copied_line = format!("'{child}' -> 'parents/{child}'");
+		assert!(capture.out().lines().any(|line| line == copied_line), "{}", capture.out());
+		let copied = fixture.path().join("parents").join(relative).join("parent-link");
+		assert_eq!(fs::read(copied.join("file")).unwrap(), b"child");
+		let copied = fs::symlink_metadata(copied).unwrap();
+		assert!(copied.is_dir(), "--parents creates a directory, not a symlink");
+		assert_eq!(copied.permissions().mode() & 0o777, 0o751);
+		assert_eq!(copied.modified().unwrap(), past);
+
+		// Missing stays permissive, and Normal still permits a missing leaf.
+		let native = std::sync::Arc::new(super::native_copy::NativeCopy::new(BlockingFs::native()));
+		let view = omp_vfs::Fs::native().with_provider(native).blocking();
+		let root = fs::canonicalize(fixture.path()).unwrap();
+		for mode in [MissingHandling::Missing, MissingHandling::Normal] {
+			let options = CanonicalizeOptions::new(mode, ResolveMode::Physical);
+			let absent = root.join("absent");
+			assert_eq!(view.canonicalize_with(&absent, &options).unwrap(), absent);
+		}
+		assert_eq!(
+			view.canonicalize_with(root.join("absent/../new/leaf"), &missing).unwrap(),
+			root.join("new/leaf")
+		);
+		assert_eq!(sys::readlinkat(Some(directory.as_fd()), c"link").unwrap(), b"f");
+	}
+
+	/// std's sun_path rejection is InvalidInput, not ENAMETOOLONG. Copying
+	/// that socket must still work through the existing relative bind seam.
+	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+	#[test]
+	fn copies_a_socket_between_sun_path_and_path_max() {
+		use std::os::{
+			fd::AsFd as _,
+			unix::fs::{FileTypeExt as _, PermissionsExt as _},
+		};
+
+		let fixture = crate::deep_tree::tempdir();
+		let root = "s".repeat(120);
+		let directory = fixture.path().join(&root);
+		fs::create_dir(&directory).unwrap();
+		let source = directory.join("source");
+		let dest = directory.join("dest");
+		let parent = fs::File::open(&directory).unwrap();
+		super::copy_sys::bind_socket_at(parent.as_fd(), c"source", &source).unwrap();
+		fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+		let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+		omp_vfs::BlockingFs::native()
+			.set_times(&source, past, past, false)
+			.unwrap();
+		assert!(dest.as_os_str().len() > 108);
+		assert!(dest.as_os_str().len() < libc::PATH_MAX as usize);
+		let error = std::os::unix::net::UnixListener::bind(&dest).unwrap_err();
+		assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "std rejects sun_path before the syscall");
+		assert_ne!(error.raw_os_error(), Some(libc::ENAMETOOLONG));
+		let from = format!("{root}/source");
+		let to = format!("{root}/dest");
+		let (code, capture) = run_util::<Cp>(&["-Rpv", &from, &to], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_eq!(capture.out(), format!("'{from}' -> '{to}'\n"));
+		let copied = fs::symlink_metadata(&dest).unwrap();
+		assert!(copied.file_type().is_socket());
+		assert_eq!(copied.permissions().mode() & 0o777, 0o640);
+		assert_eq!(copied.modified().unwrap(), past);
+		assert!(fs::symlink_metadata(&source).unwrap().file_type().is_socket());
 	}
 
 	/// The walk follows a symbolic link deep in the tree only when asked: `-r`

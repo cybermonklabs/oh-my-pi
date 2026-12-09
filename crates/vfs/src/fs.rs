@@ -499,6 +499,7 @@ async fn native_open_scoped_async(
 	scope: &Scope,
 	path: &Path,
 	options: &OpenOptions,
+	before_fifo: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<File> {
 	let target = NativeTarget::Path(Cow::Borrowed(path));
 	let pooled = scope.pool.as_ref().zip(Access::of(options));
@@ -511,12 +512,17 @@ async fn native_open_scoped_async(
 		#[cfg(unix)]
 		ScopedOpen::Typed { token, poll } => bind_typed(native_open(scope, path, options)?, token, poll),
 		#[cfg(unix)]
-		ScopedOpen::Fifo { token, end } => FifoOpening::start(scope, path, options, end, &token)?
-			.wait_async(&token)
-			.await?
-			.bind_host(token, true),
+		ScopedOpen::Fifo { token, end } => {
+			before_fifo()?;
+			FifoOpening::start(scope, path, options, end, &token)?
+				.wait_async(&token)
+				.await?
+				.bind_host(token, true)
+		},
 		ScopedOpen::Plain => native_open(scope, path, options)?.bind(scope),
 	};
+	#[cfg(not(unix))]
+	let _ = before_fifo;
 	Ok(match pooled {
 		Some((pool, access)) => file.share(pool, path, access, access),
 		None => file,
@@ -1243,11 +1249,28 @@ impl Fs {
 		path: impl AsRef<Path>,
 		options: &OpenOptions,
 	) -> io::Result<File> {
+		self.open_with_before_fifo(path, options, || Ok(())).await
+	}
+
+	/// Opens as [`Self::open_with`], running `before_fifo` only before a
+	/// native cancellable FIFO wait starts. A bounded traversal can retire
+	/// directory cursors before the helper and cancellation release need
+	/// their descriptors; ordinary opens do not call it.
+	///
+	/// # Errors
+	///
+	/// Returns the open or cancellation error, or a `before_fifo` error.
+	pub async fn open_with_before_fifo(
+		&self,
+		path: impl AsRef<Path>,
+		options: &OpenOptions,
+		before_fifo: impl FnOnce() -> io::Result<()>,
+	) -> io::Result<File> {
 		let path = path.as_ref();
 		let route = self.route(path)?;
 		note_routed(&self.scope, &route, open_access(options), path);
 		match route {
-			Route::Native => native_open_scoped_async(&self.scope, path, options).await,
+			Route::Native => native_open_scoped_async(&self.scope, path, options, before_fifo).await,
 			Route::Provider(provider) => Ok(self
 				.guard(provider.open(path, options))
 				.await?
