@@ -3,8 +3,6 @@ import {
 	Agent,
 	agentPauseGate,
 	type AgentMessage,
-	type AgentModelCall,
-	type AgentPreModelCallResult,
 	type AgentRouteChoice,
 	type AgentRouteRequest,
 	type AgentTool,
@@ -303,13 +301,6 @@ export interface AdvisorStats {
 	advisors: PerAdvisorStat[];
 }
 
-/** An advisor's own holds: the routes that refused its content, and the routes its batch's walk holds. */
-export interface AdvisorRouteHolds {
-	name: string;
-	refusedRoutes: string[];
-	heldRoutes: string[];
-}
-
 /** One advisor's status, token usage, cost, and message counts. */
 export interface PerAdvisorStat {
 	name: string;
@@ -387,11 +378,6 @@ interface ActiveAdvisor {
 	routeAutoThinking: boolean;
 	/** Set while a route other than the requested one serves; `served` gates `retry_fallback_succeeded`. */
 	routedFallback: { role: string; served: boolean } | undefined;
-	/**
-	 * Set when a turn boundary of the batch handed it back to the requested model ({@link #returnAdvisorToRequestedModel}):
-	 * the run ended before that turn's request, and the advisor's prompt goes on in the same conversation in a new run.
-	 */
-	returnOwed: boolean;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -1565,8 +1551,6 @@ export class SessionAdvisors {
 			advisorAgent.modelCallScope = this.#host.agent.modelCallScope;
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
 			let advisorLoopGuardStopped = false;
-			// The prompt in flight's signal for the recovery of a failed returned request; the facade's abort and reset end it.
-			let advisorReturnAbort: AbortController | undefined;
 			// The advisor's own loop needs the same repeated-tool-call bound the
 			// primary gets from `LoopGuards`; nothing else stops it reissuing one
 			// failing call until the update is abandoned.
@@ -1590,8 +1574,6 @@ export class SessionAdvisors {
 					let quarantined: string | undefined;
 					advisorLoopGuard.reset();
 					advisorLoopGuardStopped = false;
-					const returnAbort = new AbortController();
-					advisorReturnAbort = returnAbort;
 					try {
 						quarantinedAdvisorOutput = undefined;
 						// Multi-message input (candidate 4) must serialize deterministically
@@ -1605,31 +1587,8 @@ export class SessionAdvisors {
 						// the union, so narrow first; both branches intentionally identical.
 						if (Array.isArray(input)) await advisorAgent.prompt(input);
 						else await advisorAgent.prompt(input);
-						// A turn boundary that handed the batch back to the requested model ended the run before that
-						// turn's request ({@link #returnAdvisorToRequestedModel}): the batch goes on in the same
-						// conversation in a new run, whose route hook installs the requested route. The prompt's
-						// quarantine, abort and loop guard cover the whole batch.
-						while (
-							advisorRef.returnOwed &&
-							!quarantinedAdvisorOutput &&
-							!advisorLoopGuardStopped &&
-							!advisorAgent.state.error
-						) {
-							advisorRef.returnOwed = false;
-							const kept = advisorAgent.state.messages.length;
-							await advisorAgent.continue();
-							// A returned request that fails at once goes on from the batch's history, not from the start.
-							if (
-								advisorAgent.state.error &&
-								(await this.#recoverReturnedAdvisorRequest(advisorRef, kept, returnAbort.signal))
-							) {
-								advisorRef.returnOwed = true;
-							}
-						}
 						quarantined = quarantinedAdvisorOutput;
 					} finally {
-						advisorRef.returnOwed = false;
-						if (advisorReturnAbort === returnAbort) advisorReturnAbort = undefined;
 						if (advisorLoopGuardStopped) {
 							// A loop guard stop is a deliberate, bounded silent review, not
 							// a provider failure for AdvisorRuntime to retry/fallback.
@@ -1641,14 +1600,8 @@ export class SessionAdvisors {
 					}
 					if (quarantined) throw new AdvisorOutputQuarantinedError(quarantined);
 				},
-				abort: reason => {
-					advisorRef.returnOwed = false;
-					advisorReturnAbort?.abort(reason);
-					advisorAgent.abort(reason);
-				},
+				abort: reason => advisorAgent.abort(reason),
 				reset: () => {
-					advisorRef.returnOwed = false;
-					advisorReturnAbort?.abort();
 					advisorLoopGuard.reset();
 					advisorLoopGuardStopped = false;
 					advisorAgent.reset();
@@ -1785,7 +1738,6 @@ export class SessionAdvisors {
 				batchTokens: undefined,
 				routeAutoThinking: false,
 				routedFallback: undefined,
-				returnOwed: false,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				signature,
@@ -1794,11 +1746,6 @@ export class SessionAdvisors {
 			advisorAgent.setRouteHook(
 				request => this.#chooseAdvisorRoute(advisorRef, request),
 				change => this.#installAdvisorRoute(advisorRef, change),
-			);
-			// A batch on a fallback of the requested model goes back to it at the batch's next turn once the router would
-			// choose it again; the advisor's prompt goes on in a new run ({@link #returnAdvisorToRequestedModel}).
-			advisorAgent.addBeforeModelCall((_context, signal, call) =>
-				this.#returnAdvisorToRequestedModel(advisorRef, call, signal),
 			);
 			this.#refreshAdvisorProviderIdentity(advisorRef);
 			this.#attachAdvisorRecorderFeed(advisorRef);
@@ -2386,88 +2333,6 @@ export class SessionAdvisors {
 		const reason = advisor.routePassReason;
 		advisor.routePassReason = undefined;
 		await this.#host.emitSessionEvent({ type: "retry_fallback_applied", from, to: toRoute, role, reason });
-	}
-
-	/**
-	 * The advisor's return to its requested model at a turn boundary of a batch (its agent's `addBeforeModelCall` gate),
-	 * as the session's own runs return: a batch on a route other than the requested model ends its run before the
-	 * request that opens its next turn (`AgentModelCall.turnBoundary`) once the router would choose the requested route
-	 * over {@link #advisorRouteRequest}: not cooling (a walk-only record holds a return too), its key present for the
-	 * advisor's provider session, and not held back by the advisor (a route that refused this content, or one the batch's
-	 * walk holds until the batch is served or dropped). The history must already be one the requested route reads and
-	 * fits: the advisor keeps no originals behind a provider-native compaction, and a compaction or a fresh context in
-	 * the middle of a batch would drop the investigation in progress, so a history the requested route cannot hold
-	 * stays on the fallback until the batch ends, and the next batch's maintenance brings it to a form that route reads
-	 * ({@link #maintainAdvisorContext}). The batch then goes on in the same conversation in a new run (`returnOwed`, the
-	 * advisor's prompt), whose route hook installs the requested route. The check sends no request and records nothing.
-	 */
-	async #returnAdvisorToRequestedModel(
-		advisor: ActiveAdvisor,
-		call: AgentModelCall,
-		signal: AbortSignal | undefined,
-	): Promise<AgentPreModelCallResult> {
-		if (!call.turnBoundary || signal?.aborted) return undefined;
-		const requested = advisor.requested.model;
-		const requestedRoute = formatModelStringWithRouting(requested);
-		if (formatModelStringWithRouting(call.model) === requestedRoute) return undefined;
-		const router = this.#host.modelRouter();
-		// The cheap test first: a requested model that still cools is read no further (no history count, no key).
-		const [first] = this.#advisorRouteCandidates(advisor);
-		if (first && router.cooldownOf(first)) return undefined;
-		// The history as it stands, its batch already in it.
-		const fits = this.#advisorContextFit(advisor, 0);
-		if (!this.#canReplayAdvisorHistory(advisor, requested) || !fits(requested)) return undefined;
-		const answer = await router.choose({
-			...this.#advisorRouteRequest(advisor, fits),
-			keySessionId: advisor.providerSessionId,
-			signal,
-		});
-		if (
-			answer.kind !== "model" ||
-			formatModelStringWithRouting(answer.candidate.model) !== requestedRoute ||
-			advisor.requested.model !== requested ||
-			signal?.aborted
-		) {
-			return undefined;
-		}
-		// The fallback answered the batch's turns so far: it served, as the batch's end would have reported had the batch
-		// stayed on it. The returned route's install clears `routedFallback`, so the report goes out now.
-		const fallback = advisor.routedFallback;
-		if (fallback && !fallback.served) {
-			fallback.served = true;
-			await this.#host.emitSessionEvent({
-				type: "retry_fallback_succeeded",
-				model: formatRetryFallbackSelector(call.model, advisor.thinkingLevel),
-				role: fallback.role,
-			});
-		}
-		advisor.returnOwed = true;
-		return {
-			stop: true,
-			reason: `${requestedRoute} can serve the advisor again: the review goes on on it in a new run.`,
-		};
-	}
-
-	/**
-	 * A returned request that fails at once (the run the advisor's prompt went on in after
-	 * {@link #returnAdvisorToRequestedModel}, failing before any other reply) is a new failure of the requested model,
-	 * and the advisor's record site takes it as for any failure ({@link #recoverAdvisorTurn}: the cooldown, the hold,
-	 * the walk). Only the failed reply leaves the history (`kept` is its length before that run), as a session's
-	 * record site drops only the failed reply, so the batch goes on from the work it did on the fallback, on the route
-	 * the walk chose, and sends none of it again. True when the batch goes on so; false leaves the failure to the
-	 * runtime's own handling of a failed batch.
-	 */
-	async #recoverReturnedAdvisorRequest(advisor: ActiveAdvisor, kept: number, signal: AbortSignal): Promise<boolean> {
-		const messages = advisor.agent.state.messages;
-		const failed = messages.slice(kept);
-		const reply = failed[0];
-		if (failed.length !== 1 || reply?.role !== "assistant" || reply.stopReason !== "error") return false;
-		const outcome = await this.#recoverAdvisorTurn(advisor, new Error(advisor.agent.state.error), failed, signal);
-		if (outcome === false || signal.aborted) return false;
-		messages.length = kept;
-		advisor.agent.appendOnlyContext?.resetSyncCursor();
-		advisor.agent.state.error = undefined;
-		return true;
 	}
 
 	/**
@@ -3238,15 +3103,6 @@ export class SessionAdvisors {
 	 */
 	getAdvisorAgent(): Agent | undefined {
 		return this.#advisors[0]?.agent;
-	}
-
-	/** Each advisor's own holds, sorted: the routes that refused its content and the routes its batch's walk holds. */
-	getAdvisorRouteHolds(): AdvisorRouteHolds[] {
-		return this.#advisors.map(advisor => ({
-			name: advisor.name,
-			refusedRoutes: [...advisor.refusedRoutes].sort(),
-			heldRoutes: [...advisor.heldRoutes].sort(),
-		}));
 	}
 
 	/**

@@ -24,12 +24,12 @@ function sites(pattern: RegExp): Record<string, number> {
 const read = (file: string): string => fs.readFileSync(path.join(REPO, file), "utf8");
 
 describe("census: route-hook agents and the pre-model-call gate", () => {
-	it("every agent with a route hook has the return gate, except the autolearn capture turn", () => {
+	it("the session is the one route-hook agent with the return gate; the advisor and the autolearn capture turn have none", () => {
 		// `setRouteHook(` calls; the method's own definition (`setRouteHook(hook:`) is no call.
 		expect(sites(/\.setRouteHook\((?!hook:)/g)).toEqual({
 			// The session's route hook, and its removal at dispose: every session, task subagents included.
 			"packages/coding-agent/src/session/agent-session.ts": 2,
-			// Each advisor's agent.
+			// Each advisor's agent: it returns at its next batch, whose route hook chooses again.
 			"packages/coding-agent/src/session/session-advisors.ts": 1,
 			// The autolearn capture turn: a short side run whose tools refuse; it starts on the route its hook chooses.
 			"packages/coding-agent/src/sdk.ts": 1,
@@ -38,20 +38,17 @@ describe("census: route-hook agents and the pre-model-call gate", () => {
 			session: /this\.agent\.addBeforeModelCall\([^;]*#returnToRequestedModel\(/s.test(
 				read("packages/coding-agent/src/session/agent-session.ts"),
 			),
-			advisor: /advisorAgent\.addBeforeModelCall\([^;]*#returnAdvisorToRequestedModel\(/s.test(
-				read("packages/coding-agent/src/session/session-advisors.ts"),
-			),
+			advisorHasNoGate: !/addBeforeModelCall\(/.test(read("packages/coding-agent/src/session/session-advisors.ts")),
 			captureTurnHasNoGate: !/addBeforeModelCall\(/.test(read("packages/coding-agent/src/sdk.ts")),
-		}).toEqual({ session: true, advisor: true, captureTurnHasNoGate: true });
+		}).toEqual({ session: true, advisorHasNoGate: true, captureTurnHasNoGate: true });
 	});
 
 	it("lists every writer and the one reader of AgentBeforeModelCall, and the composition passes the call's turn-boundary flag to each gate", () => {
 		// The host's single gate: no caller in the packages' sources.
 		expect(sites(/\.setBeforeModelCall\(/g)).toEqual({});
-		// Added gates: the session's cost cap and its return to the requested model, and each advisor's return.
+		// Added gates: the session's cost cap and its return to the requested model.
 		expect(sites(/\.addBeforeModelCall\(/g)).toEqual({
 			"packages/coding-agent/src/session/agent-session.ts": 2,
-			"packages/coding-agent/src/session/session-advisors.ts": 1,
 		});
 		// The one reader: the loop's call before each provider request, with the call's model and turn-boundary flag.
 		expect(sites(/config\.beforeModelCall\?\.\(/g)).toEqual({ "packages/agent/src/agent-loop.ts": 1 });

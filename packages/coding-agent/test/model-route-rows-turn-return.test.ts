@@ -433,6 +433,29 @@ describe("c-boundary: the return loses and repeats no work", () => {
 		},
 	);
 
+	it("(1) a paused fallback reply (pause_turn) that carries a client tool call, whose tool run passes Opus's cooldown, is re-sampled on Sol in the same run", async () => {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + 10 * MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+		const executed: number[] = [];
+		const { live, requests } = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [advanceTool(() => until + MINUTE_MS, executed)],
+			answer: (model, attempt) =>
+				routeOf(model) === SOL_ROUTE && attempt === 1
+					? { ...ADVANCE, stopReason: "stop", stopDetails: { type: "pause_turn" } }
+					: { content: [`done on ${routeOf(model)}`] },
+		});
+
+		await turn(live, "Continue this one task");
+
+		expect(executed).toEqual([1]);
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE]);
+		expect(requests.map(request => request.run)).toEqual([1, 1]);
+	});
+
 	it("(1) a fallback reply cut at its output limit after Opus's cooldown ended is continued on Sol in the same run, its cut call not run", async () => {
 		const start = Date.now();
 		clockAt(start);
@@ -841,6 +864,44 @@ describe("c-agents: every agent the router serves, and a stopped session", () =>
 			expect(runs()).toBe(1);
 		},
 	);
+
+	it("an abort while the return's readiness check reads the requested model's key ends the run at once, while the key lookup is still pending", async () => {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + 10 * MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+		const executed: number[] = [];
+		// The readiness check's key read of Opus never answers until the row ends.
+		const entered = Promise.withResolvers<void>();
+		const never = Promise.withResolvers<void>();
+		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
+		vi.spyOn(rows.registry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+			if (model.provider === "anthropic" && executed.length === 2) {
+				entered.resolve();
+				await never.promise;
+			}
+			return getApiKey(model, sessionId, options);
+		});
+		const { live, requests } = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [advanceTool(call => (call === 1 ? start + 5 * MINUTE_MS : until + MINUTE_MS), executed)],
+			answer: (model, attempt) =>
+				routeOf(model) === SOL_ROUTE ? (attempt <= 2 ? ADVANCE : { content: ["Sol"] }) : { content: ["Opus"] },
+		});
+
+		const prompt = turn(live, "Work through the proof");
+		await entered.promise;
+		const aborted = live.abort();
+		const ended = await Promise.race([
+			Promise.all([aborted, prompt]).then(() => "ended" as const),
+			Bun.sleep(2_000).then(() => "still waiting on the key" as const),
+		]);
+		never.resolve();
+
+		expect(ended).toBe("ended");
+		expect(requests.filter(request => request.route === OPUS_ROUTE)).toEqual([]);
+	});
 
 	it("a user abort before the fallback's next request, with the return's gate registered, leaves the interrupted turn that /retry resumes", async () => {
 		const start = Date.now();

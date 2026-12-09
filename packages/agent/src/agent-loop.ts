@@ -1738,9 +1738,9 @@ async function runLoopBody(
 		// turn a gate may hand to another run ({@link AgentModelCall.turnBoundary}).
 		let answeredInRun = false;
 		// Whether the next request is the rest of the turn the last reply left open, not a new turn: a re-sample of a
-		// paused reply (`pause_turn`), the continuation after a reply cut at its output limit, the forced turn of a soft
-		// tool requirement, the nudge after a tool call leaked as text. Input the boundary folds in (a steer, an aside)
-		// joins that request and does not make it a new turn.
+		// paused reply (`pause_turn`), also once the tool calls it carried ran, the continuation after a reply cut at its
+		// output limit, the forced turn of a soft tool requirement, the nudge after a tool call leaked as text. Input the
+		// boundary folds in (a steer, an aside) joins that request and does not make it a new turn.
 		let continuesTurn = false;
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
@@ -2604,6 +2604,11 @@ async function runLoopBody(
 				if (toolCalls.length > 0) {
 					pausedTurnContinuations = 0;
 					dsmlLeakNudges = 0;
+					// A paused reply's tool calls ran (`stop` carries them as `toolUse` does), but the provider ended the
+					// response, not the turn: the request that answers them re-samples the paused turn.
+					if (hasMoreToolCalls && message.stopReason === "stop" && message.stopDetails?.type === "pause_turn") {
+						continuesTurn = true;
+					}
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&

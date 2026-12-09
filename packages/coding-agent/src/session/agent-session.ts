@@ -564,7 +564,6 @@ import {
 } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
-	type AdvisorRouteHolds,
 	type AdvisorStats,
 	type AdvisorStatusOverviewEntry,
 	SessionAdvisors,
@@ -667,7 +666,7 @@ import { YieldQueue } from "./yield-queue";
 export * from "./agent-session-events";
 export * from "./agent-session-types";
 export { ModelCooldownError } from "./model-router";
-export type { AdvisorRouteHolds, AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
+export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
 export type { RouteHolds } from "./turn-recovery";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
@@ -5494,11 +5493,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The holds of the turn's walk that the router's choices read: its refused models and held routes. */
 	get routeHolds(): RouteHolds {
 		return this.#recovery.routeHolds();
-	}
-
-	/** Each advisor's own holds: the routes that refused its content and the routes its batch's walk holds. */
-	getAdvisorRouteHolds(): AdvisorRouteHolds[] {
-		return this.#advisors.getAdvisorRouteHolds();
 	}
 
 	/** The session tree's cyber-policy closure; its subagents share it. */

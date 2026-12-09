@@ -6099,6 +6099,39 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(messages.at(-1)?.role).toBe("assistant");
 	});
 
+	it("tells the gate the re-sample after a paused reply's (pause_turn) tool calls ran is no turn boundary: the paused turn is still open", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "paused" } }],
+					stopReason: "stop",
+					stopDetails: { type: "pause_turn" },
+				},
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		expect(executed).toEqual(["paused"]);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
 	it("tells the gate the continuation after a reply cut at its output limit (length) is no turn boundary", async () => {
 		const executed: string[] = [];
 		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
