@@ -98,8 +98,9 @@ export interface SqlSessionStorageOptions {
 	createTable?: boolean;
 	/**
 	 * Largest blob one row of `<table>_blobs` holds; a larger one is stored
-	 * as parts of at most this size. Default: 512 MiB, or the server's
-	 * `max_allowed_packet` less 1 MiB on MySQL and MariaDB when that is smaller.
+	 * as parts of at most this size. Must be a positive integer. Default:
+	 * 512 MiB, or the server's `max_allowed_packet` less 1 MiB on MySQL and
+	 * MariaDB when that is smaller; a packet limit of at most 1 MiB is refused.
 	 */
 	maxBlobBytes?: number;
 	/**
@@ -1772,7 +1773,8 @@ class SqlBlobTier implements SessionBlobTier {
 	}
 
 	async #landQueued(): Promise<void> {
-		for (const [hash, blob] of [...this.#queued]) {
+		const queued = [...this.#queued];
+		for (const [hash, blob] of queued) {
 			if (this.#queued.get(hash) !== blob) continue;
 			try {
 				await this.#landOne(hash, blob.data, blob.mimeType);
@@ -2064,6 +2066,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				`SqlSessionStorage: lease.expiryMs must exceed lease.heartbeatMs, which must be positive (got ${JSON.stringify(lease)})`,
 			);
 		}
+		const maxBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
+		if (!Number.isInteger(maxBlobBytes) || maxBlobBytes <= 0) {
+			throw new Error(`SqlSessionStorage: maxBlobBytes must be a positive integer (got ${String(maxBlobBytes)})`);
+		}
 		this.#table = table;
 		this.#leaseTable = leaseTable;
 		this.#expiryMs = lease.expiryMs;
@@ -2071,7 +2077,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#schema = this.#adapter === "postgres" ? PG_SCHEMA : undefined;
 		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, this.#schema);
 		this.#createTable = options.createTable !== false;
-		this.#maxRowBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
+		this.#maxRowBlobBytes = maxBlobBytes;
 		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client) : undefined;
 		const filename = options.client.options.filename;
 		this.#sqliteFile =
@@ -2416,7 +2422,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
-		for (const claim of [...this.#leases.values()]) {
+		const claims = [...this.#leases.values()];
+		for (const claim of claims) {
 			// A claim whose last reference is gone is releasing already.
 			if (claim.refs <= 0) continue;
 			const [file] = claim.paths.keys();
@@ -3734,7 +3741,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!Number.isFinite(packet) || packet <= 0) {
 					throw new Error("SqlSessionStorage: the server answered no max_allowed_packet");
 				}
-				return Math.min(bound, packet - MYSQL_PACKET_HEADROOM);
+				const available = Math.floor(packet - MYSQL_PACKET_HEADROOM);
+				if (available < 1) {
+					throw new Error(
+						`SqlSessionStorage: max_allowed_packet must exceed ${MYSQL_PACKET_HEADROOM} bytes ` +
+							`to leave room for a blob chunk (got ${packet})`,
+					);
+				}
+				return Math.min(bound, available);
 			},
 			err => {
 				this.#maxBlobBytes = undefined;
@@ -4081,7 +4095,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!there || under) {
 			await run(transaction, lock(ordered.length, under !== undefined), {
 				...listValues("p", ordered),
-				...(under ?? {}),
+				...under,
 			});
 			return undefined;
 		}

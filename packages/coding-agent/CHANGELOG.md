@@ -42,6 +42,8 @@
 
 ### Fixed
 
+- SQL session storage rejects invalid `maxBlobBytes` options and MySQL/MariaDB packet limits too small for a blob chunk instead of hanging during image persistence.
+- Resuming a SQL session keeps Cursor server-record blobs local-only instead of copying them into the image blob table.
 - A session resumed on another machine shows its snapcompact archive's frames again instead of `N archived image frames unavailable here`: each frame whose image blob is missing is drawn again from the archive text the session keeps and stored under the same reference, so the prompt cache prefix is unchanged. A frame that does not draw to the same bytes keeps the notice, and a warning names it.
 - The debug menu previews and clears saved tool outputs by each file's age, keeping fresh outputs, transcripts, subagent outputs, `/btw` conversations, drafts, and session directories under both file and SQL storage. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))
 - A failed `/tan` dispatch no longer leaves its clone's transcript behind or keeps the clone's ownership lease, under file and SQL session storage. ([#13416](https://github.com/can1357/oh-my-pi/pull/13416) by [@sjawhar](https://github.com/sjawhar))

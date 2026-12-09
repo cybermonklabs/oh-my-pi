@@ -62,6 +62,8 @@ interface FakeServer {
 	setting?: string;
 	/** The default the session started from; no row unless `setting` is set too. */
 	resetVal?: string;
+	/** MySQL's packet ceiling, including the statement's headroom. */
+	maxPacket?: number;
 }
 
 const READ_WRITE = "SET TRANSACTION READ WRITE";
@@ -96,6 +98,9 @@ function capturingClient(
 			if (executor) return executor.unsafe(sql, values);
 			if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 				return [{ setting: server.setting, reset_val: server.resetVal }];
+			}
+			if (sql === "SELECT @@max_allowed_packet AS max_packet") {
+				return [{ max_packet: server.maxPacket ?? 64 * 1024 * 1024 }];
 			}
 			// MySQL's start-up checks the blob and reference tables' keys: as docs/session.md gives them.
 			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
@@ -368,6 +373,40 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await storage.writeText("/s/x.jsonl", "ok\n");
 		expect(await readStoredSession(client, "t".repeat(57), "/s/x.jsonl")).toBe("ok\n");
 	});
+});
+
+describe("SqlSessionStorage (blob size bounds)", () => {
+	it.each([0, -1, 0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+		"rejects invalid maxBlobBytes (%s) before querying the database",
+		async maxBlobBytes => {
+			const { client, queries } = capturingClient("sqlite");
+			await expect(SqlSessionStorage.create({ client, maxBlobBytes })).rejects.toThrow(
+				/maxBlobBytes must be a positive integer/,
+			);
+			expect(queries).toEqual([]);
+		},
+	);
+
+	it.each([512 * 1024, 1024 * 1024])(
+		"refuses blob writes when MySQL max_allowed_packet (%s) leaves no chunk space",
+		async maxPacket => {
+			const { client, queries } = capturingClient("mysql", undefined, { maxPacket });
+			const storage = await SqlSessionStorage.create({ client });
+			const writeStart = queries.length;
+			const data = Buffer.from("blob");
+			const hash = new Bun.SHA256().update(data).digest("hex");
+			storage.blobTier.store(hash, data, "image/png");
+
+			await expect(storage.writeText("/s/refused.jsonl", `blob:sha256:${hash}\n`)).rejects.toThrow(
+				/max_allowed_packet must exceed 1048576 bytes.*blob chunk/,
+			);
+			expect(
+				queries
+					.slice(writeStart)
+					.filter(query => /^INSERT INTO omp_session_files(?:_blobs|_parts)?\b/.test(query.sql)),
+			).toEqual([]);
+		},
+	);
 });
 
 describe("SqlSessionStorage (SQLite concurrency)", () => {

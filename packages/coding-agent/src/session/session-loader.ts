@@ -634,6 +634,8 @@ interface BlobRefSite {
 	asDataUrl: boolean;
 	/** MIME type of an image field; absent for provider URLs and text records. */
 	mimeType?: string;
+	/** Whether persistence mirrors this image or provider URL to the blob tier. */
+	mirror?: boolean;
 	/** Store the resolved data in place; a blob that is gone resolves to `ref` itself. */
 	settle(data: string): void;
 }
@@ -643,6 +645,7 @@ function fieldSite(holder: Record<string, unknown>, key: string, ref: string, as
 		ref,
 		asDataUrl,
 		mimeType: typeof holder.mimeType === "string" ? holder.mimeType : undefined,
+		mirror: true,
 		settle: data => {
 			holder[key] = data;
 		},
@@ -672,7 +675,7 @@ function collectCursorRecordSites(message: Record<string, unknown>, sites: BlobR
 }
 
 /**
- * Collect the blob references in session image blocks and provider image URLs.
+ * Collect blob references in session image blocks, provider image URLs and Cursor server records.
  * Snapcompact frames stay as references until context rebuilding selects them.
  */
 function collectBlobRefSites(value: unknown, sites: BlobRefSite[], key?: string): void {
@@ -873,8 +876,8 @@ async function restoreSnapcompactFrames(entries: readonly SessionEntry[], blobSt
 }
 
 /**
- * Write to the local blob store each blob the references in `values` name
- * that it lacks and the store's tier holds (the SQL session storage's blob
+ * Write to the local blob store each image blob the references in `values`
+ * name that it lacks and the store's tier holds (the SQL session storage's blob
  * table): a session resumed on another machine brings its references but not
  * the blob store that held them. A row whose bytes do not hash to its key is
  * left out and warned about. With `writeBack`, each blob this machine holds
@@ -887,6 +890,7 @@ async function restoreSnapcompactFrames(entries: readonly SessionEntry[], blobSt
  * for every blob it names that the tier holds, so another session's delete
  * keeps them (a session written before the tier has none). Snapcompact frames
  * are not in the tier; they are drawn again from their archive's text.
+ * Cursor records stay local-only, matching their persistence path.
  */
 async function restoreTierBlobs(
 	values: readonly unknown[],
@@ -898,6 +902,7 @@ async function restoreTierBlobs(
 	if (!tier) return;
 	const mimeTypes = new Map<string, string | undefined>();
 	for (const site of blobRefSites(values)) {
+		if (!site.mirror) continue;
 		const hash = parseBlobRef(site.ref);
 		if (!hash || mimeTypes.has(hash)) continue;
 		mimeTypes.set(hash, site.mimeType);

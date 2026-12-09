@@ -2247,6 +2247,8 @@ function gridSlices(middle: string, frames: readonly Frame[]): string[] | undefi
  * the rest. `undefined` unless every page wraps back to its recorded lines.
  */
 function docSlices(middle: string, frames: readonly Frame[]): string[] | undefined {
+	const docShape: ShapeGeometry = SHAPE_VARIANTS["doc-8on16-bw"];
+	const wideCells = usesWideCells(docShape);
 	const chars = [...middle];
 	const pages: string[] = [];
 	let start = 0;
@@ -2265,7 +2267,7 @@ function docSlices(middle: string, frames: readonly Frame[]): string[] | undefin
 			while (end < chars.length && isInkToggle(chars[end])) end++;
 			if (seen < visible || chars[end] !== " ") return undefined;
 		}
-		const wrapped = wrap(chars.slice(start, end).join(""), frame.cols, usesWideCells(SHAPE_VARIANTS["doc-8on16-bw"]));
+		const wrapped = wrap(chars.slice(start, end).join(""), frame.cols, wideCells);
 		if (!newest && wrapped.length !== lines) return undefined;
 		pages.push(wrapped.join("\n"));
 		start = end + 1;

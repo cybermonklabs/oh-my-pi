@@ -41,6 +41,7 @@ import {
 	providerFrameBudget,
 	providerImageBudget,
 	setFallbackProviderImageBudget,
+	redrawFrames,
 	render,
 	renderMany,
 	resolveShape,
@@ -1471,21 +1472,18 @@ describe("data URL elision", () => {
 
 describe("redrawFrames", () => {
 	/** Draw every frame of `archive` again against its own stored bytes; a frame in `unmatched` matches nothing. */
-	function redrawAll(
-		archive: snapcompact.Archive,
-		unmatched: ReadonlySet<number> = new Set(),
-	): Promise<Map<number, string>> {
+	function redrawAll(archive: Archive, unmatched: ReadonlySet<number> = new Set()): Promise<Map<number, string>> {
 		const stored = archive.frames.map(frame => frame.data);
-		return snapcompact.redrawFrames(
+		return redrawFrames(
 			archive,
 			stored.map((_data, index) => index),
 			(index, data) => !unmatched.has(index) && data === stored[index],
 		);
 	}
 
-	async function archiveOf(messages: Message[], options: snapcompact.Options<Message>): Promise<snapcompact.Archive> {
-		const result = await snapcompact.compact(makePreparation({ messagesToSummarize: messages }), options);
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
+	async function archiveOf(messages: Message[], options: Options<Message>): Promise<Archive> {
+		const result = await compact(makePreparation({ messagesToSummarize: messages }), options);
+		const archive = getPreservedArchive(result.preserveData);
 		if (!archive) throw new Error("Expected a snapcompact archive");
 		return archive;
 	}
@@ -1493,11 +1491,11 @@ describe("redrawFrames", () => {
 	it("draws a foveated grid archive's frames again byte for byte, dimmed tool output included", async () => {
 		const archive = await archiveOf(
 			[
-				createUserMessage(`HEAD sentinel. ${"Important fact number one. ".repeat(800)}`),
-				createToolResultMessage("FAIL the suite. ".repeat(300)),
-				createUserMessage("TAIL sentinel."),
+				user(`HEAD sentinel. ${"Important fact number one. ".repeat(800)}`),
+				toolResult("FAIL the suite. ".repeat(300)),
+				user("TAIL sentinel."),
 			],
-			{ model: { api: "anthropic-messages" }, frameSize: TEST_FRAME_SIZE, maxFrames: 7 },
+			{ model: { api: "anthropic-messages" }, frameSize: SIZE, maxFrames: 7 },
 		);
 		expect(archive.truncatedChars).toBeGreaterThan(0);
 		expect(new Set(archive.frames.map(frame => frame.cols)).size).toBe(2);
@@ -1511,17 +1509,14 @@ describe("redrawFrames", () => {
 	// first page's last line `xyz` and a kept page's first line `xyz` fit one line together, so the
 	// middle wrapped as one text would put them on one line and shift every page after it.
 	it("draws a two-column archive's kept pages again after older pages were dropped", async () => {
-		const doc = snapcompact.resolveShape(undefined, "doc-8on16-bw");
+		const doc = resolveShape(undefined, "doc-8on16-bw");
 		let dropped = 0;
 		for (let pad = 0; pad < 6; pad++) {
-			const archive = await archiveOf(
-				[createUserMessage(`${"p".repeat(pad)} ${"abcdefgh xyz qrstuvwx ".repeat(60)}`)],
-				{
-					shape: doc,
-					frameSize: 160,
-					maxFrames: 3,
-				},
-			);
+			const archive = await archiveOf([user(`${"p".repeat(pad)} ${"abcdefgh xyz qrstuvwx ".repeat(60)}`)], {
+				shape: doc,
+				frameSize: 160,
+				maxFrames: 3,
+			});
 			if (archive.truncatedChars > 0) dropped++;
 			expect(archive.frames.every(frame => frame.columns === 2)).toBe(true);
 			expect({ pad, redrawn: (await redrawAll(archive)).size }).toEqual({ pad, redrawn: archive.frames.length });
@@ -1530,8 +1525,8 @@ describe("redrawFrames", () => {
 	});
 
 	it("settles a frame edge snapcompact never picks with the first missing frame that matches", async () => {
-		const archive = await archiveOf([createUserMessage("An archived fact at an odd edge. ".repeat(120))], {
-			shape: snapcompact.resolveShape(undefined, "11on16-bw"),
+		const archive = await archiveOf([user("An archived fact at an odd edge. ".repeat(120))], {
+			shape: resolveShape(undefined, "11on16-bw"),
 			frameSize: 321,
 			maxFrames: 4,
 		});
@@ -1541,8 +1536,8 @@ describe("redrawFrames", () => {
 	});
 
 	it("draws an 8on16 archive at 64 px, where an 8x13 cell gives the same grid", async () => {
-		const archive = await archiveOf([createUserMessage("Small frames hold few chars. ".repeat(12))], {
-			shape: snapcompact.resolveShape(undefined, "8on16-bw"),
+		const archive = await archiveOf([user("Small frames hold few chars. ".repeat(12))], {
+			shape: resolveShape(undefined, "8on16-bw"),
 			frameSize: 64,
 			maxFrames: 3,
 		});
@@ -1552,8 +1547,8 @@ describe("redrawFrames", () => {
 	});
 
 	it("draws no frame its text no longer gives, and none without text", async () => {
-		const archive = await archiveOf([createUserMessage(`HEAD. ${"Important fact number one. ".repeat(400)}TAIL.`)], {
-			frameSize: TEST_FRAME_SIZE,
+		const archive = await archiveOf([user(`HEAD. ${"Important fact number one. ".repeat(400)}TAIL.`)], {
+			frameSize: SIZE,
 			maxFrames: 5,
 		});
 		const head = archive.textHead ?? "";
