@@ -3076,3 +3076,106 @@ test("plain open restores missing archived A and its artifacts without minting a
 		await opened.close();
 	}
 });
+
+test.each([
+	["required open", "missing"],
+	["plain open", "missing"],
+	["switch", "missing"],
+	["required open", "readable"],
+	["plain open", "readable"],
+	["switch", "readable"],
+] as const)("%s leaves an unpaired %s session under an unreadable parent to ordinary loading", async (route, state) => {
+	const parent = path.join(root, "custom-sessions");
+	const requested = path.join(parent, "custom.jsonl");
+	await fs.mkdir(parent);
+	const original = sessionBody("custom-session", "CUSTOM-SESSION\n", root);
+	if (state === "readable") await Bun.write(requested, original);
+	const previousFile = await writeSession("2026-01-02T00-00-00-000Z", "custom-control");
+	const previous = await openSession(previousFile);
+	const previousBytes = await fs.readFile(previousFile);
+	// Keep the same listing denial when root or Windows bypasses the POSIX mode.
+	const readdir = fs.readdir;
+	let listedParent = false;
+	const listing = spyOn(fs, "readdir").mockImplementation((async (target: string, ...rest: unknown[]) => {
+		if (String(target) === parent) {
+			listedParent = true;
+			throw Object.assign(new Error("custom parent is not readable"), { code: "EACCES", path: parent });
+		}
+		return (readdir as (...args: unknown[]) => Promise<unknown>)(target, ...rest);
+	}) as typeof fs.readdir);
+	const warnings = spyOn(logger, "warn").mockImplementation(() => {});
+	let opened: SessionManager | undefined;
+	try {
+		await fs.chmod(parent, 0o300);
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			await expect(readdir(parent)).rejects.toMatchObject({ code: "EACCES" });
+		}
+		if (state === "missing" && route === "required open") {
+			await expect(openLiveSessionRoute(route, requested, previous)).rejects.toMatchObject({
+				code: "ENOENT",
+				path: requested,
+			});
+			expect(await Bun.file(requested).exists()).toBe(false);
+			expect(previous.getSessionFile()).toBe(previousFile);
+		} else {
+			opened = await openLiveSessionRoute(route, requested, previous);
+			expect(opened.getSessionFile()).toBe(requested);
+			expect(archiveNotices(opened)).toEqual([]);
+			if (state === "readable") {
+				expect(opened.getSessionId()).toBe("custom-session");
+				expect(await Bun.file(requested).text()).toBe(original);
+			} else {
+				expect(await Bun.file(requested).exists()).toBe(true);
+			}
+		}
+		expect(listedParent).toBe(false);
+		expect(warnings).not.toHaveBeenCalled();
+		expect(await fs.readFile(previousFile)).toEqual(previousBytes);
+	} finally {
+		listing.mockRestore();
+		warnings.mockRestore();
+		await fs.chmod(parent, 0o700);
+		if (opened && opened !== previous) await opened.close();
+		await previous.close();
+	}
+});
+
+test.each(["required open", "plain open", "switch"] as const)(
+	"%s still finds by-id recovery for a session moved outside the sessions tree",
+	async route => {
+		const partial = await openIncompleteArchive();
+		const original = sessionFile;
+		try {
+			await partial.manager.moveTo(root, path.join(root, "moved-custom-sessions"));
+			sessionFile = partial.manager.getSessionFile()!;
+		} finally {
+			await partial.manager.close();
+		}
+		expect(sessionArchive.archivedSessionPathForLive(sessionFile, root)).toBeUndefined();
+		const live = await fs.readFile(sessionFile);
+		const pending = await fs.readFile(pendingPath());
+		const offline = `${archiveFile}.offline`;
+		await fs.rename(archiveFile, offline);
+		const previousFile = await writeSession("2026-01-02T00-00-00-000Z", "moved-custom-control");
+		const previous = await openSession(previousFile);
+		const previousBytes = await fs.readFile(previousFile);
+		let opened: SessionManager | undefined;
+		try {
+			opened = await openLiveSessionRoute(route, sessionFile, previous);
+			expect(opened.getSessionFile()).toBe(sessionFile);
+			expect(opened.getSessionId()).toBe(SESSION_ID);
+			expect(archiveNotices(opened)).toMatchObject([{ reason: "archive-recovery", sessionFile, archiveFile }]);
+			expect(await Bun.file(original).exists()).toBe(false);
+			expect(await fs.readFile(sessionFile)).toEqual(live);
+			expect(await fs.readFile(pendingPath())).toEqual(pending);
+			expect(await fs.readFile(offline)).toEqual(partial.archived);
+			expect(await Bun.file(partial.source).text()).toBe("EXACT-ARCHIVED-ARTIFACT\n");
+			const conflict = path.join(sessionFile.slice(0, -".jsonl".length), "blocked.txt");
+			expect((await fs.stat(conflict)).isDirectory()).toBe(true);
+			expect(await fs.readFile(previousFile)).toEqual(previousBytes);
+		} finally {
+			if (opened && opened !== previous) await opened.close();
+			await previous.close();
+		}
+	},
+);

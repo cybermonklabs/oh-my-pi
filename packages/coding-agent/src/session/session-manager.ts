@@ -2870,8 +2870,8 @@ export class SessionManager {
 	 *
 	 * - A requested archive restores, or fails with its cause and retry command.
 	 *   An occupant B at its live destination is an identity conflict.
-	 * - A live path without evidence (no restore record, absent inspection, no
-	 *   paired archive) keeps ordinary loading: ENOENT or a new session.
+	 * - An unpaired live path without a restore record skips inspection. An owned
+	 *   path with absent inspection and no archive keeps ordinary ENOENT/new loading.
 	 * - A live path with evidence (a by-id or legacy record, including a pending
 	 *   bound to its paired archive after a move, or an existing paired archive)
 	 *   restores. A failure falls back to the requested file only after proving a
@@ -2908,6 +2908,9 @@ export class SessionManager {
 				error,
 			});
 		}
+		// Keep the by-id lookup above: a moved session can have recovery outside
+		// the sessions tree. Without that evidence an unpaired path is unrelated.
+		if (!paired && archiveFile === undefined) return { kind: "none" };
 		let incomplete = archiveFile !== undefined;
 		if (!incomplete) {
 			const inspection = await inspectSessionRestoreState(requestedFile).catch(error => {
