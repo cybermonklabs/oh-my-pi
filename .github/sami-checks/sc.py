@@ -387,6 +387,23 @@ def parse_rows(text):
     return names
 
 
+def parse_control_files(text):
+    """The coding-agent test files the dispatch input `control_files` names (INFRA-8685's control, of
+    branch legion/INFRA-8685-browser-control-tool only): a comma list of paths relative to
+    packages/coding-agent, each a test file under test/, none twice. An empty input names none."""
+    files = [f for f in (n.strip() for n in text.split(",")) if f]
+    if text.strip() and not files:
+        sys.exit(f"::error::the control_files input names no file: '{text}'")
+    for f in files:
+        if not re.fullmatch(r"test/[A-Za-z0-9_./-]+\.test\.tsx?", f) or ".." in f.split("/"):
+            sys.exit(f"::error::the control_files input names no coding-agent test file: '{f}' (each is test/<path>.test.ts "
+                     "or .test.tsx, relative to packages/coding-agent, with no .. segment)")
+    repeated = [f for i, f in enumerate(files) if f in files[:i]]
+    if repeated:
+        sys.exit(f"::error::the control_files input names '{repeated[0]}' more than once")
+    return files
+
+
 def gate(job):
     """The expression each job's if: holds, so that it runs only when the plan plans it."""
     return f"contains(fromJSON(needs.plan.outputs.jobs), '{job}')"
@@ -408,10 +425,11 @@ def cmd_plan():
         # A dispatch that builds a seed is the seed's own proof, so it runs the cold control and the
         # comparison beside the seeded jobs, on the one commit.
         control = seed == "build"
+        control_files = parse_control_files(os.environ.get("SC_INPUT_CONTROL_FILES", ""))
     elif event == "push" and ref == "refs/heads/release-candidate":
         # The cut: every row, and no control, whatever an input says.
         commit = os.environ["GITHUB_SHA"]
-        selected, silent, plant = list(ROW_KEYS), "", ""
+        selected, silent, plant, control_files = list(ROW_KEYS), "", "", []
         # It builds its own seed from its own commit and reads that one. The seed's cold control
         # runs on every fifth cut, read from the newest `sami release CutN` commit of this
         # candidate's history (SC_CUT, which the plan job's step before this one found).
@@ -424,6 +442,9 @@ def cmd_plan():
     else:
         sys.exit(f"::error::sami checks runs on a push of release-candidate or a dispatch, not on {event} of {ref}")
     planned, rows, jobs = plan_rows(selected, workflow_jobs())
+    # The control runs its files in the one coding-agent job, so it reads no other row.
+    if control_files and rows != ["ts-ca"]:
+        sys.exit(f"::error::the control_files input runs with rows=ts-ca only, not {','.join(rows)}")
     if silent and silent not in all_job_names():
         sys.exit(f"::error::the silent input names no job of the plan: '{silent}' (one of {', '.join(all_job_names())})")
     # A control must have its job in the run: one on a row that does not run would pass quietly.
@@ -468,6 +489,12 @@ def cmd_plan():
         "seed": seed,
         "seed_control": "true" if control else "false",
     }
+    if control_files:
+        # One coding-agent job runs exactly these files in one `bun test` (ts.sh ca control), not the shards.
+        out["ts"] = json.dumps([{"shard": "control", "name": "ts-ca-control"}])
+        out["control_files"] = ",".join(control_files)
+        print(f"::notice title=A control run::one coding-agent job runs only {', '.join(control_files)} "
+              "(the control_files input) in one bun test --isolate; the coding-agent shards do not run", file=sys.stderr)
     for k, v in out.items():
         print(f"{k}={v}")
 
