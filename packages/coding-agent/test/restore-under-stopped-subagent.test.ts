@@ -31,12 +31,7 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { handleRpcCancelSubagent } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import {
-	AgentRegistry,
-	type AgentStatus,
-	agentHasAncestor,
-	MAIN_AGENT_ID,
-} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, agentHasAncestor, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -198,7 +193,7 @@ function holdBackoff(expected: number) {
  * next request until something ends the planner's run.
  * With `readerOnWake`, the planner's run instead answers at once, so the planner stays
  * adopted and idle; the turn a `WAKE_MESSAGE` wakes it for runs `READER_CELL` and then
- * answers (`wakeTurnAnswered`), which leaves the planner idle again while the reader runs.
+ * answers (`wakeTurnAnswered`), leaving its model loop quiet while its run waits on the reader.
  * With `plannerWaitsOnKey`, the planner's model shares the reader's login, and once the reader
  * disabled it, the planner's next request after `READER_CELL` (in its run, or with
  * `readerOnWake` in its wake turn) has no key and waits out a retry backoff.
@@ -546,19 +541,6 @@ describe("omp --restore after the parent's process exit cut off a subagent whose
 	}, 30_000);
 });
 
-/** Resolves once the registry reports agent `id` at `status`. */
-function untilStatus(id: string, status: AgentStatus): Promise<void> {
-	const registry = AgentRegistry.global();
-	if (registry.get(id)?.status === status) return Promise.resolve();
-	const reached = Promise.withResolvers<void>();
-	const unsubscribe = registry.onChange(event => {
-		if (event.ref.id !== id || event.ref.status !== status) return;
-		unsubscribe();
-		reached.resolve();
-	});
-	return reached.promise;
-}
-
 /** Whether a subagent's transcript records a process exit (a `session_exit` record of that kind). */
 function recordsProcessExit(sub: SubSession): boolean {
 	return sub.entries.some(entry => readSessionExit(entry)?.kind === "process_exit");
@@ -577,10 +559,10 @@ function agentsLeftUnder(ancestorId: string): string[] {
 /**
  * Opens the parent with a planner whose run answers at once, so the planner stays adopted and
  * idle, then has the parent message it, as `write agent://<id>` does: a turn of the planner
- * its run did not drive starts the reader, then ends with the reader's job still running while
- * the reader waits out its key backoff. With `wakeTurnWaitsOnKey`, that turn instead goes on to
- * wait out a key backoff of its own, so the planner is still running. Returns the planner's and
- * the reader's agent ids.
+ * its run did not drive starts the reader, then pauses with the reader's job still running while
+ * the reader waits out its key backoff. The reader keeps that run and its registry status running
+ * even after the model loop answers. With `wakeTurnWaitsOnKey`, the model loop instead goes on to
+ * wait out a key backoff of its own. Returns the planner's and the reader's agent ids.
  */
 async function openWokenPlannerOwningWaitingReader(options: { wakeTurnWaitsOnKey?: boolean } = {}) {
 	IrcBus.resetGlobalForTests();
@@ -605,7 +587,10 @@ async function openWokenPlannerOwningWaitingReader(options: { wakeTurnWaitsOnKey
 		expect(AgentRegistry.global().get(plannerId)?.status).toBe("running");
 	} else {
 		await Promise.all([wakeTurnAnswered, backoff.allHeld]);
-		await untilStatus(plannerId, "idle");
+		const plannerSession = AgentRegistry.global().get(plannerId)?.session;
+		if (!(plannerSession instanceof AgentSession)) throw new Error("Expected a local planner session");
+		// A running reader keeps the run open; wait for its parent's model loop, not an idle run status.
+		await plannerSession.waitForIdle();
 	}
 	const readerJobs = parent.asyncJobManager?.getRunningJobs({ ownerId: plannerId }) ?? [];
 	expect(readerJobs).toHaveLength(1);

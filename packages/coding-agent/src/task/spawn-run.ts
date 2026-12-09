@@ -12,6 +12,7 @@ import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agen
 import type { TaskToolDetails } from "./task-details";
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
+import { turnAbortKind } from "../session/exit-diagnostics";
 import { TOOLS_SOURCE_LABEL } from "./widget-inputs";
 
 /** Wall-clock stamps a spawn reports to the executor: call time and permit time. */
@@ -136,7 +137,8 @@ export class SpawnRun {
 	 * not stay behind as a resumable (later `parked`) agent nobody reports on.
 	 * The run aborts with `abortReason`, by default an error naming `reason`.
 	 * A discard caused by the call's abort passes that reason through so a sync
-	 * run stops or is cut off with its parent's turn.
+	 * run stops or is cut off with its parent's turn. A cut-off adopted run stays
+	 * revivable for the parent's restored call instead of being retired as unowned.
 	 */
 	discard(reason: string, abortReason: unknown = new Error(reason)): void {
 		if (this.#discarded) return;
@@ -146,6 +148,6 @@ export class SpawnRun {
 		this.#retainedCleanup = undefined;
 		if (retained) void retained();
 		const retire = this.#retire;
-		if (retire) void this.result.then(retire, retire);
+		if (retire && turnAbortKind(abortReason) !== "cutOff") void this.result.then(retire, retire);
 	}
 }
