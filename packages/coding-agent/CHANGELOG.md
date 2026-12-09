@@ -59,6 +59,7 @@
 
 ### Fixed
 
+- Automatic Hindsight recall now pauses after a failure for `hindsight.recallCooldownMs` (`HINDSIGHT_RECALL_COOLDOWN_MS`, default 30 minutes), doubling after further failures up to 16 times that value, including for compaction and resumed sessions; `0` or less disables the pause.
 - Fixed held-tool refusal messages failing to render, and disabled commands losing their refusal route during an unrelated tool refresh.
 - Per-turn prompt overrides and revived subagents no longer repeat command notices for catalog or route blocks they keep, or discard stored source attribution after a different mid-turn base commits.
 - Mnemopi's native-only automatic relevance policy now treats an ineligible primary judge as an empty selection, while skipped or failed native judges and failed store lookups remain retryable on later turns.
