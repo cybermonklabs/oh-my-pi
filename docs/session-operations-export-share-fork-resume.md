@@ -35,7 +35,7 @@ This document describes operator-visible behavior for session export, sharing, c
 | `/seance [id\|path] [--model sel]`        | Interactive slash command    | No (active session and model unchanged)       | Forks the source transcript into a read-only consultant subagent under the current session                                                                                   | None; the consultant reads the source's artifacts in place                          |
 | `/resume [id\|@claude\|@codex]`           | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                | None                                                                                |
 | `--resume`                                | CLI startup picker           | Yes after session creation                    | Opens selected existing session file (picker opens in current-folder scope; the global list is preloaded only for the empty-everything early exit and instant Tab switching) | None                                                                                |
-| `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory                                                                                   | None                                                                                |
+| `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory (protocol modes open it in place, except a session from a removed worktree)       | None                                                                                |
 | `/restart`                                | Interactive slash command    | Yes (process relaunches)                      | Keeps configuration flags; restores a materialized session (`--restore`), otherwise starts fresh                                                                             | None                                                                                |
 | `--continue`                              | CLI startup                  | Yes after session creation                    | Opens terminal breadcrumb or most-recent session; creates new one if none exists                                                                                             | None                                                                                |
 
@@ -384,8 +384,10 @@ The original bare `/fork` uses `AgentSession.fork()`:
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
 - When `entryId` sits inside an assistant tool-call batch (the assistant message, or a tool result answering it), the cut extends through the batch's recorded tool results, following the tree from `entryId` and stepping over lone non-message entries between results. A fork therefore never ends on tool calls whose results exist in the source session; calls that never got a result stay as they are.
-- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { copyArtifacts: true })`, rebuilt agent messages, then `session_branch` with reason `"fork"`.
-- The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries, keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving `artifact://`, so kept `artifact://N` references still resolve and new artifacts get fresh ids. Unlike the whole-session fork, the provider prompt-cache key is not inherited (same as `branch()`).
+- When the resolved message is the newest message of its branch, the cut goes on through the records written after it, each the only child of the entry before it, up to the branch's end: custom entries (held-change and image-drop records), `model_usage` entries (cache-warm refreshes), labels, title changes and credential pins. A model, thinking-level, service-tier or mode change, a compaction, a hidden message or a split in the tree after the message leaves the cut at the message. The copy then holds what the source records after its newest reply, so it reads the same cache entry with the same figures, whether or not this process had taken those records in.
+- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last entry kept under its own id, not a dropped one as for `branch()`: a label at the cut is re-created under a new id, so `entryId` names the newest entry before it), `SessionManager.createBranchedSession(leafId, { copyArtifacts: true })`, rebuilt agent messages, then `session_branch` with reason `"fork"`.
+- The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries (re-created after the last kept entry under new ids; an entry written after a label, such as a title, an extension record or a warm refresh's usage, hangs from the label's parent, so the conversation stays whole in this process and in one that resumes the file), keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving `artifact://`, so kept `artifact://N` references still resolve and new artifacts get fresh ids. Unlike the whole-session fork, the provider prompt-cache key is not inherited (same as `branch()`).
+- After the cut, the session follows the copy as on every copy path (`/btw` and the whole-session fork included): a change the prompt withholds records itself there (and a hold this process ended is ended there), and each image drop the source recorded on any branch for a conversation the copy holds is written into it.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
 - `AgentSession.fork(undefined, { requireIdle: true })` applies the same idle rule to the whole-session fork (before `session_before_switch` and again after the flushes). RPC `fork` passes it for both variants, so both reject with `code: "session_busy"`. Interactive `/fork` does not, so it can still carry a running bash command into the new session.
 
@@ -416,7 +418,7 @@ Each consult forks only the source transcript, into `<current session artifacts>
 
 The model comes from the source's active branch when restorable; `--model selector` overrides it. When the source has no saved model, the model picker opens directly.
 
-The consult excludes additional workspace roots, the workspace tree, context files, skills, rules, inherited agents, extensions, MCP, IRC, and LSP; the source's `session_init` contracts become inert `source_session_init` entries. Tools are limited to `read`, `grep`, and `glob` (as enabled); `task.structured` adds `yield`. Cold revival requires the `seanceSource` header and restores the persisted prompt with the same read-only tools.
+The consult excludes additional workspace roots, the workspace tree, context files, skills, rules, inherited agents, extensions, MCP, IRC, and LSP; the source's `session_init` contracts become inert `source_session_init` entries, and the candidates the source's model list gave its requested model (`model-candidates`) inert `source_model-candidates` entries, so the consult walks only its own model list even when it names the source's requested model. Tools are limited to `read`, `grep`, and `glob` (as enabled); `task.structured` adds `yield`. Cold revival requires the `seanceSource` header and restores the persisted prompt with the same read-only tools.
 
 Inherited source charges are zeroed; new consultation turns use existing task/Agent Hub usage tracking.
 
@@ -453,16 +455,20 @@ With an argument:
 2. Else `resolveResumableSession(...)` searches:
    - current scope (`SessionManager.list(cwd, sessionDir)`)
    - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
-3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`.
-4. When nothing matches, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
+   - then, also only without an explicit `sessionDir`, the transcripts `omp gc --archive` moved out of the sessions tree, newest first; the one that opens is first restored to its own path
+3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it.
+4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, and no continuation is followed. Its lookup lists no sessions: in the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads the file named `<timestamp>_<sessionId>.jsonl` for the id, then, when none of those holds the id, the files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). It never reads a file named for another id. A file named for the id that holds no session (it no longer parses) or another session never matches, so when no other file holds the id resolution fails with `Session "<id>" not found.`; `--session-id <id>` follows the copies that continue such a file instead (see CLI `--session-id`). On file storage, without an explicit `sessionDir`, archives follow the same rule: of the archives named for the id, newest first, the first whose header holds the id opens; when none does, the newest that does not read as a session is handed back by its name, so opening it reports why it cannot be read; when each holds another session, nothing matches.
+5. When another key matches nothing, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
 
-Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 4. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
+Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key other than a whole session id, which opens as step 4 says): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
 
 Id/filename-prefix match behavior (local or global):
 
 - If the matched session's recorded directory no longer exists, CLI asks `Session's directory no longer exists (...). Move (re-root) it into the current directory? [Y/n]`.
    - On yes (default), `SessionManager.open()` is anchored at the missing source cwd with `initialCwd`, then `manager.moveTo(cwd, sessionDir)` re-roots the existing session without duplicating it.
    - On no, startup is cancelled. In non-TTY mode, startup fails with an error directing the user to run interactively.
+   - Under `--mode rpc`, `--mode rpc-ui` and `--mode acp` no question is asked, because the protocol owns standard input and standard output: the session opens where it is stored, with the launch directory as its working directory, as a path-valued resume does.
+   - A session recorded in a since-removed worktree of the launch checkout's repository is moved into the launch directory without a question, in every mode.
 - If the recorded directory still exists, the matched session is opened directly. Startup later changes the process/project scope to the resumed session's cwd and reloads cwd-scoped settings and plugin caches. It is not implicitly forked.
 
 Path-valued resume opens directly rather than using the missing-directory move
@@ -473,6 +479,76 @@ The same enterability policy applies to picker selections. A missing direct path
 fails with `Session "<path>" not found.`; an existing empty file or malformed
 non-empty headers fail closed without modifying the file, unless the file was
 replaced under a session that went on in a sibling (see above).
+
+## CLI `--session-id`
+
+`--session-id <uuid>` resumes the session that holds that id, or starts a new
+session whose header and file name carry it instead of a generated id. A
+launcher records the id before the first launch and runs the same command for
+every later one. The value must be a lowercase UUID (`8-4-4-4-12` hex digits).
+Any other value, or the flag with no value, is a usage error raised while the
+arguments are parsed, so no other session flag acts first.
+
+`createSessionManager()` first looks for a stored session that holds the id, as
+`--resume <id>` opens a whole id (step 4 of CLI `--resume <value>`): exactly that
+session (`resolveResumableSession` with `exactId`: the session storage's scopes,
+read by file name, then the archive, no continuation followed), else a file named
+for the id that holds no session or another session, through the copy that
+continues it (`findUnlistedSessionContinuation` with `exactId`, in the same
+scopes). It opens that session as `--resume <id>` does, the moved-directory
+prompt included, and claims it as an explicit resume does
+(`claimOpenedSession`). Without `OMP_SESSION_EXCLUSIVE=1`, a session that was
+packed and moved to another machine (`omp session pack`) forks to a copy under a
+new id each time it opens, as with `--resume <id>`: every launch under the id
+starts another copy, and the id no longer names the conversation that goes on.
+Under `OMP_SESSION_EXCLUSIVE=1` it opens in place.
+
+When no stored session holds the id, `SessionManager.createWithSessionId()`
+creates the session object without touching the terminal's last-session record,
+claims the id's ownership lease for this process (on SQL storage, the claim the
+database confirms), and asks again whether a stored session holds the id. The
+first lookup reads the session store's index as the store loaded it when it
+opened; this second one refreshes it once (on `session.storage: sql`, a load of
+the whole index), so it finds a session another launch stored in between. If one
+does now, the launch resumes the session that lookup found. On file storage,
+without `--session-dir`, an archived session counts as stored, so a launch never
+starts a new session under an id that an archive holds. Otherwise the session's header is written at once, rather than
+with its first entry, so a later launch under the same id finds it, and only then
+is the terminal's record updated.
+
+The header is first published on the condition that its file does not exist yet,
+so a launch that drew the same file name (the same id at the same millisecond)
+loses there. A store with no ownership lease (a SQL store built without `claims`)
+still cannot make the held check atomic for two different file names: there each
+launch reads the store again once its own header is durable, and withdraws,
+deleting the header it wrote, when another session is named for the id. At most
+one of them goes on; two that each see the other both lose. A launch that loses
+either way is refused as below: the other launch is creating the session now.
+
+Either way the session must be this process's. Before it opens a stored session,
+the launch claims it. While another live omp process owns it (holds its ownership
+lease), a resume would write this process's turns to a new sibling session under
+another id, or, under `OMP_SESSION_EXCLUSIVE=1`, stop at its first write. So the
+launch first waits for a holder that is ending, as an explicit resume does (on
+PostgreSQL and MySQL up to 35 s for its lease row to expire, saying so on stderr;
+on a SQLite file briefly, since its OS lock drops when the holder exits; on file
+storage only under `OMP_SESSION_EXCLUSIVE=1`), and then is refused, before any
+model call, with exit status 1 and
+`Session "<id>" is open in another running omp process. Stop that process, then run this command again to resume it.`
+A refused launch writes nothing: no session file, no change to the other
+process's session, and no change to the terminal's record that `--continue` reads.
+
+On file storage and SQLite files the ownership lease is an OS lock local to one
+machine and one lease directory (`~/.omp/run/session-owners`), so only omp
+processes that share it exclude each other: one user's processes on one machine.
+Processes with separate homes, or in separate containers, that share a session
+directory or a SQLite file each take their own lease, and both write; they need
+PostgreSQL or MySQL, whose lease is a row in the database.
+
+`--session-id` selects its session itself, so it is refused beside every other
+session selector: `--resume`/`-r`/`--session`, `--restore`, `--continue`/`-c`,
+`--fork`, `--no-session`, `--from-claude` and `--from-codex`. It is also refused in
+ACP mode (`--mode acp`, `omp acp`), which starts a session for each client request.
 
 ## CLI `--restore`
 
@@ -487,16 +563,31 @@ A subagent whose turn the process teardown cut off counts as left mid-turn, even
 though the teardown was clean: its owner's shutdown aborts the run with
 `INTERRUPTED_TURN_ERROR` and records its `session_exit` as a process exit
 (`postmortem.Reason.EXIT`), both for a first run the task executor drives and for
-a revived agent's turn the lifecycle teardown disposes.
+a revived agent's turn the lifecycle teardown disposes. A top-level session that
+ends while the process goes on (an ACP session's close, the end of a `/security`
+scan) stops instead the turns of the subagents under it, a first run's or a
+revived agent's, then releases those subagents: no process exit is recorded,
+`--restore` leaves them, and none of them stays live after the session's end.
+The subagents of the other sessions the process serves go on.
 
 1. **Subagents first.** Every persisted subagent transcript under the session
    (`<session>/<AgentId>.jsonl`, nested ones included) that its process left
-   mid-turn, that was not killed (no tombstone) and that a cold revive can rebuild
+   mid-turn, or whose turn ended because its provider key could not be resolved
+   (see below), that was not killed (no tombstone), that has no subagent above it
+   that was killed or stopped (see below), and that a cold revive can rebuild
    (a `session_init` contract, not isolated) runs one more monitored turn as a
    background job of its parent, under the subagent's id. The lifecycle reviver
    rebuilds it from its transcript, the turn goes on as below, and the parent
    receives the result as the job's ordinary `async-result`, so a parent waiting on
-   that job finds it again.
+   that job finds it again. A subagent is judged by the branch its transcript
+   selects, as its own session reopens it: a turn on another branch (an abandoned
+   turn, or a `/clear` that was rolled back) does not count. It must also belong to
+   its parent's current conversation: a `task` result on the parent's active branch,
+   after the parent's last `/clear`, names it. A subagent whose `task` result sits
+   before that `/clear`, or on a branch the parent left, is work the parent left
+   behind: it is not relaunched, and neither are the subagents it spawned. When no
+   `task` result names a subagent (the parent's process ended inside the call that
+   spawned it), it belongs when its transcript began after that `/clear`.
 2. **Then the session's own turn** (`AgentSession.restoreInterruptedTurn`). A turn
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
@@ -505,10 +596,120 @@ a revived agent's turn the lifecycle teardown disposes.
    call was cut off runs again; otherwise the model answers from where the
    transcript stops.
 
-Nothing is continued when the last turn finished, failed, or the user interrupted
+A turn that ended because no request could resolve its provider key, even after
+its retries (a `!command` apiKey that produced nothing, stored credentials that
+were disabled or cannot serve, or that could not be read, an OAuth account pool
+with no account that can serve, a failed OAuth refresh), is retried too,
+whatever exit followed it: nothing was sent, and a subagent's process exits
+normally on such a turn. Such a subagent's parent got the failed result at once,
+so the subagent is relaunched only while its parent still waits on it, judged
+by its own parent's current conversation (after that parent's last `/clear`, on
+its active branch): a sync subagent while no `task` result there settles it, a
+background one while no handover of its result is there. A handover is a
+delivery of its job's result (an `async-result` message), a `wait` that
+returned the settled job, or a kill (`write` to `proc://<id>/kill`) of the
+settled job; for a subagent an eval cell started (`tool.task`, `agent()`, a
+work pool's worker) also the cell's own: a bridged `tool.task` or `tool.wait`
+that returned the result, `agent()` with `wait()` (the `delivered` record it
+writes first), a `peek` that shows a pool worker's settled latest batch, and
+the pool's result, whose report names its workers, wherever its delivery, a
+`wait` or a kill returns it. A handover counts at the time it happened (when
+the cell got the result, or when the pool drained), not when the entry that
+holds it was written. A stopped work pool records each worker's spawn
+discarded, and a discard written after the worker's transcript began leaves the
+worker, whatever was handed over before it. When the parent's process
+ended inside a sync call, the call recorded no result, or one that settles
+nothing: the result of a run that exit cut off (`aborted`) or that was lost with
+its worker thread (`workerLost`), followed at most by the record that ends the
+turn as the process goes away. That record is the interrupted-turn abort, which
+exit recovery writes and a dispose for the process exit leaves, or an abort
+without a reason (`Request was aborted`), which a dispose for a quit, `/restart`
+or a signal leaves. Any other assistant message after such a result (a reply, an
+error, the user's stop) is a turn the parent took after reading it, as when a
+worker crashed while the parent ran on: the result then settles the subagent.
+The `task` result that only started a background job settles nothing, nor does
+a result written before the subagent's last turn began (its task prompt, or the
+message that woke it again): that result answered an earlier turn, and the
+parent waits on this one. A parent that holds the failed result acts on it
+itself. A restored turn, or `/retry`, that runs a batch again whose every result
+is an error leaves the batch's first run on a branch of its own, below the
+batch's reply; for a subagent spawned in the current conversation (its spawn
+record names a call there), a handover on such a branch counts too, also when
+the replay itself was cut off before its first result. Such a branch is known
+from both sides. Its own entries are only: error results of that reply's calls,
+or of the calls of a reply dropped there; replies dropped there, with or without
+calls (one a cut-off ended, an abort or a failed attempt, or any `length` stop:
+one still in the context blocks every replay, so one on that branch was
+dropped); the empty-stop retry's marker; compactions; and records that are no
+turn (start, job, exit and discard records, model and thinking changes, usage,
+labels, eval snapshots, also the one a compaction stores as a message). The
+branch the conversation went on with starts one of that reply's calls again
+before any new input, or `--restore` itself is about to run that batch again: it
+resumes the branch's turn, closes it (results for the calls left unfinished,
+then the interrupted-turn abort), and the batch's error results then follow the
+reply in the context, which is when `/retry` replays a batch. Records between
+them, such as a fallback revert's model change or an exit record, keep that; a
+context message between them (the eval snapshot a `/tree` move, a start or a
+compaction writes, a branch summary), a later reply, or a closing that gives the
+reply's calls no results (a session switch, a turn that ended on its key) makes
+restore ask the model again, and the first run is not read. A replay that wrote
+nothing before it was cut off leaves no fork at all: its move to the reply is in
+memory only, and the first run stays the selected branch. A branch the parent's
+user left fails one side when its calls neither ran again nor will: it holds a
+turn (their prompt, a reply, a call that ran to its end), or on the branch they
+went on with their new input comes before any start record (a `/tree` move to
+the reply after an Esc, then a prompt), the reply's result has no start record
+(a `/tree` re-answer of an `ask`), restore resumes no turn (a `/tree` move, then
+a quit, `omp -c` and a `/restart` before any input), or the move's eval snapshot
+sits between the reply and its results (a `/tree` move, then a kill or a
+`/restart`). It does not count: the conversation they went on with never got
+those results.
+
+An abort while such a turn waits to retry ends it or leaves it by who gets its
+result:
+
+- A stop by whoever gets the result ends the turn with an aborted record ("Retry
+  cancelled") after its failed attempt, and `--restore` leaves it: the user's stop
+  (Esc, or an RPC `abort` or `abort_retry`), or the task executor ending a
+  subagent's run (its request budget, its time limit, or a `yield` that waits on
+  its jobs), whose parent gets the aborted result. The owner's cancel of a
+  background job stops the subagent the job runs. A dispose while the process goes
+  on stops it too: a kill, a park, or the end of a top-level session whose process
+  goes on, with the subagents under it that the end releases.
+- A process exit or shutdown cuts the turn off instead, and `--restore` goes on
+  with it: the session's dispose (a quit, a signal, `/restart`), an abort with
+  `cutOff` or with `INTERRUPTED_TURN_ERROR` (the reason a shutdown gives), and the
+  owner's shutdown of its subagents.
+- A sync subagent follows its parent's turn, whose abort reason says which it is:
+  any stop of the parent (the user's, one the session makes itself such as `/new`,
+  or the task executor's stop of a parent subagent) stops it too, and the
+  parent's process exit or shutdown cuts it off. An abort reason that says
+  neither cuts it off.
+- A subagent's own jobs (its eval `agent()` handles, its workpool batches) follow
+  how it ended: its kill, its park, or the end of its run after a stop or a finish,
+  stops their subagents; its parent's process exit cuts them off, whether the
+  subagent is idle or running (which also cuts off the jobs that a follow-up or IRC
+  wake turn of an idle subagent started). Only the process exit cuts them off: a
+  top-level session that ends while the process goes on (an ACP session's close,
+  the end of a `/security` scan or another helper session, a headless session that
+  a failed `/move` ends) stops them instead, and a turn such a subagent still runs,
+  its own background jobs and their subagents' jobs too, so no process exit is
+  recorded for their subagents and `--restore` does not relaunch them. A vibe
+  worker's turn and its own jobs stop at its parent's teardown and at a
+  switch of the parent session, so `--restore` does not relaunch a vibe turn. A
+  `/tan` clone's own jobs follow its background job: a cancel of the job, or the
+  tan's finish, stops them, and the parent's process exit cuts them off.
+  `--restore` also leaves every subagent under a subagent that was
+  killed or whose last turn a stop ended (the user's interrupt, or "Retry
+  cancelled"), even one that a cancel without a reason cut off. The session itself
+  is no such ancestor: its own stop leaves its background jobs running.
+
+Nothing else is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it
-interrupted). `--restore` is interactive only, takes no prompt, and cannot be
-combined with `--continue`, `--fork`, imports, `--goal` or `--no-session`.
+interrupted). Nothing behind a `/clear` is restored, not even a turn whose key
+could not be resolved: the user ended that conversation. `--restore` is
+interactive only, takes no prompt, and cannot be combined with `--continue`,
+`--fork`, imports, `--goal` or `--no-session`.
 `/restart` drops a launch `--restore` like the other one-shot selectors and adds
 its own for the current session.
 
@@ -535,11 +736,11 @@ This is startup-only behavior; there is no interactive `/continue` slash command
 Interactive `/restart` performs normal teardown, flushes postmortem cleanup and
 stdout, then relaunches the CLI. `restartArgv()` preserves launch configuration
 flags but strips original prompts/`@file` positionals and one-shot session
-selectors (`--session`, `--resume`, `--restore`, `--continue`, `--fork`, and
-foreign imports). It adds `--restore <session-file>` only when the session
-actually exists on disk, so the subagents the teardown cut off mid-turn go on in
-the new process (see [CLI `--restore`](#cli---restore)); an in-memory or
-never-materialized session restarts fresh.
+selectors (`--session`, `--resume`, `--restore`, `--continue`, `--fork`,
+`--session-id`, and foreign imports). It adds `--restore <session-file>` only
+when the session actually exists on disk, so the subagents the teardown cut off
+mid-turn go on in the new process (see [CLI `--restore`](#cli---restore)); an
+in-memory or never-materialized session restarts fresh.
 
 POSIX uses process-image replacement when available. Windows or a failed exec
 falls back to spawning the replacement with inherited terminal streams.
@@ -562,13 +763,13 @@ falls back to spawning the replacement with inherited terminal streams.
 12.   Restore target advisor cost state, finish the bash transition, notify session-change callbacks when the session id changed, and return `true`.
       `switchSession()` returns `false` when a before-switch hook cancels or cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation. The interactive selector checks this result and leaves the existing session/UI unchanged.
 
-If a throwing step in the guarded transition fails, `switchSession()` restores the captured session, agent queues/messages, tools/prompts, model/thinking/service-tier, provider/cache, memory, and checkpoint state; it reconnects the prior agent subscription and re-runs mode reconciliation before rethrowing.
+If a throwing step in the guarded transition fails, `switchSession()` restores the captured session, agent queues/messages, tools/prompts, requested model with its list candidates and serving route, thinking/service-tier, provider/cache, memory, and checkpoint state; it reconnects the prior agent subscription and re-runs mode reconciliation before rethrowing.
 
 Normal resume switching opens an existing transcript. Because it delegates to
 `setSessionFile()`, a missing/empty explicit target can instead materialize a
 new session at that path; malformed non-empty headers are rejected.
 
-Model restoration fails closed, like startup resume: a switch never silently moves a transcript to a model it did not record. Only a session created with `hasUI` and `allowSessionModelFallback` (the TUI), with `retry.modelFallback` on, keeps its current model instead, and warns `Could not restore model <provider/id>. Using <provider/id>`. An explicit `model` option (RPC `open_session`/`switch_session` with `provider`/`modelId`) replaces the recorded model, and a same-file reload keeps the current one.
+Model restoration fails closed, like startup resume: a switch never silently moves a transcript to a model it did not record. Only a session created with `hasUI` and `allowSessionModelFallback` (the TUI), with `retry.modelFallback` on, keeps its current model instead, and warns `Could not restore model <provider/id>. Using <provider/id>`. An explicit `model` option (RPC `open_session`/`switch_session` with `provider`/`modelId`) replaces the recorded model, and a same-file reload keeps the current one. As at startup resume, the target's `model-candidates` entry gives its requested model's candidates (that model restores without a key while they serve), and its `model-cooldown` entries hold each route until its deadline.
 
 ## Event emissions and cancellation points
 

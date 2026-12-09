@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { bytesMatchAscii, indexOfAscii } from "./bytes";
 import { resolveArchiveLinkPath, upsertArchiveEntry } from "./entries";
 import { ArchiveError } from "./error";
+import { writeChunksToFile } from "./file-sink";
 import {
 	type ArchiveLimits,
 	assertArchiveMemberSize,
@@ -16,7 +17,8 @@ import {
 	normalizeArchiveEntryPath,
 	normalizeArchiveLookupPath,
 } from "./paths";
-import type { ByteSource } from "./source";
+import { chunksOrWhole } from "./reader";
+import { type ByteSource, readByteSourceChunks } from "./source";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions, MemberSource } from "./types";
 
 const BLOCK_SIZE = 512;
@@ -153,6 +155,13 @@ class TarByteStream implements TarCursor {
 /** Where an indexed tar's member bytes come from, by offset into the tar stream. */
 interface TarPayload {
 	read(offset: number, size: number, memberPath: string): Promise<Uint8Array>;
+	/** {@link read}'s bytes in bounded reads, where the payload can serve them without reading the member whole. */
+	chunks?(offset: number, size: number, memberPath: string): AsyncIterable<Uint8Array>;
+}
+
+function tarMemberReadError(error: unknown): ArchiveError {
+	if (error instanceof ArchiveError) return error;
+	return new ArchiveError(error instanceof Error ? error.message : "Failed to read tar member");
 }
 
 class TarSourcePayload implements TarPayload {
@@ -170,9 +179,21 @@ class TarSourcePayload implements TarPayload {
 			}
 			return bytes;
 		} catch (error) {
-			if (error instanceof ArchiveError) throw error;
-			throw new ArchiveError(error instanceof Error ? error.message : "Failed to read tar member");
+			throw tarMemberReadError(error);
 		}
+	}
+
+	/**
+	 * {@link read} as the bounded reads of {@link readByteSourceChunks}: each
+	 * range goes through {@link read}, so each is held to its own length, not
+	 * only their total.
+	 */
+	chunks(offset: number, size: number, memberPath: string): AsyncIterable<Uint8Array> {
+		const ranges: ByteSource = {
+			size: this.#source.size,
+			read: (start, end) => this.read(start, end - start, memberPath),
+		};
+		return readByteSourceChunks(ranges, offset, offset + size);
 	}
 }
 
@@ -250,12 +271,21 @@ class TarMemberSource implements MemberSource {
 	}
 
 	async read(size: number, memberPath: string): Promise<Uint8Array> {
+		this.#refuseSparse(memberPath);
+		return this.#payload.read(this.#dataOffset, size, memberPath);
+	}
+
+	async *chunks(size: number, memberPath: string): AsyncGenerator<Uint8Array> {
+		this.#refuseSparse(memberPath);
+		yield* chunksOrWhole(this.#payload, this.#dataOffset, size, memberPath);
+	}
+
+	#refuseSparse(memberPath: string): void {
 		if (this.#sparse) {
 			throw new ArchiveError(
 				`Archive member '${formatArchivePathForError(memberPath)}' is a sparse file and cannot be read`,
 			);
 		}
-		return this.#payload.read(this.#dataOffset, size, memberPath);
 	}
 }
 
@@ -901,22 +931,28 @@ function makeHeader(
 	return header;
 }
 
-function appendPayload(parts: Uint8Array[], payload: Uint8Array): void {
-	parts.push(payload);
-	const padding = paddedSize(payload.byteLength) - payload.byteLength;
-	if (padding > 0) parts.push(new Uint8Array(padding));
+/** A member's bytes for {@link encodeTar} and {@link writeTarFile}: in memory, or a `Blob` (e.g. `Bun.file`) read as it is written. */
+export type TarMemberPayload = Uint8Array | Blob;
+
+const EMPTY_PAYLOAD = new Uint8Array(0);
+
+/** `payload`, then the zero padding that fills its last block of `size` bytes, the size its header records. */
+function* payloadBlocks<P extends TarMemberPayload>(payload: P, size: number): Generator<Uint8Array | P> {
+	yield payload;
+	const padding = paddedSize(size) - size;
+	if (padding > 0) yield new Uint8Array(padding);
 }
 
-function appendTarEntry(
-	parts: Uint8Array[],
+/** The blocks of one entry; its header records `size` (0 for a directory), and its padding follows from it. */
+function* tarEntryBlocks<P extends TarMemberPayload>(
 	archivePath: string,
-	payload: Uint8Array,
+	payload: P,
+	size: number,
 	directory: boolean,
 	sequence: number,
-): void {
+): Generator<Uint8Array | P> {
 	const pathBytes = TEXT_ENCODER.encode(directory ? `${archivePath}/` : archivePath);
 	const split = splitUstarPath(pathBytes);
-	const size = directory ? 0 : payload.byteLength;
 	const mtime = 0;
 	const paxRecords: Uint8Array[] = [];
 	if (!split) paxRecords.push(makePaxRecord("path", directory ? `${archivePath}/` : archivePath));
@@ -925,58 +961,121 @@ function appendTarEntry(
 	if (paxRecords.length > 0) {
 		const paxPayload = concatBytes(paxRecords);
 		const paxName = TEXT_ENCODER.encode(`PaxHeaders/${String(sequence).padStart(8, "0")}`);
-		parts.push(makeHeader(paxName, new Uint8Array(0), paxPayload.byteLength, 0, 0o644, 0x78));
-		appendPayload(parts, paxPayload);
+		yield makeHeader(paxName, new Uint8Array(0), paxPayload.byteLength, 0, 0o644, 0x78);
+		yield* payloadBlocks(paxPayload, paxPayload.byteLength);
 	}
 	const effectiveSplit = split ?? [
 		TEXT_ENCODER.encode(`PaxFile/${String(sequence).padStart(8, "0")}`),
 		new Uint8Array(0),
 	];
-	parts.push(
-		makeHeader(
-			effectiveSplit[0],
-			effectiveSplit[1],
-			size <= MAX_OCTAL_SIZE ? size : 0,
-			mtime,
-			directory ? 0o755 : 0o644,
-			directory ? 0x35 : 0x30,
-		),
+	yield makeHeader(
+		effectiveSplit[0],
+		effectiveSplit[1],
+		size <= MAX_OCTAL_SIZE ? size : 0,
+		mtime,
+		directory ? 0o755 : 0o644,
+		directory ? 0x35 : 0x30,
 	);
-	if (!directory) appendPayload(parts, payload);
+	if (!directory) yield* payloadBlocks(payload, size);
 }
 
-/** Encode files as a deterministic ustar archive, using PAX records for overflow paths. */
-export async function encodeTar(members: Iterable<readonly [string, Uint8Array]>): Promise<Uint8Array> {
-	const parts: Uint8Array[] = [];
-	const kinds = new Map<string, "directory" | "file">();
-	let sequence = 0;
-	for (const [rawPath, bytes] of members) {
+/** Turns tar members, one at a time, into their blocks; remembers the paths so far to add parent directories once. */
+class TarEncoder {
+	readonly #kinds = new Map<string, "directory" | "file">();
+	#sequence = 0;
+
+	/**
+	 * The blocks of one member, after those of any parent directory not yet
+	 * written; the payload is yielded as given, and its header and padding
+	 * hold it to `size`, which the caller takes once.
+	 */
+	*member<P extends TarMemberPayload>(rawPath: string, payload: P, size: number): Generator<Uint8Array | P> {
 		const directory = rawPath.endsWith("/") || rawPath.endsWith("\\");
 		const normalized = normalizeArchiveEntryPath(rawPath);
 		if (!normalized) throw new ArchiveError(`Invalid tar member path '${formatArchivePathForError(rawPath)}'`);
 		const pathBytes = TEXT_ENCODER.encode(normalized);
 		if (pathBytes.byteLength === 0) throw new ArchiveError("Invalid empty tar member path");
-		if (directory && bytes.byteLength !== 0) {
+		if (directory && size !== 0) {
 			throw new ArchiveError(`Tar directory '${formatArchivePathForError(normalized)}' cannot contain file data`);
 		}
 		const segments = normalized.split("/");
 		for (let index = 1; index < segments.length; index++) {
 			const parent = segments.slice(0, index).join("/");
-			const kind = kinds.get(parent);
+			const kind = this.#kinds.get(parent);
 			if (kind === "file")
 				throw new ArchiveError(`Tar member '${formatArchivePathForError(parent)}' is not a directory`);
 			if (kind === "directory") continue;
-			kinds.set(parent, "directory");
-			appendTarEntry(parts, parent, new Uint8Array(0), true, sequence++);
+			this.#kinds.set(parent, "directory");
+			yield* tarEntryBlocks(parent, EMPTY_PAYLOAD, 0, true, this.#sequence++);
 		}
-		const existing = kinds.get(normalized);
+		const existing = this.#kinds.get(normalized);
 		if (existing) {
-			if (directory && existing === "directory") continue;
+			if (directory && existing === "directory") return;
 			throw new ArchiveError(`Duplicate tar member path '${formatArchivePathForError(normalized)}'`);
 		}
-		kinds.set(normalized, directory ? "directory" : "file");
-		appendTarEntry(parts, normalized, bytes, directory, sequence++);
+		this.#kinds.set(normalized, directory ? "directory" : "file");
+		yield* tarEntryBlocks(normalized, payload, size, directory, this.#sequence++);
+	}
+}
+
+/** Encode files as a deterministic ustar archive, using PAX records for overflow paths. */
+export async function encodeTar(members: Iterable<readonly [string, Uint8Array]>): Promise<Uint8Array> {
+	const encoder = new TarEncoder();
+	const parts: Uint8Array[] = [];
+	for (const [rawPath, bytes] of members) {
+		for (const block of encoder.member(rawPath, bytes, bytes.byteLength)) parts.push(block);
 	}
 	parts.push(new Uint8Array(BLOCK_SIZE * 2));
 	return concatBytes(parts);
+}
+
+/** One tar member as {@link writeTarFile} takes it: its path and payload. */
+type TarFileMember = readonly [string, TarMemberPayload];
+
+/**
+ * Write {@link encodeTar}'s archive of `members` to `destPath` (parent
+ * directories created, an existing file emptied first, so a failure leaves it
+ * truncated) member by member, so the archive is never held in memory: a
+ * `Blob` payload streams from its source. `members` may be an async
+ * iterable, whose next member is taken once the one before it is written. A
+ * `Blob` whose stream does not yield exactly the `size` it reported when its
+ * header was written fails the write.
+ */
+export async function writeTarFile(
+	destPath: string,
+	members: Iterable<TarFileMember> | AsyncIterable<TarFileMember>,
+): Promise<void> {
+	// Bun.write creates the parent directories and truncates an existing file; a file sink does neither.
+	await Bun.write(destPath, "");
+	await writeChunksToFile(destPath, tarFileChunks(members));
+}
+
+/** The bytes of {@link writeTarFile}'s archive in order, a `Blob` payload as its stream yields them. */
+async function* tarFileChunks(
+	members: Iterable<TarFileMember> | AsyncIterable<TarFileMember>,
+): AsyncGenerator<Uint8Array> {
+	const encoder = new TarEncoder();
+	for await (const [rawPath, payload] of members) {
+		// Taken once: the header records it, and the stream and the padding are held to it, whatever a
+		// `Blob` reports later.
+		const size = payload instanceof Uint8Array ? payload.byteLength : payload.size;
+		for (const block of encoder.member(rawPath, payload, size)) {
+			if (block instanceof Uint8Array) {
+				yield block;
+				continue;
+			}
+			let streamed = 0;
+			for await (const chunk of block.stream()) {
+				streamed += chunk.byteLength;
+				if (streamed > size) break;
+				yield chunk;
+			}
+			if (streamed !== size) {
+				throw new ArchiveError(
+					`Tar member '${formatArchivePathForError(rawPath)}' changed size while it was written`,
+				);
+			}
+		}
+	}
+	yield new Uint8Array(BLOCK_SIZE * 2);
 }
