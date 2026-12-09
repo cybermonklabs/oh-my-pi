@@ -5161,8 +5161,28 @@ fn clone_native(
 	source_path: &Path,
 	dest: &Path,
 ) -> io::Result<std::fs::File> {
+	let by_path = || {
+		#[cfg(any(target_os = "linux", target_os = "android", windows))]
+		{
+			match source {
+				Some(source) => omp_iso::cow::clone_file_from(source, dest),
+				None => omp_iso::cow::clone_file(source_path, dest),
+			}
+		}
+		#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+		{
+			let _ = source;
+			omp_iso::cow::clone_file(source_path, dest)
+		}
+	};
 	#[cfg(unix)]
-	if host.native.handles(source_path) || host.native.handles(dest) {
+	{
+		if !host.native.handles(source_path) && !host.native.handles(dest) {
+			let result = by_path();
+			if !host.native.retry_at(dest, &result) {
+				return result;
+			}
+		}
 		let source = source.ok_or_else(operation_not_supported)?;
 		let dest = match host.fs().symlink_metadata(dest) {
 			Ok(metadata) if metadata.is_symlink() => match host.fs().metadata(dest) {
@@ -5176,21 +5196,12 @@ fn clone_native(
 			Err(error) if error.kind() == io::ErrorKind::NotFound => dest.to_path_buf(),
 			Err(error) => return Err(error),
 		};
-		return host.native.at(&dest, |dir, name| omp_iso::cow::clone_file_from_at(source, dir, name, &dest));
+		host.native.at(&dest, |dir, name| omp_iso::cow::clone_file_from_at(source, dir, name, &dest))
 	}
 	#[cfg(not(unix))]
-	let _ = host;
-	#[cfg(any(target_os = "linux", target_os = "android", windows))]
 	{
-		match source {
-			Some(source) => omp_iso::cow::clone_file_from(source, dest),
-			None => omp_iso::cow::clone_file(source_path, dest),
-		}
-	}
-	#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
-	{
-		let _ = source;
-		omp_iso::cow::clone_file(source_path, dest)
+		let _ = host;
+		by_path()
 	}
 }
 
@@ -5203,8 +5214,14 @@ fn backup_path(
 	exclusive: bool,
 ) -> Result<Option<PathBuf>, crate::file_backup::BackupExists> {
 	#[cfg(unix)]
-	if host.native.handles(path) {
+	if host.inner.fs().is_native_local(path) {
 		return crate::file_backup::backup_path_with_limit(filesystem, mode, path, suffix, exclusive, || {
+			if !host.native.handles(path) {
+				let result = crate::file_backup::name_limit(host.inner.fs(), path);
+				if !host.native.retry_at(path, &result) {
+					return result.ok().flatten();
+				}
+			}
 			host.native.at(path, |dir, _| Ok(crate::file_backup::name_limit_at(dir))).ok().flatten()
 		});
 	}
@@ -5215,12 +5232,14 @@ fn backup_path(
 
 #[cfg(unix)]
 fn bind_native_socket(host: &Host, path: &Path) -> io::Result<()> {
-	if host.native.handles(path) {
-		host.inner.fs().note_change(path);
-		host.native.at(path, |dir, name| copy_sys::bind_socket_at(dir, name, path))
-	} else {
-		std::os::unix::net::UnixListener::bind(path).map(drop)
+	if !host.native.handles(path) {
+		let result = std::os::unix::net::UnixListener::bind(path).map(drop);
+		if !host.native.retry_at(path, &result) {
+			return result;
+		}
 	}
+	host.inner.fs().note_change(path);
+	host.native.at(path, |dir, name| copy_sys::bind_socket_at(dir, name, path))
 }
 
 // The syscall implementation is shared with rsync, not another set of *at
@@ -5355,6 +5374,8 @@ mod native_copy {
 	/// At most two retained directories. A transition opens only one
 	/// replacement before closing the old descriptor: three directories
 	/// transiently, or two directories alongside the two data files.
+	/// All paths pass through this provider so a short spelling that expands
+	/// past PATH_MAX can retry. Successful base operations open no cursors.
 	#[derive(Clone, Debug)]
 	pub(super) struct NativeCopy {
 		base: BlockingFs,
@@ -5368,6 +5389,11 @@ mod native_copy {
 
 		pub(super) fn handles(&self, path: &Path) -> bool {
 			path.as_os_str().len() >= libc::PATH_MAX as usize && self.base.is_native_local(path)
+		}
+
+		pub(super) fn retry_at<T>(&self, path: &Path, result: &io::Result<T>) -> bool {
+			result.as_ref().is_err_and(|error| error.raw_os_error() == Some(libc::ENAMETOOLONG))
+				&& self.base.is_native_local(path)
 		}
 
 		fn strip_trailing_slashes(path: &Path) -> &Path {
@@ -5482,10 +5508,6 @@ mod native_copy {
 
 	#[async_trait::async_trait]
 	impl FileSystem for NativeCopy {
-		fn is_native_local(&self, path: &Path) -> bool {
-			!self.handles(path) && self.base.is_native_local(path)
-		}
-
 		async fn backing_path(&self, path: &Path) -> io::Result<Option<PathBuf>> {
 			self.base.as_async().backing_path(path).await
 		}
@@ -5496,28 +5518,40 @@ mod native_copy {
 
 		async fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<File> {
 			if !self.handles(path) {
-				return self.base.as_async().open_with(path, options).await;
+				let result = self.base.as_async().open_with(path, options).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.open_at_path(path, options)
 		}
 
 		async fn metadata(&self, path: &Path) -> io::Result<Metadata> {
 			if !self.handles(path) {
-				return self.base.as_async().metadata(path).await;
+				let result = self.base.as_async().metadata(path).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.at(path, |dir, name| sys::fstatat(Some(dir), name, false).map(|stat| sys::metadata(&stat)))
 		}
 
 		async fn symlink_metadata(&self, path: &Path) -> io::Result<Metadata> {
 			if !self.handles(path) {
-				return self.base.as_async().symlink_metadata(path).await;
+				let result = self.base.as_async().symlink_metadata(path).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.at(path, |dir, name| sys::fstatat(Some(dir), name, true).map(|stat| sys::metadata(&stat)))
 		}
 
 		async fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
 			if !self.handles(path) {
-				return self.base.as_async().read_dir(path).await;
+				let result = self.base.as_async().read_dir(path).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			let fd = self.at(path, |dir, name| sys::openat(Some(dir), name, libc::O_RDONLY | libc::O_DIRECTORY, 0))?;
 			let mut dir = rustix::fs::Dir::new(fd)?;
@@ -5547,7 +5581,10 @@ mod native_copy {
 
 		async fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
 			if !self.handles(path) {
-				return self.base.as_async().read_link(path).await;
+				let result = self.base.as_async().read_link(path).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.at(path, |dir, name| {
 				sys::readlinkat(Some(dir), name).map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
@@ -5556,7 +5593,10 @@ mod native_copy {
 
 		async fn canonicalize(&self, path: &Path, options: &CanonicalizeOptions) -> io::Result<PathBuf> {
 			if !self.handles(path) {
-				return self.base.as_async().canonicalize_with(path, options).await;
+				let result = self.base.as_async().canonicalize_with(path, options).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			DefaultWalk(self.clone()).canonicalize(path, options).await
 		}
@@ -5568,7 +5608,10 @@ mod native_copy {
 					Some(mode) => options.mode(mode),
 					None => options,
 				};
-				return self.base.as_async().create_dir_with(path, &options).await;
+				let result = self.base.as_async().create_dir_with(path, &options).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.base.note_change(path);
 			let mask = self.base.creation_mask();
@@ -5590,14 +5633,20 @@ mod native_copy {
 					Some(mode) => options.mode(mode),
 					None => options,
 				};
-				return self.base.as_async().create_dir_with(path, &options).await;
+				let result = self.base.as_async().create_dir_with(path, &options).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			DefaultWalk(self.clone()).create_dir_all(path, mode).await
 		}
 
 		async fn remove_file(&self, path: &Path) -> io::Result<()> {
 			if !self.handles(path) {
-				return self.base.as_async().remove_file(path).await;
+				let result = self.base.as_async().remove_file(path).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.base.note_change(path);
 			self.at(path, |dir, name| sys::unlinkat(Some(dir), name, false))
@@ -5605,7 +5654,10 @@ mod native_copy {
 
 		async fn remove_dir(&self, path: &Path) -> io::Result<()> {
 			if !self.handles(path) {
-				return self.base.as_async().remove_dir(path).await;
+				let result = self.base.as_async().remove_dir(path).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.base.note_change(path);
 			self.at(path, |dir, name| sys::unlinkat(Some(dir), name, true))
@@ -5616,11 +5668,12 @@ mod native_copy {
 		}
 
 		async fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-			if (!self.handles(from) && !self.handles(to))
-				|| !self.base.is_native_local(from)
-				|| !self.base.is_native_local(to)
-			{
-				return self.base.as_async().rename(from, to).await;
+			let native = self.base.is_native_local(from) && self.base.is_native_local(to);
+			if !native || (!self.handles(from) && !self.handles(to)) {
+				let result = self.base.as_async().rename(from, to).await;
+				if !native || !self.retry_at(from, &result) {
+					return result;
+				}
 			}
 			self.base.note_change(from);
 			self.base.note_change(to);
@@ -5628,11 +5681,12 @@ mod native_copy {
 		}
 
 		async fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
-			if (!self.handles(from) && !self.handles(to))
-				|| !self.base.is_native_local(from)
-				|| !self.base.is_native_local(to)
-			{
-				return self.base.as_async().hard_link(from, to).await;
+			let native = self.base.is_native_local(from) && self.base.is_native_local(to);
+			if !native || (!self.handles(from) && !self.handles(to)) {
+				let result = self.base.as_async().hard_link(from, to).await;
+				if !native || !self.retry_at(from, &result) {
+					return result;
+				}
 			}
 			self.base.note_change(to);
 			self.pair(from, to, |a, x, b, y| sys::linkat(Some(a), x, Some(b), y))
@@ -5640,7 +5694,10 @@ mod native_copy {
 
 		async fn symlink(&self, target: &Path, link: &Path, kind: SymlinkKind) -> io::Result<()> {
 			if !self.handles(link) {
-				return self.base.as_async().symlink_with(target, link, kind).await;
+				let result = self.base.as_async().symlink_with(target, link, kind).await;
+				if !self.retry_at(link, &result) {
+					return result;
+				}
 			}
 			self.base.note_change(link);
 			let target = sys::cstr(target.as_os_str().as_bytes())?;
@@ -5649,28 +5706,40 @@ mod native_copy {
 
 		async fn set_permissions(&self, path: &Path, permissions: Permissions) -> io::Result<()> {
 			if !self.handles(path) {
-				return self.base.as_async().set_permissions(path, permissions).await;
+				let result = self.base.as_async().set_permissions(path, permissions).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.at(path, |dir, name| sys::fchmodat(Some(dir), name, permissions.mode(), false))
 		}
 
 		async fn set_times(&self, path: &Path, accessed: FileTime, modified: FileTime, follow: bool) -> io::Result<()> {
 			if !self.handles(path) {
-				return self.base.as_async().set_times(path, accessed, modified, follow).await;
+				let result = self.base.as_async().set_times(path, accessed, modified, follow).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.at(path, |dir, name| sys::utimensat(Some(dir), name, accessed, modified, !follow))
 		}
 
 		async fn chown(&self, path: &Path, uid: Option<u32>, gid: Option<u32>, follow: bool) -> io::Result<()> {
 			if !self.handles(path) {
-				return self.base.as_async().chown(path, uid, gid, follow).await;
+				let result = self.base.as_async().chown(path, uid, gid, follow).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.at(path, |dir, name| sys::fchownat(Some(dir), name, uid, gid, !follow))
 		}
 
 		async fn access(&self, path: &Path, read: bool, write: bool, execute: bool) -> io::Result<()> {
 			if !self.handles(path) {
-				return self.base.as_async().access(path, read, write, execute).await;
+				let result = self.base.as_async().access(path, read, write, execute).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			let mode = if read { libc::R_OK } else { 0 }
 				| if write { libc::W_OK } else { 0 }
@@ -5688,67 +5757,82 @@ mod native_copy {
 		}
 
 		async fn list_xattr(&self, path: &Path, follow: bool) -> io::Result<Vec<OsString>> {
-			if !self.handles(path) {
-				return self.base.as_async().list_xattr(path, follow).await;
-			}
-			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
-			{
-				self.xattrs(path, follow, sys::xattr_list)
-			}
 			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 			{
 				self.base.as_async().list_xattr(path, follow).await
 			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				if !self.handles(path) {
+					let result = self.base.as_async().list_xattr(path, follow).await;
+					if !self.retry_at(path, &result) {
+						return result;
+					}
+				}
+				self.xattrs(path, follow, sys::xattr_list)
+			}
 		}
 
 		async fn get_xattr(&self, path: &Path, name: &OsStr, follow: bool) -> io::Result<Option<Vec<u8>>> {
-			if !self.handles(path) {
-				return self.base.as_async().get_xattr(path, name, follow).await;
-			}
-			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
-			{
-				let name = sys::cstr(name.as_bytes())?;
-				self.xattrs(path, follow, |at| sys::xattr_get(at, &name))
-			}
 			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 			{
 				self.base.as_async().get_xattr(path, name, follow).await
 			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				if !self.handles(path) {
+					let result = self.base.as_async().get_xattr(path, name, follow).await;
+					if !self.retry_at(path, &result) {
+						return result;
+					}
+				}
+				let name = sys::cstr(name.as_bytes())?;
+				self.xattrs(path, follow, |at| sys::xattr_get(at, &name))
+			}
 		}
 
 		async fn set_xattr(&self, path: &Path, name: &OsStr, value: &[u8], follow: bool) -> io::Result<()> {
-			if !self.handles(path) {
-				return self.base.as_async().set_xattr(path, name, value, follow).await;
-			}
-			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
-			{
-				let name = sys::cstr(name.as_bytes())?;
-				self.xattrs(path, follow, |at| sys::xattr_set(at, &name, value))
-			}
 			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 			{
 				self.base.as_async().set_xattr(path, name, value, follow).await
 			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				if !self.handles(path) {
+					let result = self.base.as_async().set_xattr(path, name, value, follow).await;
+					if !self.retry_at(path, &result) {
+						return result;
+					}
+				}
+				let name = sys::cstr(name.as_bytes())?;
+				self.xattrs(path, follow, |at| sys::xattr_set(at, &name, value))
+			}
 		}
 
 		async fn remove_xattr(&self, path: &Path, name: &OsStr, follow: bool) -> io::Result<()> {
-			if !self.handles(path) {
-				return self.base.as_async().remove_xattr(path, name, follow).await;
-			}
-			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
-			{
-				let name = sys::cstr(name.as_bytes())?;
-				self.xattrs(path, follow, |at| sys::xattr_remove(at, &name))
-			}
 			#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 			{
 				self.base.as_async().remove_xattr(path, name, follow).await
+			}
+			#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+			{
+				if !self.handles(path) {
+					let result = self.base.as_async().remove_xattr(path, name, follow).await;
+					if !self.retry_at(path, &result) {
+						return result;
+					}
+				}
+				let name = sys::cstr(name.as_bytes())?;
+				self.xattrs(path, follow, |at| sys::xattr_remove(at, &name))
 			}
 		}
 
 		async fn make_node(&self, path: &Path, kind: NodeKind, mode: u32) -> io::Result<()> {
 			if !self.handles(path) {
-				return self.base.as_async().make_node(path, kind, mode).await;
+				let result = self.base.as_async().make_node(path, kind, mode).await;
+				if !self.retry_at(path, &result) {
+					return result;
+				}
 			}
 			self.base.note_change(path);
 			let mode = mode & !self.base.creation_mask().unwrap_or(0);
@@ -8365,6 +8449,44 @@ mod tests {
 		let (code, capture) = run_util::<Cp>(&["-rp", "src", "dst"], "", fixture.path());
 		assert_eq!((code, capture.err().as_str()), (0, ""));
 		assert_file_chain(&fixture.path().join("dst"), depth);
+	}
+
+	/// A short spelling can still exceed the kernel's path limit after an
+	/// intermediate symlink expands. Both sides must retry relative to fds.
+	#[cfg(unix)]
+	#[test]
+	fn copies_a_tree_whose_short_paths_expand_past_path_max() {
+		use std::os::unix::fs::symlink;
+
+		use crate::deep_tree::{RemoveTree, assert_file_chain, file_chain};
+
+		let fixture = crate::deep_tree::tempdir();
+		let real = fixture.path().join("real");
+		fs::create_dir(&real).unwrap();
+		let _tree = RemoveTree(real.clone());
+		let path_max = usize::try_from(libc::PATH_MAX).unwrap();
+		let mut target = fs::canonicalize(&real).unwrap();
+		let component = "p".repeat(120);
+		while target.as_os_str().len() + component.len() + 1 < path_max - 128 {
+			target.push(&component);
+		}
+		fs::create_dir_all(&target).unwrap();
+		let depth = (path_max - target.as_os_str().len()) / 2 + 8;
+		file_chain(&target.join("src"), depth);
+		symlink(&target, fixture.path().join("alias")).unwrap();
+
+		let mut last = fixture.path().join("alias/src");
+		last.extend(std::iter::repeat_n("d", depth - 1));
+		last.push("f");
+		assert!(last.as_os_str().len() < path_max, "the spelling fits PATH_MAX");
+		assert_eq!(
+			fs::metadata(&last).unwrap_err().raw_os_error(),
+			Some(libc::ENAMETOOLONG),
+			"the symlink expansion exceeds PATH_MAX"
+		);
+		let (code, capture) = run_util::<Cp>(&["-r", "alias/src", "alias/dst"], "", fixture.path());
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert_file_chain(&target.join("dst"), depth);
 	}
 
 	/// The walk follows a symbolic link deep in the tree only when asked: `-r`

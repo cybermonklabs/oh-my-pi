@@ -140,7 +140,7 @@ pub(crate) fn backup_path(
 	backup_path_with_limit(filesystem, mode, path, suffix, exclusive, || {
 		#[cfg(unix)]
 		{
-			name_limit(filesystem, backup_dir(path))
+			name_limit(filesystem, path).ok().flatten()
 		}
 		#[cfg(not(unix))]
 		{
@@ -325,21 +325,25 @@ fn fallback_name(path: &Path, backup: &Path, limit: impl FnOnce() -> Option<usiz
 #[cfg(unix)]
 const NAME_MAX_MINIMUM: usize = 14;
 
-/// The longest backup name the directory `dir` takes, as gnulib reads it:
-/// one under pathconf's `NAME_MAX`, or `NAME_MAX_MINIMUM` where pathconf
-/// reports no limit. `None` (no limit) where pathconf fails, and where `dir`
-/// is not a host directory, whose provider then refuses a name too long.
+/// The longest backup name the directory containing `path` takes, as gnulib
+/// reads it: one under pathconf's `NAME_MAX`, or `NAME_MAX_MINIMUM` where
+/// pathconf reports no limit. `None` for a provider path; errors let a native
+/// caller retry an expanded path through its directory descriptor.
 #[cfg(unix)]
-fn name_limit(filesystem: &BlockingFs, dir: &Path) -> Option<usize> {
+pub(crate) fn name_limit(filesystem: &BlockingFs, path: &Path) -> std::io::Result<Option<usize>> {
 	use std::os::unix::ffi::OsStrExt as _;
+	let dir = backup_dir(path);
 	if !filesystem.is_native_local(dir) {
-		return None;
+		return Ok(None);
 	}
-	let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+	let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
 	nix::errno::Errno::clear();
 	// SAFETY: `dir` is a NUL-terminated path that outlives the call.
 	let max = unsafe { libc::pathconf(dir.as_ptr(), libc::_PC_NAME_MAX) };
-	name_limit_result(max)
+	if max == -1 && nix::errno::Errno::last_raw() != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	Ok(name_limit_result(max))
 }
 
 /// Directory-relative counterpart of `name_limit`, including its errno and
