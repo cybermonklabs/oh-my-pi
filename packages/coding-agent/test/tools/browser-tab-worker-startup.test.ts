@@ -360,7 +360,7 @@ async function withPopupSetup<Setup extends { opener: { close(): Promise<void> }
 	body: (fixture: PopupFixture, prepared: Setup) => Promise<void>,
 ): Promise<void> {
 	const loadGate = Promise.withResolvers<void>();
-	// Whether setup or body threw, kept apart from what it threw: a callback may throw `undefined`.
+	// Whether body threw, kept apart from what it threw: a callback may throw `undefined`.
 	let runFailed = false;
 	let runError: unknown;
 	const server = Bun.serve({
@@ -370,7 +370,6 @@ async function withPopupSetup<Setup extends { opener: { close(): Promise<void> }
 			return new Response("<title>late-commit</title>", { headers: { "content-type": "text/html" } });
 		},
 	});
-	// Control only, never shipped: the original boundary, with setup outside the cleanup's protection.
 	const fixture: PopupFixture = { server, loadGate };
 	const prepared = await setup(fixture);
 	const opener = prepared.opener;
@@ -399,7 +398,7 @@ async function withPopupSetup<Setup extends { opener: { close(): Promise<void> }
 			}
 		}
 	}
-	// A setup or body failure outranks every cleanup failure; the first cleanup failure outranks the rest.
+	// A body failure outranks every cleanup failure; the first cleanup failure outranks the rest.
 	if (runFailed) throw runError;
 	if (cleanupFailed) throw cleanupError;
 }
