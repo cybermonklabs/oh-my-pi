@@ -1071,8 +1071,8 @@ describe("release readers after a partial resume", () => {
 		expect(partial).toMatchObject({ fences: 0, loaded: true });
 		// Both failed turns were stamped continued and recovered in the full run (a stamp shows twice: in the entry the
 		// reopen patched and in the `entry_patch` record that names it).
-		expect((full.stored.match(/"continued":true/g) ?? []).length).toBe(4);
-		expect((full.stored.match(/"status":"recovered"/g) ?? []).length).toBeGreaterThanOrEqual(2);
+		expect((full.stored!.match(/"continued":true/g) ?? []).length).toBe(4);
+		expect((full.stored!.match(/"status":"recovered"/g) ?? []).length).toBeGreaterThanOrEqual(2);
 	}, 120_000);
 
 	// A resume record as the build before `core.last-message` wrote it, without that reducer's state and under the
