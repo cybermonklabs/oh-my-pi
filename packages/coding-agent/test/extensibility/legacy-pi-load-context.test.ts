@@ -12,6 +12,14 @@ import {
 	loadLegacyPiModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { isEnoent, isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
+import {
+	DENIED_CODES,
+	type Outcome,
+	RECORD_MARKER,
+	type Side,
+	type UnreadableRecord,
+	type UnreadableSpec,
+} from "../fixtures/legacy-pi-load-context/unreadable-child";
 
 // The v18 group names are
 // frozen external selectors. Only the public loader is used, including at the
@@ -3227,6 +3235,109 @@ function bodyPhases(id: string): string[] {
 		.map(entry => entry.phase);
 }
 
+const UNREADABLE_CHILD = path.join(import.meta.dir, "../fixtures/legacy-pi-load-context/unreadable-child.ts");
+const UNREADABLE_LOADER = url.fileURLToPath(
+	import.meta.resolve("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat"),
+);
+/** The user and group an unreadable-input child runs as when this test runs as root. */
+const UNPRIVILEGED_ID = 65534;
+const UNREADABLE_CHILD_TIMEOUT_MS = 60_000;
+/** What an unreadable-input row asks of its child; the child's spec adds the side, the root and the log. */
+type UnreadablePlan = Pick<UnreadableSpec, "entry" | "unreadable" | "sibling" | "row">;
+/** A child's record, its fixture log in the shape of this test's state. */
+type UnreadableRun = Omit<UnreadableRecord, "log"> & { log: Pick<State, "events" | "observations"> };
+
+/** Opens a tree to another user: every directory traversable (a `writable` one writable too), every file readable. */
+async function openTree(dir: string, writable: ReadonlySet<string>): Promise<void> {
+	await fs.promises.chmod(dir, writable.has(dir) ? 0o777 : 0o755);
+	for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
+		const target = path.join(dir, entry.name);
+		if (entry.isDirectory()) await openTree(target, writable);
+		else await fs.promises.chmod(target, 0o644);
+	}
+}
+
+/**
+ * One side of an unreadable-input row, in a child of its own. Root reads a file of any mode, so
+ * a test that runs as root spawns the child as an unprivileged user. The child's tree is open to
+ * that user; a manifest the row makes unreadable has mode 0 before the child starts, and a lazy
+ * target the child makes unreadable itself is the child's own. The record must show that the
+ * child did not run as root and that the file refused its read before the reach it guards; the
+ * child's fixture log then joins the row's state.
+ */
+async function unreadableChild(
+	side: Side,
+	name: string,
+	files: Record<string, string>,
+	plan: UnreadablePlan,
+): Promise<UnreadableRun & { entry: Outcome }> {
+	const asRoot = process.getuid?.() === 0;
+	const work = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-context-denied-")));
+	roots.push(work);
+	const root = path.join(work, "fixture");
+	for (const [file, content] of Object.entries(files)) await Bun.write(path.join(root, file), content);
+	const env = {
+		PATH: "/usr/bin:/bin",
+		HOME: path.join(work, "home"),
+		TMPDIR: path.join(work, "tmp"),
+		BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+		NO_COLOR: "1",
+		TZ: "UTC",
+		LC_ALL: "C.UTF-8",
+	};
+	for (const dir of [env.HOME, env.TMPDIR]) await fs.promises.mkdir(dir);
+	const spec: UnreadableSpec = {
+		side,
+		loaderPath: side === "loader" ? UNREADABLE_LOADER : null,
+		environmentNames: Object.keys(env),
+		log: `${LOG}.${name}`,
+		root,
+		...plan,
+	};
+	const runner = path.join(work, "runner.mjs");
+	await Bun.write(
+		runner,
+		[
+			`import { runUnreadableChild } from ${JSON.stringify(UNREADABLE_CHILD)};`,
+			`await runUnreadableChild(${JSON.stringify(spec)});`,
+			"",
+		].join("\n"),
+	);
+	await openTree(work, new Set([env.HOME, env.TMPDIR]));
+	const target = path.join(root, plan.unreadable);
+	if (plan.row.kind === "manifest") await fs.promises.chmod(target, 0o000);
+	else if (asRoot) await fs.promises.chown(target, UNPRIVILEGED_ID, UNPRIVILEGED_ID);
+	const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", runner], {
+		cwd: root,
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: UNREADABLE_CHILD_TIMEOUT_MS,
+		killSignal: "SIGKILL",
+		...(asRoot ? { uid: UNPRIVILEGED_ID, gid: UNPRIVILEGED_ID } : {}),
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const line = stdout.split("\n").find(text => text.startsWith(RECORD_MARKER));
+	assert(
+		exitCode === 0 && line !== undefined,
+		`${name}: the ${side} child printed no record (exit ${exitCode}): ${stderr.trim().slice(-1500)}`,
+	);
+	const run: UnreadableRun = JSON.parse(line.slice(RECORD_MARKER.length));
+	expect(run.setup, `${name}: the ${side} child's preconditions`).toEqual([]);
+	expect(run.uid, `${name}: the ${side} child does not run as root`).not.toBe(0);
+	const denied = String(run.denied);
+	expect(DENIED_CODES, `${name}: the ${side} child's read of ${plan.unreadable} is refused`).toContain(denied);
+	const { entry } = run;
+	assert(entry, `${name}: the ${side} child reached its entry`);
+	state(name).events.push(...run.log.events);
+	state(name).observations.push(...run.log.observations);
+	return { ...run, entry };
+}
+
 describe("H2 resolver corrections", () => {
 	const excludedCases = [
 		{
@@ -3399,23 +3510,40 @@ describe("H2 resolver corrections", () => {
 		state(id)
 			.observations.filter(entry => isRecord(entry) && entry.file === "subject")
 			.map(entry => record(entry).argumentsType);
+	// The unreadable variant waits for two children; every variant shares the row's ceiling.
 	for (const parent of ["module", "commonjs"] as const)
 		for (const variant of manifestVariants)
 			it(`RF-MANIFEST.${parent}.${variant} gives a nested .js file the module kind of its native twin`, async () => {
 				const id = `RF-MANIFEST.${parent}.${variant}`;
+				const files = (name: string, manifest: string | null): Record<string, string> => ({
+					"package.json": JSON.stringify({ name: "rf-manifest", version: "1.0.0", type: parent }),
+					"entry.ts": 'import "./nested/subject.js";\nexport const key = import.meta.url;',
+					"nested/subject.js": `${ref(name)}.observations.push({ file: "subject", argumentsType: typeof arguments });`,
+					...(manifest === null ? {} : { "nested/package.json": manifest }),
+				});
 				const fixture = async (name: string, manifest: string | null) => {
-					const root = await writePackage({
-						"package.json": JSON.stringify({ name: "rf-manifest", version: "1.0.0", type: parent }),
-						"entry.ts": 'import "./nested/subject.js";\nexport const key = import.meta.url;',
-						"nested/subject.js": `${ref(name)}.observations.push({ file: "subject", argumentsType: typeof arguments });`,
-						...(manifest === null ? {} : { "nested/package.json": manifest }),
-					});
-					const manifestPath = path.join(root, "nested/package.json");
-					if (manifest === null) await fs.promises.mkdir(manifestPath);
-					if (variant === "unreadable") await fs.promises.chmod(manifestPath, 0o000);
+					const root = await writePackage(files(name, manifest));
+					if (manifest === null) await fs.promises.mkdir(path.join(root, "nested/package.json"));
 					return root;
 				};
 				const manifest = nestedManifest(variant, parent);
+				if (variant === "unreadable") {
+					// Root reads a file of any mode: each side meets the unreadable manifest in an unprivileged child.
+					const plan: UnreadablePlan = {
+						entry: "entry.ts",
+						unreadable: "nested/package.json",
+						sibling: "nested/subject.js",
+						row: { kind: "manifest" },
+					};
+					const nativeName = `${id}.native`;
+					const { entry: native } = await unreadableChild("native", nativeName, files(nativeName, manifest), plan);
+					const { entry: owned } = await unreadableChild("loader", id, files(id, manifest), plan);
+					expect({ outcome: failureCategory(owned), kinds: kindsOf(id) }, `${id}: outcome and kind`).toEqual({
+						outcome: failureCategory(native),
+						kinds: kindsOf(nativeName),
+					});
+					return;
+				}
 				const nativeRoot = await fixture(`${id}.native`, manifest);
 				const root = await fixture(id, manifest);
 				const native = await outcome(() => nativeImport(path.join(nativeRoot, "entry.ts")));
@@ -3437,7 +3565,7 @@ describe("H2 resolver corrections", () => {
 					{ outcome: failureCategory(ownedAgain), kinds: kindsOf(id).slice(before) },
 					`${id}: the same-process load after the repair`,
 				).toEqual({ outcome: failureCategory(nativeAgain), kinds: kindsOf(`${id}.repaired-native`) });
-			});
+			}, 120_000);
 
 	it("RF-REALPATH a missing alias is not remembered: the created symlink then shares the real record", async () => {
 		const id = "RF-REALPATH";
@@ -3486,6 +3614,7 @@ describe("H2 resolver corrections", () => {
 		}
 	});
 
+	// The unreadable mutation waits for two children; every mutation shares the row's ceiling.
 	for (const mutation of ["delete", "invalid", "unreadable", "add-default", "remove-default"] as const)
 		for (const extension of ["mjs", "cjs"] as const)
 			it(`RF-DEFAULT.${mutation}.${extension} a lazy import reads its target's current source and default shape as native does`, async () => {
@@ -3493,23 +3622,47 @@ describe("H2 resolver corrections", () => {
 				const kind: Kind = extension === "cjs" ? "cjs" : "es";
 				const lazySource = (name: string, withDefault: boolean) =>
 					`${event(name, "lazy", "es")}\nexport const named = 1;${withDefault ? "\nexport default 42;" : ""}\n`;
-				const fixture = (name: string) =>
-					writePackage({
-						"package.json": pkg(name, { type: undefined }),
-						[`subject.${extension}`]:
-							extension === "mjs"
-								? 'export const later = () => import("./lazy.js");'
-								: 'module.exports = { later: () => import("./lazy.js") };',
-						"lazy.js": lazySource(name, mutation !== "add-default"),
-					});
+				const files = (name: string): Record<string, string> => ({
+					"package.json": pkg(name, { type: undefined }),
+					[`subject.${extension}`]:
+						extension === "mjs"
+							? 'export const later = () => import("./lazy.js");'
+							: 'module.exports = { later: () => import("./lazy.js") };',
+					"lazy.js": lazySource(name, mutation !== "add-default"),
+				});
+				if (mutation === "unreadable") {
+					// Root reads a file of any mode: an unprivileged child per side makes the lazy target unreadable.
+					const plan: UnreadablePlan = {
+						entry: `subject.${extension}`,
+						unreadable: "lazy.js",
+						sibling: `subject.${extension}`,
+						row: { kind: "lazy", take: kind },
+					};
+					// The comparison observe gives below, from the child's record.
+					const reach = async (side: Side, name: string) => {
+						const run = await unreadableChild(side, name, files(name), plan);
+						if (!run.entry.ok) return { entry: failureCategory(run.entry) };
+						assert(run.reached, `${name}: the child reached the lazy target`);
+						if (!run.reached.ok) return { entry: { ok: true }, reached: failureCategory(run.reached) };
+						return {
+							entry: { ok: true },
+							reached: { ok: true },
+							...run.namespace,
+							evaluations: events(name, "lazy").length,
+						};
+					};
+					const native = await reach("native", `${id}.native`);
+					const owned = await reach("loader", id);
+					expect(owned, `${id}: the lazy reach after the edit`).toEqual(native);
+					return;
+				}
 				const observe = async (name: string, loadEntry: (entry: string) => Promise<unknown>) => {
-					const root = await fixture(name);
+					const root = await writePackage(files(name));
 					const entry = await outcome(() => loadEntry(path.join(root, `subject.${extension}`)));
 					if (!entry.ok) return { entry: failureCategory(entry) };
 					const lazy = path.join(root, "lazy.js");
 					if (mutation === "delete") await fs.promises.rm(lazy);
 					else if (mutation === "invalid") await editFile(lazy, "export const broken = ;\n");
-					else if (mutation === "unreadable") await fs.promises.chmod(lazy, 0o000);
 					else await editFile(lazy, lazySource(name, mutation === "add-default"));
 					const reached = await outcome(() => call(valueOf(entry.value, kind), "later"));
 					if (!reached.ok) return { entry: { ok: true }, reached: failureCategory(reached) };
@@ -3527,7 +3680,7 @@ describe("H2 resolver corrections", () => {
 				const native = await observe(`${id}.native`, entry => nativeImport(entry));
 				const owned = await observe(id, entry => load(entry));
 				expect(owned, `${id}: the lazy reach after the edit`).toEqual(native);
-			});
+			}, 120_000);
 });
 
 describe("H2 parser inputs", () => {
