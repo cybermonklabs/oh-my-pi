@@ -1,12 +1,12 @@
 /**
  * Child half of `legacy-pi-native-kind.test.ts`.
  *
- * The test writes a runner that imports this module and, in a loader child only,
- * `loadLegacyPiModule`. This module imports Node builtins only, so a native child runs no
- * production code. Before it reaches any fixture, a child compares its complete
- * environment-name set with the frozen set it was given. It then runs each planned cell in
- * turn, the native way or through the loader, and prints one JSON record per cell after
- * {@link CELL_MARKER}. The child decides nothing: the test compares the records.
+ * The test writes a runner that imports this module only. This module imports Node builtins
+ * only, so a native child runs no production code. Before any loader module evaluates, a
+ * child compares the environment names it was spawned with to the frozen set it was given;
+ * a loader child then imports `loadLegacyPiModule` from the spec's loader path. It runs each
+ * planned cell in turn, the native way or through the loader, and prints one JSON record per
+ * cell after {@link CELL_MARKER}. The child decides nothing: the test compares the records.
  *
  * The native side repeats the frozen observer of the preflight: E imports `e.mjs`, R imports
  * `e.cjs` (whose `require` reaches the subject), entry imports the subject, and a route,
@@ -59,6 +59,8 @@ export interface ChildPlan {
 	loaderEntry?: { file: string; take: Take };
 	/** Loader acquisitions pass `{ reload: false }`. */
 	memo: boolean;
+	/** A loader entry plan makes a second `reload: false` call that joins the first, and records their outcomes. */
+	joined?: boolean;
 }
 
 export interface ChildSpec {
@@ -66,10 +68,14 @@ export interface ChildSpec {
 	executable: string;
 	environmentNames: string[];
 	cellTimeoutMs: number;
+	/** The loader module a loader child imports after its environment check; null in a native child. */
+	loaderPath: string | null;
 	plans: ChildPlan[];
 }
 
-type ErrorInfo = { name: string | null; code: Json; message: string; stack: string };
+/** An error's stable facts. `file` is the file a Bun build or resolve message names; `causes` follows `error.cause`. */
+type ErrorFacts = { name: string | null; code: Json; message: string; file: string | null };
+type ErrorInfo = ErrorFacts & { stack: string; causes: ErrorFacts[] };
 type Attempt = { outcome: "ok"; value: Json; identity?: boolean } | { outcome: "native-error"; error: ErrorInfo };
 
 interface CellRecord {
@@ -101,6 +107,7 @@ interface CellRecord {
 	manifestRead?: Json;
 	unhandled: ErrorInfo[];
 	recordKeys: string[];
+	joined?: { outcomes: string[]; sameError: boolean };
 }
 
 const hostRequire = createRequire(import.meta.url);
@@ -159,25 +166,39 @@ function describe(value: unknown, depth = 0): Json {
 	return result;
 }
 
-function errorInfo(error: unknown): ErrorInfo {
-	const read = (key: string): unknown => {
+function errorFacts(error: unknown): ErrorFacts {
+	const read = (value: unknown, key: string): unknown => {
 		try {
-			return field(error, key);
+			return field(value, key);
 		} catch {
 			return undefined;
 		}
 	};
-	const ctor = read("constructor");
-	const code = read("code");
+	const ctor = read(error, "constructor");
+	const code = read(error, "code");
+	const file = read(read(error, "position"), "file");
 	return {
 		name: typeof ctor === "function" ? ctor.name : null,
 		code: code === undefined || code === null ? null : String(code),
-		message: String(read("message") ?? error),
-		stack: String(read("stack") ?? "")
-			.split("\n")
-			.slice(0, 8)
-			.join("\n"),
+		message: String(read(error, "message") ?? error),
+		file: typeof file === "string" ? file : null,
 	};
+}
+
+function errorInfo(error: unknown): ErrorInfo {
+	const causes: ErrorFacts[] = [];
+	let cause = field(error, "cause");
+	while (cause !== undefined && cause !== null && causes.length < 4) {
+		causes.push(errorFacts(cause));
+		cause = field(cause, "cause");
+	}
+	let stack = "";
+	try {
+		stack = String(field(error, "stack") ?? "");
+	} catch {
+		// An unreadable stack stays empty.
+	}
+	return { ...errorFacts(error), stack: stack.split("\n").slice(0, 8).join("\n"), causes };
 }
 
 async function attempt(run: () => unknown): Promise<Attempt> {
@@ -304,7 +325,18 @@ async function runCell(record: CellRecord, plan: ChildPlan, side: Side, loader: 
 		return;
 	}
 	const entryFile = plan.mode === "entry" ? plan.subject : plan.mode === "E" ? "e.mjs" : "e.cjs";
-	const namespace = side === "loader" ? await load(entryFile) : await import(fileUrl(entryFile));
+	let namespace: unknown;
+	if (side === "loader" && plan.joined) {
+		// A second reload: false call that starts with the first joins its load.
+		const calls = await Promise.allSettled([load(entryFile), load(entryFile)]);
+		const [first, second] = calls;
+		record.joined = {
+			outcomes: calls.map(call => call.status),
+			sameError: first.status === "rejected" && second.status === "rejected" && first.reason === second.reason,
+		};
+		if (first.status === "rejected") throw first.reason;
+		namespace = first.value;
+	} else namespace = side === "loader" ? await load(entryFile) : await import(fileUrl(entryFile));
 	const value =
 		plan.mode === "entry" ? namespace : field(plan.mode === "E" ? namespace : field(namespace, "default"), "value");
 	record.entry = describe(namespace);
@@ -428,9 +460,23 @@ function environmentSetup(expected: readonly string[]): string[] {
 	];
 }
 
-export async function runNativeKindChild(spec: ChildSpec, loader: LoadLegacyPiModule | null): Promise<void> {
+export async function runNativeKindChild(spec: ChildSpec): Promise<void> {
+	// Read before any loader module evaluates: a loader module may write names into process.env.
 	const setup = environmentSetup(spec.environmentNames);
-	if ((spec.side === "loader") !== (loader !== null)) setup.push("the runner's entry API does not match its side");
+	if ((spec.side === "loader") !== (spec.loaderPath !== null))
+		setup.push("the spec's loader path does not match its side");
+	let loader: LoadLegacyPiModule | null = null;
+	if (setup.length === 0 && spec.loaderPath !== null) {
+		try {
+			// The loader path is chosen at run time, after the environment check above.
+			const entry = field(await import(spec.loaderPath), "loadLegacyPiModule");
+			if (typeof entry !== "function") throw new Error("the loader module exports no loadLegacyPiModule");
+			loader = (modulePath, options) => Promise.resolve(Reflect.apply(entry, undefined, [modulePath, options]));
+		} catch (error) {
+			const facts = errorFacts(error);
+			setup.push(`the loader module failed to import: ${facts.name}: ${facts.message}`);
+		}
+	}
 	const bun = { version: Bun.version, revision: Bun.revision, sameExecutable: process.execPath === spec.executable };
 	console.log(`${DONE_MARKER}${JSON.stringify({ phase: "start", setup, bun })}`);
 	if (setup.length > 0) return;

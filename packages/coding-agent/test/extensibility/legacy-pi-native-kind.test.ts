@@ -14,9 +14,11 @@
  * (`?mtime=<rank>` for a default load, `?omp-context=<rank>` for a `reload: false` load),
  * whose family it asserts apart. It never compares a native object with a loader object.
  *
- * Three approved loader exceptions replace parity for the exact cells listed in
+ * Approved loader exceptions replace parity for the exact cells listed in
  * `../fixtures/legacy-pi-native-kind/exceptions.ts`; there the native child must still give
  * the frozen native observation, and the loader must give the documented exception result.
+ * `../fixtures/legacy-pi-native-kind/kind-open-ledger.json` records the original-source kind
+ * facts that put each kind-open candidate in the table or keep it at parity.
  *
  * Children: one per side for each group of `childGroupKey`, so E and R cells of one family
  * and configuration share a child and every entry cell has a child of its own.
@@ -53,7 +55,9 @@ import {
 	type ExceptionKind,
 	exceptionOf,
 	type FrozenNative,
+	WALK_MERGE_KIND,
 } from "../fixtures/legacy-pi-native-kind/exceptions";
+import kindOpenLedger from "../fixtures/legacy-pi-native-kind/kind-open-ledger.json" with { type: "json" };
 
 const roots: string[] = [];
 const SIDES: readonly Side[] = ["native", "loader"];
@@ -64,6 +68,8 @@ const CHILD_TIMEOUT_MS = 900_000;
 /** The first row to run waits for every child. */
 const RUN_TIMEOUT_MS = 3_600_000;
 const FIXTURES = "<fixtures>";
+/** The plan id suffix of a walk-merge cell run in its other walk order. */
+const OTHER_ORDER_SUFFIX = "#other-walk-order";
 const CHILD_PATH = path.join(import.meta.dir, "../fixtures/legacy-pi-native-kind/child.ts");
 const PROBE_PATH = path.join(import.meta.dir, "../fixtures/legacy-pi-native-kind/parse-cache-probe.ts");
 const LOADER_PATH = url.fileURLToPath(
@@ -198,8 +204,7 @@ function normalize(value: Json, replacements: readonly (readonly [string, string
 function stableErrors(value: Json): Json {
 	if (Array.isArray(value)) return value.map(stableErrors);
 	if (!isJsonObject(value)) return value;
-	const keys = Object.keys(value).sort().join(",");
-	if (keys === "code,message,name,stack") {
+	if ("name" in value && "code" in value && "message" in value && "stack" in value) {
 		return {
 			name: value.name ?? null,
 			code: value.code ?? null,
@@ -285,77 +290,200 @@ function reachedOf(cell: NativeCell): string {
 		: cell.subject;
 }
 
+/** How the cell reaches the file whose kind it observes: by an ES import, or by a require. */
+function reachOf(cell: NativeCell): "import" | "require" {
+	if (cell.routeAcquisition) return cell.routeAcquisition;
+	return cell.mode === "R" ? "require" : "import";
+}
+
+/** The same walk-merge cell in the other walk order: the other import/require order of the same reaches. */
+function otherOrder(cell: NativeCell): NativeCell {
+	if (cell.oracleOrder) {
+		const oracleOrder = cell.oracleOrder === "import-first" ? "require-first" : "import-first";
+		return { ...cell, oracleOrder, id: cell.id.replace(cell.oracleOrder, oracleOrder) };
+	}
+	const route = cell.route === "dual-import-first" ? "dual-require-first" : "dual-import-first";
+	return { ...cell, route, id: cell.id.replace(cell.route ?? "", route) };
+}
+
+type Companion = { label: string; side: Side; id: string; cell: NativeCell };
+
+/** The records besides the cell's own native and loader record that its exception compares. */
+function companionsOf(cell: NativeCell): Companion[] {
+	const kind = exceptionOf(cell.id);
+	const twin: Companion = { label: "native twin", side: "native", id: `${cell.id}${TWIN_SUFFIX}`, cell };
+	if (kind === "kind-open" || kind === "own-entry") return [twin];
+	if (kind !== "walk-merge") return [];
+	const otherLoader: Companion = {
+		label: "loader in the other walk order",
+		side: "loader",
+		id: `${cell.id}${OTHER_ORDER_SUFFIX}`,
+		cell,
+	};
+	if (WALK_MERGE_KIND[cell.id] === "commonjs") {
+		const otherTwin = {
+			...twin,
+			label: "native twin in the other walk order",
+			id: `${twin.id}${OTHER_ORDER_SUFFIX}`,
+		};
+		return [otherLoader, twin, otherTwin];
+	}
+	// An ES merge result is native Bun's own result: the native cell of the other order is its expectation.
+	const sibling = cellById.get(otherOrder(cell).id) ?? cell;
+	return [
+		otherLoader,
+		{ label: "native cell of the other walk order", side: "native", id: sibling.id, cell: sibling },
+	];
+}
+
+/** The key families of a loader record, asserted apart from the comparison. */
+function keyFamilyDifferences(cell: NativeCell, record: JsonObject, label: string): string[] {
+	const keys = keyUse();
+	normalize(record, [], keys);
+	const expected = cell.mode === "entry" ? "omp-context" : "mtime";
+	const found = [...keys.families]
+		.filter(family => family !== expected)
+		.map(family => `key family: the ${label} record holds ?${family}=, expected ?${expected}=`);
+	if (keys.untagged) found.push(`key family: a ${label} key holds ?omp-untagged`);
+	return found;
+}
+
+/** A record with its own cell root and side root normalized, for a comparison across fixture trees. */
+function cellView(result: SideResult, record: JsonObject, renames: readonly (readonly [string, string])[] = []) {
+	return comparable(record, [[result.root, "<cell>"], ...renames, rootReplacement(result)], keyUse());
+}
+
+/** An error link that carries a parse or read failure: a parser or build error, or a file-read error code. */
+function isParseOrReadCause(link: JsonObject): boolean {
+	const code = typeof link.code === "string" ? link.code : "";
+	return (
+		link.name === "SyntaxError" ||
+		link.name === "BuildMessage" ||
+		code.startsWith("BABEL_PARSER") ||
+		["ENOENT", "EACCES", "EISDIR", "ENOTDIR", "EIO", "EPERM"].includes(code)
+	);
+}
+
+/** The mandatory-preparation policy: the load rejects before any body, naming the invalid file and its cause. */
+function preparationDifferences(cell: NativeCell, loader: SideResult, record: JsonObject): string[] {
+	const found: string[] = [];
+	const invalid = `<cell>/${cell.family === "RF-PARSER" ? cell.subject : "invalid.js"}`;
+	const error = isJsonObject(record.error)
+		? normalize(record.error, [[loader.root, "<cell>"], rootReplacement(loader)], keyUse())
+		: null;
+	const causes = isJsonObject(error) && Array.isArray(error.causes) ? error.causes.filter(isJsonObject) : [];
+	const chain = isJsonObject(error) ? [error, ...causes] : [];
+	if (record.outcome !== "native-error" || chain.length === 0) found.push("preparation: the load did not reject");
+	if (record.bodyCount !== 0 || record.completeCount !== 0) {
+		found.push(`preparation: a body ran before the load rejected: ${brief(record.events)}`);
+	}
+	const names = chain.some(link => [link.message, link.file, link.stack].some(text => String(text).includes(invalid)));
+	if (!names) found.push(`preparation: the loader's error does not name ${invalid}: ${brief(error ?? null)}`);
+	if (!chain.some(isParseOrReadCause)) {
+		found.push(`preparation: the loader's error carries no parse or read cause: ${brief(error ?? null)}`);
+	}
+	const joined = isJsonObject(record.joined) ? record.joined : null;
+	if (cell.mode === "entry" && joined?.sameError !== true) {
+		found.push(`preparation: a joined reload: false call did not get the same error: ${brief(joined)}`);
+	}
+	return found;
+}
+
 function verdictOf(cell: NativeCell, run: Run): Verdict {
 	const native = run.native.get(cell.id);
 	const loader = run.loader.get(cell.id);
 	const exception = exceptionOf(cell.id);
-	const twin =
-		exception === "kind-open" || exception === "own-entry" ? run.native.get(`${cell.id}${TWIN_SUFFIX}`) : undefined;
 	const setup = [...setupOf(cell, "native", native), ...setupOf(cell, "loader", loader)];
-	if (exception === "kind-open" || exception === "own-entry") setup.push(...setupOf(cell, "native twin", twin));
+	for (const companion of companionsOf(cell)) {
+		setup.push(...setupOf(companion.cell, companion.label, run[companion.side].get(companion.id)));
+	}
 	if (setup.length > 0 || !native?.record || !loader?.record) return { setup, differences: [] };
 	const nativeKeys = keyUse();
-	const loaderKeys = keyUse();
 	const nativeView = comparable(native.record, [rootReplacement(native)], nativeKeys);
-	const loaderView = comparable(loader.record, [rootReplacement(loader)], loaderKeys);
-	normalize(loader.record.recordKeys ?? [], [], loaderKeys);
 	const found: string[] = [];
 	if (nativeKeys.families.size > 0 || nativeKeys.untagged)
 		found.push("key family: a native record holds a loader key");
-	const expected = cell.mode === "entry" ? "omp-context" : "mtime";
-	for (const family of loaderKeys.families) {
-		if (family !== expected) found.push(`key family: the loader record holds ?${family}=, expected ?${expected}=`);
-	}
-	if (loaderKeys.untagged) found.push("key family: a loader key holds ?omp-untagged");
+	found.push(...keyFamilyDifferences(cell, loader.record, "loader"));
 	if (!exception) {
+		const loaderView = comparable(loader.record, [rootReplacement(loader)], keyUse());
 		differences(nativeView, loaderView, "native -> loader", found);
 		return { setup, differences: found };
 	}
-	const kind: ExceptionKind = exception;
-	const frozen = EXCEPTIONS[kind][cell.id];
+	const frozen = EXCEPTIONS[exception][cell.id];
 	const observed = projection(native.record);
 	if (!same(frozen, observed)) {
 		found.push(
-			`${kind}: the native child no longer gives the frozen observation ${brief(frozen)}; it gave ${brief(observed)}`,
+			`${exception}: the native child no longer gives the frozen observation ${brief(frozen)}; it gave ${brief(observed)}`,
 		);
 	}
-	if (kind === "preparation") {
-		const invalid = `${loader.root.split(loader.sideRoot).join(FIXTURES)}/invalid.js`;
-		const error = isJsonObject(loaderView.error) ? loaderView.error : null;
-		const stack = isJsonObject(loader.record.error)
-			? String(normalize(loader.record.error.stack ?? "", [rootReplacement(loader)], keyUse()))
-			: "";
-		if (loaderView.outcome !== "native-error" || !error) found.push("preparation: the load did not fail");
-		if (loaderView.bodyCount !== 0 || loaderView.completeCount !== 0) {
-			found.push(`preparation: a body ran before the load failed: ${brief(loaderView.events)}`);
-		}
-		if (!String(error?.category ?? "").includes(invalid) && !stack.includes(invalid)) {
-			found.push(`preparation: the error does not name ${invalid}: ${brief(error)}`);
+	if (exception === "preparation" || exception === "rejected-source") {
+		found.push(...preparationDifferences(cell, loader, loader.record));
+		return { setup, differences: found };
+	}
+	if (exception === "walk-merge") {
+		const commonJs = WALK_MERGE_KIND[cell.id] === "commonjs";
+		const twinId = `${cell.id}${TWIN_SUFFIX}`;
+		const orders = [
+			["own walk order", commonJs ? run.native.get(twinId) : native, loader],
+			[
+				"other walk order",
+				run.native.get(commonJs ? `${twinId}${OTHER_ORDER_SUFFIX}` : otherOrder(cell).id),
+				run.loader.get(`${cell.id}${OTHER_ORDER_SUFFIX}`),
+			],
+		] as const;
+		for (const [order, expected, actual] of orders) {
+			if (!expected?.record || !actual?.record) {
+				found.push(`walk-merge: no record of the ${order}`);
+				continue;
+			}
+			if (actual !== loader) found.push(...keyFamilyDifferences(cell, actual.record, "other-order loader"));
+			const label = `walk-merge ${order}: native ${commonJs ? "CommonJS twin" : "ES result"} -> loader`;
+			differences(cellView(expected, expected.record), cellView(actual, actual.record), label, found);
 		}
 		return { setup, differences: found };
 	}
+	const twin = run.native.get(`${cell.id}${TWIN_SUFFIX}`);
 	if (!twin?.record) return { setup: ["native twin: no record"], differences: [] };
-	const replacements: (readonly [string, string])[] = [[twin.root, native.root]];
-	if (kind === "kind-open") replacements.push(["subject.cjs", path.basename(reachedOf(cell))]);
-	replacements.push(rootReplacement(twin));
-	const twinView = comparable(twin.record, replacements, keyUse());
-	differences(twinView, loaderView, `${kind} twin -> loader`, found);
+	const renames: (readonly [string, string])[] =
+		exception === "kind-open" && reachOf(cell) === "require" ? [["subject.cjs", path.basename(reachedOf(cell))]] : [];
+	const label = `${exception} twin -> loader`;
+	differences(cellView(twin, twin.record, renames), cellView(loader, loader.record), label, found);
 	return { setup, differences: found };
 }
 
 /** A fixture tree to write: its files, its subject and the file whose kind the cell observes. */
 type Placement = { files: Readonly<Record<string, string>>; subject: string; reached: string };
 
-/** The files of a native exception twin: the reached file run as CommonJS (`.cjs`), or the package typed `module`. */
-function twinPlacement(cell: NativeCell, kind: ExceptionKind): Placement {
-	if (kind === "own-entry") {
-		const manifest = cell.files["package.json"] ?? "";
-		return {
-			files: { ...cell.files, "package.json": manifest.replace('"type":"commonjs"', '"type":"module"') },
-			subject: cell.subject,
-			reached: cell.subject,
-		};
+/** The fixture with the reached file's nearest manifest saying `type`, or a new root manifest that says it. */
+function typedPlacement(cell: NativeCell, type: "module" | "commonjs"): Placement {
+	const reached = reachedOf(cell);
+	const files: Record<string, string> = { ...cell.files };
+	for (let dir = path.posix.dirname(reached); ; dir = path.posix.dirname(dir)) {
+		const name = dir === "." ? "package.json" : `${dir}/package.json`;
+		const text = cell.files[name];
+		if (text !== undefined) {
+			const manifest: Json = JSON.parse(text);
+			if (!isJsonObject(manifest))
+				throw new Error(`failed setup: the manifest ${name} of ${cell.id} is not an object`);
+			files[name] = `${JSON.stringify({ ...manifest, type })}\n`;
+			break;
+		}
+		if (dir === ".") {
+			files["package.json"] = `${JSON.stringify({ type })}\n`;
+			break;
+		}
 	}
+	return { files, subject: cell.subject, reached };
+}
+
+/**
+ * The files of a native exception twin. A kind-open file reached by a require is renamed to
+ * `.cjs`, which Bun requires as CommonJS; one reached by an import gets a package that says
+ * `type: commonjs`, as does a CommonJS walk merge. An own-entry twin's package says `type: module`.
+ */
+function twinPlacement(cell: NativeCell, kind: ExceptionKind): Placement {
+	if (kind === "own-entry") return typedPlacement(cell, "module");
+	if (kind !== "kind-open" || reachOf(cell) === "import") return typedPlacement(cell, "commonjs");
 	const original = path.basename(reachedOf(cell));
 	const rename = (name: string) =>
 		path.basename(name) === original ? `${name.slice(0, -original.length)}subject.cjs` : name;
@@ -478,14 +606,13 @@ async function childEnvironment(dir: string, cell: NativeCell): Promise<Record<s
 	return env;
 }
 
+/** The runner imports the child module only; a loader child imports the loader after its environment check. */
 function runnerSource(spec: ChildSpec): string {
-	const lines = [`import { runNativeKindChild } from ${JSON.stringify(CHILD_PATH)};`];
-	if (spec.side === "loader") lines.push(`import { loadLegacyPiModule } from ${JSON.stringify(LOADER_PATH)};`);
-	lines.push(
-		`await runNativeKindChild(${JSON.stringify(spec)}, ${spec.side === "loader" ? "loadLegacyPiModule" : "null"});`,
+	return [
+		`import { runNativeKindChild } from ${JSON.stringify(CHILD_PATH)};`,
+		`await runNativeKindChild(${JSON.stringify(spec)});`,
 		"",
-	);
-	return lines.join("\n");
+	].join("\n");
 }
 
 function parseChild(stdout: string, stderr: string, exitCode: number, killed: boolean, envDir: string) {
@@ -549,31 +676,45 @@ async function runGroup(
 	const placed: { id: string; root: string; files: Readonly<Record<string, string>> }[] = [];
 	for (const cell of cells) {
 		const root = path.join(batchDir, `c${String(index.get(cell.id)).padStart(4, "0")}`);
-		const placement: Placement = { files: cell.files, subject: cell.subject, reached: reachedOf(cell) };
-		await materialize(cell, root, placement);
-		const cellPlan = plan(cell, cell.id, root, placement);
-		if (side === "loader") {
-			const entry = loaderEntryOf(cell, root);
-			if (entry) {
-				if (entry.text !== undefined) await Bun.write(path.join(root, entry.file), entry.text);
-				cellPlan.loaderEntry = { file: entry.file, take: entry.take };
-			}
-			if (cell.manifestVariant === "repaired") {
-				await Bun.write(
-					path.join(root, REPAIRED_ENTRY),
-					'import * as value from "./nested/repaired.js";export {value};\n',
-				);
-			}
-		}
-		plans.push(cellPlan);
-		placed.push({ id: cell.id, root, files: cell.files });
 		const kind = exceptionOf(cell.id);
-		if (side === "native" && (kind === "kind-open" || kind === "own-entry")) {
-			const twin = twinPlacement(cell, kind);
-			const twinRoot = `${root}-twin`;
-			await materialize(cell, twinRoot, twin);
-			plans.push(plan(cell, `${cell.id}${TWIN_SUFFIX}`, twinRoot, twin));
-			placed.push({ id: `${cell.id}${TWIN_SUFFIX}`, root: twinRoot, files: twin.files });
+		const place = async (planned: NativeCell, id: string, at: string, placement: Placement) => {
+			await materialize(planned, at, placement);
+			const childPlan = plan(planned, id, at, placement);
+			if (side === "loader") {
+				const entry = loaderEntryOf(planned, at);
+				if (entry) {
+					if (entry.text !== undefined) await Bun.write(path.join(at, entry.file), entry.text);
+					childPlan.loaderEntry = { file: entry.file, take: entry.take };
+				}
+				if (planned.manifestVariant === "repaired") {
+					await Bun.write(
+						path.join(at, REPAIRED_ENTRY),
+						'import * as value from "./nested/repaired.js";export {value};\n',
+					);
+				}
+				// Every reload: false call that joins a failed preparation gets its one error.
+				childPlan.joined = planned.mode === "entry" && (kind === "preparation" || kind === "rejected-source");
+			}
+			plans.push(childPlan);
+			placed.push({ id, root: at, files: placement.files });
+		};
+		await place(cell, cell.id, root, { files: cell.files, subject: cell.subject, reached: reachedOf(cell) });
+		if (kind === "walk-merge" && side === "loader") {
+			const other = otherOrder(cell);
+			const placement = { files: other.files, subject: other.subject, reached: reachedOf(other) };
+			await place(other, `${cell.id}${OTHER_ORDER_SUFFIX}`, `${root}-other`, placement);
+		}
+		const twinned =
+			kind === "kind-open" ||
+			kind === "own-entry" ||
+			(kind === "walk-merge" && WALK_MERGE_KIND[cell.id] === "commonjs");
+		if (side === "native" && kind && twinned) {
+			await place(cell, `${cell.id}${TWIN_SUFFIX}`, `${root}-twin`, twinPlacement(cell, kind));
+			if (kind === "walk-merge") {
+				const other = otherOrder(cell);
+				const id = `${cell.id}${TWIN_SUFFIX}${OTHER_ORDER_SUFFIX}`;
+				await place(other, id, `${root}-twin-other`, twinPlacement(other, kind));
+			}
 		}
 	}
 	const tsconfig = cells[0]?.files["tsconfig.json"];
@@ -587,6 +728,7 @@ async function runGroup(
 		executable: process.execPath,
 		environmentNames: Object.keys(env),
 		cellTimeoutMs: CELL_TIMEOUT_MS,
+		loaderPath: side === "loader" ? LOADER_PATH : null,
 		plans,
 	};
 	const runner = path.join(base, "runners", `${side}-${batch}.mjs`);
@@ -658,8 +800,48 @@ async function verdict(cell: NativeCell): Promise<Verdict> {
 	return found;
 }
 
-function assertVerdict(cell: NativeCell, result: Verdict): void {
+/**
+ * When set, the directory that receives `failures.jsonl`: every failure of the inventory and
+ * every failing cell verdict, uncapped, one JSON object per line, written before the assertion.
+ * The `OMP_TEST_` prefix survives the test preload, which removes other `OMP_` names.
+ */
+const FAILURES_DIR = process.env.OMP_TEST_NATIVE_KIND_FAILURES_OUT;
+let failureFile: Promise<string> | undefined;
+/** Cells whose verdict is in the file: the W1 and W2 rows assert a verdict their family row also asserts. */
+const writtenVerdicts = new Set<string>();
+
+/** Empties `<dir>/failures.jsonl` once per run, so the file holds this run's failures only. */
+async function emptyFailureFile(dir: string): Promise<string> {
+	await fs.mkdir(dir, { recursive: true });
+	const file = path.join(dir, "failures.jsonl");
+	await Bun.write(file, "");
+	return file;
+}
+
+/** Appends failures to `<FAILURES_DIR>/failures.jsonl`. */
+async function writeFailures(entries: readonly JsonObject[]): Promise<void> {
+	const dir = FAILURES_DIR;
+	if (!dir || entries.length === 0) return;
+	failureFile ??= emptyFailureFile(dir);
+	const file = await failureFile;
+	await fs.appendFile(file, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
+}
+
+async function assertVerdict(cell: NativeCell, result: Verdict): Promise<void> {
 	const exception = exceptionOf(cell.id);
+	if ((result.setup.length > 0 || result.differences.length > 0) && !writtenVerdicts.has(cell.id)) {
+		writtenVerdicts.add(cell.id);
+		await writeFailures([
+			{
+				row: "cell",
+				id: cell.id,
+				family: cell.family,
+				table: exception ?? "parity",
+				setup: result.setup,
+				differences: result.differences,
+			},
+		]);
+	}
 	const label = exception ? `${cell.id} (${EXCEPTION_AUTHORITY[exception]})` : cell.id;
 	expect(result.setup, `failed setup, not a comparison, for ${label}:\n${result.setup.join("\n")}`).toEqual([]);
 	expect(result.differences, `${label} differs:\n${result.differences.join("\n")}`).toEqual([]);
@@ -687,24 +869,53 @@ describe("native-kind cells against native Bun", () => {
 	it(
 		"inventories every physical native cell",
 		async () => {
-			expect(inventoryDigest(CELLS)).toBe(FROZEN_INVENTORY_DIGEST);
+			const digest = inventoryDigest(CELLS);
+			if (digest !== FROZEN_INVENTORY_DIGEST) await writeFailures([{ row: "inventory", digest }]);
+			expect(digest).toBe(FROZEN_INVENTORY_DIGEST);
 			const counts: Record<string, number> = {};
 			for (const cell of CELLS) counts[cell.family] = (counts[cell.family] ?? 0) + 1;
+			if (!Bun.deepEquals(counts, FROZEN_FAMILY_COUNTS)) {
+				await writeFailures([{ row: "inventory", familyCounts: counts }]);
+			}
 			expect(counts).toEqual({ ...FROZEN_FAMILY_COUNTS });
 			const run = await nativeKindRun();
 			const unexecuted: string[] = [];
 			for (const cell of CELLS) {
 				for (const side of SIDES) if (!run[side].get(cell.id)?.record) unexecuted.push(`${side}: ${cell.id}`);
-				const kind = exceptionOf(cell.id);
-				if ((kind === "kind-open" || kind === "own-entry") && !run.native.get(`${cell.id}${TWIN_SUFFIX}`)?.record) {
-					unexecuted.push(`native twin: ${cell.id}`);
+				for (const companion of companionsOf(cell)) {
+					if (!run[companion.side].get(companion.id)?.record)
+						unexecuted.push(`${companion.label}: ${companion.id}`);
 				}
 			}
 			for (const kind of EXCEPTION_KINDS) {
 				for (const id of Object.keys(EXCEPTIONS[kind]))
 					if (!cellById.has(id)) unexecuted.push(`${kind} names no cell: ${id}`);
 			}
+			await writeFailures(unexecuted.map(entry => ({ row: "inventory", unexecuted: entry })));
 			expect(unexecuted, `cells without a record:\n${unexecuted.slice(0, 50).join("\n")}`).toEqual([]);
+			// The fact ledger and the tables name the same kind-open and walk-merge cells.
+			const authorities: Readonly<Record<string, string>> = kindOpenLedger.authorities;
+			const ledgerMismatch: string[] = [];
+			const ledgered = new Set<string>();
+			for (const [id, facts, decision, cited] of kindOpenLedger.cells) {
+				const key = String(id);
+				ledgered.add(key);
+				const table = exceptionOf(key);
+				const listed = table === "kind-open" || table === "walk-merge" ? table : "parity";
+				if (!cellById.has(key)) ledgerMismatch.push(`${key}: no such cell`);
+				if (listed !== decision)
+					ledgerMismatch.push(`${key}: the ledger says ${decision}, the table says ${listed}`);
+				if (!Array.isArray(facts) || facts.length === 0) ledgerMismatch.push(`${key}: no recorded facts`);
+				for (const code of Array.isArray(cited) ? cited : [cited]) {
+					if (!authorities[String(code)]) ledgerMismatch.push(`${key}: unknown authority ${String(code)}`);
+				}
+			}
+			for (const kind of ["kind-open", "walk-merge"] as const) {
+				for (const id of Object.keys(EXCEPTIONS[kind]))
+					if (!ledgered.has(id)) ledgerMismatch.push(`${id}: not in the ledger`);
+			}
+			await writeFailures(ledgerMismatch.map(mismatch => ({ row: "inventory", ledger: mismatch })));
+			expect(ledgerMismatch, ledgerMismatch.slice(0, 50).join("\n")).toEqual([]);
 		},
 		RUN_TIMEOUT_MS,
 	);
@@ -728,7 +939,7 @@ describe("W1 and W2 strict subjects", () => {
 				// A zero-body result is a failure, never a skip.
 				expect(run.native.get(cell.id)?.record?.bodyCount).toBe(1);
 				expect(run.loader.get(cell.id)?.record?.bodyCount).toBe(1);
-				assertVerdict(cell, await verdict(cell));
+				await assertVerdict(cell, await verdict(cell));
 			},
 			RUN_TIMEOUT_MS,
 		);
@@ -744,7 +955,7 @@ describe("W1 and W2 strict subjects", () => {
 				};
 				expect(errorName("native")).toBe("ReferenceError");
 				expect(errorName("loader")).toBe("ReferenceError");
-				assertVerdict(cell, await verdict(cell));
+				await assertVerdict(cell, await verdict(cell));
 			},
 			RUN_TIMEOUT_MS,
 		);
@@ -786,7 +997,9 @@ describe("NK-ORACLE production-hook neutrality against the empty-body twin", () 
 });
 
 describe("NC-REVISION persistent extension_parse_cache", () => {
-	const DEP = "module.exports = { value: 42 };\n";
+	// dep.js and dep.jsx carry an explicit ES export, so their kind is ES before and after the
+	// native-kind facts: each row tests the cache, not a kind-open classification.
+	const DEP = "export const value = 42;\n";
 	/** The cache key layout of revision 9, the analysis revision before the native-kind facts. */
 	const revisionNineKey = (extension: string, source: string) => `3:9:${extension}:${Bun.hash(source).toString(16)}`;
 	const REVISION_NINE_ANALYSIS = JSON.stringify({
@@ -824,11 +1037,11 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 		await Bun.write(path.join(extension, "dep.jsx"), DEP);
 		await Bun.write(
 			path.join(extension, "entry-js.mjs"),
-			'import dep from "./dep.js";\nexport const result = dep.value;\n',
+			'import { value } from "./dep.js";\nexport const result = value;\n',
 		);
 		await Bun.write(
 			path.join(extension, "entry-jsx.mjs"),
-			'import dep from "./dep.jsx";\nexport const result = dep.value;\n',
+			'import { value } from "./dep.jsx";\nexport const result = value;\n',
 		);
 		for (const name of ["home", "tmp", "cache"]) await fs.mkdir(path.join(dir, name), { recursive: true });
 		const env: Record<string, string> = {
@@ -877,7 +1090,12 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 		};
 	}
 
-	function rows(cache: CacheFixture): Row[] {
+	async function rows(cache: CacheFixture): Promise<Row[]> {
+		try {
+			await fs.access(cache.database);
+		} catch {
+			throw new Error(`failed setup: the probe wrote no parse cache at ${cache.database}`);
+		}
 		const db = new Database(cache.database, { readonly: true });
 		try {
 			return db
@@ -894,16 +1112,16 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 		const seed = new Database(cache.database, { create: true });
 		const seeded: Row = {
 			cache_key: revisionNineKey(".js", DEP),
-			source_type: "module",
+			source_type: "script",
 			references: REVISION_NINE_ANALYSIS,
-			commonjs_syntax: 0,
+			commonjs_syntax: 1,
 		};
 		try {
 			seed.run(
 				"CREATE TABLE extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)",
 			);
 			seed.run("PRAGMA user_version = 3");
-			// A valid revision-9 analysis that calls dep.js an ES module without CommonJS syntax.
+			// A valid revision-9 analysis that calls dep.js a CommonJS script, which its explicit export contradicts.
 			seed.run("INSERT INTO extension_parse_cache VALUES (?, ?, ?, ?)", [
 				seeded.cache_key,
 				seeded.source_type,
@@ -917,7 +1135,7 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 		expect(loaded.error).toBeUndefined();
 		expect(loaded.result).toBe(42);
 		expect(loaded.parsed).toContain(DEP);
-		expect(rows(cache).find(row => row.cache_key === seeded.cache_key)).toEqual(seeded);
+		expect((await rows(cache)).find(row => row.cache_key === seeded.cache_key)).toEqual(seeded);
 	}, 240_000);
 
 	it("parses again when the current row of a source holds corrupt JSON", async () => {
@@ -926,7 +1144,7 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 		expect(cold.result).toBe(42);
 		expect(cold.parsed).toContain(DEP);
 		const suffix = `:.js:${Bun.hash(DEP).toString(16)}`;
-		const current = rows(cache).filter(row => row.cache_key.endsWith(suffix));
+		const current = (await rows(cache)).filter(row => row.cache_key.endsWith(suffix));
 		expect(current.length, "the cold load wrote one row for dep.js").toBe(1);
 		const db = new Database(cache.database);
 		try {
@@ -959,7 +1177,7 @@ describe("NC-REVISION persistent extension_parse_cache", () => {
 		// The .js row of the same bytes does not answer the .jsx source.
 		expect(jsx.parsed).toContain(DEP);
 		const hash = Bun.hash(DEP).toString(16);
-		const keys = rows(cache).map(row => row.cache_key);
+		const keys = (await rows(cache)).map(row => row.cache_key);
 		expect(keys.filter(key => key.endsWith(`:.js:${hash}`)).length).toBe(1);
 		expect(keys.filter(key => key.endsWith(`:.jsx:${hash}`)).length).toBe(1);
 	}, 240_000);
