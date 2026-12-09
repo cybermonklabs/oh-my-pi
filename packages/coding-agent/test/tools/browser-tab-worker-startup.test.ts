@@ -1415,7 +1415,7 @@ async function tcpProbe(address: { hostname: string; port: number | undefined })
 	// answers, and is cleared once the probe settles.
 	const timer = setTimeout(() => resolve("timeout"), 2_000);
 	try {
-		await Bun.connect({
+		void Bun.connect({
 			hostname,
 			port,
 			socket: {
@@ -1435,7 +1435,7 @@ async function tcpProbe(address: { hostname: string; port: number | undefined })
 					fail(error);
 				},
 			},
-		});
+		}).catch(fail);
 	} catch (error) {
 		fail(error);
 	}
