@@ -1203,14 +1203,21 @@ class RpcClientTests(unittest.TestCase):
             client.prompt("needs form")
             request = client.next_ui_request(timeout=2.0)
             self.assertTrue(request.requires_response())
-            client.send_ui_data(request.id, {"target": "prod", "checks": ("lint", "smoke"), "replicas": 3})
+            client.send_ui_data(
+                request.id,
+                {"target": "prod", "checks": ("lint", "smoke"), "replicas": 3},
+            )
             client.wait_for_idle(timeout=2.0)
             self.assertEqual(
                 client.request_raw("debug_last_ui_response"),
                 {
                     "type": "extension_ui_response",
                     "id": "ui-form",
-                    "data": {"target": "prod", "checks": ["lint", "smoke"], "replicas": 3},
+                    "data": {
+                        "target": "prod",
+                        "checks": ["lint", "smoke"],
+                        "replicas": 3,
+                    },
                 },
             )
 
