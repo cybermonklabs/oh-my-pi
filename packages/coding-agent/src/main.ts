@@ -220,7 +220,12 @@ import { cfgSkillsIncludeSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
 import { ensureTheme, getTerminalAppearance, initTheme, stopThemeWatcher } from "./ui/theme/service";
 
-type RunAcpMode = (createSession: AcpSessionFactory) => Promise<never>;
+type RunAcpMode = (
+	createSession: AcpSessionFactory,
+	initialSession?: AgentSession,
+	/** `persistSessions: false` under --no-session (AcpAgentOptions in modes/acp/acp-agent.ts). */
+	options?: { persistSessions?: boolean },
+) => Promise<never>;
 
 type SessionPicker = (
 	sessions: SessionInfo[],
@@ -535,7 +540,7 @@ export interface AcpSessionFactoryOptions {
 	modelRegistry: ModelRegistry;
 	parsedArgs: Pick<
 		Args,
-		"apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "model" | "models" | "thinking"
+		"apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "model" | "models" | "thinking" | "noSession"
 	>;
 	rawArgs: string[];
 	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
@@ -620,10 +625,10 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			if (nextOptions.model) bindApiKey(nextOptions.model.provider, apiKey);
 		}
 
-		const nextSessionManager = SessionManager.create(
-			cwd,
-			args.sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)),
-		);
+		// A --no-session ACP session never reads the configured store, including its default session directory.
+		const nextSessionManager = args.parsedArgs.noSession
+			? SessionManager.inMemory(cwd)
+			: SessionManager.create(cwd, args.sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd)));
 		// The launch-cwd title prompt does not apply: re-discover `TITLE_SYSTEM.md` for this workspace (PR #3736).
 		const titleSystemPrompt = await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt");
 		const eventBus = new EventBus();
@@ -1983,12 +1988,16 @@ export async function runRootCommand(
 		// Install the configured session storage before anything lists or opens a
 		// session — every session listing and SessionManager below reads through
 		// this default. A refusal names only the variable or setting and the path;
-		// it never echoes the connection string.
+		// it never echoes the connection string. Under --no-session the run keeps
+		// no session of its own, so the database opens only when something uses
+		// it (a subagent's transcript): one that is down or locked must neither
+		// end nor stall a run that never touches it.
 		try {
 			setDefaultSessionStorage(
 				await logger.time("resolveSessionStorage", resolveSessionStorage, {
 					settings: settingsInstance,
 					env: process.env,
+					openOnFirstUse: parsedArgs.noSession === true,
 				}),
 			);
 		} catch (error) {
@@ -2409,7 +2418,7 @@ export async function runRootCommand(
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
-			await runAcpMode(createAcpSession);
+			await runAcpMode(createAcpSession, undefined, { persistSessions: !parsedArgs.noSession });
 			return;
 		}
 
