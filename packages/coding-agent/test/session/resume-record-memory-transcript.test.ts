@@ -9,9 +9,17 @@
  * reader what the reader gives over a full open of the same file: the retain window, the unfinished retain, the append
  * window and document, the recall query's messages and the count of user turns. It asks for no entry of the turns no
  * window reads. A reader that holds only the entries from the cut on, or no reader, gets the typed error, never a
- * shorter answer; a session manager that holds every entry reads the older entries from its own index.
+ * shorter answer; a session manager that holds every entry reads the older entries from its own index, each read
+ * starting from the record's state, not from a fold of every entry.
+ *
+ * With Hindsight retaining every turn and no overlap turns, a record built on a previous record keeps a scope's retain
+ * position, and a first append whose window calls a tool again whose only earlier result lies before the cut gets the
+ * typed error, never an answer without that result. A call with no result in the user turn before a first append's
+ * window, which the record keeps, is not one of the window's: a resume from the record answers as a full open does.
+ * A record that names version 2 of the reducer is refused by that version alone: a resume from it gets the typed
+ * error, and the session manager reads every entry.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -25,19 +33,29 @@ import {
 	type MemoryTranscriptAnswer,
 	type MemoryTranscriptQuery,
 	memoryTranscriptReducer,
+	memoryTranscriptSettings,
 } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
-import { findUnfinishedRecord, nextRetainWindow, retainScopes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import {
+	findUnfinishedRecord,
+	nextRetainWindow,
+	persistRetainedThrough,
+	retainScopes,
+} from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import {
 	type AppendExtractOptions,
 	countUserTurns,
 	extractMessages,
 } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
+import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { loadSessionReducers } from "@oh-my-pi/pi-coding-agent/session/session-reducer-loaders";
 import {
 	decodeReducerState,
+	fullReadSessionReducer,
 	readSessionReducer,
+	registerSessionReducer,
 	type SessionEntryReader,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -54,7 +72,7 @@ import {
 	stopClock,
 	tempDir,
 } from "../hindsight-retain-harness";
-import { recordTail } from "./reducer-readers";
+import { entriesReader, readFromRecord, recordTail } from "./reducer-readers";
 
 type Size = "short" | "long";
 
@@ -120,6 +138,45 @@ function recordingReader(entries: readonly SessionEntry[]): { read: SessionEntry
 			return ids.map(id => byId.get(id));
 		},
 	};
+}
+
+/**
+ * The reads of {@link memoryTranscriptReducer} until `stop()`: for each, whether it started from a record's state (one
+ * with frames) and was given a reader, and every id it asked that reader for. A session manager whose reader does not
+ * serve those ids answers from a fold of every entry instead, whose state has no frames and gets no reader.
+ */
+function watchReads(): { throughReader: boolean[]; asked: string[]; stop(): void } {
+	const read = memoryTranscriptReducer.read;
+	const throughReader: boolean[] = [];
+	const asked: string[] = [];
+	const spy = vi.spyOn(memoryTranscriptReducer, "read").mockImplementation((state, now, query, history) => {
+		throughReader.push(state.frames > 0 && history !== undefined);
+		const counted: SessionEntryReader | undefined = history
+			? ids => {
+					asked.push(...ids);
+					return history(ids);
+				}
+			: undefined;
+		return read.call(memoryTranscriptReducer, state, now, query, counted);
+	});
+	return { throughReader, asked, stop: () => spy.mockRestore() };
+}
+
+/**
+ * `build()` with {@link memoryTranscriptReducer} registered as version 2: the same id, scope, retention, settings and
+ * bound as this version, so a record it writes holds what this version's bound keeps, under a reducer digest that
+ * names version 2. It tests the version's admission alone, not a state an older bound kept. The reducer of this
+ * version is registered again after it, also where `build()` throws.
+ */
+function underVersion2<T>(build: () => T): T {
+	// The core reducers register on the registry's first use: a first use after version 2 would replace it.
+	loadSessionReducers();
+	registerSessionReducer({ ...memoryTranscriptReducer, version: 2 }, { settings: memoryTranscriptSettings });
+	try {
+		return build();
+	} finally {
+		registerSessionReducer(memoryTranscriptReducer, { settings: memoryTranscriptSettings });
+	}
 }
 
 /** `query` read as a resume from `compactionId`'s record reads it: the record's state, the entries from its cut on and `history`. */
@@ -370,7 +427,16 @@ describe("a resume record with Hindsight on", () => {
 			expect(reader.asked.length).toBeGreaterThan(0);
 			expect(reader.asked.filter(id => !(fileIndex.get(id)! >= from && fileIndex.get(id)! < cut))).toEqual([]);
 			// The session manager of the full open reads the older entries from its own index.
-			expect(answers(query => full.readReducer(memoryTranscriptReducer, query))).toEqual(expected);
+			const managed = watchReads();
+			try {
+				expect(answers(query => full.readReducer(memoryTranscriptReducer, query))).toEqual(expected);
+			} finally {
+				managed.stop();
+			}
+			// Each of its five reads started from the record and read the entries before the cut through its reader, the
+			// ids the resumed reads asked for: a reader that returns none makes a read fold every entry instead.
+			expect(managed.throughReader).toEqual([true, true, true, true, true]);
+			expect(new Set(managed.asked)).toEqual(new Set(reader.asked));
 
 			// A reader of the entries from the cut on only, and no reader, get the typed error.
 			const { tail } = recordTail(full, built.compactionId);
@@ -452,9 +518,17 @@ describe("a resume record with Mnemopi on", () => {
 			console.log(`Mnemopi on: the resumed read asked for ${new Set(reader.asked).size} entries by id`);
 			expect(reader.asked.length).toBeGreaterThan(0);
 			expect(reader.asked.filter(id => !(fileIndex.get(id)! >= from && fileIndex.get(id)! < cut))).toEqual([]);
-			expect(
-				full.readReducer(memoryTranscriptReducer, { recallTurns: MNEMOPI_RECALL_TURNS }).recallMessages,
-			).toEqual(expected.recallMessages);
+			const managed = watchReads();
+			try {
+				expect(
+					full.readReducer(memoryTranscriptReducer, { recallTurns: MNEMOPI_RECALL_TURNS }).recallMessages,
+				).toEqual(expected.recallMessages);
+			} finally {
+				managed.stop();
+			}
+			// The session manager read from the record, and the messages of turn 4 through its reader.
+			expect(managed.throughReader).toEqual([true]);
+			expect(new Set(managed.asked)).toEqual(new Set(reader.asked));
 
 			const { tail } = recordTail(full, built.compactionId);
 			expect(() =>
@@ -464,4 +538,162 @@ describe("a resume record with Mnemopi on", () => {
 			await full.close();
 		}
 	}, 60_000);
+});
+
+describe("a resume record with Hindsight retaining every turn and no overlap turns", () => {
+	const RETAIN_EVERY_TURN = { everyNTurns: 1, overlapTurns: 0 };
+	const EVERY_TURN_SETTINGS = {
+		"memory.backend": "hindsight",
+		"hindsight.retainEveryNTurns": RETAIN_EVERY_TURN.everyNTurns,
+		"hindsight.retainOverlapTurns": RETAIN_EVERY_TURN.overlapTurns,
+		"hindsight.recallContextTurns": 1,
+		"mnemopi.recallContextTurns": 1,
+	};
+	const user = (session: SessionManager, text: string) =>
+		session.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+	const reply = (session: SessionManager, text: string) =>
+		session.appendMessage(assistantMessage([{ type: "text", text }], "stop"));
+	/** A reply that calls `write` on `target` under the call id `callId`. */
+	const write = (session: SessionManager, target: string, callId: string) =>
+		session.appendMessage(
+			assistantMessage([{ type: "toolCall", id: callId, name: "write", arguments: { path: target } }], "toolUse"),
+		);
+	/** The result of the `write` call `callId`: it wrote `resolvedPath`. */
+	const writeResult = (session: SessionManager, callId: string, resolvedPath: string) =>
+		session.appendMessage({
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "write",
+			content: [{ type: "text", text: "written" }],
+			details: { resolvedPath },
+			isError: false,
+			timestamp: Date.now(),
+		});
+
+	it("keeps a scope's retain position through a record built on a previous record", async () => {
+		await initSettings(EVERY_TURN_SETTINGS);
+		const s = SessionManager.inMemory("/work");
+		user(s, "question 1");
+		const a1 = reply(s, "answer 1");
+		// A retain sent turn 1: the scope's position is answer 1.
+		persistRetainedThrough(s, "bank-a", a1, Date.now());
+		user(s, "question 2");
+		reply(s, "answer 2");
+		user(s, "question 3");
+		reply(s, "answer 3");
+		const q4 = user(s, "question 4");
+		const first = s.appendCompaction("summary 1", undefined, q4, 100);
+		reply(s, "answer 4");
+		user(s, "question 5");
+		reply(s, "answer 5");
+		const q6 = user(s, "question 6");
+		const second = s.appendCompaction("summary 2", undefined, q6, 100);
+		reply(s, "answer 6");
+
+		const query = { scope: "bank-a", retain: RETAIN_EVERY_TURN };
+		const now = Date.now();
+		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
+		expect(full.retained).toEqual({ entryId: a1, start: false });
+
+		// The first record, and the record built on it, give the full read's position and window.
+		const fromFirst = readFromRecord(s, first, memoryTranscriptReducer, query, now);
+		expect(fromFirst.retained).toEqual(full.retained);
+		expect(fromFirst.retainWindow).toEqual(full.retainWindow);
+		const fromSecond = readFromRecord(s, second, memoryTranscriptReducer, query, now);
+		expect(fromSecond.retained).toEqual(full.retained);
+		expect(fromSecond.retainWindow).toEqual(full.retainWindow);
+		expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);
+	});
+
+	it("refuses a first append whose window calls a tool again whose only result lies before the cut", async () => {
+		await initSettings(EVERY_TURN_SETTINGS);
+		const s = SessionManager.inMemory("/work");
+		user(s, "question 1");
+		write(s, "/work/first.ts", "call-1");
+		writeResult(s, "call-1", "/work/out-1.ts");
+		reply(s, "answer 1");
+		user(s, "question 2");
+		reply(s, "answer 2");
+		user(s, "question 3");
+		reply(s, "answer 3");
+		const compaction = s.appendCompaction("summary", undefined, user(s, "question 4"), 100);
+		// The call id of turn 1 again, with no result after it: a whole-session read takes turn 1's result.
+		write(s, "/work/again.ts", "call-1");
+
+		const query = {
+			scope: "bank-a",
+			append: { everyNTurns: RETAIN_EVERY_TURN.everyNTurns, options: APPEND_OPTIONS },
+		};
+		const now = Date.now();
+		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
+		expect(full.appendWindow?.flatMap(record => record.files)).toEqual(["out-1.ts"]);
+		// The record's bound dropped that result: a read from the record gets the typed error, never a window without
+		// it, and the session manager, which holds every entry, answers from all of them.
+		expect(() => readFromRecord(s, compaction, memoryTranscriptReducer, query, now)).toThrow(
+			SessionHistoryNotLoadedError,
+		);
+		expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);
+	});
+
+	it("answers a first append where only the user turn before its window holds an unanswered call", async () => {
+		await initSettings(EVERY_TURN_SETTINGS);
+		const s = SessionManager.inMemory("/work");
+		user(s, "question 1");
+		reply(s, "answer 1");
+		// The user turn before the window: its call has no result.
+		const q2 = user(s, "question 2");
+		write(s, "/work/interrupted.ts", "call-1");
+		// The window's turn, whose call has its result; the cut lies before its answer, and no user turn follows it.
+		user(s, "question 3");
+		write(s, "/work/third.ts", "call-2");
+		writeResult(s, "call-2", "/work/out-3.ts");
+		const compaction = s.appendCompaction("summary", undefined, reply(s, "answer 3"), 100);
+
+		const query = {
+			scope: "bank-a",
+			append: { everyNTurns: RETAIN_EVERY_TURN.everyNTurns, options: APPEND_OPTIONS },
+		};
+		const now = Date.now();
+		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
+		expect(full.appendWindow?.flatMap(record => record.files)).toEqual(["out-3.ts"]);
+		// The record dropped turn 1 and keeps the turn before the window from its first entry on, as far back as a first
+		// append reads: that turn's call is not the window's, so a resume from the record answers as the full read does.
+		const stored = JSON.parse(storedState(s, compaction));
+		expect([stored.bound, stored.journal[0].id]).toEqual([0, q2]);
+		expect(readFromRecord(s, compaction, memoryTranscriptReducer, query, now)).toEqual(full);
+	});
+
+	it("refuses a record built under reducer version 2, and the session manager reads every entry", async () => {
+		await initSettings(EVERY_TURN_SETTINGS);
+		const s = SessionManager.inMemory("/work");
+		user(s, "question 1");
+		const a1 = reply(s, "answer 1");
+		persistRetainedThrough(s, "bank-a", a1, Date.now());
+		user(s, "question 2");
+		reply(s, "answer 2");
+		user(s, "question 3");
+		reply(s, "answer 3");
+		// Both records, the second built on the first, name version 2; they hold what this version's bound keeps.
+		const second = underVersion2(() => {
+			s.appendCompaction("summary 1", undefined, user(s, "question 4"), 100);
+			reply(s, "answer 4");
+			user(s, "question 5");
+			reply(s, "answer 5");
+			const id = s.appendCompaction("summary 2", undefined, user(s, "question 6"), 100);
+			// The version that built the record reads it.
+			expect(readResumeRecord(s.getEntry(id) as CompactionEntry, s.getSessionId())).toBeDefined();
+			return id;
+		});
+		reply(s, "answer 6");
+
+		const query = { scope: "bank-a", retain: RETAIN_EVERY_TURN };
+		const now = Date.now();
+		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
+		expect(full.retained).toEqual({ entryId: a1, start: false });
+		// Version 3 refuses the record: a resume from it gets the typed error, never an answer from its state, and the
+		// session manager, which holds every entry, answers from all of them.
+		expect(readResumeRecord(s.getEntry(second) as CompactionEntry, s.getSessionId())).toBeUndefined();
+		expect(() => resumedRead(s, second, query, entriesReader(s.getEntries()))).toThrow(SessionHistoryNotLoadedError);
+		expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);
+	});
 });

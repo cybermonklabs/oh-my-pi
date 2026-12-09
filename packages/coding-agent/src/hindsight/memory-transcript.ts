@@ -253,10 +253,11 @@ function documentsOf(journal: readonly SessionEntry[], scope: string): Set<strin
 
 /**
  * The bounded form of `state` a record stores: the entries from where the next windows can start (a retain's position
- * less its overlap turns, the turns of a first or forced retain or append, the recall query's turns) and, before that,
- * each scope's marker the position comes from with every newer one, each scope's newest pending record with the entry
- * it names, and each append document's newest claim and newest marker; any other entry is dropped. Every entry it
- * keeps it keeps without its body ({@link frameOf}), so its size follows the count of those entries, not their text.
+ * entry, or its overlap turns before it, the turns of a first or forced retain or append, the recall query's turns)
+ * and, before that, each scope's marker the position comes from with every newer one, each scope's newest pending
+ * record with the entry it names, and each append document's newest claim and newest marker; any other entry is
+ * dropped. Every entry it keeps it keeps without its body ({@link frameOf}), so its size follows the count of those
+ * entries, not their text.
  */
 function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptState {
 	const { journal } = state;
@@ -274,7 +275,13 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 		const position = retainedPosition(journal, scope);
 		if (position.start) start = 0;
 		else if (position.index !== -1) {
-			start = Math.min(start, nthFromEnd(journal, settings.overlapTurns, userMessage, position.index));
+			// The entry the position names stays even with no overlap turns, where the window starts after it: a record
+			// built on this state finds the position by that entry, and without it drops the scope's markers.
+			start = Math.min(
+				start,
+				position.index,
+				nthFromEnd(journal, settings.overlapTurns, userMessage, position.index),
+			);
 			for (let index = journal.length - 1; index >= 0; index--) {
 				const named = markerPosition(journal[index]!, scope);
 				if (named === undefined) continue;
@@ -485,8 +492,9 @@ function readBodies(
  * The journal `query`'s readers run over: `state`'s, with the entries they read whole that a record stored without
  * their bodies read by id through `history`. Those are the Hindsight messages the recall query and the retain window
  * read back to, the messages and tool results of the append window (and, as a first append reads results from the
- * session's start, the newest result of a call in it that has none in it), the scope's unfinished pending record, and
- * the claims of the document whose whole text it asks for; no other entry is read.
+ * session's start, the newest result of a call in its window that has none in it), the scope's unfinished pending
+ * record, and the claims of the document whose whole text it asks for; no other entry is read. Throws where such a
+ * call has no result in a state whose bound dropped entries, as its result may be one of them.
  */
 function readableJournal(
 	state: MemoryTranscriptState,
@@ -498,7 +506,13 @@ function readableJournal(
 	const needed = new Set<number>();
 	let keptFrom = frames;
 	let appendFrom = frames;
-	let firstAppend = false;
+	/**
+	 * Where a first append's window starts: the oldest of its last `everyNTurns` user turns, not the user turn before
+	 * them that `appendFrom` reaches back to. With no more user turns than that the window starts at 0; the bound check
+	 * then refuses a state that dropped entries, and for one that dropped none `appendFrom` is 0, so its results are all
+	 * read whole.
+	 */
+	let firstAppendFrom: number | undefined;
 	const turns = query.recallTurns;
 	// `sliceLastTurnsByUserBoundary` keeps no message for a count of 0 or less, and all for one that is not a number.
 	if (turns !== undefined && !(turns <= 0)) {
@@ -509,8 +523,11 @@ function readableJournal(
 		const position = retainedPosition(journal, scope);
 		if (query.retain) keptFrom = Math.min(keptFrom, retainReach(journal, position, query.retain));
 		if (query.append) {
-			appendFrom = appendReach(journal, position, query.append.everyNTurns);
-			firstAppend = position.index === -1 && !position.start;
+			const { everyNTurns } = query.append;
+			appendFrom = appendReach(journal, position, everyNTurns);
+			if (position.index === -1 && !position.start) {
+				firstAppendFrom = nthFromEnd(journal, everyNTurns, index => countsAsUserTurn(journal[index]!));
+			}
 		}
 		const unfinished = findUnfinishedRecord(journal, scope);
 		if (unfinished && unfinished.index < frames) needed.add(unfinished.index);
@@ -527,14 +544,18 @@ function readableJournal(
 		if (frame && (index >= appendFrom || (index >= keptFrom && frame.kept))) needed.add(index);
 	}
 	const whole = readBodies(journal, [...needed], history);
-	return firstAppend ? readBodies(whole, firstAppendResults(whole, appendFrom), history) : whole;
+	if (firstAppendFrom === undefined) return whole;
+	return readBodies(whole, firstAppendResults(whole, firstAppendFrom, state.bound !== undefined), history);
 }
 
 /**
  * The indexes before `from` of the results a first append reads that a record stored without their bodies: for each
- * call of a reply from `from` on that no result from `from` on answers, the newest earlier result of that call.
+ * call of a reply of its window (from `from` on) that no result from `from` on answers, the newest earlier result of
+ * that call. Where the bound dropped entries (`dropped`), throws for such a call with no earlier result: a
+ * whole-session read reads results from the session's start, so a dropped entry may hold it (a call id seen again
+ * after its result).
  */
-function firstAppendResults(journal: readonly SessionEntry[], from: number): number[] {
+function firstAppendResults(journal: readonly SessionEntry[], from: number, dropped: boolean): number[] {
 	const open = new Set<string>();
 	for (let index = from; index < journal.length; index++) {
 		const entry = journal[index]!;
@@ -555,6 +576,9 @@ function firstAppendResults(journal: readonly SessionEntry[], from: number): num
 		if (callId === undefined || !open.delete(callId)) continue;
 		if (frame) results.push(index);
 	}
+	if (dropped && open.size > 0) {
+		throw pastReducerBound(memoryTranscriptReducer, "a first append's tool result from before the cut");
+	}
 	return results;
 }
 
@@ -565,12 +589,13 @@ export const memoryTranscriptReducer: SessionReducer<
 	MemoryTranscriptQuery
 > = {
 	id: "core.memory-transcript",
-	version: 2,
+	version: 3,
 	scope: "file",
 	retains:
-		"by id and without their bodies, the messages and Hindsight records from where the next retain, append and " +
-		"recall windows can start, by the memory settings; before that each scope's position marker and newer markers, " +
-		"newest pending record and append documents' newest claim and marker",
+		"by id and without their bodies, the messages and Hindsight records from each scope's retain position entry " +
+		"and from where the next retain, append and recall windows can start, by the memory settings; before that " +
+		"each scope's position marker and newer markers, newest pending record and append documents' newest claim " +
+		"and marker",
 	init: () => ({ journal: [], frames: 0, userTurnsBefore: 0, claimsTrimmed: false }),
 	step(state, entry) {
 		state.journal.push(entry.type === "message" || isHindsightRecord(entry) ? entry : positionOf(entry));
