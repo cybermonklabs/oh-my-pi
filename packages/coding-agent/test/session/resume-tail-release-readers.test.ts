@@ -32,6 +32,7 @@ import {
 	convertToLlm,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
@@ -183,10 +184,22 @@ function failedTurn(text: string): AssistantMessage {
 const TIMINGS: Record<string, true> = { duration: true, ttft: true };
 
 /**
+ * What a recovery left of the stored session: the shape of every entry, the newest entries whole but for their
+ * {@link TIMINGS}, and the leaf.
+ */
+function storedOutcome(manager: SessionManager): unknown {
+	const entries = manager.getEntries();
+	const newest = JSON.parse(
+		JSON.stringify(entries.slice(-6), (key, value) => (Object.hasOwn(TIMINGS, key) ? undefined : value)),
+	);
+	return { shape: shapeOf(entries), newest, leaf: manager.getLeafId() };
+}
+
+/**
  * `entry` as its JSON gives it, the reducer states of a compaction's resume record decoded from their compressed
  * text, so the replies those states hold are compared as the entries themselves are, and without the bits of its id
- * filter: those hash the ids the run minted, which {@link withMintedIdsNamed} names in the text but cannot in the bits
- * (the entries' shape compares the ids themselves).
+ * filter, which hash the ids each run minted ({@link withMintedIdsNamed} names those in text, not in bits). Only
+ * {@link reopenedOutcome} takes it, and it checks the filter's membership in place of the bits.
  */
 function withRecordStatesDecoded(entry: SessionEntry): unknown {
 	const plain = JSON.parse(JSON.stringify(entry));
@@ -200,17 +213,22 @@ function withRecordStatesDecoded(entry: SessionEntry): unknown {
 }
 
 /**
- * What a recovery left of the stored session: the shape of every entry, the newest entries whole
- * ({@link withRecordStatesDecoded}) but for their {@link TIMINGS}, and the leaf.
+ * The ids of the entries before each compaction record's cut (`cutEntryId`, in file order) that the record's id
+ * filter does not hold, by compaction id: a record's filter holds every entry it covers. A record without an id set
+ * holds none of them, and one whose cut is not stored names the cut.
  */
-function storedOutcome(manager: SessionManager): unknown {
-	const entries = manager.getEntries();
-	const newest = JSON.parse(
-		JSON.stringify(entries.slice(-6).map(withRecordStatesDecoded), (key, value) =>
-			Object.hasOwn(TIMINGS, key) ? undefined : value,
-		),
-	);
-	return { shape: shapeOf(entries), newest, leaf: manager.getLeafId() };
+function idsMissingFromRecords(entries: readonly SessionEntry[]): Record<string, string[]> {
+	const missing: Record<string, string[]> = {};
+	for (const entry of entries) {
+		if (entry.type !== "compaction" || !entry.resume) continue;
+		const { ids, cutEntryId } = entry.resume;
+		const holds = ids ? readResumeIdSet(ids) : () => false;
+		const cut = entries.findIndex(candidate => candidate.id === cutEntryId);
+		const absent =
+			cut < 0 ? [cutEntryId] : entries.slice(0, cut).flatMap(before => (holds(before.id) ? [] : [before.id]));
+		if (absent.length > 0) missing[entry.id] = absent;
+	}
+	return missing;
 }
 
 /**
@@ -236,18 +254,25 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
 }
 
 /**
- * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: its {@link storedOutcome},
- * and the newest messages of the context it rebuilds for the model, without their {@link TIMINGS}.
+ * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: a {@link storedOutcome}
+ * whose newest entries are {@link withRecordStatesDecoded}, and the newest messages of the context it rebuilds for the
+ * model, without their {@link TIMINGS}. Every compaction record's id filter holds each entry before its cut
+ * ({@link idsMissingFromRecords}).
  */
 async function reopenedOutcome(f: Fixture): Promise<string> {
 	const reopened = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
 	try {
-		const context = JSON.parse(
-			JSON.stringify(reopened.buildSessionContext().messages.slice(-6), (key, value) =>
-				Object.hasOwn(TIMINGS, key) ? undefined : value,
-			),
-		);
-		return withMintedIdsNamed({ stored: storedOutcome(reopened), context });
+		const entries = reopened.getEntries();
+		expect(idsMissingFromRecords(entries)).toEqual({});
+		const withoutTimings = (value: unknown) =>
+			JSON.parse(JSON.stringify(value, (key, field) => (Object.hasOwn(TIMINGS, key) ? undefined : field)));
+		const stored = {
+			shape: shapeOf(entries),
+			newest: withoutTimings(entries.slice(-6).map(withRecordStatesDecoded)),
+			leaf: reopened.getLeafId(),
+		};
+		const context = withoutTimings(reopened.buildSessionContext().messages.slice(-6));
+		return withMintedIdsNamed({ stored, context });
 	} finally {
 		await reopened.close();
 	}
