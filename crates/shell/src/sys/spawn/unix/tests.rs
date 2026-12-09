@@ -372,6 +372,135 @@ fn shebang_less_script_fails_with_enoexec_on_both_paths() {
 	std::fs::remove_file(&path).unwrap();
 }
 
+/// Set in the process [`alone`] starts.
+const ALONE: &str = "PI_SHELL_TEST_ALONE";
+
+/// How long a test run alone ([`alone`]) may take before it is killed.
+const ALONE_FOR: Duration = Duration::from_secs(120);
+
+/// Run test `name` (its path below this module) again, alone, in a process
+/// of its own, and fail where it fails there; true in that process, where
+/// the caller runs the test's body. A check for a child left asks about
+/// every child of the process, a change of the process's state reaches
+/// every test in it, and under libtest (`cargo test`, Bazel) the other
+/// tests share the test's process. The process is killed and reaped where
+/// it outlasts [`ALONE_FOR`], and ends with this one.
+fn alone(name: &str) -> bool {
+	use std::{io::Read as _, process::Stdio, sync::mpsc};
+
+	if std::env::var_os(ALONE).is_some() {
+		return true;
+	}
+	let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+	command
+		.arg("--exact")
+		.arg(format!("sys::spawn::unix::tests::{name}"))
+		.env(ALONE, "1")
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+	#[cfg(target_os = "linux")]
+	// SAFETY: prctl is async-signal-safe and takes no pointers.
+	unsafe {
+		command.pre_exec(|| {
+			libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+			Ok(())
+		});
+	}
+	let mut child = command.spawn().unwrap();
+	// Drained as the process writes, so a full pipe cannot stall it.
+	let (sent, output) = mpsc::channel();
+	for pipe in [
+		child
+			.stdout
+			.take()
+			.map(|p| Box::new(p) as Box<dyn io::Read + Send>),
+		child
+			.stderr
+			.take()
+			.map(|p| Box::new(p) as Box<dyn io::Read + Send>),
+	] {
+		let (sent, mut pipe) = (sent.clone(), pipe.unwrap());
+		thread::spawn(move || {
+			let mut bytes = Vec::new();
+			let _ = pipe.read_to_end(&mut bytes);
+			let _ = sent.send(String::from_utf8_lossy(&bytes).into_owned());
+		});
+	}
+	let deadline = Instant::now() + ALONE_FOR;
+	let status = loop {
+		if let Some(status) = child.try_wait().unwrap() {
+			break Some(status);
+		}
+		if Instant::now() >= deadline {
+			// SIGKILL to the unreaped child, then its reap.
+			let _ = child.kill();
+			child.wait().unwrap();
+			break None;
+		}
+		thread::sleep(Duration::from_millis(10));
+	};
+	// A program it started may hold its pipes still: wait for them a while.
+	let mut said = String::new();
+	for _ in 0..2 {
+		match output.recv_timeout(Duration::from_secs(10)) {
+			Ok(text) => said.push_str(&text),
+			Err(_) => said.push_str("<a pipe of the test's process stayed open>"),
+		}
+	}
+	let status = status.unwrap_or_else(|| panic!("the test alone ran past {ALONE_FOR:?}: {said}"));
+	assert!(status.success(), "the test alone failed: {said}");
+	assert!(said.contains("1 passed"), "the process ran no test: {said}");
+	false
+}
+
+/// Failure mode: a program that cannot start spawns anyway (the engine then
+/// reports an exit status instead of the OS error bash prints), fails with
+/// another error, or leaves its failed child unreaped (a zombie per
+/// failure). The exec's `EACCES`, and a working directory the child cannot
+/// enter. The body runs alone in a process of its own ([`alone`]).
+#[test]
+fn exec_and_setup_errors_fail_the_spawn_and_leave_no_child() {
+	use std::os::unix::fs::PermissionsExt;
+
+	if !alone("exec_and_setup_errors_fail_the_spawn_and_leave_no_child") {
+		return;
+	}
+	let dir = tempfile::tempdir().unwrap();
+	let plain = dir.path().join("not-executable");
+	std::fs::write(&plain, b"#!/bin/sh\nexit 0\n").unwrap();
+	std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+	let not_executable = vec![BString::from(plain.as_os_str().as_encoded_bytes())];
+	let runs = argv(&["/usr/bin/true"]);
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	for (what, a, cwd, errno) in [
+		("not executable", &not_executable, "/", libc::EACCES),
+		("missing cwd", &runs, "/nonexistent/dir", libc::ENOENT),
+	] {
+		let mut sp = spec(a, &env, NEW);
+		sp.cwd = cwd.as_bytes().as_bstr();
+		let err = s
+			.spawn(sp)
+			.err()
+			.unwrap_or_else(|| panic!("{what}: spawned"));
+		assert_eq!(err.raw_os_error(), Some(errno), "{what}: {err}");
+	}
+	// This process runs this test alone: it has no other child. The wait
+	// blocks: on macOS the kernel ends a failed `posix_spawn` child and reaps
+	// it itself after the spawn returns, and until then the child is still
+	// ours and running, which `WNOHANG` read as a child left (0). It returns
+	// `ECHILD` once no child is left, a zombie's pid where one is left, and
+	// blocks on a child left running until `alone` kills this process.
+	// SAFETY: plain syscall with no status pointer.
+	let rc = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
+	assert_eq!(
+		(rc, io::Error::last_os_error().raw_os_error()),
+		(-1, Some(libc::ECHILD)),
+		"a failed child is left unreaped"
+	);
+}
+
 /// A fresh path in the temp directory for test `what`.
 fn temp_path(what: &str) -> std::path::PathBuf {
 	std::env::temp_dir().join(format!("obash-{what}-{}", std::process::id()))
