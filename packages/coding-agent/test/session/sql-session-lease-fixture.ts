@@ -133,14 +133,18 @@ export interface LeaseDb extends AsyncDisposable {
 	 * client would.
 	 */
 	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
+	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
+	[Symbol.asyncDispose](): Promise<void>;
 }
 
 export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
-	const dir = TempDir.createSync(`@omp-sql-lease-${adapter}-`);
+	await using acquired = new AsyncDisposableStack();
+	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
 	const admin = new SQL(dsn);
+	acquired.defer(() => admin.end());
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
 	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient }> = [];
@@ -153,6 +157,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			query.replace(/@(\d+)/g, (_match, index: string) => placeholder(Number(index))),
 			values,
 		)) as Array<Record<string, unknown>>;
+	const resources = acquired.move();
 	return {
 		adapter,
 		server,
@@ -164,15 +169,20 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, ...storeOptions } = options;
 			const client = new SQL(storeDsn ?? dsn);
-			const storage = await SqlSessionStorage.create({
-				client: wrap ? wrap(client) : client,
-				table,
-				leaseTable,
-				claims: true,
-				...storeOptions,
-			});
-			stores.push({ storage, client });
-			return storage;
+			try {
+				const storage = await SqlSessionStorage.create({
+					client: wrap ? wrap(client) : client,
+					table,
+					leaseTable,
+					claims: true,
+					...storeOptions,
+				});
+				stores.push({ storage, client });
+				return storage;
+			} catch (error) {
+				await client.end();
+				throw error;
+			}
 		},
 		async row(file) {
 			const [row] = await sql(`SELECT content, byte_len, title FROM ${table} WHERE path = @1`, [file]);
@@ -230,8 +240,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				}
 				await dropSessionStoreTables(admin, table, leaseTable);
 			} finally {
-				await admin.end();
-				dir.removeSync();
+				await resources.disposeAsync();
 			}
 		},
 	};

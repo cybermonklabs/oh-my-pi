@@ -19,9 +19,18 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
+import type {
+	SessionStorageChunk,
+	SessionStorageFullRead,
+	SessionStorageIndexEntry,
+	SessionStorageReadTitle,
+} from "./indexed-session-storage";
+import type { SessionTitleSlotEntry } from "./session-entries";
+import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
 	overlayTitleSlotContent,
 	parseTitleSlotFromContent,
+	parseTitleSlotLine,
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
@@ -495,6 +504,12 @@ export interface SessionStorage {
 	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
+	 * The stored byte length from a fresh backend read, before any display title overlay.
+	 * Indexed backends provide this so a writer compares its loaded size with the stored size, not the display size
+	 * {@link readTextFrom} reports.
+	 */
+	readStoredSize?(path: string): Promise<number>;
+	/**
 	 * Paths of the files directly inside `dir` (or, for a two-segment pattern
 	 * such as `"*\/*.jsonl"`, one directory below it) whose names match
 	 * `pattern`. A missing `dir` lists as empty; any other fault (EACCES, EIO,
@@ -527,9 +542,40 @@ export interface SessionStorage {
 	 * key-indexed store never puts them on the local filesystem.
 	 */
 	listAllSync?(): string[];
+	/**
+	 * The stored files whose session header names `id`, compared in lower case,
+	 * each with its size and time, as the store's id table holds them: SQL and
+	 * Redis storage keep one row per stored file whose header names an id,
+	 * written by every write that sets the file's bytes from offset 0 and moved
+	 * and deleted with the file ({@link storedSessionId}). A row is a hint: one
+	 * an older build left can name a file that holds another session now, so a
+	 * caller reads each file's header before it counts. The rows are the
+	 * backend's: a write this storage queued and that has not landed is not
+	 * among them. `undefined` when the storage keeps no id table: a SQL store
+	 * that found none and may not make one, and file and memory storage, which
+	 * omit the method.
+	 */
+	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * {@link findPathsById} for the files whose header id starts with `prefix`,
+	 * read by a range of the id table's `session_id` index. That range holds
+	 * only for lower-case canonical ids, so `prefix` must be a lower-case prefix
+	 * of one ({@link isCanonicalSessionIdPrefix}); any other key answers
+	 * `undefined`, as a storage without the table does.
+	 */
+	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
 
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
+	/**
+	 * With `view` `"stored"`, read the transcript for a session load through the
+	 * same whole-read boundary as the display view. A storage that lays a title
+	 * over its bytes returns the stored text with no overlay and the title
+	 * metadata from that same read. A storage with no separate title metadata
+	 * can ignore `view` and return its text as a string: those bytes are already
+	 * stored text. Wrappers must forward `view`, as for {@link readChunks}.
+	 */
+	readText(path: string, view: "stored"): Promise<string | SessionStorageFullRead>;
 	/**
 	 * Synchronous {@link readText}. Optional: `SessionManager` reads the file
 	 * back to keep another writer's entries when a synchronous rewrite meets
@@ -543,8 +589,31 @@ export interface SessionStorage {
 	 * instead on backends without it.
 	 */
 	readTextRangeSync?(path: string, start: number, end: number): string;
-	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
-	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
+	/**
+	 * Read the requested UTF-8 byte windows from the head and tail of the file.
+	 * `keepBom` keeps a leading U+FEFF in the head as stored text; omitted, the
+	 * backend keeps its display decoding. A storage that lays a title over the
+	 * head lays it either way: a caller that judges the stored header reads
+	 * {@link readStoredSlices} where the storage has it.
+	 */
+	readTextSlices(path: string, prefixBytes: number, suffixBytes: number, keepBom?: boolean): Promise<[string, string]>;
+	/**
+	 * The file's first `prefixBytes` and last `suffixBytes` as stored, for a
+	 * caller that judges the stored header by the id row rule
+	 * ({@link storedSessionHeaderRecord}): the head decoded with a leading
+	 * U+FEFF kept and no title laid over it, the bytes the id rows are read
+	 * from. With them, from the same read, the title {@link readTextSlices}
+	 * lays over that head as the session's title slot, `undefined` when it lays
+	 * none. File storage implements this separately from its display read, so
+	 * legacy three-argument display overrides cannot change physical-header
+	 * validation. Other storage without title metadata can omit it when its
+	 * {@link readTextSlices} with `keepBom` reads the head as stored.
+	 */
+	readStoredSlices?(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]>;
 	/**
 	 * The UTF-8 text from byte `offset` to the end, and the size in bytes the
 	 * read observed; an offset at or past the end reads as `""`. Optional:
@@ -559,6 +628,15 @@ export interface SessionStorage {
 	 * whole text.
 	 */
 	readChunks?(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	/**
+	 * With `view` `"stored"`, for a reader that loads the transcript as a
+	 * session ({@link readText} with its `"stored"` view): a start record holding the title the
+	 * read without `view` lays over the head, then the bytes as stored, with no
+	 * title laid over them, all from one snapshot. A storage that lays no title
+	 * over its bytes gives the bytes of the read without `view`, with no start
+	 * record.
+	 */
+	readChunks?(path: string, fromByte: number, view: "stored"): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
@@ -683,6 +761,30 @@ export interface SessionStorage {
 	 * memory. Storage that never makes turns wait omits it.
 	 */
 	waitForAppendAdmission?(signal?: AbortSignal): Promise<void> | undefined;
+}
+
+/** The stored text and its display title from one read; a storage without title metadata reads its text as stored. */
+export async function readStoredText(storage: SessionStorage, file: string): Promise<SessionStorageFullRead> {
+	const read = await storage.readText(file, "stored");
+	return typeof read === "string" ? { text: read, title: undefined } : read;
+}
+
+/**
+ * `file`'s first `prefixBytes` and last `suffixBytes` as stored, and the
+ * title the storage lays over that head for display, from one read:
+ * {@link SessionStorage.readStoredSlices}, or, on a storage that lays no
+ * title over its bytes, its {@link SessionStorage.readTextSlices} with the
+ * leading U+FEFF kept.
+ */
+export async function readStoredSlices(
+	storage: SessionStorage,
+	file: string,
+	prefixBytes: number,
+	suffixBytes: number,
+): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+	if (storage.readStoredSlices) return storage.readStoredSlices(file, prefixBytes, suffixBytes);
+	const [head, tail] = await storage.readTextSlices(file, prefixBytes, suffixBytes, true);
+	return [head, tail, undefined];
 }
 
 // FinalizationRegistry to clean up leaked file descriptors
@@ -1013,13 +1115,191 @@ export function sessionHeaderIdInPrefix(prefix: string): string | undefined {
 	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
 	const end = prefix.indexOf("\n");
 	if (end === -1) return undefined;
+	return sessionHeaderLineRecord(prefix.slice(0, end))?.id;
+}
+
+/** A session header line, parsed: a JSON object whose `type` is "session" and whose `id` is a string. */
+export type SessionHeaderRecord = Record<string, unknown> & { type: "session"; id: string };
+
+/** A session header line (without its newline), parsed, or `undefined` when it is no session header. */
+function sessionHeaderLineRecord(line: string): SessionHeaderRecord | undefined {
 	try {
-		const entry: unknown = JSON.parse(prefix.slice(0, end));
+		const entry: unknown = JSON.parse(line);
 		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" && "id" in entry) {
-			return typeof entry.id === "string" ? entry.id : undefined;
+			return typeof entry.id === "string" ? (entry as SessionHeaderRecord) : undefined;
 		}
 	} catch {}
 	return undefined;
+}
+
+/**
+ * Most characters (UTF-16 code units) of an id that gets an id row: the
+ * store's own cap, the same on every engine and on Redis, so no id row
+ * depends on the engine. MySQL's `session_id` column is `VARCHAR(255)` to
+ * hold it. A header that names a longer id gets no row in any store.
+ */
+export const MAX_STORED_SESSION_ID_CHARS = 255;
+
+/**
+ * `id` as an id table holds it and an id read looks it up: its ASCII letters
+ * in lower case, every other character as it is, so Redis's scripts, whose
+ * `string.lower` folds ASCII alone, fold an id as SQL storage does.
+ */
+export function sessionIdKey(id: string): string {
+	return id.replace(/[A-Z]+/g, letters => letters.toLowerCase());
+}
+
+/**
+ * The key of `id`'s rows ({@link sessionIdKey}), or `undefined` for an id
+ * that gets no row: an empty one, one longer than
+ * {@link MAX_STORED_SESSION_ID_CHARS}, and one that some store cannot hold
+ * as it is, with a U+0000 (PostgreSQL's `text` refuses it) or a lone
+ * surrogate (UTF-8 has no form for it). A file whose header names such an id
+ * is stored as it is with no id table.
+ */
+export function sessionIdRowKey(id: string): string | undefined {
+	if (id === "" || id.length > MAX_STORED_SESSION_ID_CHARS || id.includes("\0") || !id.isWellFormed()) {
+		return undefined;
+	}
+	return sessionIdKey(id);
+}
+
+/**
+ * Most levels of arrays and objects a header line may nest and still give
+ * its file an id row: the cap of `cjson`, which Redis's scripts decode a
+ * header with (its `decode_max_depth`, a line nested deeper fails to decode
+ * there), and so the cap of every store.
+ */
+export const MAX_SESSION_HEADER_NESTING = 1000;
+
+/**
+ * Whether the arrays and objects of `line`, a JSON text, nest at most
+ * {@link MAX_SESSION_HEADER_NESTING} levels: brackets counted outside its
+ * strings. A line too short to hold more opening brackets is not scanned.
+ */
+function nestsWithinCap(line: string): boolean {
+	if (line.length <= MAX_SESSION_HEADER_NESTING) return true;
+	let depth = 0;
+	let inString = false;
+	for (let at = 0; at < line.length; at++) {
+		const code = line.charCodeAt(at);
+		if (inString) {
+			// A backslash escapes the next character: an escaped quote does not end the string.
+			if (code === 0x5c) at++;
+			else if (code === 0x22) inString = false;
+		} else if (code === 0x22) inString = true;
+		else if (code === 0x5b || code === 0x7b) {
+			if (++depth > MAX_SESSION_HEADER_NESTING) return false;
+		} else if (code === 0x5d || code === 0x7d) depth--;
+	}
+	return true;
+}
+
+/**
+ * The stored session header of a file whose bytes start with `head`, by the
+ * id row rule ({@link storedSessionHeader}): the header line, parsed, and the
+ * title slot before it, if any. `undefined` while `head` holds no whole
+ * header line within the window. `header` is `undefined` when the line is no
+ * session header (not a JSON object whose `type` is "session" with a string
+ * `id`) or nests its arrays and objects past the cap. The one parser of the
+ * stored header: the id rows, and every lookup or continuation search that
+ * decides which file opens, read a header by it.
+ */
+export function storedSessionHeaderRecord(
+	head: string,
+): { header: SessionHeaderRecord | undefined; slot: SessionTitleSlotEntry | undefined } | undefined {
+	// A character takes a byte at least, so the window's bytes lie within its first that many characters.
+	const cut = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
+	const window = cut.isWellFormed() ? cut : cut.toWellFormed();
+	const first = window.indexOf("\n");
+	if (first === -1) return undefined;
+	const firstLine = window.slice(0, first);
+	const slot = nestsWithinCap(firstLine) ? parseTitleSlotLine(firstLine) : undefined;
+	const start = slot ? first + 1 : 0;
+	const end = start === 0 ? first : window.indexOf("\n", start);
+	if (end === -1) return undefined;
+	// A character takes at most 3 bytes (a surrogate pair 4 for its two), so a short head needs no count.
+	if (
+		3 * (end + 1) > SESSION_HEADER_PREFIX_BYTES &&
+		Buffer.byteLength(window.slice(0, end + 1)) > SESSION_HEADER_PREFIX_BYTES
+	) {
+		return undefined;
+	}
+	const line = window.slice(start, end);
+	return { header: nestsWithinCap(line) ? sessionHeaderLineRecord(line) : undefined, slot };
+}
+
+/**
+ * The id row rule, one helper for every store and every path that sets a
+ * file's bytes (a full or streamed write, an append, a batch of appends):
+ * what the id table (SQL storage's `<table>_ids`, Redis storage's
+ * `<prefix>ids`) holds for a file whose bytes start with `head`. The header
+ * line is the file's first line, or its second when the first is a title
+ * slot ({@link parseTitleSlotLine}); only that line is read for the id, so
+ * the title slot's text never decides the row. The line counts only when its
+ * newline lies within the file's first {@link SESSION_HEADER_PREFIX_BYTES}
+ * bytes of UTF-8, measured as the stores measure offsets (`readSessionHeaderId`
+ * reads further, up to 1 MiB, so a longer header line is read there but gets
+ * no row). `undefined` while `head` holds no such whole line: it is cut
+ * short, or ends past that window. Else the row the file gets: the key of the
+ * id the line names ({@link sessionIdRowKey}), or no id when the line names
+ * none or one that gets no row, or nests its arrays and objects more than
+ * {@link MAX_SESSION_HEADER_NESTING} levels deep (a first line nested that
+ * deep is no title slot either). The rule reads the bytes the stores hold,
+ * not the text a writer passed: UTF-8 has no form for a lone surrogate,
+ * which every store writes as U+FFFD, so it reads one as U+FFFD too, and a
+ * full write, a streamed one and an append of the same text give one row.
+ * Redis's scripts read the bytes they hold by the same rule (`HEADER` in
+ * `redis-session-storage.ts`). The header is read by
+ * {@link storedSessionHeaderRecord}.
+ */
+export function storedSessionHeader(head: string): { id: string | undefined } | undefined {
+	const stored = storedSessionHeaderRecord(head);
+	if (stored === undefined) return undefined;
+	const id = stored.header?.id;
+	return { id: id === undefined ? undefined : sessionIdRowKey(id) };
+}
+
+/**
+ * The id a store's id table holds for a file whose bytes start with `head`
+ * ({@link storedSessionHeader}); `undefined` when the file gets no row.
+ */
+export function storedSessionId(head: string): string | undefined {
+	return storedSessionHeader(head)?.id;
+}
+
+/** A canonical session id whose every digit is 0: the tail that completes a prefix for {@link isCanonicalSessionIdPrefix}. */
+const CANONICAL_ID_TEMPLATE = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * Whether `prefix` is a prefix, of one character or more, of a canonical
+ * session id ({@link CANONICAL_SESSION_ID_RE}): lower-case hex digits, with a
+ * hyphen where a canonical id has one and nowhere else.
+ */
+export function isCanonicalSessionIdPrefix(prefix: string): boolean {
+	return (
+		prefix.length > 0 &&
+		prefix.length <= CANONICAL_ID_TEMPLATE.length &&
+		CANONICAL_SESSION_ID_RE.test(prefix + CANONICAL_ID_TEMPLATE.slice(prefix.length))
+	);
+}
+
+/**
+ * The upper bound, not included, of a key range that holds every id starting
+ * with `prefix`, a {@link isCanonicalSessionIdPrefix}: `prefix` without its
+ * trailing `f`s and hyphens, its last hex digit raised by one (`9` to `a`).
+ * The bound is lower-case hex with hyphens only where a canonical id has them,
+ * so code-point order and a locale such as `en_US.UTF-8`, which ignores a
+ * hyphen at its first level, order canonical ids against it alike.
+ * `undefined` when `prefix` holds only `f`s and hyphens: its range has no
+ * upper bound.
+ */
+export function canonicalSessionIdPrefixEnd(prefix: string): string | undefined {
+	let end = prefix.length;
+	while (end > 0 && (prefix[end - 1] === "f" || prefix[end - 1] === "-")) end--;
+	if (end === 0) return undefined;
+	const last = prefix.charCodeAt(end - 1);
+	return prefix.slice(0, end - 1) + (last === 0x39 ? "a" : String.fromCharCode(last + 1));
 }
 
 /**
@@ -1722,7 +2002,8 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async readText(path: string): Promise<string> {
+	/** Both views read the same text: file storage keeps its title in the transcript itself. */
+	async readText(path: string, _view?: "stored"): Promise<string> {
 		// A `gc --archive` copy is a single gzip member; nothing can read it end-first.
 		if (isArchivedSessionPath(path)) return utf8Decoder.decode(await inflateArchivedBytes(path));
 		return Bun.file(path).text();
@@ -1762,13 +2043,36 @@ export class FileSessionStorage implements SessionStorage {
 		return (fromByte ? file.slice(fromByte) : file).stream();
 	}
 
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	async readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		keepBom = false,
+	): Promise<[string, string]> {
+		return this.#readTextSlices(path, prefixBytes, suffixBytes, keepBom ? utf8DecoderKeepingBom : utf8Decoder);
+	}
+
+	async readStoredSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+		const [head, tail] = await this.#readTextSlices(path, prefixBytes, suffixBytes, utf8DecoderKeepingBom);
+		return [head, tail, undefined];
+	}
+
+	async #readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		headDecoder: TextDecoder,
+	): Promise<[string, string]> {
 		// A gzip member cannot be read end-first, so an archived transcript is
 		// inflated whole and then windowed. Only the listing of an archive hits
 		// this; the live tree keeps the two bounded reads.
 		if (isArchivedSessionPath(path)) {
 			const bytes = await inflateArchivedBytes(path);
-			const head = utf8Decoder.decode(bytes.subarray(0, prefixBytes));
+			const head = headDecoder.decode(bytes.subarray(0, prefixBytes));
 			const tail =
 				suffixBytes > 0
 					? utf8DecoderKeepingBom.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes)))
@@ -1776,7 +2080,7 @@ export class FileSessionStorage implements SessionStorage {
 			return [head, tail];
 		}
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
-			utf8Decoder.decode(head),
+			headDecoder.decode(head),
 			utf8DecoderKeepingBom.decode(tail),
 		]);
 	}
@@ -2631,7 +2935,8 @@ export class MemorySessionStorage implements SessionStorage {
 		return Promise.resolve(this.existsSync(path));
 	}
 
-	readText(path: string): Promise<string> {
+	/** Both views read the same text: memory storage keeps its title in the transcript itself. */
+	readText(path: string, _view?: "stored"): Promise<string> {
 		const entry = this.#files.get(path);
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
 		return Promise.resolve(materializeMemoryEntry(entry));

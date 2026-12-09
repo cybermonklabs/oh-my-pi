@@ -2561,11 +2561,18 @@ function mysqlStub(
 	const answer = (sql: string, values: unknown[] | undefined): SqlSessionStorageResult => {
 		const answered = special(sql, values);
 		if (answered) return answered;
-		if (sql.includes(" AS column_name FROM ")) return columns.map(column_name => ({ column_name }));
-		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
-		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-			return String(values?.[0]).endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
+		if (sql.includes(" AS column_name FROM ")) {
+			const ids = String(values?.[0]).endsWith("_ids");
+			return (ids ? ["path", "session_id"] : columns).map(column_name => ({ column_name }));
 		}
+		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
+		// The blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
+		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
+			const table = String(values?.[0]);
+			if (table.endsWith("_ids")) return [{ name: "path" }];
+			return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
+		}
+		if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 		if (BLOB_INSERT.test(sql) && !sql.endsWith("WHERE 1 = 0")) {
 			inserted.push(values?.[0]);
 			return Object.assign([], { affectedRows: 1 });

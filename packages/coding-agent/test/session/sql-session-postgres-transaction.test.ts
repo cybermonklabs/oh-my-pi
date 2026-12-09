@@ -134,8 +134,9 @@ const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$
 /** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
 const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout = 500";
 const HEARTBEAT = /^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id$/;
+/** An append batch's row: grown in a CTE, then its size and the newlines before the batch (the id row rule's). */
 const GROW_ROW =
-	/^INSERT INTO "public"\.omp_session_files \(path, content, mtime_ms, byte_len\) VALUES .* RETURNING byte_len$/;
+	/^WITH g AS \(INSERT INTO "public"\.omp_session_files \(path, content, mtime_ms, byte_len\) VALUES .* RETURNING byte_len\) SELECT g\.byte_len AS byte_len, /;
 const INSERT_PART = /^INSERT INTO "public"\.omp_session_files_parts \(path, start_offset, content\) VALUES /;
 const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE path >= \$1 AND path < \$2 AND /;
 const STAGED_BYTES =
@@ -178,6 +179,7 @@ const DECLARED: Record<string, Record<string, "text" | "bigint" | "bytea">> = {
 		created_ms: "bigint",
 	},
 	omp_session_files_refs: { path: "text", sha256: "text" },
+	omp_session_files_ids: { path: "text", session_id: "text" },
 	omp_session_leases: {
 		session_id: "text",
 		holder: "text",
@@ -189,10 +191,11 @@ const DECLARED: Record<string, Record<string, "text" | "bigint" | "bytea">> = {
 };
 /** The OID PostgreSQL gives each declared type. */
 const TYPE_OIDS = { text: "25", bigint: "20", bytea: "17" } as const;
-/** The primary key of the blob and reference tables. */
+/** The primary key of the blob, reference and id tables. */
 const KEYS: Record<string, readonly string[]> = {
 	omp_session_files_blobs: ["sha256"],
 	omp_session_files_refs: ["path", "sha256"],
+	omp_session_files_ids: ["path"],
 };
 
 /** A message a reserved connection received. */
@@ -232,6 +235,8 @@ interface FakeServer {
 	tables: boolean;
 	/** Whether the lease table has its holder index; the store's `CREATE INDEX` makes it. */
 	holderIndex: boolean;
+	/** Whether the id table exists, with its index on `session_id`; the store, which may not make it here, keeps it then. */
+	ids: boolean;
 	/** A session table from before the added columns, with rows that lack `byte_len`. */
 	legacy: boolean;
 	/** `setting` and `reset_val` of `default_transaction_read_only`. */
@@ -337,6 +342,7 @@ function answer(
 				lease: there,
 				blobs: there,
 				refs: there,
+				ids: server.ids,
 				read_only_setting: server.readOnly.setting,
 				read_only_reset_val: server.readOnly.reset_val,
 				in_recovery: false,
@@ -346,7 +352,10 @@ function answer(
 	if (sql.startsWith("CREATE TABLE ")) server.tables = true;
 	if (sql.startsWith("CREATE INDEX IF NOT EXISTS omp_session_leases_holder ")) server.holderIndex = true;
 	if (sql.startsWith("SELECT attname AS column_name ")) {
-		const columns = server.legacy && table === "omp_session_files" ? {} : (DECLARED[table] ?? {});
+		const columns =
+			(server.legacy && table === "omp_session_files") || (table === "omp_session_files_ids" && !server.ids)
+				? {}
+				: (DECLARED[table] ?? {});
 		return reply(Object.keys(columns).map(column_name => ({ column_name })));
 	}
 	if (sql.startsWith("SELECT 1 AS unmeasured ")) return reply(server.legacy ? [{ unmeasured: 1 }] : []);
@@ -382,6 +391,10 @@ function answer(
 		return reply((KEYS[table] ?? []).map(name => ({ name })));
 	}
 	if (sql.startsWith("SELECT pg_catalog.has_table_privilege(")) return reply([{ can: true }]);
+	// The store's look at the id table before it would make it: this login may make nothing there.
+	if (sql.startsWith("SELECT pg_catalog.has_schema_privilege(")) {
+		return reply([{ can_create: false, owns: false, indexed: server.ids }]);
+	}
 	// A title update answers the row it updated, the path it was bound (its last value); with no row the store throws
 	// `ENOENT`, which this file's transactions do not test.
 	if (TITLE_UPDATE.test(sql)) return reply([{ path: bound.at(-1) }]);
@@ -619,6 +632,7 @@ function fakePostgres(server: Partial<FakeServer> = {}, { reserve = true } = {})
 		parameters: [...PG_CONDITIONAL_PARAMETERS],
 		tables: true,
 		holderIndex: true,
+		ids: false,
 		legacy: false,
 		readOnly: { setting: "off", reset_val: "off" },
 		sessions: new Map(),
@@ -1447,12 +1461,17 @@ describe("the client", () => {
 			options: { adapter: "mysql" },
 			async unsafe(sql, values = []) {
 				sent.push(sql);
-				// The blob and reference tables' keys, as docs/session.md gives them.
+				// The blob, reference and id tables' keys, as docs/session.md gives them.
 				if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-					return String(values[0]).endsWith("_refs")
-						? [{ name: "path" }, { name: "sha256" }]
-						: [{ name: "sha256" }];
+					const table = String(values[0]);
+					if (table.endsWith("_ids")) return [{ name: "path" }];
+					return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
 				}
+				// The id table's columns and its index on session_id, which the store made.
+				if (sql.includes("information_schema.columns") && String(values[0]).endsWith("_ids")) {
+					return [{ column_name: "path" }, { column_name: "session_id" }];
+				}
+				if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 				return Object.assign([], { affectedRows: 0 });
 			},
 			async transaction(callback) {
@@ -1845,6 +1864,26 @@ const OPERATIONS = {
 		sites: [
 			[new RegExp(`^${RELEASE_BOUND}$`), "write"],
 			[RELEASE, "write"],
+		],
+	},
+	findPathsById: {
+		async drive(fake) {
+			fake.server.ids = true;
+			expect(await (await claiming(fake)).findPathsById(ID)).toEqual([]);
+		},
+		sites: [[/^SELECT f\.path AS path, .* WHERE i\.session_id = \$1$/, "read"]],
+	},
+	findPathsByIdPrefix: {
+		async drive(fake) {
+			fake.server.ids = true;
+			const storage = await claiming(fake);
+			expect(await storage.findPathsByIdPrefix(ID.slice(0, 8))).toEqual([]);
+			// A prefix of f's alone has no upper bound.
+			expect(await storage.findPathsByIdPrefix("ffff")).toEqual([]);
+		},
+		sites: [
+			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND i\.session_id < \$2 AND /, "read"],
+			[/^SELECT f\.path AS path, .* WHERE i\.session_id >= \$1 AND substr\(/, "read"],
 		],
 	},
 } satisfies Record<Operation, Driver>;

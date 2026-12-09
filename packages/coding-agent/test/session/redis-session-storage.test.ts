@@ -1135,8 +1135,17 @@ describe("RedisSessionStorage", () => {
 
 		const storage = await RedisSessionStorage.create({ client: redis });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
-		// Every content read is a script (`send`), as `get` was before.
-		expect(redis.calls.some(call => call.method === "get" || call.method === "send")).toBe(false);
+		// Every content read is a script (`send`), as `get` was before. The open reads no session's bytes: its only
+		// `get` is the mark of the id rows' fill, and its only script that fill, which reads each file's header on the
+		// server and returns no bytes.
+		expect(redis.calls.filter(call => call.method === "get").map(call => call.args)).toEqual([
+			["omp:sessions:ids-filled"],
+		]);
+		expect(
+			redis.calls
+				.filter(call => call.method === "send")
+				.map(call => String((call.args[1] as string[])[0]).split("\n")[0]),
+		).toEqual(["-- OMP_FILL_IDS"]);
 		expect(redis.calls.some(call => call.method === "strlen")).toBe(true);
 	}, 30_000);
 

@@ -68,7 +68,7 @@ export async function dropSessionStoreTables(
 	table: string,
 	...extra: string[]
 ): Promise<void> {
-	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, table, ...extra]) {
+	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, table, ...extra]) {
 		await client.unsafe(`DROP TABLE IF EXISTS ${name}`);
 	}
 }
