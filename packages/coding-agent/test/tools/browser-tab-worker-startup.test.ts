@@ -6,12 +6,15 @@ declare const window: { open(url: string, target: string, features: string): unk
 
 import type { ChildProcess } from "node:child_process";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as attach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { findFreeCdpPort, gracefulKillTreeOnce, killTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { findFreeCdpPort, killTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import {
 	closeLaunchedBrowser,
+	ensureChromiumExecutable,
 	type LaunchHeadlessResult,
 	launchHeadlessBrowser,
 	removeUserDataDir,
@@ -19,6 +22,7 @@ import {
 import {
 	acquireBrowser,
 	type BrowserHandle,
+	getBrowsersMapForTest,
 	holdBrowser,
 	type PuppeteerBrowserHandle,
 	releaseBrowser,
@@ -35,6 +39,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { errorMessage, isEnoent, withTimeout } from "@oh-my-pi/pi-utils";
+import type { Subprocess } from "bun";
 import type { Browser, CDPSession } from "puppeteer-core";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
@@ -1404,7 +1409,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 });
 
 // INFRA-8685 one-off control only. Never merge this block into the member, sami, a release, or an upstream PR.
-// Keep it after the original scenarios. Each arm directly launches its own Chromium, outside the registry cache.
+// Keep it after the original scenarios. Each arm owns a new Chromium, never the shared one. Most arms launch it
+// directly, outside the registry cache; the spawned route's arm has the registry spawn it, under its own key.
 // Bound each real call/effect/rescue wait; these are control deadlines, never delays or retries.
 const INTERCEPTION_SETTLE_MS = 10_000;
 // Leave room for the real launch and failure rescue without changing any original case's 45-second default.
@@ -1413,36 +1419,62 @@ const INTERCEPTION_CASE_MS = 120_000;
 const INTERCEPTION_CALL_LIMIT = 16;
 // Fail instead of writing an unbounded per-arm stderr line.
 const INTERCEPTION_LINE_BYTES = 65_536;
+// The spawned route's Chromium: headless, with the sandbox flags buildHeadlessLaunchArgs gives the fixture's launches.
+const INTERCEPTION_SPAWN_ARGS = ["--headless=new", "--no-sandbox", "--disable-setuid-sandbox"];
 
 type InterceptionSpy = "killTreeOnce" | "gracefulKillTreeOnce" | "process.kill" | "closeLaunchedBrowser";
 type InterceptionWrapper = "browser.close" | "browser.disconnect" | "childProcess.kill";
 type InterceptionArm = "positive" | "no-record";
+/** An arm's own Chromium main process: its launch's child, or the Subprocess the registry spawned for it. */
+type InterceptionProcess = ChildProcess | Subprocess;
 
-interface InterceptionRoute {
+interface InterceptionRouteCommon {
 	label: string;
 	operation: InterceptionSpy | InterceptionWrapper;
 	kind: CallKind;
 	effect: "terminated" | "disconnected" | "survived";
-	args: (owned: InterceptionBrowser) => CallArgs;
-	run: (owned: InterceptionBrowser) => void | boolean | Promise<void>;
 	returned: JsonScalar;
 }
 
+/** A route driven on the Chromium its arm launched. */
+interface InterceptionRoute extends InterceptionRouteCommon {
+	spawned?: undefined;
+	args: (owned: InterceptionBrowser) => CallArgs;
+	run: (owned: InterceptionBrowser) => void | boolean | Promise<void>;
+}
+
+/** A route driven on the Chromium the registry spawned for its arm, as acquireBrowser opens a `spawned` app. */
+interface SpawnedInterceptionRoute extends InterceptionRouteCommon {
+	spawned: true;
+	args: (owned: SpawnedInterceptionBrowser) => CallArgs;
+	run: (owned: SpawnedInterceptionBrowser) => Promise<void>;
+}
+
 interface InterceptionBrowser {
+	handle: PuppeteerBrowserHandle;
 	launched: LaunchHeadlessResult;
 	child: ChildProcess;
 	pid: number;
 	watched: WatchedBrowser;
 }
 
-const interceptionRoutes: readonly InterceptionRoute[] = [
+interface SpawnedInterceptionBrowser {
+	/** acquireBrowser's handle, whose own `subprocess` is `child`: it borrowed no running browser's endpoint. */
+	handle: PuppeteerBrowserHandle;
+	child: Subprocess;
+	pid: number;
+	watched: WatchedBrowser;
+}
+
+const interceptionRoutes: readonly (InterceptionRoute | SpawnedInterceptionRoute)[] = [
 	{
 		label: "killTreeOnce / termination",
 		operation: "killTreeOnce",
 		kind: "termination",
 		effect: "terminated",
 		args: ({ pid }) => ({ pid }),
-		run: ({ pid }) => killTreeOnce(pid),
+		// For a launch with its own profile, closeLaunchedBrowser kills the tree through launch.ts' import of ./attach.
+		run: ({ launched }) => closeLaunchedBrowser({ browser: launched.browser, userDataDir: launched.userDataDir }),
 		returned: "undefined",
 	},
 	{
@@ -1450,8 +1482,10 @@ const interceptionRoutes: readonly InterceptionRoute[] = [
 		operation: "gracefulKillTreeOnce",
 		kind: "termination",
 		effect: "terminated",
+		spawned: true,
 		args: ({ pid }) => ({ pid, gracePeriodMs: null }),
-		run: ({ pid }) => gracefulKillTreeOnce(pid),
+		// A killing release of a spawned handle ends its own Subprocess through registry.ts' import of ./attach.
+		run: ({ handle }) => releaseBrowser(handle, { kill: true }),
 		returned: "undefined",
 	},
 	{
@@ -1478,7 +1512,8 @@ const interceptionRoutes: readonly InterceptionRoute[] = [
 		kind: "disposal",
 		effect: "terminated",
 		args: ({ pid, launched }) => ({ pid, userDataDir: launched.userDataDir ?? null }),
-		run: ({ launched }) => closeLaunchedBrowser({ browser: launched.browser, userDataDir: launched.userDataDir }),
+		// Releasing an owned headless handle closes its launch through registry.ts' import of ./launch.
+		run: ({ handle }) => releaseBrowser(handle, { kill: true }),
 		returned: "undefined",
 	},
 	{
@@ -1519,12 +1554,7 @@ function takeInterceptionSpies(): Map<InterceptionSpy, () => void> {
 	const start = interceptionTookFixtureSpies ? lossRestores.length : 0;
 	if (interceptionTookFixtureSpies) installLossSpies();
 	interceptionTookFixtureSpies = true;
-	const names: InterceptionSpy[] = [
-		"killTreeOnce",
-		"gracefulKillTreeOnce",
-		"process.kill",
-		"closeLaunchedBrowser",
-	];
+	const names: InterceptionSpy[] = ["killTreeOnce", "gracefulKillTreeOnce", "process.kill", "closeLaunchedBrowser"];
 	const restores = lossRestores.splice(start, names.length);
 	if (restores.length !== names.length) throw new Error("Expected the fixture's four loss spies");
 	return new Map(names.map((name, index) => [name, restores[index]!]));
@@ -1538,37 +1568,52 @@ function restoreInterceptionRoute(restores: Map<string, () => void>, operation: 
 	restore();
 }
 
-function interceptionExited(child: ChildProcess): boolean {
-	return child.exitCode !== null || child.signalCode !== null;
+function interceptionExited(child: InterceptionProcess): boolean {
+	// A signal-killed Subprocess keeps a null exitCode, as registry.ts' hasExited notes.
+	return child.exitCode !== null || (child.signalCode ?? null) !== null;
 }
 
-/** Waiters only; the fixture's existing listeners remain the sole source of recorded exit/disconnect observations. */
+/** Waiters only; the fixture's listeners and the spawned arm's exit record are the sole recorded observations. */
 async function waitForInterceptionEffect(
 	browser: Browser,
-	child: ChildProcess,
+	child: InterceptionProcess,
 	effect: "exit" | "disconnected",
 ): Promise<void> {
+	if (effect === "exit" && "exited" in child) {
+		// A Subprocess has no exit event. Its promise settles after the exit record the arm registered on it first.
+		await withTimeout(child.exited, INTERCEPTION_SETTLE_MS, "Chromium did not reach exit");
+		return;
+	}
 	const reached = () => (effect === "exit" ? interceptionExited(child) : !browser.connected);
 	if (reached()) return;
 	const ready = Promise.withResolvers<void>();
 	const listener = () => ready.resolve();
-	if (effect === "exit") child.once("exit", listener);
-	else browser.once("disconnected", listener);
+	if (effect === "disconnected") browser.once("disconnected", listener);
+	else if (!("exited" in child)) child.once("exit", listener);
 	try {
 		if (!reached()) {
 			await withTimeout(ready.promise, INTERCEPTION_SETTLE_MS, `Chromium did not reach ${effect}`);
 		}
 	} finally {
-		if (effect === "exit") child.off("exit", listener);
-		else browser.off("disconnected", listener);
+		if (effect === "disconnected") browser.off("disconnected", listener);
+		else if (!("exited" in child)) child.off("exit", listener);
 	}
 }
 
-async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm): Promise<void> {
+async function runInterceptionArm(
+	route: InterceptionRoute | SpawnedInterceptionRoute,
+	arm: InterceptionArm,
+): Promise<void> {
 	const caseName = `${arm}: ${route.label}`;
 	let launched: LaunchHeadlessResult | undefined;
 	let launching: Promise<LaunchHeadlessResult> | undefined;
-	let owned: InterceptionBrowser | undefined;
+	// The spawned route's registry handle, its pending open, and the fresh profile its Chromium runs on.
+	let spawned: PuppeteerBrowserHandle | undefined;
+	let acquiring: Promise<BrowserHandle> | undefined;
+	let profile: string | undefined;
+	let owned: InterceptionBrowser | SpawnedInterceptionBrowser | undefined;
+	let drive: (() => void | boolean | Promise<void>) | undefined;
+	let expectedArgs: CallArgs | null = null;
 	const restores = new Map<string, () => void>();
 	let runFailed = false;
 	let runError: unknown;
@@ -1613,10 +1658,20 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 					return;
 				}
 			}
-			if (!launched) return;
-			const { browser, userDataDir } = launched;
-			const child = browser.process();
-			if (!child) {
+			if (!spawned && acquiring) {
+				try {
+					const acquired = await acquiring;
+					if ("browser" in acquired) spawned = acquired;
+				} catch {
+					// A failed spawned open kills the app it spawned; this arm's profile below is still its own to remove.
+				}
+			}
+			// An arm launches or has the registry spawn its browser, never both: at most one of the two is set.
+			const browser = launched?.browser ?? spawned?.browser;
+			// A spawned handle without its own Subprocess borrowed a running browser: no process here is this arm's.
+			const child = launched?.browser.process() ?? spawned?.subprocess;
+			const userDataDir = launched?.userDataDir ?? profile;
+			if (browser && launched && !child) {
 				await cleanupAttempt(async () => {
 					await withTimeout(
 						closeLaunchedBrowser({ browser, userDataDir }),
@@ -1625,7 +1680,7 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 					);
 				});
 			}
-			if (child && !interceptionExited(child)) {
+			if (browser && child && !interceptionExited(child)) {
 				await cleanupAttempt(async () => {
 					// A disconnected Browser still owns a live process; do not rely on browser.connected to rescue it.
 					if (child.pid === undefined) throw new Error("Owned Chromium has no pid during rescue");
@@ -1642,7 +1697,8 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 			}
 			// These are WebSocket launches: launch.ts documents their separate owned POSIX process group.
 			// Reap surviving descendants even when the measured child.kill already ended the group leader.
-			const groupPid = child?.pid;
+			// The registry's Bun.spawn starts no group of its own; killTreeOnce above is the spawned app's tree rescue.
+			const groupPid = launched ? child?.pid : undefined;
 			if (groupPid !== undefined && process.platform !== "win32") {
 				await cleanupAttempt(() => {
 					try {
@@ -1652,7 +1708,18 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 					}
 				});
 			}
-			if (browser.connected) {
+			// A spawned handle this arm never released stays in the registry's map: releasing it there evicts it.
+			if (spawned && getBrowsersMapForTest().get(spawned.key) === spawned) {
+				const handle = spawned;
+				await cleanupAttempt(async () => {
+					await withTimeout(
+						releaseBrowser(handle, { kill: true }),
+						INTERCEPTION_SETTLE_MS,
+						"Spawned handle release rescue timed out",
+					);
+				});
+			}
+			if (browser?.connected) {
 				await cleanupAttempt(async () => {
 					await withTimeout(browser.disconnect(), INTERCEPTION_SETTLE_MS, "Chromium disconnect rescue timed out");
 				});
@@ -1674,41 +1741,17 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 		})();
 		return rescuePromise;
 	};
-	// Same idempotent rescue covers the normal finally and Bun's test-timeout path.
-	onTestFinished(rescue);
-
-	try {
-		if (!CHROMIUM_AVAILABLE) throw new Error("Interception control requires real Chromium; missing is not a pass");
-		// Reuse browser-launch.test.ts' real WebSocket launch route: disconnect must leave Chromium for rescue,
-		// rather than close its lifetime pipe. Port allocation is setup, never part of the measured window.
-		const port = await findFreeCdpPort();
-		if (rescueStarted) throw new Error("Interception arm ended during port allocation");
-		launching = launchHeadlessBrowser({ headless: true, args: [`--remote-debugging-port=${port}`] });
-		launched = await launching;
-		if (rescueStarted) throw new Error("Interception arm ended during Chromium launch");
-		const { browser, wsEndpoint, userDataDir } = launched;
-		const child = browser.process();
-		if (!child || child.pid === undefined) throw new Error("Expected this launch's real Chromium child and pid");
-		if (browser === sharedHeadless?.browser || watchedByBrowser.has(browser)) {
+	/** Takes this arm's spies, then watches its new browser with the fixture's own watch, owning every wrapper it adds. */
+	const watchOwnedBrowser = (handle: PuppeteerBrowserHandle): WatchedBrowser => {
+		if (handle.browser === sharedHeadless?.browser || watchedByBrowser.has(handle.browser)) {
 			throw new Error("Interception arm did not get a new, unshared browser");
 		}
-		if (userDataDir === undefined) throw new Error("Expected this launch's owned temporary profile");
 		for (const [operation, restore] of takeInterceptionSpies()) restores.set(operation, restore);
-		// Real launch metadata, in the same handle shape as registry.ts; this handle is never cached or shared.
-		const handle: PuppeteerBrowserHandle = {
-			key: `interception:${crypto.randomUUID()}`,
-			kind: { kind: "headless", headless: true },
-			browser,
-			wsEndpoint,
-			pid: child.pid,
-			userDataDir,
-			refCount: 1,
-			stealth: { browserSession: null, override: null },
-		};
 		const wrapperStart = lossRestores.length;
 		try {
 			watchForLoss(handle);
 		} finally {
+			// A Browser connected over CDP has no process(), so watchForLoss gives it no childProcess.kill wrapper.
 			const names: InterceptionWrapper[] = ["browser.close", "browser.disconnect", "childProcess.kill"];
 			for (const [index, restore] of lossRestores.splice(wrapperStart).entries()) {
 				const operation = names[index];
@@ -1716,10 +1759,91 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 				restores.set(operation, restore);
 			}
 		}
-		const watched = watchedByBrowser.get(browser);
-		if (!watched || watchedByPid.get(child.pid) !== watched) throw new Error("Expected this arm's actual loss watch");
-		owned = { launched, child, pid: child.pid, watched };
-		expect(watched.pid).toBe(child.pid);
+		const watched = watchedByBrowser.get(handle.browser);
+		if (!watched) throw new Error("Expected this arm's actual loss watch");
+		return watched;
+	};
+	// Same idempotent rescue covers the normal finally and Bun's test-timeout path.
+	onTestFinished(rescue);
+
+	try {
+		if (!CHROMIUM_AVAILABLE) throw new Error("Interception control requires real Chromium; missing is not a pass");
+		if (route.spawned) {
+			// The registry spawns this Chromium itself (Bun.spawn with --remote-debugging-port) and connects over CDP,
+			// as for any `spawned` app. No other browser runs on its fresh profile: findReusableCdp has none to lend.
+			const executable = await ensureChromiumExecutable();
+			if (executable === undefined) throw new Error("Expected the Chromium executable the fixture launches");
+			profile = await fs.mkdtemp(path.join(os.tmpdir(), "omp-interception-profile-"));
+			if (rescueStarted) throw new Error("Interception arm ended during profile creation");
+			const args = [...INTERCEPTION_SPAWN_ARGS, `--user-data-dir=${profile}`];
+			acquiring = acquireBrowser({ kind: "spawned", path: executable, args }, { cwd: process.cwd() });
+			const acquired = await acquiring;
+			if (!("browser" in acquired)) throw new Error("Expected a Puppeteer browser");
+			spawned = acquired;
+			if (rescueStarted) throw new Error("Interception arm ended during the registry's spawn");
+			const { subprocess } = acquired;
+			if (!subprocess || acquired.pid !== subprocess.pid) {
+				throw new Error("Expected the registry's own Subprocess, not a reused endpoint");
+			}
+			holdBrowser(acquired);
+			if (acquired.refCount !== 1) throw new Error("Expected this arm to hold the spawned handle alone");
+			const watched = watchOwnedBrowser(acquired);
+			// watchForLoss finds no process on a Browser connected over CDP. Record the Subprocess as this browser's,
+			// as a launch's child is, so the spies find its pid and the effect checks find its exit.
+			watched.pid = subprocess.pid;
+			watchedByPid.set(subprocess.pid, watched);
+			void subprocess.exited.then(() => {
+				watched.events.push("exit");
+				watched.exit = {
+					code: subprocess.exitCode,
+					signal: subprocess.signalCode ?? null,
+					at: new Date().toISOString(),
+				};
+			});
+			const spawnedOwned: SpawnedInterceptionBrowser = {
+				handle: acquired,
+				child: subprocess,
+				pid: subprocess.pid,
+				watched,
+			};
+			owned = spawnedOwned;
+			expectedArgs = route.args(spawnedOwned);
+			drive = () => route.run(spawnedOwned);
+		} else {
+			// Reuse browser-launch.test.ts' real WebSocket launch route: disconnect must leave Chromium for rescue,
+			// rather than close its lifetime pipe. Port allocation is setup, never part of the measured window.
+			const port = await findFreeCdpPort();
+			if (rescueStarted) throw new Error("Interception arm ended during port allocation");
+			launching = launchHeadlessBrowser({ headless: true, args: [`--remote-debugging-port=${port}`] });
+			launched = await launching;
+			if (rescueStarted) throw new Error("Interception arm ended during Chromium launch");
+			const { browser, wsEndpoint, userDataDir } = launched;
+			const child = browser.process();
+			if (!child || child.pid === undefined) throw new Error("Expected this launch's real Chromium child and pid");
+			if (userDataDir === undefined) throw new Error("Expected this launch's owned temporary profile");
+			// openBrowserHandle's headless handle over this real launch. With no sharedDaemon or daemonLease,
+			// releaseBrowser disposes it as an owned launch; stealth is puppeteerHandle's initial state. Its fresh key
+			// is in no registry map entry, so releasing it evicts nothing there.
+			const handle: PuppeteerBrowserHandle = {
+				key: `interception:${crypto.randomUUID()}`,
+				kind: { kind: "headless", headless: true },
+				browser,
+				wsEndpoint,
+				pid: child.pid,
+				userDataDir,
+				refCount: 1,
+				stealth: { browserSession: null, override: null },
+			};
+			const watched = watchOwnedBrowser(handle);
+			if (watchedByPid.get(child.pid) !== watched) throw new Error("Expected this arm's actual loss watch");
+			const launchedOwned: InterceptionBrowser = { handle, launched, child, pid: child.pid, watched };
+			owned = launchedOwned;
+			expectedArgs = route.args(launchedOwned);
+			drive = () => route.run(launchedOwned);
+		}
+		const { watched, child } = owned;
+		const { browser } = owned.handle;
+		expect(watched.pid).toBe(owned.pid);
 		expect(watched.exit).toBeNull();
 		expect(browser.connected).toBe(true);
 		if (arm === "no-record") restoreInterceptionRoute(restores, route.operation);
@@ -1729,7 +1853,7 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 		startedAt = new Date().toISOString();
 		let completion: Promise<void>;
 		try {
-			const result = route.run(owned);
+			const result = drive();
 			completion = Promise.resolve(result).then(
 				value => {
 					callerOutcome = { returned: jsonScalar(value) };
@@ -1773,7 +1897,7 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 			expect(matching).toHaveLength(1);
 			const call = matching[0]!;
 			expect(call.kind).toBe(route.kind);
-			expect(call.args).toEqual(route.args(owned));
+			expect(call.args).toEqual(expectedArgs);
 			expect(call.outcome).toEqual(callerOutcome);
 			expect(Date.parse(call.at)).toBeGreaterThanOrEqual(Date.parse(startedAt));
 			expect(Date.parse(call.at)).toBeLessThanOrEqual(Date.parse(endedAt));
@@ -1805,7 +1929,7 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 		endedAt ??= new Date().toISOString();
 		if (owned) {
 			const { watched, child } = owned;
-			const { browser } = owned.launched;
+			const { browser } = owned.handle;
 			const calls = callStart === null ? [] : watched.calls.slice(callStart);
 			// Freeze call/outcome references before rescue; a timed-out call settling later cannot rewrite this window.
 			measured = {
@@ -1824,7 +1948,7 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 				disconnectedProcessExists,
 				connected: browser.connected,
 				exitCode: child.exitCode,
-				signalCode: child.signalCode,
+				signalCode: child.signalCode ?? null,
 				exit: watched.exit,
 				closeAt: watched.closeAt,
 				disconnectedAt: watched.disconnectedAt,
@@ -1836,7 +1960,7 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 		await rescue();
 		// The fixture's existing JSON-on-stderr style, not a second recorder. Its ordinary loss lines stay unchanged.
 		await cleanupAttempt(() => {
-			const rescuedChild = launched?.browser.process();
+			const rescuedChild = launched?.browser.process() ?? spawned?.subprocess;
 			const record = {
 				control: "interception",
 				case: caseName,
@@ -1844,7 +1968,7 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 				operation: route.operation,
 				kind: route.kind,
 				expectedEffect: route.effect,
-				expectedArgs: owned ? route.args(owned) : null,
+				expectedArgs,
 				expectedOutcome: { returned: route.returned },
 				expectedMatchingCalls: arm === "positive" ? 1 : 0,
 				restoredBeforeCall: arm === "no-record" ? route.operation : null,
@@ -1853,8 +1977,8 @@ async function runInterceptionArm(route: InterceptionRoute, arm: InterceptionArm
 				rescue: {
 					failure: cleanupFailed ? errorMessage(cleanupError) : null,
 					exited: rescuedChild ? interceptionExited(rescuedChild) : null,
-					connected: launched?.browser.connected ?? null,
-					userDataDir: launched?.userDataDir ?? null,
+					connected: (launched?.browser ?? spawned?.browser)?.connected ?? null,
+					userDataDir: launched?.userDataDir ?? profile ?? null,
 					profileRemoved,
 					ownedRestoresRemaining: restores.size,
 				},
