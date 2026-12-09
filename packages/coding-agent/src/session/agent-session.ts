@@ -601,6 +601,7 @@ import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
 	isAutomaticForkTrigger,
+	type LivePromptBuild,
 	type NewSessionOptions,
 	type PersistedSessionInit,
 	type SamplingOverrides,
@@ -3435,7 +3436,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPromptSources: config.systemPromptSources,
 			baseSettingsRead: config.baseSettingsRead,
 			operatorPromptDigest: config.operatorPromptDigest,
+			operatorFrameDigest: config.operatorFrameDigest,
 			storedPromptOperatorDigest: config.tanParent ? config.tanParent.#tools.operatorPromptDigest : undefined,
+			livePromptBuild: config.livePromptBuild,
 			skills: config.skills,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
@@ -3877,9 +3880,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// first request after a cut the cut rule admits under them that rewrites everything after the system prompt
 		// and tools anyway (its kept prefix `p` is at most their tokens: a compaction, a forced rescue), after the
 		// prompt cache entry lapses, or five minutes after the change they withhold, whichever comes first
-		// ({@link #releaseWithheldPromptChangesIfDue}). A cheaper cut, such as a tail prune, would turn into a rewrite
-		// of the whole prompt. A provider-context cut (an image clamp) is made in a request whose prompt is already
-		// taken, so it never counts.
+		// ({@link #releaseWithheldPromptChangesIfDue}); so does a stored prompt a release kept in place of that build,
+		// at the lapse. A cheaper cut, such as a tail prune, would turn into a rewrite of the whole prompt. A
+		// provider-context cut (an image clamp) is made in a request whose prompt is already taken, so it never counts.
 		this.addDisposer(
 			this.#maintenance.onContextCutAdmitted(cut => {
 				if (!this.#tools.withholdsPromptChange || cut.providerContext) return;
@@ -3894,7 +3897,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#promptSentWithheldChanges = false;
 					// What came due by its time since the prompt's notices were written waits a request, as they say;
 					// an entry that lapsed meanwhile (or that this request cannot read) is written whole anyway.
-					// Nothing withheld, nothing to release: the lapse check is skipped.
+					// Nothing kept for the cached prefix, nothing to release: the lapse check is skipped.
 					if (!this.#tools.keepsStoredPromptBytes || !this.#maintenance.promptCacheLapsed()) return;
 				}
 				return this.#releaseWithheldPromptChangesIfDue();
@@ -7039,10 +7042,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Sends what the prompt withholds to keep the cached prefix once it is due, so the request carries the rebuilt
 	 * prompt: a kept restored transcript prompt ({@link SessionTools.replaceRestoredPromptIfDue}) and a held settings
 	 * rebuild ({@link SessionTools.absorbHeldSettingsRebuild}), each at the first request after the cut rule admitted a
 	 * cut under it that rewrites every message, after the prompt cache entry it reads has lapsed, or five minutes after
-	 * the change it withholds, whichever comes first, however warm requests kept the entry meanwhile. Called before a
+	 * the change it withholds, whichever comes first, however warm requests kept the entry meanwhile; and a stored
+	 * prompt a release kept in place of this process's own build, at that lapse. Called before a
 	 * user prompt takes its hidden notices, and before every main request; the first of the run that prompt starts
 	 * carries those notices, so it calls this only when the entry lapsed since they were written (the request writes
 	 * the whole prompt anyway), and what came due by its time goes out at the run's next request.
@@ -8527,9 +8532,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeStateListeners.clear();
 		this.#sessionChangeCallbacks.clear();
 		this.#secrets.dispose();
+		// A cold revive sends the newest `session_init` prompt as a fixed prompt and holds nothing, so a session that
+		// parks or ends while its base withholds a change stores the prompt that goes out with it; and, where the base
+		// keeps other bytes in place of the session's live build (a kept restored transcript prompt, one a release kept,
+		// a `/tan` clone's copy of its parent's), that build beside the prompt, which the revive's instruction-section
+		// notices read the live texts from, as a `/tan` clone's do.
 		const withheldPromptBuild = this.#tools.withheldPromptBuildState;
-		if (withheldPromptBuild) {
-			this.#recordModelCallSystemPrompt(withheldPromptBuild.systemPrompt, withheldPromptBuild);
+		const livePromptBuild = this.#tools.livePromptBuild;
+		if (withheldPromptBuild || livePromptBuild) {
+			const parked = withheldPromptBuild ?? this.#tools.baseSystemPromptState;
+			this.#recordModelCallSystemPrompt(parked.systemPrompt, parked, livePromptBuild);
 		}
 
 		// Event handlers can reopen the append writer while they persist their
@@ -9095,6 +9107,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Where the base prompt keeps other bytes in place of this session's live build (a kept restored transcript prompt,
+	 * or one a release kept), that build with the base's digest; undefined otherwise. A copy
+	 * ({@link SessionTools.livePromptBuild}). A `/tan` clone gets it beside its fixed prompt.
+	 */
+	get livePromptBuild(): LivePromptBuild | undefined {
+		return this.#tools.livePromptBuild;
+	}
+
+	/**
 	 * The tools the session has once the change its base withholds goes out, at the top level (`active`) or as
 	 * tool commands (`mounted`); its own while it withholds none ({@link SessionTools.toolSetAfterHold}). A `/tan` clone starts
 	 * with them, the tools the build it sends lists.
@@ -9109,11 +9130,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * appending a newer one when they change: signed thinking is bound to the system prompt and tools, so cold
 	 * revival must replay them. A per-turn override is stored as the base its hook was given, since the revived turn
 	 * re-runs the hook. Transcripts without a `session_init` are left alone. `state.sources` is the ranges of
-	 * `prompt`, the committed base's or a withheld build's own, never one for the other.
+	 * `prompt`, the committed base's or a withheld build's own, never one for the other. `livePromptBuild` is given
+	 * only as the session parks, while its base keeps other bytes in place of its live build (the entry's field of
+	 * that name); a newer entry a model call appends has none.
 	 */
 	#recordModelCallSystemPrompt(
 		prompt: string[],
 		state: Pick<BaseSystemPromptState, "sources" | "pruneToolDescriptions" | "intentTracing">,
+		livePromptBuild?: LivePromptBuild,
 	): void {
 		const sessionFile = this.sessionManager.getSessionFile();
 		let cached = this.#sessionInit;
@@ -9140,12 +9164,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			items.length === persistedItems.length &&
 			items.every(
 				(item, index) => item.id === persistedItems[index]?.id && item.index === persistedItems[index]?.index,
-			)
+			) &&
+			(livePromptBuild === undefined || Bun.deepEquals(livePromptBuild, init.livePromptBuild))
 		) {
 			return;
 		}
+		const { livePromptBuild: _earlierBuild, ...kept } = init;
 		cached.init = {
-			...init,
+			...kept,
 			systemPrompt: base,
 			systemPromptRequestSwitches: {
 				pruneToolDescriptions: state.pruneToolDescriptions,
@@ -9153,6 +9179,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			systemPromptSources: sources ?? (blocksEqual ? init.systemPromptSources : undefined),
 			workPoolYieldItems: items.length > 0 ? [...items] : undefined,
+			...(livePromptBuild ? { livePromptBuild } : undefined),
 		};
 		this.sessionManager.appendSessionInit(cached.init);
 	}
@@ -9963,14 +9990,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * `messages` as a request's context sends them, before the extensions' `context` hooks read it: on an append-only
-	 * model, without the prompt changes and tool additions recorded for another model or before the branch's latest
-	 * compaction or reset.
+	 * `messages` as a request's context sends them, before the extensions' `context` hooks read it: without the
+	 * instruction-section notices of a restored transcript prompt the session released
+	 * ({@link SessionTools.withoutReleasedSectionNotices}); on an append-only model, without the prompt changes and
+	 * tool additions recorded for another model or before the branch's latest compaction or reset.
 	 */
-	withoutStaleAppendOnlyMessages(messages: AgentMessage[]): AgentMessage[] {
+	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
+		const filtered = this.#tools.withoutReleasedSectionNotices(messages);
 		const model = this.model;
-		if (!model || !isAppendOnlyModel(model)) return messages;
-		return this.#appendOnlyResponses.filter(this.#tools.appendOnlyPrompt.filter(messages, model), model);
+		return model && isAppendOnlyModel(model) ? this.#appendOnlyResponses.filter(filtered, model) : filtered;
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */

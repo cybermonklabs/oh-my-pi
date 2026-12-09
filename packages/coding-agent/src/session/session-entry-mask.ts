@@ -190,7 +190,7 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				ttsr_injection: { stringArrays: ["injectedRules"] },
 				/** KR3. */
 				credential_pin: { strings: ["provider", "hash"] },
-				/** KR3. `systemPrompt`, `task`, `outputSchema` and `workPoolYieldItems` are masked. */
+				/** KR3. `systemPrompt`, `task`, `outputSchema`, `workPoolYieldItems` and `livePromptBuild` (its blocks, as free content) are masked. */
 				session_init: {
 					strings: [
 						"agent",

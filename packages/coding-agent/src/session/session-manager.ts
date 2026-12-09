@@ -5881,6 +5881,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
 			...(entry.parentToolCallId !== undefined ? { parentToolCallId: entry.parentToolCallId } : undefined),
 			...(entry.spawnSpec !== undefined ? { spawnSpec: entry.spawnSpec } : undefined),
+			...(entry.livePromptBuild !== undefined ? { livePromptBuild: entry.livePromptBuild } : undefined),
 		};
 	}
 	return init;

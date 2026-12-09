@@ -212,6 +212,10 @@ export class TanCommandController {
 		const baseState = session.baseSystemPromptState;
 		const promptState =
 			withheldPromptBuild ?? (sameItems(systemPrompt, baseState.systemPrompt) ? baseState : undefined);
+		// That prompt is a copy of what the parent sends. Where the parent's base keeps other bytes in place of its live
+		// build (a kept restored transcript prompt, or one a release kept), the clone reads its instruction sections'
+		// live texts from that build, given beside it.
+		const livePromptBuild = session.livePromptBuild;
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		// A held change's build lists the tools available once that change goes out.
@@ -340,6 +344,7 @@ export class TanCommandController {
 								systemPromptRequestSwitches: promptState,
 								systemPromptSources: promptState?.sources,
 								tanParent: restoresParentPrompt ? session : undefined,
+								livePromptBuild,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
