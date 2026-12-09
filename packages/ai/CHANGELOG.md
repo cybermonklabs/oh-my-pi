@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Cowork HTTPS transport keeping one abort listener, and the whole request it closes over (headers, body and tool definitions), for each request that `https.request` rejects before it reaches the wire, such as one with an invalid header value, on a caller signal that outlives the request ([#TBD](https://github.com/can1357/oh-my-pi/pull/TBD) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
