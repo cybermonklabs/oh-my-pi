@@ -1419,6 +1419,201 @@ describe("v18 keys and diagnostics", () => {
 			}
 });
 
+// H2 cache records. An ES entry imports a CommonJS file and then requires it. Natively the
+// file's one require-cache key holds the CommonJS record whose `exports` is the object that
+// `require` returned and the namespace's default. Through the loader the file's one key has
+// the load's rank, and the record under it must be that CommonJS record, as host code and a
+// graph CommonJS reader see it; the reader still never lists the load's key of an ES file.
+describe("H2 cache records", () => {
+	interface CacheRecordView {
+		tag: string;
+		loaded: unknown;
+		holdsReturned: boolean;
+		holdsDefault: boolean;
+	}
+	interface CacheRecordFacts {
+		/** The record under the side's key of the file, as host code reads it. */
+		host: CacheRecordView | null;
+		/** The record under the same key as the graph reader reads it; null when the reader does not list the key. */
+		reader: CacheRecordView | null;
+	}
+	interface ReaderRow {
+		key: string;
+		tag: string;
+		loaded: unknown;
+		holds: boolean;
+	}
+	// The same bytes for the loader's root and the native root.
+	const files = {
+		"package.json": pkg("cache-records"),
+		"dep.cjs": 'module.exports = { name: "dep", obj: {} };\n',
+		"esdep.ts": "export const key = import.meta.url;\n",
+		"reader.cjs": [
+			"module.exports = (file, value) => {",
+			"\tconst cache = require.cache;",
+			"\treturn Object.keys(cache)",
+			'\t\t.filter(key => key === file || key.startsWith(file + "?"))',
+			"\t\t.map(key => {",
+			"\t\t\tconst entry = cache[key] || {};",
+			"\t\t\treturn {",
+			"\t\t\t\tkey,",
+			"\t\t\t\ttag: Object.prototype.toString.call(entry.exports),",
+			"\t\t\t\tloaded: entry.loaded,",
+			"\t\t\t\tholds: entry.exports === value,",
+			"\t\t\t};",
+			"\t\t});",
+			"};",
+			"",
+		].join("\n"),
+		"entry.mjs": [
+			'import * as ns from "./dep.cjs";',
+			'import * as esdep from "./esdep.ts";',
+			'import reader from "./reader.cjs";',
+			"export { ns, esdep, reader };",
+			'export const requireDep = () => import.meta.require("./dep.cjs");',
+			"export const key = import.meta.url;",
+			"",
+		].join("\n"),
+	};
+	function recordView(
+		entry: { exports: unknown; loaded: unknown } | undefined,
+		returned: unknown,
+		namespaceDefault: unknown,
+	): CacheRecordView | null {
+		if (entry === undefined) return null;
+		return {
+			tag: Object.prototype.toString.call(entry.exports),
+			loaded: entry.loaded,
+			holdsReturned: entry.exports === returned,
+			holdsDefault: entry.exports === namespaceDefault,
+		};
+	}
+	function readerRows(mod: Mod, file: string, value: unknown): ReaderRow[] {
+		const rows = call(mod, "reader", file, value);
+		assert(Array.isArray(rows), "the graph reader returns its rows");
+		return rows as ReaderRow[];
+	}
+	/** One side's facts of the file's record under that side's key, read after the entry's require call. */
+	function cacheRecordFacts(mod: Mod, file: string, key: string, returned: unknown): CacheRecordFacts {
+		const namespaceDefault = record(mod.ns).default;
+		const host = recordView(hostRequire.cache[key], returned, namespaceDefault);
+		const byReturned = readerRows(mod, file, returned).find(row => row.key === key);
+		const byDefault = readerRows(mod, file, namespaceDefault).find(row => row.key === key);
+		if (!byReturned || !byDefault) return { host, reader: null };
+		return {
+			host,
+			reader: {
+				tag: byReturned.tag,
+				loaded: byReturned.loaded,
+				holdsReturned: byReturned.holds,
+				holdsDefault: byDefault.holds,
+			},
+		};
+	}
+	/**
+	 * The differences between native's record and the loader's. Native's plain key maps to the
+	 * loader's one key of the load's rank: each side's facts are read under its own key, so no
+	 * difference is a key's text.
+	 */
+	function compareCacheRecords(native: CacheRecordFacts, loader: CacheRecordFacts): string[] {
+		const differences: string[] = [];
+		for (const side of ["host", "reader"] as const) {
+			const nativeView = native[side];
+			const loaderView = loader[side];
+			if (nativeView === null || loaderView === null) {
+				const presence = side === "host" ? "host.present" : "reader.listed";
+				if (nativeView !== loaderView)
+					differences.push(`${presence}: native ${nativeView !== null}, loader ${loaderView !== null}`);
+				continue;
+			}
+			for (const field of ["tag", "loaded", "holdsReturned", "holdsDefault"] as const)
+				if (!Object.is(nativeView[field], loaderView[field]))
+					differences.push(
+						`${side}.${field}: native ${JSON.stringify(nativeView[field])}, loader ${JSON.stringify(loaderView[field])}`,
+					);
+		}
+		return differences;
+	}
+	/** The native side: the entry's import and require run natively, and the file keeps its one plain key. */
+	async function nativeSide(id: string) {
+		const root = await writePackage(files);
+		const mod = record(await nativeImport(path.join(root, "entry.mjs")));
+		const returned = call(mod, "requireDep");
+		const file = path.join(root, "dep.cjs");
+		expect(codeKeys(file), `${id}: native code keeps the one plain key of dep.cjs`).toEqual([file]);
+		return { ns: record(mod.ns), returned, facts: cacheRecordFacts(mod, file, file, returned) };
+	}
+
+	for (const family of ["mtime", "omp-context"] as const)
+		it(`CR-${family} a CommonJS file that an ES entry imports and then requires keeps its CommonJS record under the load's key, as native`, async () => {
+			const id = `CR-${family}`;
+			const native = await nativeSide(id);
+			const root = await writePackage(files);
+			const mod = await load(path.join(root, "entry.mjs"), family === "mtime" ? "default" : "memo");
+			const returned = call(mod, "requireDep");
+			const file = path.join(root, "dep.cjs");
+			const loadRank = rank(String(mod.key));
+			expect(loadRank, `${id}: the entry's key has the load's rank`).not.toBeNull();
+			const keys = codeKeys(file);
+			expect(
+				keys.filter(key => key === file),
+				`${id}: the CommonJS file takes no plain key`,
+			).toEqual([]);
+			expect(keys, `${id}: exactly one host key of dep.cjs`).toHaveLength(1);
+			const [key] = keys;
+			assert(key);
+			expect(rank(key), `${id}: the key has the load's rank`).toBe(loadRank);
+			expect(key, `${id}: the key has the load's family`).toMatch(
+				family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/,
+			);
+			const esFile = path.join(root, "esdep.ts");
+			const esKeys = codeKeys(esFile).filter(esKey => rank(esKey) === loadRank);
+			expect(esKeys, `${id}: host code lists the load's key of the ES file`).toHaveLength(1);
+			expect(
+				readerRows(mod, esFile, undefined).map(row => row.key),
+				`${id}: the graph reader does not list the ES file's key`,
+			).not.toContain(esKeys[0]);
+			expect(
+				compareCacheRecords(native.facts, cacheRecordFacts(mod, file, key, returned)),
+				`${id}: the record under the load's key, as native`,
+			).toEqual([]);
+		});
+
+	it("CR-control the cache-record comparator fails a planted ES record, a planted copy of exports and a hidden key", async () => {
+		const id = "CR-control";
+		const native = await nativeSide(id);
+		const copy = { ...record(native.returned) };
+		const cases = [
+			{
+				// A module namespace: tagged `[object Module]`, neither the returned object nor the default.
+				name: "ES record",
+				facts: {
+					...native.facts,
+					host: recordView({ exports: native.ns, loaded: true }, native.returned, native.ns.default),
+				},
+				fields: ["host.tag", "host.holdsReturned", "host.holdsDefault"],
+			},
+			{
+				name: "copy of exports",
+				facts: {
+					...native.facts,
+					host: recordView({ exports: copy, loaded: true }, native.returned, native.ns.default),
+				},
+				fields: ["host.holdsReturned", "host.holdsDefault"],
+			},
+			{ name: "hidden key", facts: { ...native.facts, reader: null }, fields: ["reader.listed"] },
+		];
+		for (const item of cases) {
+			const differences = compareCacheRecords(native.facts, item.facts);
+			for (const field of item.fields)
+				expect(
+					differences.filter(difference => difference.startsWith(`${field}:`)),
+					`${id}: the planted ${item.name} differs at ${field}`,
+				).toHaveLength(1);
+		}
+	});
+});
+
 describe("v18 host selection", () => {
 	for (const kind of ["es", "cjs"] as const)
 		for (const order of ["AX", "XA"] as const)
