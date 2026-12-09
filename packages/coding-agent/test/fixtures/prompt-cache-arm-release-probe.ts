@@ -64,7 +64,11 @@ function newSession(): AgentSession {
 		agent,
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+		modelRegistry: {
+			getApiKey: async () => "test-key",
+			find: () => undefined,
+			selectorSuppression: () => undefined,
+		} as never,
 		toolRegistry: new Map<string, AgentTool>([[read.name, read]]),
 		builtInToolNames: ["read"],
 		rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),

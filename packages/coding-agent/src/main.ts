@@ -657,7 +657,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			if (requestedTools) validateToolNames(requestedTools, nextSession.getAllToolNames());
 			if (apiKey && !nextOptions.model) bindApiKey(nextSession.model?.provider, apiKey);
 		} catch (error) {
-			await nextSession.dispose();
+			await nextSession.dispose({ ownedJobsEnd: "stop" });
 			throw error;
 		}
 		nextSession.setScopedModelsRefresher(async () => {

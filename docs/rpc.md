@@ -370,7 +370,7 @@ Data payloads are command-specific and defined in `rpc-types.ts`.
 - `agentInvoked: false`: the prompt finished locally (an extension or custom command that started no turn) or failed before reaching the agent.
 - `agentInvoked: true`: the prompt was dispatched or queued for agent work. Normal completion reports when the agent **yielded** — see [Yield vs settled](#yield-vs-settled). An abort that wins before dispatch can still report `true` with `status: "aborted"`. A prompt dispatched as a fresh turn reports the first run that started after it was accepted, at that run's own yield. A late `agent_end` from an earlier run never completes it. A later run never completes it either, also when a steer or follow-up is still queued at its yield. A prompt queued into a live run (`streamingBehavior`) reports at the first yield after its own message left the queue. Other queued messages do not delay it. If `remove_queued_message` or `abort_and_restore_queue` takes its message back before the agent reads it, it reports `status: "aborted"`. After a plain `abort`, a queued prompt whose message stays held waits until that message runs or the host takes it back. An `agent_end` with `yielded: false` (the agent is retrying, compacting, or answering a stop-time reminder) never completes a prompt.
 - `status`: `"completed"`, `"aborted"` (interrupted by `abort`, `abort_and_prompt`, or a session transition, dropped by an abort before dispatch, or taken back from the queue by `remove_queued_message` or `abort_and_restore_queue` before the agent read it), or `"error"`.
-- `error` (only with `status: "error"`): `{ message, provider?, model?, httpStatus?, retryable, code? }`. `message` is the provider's error text with OMP-local diagnostics (such as saved request-dump paths) removed. `retryable` marks a transient failure; OMP's own automatic retries have already been exhausted. `code: "cost_cap"` means the session reached `session.maxCost` and OMP did not send the next request; the server keeps running, and later prompts end the same way until the cap is raised. `code: "cyber_policy"` (with `retryable: false`) means OpenAI refused the content for cybersecurity risk, or OMP held the request because such a refusal earlier in the session still holds OpenAI's routes; resubmitting the same content is refused again. The next `prompt`, `steer`, `follow_up` or skill command ends that hold. A prompt that fails before reaching the agent also gets the legacy error response with the same `id` before its `prompt_result`.
+- `error` (only with `status: "error"`): `{ message, provider?, model?, httpStatus?, retryable, code?, route?, retryAtMs? }`. `message` is the provider's error text with OMP-local diagnostics (such as saved request-dump paths) removed. `retryable` marks a transient failure; OMP's own automatic retries have already been exhausted. `code: "cost_cap"` means the session reached `session.maxCost` and OMP did not send the next request; the server keeps running, and later prompts end the same way until the cap is raised. `code: "cyber_policy"` (with `retryable: false`) means OpenAI refused the content for cybersecurity risk and no model of another family could take the turn; resubmitting the same content to OpenAI is refused again. Every OpenAI route then cools for `retry.cyberPolicyCooldownMs`, and no prompt or other input ends that cooldown. `code: "model_cooldown"` (with `retryable: true`) means every model the turn may use is cooling past `retry.maxDelayMs`, so OMP sent nothing: `route` is the model whose cooldown ends soonest (`provider/id` with its `@upstream`) and `retryAtMs` when it ends (epoch ms); the prompt stays in the session, and a prompt sent after `retryAtMs` can be served. `code: "context_overflow"` (with `retryable: false`) means the context does not fit the model the turn chose (`route`), compacted or not, so OMP sent nothing. `code: "no_route"` (with `retryable: false`) means no model the turn may use can serve it, each being above the session's effort cap or held back by the turn, and none is cooling, so OMP sent nothing; `route` is the model the turn asked for, and the prompt stays in the session. A prompt that fails before reaching the agent also gets the legacy error response with the same `id` before its `prompt_result`.
 - `sessionSettled`: whether the session is already done when the result is written — see [Yield vs settled](#yield-vs-settled). `false` means background work can still wake the agent, another submission is live, admitted, queued or scheduled, or a session change is still running; a `session_settled` frame follows once the session is done, even when no run starts.
 
 A failed provider turn is not a failed command: the prompt response is still `success: true`, and the turn ends with a normal terminal `agent_end` whose last assistant message has `stopReason: "error"`. Use `prompt_result.status` rather than parsing that message.
@@ -379,7 +379,7 @@ Local-only slash commands may emit `command_output` frames before completing. Th
 
 ### Yield vs settled
 
-For agent-invoking work, a prompt's `prompt_result` reports the **agent yield**: it finished its turn (`agent_end` with `yielded: true`), the prompt was aborted before dispatch or by a session transition, or the host took its queued message back before the agent read it. Local-only results and pre-dispatch errors do not require an `agent_end`. The **session is done** only when nothing can wake it again — no run is live or admitted, no steer/follow-up is queued, and no background job (auto-backgrounded `bash`, async `task`, `eval`) or pending delivery will inject its result and start a follow-up turn. A `prompt_result` always comes before the `session_settled` that closes the same stretch.
+For agent-invoking work, a prompt's `prompt_result` reports the **agent yield**: it finished its turn (`agent_end` with `yielded: true`), the prompt was aborted before dispatch or by a session transition, or the host took its queued message back before the agent read it. Local-only results and pre-dispatch errors do not require an `agent_end`. A `prompt` queued with `streamingBehavior` while a run chooses its route, when that run ends on its route stop (`model_cooldown`) before any request, is recorded in the session with the run's own input and reports that stop as its `prompt_result`, as the run's own prompt does; when the run resumes tool calls that have no results yet, it is recorded after their results. The **session is done** only when nothing can wake it again — no run is live or admitted, no steer/follow-up is queued, and no background job (auto-backgrounded `bash`, async `task`, `eval`) or pending delivery will inject its result and start a follow-up turn. A `prompt_result` always comes before the `session_settled` that closes the same stretch.
 
 - `session_settled` is written once per stretch of agent activity, when the session becomes done. A stretch opens at `agent_start`, and also at any `get_state.isSettled` or `prompt_result.sessionSettled` that reported `false`, so a busy report is always closed, even when the work it saw ends before dispatch (an admitted prompt that is dropped, fails or completes locally). If background work was pending at the yield, OMP waits it out; any follow-up runs it triggers stream normally (`agent_start` … `agent_end`) before `session_settled`. It always follows the `prompt_result` frames of the final yield. A prompt that never reached the agent emits no `session_settled` when no stretch was open.
 - `prompt_result.sessionSettled` answers the same question at the yield, so a host can tear down immediately when it is `true`.
@@ -429,7 +429,7 @@ Remove the first matching user-authored message from the selected pending queue:
 
 Companions and their prompt are enqueued and dequeued as a complete group, including in `one-at-a-time` mode. Once that group leaves the pending queue for delivery, a removal request cannot report success after only part of its context has been emitted.
 
-Agent-authored entries never match, including internal handoffs with `role: "user"` and `attribution: "agent"`. With duplicate text, each request removes only the first matching occurrence; repeating a successful request can remove another occurrence.
+Agent-authored entries never match, including internal handoffs with `role: "user"` and `attribution: "agent"`. Input an extension queued with `pi.sendUserInput(…, { tag })` never matches either, though it shows as a queue chip: the response carries only text, so removing it would lose the tag the extension matches it by; it stays queued and is delivered with its tag. With duplicate text, each request removes only the first matching occurrence; repeating a successful request can remove another occurrence.
 
 The check and removal are synchronous: `data.removed: false` means no matching user message is pending in that queue at dispatch time. Already-dequeued messages and inputs still being preprocessed cannot be cancelled by this command. Live-steered input may remain visible in queue snapshots until the transcript records it, even though it has already left the removable pending queue. It does not resend input, abort a turn, or change interruption behavior. Non-string `message` values and missing or invalid `queue` values produce an error response.
 
@@ -450,7 +450,7 @@ Move the first matching user-authored follow-up to the end of the steering queue
 {"id":"req_3","type":"response","command":"promote_queued_message","success":true,"data":{"promoted":true}}
 ```
 
-The command moves the existing queued message, including its attachments and contiguous preceding hidden user companions, without reprocessing or duplicating it. `message` matches exactly as for `remove_queued_message`, so agent-authored entries never match. With duplicate text, each request moves only the first matching follow-up; repeating a successful request can move another occurrence.
+The command moves the existing queued message, including its attachments and contiguous preceding hidden user companions, without reprocessing or duplicating it. `message` matches as for `remove_queued_message`, so agent-authored entries never match, except that input an extension queued with a `tag` can be promoted: promotion moves the message itself, so its tag is kept. With duplicate text, each request moves only the first matching follow-up; repeating a successful request can move another occurrence.
 
 `data.promoted: false` means no matching user follow-up is pending at dispatch time (for example, it was already delivered). Non-string `message` values produce an error response. Existing steering, follow-up, and interrupt modes still apply; promotion does not abort the model stream or guarantee cancellation of running tools. While the agent is idle, a promoted message starts a turn right away, including after a user `abort` — promoting is an explicit request to steer now. The move is reported as one `queue_update` in which the message has already left `followUp` and joined `steering`.
 
@@ -467,7 +467,7 @@ Take queued user input back and abort, atomically — the RPC equivalent of pres
 {"id":"req_4","type":"response","command":"abort_and_restore_queue","success":true,"data":{"steering":[{"text":"Use the existing parser"}],"followUp":[{"text":"Then run the tests","images":[{"type":"image","mimeType":"image/png","data":"..."}]}]}}
 ```
 
-Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Visible queued messages that an extension or agent sent (extension cards from `pi.sendMessage`, a parent agent's steer, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/plan/budget notices) and synthetic developer directives. The abort starts no turn from the old queue; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` instead requeues stranded steers and drains them into a fresh turn; withdrawing them first with `remove_queued_message` races the agent loop.
+Before aborting, the server withdraws every user-authored steering and follow-up message, including input the run already took from the queue but never recorded in the transcript: steering the aborted response claimed live, and steering or follow-ups dequeued for its next model call. Input an extension queued with `pi.sendUserInput(…, { tag })` is not returned: the abort records it in the transcript with its tag. Visible queued messages that an extension or agent sent (extension cards from `pi.sendMessage`, a parent agent's steer, agent-attributed prompts with their hidden companions, advisor cards) are not returned and not lost: once the run stops, the abort records them in the transcript without starting a turn, so the model sees them with the next prompt. Other hidden queued context is dropped: `display: false` custom messages (goal/plan/budget notices) and synthetic developer directives. The abort starts no turn from the old queue; if another source started a turn while it was finishing, the visible messages join that turn as follow-ups. A plain `abort` instead requeues stranded steers and drains them into a fresh turn; withdrawing them first with `remove_queued_message` races the agent loop.
 
 `data.steering` and `data.followUp` list the withdrawn messages oldest first, as `{ text, images? }` with `text` being the queue-chip text, so a client can put them back in its editor. The command otherwise behaves like `abort`: it stops goal continuation, cancels input received before it that is not yet admitted (that input is dropped, not returned), and responds after the abort completes. Older runtimes reject this command. The TypeScript client exposes `abortAndRestoreQueue(): Promise<{ steering, followUp }>`.
 
@@ -618,7 +618,8 @@ RPC process to apply and verify the new configuration.
 
 `queuedMessages` holds the same displayable queue-chip text as the `queue_update`
 event below. Use this text with `remove_queued_message`, subject to its pending-queue
-boundary: live-steered input stays visible until recorded but is no longer removable.
+boundary: live-steered input stays visible until recorded but is no longer removable,
+and input an extension queued with a `tag` is listed but never removable.
 Clients should render the queue from these snapshots instead of tracking chips
 independently, and treat removal responses as confirmation rather than a second
 source of truth. `queuedMessageCount` also includes advisor cards and pending
@@ -941,7 +942,8 @@ against the last value sent — a mutation that leaves the snapshot unchanged
 (for example, an agent-authored aside that never renders as a chip) never
 re-emits. `steering`/`followUp` mirror `get_state`'s `queuedMessages` field and
 carry the queue-chip text accepted by `remove_queued_message` while the message
-is still pending. Live-steered messages stay listed until recorded in the
+is still pending (input an extension queued with a `tag` is listed but never
+removable). Live-steered messages stay listed until recorded in the
 transcript, even after they cease to be removable. Render the queue from this
 event rather than tracking chips independently, and treat removal replies as
 confirmation of a change rather than independent queue state.
@@ -1558,18 +1560,20 @@ session runs per RPC server.
 
 ### Commands
 
-- `{ id?, type: "live_start", voice?: string, instructions?: string }` → `data: { voice: string }`
-- `{ id?, type: "live_connect", sdpOffer: string, voice?: string, instructions?: string }` → `data: { voice: string, sdpAnswer: string }`
+- `{ id?, type: "live_start", voice?: string, instructions?: string }` → `data: { voice?: string }`
+- `{ id?, type: "live_connect", sdpOffer: string, voice?: string, instructions?: string }` → `data: { voice?: string, sdpAnswer: string }`
 - `{ id?, type: "live_stop" }`
 - `{ id?, type: "live_mute", muted?: boolean }` → `data: { muted: boolean }`
 
 `live_start` responds once the session is connected and recording, so it is
 dispatched concurrently like `bash`; `live_stop` sent meanwhile cancels the
 connection and the pending `live_start` then fails. `voice` defaults to the
-`live.voice` setting and the response reports the voice used. `instructions`
-replaces the bundled live prompt; it is rendered as a template with
-`{{username}}` and `{{firstName}}` of the local OS account. Starting while a
-session is connecting, active, or closing, or while dictation is active, fails.
+`live.voice` setting and the response reports the voice used; with
+`live.provider: openai`, which sends GPT-Live no voice, the response has none and
+`voice` is ignored. `instructions` replaces the bundled live prompt; it is
+rendered as a template with `{{username}}` and `{{firstName}}` of the local OS
+account. Starting while a session is connecting, active, or closing, or while
+dictation is active, fails.
 
 `live_connect` starts the same session with the audio on the client's own
 WebRTC peer instead of the host's microphone and speakers. `sdpOffer` is that
@@ -1605,14 +1609,54 @@ Live frames are not session events: `set_event_filter` never drops them.
 Closing stdin, or `pi.shutdown()`, stops an active live session before the
 process exits.
 
+### `/live` as typed input
+
+A `prompt` whose text is `/live on`, `/live off` or `/live status` drives the
+same session as `live_start` (host audio) and `live_stop`, and so does an
+extension's `sendUserInput` with that text (the way a chat bridge relays a
+person's line). It runs at once, also while a turn runs (with or without
+`streamingBehavior`), never reaches the model, and answers in one
+`command_output` line, which `sendUserInput` also returns as `output`:
+
+- `/live on`: `Live call open: <provider>, voice <voice>.` (no voice on
+  GPT-Live's API: `Live call open: openai.`); while a call is starting or
+  open, `A live call is already starting|open (since <UTC time>).`; on a
+  failure (dictation running, the session changing, no credential, the
+  server's refusal, a stop while it connects), `Live call did not start: <reason>`.
+- `/live off`: `Live call ended.`, or `No live call is open.`
+- `/live status` (or a bare `/live`): `Live call starting|open since <UTC time>:
+  <provider>, voice <voice>, microphone on|muted.` (no voice part on GPT-Live's
+  API), or `No live call is open.` A custom `live.endpoint` reports its base
+  URL in place of `<provider>`.
+
+A call can take a while to connect. A `prompt` frame's `/live on` therefore
+runs in the background: its response (`agentInvoked: false`) comes at once, and
+the one-line answer follows as a `command_output` when the start ends, so the
+input queue stays free meanwhile. `/live off` or `abort` sent while the call
+connects stops it at once: the pending session request is cancelled, the start
+answers `Live call did not start: The live call was stopped while it
+connected`, and the call ends clean (`live_end` with no `error`), as the stop of
+an open call does. The same holds for `live_stop` during a `live_start`. Through
+`sendUserInput` the call `/live on` returns when the start ends, with that line
+as `output`.
+
+The live frames above are sent as for `live_start`. The checks `live_start`
+makes (dictation, a session change or shutdown) apply to `/live on` too. ACP,
+print mode and subagents run no live session and answer `/live` as not
+available, and ACP clients are not offered `/live`; the interactive terminal's
+`/live` opens its own live view.
+
 ### Custom live endpoint
 
-Live sessions signal Codex with the session's ChatGPT (Codex) sign-in. Set
-`live.endpoint` to a server's base URL (for example `http://127.0.0.1:8080/v1`)
-to run every live session (`/live`, `live_start`, `live_connect`, extension
-`startLive`) on that server instead; no Codex sign-in is needed, and offline mode
-(`models.offline`) allows it. Empty uses Codex. The server speaks the public
-OpenAI Realtime WebRTC API relative to the base:
+With `live.provider: codex` (the default), live sessions signal Codex with the
+session's ChatGPT (Codex) sign-in. Set `live.endpoint` to a server's base URL
+(for example `http://127.0.0.1:8080/v1`) to run every live session (`/live`,
+`live_start`, `live_connect`, extension `startLive`) on that server instead;
+no Codex sign-in is needed, and offline mode (`models.offline`) allows it.
+Empty uses Codex. `live.provider: openai` ignores `live.endpoint` and
+`live.apiKey` and uses the [API billing route](#api-billing-liveprovider-openai)
+below instead. A custom endpoint speaks the public OpenAI Realtime WebRTC API
+relative to the base:
 
 1. `POST {base}/realtime/calls` with the SDP offer as the body
    (`Content-Type: application/sdp`); the response body is the SDP answer and
@@ -1633,6 +1677,62 @@ requests and only to this endpoint; Codex credentials and attestation are never
 sent there. Like provider API keys in `models.yml`, it is a literal, the name of
 an environment variable, or `!command` whose output is the key. `live.voice` is
 passed through unchanged, so set it to a voice the server accepts.
+
+### API billing (`live.provider: openai`)
+
+With `live.provider: openai` (or `OMP_LIVE_PROVIDER=openai`, which takes
+precedence over `live.provider` in the settings files) every live session
+(`/live`, `live_start`, `live_connect`, extension `startLive`) runs GPT-Live
+(`gpt-live-1.1`) on OpenAI's API instead of Codex, billed to the key of the
+`openai` provider: the key omp uses for any OpenAI model (a stored key, `apiKey`
+in `models.yml`, else `OPENAI_API_KEY`), sent to the provider's `baseUrl` from
+`models.yml`, else `https://api.openai.com/v1`. A model gateway that serves
+GPT-Live there works the same way. In offline mode (`models.offline`), this
+route requires the session's provider to be `openai`.
+
+1. `POST {base}/live/sessions` with `Authorization: Bearer <key>` and
+   `{ "session": { "model": "gpt-live-1.1", "instructions", "delegation": { "type": "client" } }, "transport": { "type": "webrtc", "sdp": <offer> } }`,
+   answered by `201 { "session": { "id" }, "transport": { "sdp" } }`. No Codex
+   header is sent and no redirect is followed.
+2. A WebSocket at `{base as ws(s)}/live/sessions/{id}/attach` with the same
+   bearer carries the call's events and omp's messages.
+
+The key goes nowhere else. Where the server's text could repeat it (a redirect's
+`Location`, an error body or `error` event, the sideband's close reason, a
+session id in the attach URL), every error and log line has `[key]` instead.
+
+The rest of the call is the same as on Codex. GPT-Live's delegation event names
+no task text, only its `offset_ms` on the session timeline, so its turn is the
+user's transcribed words before that offset (at most the minute before it), under
+a line saying they are speech-to-text that can hold recognition errors and speech
+that was not a request. GPT-Live can send a delegation before the transcript of
+the words that led to it, so a delegation goes once the user's transcript has
+reached its offset, or after 1 s with the words that have arrived; the voice's
+transcript does not release it. A user's word that arrives for a delegation
+already handed over is logged, not given to the next one. A delegation is never
+dropped: with no words, its turn says none were transcribed. A turn's progress
+goes to the call as `session.thinking.append` (not spoken) and its final reply
+as `session.commentary.append` (spoken), both with the delegation's
+`delegation_id`. omp sends no context outside a delegation
+(`session.context.append` on Codex). Each message carries an `event_id`; a
+GPT-Live `error` that names the spoken reply ends the call with that error, as a
+failed send does on Codex. One that names a progress note is logged and the call
+stays open, since the user never hears a progress note; any other `error` is
+logged too. The session id is opaque: any id but `.` and `..` is accepted and
+percent-encoded into the attach path. No voice is sent, so GPT-Live uses its
+default; `live.voice` names Codex or custom endpoint voices only.
+
+A user's transcript delta without `start_ms` and `end_ms` has no place on the
+timeline. It joins the turn of the next delegation handed over, after the words
+that have one, if it came within the minute before. It cannot show that the
+user's transcript has reached an offset, so a delegation waiting on such words
+alone goes after 1 s.
+
+What the server sends is bounded: omp reads at most 256 KiB of the session
+response, ends a transcript line that would pass 8,192 characters and begins a
+new one (a longer delta is split, its latest characters filling the last
+piece), and keeps for a turn at most the latest 8,192 characters of the user's
+words with timing, and as many of those without. It logs the words it drops.
 
 ## Dictation Sub-Protocol
 

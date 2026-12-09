@@ -182,8 +182,9 @@ function inflightToolCalls(session: AgentSession): InflightToolCall[] {
 /**
  * Probe the run's session on the {@link PROBE_DELAYS_MS} schedule until `signal`
  * aborts. Each delay counts from the end of the previous probe, so probes never
- * overlap. A tick that finds the session idle is skipped; failures are logged.
- * Both still advance the schedule.
+ * overlap. A tick that finds the session idle is skipped. The serving route holds the agent's prompt cache, so a
+ * probe the router would send to another route (a requested model whose cooldown ended) sends nothing
+ * (`servingRouteOnly`). Failures are logged. Every skip still advances the schedule.
  */
 export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const { signal } = options;
@@ -209,6 +210,7 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 					},
 				}),
 				signal,
+				servingRouteOnly: true,
 				onUsage: message => {
 					if (!message.usage) return;
 					session.sessionManager.appendModelUsage(

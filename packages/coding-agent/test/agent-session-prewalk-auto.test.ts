@@ -22,7 +22,6 @@ import {
 	cfgPrewalkFrom,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
-	cfgRetryFallbackRevertPolicy,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
@@ -310,8 +309,13 @@ describe("AgentSession auto-prewalk", () => {
 		expect(f.nudges.at(-1)).toContain("prewalk-checklist");
 	});
 
-	it("keeps a same-model, same-effort retry fallback route on the next task", async () => {
+	// After the target's fallback served the retry, the next task returns to the handoff's source: a fallback route
+	// serves a turn without becoming the requested model, so the session is still on its handoff target when the next
+	// task starts, and an auto handoff belongs to the task that armed it. No request of that task goes to the target or
+	// to its fallback.
+	it("returns the next task to the handoff's source even when the target's fallback served the retry", async () => {
 		const [source, target] = routed("cerebras", "sambanova");
+		const sourceSelector = "openrouter/z-ai/glm-4.7@cerebras";
 		const targetSelector = "openrouter/z-ai/glm-4.7@sambanova";
 		const fallbackSelector = "openrouter/z-ai/glm-4.7@chutes";
 		stubJudge([PREWALK, DIRECT]);
@@ -323,7 +327,6 @@ describe("AgentSession auto-prewalk", () => {
 		cfgPrewalkAutoTarget.set(f.settings, `${targetSelector}:high`);
 		cfgRetryBaseDelayMs.override(f.settings, 5);
 		cfgRetryFallbackChains.override(f.settings, { [`${targetSelector}:high`]: [`${fallbackSelector}:high`] });
-		cfgRetryFallbackRevertPolicy.override(f.settings, "never");
 		mockSchedulerWaitWithClock();
 
 		await f.session.prompt(TASK);
@@ -338,7 +341,8 @@ describe("AgentSession auto-prewalk", () => {
 
 		await f.session.prompt("task two");
 
-		expect(f.requestedModels.slice(5).map(formatModelStringWithRouting)).toEqual([fallbackSelector]);
+		expect(f.requestedModels.slice(5).map(formatModelStringWithRouting)).toEqual([sourceSelector]);
+		// The source's effort as `createFixture` configures it (`thinkingLevel: Effort.High`).
 		expect(f.efforts.at(-1)).toBe(Effort.High);
 	});
 
@@ -571,7 +575,9 @@ describe("AgentSession auto-prewalk", () => {
 			}
 			await task;
 
-			expect(f.session.model?.id).toBe(manual.id);
+			// The pick lands during the run (the handoff's metadata loads at the write's turn end): the router keeps the
+			// run's route, so the pick is the requested model at once and serves from the next run (checked below).
+			expect(f.session.requestedModel?.id).toBe(manual.id);
 			expect(f.session.getPrewalkState()).toEqual(
 				rearm ? { target: f.target, thinkingLevel: Effort.Low } : undefined,
 			);
@@ -669,6 +675,25 @@ describe("AgentSession auto-prewalk", () => {
 				if (mode === "suggest") expect(f.notices.at(-1)).toBe("Auto-prewalk: primary (prewalk 0.10)");
 			},
 		);
+
+		it("after a handoff a queued follow-up that starts a new task starts back on the planning model and effort", async () => {
+			// The follow-up is queued as the handed-off run yields, so it is prepared and delivered inside that run,
+			// whose route is the handoff target's. Its preparation returns the handoff to its source: the requested model
+			// at once, the serving route from the next run (decision (b)). So the run ends before the task's first request
+			// and the task goes on in a new run on the source, as the auto handoff belongs to the task that armed it.
+			const calls = stubJudge([PREWALK, DIRECT]);
+			const f = createFixture([...cycle(), done("two")], { auto: "on" });
+			followUpOnce(f.session, "now fix the lock race");
+
+			await f.session.prompt(TASK);
+			await f.session.waitForIdle();
+
+			expect(asked(calls)).toHaveLength(2);
+			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.target.id, f.primary.id]);
+			expect(f.efforts.at(-1)).toBe(Effort.High);
+			expect(f.session.model?.id).toBe(f.primary.id);
+			expect(f.session.getPrewalkState()).toBeUndefined();
+		});
 
 		it("drops an auto arm its task never used and judges the next task afresh", async () => {
 			const calls = stubJudge([PREWALK, PRIMARY]);
@@ -979,8 +1004,16 @@ describe("AgentSession auto-prewalk", () => {
 			const f = escalating([done("first"), ...cycle()]);
 			followUpOnce(f.session, TASK);
 			let plannerSwitches = 0;
+			// The follow-up is prepared inside the first run, whose route stays fixed: escalate's move makes the planner
+			// the requested model at once and the serving model only in the next run. So the switch counted is the
+			// requested model becoming the planner, which happens once; the serving route's install of it and the
+			// hand-off chosen while the planner serves publish `model_changed` too, without being a switch to the planner.
+			let requested = f.session.requestedModel?.id;
 			f.session.subscribe(event => {
-				if (event.type !== "model_changed" || f.session.model?.id !== planner.id) return;
+				if (event.type !== "model_changed") return;
+				const previous = requested;
+				requested = f.session.requestedModel?.id;
+				if (requested !== planner.id || previous === planner.id) return;
 				// A queue edit right after the switch drops the claimed preparation, so the follow-up is prepared again.
 				if (plannerSwitches++ === 0) f.session.agent.replaceQueue("followUp", f.session.agent.peekFollowUpQueue());
 			});
@@ -990,6 +1023,23 @@ describe("AgentSession auto-prewalk", () => {
 
 			expect(asked(calls)).toHaveLength(2);
 			expect(plannerSwitches).toBe(1);
+			expect(f.requested).toEqual([f.primary.id, planner.id, planner.id, f.target.id]);
+			expect(f.nudges[1]).toContain("prewalk-plan");
+		});
+
+		it("plans a queued follow-up on the planner when escalate moves it inside the run that delivers it", async () => {
+			// No queue edit: the follow-up's one preparation runs inside the first run, which keeps its route, and moves
+			// the session to the planner: the requested model at once, the serving route from the next run (decision
+			// (b)). The run ends before the task's first request and the task goes on in a new run, whose route hook
+			// serves the planner, so the task plans there (`escalate` settles first, so the preparation runs on the planner).
+			const calls = stubJudge([DIRECT, PREWALK]);
+			const f = escalating([done("first"), ...cycle()]);
+			followUpOnce(f.session, TASK);
+
+			await f.session.prompt("explain the sync engine");
+			await f.session.waitForIdle();
+
+			expect(asked(calls)).toHaveLength(2);
 			expect(f.requested).toEqual([f.primary.id, planner.id, planner.id, f.target.id]);
 			expect(f.nudges[1]).toContain("prewalk-plan");
 		});

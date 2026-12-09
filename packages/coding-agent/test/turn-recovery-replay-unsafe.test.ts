@@ -1,13 +1,15 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn } from "bun:test";
-import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type SyntheticToolResultDetails } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -136,6 +138,8 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 	});
 	for (const [role, selector] of Object.entries(options.modelRoles ?? {})) settings.setModelRole(role, selector);
 	const state = { messages: options.messages ?? [] };
+	// The session's router: the record site asks it which route the next run takes and records the failed one.
+	const router = new ModelRouter({ registry: modelRegistry, settings });
 	return {
 		agent: {
 			state,
@@ -153,6 +157,8 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		modelRegistry,
 		configWarnings: [],
 		model: () => current,
+		requestedModel: () => current,
+		modelRouter: () => router,
 		contextFitsModel: () => options.contextFits !== false,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
 		thinkingLevel: () => undefined,
@@ -172,7 +178,6 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
 		sessionMessageAlreadyPersisted: () => false,
-		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
 		syncAfterModelChange: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
@@ -211,73 +216,37 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	afterEach(() => mock.restore());
 
-	describe("fallback application races", () => {
-		function fallbackSetup(blockOn: "reconcile" | "event") {
-			const state = {
-				active: model,
-				modelChanges: [] as string[],
-				events: [] as string[],
-				thinking: [] as unknown[],
-			};
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const block = async () => {
+	it("does not admit a route or send a request when cancelled during its awaited change callback", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const requests: string[] = [];
+		const agent = new Agent({
+			initialState: { model, messages: [], tools: [], systemPrompt: ["Test"] },
+			getApiKey: () => "test-key",
+			streamFn: (serving, context, options) => {
+				requests.push(`${serving.provider}/${serving.id}`);
+				return createMockModel({
+					provider: serving.provider,
+					id: serving.id,
+					handler: { content: ["answered"] },
+				}).stream(serving, context, options);
+			},
+		});
+		agent.setRouteHook(
+			async () => ({ model: mini }),
+			async () => {
 				entered.resolve();
 				await release.promise;
-			};
-			const host = createHost();
-			host.model = () => state.active;
-			host.sessionManager = {
-				appendModelChange: (selector: string) => state.modelChanges.push(selector),
-				getSessionId: () => "replay-unsafe-session",
-			} as never;
-			host.setThinkingLevel = level => state.thinking.push(level);
-			host.setModelWithProviderSessionReset = async next => {
-				state.active = next;
-				if (blockOn === "reconcile" && next.id === mini.id) await block();
-			};
-			host.emitSessionEvent = async event => {
-				state.events.push(event.type);
-				if (blockOn === "event" && event.type === "retry_fallback_applied") await block();
-			};
-			const controller = new AbortController();
-			const applying = new TurnRecovery(host).applyRetryFallbackCandidate(
-				"default",
-				{ raw: MINI, provider: mini.provider, id: mini.id, thinkingLevel: undefined },
-				SONNET,
-				{ pinFallback: true, apiKey: "test-key", signal: controller.signal, cause: { trigger: "request-error" } },
-			);
-			return { state, entered: entered.promise, release: release.resolve, controller, applying };
-		}
-
-		it("rolls back a usage fallback cancelled during model reconciliation", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("reconcile");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toMatchObject({ active: model, modelChanges: [], events: [] });
-		});
-
-		it("does not commit a fallback superseded during model reconciliation", async () => {
-			const { state, entered, release, applying } = fallbackSetup("reconcile");
-			const selected = { ...mini, baseUrl: "https://user-selected-route.example" };
-			await entered;
-			state.active = selected;
-			release();
-			expect(await applying).toBe(false);
-			expect(state).toEqual({ active: selected, modelChanges: [], events: [], thinking: [] });
-		});
-
-		it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
-			const { state, entered, release, controller, applying } = fallbackSetup("event");
-			await entered;
-			controller.abort();
-			release();
-			expect(await applying).toBe(true);
-			expect(state.active).toMatchObject({ provider: mini.provider, id: mini.id });
-			expect(state.modelChanges).toEqual([MINI]);
-		});
+			},
+		);
+		const run = agent.prompt("Choose a route");
+		await entered.promise;
+		const cancelled = agent.abort();
+		release.resolve();
+		await Promise.all([run, cancelled]);
+		expect(requests).toEqual([]);
+		expect(agent.state.model).toBe(model);
+		expect(agent.state.isStreaming).toBe(false);
 	});
 
 	it.each<[string, Block[], Partial<AssistantMessage>, boolean]>([
@@ -426,7 +395,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			};
 			const recovery = new TurnRecovery(host);
 			const redeem = spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-			const cooldown = spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+			const cooldown = spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 			return { host, recovery, delays, redeem, cooldown };
 		}
 
@@ -721,18 +690,20 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(recovery.resolveRetryFallbackRole(`${current.provider}/${current.id}`, current)).toBe(expected);
 	});
 
-	it("does not inherit the main session's active fallback role for an explicitly unpinned owner (#15101)", () => {
+	it("does not inherit a pinned fallback role for an explicitly unpinned owner (#15101)", () => {
 		const recovery = new TurnRecovery(
 			createHost(model, {
 				fallbackChains: { default: ["openai/gpt-4o"], advisor: [MINI] },
 				modelRoles: { advisor: SONNET },
 			}),
-			{ initialRetryFallback: { role: "default", originalSelector: SONNET, originalThinkingLevel: undefined } },
 		);
 		expect(recovery.retryFallbackChainKeys(SONNET, model, { pinnedRole: undefined, roleHint: "advisor" })).toEqual([
 			"advisor",
 		]);
-		expect(recovery.retryFallbackChainKeys(SONNET, model, { roleHint: "advisor" })).toEqual(["default", "advisor"]);
+		expect(recovery.retryFallbackChainKeys(SONNET, model, { pinnedRole: "default", roleHint: "advisor" })).toEqual([
+			"default",
+			"advisor",
+		]);
 	});
 
 	// Gemini reports MALFORMED_FUNCTION_CALL when the model transcribes the call as text; a stream dying after text

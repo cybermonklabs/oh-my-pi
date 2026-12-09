@@ -5,7 +5,7 @@
  * when a woken subagent re-yields, so a parent reads the same shape (status,
  * preview, `agent://` pointer) regardless of which path delivered it.
  */
-import { escapeXmlAttribute, escapeXmlText, formatBytes, formatDuration, prompt } from "@oh-my-pi/pi-utils";
+import { escapeXmlAttribute, formatBytes, formatDuration, prompt } from "@oh-my-pi/pi-utils";
 import taskSummaryTemplate from "../prompts/tools/task-summary.md" with { type: "text" };
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "../session/async-job-delivery";
@@ -82,13 +82,7 @@ export function formatTaskResultSummary(
 					requested:
 						result.modelOverride === undefined
 							? undefined
-							: escapeXmlAttribute(
-									Array.isArray(result.modelOverride) ? result.modelOverride.join(", ") : result.modelOverride,
-								),
-					reason:
-						result.resolvedModelFallbackReason === undefined
-							? undefined
-							: escapeXmlText(result.resolvedModelFallbackReason),
+							: escapeXmlAttribute([result.modelOverride].flat().join(", ")),
 				}
 			: undefined;
 	const render = (truncated: boolean): string =>

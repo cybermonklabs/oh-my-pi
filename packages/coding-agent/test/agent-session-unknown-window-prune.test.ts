@@ -88,7 +88,11 @@ describe("a superseded read on a priced model", () => {
 				"compaction.supersedeReads": true,
 				"providers.cacheRetention": "long",
 			}),
-			modelRegistry: { getApiKey: async () => "test-key", find: () => model } as never,
+			modelRegistry: {
+				getApiKey: async () => "test-key",
+				find: () => model,
+				selectorSuppression: () => undefined,
+			} as never,
 		});
 		sessions.push(session);
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);

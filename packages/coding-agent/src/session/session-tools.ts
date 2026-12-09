@@ -129,6 +129,8 @@ import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridg
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveToolWireName } from "../utils/tool-wire-name";
+import { plainTurnAbortReason } from "./exit-diagnostics";
+
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { SessionEntry } from "./session-entries";
@@ -1760,7 +1762,7 @@ export class SessionTools {
 		isIdle: () => !this.#host.isStreaming(),
 		hasQueuedMessages: () => this.#host.queuedMessageCount() > 0,
 		abort: () => {
-			this.#host.agent.abort();
+			this.#host.agent.abort(plainTurnAbortReason("stop"));
 		},
 		settings: this.#host.settings,
 		localProtocolOptions: this.#host.localProtocolOptions(),
@@ -2728,27 +2730,24 @@ export class SessionTools {
 	 * Delegation wording the prompt was rendered with: re-rendering them changed the prompt's bytes,
 	 * and the provider then wrote the whole cached conversation again on every hop. It still rebuilds
 	 * when the hop changes what the request must carry for the new model: the edit-mode policy
-	 * (#11983), the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200), or the `systemPromptTemplates` entry the model selects. The kept key makes a
-	 * later switch back to the rendered model a no-op, and a deliberate switch (`/model`, `setModel`)
-	 * compares against the model the prompt describes.
+	 * (#11983), the inline-descriptor decision, or the selected system prompt template.
+	 * Synchronization waits for earlier tool-registry mutations to settle on the serving route.
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
-		const currentEditMode = this.resolveActiveEditMode();
-		const templateChanged = this.#currentPromptTemplate() !== this.#promptTemplate;
-		if (options?.retryFallback) {
-			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || templateChanged) {
-				await this.refreshBaseSystemPrompt();
+		await this.runToolRegistryMutation(async () => {
+			const currentEditMode = this.resolveActiveEditMode();
+			const templateChanged = this.#currentPromptTemplate() !== this.#promptTemplate;
+			if (options?.retryFallback) {
+				const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
+				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || templateChanged) {
+					await this.refreshBaseSystemPrompt();
+				}
+				return;
 			}
-			return;
-		}
-		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
-		// The system prompt selects model-specific policy even when it does not display the model id.
-		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
-		if (editModeChanged || modelChanged || templateChanged) {
-			await this.refreshBaseSystemPrompt();
-		}
+			const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
+			const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
+			if (editModeChanged || modelChanged || templateChanged) await this.refreshBaseSystemPrompt();
+		});
 	}
 
 	/**
@@ -6836,7 +6835,16 @@ export class SessionTools {
 		// lists, so it is the build that rebuild commits ({@link #basePromptListed}).
 		const listed = this.#basePromptListed();
 		const candidate = this.#derivePromptSurface(listed.skills);
-		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+		// Re-render if the serving route changed while the async build was in flight, so the committed prompt
+		// always matches the model key and layout stamped on commit.
+		let renderModelKey = this.#currentPromptModelKey();
+		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+		for (let retries = 0; retries < 2; retries++) {
+			const liveModelKey = this.#currentPromptModelKey();
+			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
+			renderModelKey = liveModelKey;
+			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+		}
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
 		// process's state, as its own build's would.

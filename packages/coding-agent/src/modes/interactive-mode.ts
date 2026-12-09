@@ -107,7 +107,7 @@ import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type:
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry, agentAncestors, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
 import {
@@ -3879,18 +3879,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
-	/** The focused subagent and its live ancestors below main, outermost first; undefined on the main session. */
+	/**
+	 * The focused subagent and its live ancestors below main, outermost first, also those above a
+	 * parent that ended; undefined on the main session.
+	 */
 	#viewingLineage(): string[] | undefined {
 		const id = this.focusedAgentId;
 		if (!id) return undefined;
 		const registry = AgentRegistry.global();
 		const lineage = [id];
-		for (
-			let parent = registry.get(id)?.parentId;
-			parent && parent !== MAIN_AGENT_ID && !lineage.includes(parent) && registry.get(parent);
-			parent = registry.get(parent)?.parentId
-		) {
-			lineage.unshift(parent);
+		for (const ancestorId of agentAncestors(registry, registry.get(id))) {
+			if (ancestorId === MAIN_AGENT_ID || ancestorId === id) break;
+			if (registry.get(ancestorId)) lineage.unshift(ancestorId);
 		}
 		return lineage;
 	}
@@ -4206,6 +4206,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 	}
 
+	/**
+	 * The model the session asked for. Readers that choose a model (plan mode's entry, exit and restore, the
+	 * model plan approval executes and compacts for, a worker's inherited model) read it; readers that show what
+	 * serves read `session.model`, the route serving the session's runs.
+	 */
+	get #requestedModel(): Model | undefined {
+		return this.session.requestedModel ?? this.session.model;
+	}
+
 	#vibeParentSession(): VibeParentSession {
 		return {
 			getAgentId: () => this.session.getAgentId() ?? null,
@@ -4214,16 +4223,19 @@ export class InteractiveMode implements InteractiveModeContext {
 			sessionManager: this.sessionManager,
 			asyncJobManager: this.session.asyncJobManager,
 			settings: this.session.settings,
-			// Restored workers resolve against this session's active model, not the settings default.
-			getActiveModelString: () =>
-				this.session.model ? formatModelStringWithRouting(this.session.model) : undefined,
+			// Resolve restored/switched-to workers against this session's requested model and its candidates
+			// (same as the spawn-path ToolSession), not the settings default. This is
+			// the primary fallback in resolveAgentModelPatterns, so the `good` worker's
+			// pi/task inheritance tracks the reopened session's model.
+			getRequestedModelPatterns: () => this.session.requestedModelPatterns,
 		};
 	}
 
 	async #quiesceVibeForSessionSwitch(): Promise<void> {
 		const ownerScope = this.#vibeModeOwnerScope;
 		if (!this.vibeModeEnabled || !ownerScope) return;
-		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
+		// A switch of the parent session stops the workers' turns and their own jobs.
+		await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager, "stop");
 		this.#vibeScopeSuspendedForSwitch = true;
 	}
 
@@ -4308,7 +4320,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#clearPendingPlanModelSwitch();
 			return;
 		}
-		await this.#applyPlanModelTransition(this.session.model, resolved);
+		await this.#applyPlanModelTransition(this.#requestedModel, resolved);
 	}
 
 	/** Drop a stale deferred switch queued for a previous plan-role assignment (others stay). */
@@ -4388,7 +4400,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
-				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
+				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager, "stop");
 			}
 			this.#updateVibeModeStatus();
 		}
@@ -5245,7 +5257,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.setPlanReferencePath(options.planFilePath);
 				// `internalGuidance`, not `customInstructions`, which extensions read as user focus (#4359).
 				const readerModel =
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
+					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.#requestedModel;
 				compactOutcome = await this.handleCompactCommand(
 					undefined,
 					undefined,
@@ -6378,7 +6390,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();
 		try {
-			await this.session.abort();
+			// The session is closing, as the teardown's dispose would: a turn waiting to
+			// retry is cut off for `omp --restore`, not stopped.
+			await this.session.abort({ cutOff: true });
 			await this.#liveCommandController.stop();
 		} catch (err) {
 			this.showWarning(errorMessage(err));

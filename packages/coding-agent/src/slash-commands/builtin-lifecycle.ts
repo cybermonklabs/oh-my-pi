@@ -258,7 +258,7 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
 		await runtime.output(
 			`Move failed and rollback failed: ${errorMessage(rollbackError)} (failed to re-align workspace to ${actual}; process remains at source while session is at ${actual})`,
 		);
-		await runtime.session.dispose();
+		await runtime.session.dispose({ ownedJobsEnd: "stop" });
 		return commandConsumed();
 	}
 	const result = await usage(

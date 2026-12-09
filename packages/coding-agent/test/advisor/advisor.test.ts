@@ -2503,25 +2503,37 @@ describe("advisor", () => {
 
 		describe("classifier refusals", () => {
 			it.each([
-				["a reasoning_extraction refusal", "reasoning_extraction", false, 0],
-				["a category-less refusal", undefined, false, 0],
-				["a persistent refusal", "reasoning_extraction", true, 1],
-			])("strips echoed thinking after %s and resends once", async (_label, category, persistent, failures) => {
-				const h = refusingAdvisor(h => persistent || h.inputs.length === 1, category, {
-					host: { onTurnError: undefined },
-				});
-				h.turn();
-				await settleUntil(() => h.failures.length === failures && h.runtime.backlog === 0);
-				expect(h.inputs).toHaveLength(2);
-				expect(h.sent(0)).toContain("private reasoning");
-				expect(h.sent(1)).not.toContain("private reasoning");
-				expect(h.sent(1)).toContain("answer");
-				expect(h.failures).toHaveLength(failures);
-			});
+				["a reasoning_extraction refusal", "reasoning_extraction", false, 0, 4],
+				["a category-less refusal", undefined, false, 0, 2],
+				["a persistent refusal", "reasoning_extraction", true, 1, 4],
+			])(
+				"retries %s unchanged before stripping echoed thinking",
+				async (_label, category, persistent, failures, prompts) => {
+					const h = refusingAdvisor(
+						h =>
+							persistent ||
+							(category === undefined ? h.inputs.length === 1 : h.sent().includes("private reasoning")),
+						category,
+						{ host: { onTurnError: undefined } },
+					);
+					h.turn();
+					await settleUntil(() => h.failures.length === failures && h.runtime.backlog === 0);
+					expect(h.inputs).toHaveLength(prompts);
+					expect(h.sent(0)).toContain("private reasoning");
+					if (category === undefined) {
+						expect(h.sent(1)).toBe(h.sent(0));
+					} else {
+						for (const input of h.inputs.slice(0, 3)) expect(promptText(input)).toContain("private reasoning");
+						expect(h.sent(3)).not.toContain("private reasoning");
+					}
+					expect(h.sent(prompts - 1)).toContain("answer");
+					expect(h.failures).toHaveLength(failures);
+				},
+			);
 
 			it.each([
-				["after the stripped resend also refuses", reasonedTurn(), 3],
-				["at once when the refused batch carried no reasoning", assistant("answer"), 2],
+				["after two unchanged resends and the stripped resend also refuse", reasonedTurn(), 5],
+				["after two unchanged resends when the refused batch carried no reasoning", assistant("answer"), 4],
 			])("asks the host to switch models %s", async (_label, primary, prompts) => {
 				let refuses = true;
 				let fallbacks = 0;
@@ -2554,12 +2566,12 @@ describe("advisor", () => {
 				});
 				h.turn();
 				await settleUntil(() => h.failures.length === 1 && h.runtime.backlog === 0);
-				expect(h.inputs).toHaveLength(2);
+				expect(h.inputs).toHaveLength(4);
 				expect(fallbacks).toBe(1);
 
 				h.turn(assistant("a later primary update"));
 				await settleUntil(() => fallbacks === 2 && h.runtime.backlog === 0);
-				expect(h.inputs).toHaveLength(3);
+				expect(h.inputs).toHaveLength(7);
 				expect(h.failures).toHaveLength(1);
 			});
 

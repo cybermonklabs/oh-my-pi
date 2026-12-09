@@ -890,7 +890,7 @@ describe("/move", () => {
 		expect(fakeSessionManager._movedTo).toBeUndefined();
 	});
 
-	it("disposes the session when headless workspace rollback cannot recover", async () => {
+	it("disposes the session with a stop of its jobs when headless workspace rollback cannot recover", async () => {
 		using target = TempDir.createSync("@omp-acp-move-fatal-");
 		const originalProjectDir = getProjectDir();
 		const { output, runtime, session } = createRuntime();
@@ -899,6 +899,7 @@ describe("/move", () => {
 		try {
 			expect(await run(`/move ${target.path()}`, runtime)).toEqual(CONSUMED);
 			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(dispose).toHaveBeenCalledWith({ ownedJobsEnd: "stop" });
 			expect(output.some(text => text.includes("failed to re-align workspace"))).toBe(true);
 		} finally {
 			setProjectDir(originalProjectDir);

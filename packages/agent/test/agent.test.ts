@@ -700,6 +700,9 @@ describe("Agent", () => {
 			});
 			const switchTool = emptyTool<Record<string, never>>("switch_model", async () => {
 				agent.setModel(codexModel);
+				// A run keeps the route it started on, so a switch made during it serves from the next run: this run ends
+				// after the tool turn, and the `continue` below starts the run whose request goes to Codex.
+				agent.endRunAfterTurn();
 				return { content: [{ type: "text", text: "switched" }], details: {} };
 			});
 			const agent: Agent = new Agent({
@@ -714,6 +717,7 @@ describe("Agent", () => {
 			});
 
 			await agent.prompt("switch and fail");
+			await agent.continue();
 
 			expect(lastAssistant(agent)).toMatchObject({
 				stopReason: "error",

@@ -1537,6 +1537,8 @@ export interface UserMessage {
 	historyRewriteAt?: number;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). Never sent to providers. */
+	tag?: string;
 	/** Provider-specific opaque payload used to reconstruct transport-native history. */
 	providerPayload?: ProviderPayload;
 	timestamp: number; // Unix timestamp in milliseconds
@@ -1681,6 +1683,12 @@ export interface AssistantMessage {
 	 * kept missing a soft tool requirement), so no provider request failed.
 	 */
 	errorFromAgentLoop?: boolean;
+	/**
+	 * The turn failed because no credential could give a key when the request was
+	 * made (a thrown `CredentialUnavailableError`): nothing was sent to the
+	 * provider, so a resume can go on with the turn.
+	 */
+	credentialUnavailable?: true;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection

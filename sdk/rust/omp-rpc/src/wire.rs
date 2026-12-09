@@ -3875,6 +3875,8 @@ pub struct AgentEndEvent {
 	pub telemetry: Option<Map<String, Value>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub coverage: Option<Map<String, Value>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stop: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4328,9 +4330,13 @@ pub struct PromptError {
 	pub model: Option<String>,
 	#[serde(rename = "httpStatus", default, skip_serializing_if = "Option::is_none")]
 	pub http_status: Option<i64>,
-	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again.
+	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub code: Option<PromptErrorCode>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub route: Option<String>,
+	#[serde(rename = "retryAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub retry_at_ms: Option<i64>,
 }
 
 /// Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.
@@ -5642,7 +5648,8 @@ pub struct LiveStartParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveStartResult {
-	pub voice: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5657,9 +5664,10 @@ pub struct LiveConnectParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveConnectResult {
-	pub voice: String,
 	#[serde(rename = "sdpAnswer")]
 	pub sdp_answer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6217,6 +6225,12 @@ pub enum PromptErrorCode {
 	CostCap,
 	#[serde(rename = "cyber_policy")]
 	CyberPolicy,
+	#[serde(rename = "model_cooldown")]
+	ModelCooldown,
+	#[serde(rename = "context_overflow")]
+	ContextOverflow,
+	#[serde(rename = "no_route")]
+	NoRoute,
 }
 
 impl PromptErrorCode {
@@ -6225,6 +6239,9 @@ impl PromptErrorCode {
 		match self {
 			Self::CostCap => "cost_cap",
 			Self::CyberPolicy => "cyber_policy",
+			Self::ModelCooldown => "model_cooldown",
+			Self::ContextOverflow => "context_overflow",
+			Self::NoRoute => "no_route",
 		}
 	}
 }
@@ -6940,7 +6957,7 @@ impl Command for SteerSubagentCommand {
 	}
 }
 
-/// Start a live voice session bound to this session; returns the voice in use.
+/// Start a live voice session bound to this session; returns the voice in use, none with `live.provider: openai`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveStartCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6952,7 +6969,7 @@ pub struct LiveStartCommand {
 impl Command for LiveStartCommand {
 	const NAME: &'static str = "live_start";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = String;
+	type Output = Option<String>;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<LiveStartResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.voice)

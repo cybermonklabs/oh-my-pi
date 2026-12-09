@@ -115,7 +115,11 @@ describe("automatic cuts under the cut rule", () => {
 				"providers.cacheRetention": "long",
 			}),
 			// The session reads the cache entry its replies left under the model that wrote them.
-			modelRegistry: { getApiKey: async () => "test-key", find: () => model } as never,
+			modelRegistry: {
+				getApiKey: async () => "test-key",
+				find: () => model,
+				selectorSuppression: () => undefined,
+			} as never,
 		});
 		sessions.push(session);
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);

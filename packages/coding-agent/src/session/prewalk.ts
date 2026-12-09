@@ -93,6 +93,7 @@ export interface PrewalkCoordinatorHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/** The session's requested model (not the temporary serving route), saved and restored across a hand-off. */
 	model(): Model | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
@@ -135,6 +136,12 @@ export interface PrewalkCoordinatorHost {
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
 	localProtocolOptions(): LocalProtocolOptions;
+	/**
+	 * Ends the run in flight at the boundary of its current turn and continues in a new run, whose route hook installs
+	 * the hand-off target as its serving route without mutating the run that made the hand-off. `source` names the
+	 * continuation.
+	 */
+	continueInNewRun(source: string): void;
 }
 
 /** Initial state for prewalk and plan-yolo startup flows. */
@@ -160,6 +167,8 @@ interface PrewalkHandoff {
 /** Coordinates one-way model prewalks and automatic plan-yolo handoffs. */
 
 export type PrewalkRestartResult = "armed" | "reset" | "rejected";
+/** A move a task's own preparation makes ({@link PrewalkCoordinator.movedFor}). */
+export type PrewalkTaskMove = "return" | "escalate";
 export class PrewalkCoordinator {
 	readonly #host: PrewalkCoordinatorHost;
 	#prewalk: Prewalk | undefined;
@@ -171,6 +180,11 @@ export class PrewalkCoordinator {
 	#planYoloArmed = false;
 	#handoff: PrewalkHandoff | undefined;
 	#selectionEpoch = 0;
+	/**
+	 * The move a task's own preparation made ({@link beginAutoTask}'s return of the previous auto handoff, or
+	 * `escalate`'s move to its planner) until a later selection takes the session ({@link releaseHandoff}).
+	 */
+	#taskMove: { task: AgentMessage; kind: PrewalkTaskMove } | undefined;
 	/** The arm whose switch is in flight; `disarm()` clears it to cancel that switch and report it itself. */
 	#switching: Prewalk | undefined;
 	/** The pending arm `prewalk.auto` made, as opposed to a manual or configured one. */
@@ -241,6 +255,7 @@ export class PrewalkCoordinator {
 			this.#clearPrewalkState();
 		}
 		this.#handoff = undefined;
+		this.#taskMove = undefined;
 	}
 
 	/** Retire the outgoing cycle and prepare a configured prewalk for a fresh main session. */
@@ -274,9 +289,10 @@ export class PrewalkCoordinator {
 		);
 	}
 
-	async #restoreSource(handoff: PrewalkHandoff): Promise<void> {
+	/** Returns the session to where `handoff` started; whether the move landed. */
+	async #restoreSource(handoff: PrewalkHandoff): Promise<boolean> {
 		const { model, thinkingLevel } = handoff.restoreTo;
-		if (cfgOffline.get(this.#host.settings) && model.provider !== this.#host.model()?.provider) return;
+		if (cfgOffline.get(this.#host.settings) && model.provider !== this.#host.model()?.provider) return false;
 		const epoch = this.#selectionEpoch;
 		try {
 			// A selection made while the planning model loads owns the session; do not override it.
@@ -289,12 +305,14 @@ export class PrewalkCoordinator {
 			// Temporary selection treats undefined as "keep/default"; restoration must preserve
 			// the original selector, including auto or an explicitly inherited effort.
 			if (restored) this.#host.restoreThinkingLevel(thinkingLevel);
+			return restored;
 		} catch (error) {
 			this.#host.emitNotice(
 				"warning",
 				`Prewalk: could not restore ${model.provider}/${model.id}: ${error instanceof Error ? error.message : String(error)}`,
 				"prewalk",
 			);
+			return false;
 		}
 	}
 
@@ -311,9 +329,9 @@ export class PrewalkCoordinator {
 
 	/**
 	 * Starts a new user task. An auto handoff belongs to the task that armed it, so the session returns to where
-	 * that task started unless a later explicit selection took ownership. An auto arm the previous task never used is
-	 * dropped so this task is judged on its own. Manual and configured arms stay. A retried preparation of the task
-	 * `escalate` moved to its planner keeps that move.
+	 * that task started unless a later explicit selection took ownership ({@link movedFor} names that return). An auto
+	 * arm the previous task never used is dropped so this task is judged on its own. Manual and configured arms stay. A
+	 * retried preparation of the task `escalate` moved to its planner keeps that move.
 	 */
 	async beginAutoTask(task: AgentMessage): Promise<void> {
 		const handoff = this.#handoff;
@@ -324,7 +342,9 @@ export class PrewalkCoordinator {
 		}
 		if (!handoff?.auto) return;
 		this.releaseHandoff();
-		if (this.#onHandoffTarget(handoff)) await this.#restoreSource(handoff);
+		if (this.#onHandoffTarget(handoff) && (await this.#restoreSource(handoff))) {
+			this.#taskMove = { task, kind: "return" };
+		}
 	}
 
 	/**
@@ -403,8 +423,18 @@ export class PrewalkCoordinator {
 				restoreTo: { model: baseline, thinkingLevel: baselineThinkingLevel },
 				escalation: { task, decision },
 			};
+			this.#taskMove = { task, kind: "escalate" };
 		}
 		return decision;
+	}
+
+	/**
+	 * The move `task`'s own preparation made, while no later selection took the session: `return`, the previous
+	 * task's auto handoff returned to its source ({@link beginAutoTask}), or `escalate`, the move to its planner.
+	 * The session reads it when the task is delivered: a run in flight keeps the route it chose before the move.
+	 */
+	movedFor(task: AgentMessage): PrewalkTaskMove | undefined {
+		return this.#taskMove?.task === task ? this.#taskMove.kind : undefined;
 	}
 
 	/** Asks the judge; never rejects. Every judgment logs its latency, so the escalate budget can be checked in use. */
@@ -603,7 +633,7 @@ export class PrewalkCoordinator {
 				`Prewalk: switched to ${target.provider}/${target.id} after first ${actionTool} call; your selection during the switch keeps the session here.`,
 				"prewalk",
 			);
-			this.#steerChecklist();
+			this.#steerChecklist(context.willContinue);
 			return;
 		}
 		if (source) {
@@ -620,10 +650,14 @@ export class PrewalkCoordinator {
 			`Prewalk: switched to ${target.provider}/${target.id} after first ${actionTool} call.`,
 			"prewalk",
 		);
-		this.#steerChecklist();
+		this.#steerChecklist(context.willContinue);
 	}
 
-	#steerChecklist(): void {
+	/**
+	 * Queues the checklist for the hand-off target. A run that goes on after this turn ends at the turn's boundary
+	 * and continues in a new run, whose route hook installs the target (the run that switched keeps its route).
+	 */
+	#steerChecklist(willContinue: boolean): void {
 		this.#host.agent.steer({
 			role: "custom",
 			customType: PREWALK_CHECKLIST_MESSAGE_TYPE,
@@ -632,6 +666,7 @@ export class PrewalkCoordinator {
 			display: false,
 			timestamp: Date.now(),
 		});
+		if (willContinue) this.#host.continueInNewRun("prewalk-handoff");
 	}
 
 	/**
@@ -886,6 +921,9 @@ export class PrewalkCoordinator {
 			display: false,
 			timestamp: Date.now(),
 		});
+		// The approval runs inside the proposal tool's call: the planner's run ends at this turn, and the executor
+		// takes the implementation in a new run (as prewalk's first-write hand-off does).
+		this.#host.continueInNewRun("plan-yolo-handoff");
 		return {
 			content: [{ type: "text", text: `Plan approved. Implementing now with ${planYolo.target.id}.` }],
 			details: { planFilePath, title: resolvedTitle, planExists: true },

@@ -45,6 +45,7 @@ import {
 	disabledProviderIds,
 	enabledProviderModels,
 	formatModelStringWithRouting,
+	formatUnauthenticatedNamedModelsError,
 	modelNotFoundMessage,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
@@ -118,7 +119,13 @@ import type { AuthStorage } from "../session/auth-storage";
 import { promptSourcesForBlocks } from "../session/context-usage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
-import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
+import {
+	type ContinuingSubagents,
+	INTERRUPTED_TURN_ERROR,
+	ownedJobsAbortReason,
+	type TurnAbortKind,
+	turnAbortKind,
+} from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -151,6 +158,7 @@ import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
+import { fromWireSignal, toWireSignal } from "../thread/services/async-jobs-protocol";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
@@ -214,6 +222,7 @@ import {
 	cfgTaskPendingJobs,
 	type TaskPendingJobs,
 	taskEffortCeiling,
+	cfgTaskNamedModelFallback,
 } from "./settings";
 import {
 	cfgTierSubagent,
@@ -365,15 +374,6 @@ function normalizeModelPatterns(value: string | string[] | undefined): string[] 
 		.map(entry => entry.trim())
 		.filter(Boolean);
 }
-
-/**
- * The model session creation started a subagent session on in place of the
- * one it requested, and the `Fallback:` notice saying why
- * (`startupModelFallback`). Kept with the session, not one run, so every
- * monitor that attaches to it (the spawn's, a follow-up turn's, an IRC
- * wake's) reports the substitution whenever that model serves.
- */
-const startupModelFallbacks = new WeakMap<AgentSession, { model: string; reason: string }>();
 
 /** Session-scoped role owning subagent `id`'s retry fallback chain; cold revival reinstalls it under this name. */
 export function subagentRetryFallbackRole(id: string): string {
@@ -577,6 +577,8 @@ export interface ExecutorOptions {
 	detached?: boolean;
 	modelOverride?: string | string[];
 	/** Explicit pre-expansion model role alias selected for this run. */
+	/** {@link modelOverride} is the parent session's model: no request, override or agent definition named one. */
+	modelInherited?: true;
 	modelRole?: string;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
@@ -805,9 +807,18 @@ export interface ExecutorOptions {
 	 * set this false so disposal unregisters them instead of leaving idle peers.
 	 */
 	keepAlive?: boolean;
-	/** Internal ownership handoff for cleanup that outlives the visible Task result. */
+	/**
+	 * Internal ownership handoff for cleanup that outlives the visible Task result. It may be called again
+	 * (`runIsolatedSubprocess` hands on a release of the agent that goes on after its run's end too); each completion
+	 * ends only after the ones before it, so waiting for the last one waits for every one handed on.
+	 */
 	onCleanupDeferred?: (completion: Promise<void>) => void;
-	/** Releases resources retained for a kept-alive agent when its lifecycle ends. */
+	/**
+	 * Releases resources retained for a kept-alive agent when its lifecycle ends. The run's own
+	 * `finalizeSubagentLifecycle` calls it, and awaits it when it adopts nothing, before the run's end goes
+	 * on; the agent lifecycle may call it while that end still runs. A hook for a resource that end still
+	 * uses holds its work until the end is done (`releaseAfterRunEnd`).
+	 */
 	onRelease?: () => Promise<void>;
 	/**
 	 * Takes over releasing the run's IRC wake hold (see `AgentSession.holdIrcWakes`),
@@ -1716,6 +1727,14 @@ interface SubagentRunMonitor {
 	beginStep(): void;
 	/** The abort kind for this run, when an abort was requested. */
 	abortKind(): AbortReason | undefined;
+	/**
+	 * The reason the run's own jobs (its eval `agent()` handles, its workpool batches) are
+	 * cancelled with when the run ends, which their subagents read ({@link turnAbortKind}): the
+	 * manager's shutdown reason when the run was shut down, a cut-off when its caller cut it off
+	 * (its parent's process exit), and a stop for every other end (a stop, a kill, its own limit,
+	 * a finished run).
+	 */
+	ownedJobsAbortReason(): unknown;
 	terminalError(): string | undefined;
 	/** True when the abort carries a precise external reason (signal / wall-clock / budget). */
 	hasExplicitAbortReason(): boolean;
@@ -1915,13 +1934,41 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let sawAssistantMessage = false;
 	let awaitingToolReply = false;
 	let activeSessionAbortPromise: Promise<void> | undefined;
+	/**
+	 * Whether the caller's abort (its signal's reason) cuts the subagent's turn off,
+	 * so `omp --restore` goes on with it, instead of stopping it. A sync run's signal
+	 * is its parent's turn (from adoption on, for a run launched while the call
+	 * streamed), and the subagent follows the parent ({@link turnAbortKind}): any stop
+	 * of the parent's turn (the user's, `/new`, the parent's own budget or time limit)
+	 * stops it too, as does the discard of a launch nobody adopted, and the parent's
+	 * process exit, dispose or shutdown cuts it off, as does the platform's unmarked
+	 * abort reason, which says neither. A detached run's signal is its job's, and the
+	 * owner's cancel of the job stops it.
+	 */
+	let callerCutOff = false;
+
+	/**
+	 * How the run ends, for its session and its own jobs: `shutdown` when the run was shut
+	 * down, a cut-off when its caller cut it off ({@link callerCutOff}), and a stop for every
+	 * other end (a kill, its own budget or time limit, a finished run).
+	 */
+	const runEndKind = (): "shutdown" | TurnAbortKind =>
+		abortReason === "shutdown" ? "shutdown" : abortReason === "signal" && callerCutOff ? "cutOff" : "stop";
 
 	const abortActiveSession = (): Promise<void> => {
 		const session = activeSession;
 		if (!session) return Promise.resolve();
 		// A process shutdown cuts the turn off instead of stopping it: label it as
-		// interrupted so `omp --restore` (and `/restart`) goes on with it.
-		const options = abortReason === "shutdown" ? { reason: INTERRUPTED_TURN_ERROR } : undefined;
+		// interrupted so `omp --restore` (and `/restart`) goes on with it. A caller's
+		// abort that is not a stop cuts it off too ({@link callerCutOff}). The rest
+		// (a kill, this run's own budget or time limit) stop it.
+		const endKind = runEndKind();
+		const options =
+			endKind === "shutdown"
+				? { reason: INTERRUPTED_TURN_ERROR }
+				: endKind === "cutOff"
+					? { cutOff: true }
+					: undefined;
 		activeSessionAbortPromise ??= session.abort(options).catch(error => {
 			logger.debug("Subagent session abort cleanup failed", {
 				error: error instanceof Error ? error.message : String(error),
@@ -2024,13 +2071,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		signal.addEventListener(
 			"abort",
 			() => {
-				// A process ending cuts the run off: background jobs see the manager's
-				// shutdown, a foreground call its owner's interrupted-turn abort.
-				if (!resolved) {
-					const cutOff =
-						signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON || signal.reason === INTERRUPTED_TURN_ERROR;
-					requestAbort(cutOff ? "shutdown" : "signal");
+				if (resolved) return;
+				if (signal.reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON || signal.reason === INTERRUPTED_TURN_ERROR) {
+					requestAbort("shutdown");
+					return;
 				}
+				callerCutOff = args.detached !== true && turnAbortKind(signal.reason) === "cutOff";
+				requestAbort("signal");
 			},
 			{ once: true, signal: listenerSignal },
 		);
@@ -2889,7 +2936,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const attach = (session: AgentSession): (() => void) => {
-		const startupFallback = startupModelFallbacks.get(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -2898,25 +2944,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const publishServingModel = (): void => {
 			const serving = session.servingModel;
 			if (!serving) return;
-			// The startup replacement stays a fallback for the requested model
-			// whenever it serves, including after a runtime hop away and back has
-			// cleared the session's own retry-fallback state. Only its own reason
-			// is reported; a runtime hop's target serves with none.
-			const onStartupFallback = startupFallback !== undefined && serving.modelIdentity === startupFallback.model;
-			const isFallback = serving.isFallback || onStartupFallback;
 			// A model swap moves the window the usage gauge divides by. Without
 			// this the Agent Hub kept the startup model's window while labelling
 			// the row with the fallback that replaced it. Models with no declared
 			// window keep the last known one rather than blanking the gauge.
 			const contextWindow =
 				serving.contextWindow && serving.contextWindow > 0 ? serving.contextWindow : progress.contextWindow;
-			const fallbackReason = onStartupFallback ? startupFallback.reason : undefined;
 			if (
 				serving.selector === progress.resolvedModel &&
 				serving.modelIdentity === progress.resolvedModelIdentity &&
 				serving.thinkingLevel === progress.resolvedThinkingLevel &&
-				(progress.resolvedModelIsFallback ?? false) === isFallback &&
-				fallbackReason === progress.resolvedModelFallbackReason &&
+				(progress.resolvedModelIsFallback ?? false) === serving.isFallback &&
 				contextWindow === progress.contextWindow
 			) {
 				return;
@@ -2924,8 +2962,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.resolvedModel = serving.selector;
 			progress.resolvedModelIdentity = serving.modelIdentity;
 			progress.resolvedThinkingLevel = serving.thinkingLevel;
-			progress.resolvedModelIsFallback = isFallback;
-			progress.resolvedModelFallbackReason = fallbackReason;
+			progress.resolvedModelIsFallback = serving.isFallback;
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
@@ -3044,6 +3081,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// A soft stop that never escalated still identifies as a budget abort so
 		// the lifecycle can park the agent as resumable instead of killing it.
 		abortKind: () => abortReason ?? (budgetStopRequested ? "budget" : undefined),
+		ownedJobsAbortReason: () => ownedJobsAbortReason(runEndKind()),
 		isAbortedRun: () =>
 			abortReason === "signal" ||
 			abortReason === "shutdown" ||
@@ -3308,6 +3346,8 @@ async function driveSessionToResult(
 		}
 	};
 
+	// A run whose route hook let no request go out leaves its stop here; one recorded before this drive is not its.
+	const routeStopAtStart = session.lastRouteStop;
 	// Yields before this index belong to earlier steps (or an earlier turn).
 	let stepYieldStart = recordedYields(monitor.progress).length;
 	try {
@@ -3596,6 +3636,14 @@ async function driveSessionToResult(
 		if (!delivered && refusal && !aborted) {
 			exitCode = 1;
 			error ??= refusal.message;
+		}
+
+		// No route could serve the run (every route cooling past the wait bound, or none that holds the context):
+		// the stop names the route, its cause and its deadline, which is why the run produced no result.
+		const routeStop = session.lastRouteStop;
+		if (!delivered && routeStop !== undefined && routeStop !== routeStopAtStart && !aborted) {
+			exitCode = 1;
+			error ??= routeStop.reason;
 		}
 
 		// A recorded yield that async-result deliveries superseded and the
@@ -3915,7 +3963,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedModelIdentity: progress.resolvedModelIdentity,
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
-		resolvedModelFallbackReason: progress.resolvedModelFallbackReason,
 		resolvedModelRoute: progress.resolvedModelRoute,
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
@@ -4675,10 +4722,15 @@ export async function finalizeSubagentLifecycle(args: {
 	// process exit, so `omp --restore` goes on with the turn the shutdown cut off.
 	// An explicit kill (Agent Hub, RPC `cancel_subagent`, collab, vibe) publishes
 	// the `aborted` tombstone before the run observes its abort, and stays terminal.
+	// The run's end already reaped the session's own jobs with its end kind (the monitor's
+	// `ownedJobsAbortReason`). Each dispose below stops any job the session started after
+	// that reap, except that a shutdown cuts it off.
+	const stopDispose: AgentSessionDisposeOptions = { ownedJobsEnd: "stop" };
 	const resumableAbort =
 		args.abortKind !== "shutdown" && args.keepAlive && args.reviveSession !== null && ref?.status !== "aborted";
 	if (args.aborted && !resumableAbort) {
-		const shutdownDispose = args.abortKind === "shutdown" ? { reason: postmortem.Reason.EXIT } : undefined;
+		const shutdownDispose: AgentSessionDisposeOptions | undefined =
+			args.abortKind === "shutdown" ? { reason: postmortem.Reason.EXIT, ownedJobsEnd: "shutdown" } : undefined;
 		if (ref && ownsRef) {
 			if (shutdownDispose) {
 				try {
@@ -4701,11 +4753,11 @@ export async function finalizeSubagentLifecycle(args: {
 					logger.warn("runSubagent: failed to persist kill tombstone", { id: args.id, error: String(error) });
 					registry.setStatus(args.id, "aborted", ref);
 					registry.detachSession(args.id, ref);
-					await disposeSession();
+					await disposeSession(stopDispose);
 				}
 			}
 		} else {
-			await disposeSession(shutdownDispose);
+			await disposeSession(shutdownDispose ?? stopDispose);
 		}
 		await releaseOwnedResources();
 		return;
@@ -4713,7 +4765,7 @@ export async function finalizeSubagentLifecycle(args: {
 
 	if (!args.keepAlive) {
 		// One-shot helper: dispose and unregister. No IRC, no revival.
-		await disposeSession();
+		await disposeSession(stopDispose);
 		if (ref && ownsRef) registry.unregister(args.id, ref);
 		await releaseOwnedResources();
 		return;
@@ -4722,7 +4774,7 @@ export async function finalizeSubagentLifecycle(args: {
 	// Keep-alive: finished and failed subagents both stay interrogable.
 	// The lifecycle manager owns idle-TTL parking + revival from here on.
 	if (!ref || !ownsRef || !registry.setStatus(args.id, "idle", ref)) {
-		await disposeSession();
+		await disposeSession(stopDispose);
 		await releaseOwnedResources();
 		return;
 	}
@@ -4828,11 +4880,12 @@ function ownAttachedSession(id: string): AgentSession | undefined {
 export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
 	const session = await AgentLifecycleManager.global().ensureLive(options.id);
-	if (!isLocalAgentSession(session)) return runFollowUpTurnOnHome(session, options);
+	if (!isLocalAgentSession(session)) return runFollowUpTurnOnHome(session, withWireSignal(options));
 	// A turn of a main-homed session loads the main thread like a placed run.
 	const endMainRun = isMainThread() ? existingSubagentWorkerPool()?.beginMainRun() : undefined;
 	try {
-		return await driveFollowUpTurn(options, session, startTime);
+		// Main also runs here the follow-ups a worker routes through it, their signal in its wire form.
+		return await driveFollowUpTurn(withLocalSignal(options), session, startTime);
 	} finally {
 		endMainRun?.();
 	}
@@ -4844,7 +4897,7 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
  */
 export async function runFollowUpTurnOnThisThread(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
-	return driveFollowUpTurn(options, await ensureLocalLive(options.id), startTime);
+	return driveFollowUpTurn(withLocalSignal(options), await ensureLocalLive(options.id), startTime);
 }
 
 /**
@@ -5379,14 +5432,8 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			awaitingAssignment: launch !== undefined,
 			systemPrompt: subagentSystemPrompt(inputs, held, launch?.workPoolYieldItems),
 		});
-		let startupModelFallback: CreateAgentSessionResult["startupModelFallback"];
 		created = await settle(creation);
-		({ session, startupModelFallback } = created);
-		// A revive starts on the model its session started on, as an explicit model, so session creation reports
-		// no startup fallback for it: the one the spawn stored is recorded again for the revived session, and its
-		// runs report that model as the fallback, with the same reason, whenever it serves.
-		const startupFallback = startupModelFallback ?? (revive ? spec.startupFallback : undefined);
-		if (startupFallback) startupModelFallbacks.set(session, startupFallback);
+		({ session } = created);
 	} catch (error) {
 		mcpFollower?.dispose();
 		if (creation) launch?.abandon(creation);
@@ -5661,13 +5708,18 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 		inheritedNamedSecrets: live.inheritedNamedSecrets,
 		inheritedSecretKeyDir: live.inheritedSecretKeyDir,
 		assertDispatchModel: live.assertDispatchModel,
-		disableServerSideFallback: live.assertDispatchModel ? true : undefined,
+		disableServerSideFallback:
+			live.assertDispatchModel || spec.exclusiveRetryFallbackRole !== undefined ? true : undefined,
 		...subagentModelOptions(input.model, spec),
 		...(spec.perCallModel
 			? {
 					// Every request stays on an approved model that can run at or below the spawn's effort ceiling.
 					disableModelFallback: true,
 				}
+			: {}),
+		// A named model held to its own list: no configured chain, promotion target or server-side chain.
+		...(spec.exclusiveRetryFallbackRole !== undefined
+			? { exclusiveRetryFallbackRole: spec.exclusiveRetryFallbackRole }
 			: {}),
 		thinkingLevelCeiling: liveEffortCeiling(spec.thinkingLevelCeiling, live.settingsParent),
 		cacheWarming: policy.cacheWarming,
@@ -6196,14 +6248,28 @@ export interface SubagentRunRequest {
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
 export function subagentRunRequest(options: SubagentRunOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
-	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
+	return { options: withWireSignal(options), rootThresholds: settings?.[kRootCompactionThresholds] };
 }
 
 /** Worker entry of a routed run: re-tag the settings mirror, then run here. */
 export function runSubagentRunRequest(request: SubagentRunRequest): Promise<SingleResult> {
 	const settings: SubagentChainSettings | undefined = request.options.settings;
 	if (settings && request.rootThresholds) settings[kRootCompactionThresholds] = request.rootThresholds;
-	return runSubprocessOnThisThread(request.options);
+	return runSubprocessOnThisThread(withLocalSignal(request.options));
+}
+
+/**
+ * `options` as they cross to another thread: their signal aborts there with the wire form
+ * of its reason ({@link toWireSignal}). A symbol cannot cross, and the job manager's
+ * shutdown reason, which cuts a run off, would otherwise arrive as text, which stops it.
+ */
+function withWireSignal<T extends { signal?: AbortSignal }>(options: T): T {
+	return options.signal ? { ...options, signal: toWireSignal(options.signal) } : options;
+}
+
+/** `options` as they arrive from another thread: their signal's reason back from its wire form ({@link fromWireSignal}). */
+function withLocalSignal<T extends { signal?: AbortSignal }>(options: T): T {
+	return options.signal ? { ...options, signal: fromWireSignal(options.signal) } : options;
 }
 
 /**
@@ -6386,6 +6452,15 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		(toolNames === undefined || toolNames.includes("write"));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
+	// `task.namedModelFallback` off: a model a selector named walks only the later entries of its own
+	// list. A role alias keeps its role's chain, an inherited parent model keeps the parent's routing,
+	// and a per-call `model` never falls back at all.
+	const namedModelsOnly =
+		!cfgTaskNamedModelFallback.get(settings) &&
+		modelPatterns.length > 0 &&
+		!options.perCallModelGrants &&
+		!options.modelInherited &&
+		(modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings)) === undefined;
 	const sessionFile = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
@@ -6522,8 +6597,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					null)
 				: undefined;
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
-			const inheritedRetryFallbackChain =
-				configuredModelPatterns.length === 1
+			const inheritedRetryFallbackChain = namedModelsOnly
+				? []
+				: configuredModelPatterns.length === 1
 					? resolveSubagentInheritedRetryFallbackChain(
 							subagentSettings,
 							modelRegistry,
@@ -6540,7 +6616,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				preflightPoolScope?.registry(modelRegistry) ?? modelRegistry,
 				settings,
 				id,
-				{ exactOnly: !!options.perCallModelGrants, allowedProvider },
+				{
+					exactOnly: !!options.perCallModelGrants,
+					allowedProvider,
+					allowParentFallback: !namedModelsOnly,
+				},
 			);
 			if (preflightPoolScope) {
 				// An abort can end our await before the lookup settles. Keep the lease
@@ -6548,12 +6628,41 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				void preflight.catch(() => {}).finally(() => preflightPoolScope.release());
 			}
 			const resolution: ModelOverrideAuthResolution = await awaitAbortable(preflight);
+			if (resolution.unauthenticatedModels && resolution.unauthenticatedModels.length > 0) {
+				throw new Error(formatUnauthenticatedNamedModelsError(resolution.unauthenticatedModels));
+			}
 			const { primaryAuthFailed, warning: modelResolutionWarning } = resolution;
-			// Session creation owns the unavailable model's chain and fallback attribution.
-			const model = primaryAuthFailed ? undefined : resolution.model;
-			const resolvedThinkingLevel = primaryAuthFailed ? undefined : resolution.thinkingLevel;
-			const explicitThinkingLevel = !primaryAuthFailed && resolution.explicitThinkingLevel;
-			const deferModelPatterns = !model && (modelOverride !== undefined || primaryAuthFailed);
+			// A list makes its first model the requested one, with or without a key: a later entry (or the
+			// parent's model) the preflight found working is a candidate of that request, which session creation
+			// installs, not the request itself. The first entry names the model it resolves to among the models with
+			// configured auth, else among every enabled model, as session creation resolves a list: a model with no
+			// credential configured at all is still the requested one.
+			const firstListed =
+				modelPatterns.length > 1 && !options.perCallModelGrants
+					? (resolveModelOverride([modelPatterns[0]], modelRegistry, settings).model ??
+						(typeof modelRegistry.getAll === "function"
+							? resolveModelOverride(
+									[modelPatterns[0]],
+									{
+										getAvailable: () =>
+											enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(settings)),
+									},
+									settings,
+								).model
+							: undefined))
+					: undefined;
+			const servedByLaterEntry =
+				firstListed !== undefined &&
+				resolution.model !== undefined &&
+				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
+			const deferToList = primaryAuthFailed || servedByLaterEntry;
+			const model = deferToList ? undefined : resolution.model;
+			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
+			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
+			// Session creation resolves what dispatch could not: an explicit request
+			// it found no model for, a named model held to its own list, any
+			// requested model without credentials, or a list.
+			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || deferToList);
 			if (cfgOffline.get(settings) && !resolution.model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -6730,7 +6839,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// spawn) never reaches the hand-off, so it never prewalks either.
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk =
+				!perCallModelGrants && !namedModelsOnly && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
@@ -6859,6 +6969,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					thinkingLevel: prewalk.thinkingLevel,
 				},
 				perCallModel: perCallModelGrants !== undefined,
+				exclusiveRetryFallbackRole: namedModelsOnly ? subagentRetryFallbackRole(id) : undefined,
 				taskEffortCeiling: spawnEffortCeiling !== undefined ? true : undefined,
 				keepTodo: prewalk !== undefined,
 				settings: captureSubagentSettings(subagentSettings),
@@ -6872,7 +6983,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				? {
 						kind: "deferred",
 						modelPattern: modelPatterns,
-						modelPatternParentFallback: options.parentActiveModelPattern,
+						// A model held to its own list is never replaced by the parent's.
+						modelPatternParentFallback: namedModelsOnly ? undefined : options.parentActiveModelPattern,
 						modelPatternFallbackRole: subagentRetryFallbackRole(id),
 						modelPatternDefaultFallbackChain: inheritedRetryFallbackChain,
 					}
@@ -7013,16 +7125,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 							? (created.configuredThinkingLevel() ?? null)
 							: undefined;
 					const perCallThinkingLevel = perCallModelGrants ? startedThinkingLevel : undefined;
-					const startupFallback = startupModelFallbacks.get(created);
-					// The spec as the session started: its exact model and the startup fallback that chose it, the
-					// level of a per-call worker or of a spawn whose effort session creation mapped, the overlay a
-					// deferred model resolution installed its retry-fallback role into, and the devices it mounted.
+					// The spec as the session started: its exact requested model (the route serving it is each run's
+					// choice), the level of a per-call worker or of a spawn whose effort session creation mapped, the
+					// overlay a deferred model resolution installed its retry-fallback role into, and the devices it
+					// mounted.
+					const requestedModel = created.requestedModel ?? created.model;
 					const spawnSpec: RuntimeSubagentSpawnSpec = {
 						...spec,
-						model: created.model ? formatModelStringWithRouting(created.model) : null,
-						...(startupFallback
-							? { startupFallback: { model: startupFallback.model, reason: startupFallback.reason } }
-							: {}),
+						model: requestedModel ? formatModelStringWithRouting(requestedModel) : null,
 						thinkingLevel: startedThinkingLevel === undefined ? spec.thinkingLevel : startedThinkingLevel,
 						settings: cache?.settings ?? captureSubagentSettings(subagentSettings),
 						tools: { ...spec.tools, mountedToolNames },
@@ -7036,6 +7146,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					// handler can append entries of its own. The session is an argument so
 					// this closure does not capture `session` (see below).
 					persistSessionInit = started => {
+						// Deferred model resolution installs this role inside createAgentSession,
+						// so read it back from the settings both install paths write.
+						const retryFallback = getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id));
 						const prompt = started.agent.state.systemPrompt;
 						const blocksEqual =
 							spawnPromptState !== undefined && Bun.deepEquals(prompt, spawnPromptState.systemPrompt);
@@ -7069,9 +7182,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 									}
 								: {}),
 							...(spawnEffortCeiling !== undefined && !perCallModelGrants ? { taskEffortCeiling: true } : {}),
-							// Deferred model resolution installs this role inside createAgentSession,
-							// so read it back from the settings both install paths write.
-							retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
+							// A named model held to its own list stays held at a cold revive of a record without a spec.
+							retryFallback:
+								retryFallback && namedModelsOnly ? { ...retryFallback, exclusive: true } : retryFallback,
 							readOnly: isReadOnlyAgent(agent),
 							spawns: spawnsEnv,
 							readSummarize: agent.readSummarize,
@@ -7279,7 +7392,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// refused launch started none, so it reaps none.
 			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
-				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
+				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt, monitor.ownedJobsAbortReason());
 				if (!reap.settled) {
 					deferCleanup(reap.completion);
 					logger.warn("Subagent async job cleanup exceeded its deadline", {
@@ -7314,12 +7427,16 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			if (jobManager) {
 				if (deferredSessionShutdown) {
 					const finalReap = Promise.allSettled([deferredSessionShutdown]).then(async () => {
-						const reap = await jobManager.cancelAndReapOwnerJobs(id, Date.now());
+						const reap = await jobManager.cancelAndReapOwnerJobs(id, Date.now(), monitor.ownedJobsAbortReason());
 						await reap.completion;
 					});
 					lateCleanups.push(finalReap);
 				} else {
-					const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt);
+					const reap = await jobManager.cancelAndReapOwnerJobs(
+						id,
+						cleanupDeadlineAt,
+						monitor.ownedJobsAbortReason(),
+					);
 					if (!reap.settled) {
 						deferCleanup(reap.completion);
 						logger.warn("Subagent async job cleanup exceeded its deadline after session shutdown", {

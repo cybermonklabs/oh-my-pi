@@ -301,9 +301,10 @@ export async function invokeJsTool(
 		if (pending.settled) return;
 		pending.aborted = true;
 		pending.settled = true;
-		const error = abortReasonError(options.signal?.reason, "Tool invocation aborted");
-		for (const call of pending.toolCalls.values()) call.controller.abort(error);
-		reject(error);
+		// Keep the caller's stop/cut-off kind on delegated calls.
+		const reason = options.signal?.reason;
+		for (const call of pending.toolCalls.values()) call.controller.abort(reason);
+		reject(abortReasonError(reason, "Tool invocation aborted"));
 	};
 	if (options.signal?.aborted) onAbort();
 	else options.signal?.addEventListener("abort", onAbort, { once: true });
@@ -533,18 +534,20 @@ async function runOnce(
 		const awaitingHost = pending.toolCalls.size > 0 || pending.heldResult !== undefined;
 		// Stop delegated work at once — this is what kills spawned subagents —
 		// and refuse further bridge calls so the drain below stays bounded to
-		// phases that had already started.
+		// phases that had already started. Delegated work aborts with the cell's
+		// own reason, not `abortError`: a sync subagent reads from it whether its
+		// parent's turn was stopped or cut off (the process exiting).
 		pending.aborted = true;
 		pending.unwound = Promise.withResolvers<void>();
 		// The worker already finished the run; only its host calls were left.
 		if (pending.heldResult) pending.unwound.resolve();
-		for (const call of pending.toolCalls.values()) call.controller.abort(abortError);
+		for (const call of pending.toolCalls.values()) call.controller.abort(reason);
 		// A critical host phase ignores its abort once started (isolation
 		// worktree setup, merge/cherry-pick). Settling the cell now would
 		// return it on top of a git operation still in progress, so wait
 		// for it first.
 		const drained = pending.deferDepth > 0 ? pending.deferDrained?.promise : undefined;
-		const stop = { error: abortError, during, awaitingHost };
+		const stop = { error: abortError, reason, during, awaitingHost };
 		if (drained) {
 			void drained.then(() => stopAbortedRun(session, pending, stop));
 			return;
@@ -882,7 +885,7 @@ function describeRunningCalls(pending: PendingRun): string | undefined {
 async function stopAbortedRun(
 	session: JsSession,
 	pending: PendingRun,
-	stop: { error: Error; during: string | undefined; awaitingHost: boolean },
+	stop: { error: Error; reason: unknown; during: string | undefined; awaitingHost: boolean },
 ): Promise<void> {
 	if (pending.settled || session.state === "dead") return;
 	const { error, during } = stop;
@@ -903,10 +906,20 @@ async function stopAbortedRun(
 			return;
 		}
 	}
-	await killSessionFor(session, new JsRunStoppedError(error, true, during), { force: true });
+	await killSessionFor(session, new JsRunStoppedError(error, true, during), { force: true, abortReason: stop.reason });
 }
 
-async function killSessionFor(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
+interface KillSessionOptions {
+	force: boolean;
+	/**
+	 * What the runs' bridged host calls abort with; `error` without one. A cell's abort
+	 * passes its signal's own reason, so a sync subagent of another run on the same
+	 * runtime stops or is cut off as the cell's turn was.
+	 */
+	abortReason?: unknown;
+}
+
+async function killSessionFor(session: JsSession, error: Error, options: KillSessionOptions): Promise<void> {
 	if (sessions.get(session.sessionKey) === session) {
 		sessions.delete(session.sessionKey);
 		lostSessions.set(session.sessionKey, new Set(session.ownerIds));
@@ -914,7 +927,7 @@ async function killSessionFor(session: JsSession, error: Error, options: { force
 	await killSession(session, error, options);
 }
 
-async function killSession(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
+async function killSession(session: JsSession, error: Error, options: KillSessionOptions): Promise<void> {
 	if (session.state === "dead") return;
 	session.state = "dead";
 	for (const toolSession of session.stateSessions) {
@@ -929,7 +942,7 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 	for (const pending of session.pending.values()) pending.aborted = true;
 	// Stop delegated host work at once; the runtime itself goes next.
 	for (const pending of session.pending.values()) {
-		for (const call of pending.toolCalls.values()) call.controller.abort(error);
+		for (const call of pending.toolCalls.values()) call.controller.abort(options.abortReason ?? error);
 	}
 	// Settle the runs only once the runtime is gone and everything it sent before has been handled:
 	// a cell's last output (often the only clue why it was killed) belongs to the cancelled run, and

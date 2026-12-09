@@ -238,7 +238,21 @@ export class RpcPromptResults {
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		// A run its route hook ended before any request carries the stop (on its `agent_end`; a pause has none): a
+		// cooling route is a retryable outcome with its route and deadline, not a completed run.
+		const stop = event.type === "agent_end" ? event.stop : undefined;
+		const outcome = stop
+			? {
+					status: "error" as const,
+					error: {
+						message: stop.reason,
+						retryable: stop.retryable,
+						code: stop.code,
+						route: stop.route,
+						...(stop.retryAtMs !== undefined ? { retryAtMs: stop.retryAtMs } : {}),
+					},
+				}
+			: (this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages));
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {

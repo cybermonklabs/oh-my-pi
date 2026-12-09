@@ -116,16 +116,109 @@ export interface AgentPreModelCallStop {
 export type AgentPreModelCallResult = AgentPreModelCallStop | undefined;
 
 /**
+ * What a pre-model-call gate is told about the request it gates ({@link AgentBeforeModelCall}).
+ */
+export interface AgentModelCall {
+	/** The route the request goes to: the run's model. */
+	model: Model;
+	/**
+	 * True when the request opens a new turn after a turn of this run ended: no turn is open, the run has had a reply
+	 * (so this is not the run's first request after its route was chosen), and the request is not the rest of the turn
+	 * that reply left open. False for a re-sample or retry inside an open turn (a Harmony re-sample) and for a
+	 * continuation of the same turn: a re-sample of a paused reply (`pause_turn`), also once the tool calls it carried
+	 * ran, the continuation after a reply cut at its output limit, a soft tool requirement's forced turn, the nudge
+	 * after a tool call leaked as text, whatever steer or aside joins it. A gate that stops here ends the run as a turn
+	 * boundary does: the turn's input is recorded, no turn is left open, and a host can go on in a new run, whose route
+	 * hook chooses again.
+	 */
+	turnBoundary: boolean;
+}
+
+/**
  * A pre-model-call gate. Return {@link AgentPreModelCallStop} to refuse the
- * request, or nothing to proceed; the signal aborts with the run.
+ * request, or nothing to proceed; the signal aborts with the run. `call`
+ * names the request's route and whether it opens a new turn.
  */
 export type AgentBeforeModelCall = (
 	context: Context,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	call: AgentModelCall,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
 /** The tool-call shape a {@link SoftToolRequirement} inspects. */
 export type SoftToolCall = { name: string; arguments?: Record<string, unknown> };
+
+/**
+ * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`, or the stop an
+ * {@link AgentRouteChange} returns). The run's `agent_end` carries it (`stop`), so every caller that started the run
+ * reads one code:
+ * - `model_cooldown`: every route the run may take is cooling, and the soonest cooldown (`route`, until
+ *   `retryAtMs`) ends past the host's wait bound. Retryable: the same input can go once the cooldown ends.
+ * - `context_overflow`: the route the run chose (`route`) cannot hold the run's history, compacted or not.
+ * - `no_route`: no route the run may take can serve it and none is cooling: each is above the run's effort cap or
+ *   held back by the host's own tests, and none lacks only a key. `route` names the model the run was asked for.
+ */
+export interface AgentRouteStop {
+	code: "model_cooldown" | "context_overflow" | "no_route";
+	/** Owner-facing text naming the route, and its deadline for a cooldown. */
+	reason: string;
+	/** Whether the same input may be sent again later and succeed (a cooldown ends by its time). */
+	retryable: boolean;
+	/**
+	 * The route the stop names (`provider/id` with its `@upstream`): the cooldown that ends soonest, the route chosen,
+	 * or, for `no_route`, the model the run was asked for.
+	 */
+	route: string;
+	/** When that cooldown ends (epoch ms), for `model_cooldown`. */
+	retryAtMs?: number;
+}
+
+/**
+ * The route that serves one run, as a host's route hook answers it ({@link AgentRouteHook}):
+ * - `model`: every request of the run goes to `model`, at `thinkingLevel` when the key is present (`undefined`
+ *   there: no effort, for a model without reasoning or a route run with reasoning off), with reasoning turned off
+ *   when `disableReasoning` is true (an explicit `off`) and on otherwise. Answering the agent's own model object keeps
+ *   the route, and keeps its effort unless `thinkingLevel` is present; any other model object installs it for the run.
+ * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
+ * - `blocked`: no route can serve within the host's bound; the run ends where it would send its first request, as a
+ *   gate stop does ({@link AgentPreModelCallStop}): its input is recorded and nothing is sent (a resumed tail of
+ *   unpaired tool calls runs first, so their results pair with them). Its `agent_end` carries `stop`.
+ */
+export type AgentRouteChoice =
+	| { model: Model; thinkingLevel?: Effort; disableReasoning?: boolean }
+	| { wait: number }
+	| { blocked: AgentRouteStop };
+
+/** What a route hook is asked: the model the agent holds, and the run's abort signal. */
+export interface AgentRouteRequest {
+	model: Model;
+	signal: AbortSignal;
+}
+
+/**
+ * Chooses the route that serves a run; asked once per run, before its first request. A hook that answers at once (a
+ * choice, not a `Promise`) that keeps the agent's route adds no asynchronous step before that request.
+ */
+export type AgentRouteHook = (request: AgentRouteRequest) => AgentRouteChoice | Promise<AgentRouteChoice>;
+
+/**
+ * Called once a run installed a route other than the agent's model (the agent already holds `to` and its effort).
+ * The host makes its own state follow the switch (provider sessions, prompt cache key, system prompt), and leaves
+ * the agent's messages as the history the run goes on from: the history rebuilt for `to`, compacted to fit it. A
+ * stop it returns (`to` cannot hold that history) ends the run as a `blocked` answer does, before any request.
+ */
+export type AgentRouteChange = (change: {
+	from: Model;
+	to: Model;
+	signal: AbortSignal;
+}) => Promise<AgentRouteStop | undefined | void>;
+
+/**
+ * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed,
+ * is the history the run started from, rebuilt for the new route: the run's context becomes it followed by the run's
+ * new messages.
+ */
+export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: AgentRouteStop };
 
 /**
  * A soft tool requirement: the host wants `toolName` called before the loop
@@ -551,6 +644,27 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	getToolContext?: (toolCall?: ToolCallContext) => AgentToolContext | undefined;
 
 	/**
+	 * Chooses the route that serves this run, once, before anything else the run does that a route bears on: before
+	 * the run's first steering dequeue, the tool calls of a resumed tail and its first provider call, so the run has
+	 * recorded and emitted none of its messages yet. The route then stays fixed for the run: provider state, the
+	 * prompt cache key, tools and the system prompt follow the model. `wait` sleeps under the run's signal and asks
+	 * again; `blocked` ends the run where it would make its first provider call, as a gate stop does (its input
+	 * recorded, nothing sent), after the tool calls of a resumed tail, so their results pair with them: the steering
+	 * and follow-ups queued for it are taken and recorded as its input too, after those results, and its `agent_end`
+	 * carries the stop ({@link AgentRouteStop}); `history` replaces
+	 * the run's starting history, so the context becomes `history` followed by the run's new messages. An answer given
+	 * at once (not a `Promise`) is read in the same step, so the run takes no asynchronous step for it.
+	 */
+	chooseRoute?: (signal: AbortSignal | undefined) => AgentRunRoute | Promise<AgentRunRoute>;
+
+	/**
+	 * Read after each turn ends ({@link onTurnEnd} included): true ends the run there, before another model call, as an
+	 * elapsed {@link deadline} does. The host goes on in a new run, whose {@link chooseRoute} chooses again: a
+	 * hand-off to another model at a turn boundary takes effect at a run boundary, so no route changes inside a run.
+	 */
+	endsRunAfterTurn?: () => boolean;
+
+	/**
 	 * Refreshes prompt/tool context from live session state before each model call.
 	 * Use this when tool availability or the system prompt can change mid-turn.
 	 *
@@ -574,7 +688,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * dialect prompt injection. Returning {@link AgentPreModelCallStop} ends
 	 * the stream without emitting `turn_start`, so no turn is left open and no
 	 * request is billed. Return nothing to proceed. The signal aborts when
-	 * the run is canceled or its deadline expires.
+	 * the run is canceled or its deadline expires. The call ({@link AgentModelCall})
+	 * names the request's route and whether it opens a new turn: a gate that hands
+	 * the task to another model in a new run stops only where `turnBoundary` is true.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
 
@@ -1339,6 +1455,8 @@ export type AgentEvent =
 			/** Present iff `AgentTelemetryConfig` was supplied on this run. */
 			telemetry?: AgentRunSummary;
 			coverage?: AgentRunCoverage;
+			/** Set when the run's route hook let no request go out ({@link AgentRouteStop}). */
+			stop?: AgentRouteStop;
 	  }
 	// Turn lifecycle - a turn is one assistant response + any tool calls/results
 	| { type: "turn_start" }

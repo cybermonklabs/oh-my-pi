@@ -1,16 +1,40 @@
 import { deserialize, serialize } from "bun:jsc";
 import * as path from "node:path";
-import type { ApiKeyResolver, FetchImpl, ResolvedApiKey, UsageProvider } from "@oh-my-pi/pi-ai";
-import { type AuthApiKeyOptions, type AuthPeekOptions, oauthAccountKey } from "@oh-my-pi/pi-ai/auth-storage";
+import type {
+	ApiKeyResolution,
+	ApiKeyResolver,
+	FetchImpl,
+	ResolvedApiKey,
+	SessionsApi,
+	UsageProvider,
+} from "@oh-my-pi/pi-ai";
+import { resolvedApiKeyBearer } from "@oh-my-pi/pi-ai/auth-retry";
+import {
+	type AuthApiKeyOptions,
+	type AuthPeekOptions,
+	type DisabledCredentialSummary,
+	isRecoverableDisabledCredential,
+	oauthAccountKey,
+} from "@oh-my-pi/pi-ai/auth-storage";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { getProviderHooks, type ProviderHooks, setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
-import { registerOAuthProvider, unregisterOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import {
+	providerPauseReason,
+	registerOAuthProvider,
+	unregisterOAuthProvider,
+	unregisterOAuthProviders,
+} from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
-import { MissingApiKeyError, OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
+import {
+	AccountPoolUnavailableError,
+	CredentialUnavailableError,
+	MissingApiKeyError,
+	OAuthRefreshUnavailableError,
+} from "@oh-my-pi/pi-ai/error";
 import type {
 	Api,
 	Context,
@@ -92,7 +116,7 @@ import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-refere
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
 import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
-import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isBunTestRuntime, logger, untilAborted, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
@@ -100,7 +124,12 @@ import { redactUrlForLog } from "../utils/redact-url";
 import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
-import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
+import {
+	ApiKeyCommandError,
+	type ApiKeyResolverModel,
+	type ApiKeyResolverOptions,
+	createApiKeyResolver,
+} from "./api-key-resolver";
 import { ConfigError, type ConfigFile, type LoadResult } from "./config-file";
 import {
 	buildCustomModelOverlay,
@@ -112,6 +141,7 @@ import {
 	resolveModelOverrideWithAliases,
 } from "./custom-models";
 import {
+	commandFailureRetryAfterMs,
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,
 	invalidateCommandConfig,
@@ -478,6 +508,48 @@ function tagModel<T>(row: Model<Api>, key: symbol, state: T): T {
  */
 type ModifyModelsHook = (models: Model<Api>[], credentials: OAuthCredentials) => Model<Api>[];
 
+/**
+ * Why a provider's stored credentials may give a key again: `cannot-serve`, they
+ * exist but none can serve now; `unreadable`, the store could not tell, since its
+ * lookup of disabled credentials failed.
+ */
+type StoredCredentialsOutage = "cannot-serve" | "unreadable";
+
+/**
+ * Providers {@link permitsIdentityOrWarn} already warned about. The set belongs to the
+ * module, so every registry and the worker auth handler of a thread share it: one
+ * warning per provider in each thread (a worker thread loads its own copy of the module).
+ */
+const warnedUnreadablePools = new Set<string>();
+
+/**
+ * `sessions.permitsIdentity(provider, sessionId, identityKey)`, or false when the
+ * `SessionsApi` lacks that optional method (a custom implementation may): it then
+ * cannot tell whether the session's account pool holds the identity. The first such
+ * answer for `provider` in this thread logs a warning.
+ */
+export function permitsIdentityOrWarn(
+	sessions: SessionsApi,
+	provider: string,
+	sessionId: string,
+	identityKey: string | undefined,
+): boolean {
+	if (sessions.permitsIdentity) return sessions.permitsIdentity(provider, sessionId, identityKey);
+	if (!warnedUnreadablePools.has(provider)) {
+		warnedUnreadablePools.add(provider);
+		logger.warn(
+			"Session account pool cannot be read for disabled logins (its SessionsApi has no permitsIdentity); a missing key does not wait for them",
+			{ provider, sessionId },
+		);
+	}
+	return false;
+}
+
+/** Forget the providers {@link permitsIdentityOrWarn} warned about. Test-only. */
+export function resetUnreadablePoolWarningsForTests(): void {
+	warnedUnreadablePools.clear();
+}
+
 function getDisabledProviderIdsFromSettings(settingsInstance?: Settings): Set<string> {
 	try {
 		return new Set(cfgDisabledProviders.get(settingsInstance ?? settings));
@@ -580,8 +652,6 @@ interface EndpointProbeTarget {
 export interface ModelRegistryRefreshOptions {
 	/** Explicit user refresh: re-mint command credentials and bypass implicit local discovery cooldowns. */
 	refreshCommandCredentials?: boolean;
-	/** Keep the cooldowns {@link ModelRegistry.suppressSelector} recorded instead of clearing them. */
-	keepSuppressedSelectors?: boolean;
 }
 
 /** Authentication material returned to legacy extensions for one model request. */
@@ -708,7 +778,8 @@ export class ModelRegistry {
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
-	#suppressedSelectors: Map<string, number> = new Map();
+	/** Each cooling route's cooldown ({@link SelectorCooldown}); the model router writes them (`model-router.ts`). */
+	#suppressedSelectors: Map<string, SelectorCooldown> = new Map();
 	#backgroundRefresh?: Promise<void>;
 	/** When the last catalog refresh that may reach the network started; undefined until one runs. */
 	#lastOnlineRefreshAt?: number;
@@ -1066,7 +1137,14 @@ export class ModelRegistry {
 		if (this.#mirrorListeners.size === 0) this.#mirroredDiscovery = discovery;
 		this.#mirrorListeners.add(listener);
 		return {
-			snapshot: { seq: this.#mirrorSeq, changes: [...this.#runtimeRegistrations], discovery },
+			snapshot: {
+				seq: this.#mirrorSeq,
+				changes: [
+					...this.#runtimeRegistrations,
+					{ kind: "cooldowns", entries: [...this.#suppressedSelectors], seq: this.#mirrorSeq },
+				],
+				discovery,
+			},
 			unsubscribe: () => {
 				this.#mirrorListeners.delete(listener);
 			},
@@ -1120,6 +1198,14 @@ export class ModelRegistry {
 				// Local caches only: forwarding to the owner would echo the invalidation back.
 				if (change.provider === undefined) invalidateAllCommandConfigs();
 				else this.#invalidateLocalProviderCommandConfigs(change.provider);
+				return;
+			case "cooldowns":
+				// The owner's cooldowns beside this mirror's own: one this mirror recorded that has not reached the
+				// owner yet stands until a cooldown of the owner's replaces it.
+				for (const [key, entry] of change.entries) this.#adoptOwnerCooldown(key, entry);
+				return;
+			case "clearCooldowns":
+				this.#suppressedSelectors.clear();
 				return;
 		}
 	}
@@ -1260,7 +1346,7 @@ export class ModelRegistry {
 		// network for catalogs" — the unscoped model hub opens with that strategy
 		// as a background reconcile, and must not spawn `!command` helpers.
 		this.#reloadStaticModelsForRefresh(options);
-		if (!options?.keepSuppressedSelectors) this.#suppressedSelectors.clear();
+		this.#dropExpiredSuppressedSelectors();
 		if (strategy !== "offline") this.#lastOnlineRefreshAt = Date.now();
 		const probes = strategy === "offline" ? undefined : this.#probeEndpointTypes();
 		await this.#refreshRuntimeDiscoveries(
@@ -1580,9 +1666,8 @@ export class ModelRegistry {
 		}
 		if (this.#lastOnlineRefreshAt !== undefined && Date.now() - this.#lastOnlineRefreshAt >= DEFAULT_CACHE_TTL_MS) {
 			// Providers whose cache is still fresh (another process refreshed them)
-			// replay it; only expired ones fetch. Opening a picker lifts no
-			// retry-fallback cooldown.
-			this.#startBackgroundRefresh("online-if-uncached", { keepSuppressedSelectors: true });
+			// replay it; only expired ones fetch.
+			this.#startBackgroundRefresh("online-if-uncached");
 			await this.#backgroundRefresh;
 			changed = true;
 		}
@@ -1641,11 +1726,7 @@ export class ModelRegistry {
 		// other explicit callers) pass refreshCommandCredentials to re-mint
 		// `!command` keys and headers for this provider.
 		this.#reloadStaticModelsForRefresh(options, providerId);
-		for (const selector of this.#suppressedSelectors.keys()) {
-			if (selector.startsWith(`${providerId}/`)) {
-				this.#suppressedSelectors.delete(selector);
-			}
-		}
+		this.#dropExpiredSuppressedSelectors(providerId);
 		await this.#refreshRuntimeDiscoveries(
 			strategy,
 			new Set([providerId]),
@@ -5309,13 +5390,118 @@ export class ModelRegistry {
 
 	/**
 	 * Whether the provider's configured API key is resolved from a command.
+	 * False for a disabled provider, which gets no credential at all.
 	 *
 	 * Callers use this to distinguish the registry's command-first resolver
 	 * path from lower-priority credentials in {@link authStorage}.
 	 */
 	hasCommandBackedApiKey(provider: string): boolean {
+		if (this.#isProviderDisabled(provider)) return false;
 		const keyConfig = this.#customProviderApiKeys.get(provider);
 		return isCommandConfigValue(keyConfig);
+	}
+
+	/**
+	 * Whether a missing key for the provider means its `!command` apiKey produced
+	 * nothing, which a turn's request reports retryably ({@link turnResolver}).
+	 * False for a provider whose catalog dispatches without a key instead.
+	 */
+	retriesFailedCommandKey(provider: string): boolean {
+		return (
+			this.hasCommandBackedApiKey(provider) &&
+			providerPauseReason(provider) === undefined &&
+			!this.#isKeylessProvider(provider) &&
+			!getProviderDefinition(provider)?.allowsMissingApiKey
+		);
+	}
+
+	/**
+	 * Whether a missing key for the provider may come back without the user
+	 * configuring one: its `!command` apiKey produced nothing
+	 * ({@link retriesFailedCommandKey}), or its stored credentials exist but none
+	 * can serve now ({@link #storedCredentialsOutage}). A turn's request
+	 * reports such a key retryably ({@link turnResolver}).
+	 */
+	async missingKeyMayRecover(provider: string, sessionId?: string, signal?: AbortSignal): Promise<boolean> {
+		return (
+			this.retriesFailedCommandKey(provider) ||
+			(await this.#storedCredentialsOutage(provider, sessionId, signal)) !== undefined
+		);
+	}
+
+	/**
+	 * Why the provider's stored credentials may give a key again, if they may:
+	 * `cannot-serve` when they exist but could not serve a request: an active row
+	 * that resolved no key, or an OAuth credential a failure disabled
+	 * ({@link isRecoverableDisabledCredential}) that the user has not
+	 * since removed or replaced. A new login, here or in another session sharing
+	 * the store, brings such a credential back, so a turn waits for it; an account
+	 * whose latest teardown was the user's own (a logout), or a provider that never
+	 * had a credential, does not count: the user chose that, and no key comes back
+	 * until they log in again, so waiting would only delay the error. A user's
+	 * removal covers the same account only: removing one account of a provider
+	 * leaves another account's failure recoverable.
+	 * Only active credentials and failure identities the session's pool permits count
+	 * ({@link #poolHoldsTombstone}).
+	 * A tombstone lookup that fails is `unreadable`, since the store could not tell;
+	 * one the caller aborted does not count. Undefined for a disabled provider (in
+	 * settings, or paused by its auth rules: no key comes back until the user or the
+	 * rules change) and for one whose catalog dispatches without a key.
+	 */
+	async #storedCredentialsOutage(
+		provider: string,
+		sessionId?: string,
+		signal?: AbortSignal,
+	): Promise<StoredCredentialsOutage | undefined> {
+		if (
+			this.#isProviderDisabled(provider) ||
+			providerPauseReason(provider) !== undefined ||
+			this.#isKeylessProvider(provider) ||
+			getProviderDefinition(provider)?.allowsMissingApiKey
+		)
+			return undefined;
+		if (
+			this.authStorage.credentials
+				.list(provider)
+				.some(row => sessionId === undefined || this.authStorage.sessions.permits(provider, sessionId, row.id))
+		)
+			return "cannot-serve";
+		let tombstones: DisabledCredentialSummary[];
+		try {
+			tombstones = await this.authStorage.credentials.listDisabled(provider, signal);
+		} catch (error) {
+			if (signal?.aborted) return undefined;
+			logger.debug("Disabled credential lookup failed; treating the missing key as recoverable", {
+				provider,
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return "unreadable";
+		}
+		return tombstones.some(
+			failure =>
+				isRecoverableDisabledCredential(failure, tombstones) &&
+				(sessionId === undefined || this.#poolHoldsTombstone(provider, sessionId, failure)),
+		)
+			? "cannot-serve"
+			: undefined;
+	}
+
+	/**
+	 * Whether `sessionId`'s account pool for `provider` holds the account of the
+	 * disabled login `failure`. `sessions.permits` comes first: it permits every
+	 * credential of an unrestricted session, and in a restricted one no login outside
+	 * the pool, but it may refuse a disabled login inside it (the built-in one reads
+	 * active rows only). `sessions.permitsIdentity` then places the login by its
+	 * account; a `SessionsApi` without it cannot, so the login does not count, a
+	 * missing key ends the turn, and one warning per provider in each thread says why
+	 * ({@link permitsIdentityOrWarn}).
+	 */
+	#poolHoldsTombstone(provider: string, sessionId: string, failure: DisabledCredentialSummary): boolean {
+		const sessions = this.authStorage.sessions;
+		return (
+			sessions.permits(provider, sessionId, failure.id) ||
+			permitsIdentityOrWarn(sessions, provider, sessionId, failure.identityKey)
+		);
 	}
 
 	getDiscoverableProviders(): string[] {
@@ -5570,19 +5756,89 @@ export class ModelRegistry {
 	 * session id (`resolver(model, sessionId)`) which derives `baseUrl`/`modelId`
 	 * from the model. Callers that need the initial key for a guard can call
 	 * `resolveApiKeyOnce(resolver)`.
+	 *
+	 * For a provider whose apiKey is a `!command`, the initial resolve settles as
+	 * soon as the request's signal aborts instead of waiting on the command. Other
+	 * providers resolve as before: a request already scheduled when its signal
+	 * aborts still gets its key.
 	 */
 	resolver(provider: string, options?: ApiKeyResolverOptions): ApiKeyResolver;
 	resolver(model: ApiKeyResolverModel, sessionId?: string): ApiKeyResolver;
 	resolver(target: string | ApiKeyResolverModel, optionsOrSessionId?: ApiKeyResolverOptions | string): ApiKeyResolver {
 		const options = typeof optionsOrSessionId === "string" ? { sessionId: optionsOrSessionId } : optionsOrSessionId;
-		if (typeof target === "string") {
-			return createApiKeyResolver(this, target, options);
-		}
-		return createApiKeyResolver(this, target.provider, {
-			...options,
-			baseUrl: target.baseUrl,
-			modelId: target.id,
-		});
+		const provider = typeof target === "string" ? target : target.provider;
+		const resolve =
+			typeof target === "string"
+				? createApiKeyResolver(this, target, options)
+				: createApiKeyResolver(this, target.provider, { ...options, baseUrl: target.baseUrl, modelId: target.id });
+		return this.settleCommandKeyOnAbort(provider, resolve);
+	}
+
+	/**
+	 * `resolve` with {@link resolver}'s abort handling: for a provider whose apiKey
+	 * is a `!command`, the initial resolve settles as soon as the request's signal
+	 * aborts instead of waiting on the command. Other providers get `resolve`
+	 * itself. A registry view that builds its own resolvers wraps them with this.
+	 */
+	settleCommandKeyOnAbort(provider: string, resolve: ApiKeyResolver): ApiKeyResolver {
+		if (!this.hasCommandBackedApiKey(provider)) return resolve;
+		return async ctx => (ctx.error === undefined ? untilAborted(ctx.signal, async () => resolve(ctx)) : resolve(ctx));
+	}
+
+	/**
+	 * The {@link resolver} for an agent turn's requests. When the initial resolve
+	 * finds no key that may come back ({@link failCommandKeyRetryably}), it throws
+	 * a {@link CredentialUnavailableError} instead of returning no key, so the
+	 * turn fails retryably and turn recovery resolves again. Other callers keep
+	 * {@link resolver}, where such a request fails at once as a missing key.
+	 */
+	turnResolver(model: ApiKeyResolverModel, sessionId?: string): ApiKeyResolver {
+		return this.failCommandKeyRetryably(model.provider, this.resolver(model, sessionId), sessionId);
+	}
+
+	/**
+	 * `resolve` as {@link turnResolver} hands it out. An initial resolve that
+	 * finds no key throws a transient {@link CredentialUnavailableError} when the
+	 * key may come back without the user configuring one:
+	 * - the provider's apiKey is a `!command` that produced nothing ({@link ApiKeyCommandError});
+	 * - the provider's stored credentials exist but none can serve now, or the store
+	 *   could not tell ({@link #storedCredentialsOutage}), also when the session's OAuth
+	 *   account pool has no account that can serve ({@link AccountPoolUnavailableError},
+	 *   kept as `cause`). A pool whose credentials the user removed fails for good.
+	 * A registry view that builds its own resolvers wraps them with this.
+	 */
+	failCommandKeyRetryably(provider: string, resolve: ApiKeyResolver, sessionId?: string): ApiKeyResolver {
+		return async ctx => {
+			let resolved: ApiKeyResolution;
+			try {
+				resolved = await resolve(ctx);
+			} catch (error) {
+				if (
+					ctx.error === undefined &&
+					error instanceof AccountPoolUnavailableError &&
+					(await this.#storedCredentialsOutage(provider, sessionId, ctx.signal)) !== undefined
+				) {
+					throw new CredentialUnavailableError(error.message, { cause: error });
+				}
+				throw error;
+			}
+			if (ctx.error !== undefined || resolvedApiKeyBearer(resolved) !== undefined) return resolved;
+			if (this.retriesFailedCommandKey(provider)) {
+				throw new ApiKeyCommandError(
+					provider,
+					commandFailureRetryAfterMs(this.#customProviderApiKeys.get(provider)),
+				);
+			}
+			const outage = await this.#storedCredentialsOutage(provider, sessionId, ctx.signal);
+			if (outage !== undefined) {
+				throw new CredentialUnavailableError(
+					outage === "unreadable"
+						? `No API key for provider: ${provider} (its stored credentials could not be read)`
+						: `No API key for provider: ${provider} (its stored credentials are disabled or cannot serve now)`,
+				);
+			}
+			return resolved;
+		};
 	}
 
 	async #peekApiKeyForProvider(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
@@ -6052,48 +6308,121 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp.
+	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp, for `cause`
+	 * (why it cools: the text a turn that cannot wait for it ends with), and return the cooldown that stands
+	 * for it. The model router (`model-router.ts`) is the writer. `walkOnly` records a cooldown only walks read
+	 * ({@link SelectorCooldown.walkOnly}). Of two cooldowns of one selector, a running one that holds every request
+	 * stands over a walk-only one, of two of one kind the later deadline stands, and one that has ended replaces
+	 * none, here and at the owner, which receives every worker's write and compares it with its own record, so a
+	 * shorter cooldown that arrives last never shortens a longer one of its kind. Every thread of the process reads
+	 * one record: a worker's mirror sends every write to its owner, whatever its own record holds, and keeps the
+	 * owner's answer, the cooldown that stands there (one another thread recorded included, before the owner's change
+	 * reaches the mirror), and the owner sends each cooldown it keeps to every mirror (`cooldowns` changes), so a
+	 * subagent in a worker thread and its root see each other's cooldowns. A mirror keeps, of the owner's cooldown
+	 * and its own for each selector, the one that stands: an owner change sent before the worker's write reached the
+	 * owner never hides that write, nor drops the owner's answer to it. A mirror whose link to the owner closed or
+	 * timed out keeps, of its own cooldown and the write, the one that stands.
 	 */
-	suppressSelector(selector: string, untilMs: number): void {
-		this.#suppressedSelectors.set(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-			untilMs,
-		);
+	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown {
+		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		const standing: SelectorCooldown =
+			this.#owner?.suppressSelector(key, untilMs, cause, walkOnly) ??
+			(walkOnly ? { untilMs, cause, walkOnly } : { untilMs, cause });
+		const existing = this.#suppressedSelectors.get(key);
+		if (existing && cooldownStands(existing, standing.untilMs, standing.walkOnly)) return existing;
+		this.#suppressedSelectors.set(key, standing);
+		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
+		return standing;
+	}
+
+	/** Records the owner's cooldown of `key` unless a running one here stands against it ({@link cooldownStands}). */
+	#adoptOwnerCooldown(key: string, cooldown: SelectorCooldown): void {
+		const existing = this.#suppressedSelectors.get(key);
+		if (existing && cooldownStands(existing, cooldown.untilMs, cooldown.walkOnly)) return;
+		this.#suppressedSelectors.set(key, cooldown);
 	}
 
 	/**
 	 * Check if a model selector is currently suppressed due to rate limits.
 	 */
 	isSelectorSuppressed(selector: string): boolean {
+		return this.selectorSuppressedUntil(selector) !== undefined;
+	}
+
+	/**
+	 * When the cooldown of a suppressed selector ends (epoch milliseconds), or undefined when the
+	 * selector is not suppressed. Keyed as {@link suppressSelector} keys it.
+	 */
+	selectorSuppressedUntil(selector: string): number | undefined {
+		return this.selectorSuppression(selector)?.untilMs;
+	}
+
+	/** The running cooldown of a selector (its deadline, cause and kind), or undefined when none runs. */
+	selectorSuppression(selector: string): SelectorCooldown | undefined {
 		const normalizedSelector = normalizeSuppressedSelector(
 			selector,
 			(provider, id) => this.find(provider, id) !== undefined,
 		);
-		const suppressedUntil = this.#suppressedSelectors.get(normalizedSelector);
-		if (!suppressedUntil) return false;
-		if (suppressedUntil <= Date.now()) {
+		const suppression = this.#suppressedSelectors.get(normalizedSelector);
+		if (!suppression) return undefined;
+		if (suppression.untilMs <= Date.now()) {
 			this.#suppressedSelectors.delete(normalizedSelector);
-			return false;
+			return undefined;
 		}
-		return true;
+		return suppression;
 	}
 
 	/**
-	 * Clear the cooldown suppression for one selector after an explicit user selection.
+	 * Drops the cooldowns that have ended, of `providerId` only when given. A catalog refresh calls
+	 * this: a cooldown ends by its time alone, so one still running outlives the refresh.
 	 */
-	clearSuppressedSelector(selector: string): void {
-		this.#suppressedSelectors.delete(
-			normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined),
-		);
+	#dropExpiredSuppressedSelectors(providerId?: string): void {
+		const now = Date.now();
+		for (const [selector, { untilMs }] of this.#suppressedSelectors) {
+			if (untilMs > now) continue;
+			if (providerId !== undefined && !selector.startsWith(`${providerId}/`)) continue;
+			this.#suppressedSelectors.delete(selector);
+		}
 	}
 
 	/**
 	 * Clear all cooldown suppressions recorded via {@link suppressSelector}.
-	 * Used to reset retry-fallback cooldown state without a full {@link refresh}.
+	 * Used to reset retry-fallback cooldown state; a {@link refresh} keeps every unexpired one.
 	 */
 	clearSuppressedSelectors(): void {
 		this.#suppressedSelectors.clear();
+		this.#owner?.clearSuppressedSelectors();
+		this.#recordMirrorChange({ kind: "clearCooldowns" });
 	}
+}
+
+/** A selector's cooldown, as {@link ModelRegistry.suppressSelector} records it. */
+export interface SelectorCooldown {
+	/** When it ends (epoch ms). */
+	readonly untilMs: number;
+	/** Why the selector cools. */
+	readonly cause?: string;
+	/**
+	 * Only walks read it: a choice passes the selector over as a fallback of another model, and a session that
+	 * serves on a fallback of it does not go back to it, but a session that asks for the selector's model and
+	 * serves on it still sends to it, and the process's model-call guard refuses no request by it. The model
+	 * router records one for a usage limit of a model that has no other candidate (`model-router.ts`).
+	 */
+	readonly walkOnly?: true;
+}
+
+/**
+ * Whether the running cooldown `existing` stands against a new one that ends at `untilMs`: one that holds every
+ * request stands over a walk-only one, whichever ends later, and of two of one kind the one that ends as late or
+ * later. A cooldown that has ended stands against none, and a new one that has ended replaces none, so an owner batch
+ * older than the cooldown a mirror kept from the owner's answer never drops that cooldown.
+ */
+function cooldownStands(existing: SelectorCooldown, untilMs: number, walkOnly: true | undefined): boolean {
+	const now = Date.now();
+	if (existing.untilMs <= now) return false;
+	if (untilMs <= now) return true;
+	if (existing.walkOnly !== walkOnly) return existing.walkOnly !== true;
+	return existing.untilMs >= untilMs;
 }
 
 /**
@@ -6104,6 +6433,13 @@ export class ModelRegistry {
 export interface ModelRegistryOwner {
 	/** Drop the owner's cached `!command` results for `provider` (every provider when omitted). */
 	invalidateCommandConfigs(provider?: string): void;
+	/**
+	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
+	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).
+	 */
+	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown | undefined;
+	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
+	clearSuppressedSelectors(): void;
 	/** {@link ModelRegistry.refresh} on the owner. */
 	refresh(strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions): Promise<void>;
 	/** {@link ModelRegistry.refreshProvider} on the owner. */
@@ -6159,7 +6495,11 @@ type ModelRegistryMirrorChangeInput =
 	/** A refresh invalidated credential-dependent projections without reloading the static or discovery inputs. */
 	| { readonly kind: "invalidateProjections" }
 	/** Owner dropped cached `!command` results (one provider's, or all when `provider` is undefined). */
-	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined };
+	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined }
+	/** Cooldowns of the owner's record (`suppressSelector`): a mirror keeps the one that stands for each selector. */
+	| { readonly kind: "cooldowns"; readonly entries: readonly (readonly [string, SelectorCooldown])[] }
+	/** The owner cleared its cooldown record (`clearSuppressedSelectors`): every mirror clears its own. */
+	| { readonly kind: "clearCooldowns" };
 
 /** A runtime change of an owner registry, as {@link ModelRegistry.applyMirrorBatch} replays it. */
 export type ModelRegistryMirrorChange = ModelRegistryMirrorChangeInput & { readonly seq: number };

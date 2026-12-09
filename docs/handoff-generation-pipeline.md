@@ -44,11 +44,11 @@ Does not cover:
 
 `SessionHandoff.generateDocument(focus, options)` supplies the document to the compaction pass:
 
-- Requires a selected model and an API key/resolver for that model.
+- Requires a selected model. The handoff model is the route the model router answers for the session's requested model (not the route that served the last run, so a requested model whose cooldown ended serves it again), chosen before anything is built; it needs an API key/resolver.
 - Builds the handoff request through the **same side-request pipeline a live turn uses**, shared with ephemeral turns:
    1. Renders the handoff prompt (`renderHandoffPrompt(...)` with optional focus, after secret obfuscation) and appends it as an agent-attributed `user` message to the captured messages.
-   2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion, and obfuscation).
-   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages, baseSystemPrompt)` — normalized tools and provider-context transforms matching the loop, told the request is a side request, so it drops the images the conversation drops and changes none of its drops. The base system prompt is pinned, so the committed summary does not inherit a per-turn `before_agent_start` override.
+   2. Converts the snapshot with `convertMessagesToLlm(...)` for the handoff model (the snapcompact archive view that model may read, session `transformContext`, LLM conversion with the images as that model reads them, and obfuscation).
+   3. Builds provider `Context` with `agent.buildSideRequestContext(llmMessages, { model, systemPrompt: baseSystemPrompt })` — for the handoff model: its tool dialect (an owned dialect sends no native tools, and its history goes out in the dialect as the loop sends it), its tool-description pruning, normalized history and provider-context transforms matching the loop, told the request is a side request, so it drops the images the conversation drops and changes none of its drops. The base system prompt is pinned, so the committed summary does not inherit a per-turn `before_agent_start` override.
    4. Builds simple-stream options with the live provider cache key, a unique side `sessionId` (`<sid>:side:<snowflake>`), service tier/payload hooks, `preferWebsockets: false`, `initiatorOverride: "agent"`, and the abort signal.
 - Obfuscates the final provider context and calls `generateHandoffFromContext(...)` through the host side-stream transport.
 - Deobfuscates the returned handoff text.

@@ -246,6 +246,8 @@ For task dispatch, model precedence is:
 
 A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`; see below) replaces steps 2 and 3 when it is approved. It is a conflict error, rather than outranking anything, for an agent with a step-1 entry or a mention agent whose tag names a level. Role aliases in steps 1 and 2 are expanded through `modelRoles`. Host callers (SDK `runStructuredSubagent({ model })`, `omp cleanse --model`) supply an ungated model ahead of the settings override.
 
+By default a subagent's model walks `retry.fallbackChains` like any session: the child gets a `subagent:<id>` chain of the later entries of its model list, followed by the chain the model or its role already has. With `task.namedModelFallback: false`, a model named by a selector (a frontmatter `model`, `task.agentModelOverrides`, a mention agent, or a host caller's `model`) walks only the later entries of its own list: neither `retry.fallbackChains` nor the parent's model substitutes for it, and provider server-side fallback are off. An entry without working credentials at spawn is skipped for the next one, also when the list resolves only after spawn (a provider an extension registers); when none has them the spawn fails naming the model(s) instead of substituting the parent's model, and when every entry fails the subagent fails with the provider's error. A role alias such as `@task` or `@smol` keeps its role's chain either way, and a child that inherits the parent's model (step 3) keeps the parent's routing: its model list is the parent's requested model, with its `@upstream` pin, then the candidates the parent's list gave that model, so it serves where the parent does while that model cools or has no key. A per-call `model` never falls back, whatever the setting.
+
 ### Per-call `model`
 
 `task.perCallModel` decides where a model-facing call may pick its model:
@@ -332,7 +334,10 @@ passes, credential rotation, and saved-reset restores stay inside the pool, and 
 environment, and stored API keys
 are not used; a `models.yml` `apiKey` for the provider fails the request instead of sending a pooled
 token to that endpoint. When no pooled account can serve, the request fails with `No API key for
-provider: … restricted to its OAuth account pool` instead of borrowing another account; an empty
+provider: … restricted to its OAuth account pool` instead of borrowing another account; an agent
+turn retries that failure with backoff while one of the pool's accounts is stored and active, or was
+disabled by a failure and not removed or logged out since, because such an account can come back. A
+pool whose accounts the user removed or logged out fails at once and is not retried. An empty
 list allows no account. Saved resets about to expire are still salvaged on every account, because
 salvage serves the account that holds the reset. Pools do not pick models, so model and retry-fallback policy still decide
 which provider the child calls. The pool covers every key lookup the agent makes, whatever provider

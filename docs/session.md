@@ -554,6 +554,9 @@ when no model of the chain is known and approved. These fields
 are preserved in anonymized exports under the same flag, model-identity and
 effort rules as other session metadata.
 `isolated: true` marks an isolation-worktree child that cannot be cold-revived.
+`retryFallback.exclusive: true` marks a child whose named model was held to its own list
+(`task.namedModelFallback: false`); cold revival of a file without `spawnSpec` keeps that hold,
+and `spawnSpec` records it as `exclusiveRetryFallbackRole`.
 `skills` is present when the subagent's agent definition declares a `skills` allowlist: it names
 every skill the subagent was given, and `hiddenSkills` names those kept out of its `<skills>`
 listing. Cold revival restores exactly these skills by name instead of rediscovering every skill.
@@ -583,8 +586,9 @@ If filtering a later build for other bytes drops ranges, a per-turn override tha
 base keeps that base's attribution instead of replacing it with the partial match.
 Source-only changes are compared by value, so unchanged paths and ranges do not add duplicate records.
 `spawnSpec` (absent from older files and `/tan` clones) records, as plain data
-with a version `v`, the inputs the subagent was spawned with: the exact model it started on, its
-thinking level and effort ceiling, the tool names, mounted tools and the descriptor of each eval
+with a version `v`, the inputs the subagent was spawned with: the exact model it started on and the
+`subagent:<id>` role a named model is held to, its thinking level and effort ceiling, the tool
+names, mounted tools and the descriptor of each eval
 custom tool, the LSP, IRC, MCP, Python-preflight and cache-warming values, the prewalk target,
 the settings overlay the spawn wrote (with its `subagent:<id>` retry-fallback role), the inputs
 of the subagent's prompt block, the wake-turn inputs (agent, description, index, spawning tool

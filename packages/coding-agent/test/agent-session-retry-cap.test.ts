@@ -762,7 +762,6 @@ describe("AgentSession retry delay cap", () => {
 			settings: {
 				"retry.baseDelayMs": 5,
 				"retry.fallbackChains": { [GO_FLASH]: [SONNET] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			},
 			replies: ({ model }) =>
 				sel(model) === GO_FLASH && now < startMs + 7_200_000
@@ -809,7 +808,6 @@ describe("AgentSession retry delay cap", () => {
 				"retry.baseDelayMs": 5,
 				"retry.maxRetries": 1,
 				"retry.fallbackChains": { [GO_FLASH]: [SONNET] },
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			},
 			replies: async ({ model, options }) => {
 				if (sel(model) !== GO_FLASH) return { content: [`ok:${sel(model)}`] };
@@ -843,7 +841,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: `ok:${GO_FLASH}` });
 	});
 
-	it("switches a long OpenCode Go usage limit to an earlier cross-provider fallback", async () => {
+	it("goes back to the primary once its cooldown ends when a long OpenCode Go usage limit leaves no fallback (its only cross-provider fallback refused in the turn)", async () => {
 		authStorage.keys.setRuntime("opencode-go", "opencode-go-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		const refusal: MockResponse = {
@@ -858,21 +856,53 @@ describe("AgentSession retry delay cap", () => {
 				refusal,
 				refusal,
 				{ throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000" },
-				{ content: ["recovered on cross-provider fallback"] },
+				{ content: ["The primary answered once its cooldown ended."] },
+			],
+			settings: {
+				"retry.maxDelayMs": 300_000,
+				// The 503 spends the one retry, so the refusals get no same-model retry and walk at once, and the
+				// usage limit comes on a spent budget.
+				"retry.maxRetries": 1,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [GO_PRO, GPT55, GO_FLASH] },
+			},
+		});
+		// gpt-5.5 refused earlier in the turn, so the walk after the usage limit passes over it, and OpenCode Go is
+		// excluded: the walk waits for the primary's cooldown (within retry.maxDelayMs) and goes back to it.
+		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH, SONNET]);
+		expect(events("retry_fallback_applied").map(event => event.to)).toEqual([GO_PRO, GPT55, GO_FLASH]);
+		expect(Math.max(0, ...waits())).toBeLessThan(300_000);
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("stop");
+		expect(last.content).toEqual([{ type: "text", text: "The primary answered once its cooldown ended." }]);
+	});
+
+	it("walks a long OpenCode Go usage limit past the other OpenCode Go model to the chain's cross-provider fallback", async () => {
+		authStorage.keys.setRuntime("opencode-go", "opencode-go-test-key");
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		// The requested model is the default role's OpenCode Go model; its chain is the other OpenCode Go model,
+		// then gpt-5.5.
+		const { session, requested, events, waits } = await run({
+			model: GO_PRO,
+			replies: [
+				{ throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000" },
+				{ content: ["recovered on cross-provider fallback"], stopReason: "stop" },
 			],
 			settings: {
 				"retry.maxDelayMs": 300_000,
 				"retry.maxRetries": 3,
 				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [GO_PRO, GPT55, GO_FLASH] },
+				"retry.fallbackChains": { default: [GO_FLASH, GPT55] },
 			},
 		});
-
-		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH, GPT55]);
-		expect(events("retry_fallback_applied")).toContainEqual(
-			applied(GO_FLASH, GPT55, "default", "429 Weekly usage limit reached"),
-		);
+		// The usage limit is the whole OpenCode Go provider's: the walk passes over the other OpenCode Go
+		// model and switches to gpt-5.5, which did not refuse and is not in cooldown.
+		expect(requested).toEqual([GO_PRO, GPT55]);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(GO_PRO, GPT55, "default", "429 Weekly usage limit reached"),
+		]);
 		expect(Math.max(0, ...waits())).toBeLessThan(300_000);
+		expect(sel(session.model!)).toBe(GPT55);
 		expect(lastAssistant(session).content).toContainEqual({
 			type: "text",
 			text: "recovered on cross-provider fallback",
@@ -1154,7 +1184,8 @@ describe("AgentSession retry delay cap", () => {
 		expect(keys).toHaveLength(1);
 		expect(events("retry_fallback_applied")).toEqual([]);
 		expect(session.isRetrying).toBe(false);
-		expect(lastAssistant(session).errorMessage).toContain("code=cyber_policy");
+		expect(session.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
+		expect(session.lastRouteStop?.reason).toContain("cyber_policy");
 	});
 
 	it.each([false, true])(
@@ -1509,7 +1540,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.advisorRequests[0]).toStartWith("anthropic/");
 		});
 
-		it("holds an OpenAI advisor's batch when no other family is reachable", async () => {
+		it("sends nothing from an OpenAI advisor while the hold runs and no other family is reachable, a person's next prompt included", async () => {
 			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!sonnet) throw new Error("Expected bundled test models to exist");
 			// A refusal elsewhere in the session tree (a subagent's, say) during the primary's first turn.
@@ -1530,11 +1561,10 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.mainRequests).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 			expect(run.advisorRequests).toEqual([]);
 
-			// A person's next prompt ends the closure, and the held batch goes out.
+			// A person's next prompt does not end the hold: the advisor still sends nothing.
 			await session?.prompt("Carry on", { origin: "outside" });
-			await run.answered;
 			await session?.waitForIdle();
-			expect(run.advisorRequests[0]).toBe(advisorSelector);
+			expect(run.advisorRequests).toEqual([]);
 		});
 
 		it("still reviews on a Claude advisor after the primary's refusal, as before", async () => {

@@ -253,8 +253,14 @@ omp -p --max-time 2h "Run the integration suite in the background and fix what f
 Incremental `message_update` events omit full partial-message snapshots; completed
 messages arrive in `message_end`, and opaque provider replay payloads are omitted.
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
-A run stopped by `--max-cost` exits with status `3`: the cap message goes to
-stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+When the model router blocks a prompt before any request (every candidate cooling
+past `retry.maxDelayMs`, or the chosen model cannot hold the context), text mode
+prints no answer, writes the stop reason to stderr, and both text and JSON modes
+exit with status `1` (JSON mode emits the `stop` on `agent_end`). With several
+inputs the last run decides: an input after the blocked prompt that starts no
+run (a local extension command) leaves the stop as the outcome. A run stopped
+by `--max-cost` exits with status `3`: the cap message goes to stderr (a
+`cost-gate` notice in JSON mode) and no answer is printed.
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.

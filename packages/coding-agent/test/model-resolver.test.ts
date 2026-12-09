@@ -647,6 +647,34 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 		expect(same).toMatchObject({ model: shared, authFallbackUsed: false });
 	});
 
+	test("tries later named entries and reports unauthenticated models when parent fallback is disabled", async () => {
+		const selected = await resolveModelOverrideWithAuthFallback(
+			[TASK, "deepseek/shared-id:high"],
+			PARENT,
+			registry({ deepseek: KEY }, [task, shared, parent]),
+			undefined,
+			undefined,
+			{ allowParentFallback: false },
+		);
+		expect(selected.model?.id).toBe("shared-id");
+		expect(selected.thinkingLevel).toBe(Effort.High);
+		expect(selected.authFallbackUsed).toBe(false);
+		expect(selected.unauthenticatedModels).toBeUndefined();
+
+		const second = mk("anthropic", "claude-opus-4", { api: "anthropic-messages", reasoning: false });
+		const failed = await resolveModelOverrideWithAuthFallback(
+			[TASK, "anthropic/claude-opus-4"],
+			PARENT,
+			registry({ deepseek: KEY }, [task, second, parent]),
+			undefined,
+			undefined,
+			{ allowParentFallback: false },
+		);
+		expect(failed.model).toBeUndefined();
+		expect(failed.authFallbackUsed).toBe(false);
+		expect(failed.unauthenticatedModels).toEqual([TASK, "anthropic/claude-opus-4"]);
+	});
+
 	test("tries later authenticated model list entries without a parent model", async () => {
 		const result = await resolveModelOverrideWithAuthFallback(
 			[TASK, "deepseek/shared-id:high"],

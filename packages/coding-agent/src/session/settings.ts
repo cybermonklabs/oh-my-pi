@@ -981,7 +981,7 @@ export const cfgRetryUsageAwareFallback = register({
 		group: "Retry & Fallback",
 		label: "Usage-Aware Fallback",
 		description:
-			"Use reliable coding-plan quota reports to prefer same-provider accounts, then configured fallback models, before a hard usage limit. Ordinary configured API keys are excluded.",
+			"Use reliable coding-plan quota reports to prefer same-provider accounts, then configured fallback models, before a hard usage limit. After a failed request, the fallback walk skips a model whose usage is spent. Ordinary configured API keys are excluded.",
 	},
 });
 
@@ -1050,24 +1050,29 @@ export const cfgRetryFallbackChains = register({
 	},
 });
 
-export const cfgRetryFallbackRevertPolicy = register({
-	id: "retry.fallbackRevertPolicy",
-	type: "enum",
-	values: ["cooldown-expiry", "never"] as const,
-	default: "cooldown-expiry",
+export const cfgRetryCyberPolicyCooldownMs = register({
+	id: "retry.cyberPolicyCooldownMs",
+	type: "number",
+	default: 60 * 60 * 1000,
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
-		label: "Fallback Revert Policy",
-		description: "When to return to the primary model after a fallback",
-		options: [
-			{
-				value: "cooldown-expiry",
-				label: "Cooldown expiry",
-				description: "Return to the primary model after its suppression window ends",
-			},
-			{ value: "never", label: "Never", description: "Stay on the fallback model until manually changed" },
-		],
+		label: "Cyber Policy Cooldown",
+		description:
+			"How long, in ms, OpenAI's cyber_policy refusal keeps every OpenAI route (and every route the catalog cannot classify) unused for the session tree. The turn goes on on the next model of the fallback chain that is not cooling meanwhile; once the time ends, the next run may return to OpenAI. Only the time ends it, not any input.",
+	},
+});
+
+export const cfgRetryFallbackNotice = register({
+	id: "retry.fallbackNotice",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Fallback Notice",
+		description:
+			"Tell the session which model serves it when a retry fallback moves it to another model and again when it returns to its primary: one hidden notice per change, in the style of the startup `Fallback:` line, with the refusal or error behind the move. Sent only once a turn on the new model has been served: a run that goes on gets it with its next model request, otherwise it rides with the next prompt, steer or follow-up; it never starts a turn by itself. Off (the default), the session's context never names the serving model.",
 	},
 });
 

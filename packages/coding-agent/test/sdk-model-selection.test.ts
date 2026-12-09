@@ -77,6 +77,7 @@ const inlineModel = (id: string, reasoning = false) => ({
 	contextWindow: 128_000,
 	maxTokens: 8192,
 });
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 const cachedModel = (provider: string, id: string, baseUrl: string) =>
 	buildModel({
@@ -154,7 +155,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
+		schedulerClockMocked = false;
 		vi.restoreAllMocks();
+		// The fixture registry is shared by every test: a cooldown one test's failure recorded must not route the next.
+		fixtureModelRegistry.clearSuppressedSelectors();
 		for (const authStorage of authStoragesToClose.splice(0)) authStorage.close();
 		// Sessions without explicit settings run `Settings.init({ agentDir: tempDir })`, which
 		// opens `<tempDir>/agent.db` process-wide; release it so Windows can delete tempDir.
@@ -408,23 +412,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			pattern: "runtime-provider/runtime-modl",
 			messageParts: ['Model "runtime-provider/runtime-modl" not found', `Did you mean ${RUNTIME}`],
 		},
-		{
-			name: "uses auth fallback when a deferred subagent pattern resolves without working credentials",
-			keyed: ["anthropic"],
-			pattern: RUNTIME,
-			parent: SONNET,
-			anthropicAuthOnly: true,
-			model: SONNET,
-		},
 	])("$name", async row => {
 		const { pattern, parent, keyed = [], roles = {}, values, saved, smol, modelsYml, model, message } = row;
 		if (modelsYml) await Bun.write(modelsPath(), modelsYml);
 		const env = authed(keyed);
-		if (row.anthropicAuthOnly) {
-			vi.spyOn(env.modelRegistry, "getApiKey").mockImplementation(async requested =>
-				requested.provider === "anthropic" ? "test-key" : undefined,
-			);
-		}
 		const { session, modelFallbackMessage } = await start({
 			...env,
 			extensions: [providerExtension],
@@ -438,6 +429,24 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		else expect(modelFallbackMessage).toBe(message);
 		if ("thinking" in row) expect(session.thinkingLevel).toBe(row.thinking);
 		if (row.contextWindow) expect(session.model?.contextWindow).toBe(row.contextWindow);
+	});
+
+	test("serves a subagent's run on the auth fallback when its requested model has no working credentials", async () => {
+		const env = authed(["anthropic"]);
+		vi.spyOn(env.modelRegistry, "getApiKey").mockImplementation(async requested =>
+			requested.provider === "anthropic" ? "test-key" : undefined,
+		);
+		const { session, modelFallbackMessage } = await start({
+			...env,
+			extensions: [providerExtension],
+			settings: withRoles({}),
+			modelPattern: RUNTIME,
+			modelPatternParentFallback: SONNET,
+		});
+		// Startup writes the requested model; the run's route choice passes over it for its missing key.
+		expect(selectorOf(session.requestedModel)).toBe(RUNTIME);
+		expect(modelFallbackMessage).toBeUndefined();
+		expect(await promptModels(session)).toEqual([SONNET]);
 	});
 
 	test("lets a child task spawn a model agent inherited from its parent", async () => {
@@ -805,31 +814,75 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		throw new Error("Expected session creation to be refused");
 	}
 
-	test.each(["runtime-provider/runtime-model", "nosuch-provider/never-model"])(
-		"marks the parent-model fallback for unavailable %s without an own chain",
-		async requested => {
-			const { authStorage, modelRegistry, parentPattern } = registryWithKeys([]);
-			const { session, modelFallbackMessage, startupModelFallback } = await createAgentSession(
-				subagentSessionOptions(modelRegistry, authStorage, Settings.isolated(), requested, parentPattern),
-			);
+	type RunRequest = { model: string; reasoning: Effort | undefined };
 
-			try {
-				expect(`${session.model?.provider}/${session.model?.id}`).toBe(parentPattern);
-				const modelChange = session.sessionManager.getEntries().find(entry => entry.type === "model_change");
-				expect(modelChange).toMatchObject({ resolvedModelIsFallback: true });
-				expect(modelFallbackMessage).toContain(requested);
-				expect(modelFallbackMessage).toContain(parentPattern);
-				expect(startupModelFallback?.model).toBe(parentPattern);
-				expect(startupModelFallback?.reason).toBe(modelFallbackMessage);
-				// The parent replacement is this session's primary, not an active retry hop.
-				expect(session.servingModel?.isFallback).toBe(false);
-			} finally {
-				await session.dispose();
-			}
-		},
-	);
+	function selectorOf(model: Model | undefined): string | undefined {
+		return model && `${model.provider}/${model.id}`;
+	}
 
-	test("walks the chain when a pooled subagent model's key lookup is rejected", async () => {
+	/** Whether this test's retry waits already take no time (`mockSchedulerWaitWithClock`, once per test). */
+	let schedulerClockMocked = false;
+
+	async function promptOutcome(
+		session: AgentSession,
+		text = "Work",
+	): Promise<{ requests: RunRequest[]; failure: string | undefined }> {
+		const requests: RunRequest[] = [];
+		const mock = createMockModel({ handler: { content: ["ok"] } });
+		session.agent.streamFn = (model, context, streamOptions) => {
+			requests.push({ model: `${model.provider}/${model.id}`, reasoning: streamOptions?.reasoning });
+			return mock.stream(model, context, streamOptions);
+		};
+		if (!schedulerClockMocked) {
+			mockSchedulerWaitWithClock();
+			schedulerClockMocked = true;
+		}
+		let failure: string | undefined;
+		try {
+			await session.prompt(text);
+			await session.waitForIdle();
+		} catch (error) {
+			failure = error instanceof Error ? error.message : String(error);
+		}
+		const last = session.messages.at(-1);
+		return { requests, failure: failure ?? (last?.role === "assistant" ? last.errorMessage : undefined) };
+	}
+
+	async function promptRequests(session: AgentSession, text?: string): Promise<RunRequest[]> {
+		return (await promptOutcome(session, text)).requests;
+	}
+
+	async function promptModels(session: AgentSession, text?: string): Promise<string[]> {
+		return (await promptRequests(session, text)).map(request => request.model);
+	}
+
+	test("serves a subagent model without working credentials that no chain key owns on the parent's model, and marks the run a fallback", async () => {
+		const { authStorage, modelRegistry, parentPattern } = registryWithKeys([]);
+		const { session, modelFallbackMessage } = await createAgentSession(
+			subagentSessionOptions(
+				modelRegistry,
+				authStorage,
+				Settings.isolated(),
+				"runtime-provider/runtime-model",
+				parentPattern,
+			),
+		);
+
+		try {
+			// Startup records the requested model only; the reply records the route that answered it.
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			const modelChange = session.sessionManager.getEntries().find(entry => entry.type === "model_change");
+			expect(modelChange).toMatchObject({ model: "runtime-provider/runtime-model" });
+			expect(modelFallbackMessage).toBeUndefined();
+			expect(await promptModels(session)).toEqual([parentPattern]);
+			expect(selectorOf(session.model)).toBe(parentPattern);
+			expect(session.servingModel?.isFallback).toBe(true);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test("serves the chain's next model when a pooled subagent model's key lookup is rejected", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(
 			["runtime-fallback-model"],
 			["runtime-provider/runtime-model"],
@@ -838,37 +891,32 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			"retry.fallbackChains": { "runtime-provider/runtime-model": ["runtime-provider/runtime-fallback-model"] },
 		});
 
-		const { session, modelFallbackMessage } = await createAgentSession(
+		const { session } = await createAgentSession(
 			subagentSessionOptions(modelRegistry, authStorage, settings, "runtime-provider/runtime-model", parentPattern),
 		);
 
 		try {
-			expect(session.model?.id).toBe("runtime-fallback-model");
-			expect(modelFallbackMessage).toContain("runtime-provider/runtime-model");
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("refuses a pooled subagent model whose fallback chain is empty", async () => {
+	test("serves a pooled subagent model whose own chain is empty on the parent's model", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys([], ["runtime-provider/runtime-model"]);
 		const settings = Settings.isolated({ "retry.fallbackChains": { "runtime-provider/runtime-model": [] } });
 
-		const message = await creationError(
-			createAgentSession(
-				subagentSessionOptions(
-					modelRegistry,
-					authStorage,
-					settings,
-					"runtime-provider/runtime-model",
-					parentPattern,
-				),
-			),
+		const { session } = await createAgentSession(
+			subagentSessionOptions(modelRegistry, authStorage, settings, "runtime-provider/runtime-model", parentPattern),
 		);
 
-		// The chain decides, so the refusal names it instead of surfacing the raw
-		// pooled key-lookup rejection.
-		expect(message).toContain('retry.fallbackChains["runtime-provider/runtime-model"] is empty');
+		try {
+			// An empty own chain names no fallback; the parent's model is still the last candidate.
+			expect(await promptModels(session)).toEqual([parentPattern]);
+		} finally {
+			await session.dispose();
+		}
 	});
 
 	test("keeps the requested subagent model when the parent-model fallback's key lookup is rejected", async () => {
@@ -887,7 +935,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("keeps a chain entry's explicit effort over the agent default when it replaces a subagent model without working credentials", async () => {
+	test("runs a chain entry's explicit effort over the agent default when it serves a subagent model without working credentials", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { "runtime-provider/runtime-model": ["runtime-provider/runtime-fallback-model:high"] },
@@ -906,14 +954,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(session.model?.id).toBe("runtime-fallback-model");
-			expect(session.thinkingLevel).toBe(Effort.High);
+			expect(await promptRequests(session)).toEqual([
+				{ model: "runtime-provider/runtime-fallback-model", reasoning: Effort.High },
+			]);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("keeps a requested `auto` level on a bare chain entry that replaces a subagent model without working credentials", async () => {
+	test("keeps a requested `auto` level on a bare chain entry that serves a subagent model without working credentials", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { "runtime-provider/runtime-model": ["runtime-provider/runtime-fallback-model"] },
@@ -933,14 +982,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(session.model?.id).toBe("runtime-fallback-model");
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 			expect(session.isAutoThinking).toBe(true);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("keeps a requested `auto` level on a bare chain entry that replaces an absent subagent model", async () => {
+	test("keeps a requested `auto` level on a bare chain entry that a subagent requests in place of a model absent from the catalog", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { "runtime-provider/absent-model": ["runtime-provider/runtime-fallback-model"] },
@@ -958,14 +1007,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(session.model?.id).toBe("runtime-fallback-model");
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-fallback-model");
 			expect(session.isAutoThinking).toBe(true);
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("keeps the plain credential fallback for a subagent without the spawn opt-in, as cold revival does, under an empty chain", async () => {
+	test("serves a subagent without the spawn opt-in on the plain credential fallback, as cold revival does, under an empty chain", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys([]);
 		const settings = Settings.isolated({ "retry.fallbackChains": { "runtime-provider/runtime-model": [] } });
 
@@ -982,30 +1032,109 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(`${session.model?.provider}/${session.model?.id}`).toBe(parentPattern);
+			expect(await promptModels(session)).toEqual([parentPattern]);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("refuses a subagent model without working credentials whose fallback chain is empty", async () => {
+	test("serves a subagent model without working credentials whose own chain is empty on the parent's model", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys([]);
 		const settings = Settings.isolated({ "retry.fallbackChains": { "runtime-provider/runtime-model": [] } });
 
-		const message = await creationError(
-			createAgentSession(
-				subagentSessionOptions(
-					modelRegistry,
-					authStorage,
-					settings,
-					"runtime-provider/runtime-model",
-					parentPattern,
-				),
-			),
+		const { session } = await createAgentSession(
+			subagentSessionOptions(modelRegistry, authStorage, settings, "runtime-provider/runtime-model", parentPattern),
 		);
 
-		expect(message).toContain("astra-api");
-		expect(message).toContain("runtime-provider/runtime-model");
+		try {
+			expect(await promptModels(session)).toEqual([parentPattern]);
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test("sends no request for a held subagent model without working credentials: no configured chain, no parent's model", async () => {
+		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
+		const settings = Settings.isolated({
+			"retry.fallbackChains": {
+				"runtime-provider/runtime-model": ["runtime-provider/runtime-fallback-model"],
+				"runtime-provider/*": ["runtime-provider/runtime-fallback-model"],
+				default: ["runtime-provider/runtime-fallback-model"],
+			},
+		});
+
+		const { session } = await createAgentSession({
+			...subagentSessionOptions(
+				modelRegistry,
+				authStorage,
+				settings,
+				"runtime-provider/runtime-model",
+				parentPattern,
+			),
+			exclusiveRetryFallbackRole: "subagent:unavailable",
+		});
+
+		try {
+			const { requests, failure } = await promptOutcome(session);
+			expect(requests).toEqual([]);
+			expect(failure).toContain("No API key found for runtime-provider");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	test("serves a held subagent on a later named model, not on its chain, when the first has no working credentials", async () => {
+		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
+		const settings = Settings.isolated({
+			"retry.fallbackChains": { "runtime-provider/runtime-model": [parentPattern] },
+		});
+
+		const { session, modelFallbackMessage } = await createAgentSession({
+			...subagentSessionOptions(
+				modelRegistry,
+				authStorage,
+				settings,
+				"runtime-provider/runtime-model,runtime-provider/runtime-fallback-model",
+				parentPattern,
+			),
+			exclusiveRetryFallbackRole: "subagent:unavailable",
+		});
+
+		try {
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			expect(modelFallbackMessage).toBeUndefined();
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
+		} finally {
+			await session.dispose();
+		}
+	});
+	/** A held deferred list whose only usable credentials belong to `credentialedIds`. */
+	function createHeldDeferredSession(credentialedIds: readonly string[]) {
+		const { authStorage, modelRegistry } = authed();
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async requested =>
+			requested.provider === "runtime-provider" && credentialedIds.includes(requested.id) ? "test-key" : undefined,
+		);
+		return deferred([RUNTIME, RUNTIME_FALLBACK], {
+			authStorage,
+			modelRegistry,
+			modelPatternFallbackRole: "subagent:held",
+			modelPatternDefaultFallbackChain: [],
+			exclusiveRetryFallbackRole: "subagent:held",
+		});
+	}
+
+	test("serves a held deferred list on its first entry with working credentials", async () => {
+		const { session, modelFallbackMessage } = await createHeldDeferredSession(["runtime-fallback-model"]);
+		expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+		expect(modelFallbackMessage).toBeUndefined();
+		expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
+	});
+
+	test("sends no request for a held deferred list when none of its entries has working credentials", async () => {
+		const { session } = await createHeldDeferredSession([]);
+		const { requests, failure } = await promptOutcome(session);
+		expect(requests).toEqual([]);
+		expect(failure).toContain("No API key found for runtime-provider");
 	});
 
 	const highOnlyProviderExtension: ExtensionFactory = pi => {
@@ -1028,28 +1157,32 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 	};
 
-	test("rejects a subagent spawn whose parent-model fallback has no effort under task.maxEffort", async () => {
+	test("sends no request when the parent-model fallback of a subagent model without working credentials has no effort under task.maxEffort", async () => {
 		const { authStorage, modelRegistry } = registryWithKeys(["high-only"]);
 
-		const message = await creationError(
-			createAgentSession({
-				...subagentSessionOptions(
-					modelRegistry,
-					authStorage,
-					Settings.isolated(),
-					"runtime-provider/runtime-model",
-					"effort-provider/high-only",
-				),
-				extensions: [providerExtension, highOnlyProviderExtension],
-				taskEffort: "lo",
-				thinkingLevelCeiling: Effort.Low,
-			}),
-		);
+		const { session } = await createAgentSession({
+			...subagentSessionOptions(
+				modelRegistry,
+				authStorage,
+				Settings.isolated(),
+				"runtime-provider/runtime-model",
+				"effort-provider/high-only",
+			),
+			extensions: [providerExtension, highOnlyProviderExtension],
+			taskEffort: "lo",
+			thinkingLevelCeiling: Effort.Low,
+		});
 
-		expect(message).toContain("task.maxEffort=low");
+		try {
+			const { requests, failure } = await promptOutcome(session);
+			expect(requests).toEqual([]);
+			expect(failure).toContain("No API key found for runtime-provider");
+		} finally {
+			await session.dispose();
+		}
 	});
 
-	test("skips a fallback chain candidate for a subagent model that cannot honor task.maxEffort", async () => {
+	test("passes over a fallback chain candidate for a subagent model that cannot honor task.maxEffort", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["high-only", "runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": {
@@ -1071,13 +1204,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(`${session.model?.provider}/${session.model?.id}`).toBe("runtime-provider/runtime-fallback-model");
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("skips a fallback chain candidate whose configured key does not resolve for a subagent model without working credentials", async () => {
+	test("passes over a fallback chain candidate whose configured key does not resolve for a subagent model without working credentials", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": {
@@ -1100,7 +1233,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(`${session.model?.provider}/${session.model?.id}`).toBe("runtime-provider/runtime-fallback-model");
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 		} finally {
 			await session.dispose();
 		}
@@ -1128,7 +1261,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		pi.registerProvider("ladder-provider", ladderProviderConfig);
 	};
 
-	test("skips startup fallback candidates outside the child's dispatch policy", async () => {
+	test("passes over route candidates outside the child's dispatch policy", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["ladder", "runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": {
@@ -1152,7 +1285,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(`${session.model?.provider}/${session.model?.id}`).toBe("runtime-provider/runtime-fallback-model");
+			// The chain's first keyed entry is another provider's: the policy refuses it, so the run takes the next.
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 		} finally {
 			await session.dispose();
 		}
@@ -1170,7 +1305,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		},
 		{ source: "agent default", options: { thinkingLevel: Effort.Medium }, expected: Effort.Medium },
 	])(
-		"restores a subagent's requested model at its $source once its credentials return",
+		"returns a subagent to its requested model at its $source once its credentials return",
 		async ({ options, expected }) => {
 			const keyedModelIds = ["runtime-fallback-model"];
 			const { authStorage, modelRegistry, parentPattern } = registryWithKeys(keyedModelIds);
@@ -1185,27 +1320,22 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			});
 
 			try {
-				expect(session.model?.id).toBe("runtime-fallback-model");
-				const requests: Array<{ model: string; reasoning: Effort | undefined }> = [];
-				const mock = createMockModel({ handler: { content: ["ok"] } });
-				session.agent.streamFn = (model, context, streamOptions) => {
-					requests.push({ model: `${model.provider}/${model.id}`, reasoning: streamOptions?.reasoning });
-					return mock.stream(model, context, streamOptions);
-				};
+				// The requested model has no working credentials: its chain serves the first run.
+				expect(selectorOf(session.requestedModel)).toBe("ladder-provider/ladder");
+				expect(await promptModels(session, "First")).toEqual(["runtime-provider/runtime-fallback-model"]);
 				// The requested model's credentials become usable before the next prompt.
 				keyedModelIds.push("ladder");
 
-				await session.prompt("Follow-up after the requested model's credentials return");
-				await session.waitForIdle();
-
-				expect(requests).toEqual([{ model: "ladder-provider/ladder", reasoning: expected }]);
+				expect(await promptRequests(session, "Follow-up after the requested model's credentials return")).toEqual([
+					{ model: "ladder-provider/ladder", reasoning: expected },
+				]);
 			} finally {
 				await session.dispose();
 			}
 		},
 	);
 
-	test("restores a subagent's requested model named through a provider-less role once its credentials return", async () => {
+	test("returns a subagent to its requested model named through a provider-less role once its credentials return", async () => {
 		const keyedModelIds = ["runtime-fallback-model"];
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(keyedModelIds);
 		const settings = Settings.isolated({
@@ -1221,126 +1351,43 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(session.model?.id).toBe("runtime-fallback-model");
-			const requests: string[] = [];
-			const mock = createMockModel({ handler: { content: ["ok"] } });
-			session.agent.streamFn = (model, context, streamOptions) => {
-				requests.push(`${model.provider}/${model.id}`);
-				return mock.stream(model, context, streamOptions);
-			};
+			expect(selectorOf(session.requestedModel)).toBe("ladder-provider/ladder");
+			expect(await promptModels(session, "First")).toEqual(["runtime-provider/runtime-fallback-model"]);
 			keyedModelIds.push("ladder");
 
-			await session.prompt("Follow-up after the requested model's credentials return");
-			await session.waitForIdle();
-
-			expect(requests).toEqual(["ladder-provider/ladder"]);
+			expect(await promptModels(session, "Follow-up after the requested model's credentials return")).toEqual([
+				"ladder-provider/ladder",
+			]);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	// The same level sources when the requested model is not in the catalog at
-	// spawn and a later registry refresh (a discovery provider coming back, say)
-	// adds it before the next prompt, down to the settings default when the
-	// spawn names no level at all.
-	test.each([
-		{
-			source: "task effort mapped onto its ladder",
-			options: { taskEffort: "lo" as const, thinkingLevelCeiling: Effort.Medium },
-			expected: Effort.Low,
-		},
-		{
-			source: "task effort capped by the ceiling",
-			options: { taskEffort: "hi" as const, thinkingLevelCeiling: Effort.Medium },
-			expected: Effort.Medium,
-		},
-		{ source: "agent default", options: { thinkingLevel: Effort.Medium }, expected: Effort.Medium },
-		{ source: "settings default", options: {}, defaultThinkingLevel: Effort.Low, expected: Effort.Low },
-	])(
-		"restores a subagent's requested model at its $source once a refresh adds it to the catalog",
-		async ({ options, defaultThinkingLevel, expected }) => {
-			const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model", "ladder"]);
-			const settings = Settings.isolated({
-				"retry.fallbackChains": { "ladder-provider/ladder": ["runtime-provider/runtime-fallback-model"] },
-				...(defaultThinkingLevel === undefined ? {} : { defaultThinkingLevel }),
-			});
+	// A model absent from the catalog at spawn is never requested: the first entry of its own chain that names a
+	// model is. A refresh that adds the absent model later does not move the session to it.
+	test("keeps a subagent on the chain entry it requested in place of an absent model once a refresh adds that model", async () => {
+		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model", "ladder"]);
+		const settings = Settings.isolated({
+			"retry.fallbackChains": { "ladder-provider/ladder": ["runtime-provider/runtime-fallback-model"] },
+		});
 
-			const { session } = await createAgentSession({
-				...subagentSessionOptions(modelRegistry, authStorage, settings, "ladder-provider/ladder", parentPattern),
-				...options,
-			});
+		const { session } = await createAgentSession(
+			subagentSessionOptions(modelRegistry, authStorage, settings, "ladder-provider/ladder", parentPattern),
+		);
 
-			try {
-				expect(session.model?.id).toBe("runtime-fallback-model");
-				const requests: Array<{ model: string; reasoning: Effort | undefined }> = [];
-				const mock = createMockModel({ handler: { content: ["ok"] } });
-				session.agent.streamFn = (model, context, streamOptions) => {
-					requests.push({ model: `${model.provider}/${model.id}`, reasoning: streamOptions?.reasoning });
-					return mock.stream(model, context, streamOptions);
-				};
-				modelRegistry.registerProvider("ladder-provider", ladderProviderConfig, "ext://ladder");
+		try {
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-fallback-model");
+			modelRegistry.registerProvider("ladder-provider", ladderProviderConfig, "ext://ladder");
 
-				await session.prompt("Follow-up after the requested model appears in the catalog");
-				await session.waitForIdle();
+			expect(await promptModels(session, "Follow-up after the absent model appears in the catalog")).toEqual([
+				"runtime-provider/runtime-fallback-model",
+			]);
+		} finally {
+			await session.dispose();
+		}
+	});
 
-				expect(requests).toEqual([{ model: "ladder-provider/ladder", reasoning: expected }]);
-			} finally {
-				await session.dispose();
-			}
-		},
-	);
-
-	// A warm revival rebuilds the session from the same spawn options over the
-	// transcript the fallback wrote, its thinking entry included. That entry is
-	// the fallback's level: the requested model never ran in this session, so it
-	// comes back at the level a fresh spawn would start it at (here the settings
-	// default), not at the fallback's.
-	test.each([
-		{ source: "absent from the catalog", keyed: ["runtime-fallback-model", "ladder"], inCatalog: false },
-		{ source: "without working credentials", keyed: ["runtime-fallback-model"], inCatalog: true },
-	])(
-		"restores a revived subagent's requested model $source at its own level, not the fallback transcript's",
-		async ({ keyed, inCatalog }) => {
-			const keyedModelIds = [...keyed];
-			const { authStorage, modelRegistry, parentPattern } = registryWithKeys(keyedModelIds);
-			const settings = Settings.isolated({
-				"retry.fallbackChains": { "ladder-provider/ladder": ["runtime-provider/runtime-fallback-model:high"] },
-				defaultThinkingLevel: Effort.Low,
-			});
-			const sessionManager = SessionManager.inMemory();
-			sessionManager.appendModelChange("runtime-provider/runtime-fallback-model", undefined, {
-				fallback: { from: "ladder-provider/ladder", trigger: "model-unavailable" },
-			});
-			sessionManager.appendThinkingLevelChange(Effort.High);
-
-			const { session } = await createAgentSession({
-				...subagentSessionOptions(modelRegistry, authStorage, settings, "ladder-provider/ladder", parentPattern),
-				sessionManager,
-				extensions: inCatalog ? [providerExtension, ladderProviderExtension] : [providerExtension],
-			});
-
-			try {
-				expect(session.model?.id).toBe("runtime-fallback-model");
-				const requests: Array<{ model: string; reasoning: Effort | undefined }> = [];
-				const mock = createMockModel({ handler: { content: ["ok"] } });
-				session.agent.streamFn = (model, context, streamOptions) => {
-					requests.push({ model: `${model.provider}/${model.id}`, reasoning: streamOptions?.reasoning });
-					return mock.stream(model, context, streamOptions);
-				};
-				if (inCatalog) keyedModelIds.push("ladder");
-				else modelRegistry.registerProvider("ladder-provider", ladderProviderConfig, "ext://ladder");
-
-				await session.prompt("Follow-up after the requested model can serve again");
-				await session.waitForIdle();
-
-				expect(requests).toEqual([{ model: "ladder-provider/ladder", reasoning: Effort.Low }]);
-			} finally {
-				await session.dispose();
-			}
-		},
-	);
-
-	test("walks a non-empty fallback chain for a subagent model without working credentials and marks the fallback", async () => {
+	test("serves a non-empty fallback chain for a subagent model without working credentials, and marks the run a fallback", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { "runtime-provider/runtime-model": ["runtime-provider/runtime-fallback-model"] },
@@ -1351,24 +1398,26 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		);
 
 		try {
-			expect(session.model?.id).toBe("runtime-fallback-model");
-			expect(session.servingModel?.isFallback).toBe(true);
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
 			const modelChange = session.sessionManager.getEntries().find(entry => entry.type === "model_change");
-			expect(modelChange).toMatchObject({ resolvedModelIsFallback: true });
-			expect(modelFallbackMessage).toContain("runtime-provider/runtime-model");
-			expect(modelFallbackMessage).toContain("runtime-provider/runtime-fallback-model");
+			expect(modelChange).toMatchObject({ model: "runtime-provider/runtime-model" });
+			expect(modelFallbackMessage).toBeUndefined();
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
+			expect(session.servingModel?.isFallback).toBe(true);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("keeps the marked parent-model fallback when only a default chain names a subagent model without working credentials", async () => {
+	// Startup no longer picks a model: the requested model's candidates are the patterns after it, then the subagent's
+	// default chain, then the parent's model, and the run takes the first that can serve.
+	test("serves a subagent model without working credentials on its default chain before the parent's model", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-fallback-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { default: ["runtime-provider/runtime-fallback-model"] },
 		});
 
-		const { session, startupModelFallback } = await createAgentSession({
+		const { session } = await createAgentSession({
 			...subagentSessionOptions(
 				modelRegistry,
 				authStorage,
@@ -1380,14 +1429,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(`${session.model?.provider}/${session.model?.id}`).toBe(parentPattern);
-			expect(startupModelFallback?.model).toBe(parentPattern);
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("expands the provider wildcard chain that owns a subagent model without working credentials", async () => {
+	test("serves the provider wildcard chain that owns a subagent model without working credentials", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["mirror-provider/runtime-model"]);
 		const settings = Settings.isolated({ "retry.fallbackChains": { "runtime-provider/*": ["mirror-provider/*"] } });
 		const mirrorProviderExtension: ExtensionFactory = pi => {
@@ -1421,28 +1470,29 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 
 		try {
-			expect(`${session.model?.provider}/${session.model?.id}`).toBe("mirror-provider/runtime-model");
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			expect(modelFallbackMessage).toBeUndefined();
+			expect(await promptModels(session)).toEqual(["mirror-provider/runtime-model"]);
 			expect(session.servingModel?.isFallback).toBe(true);
-			expect(modelFallbackMessage).toContain('retry.fallbackChains["runtime-provider/*"]');
 		} finally {
 			await session.dispose();
 		}
 	});
 
-	test("resolves a routed chain entry for a subagent model without working credentials as runtime recovery does", async () => {
+	test("serves a routed chain entry for a subagent model without working credentials on its route", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["openrouter/z-ai/glm-4.7"]);
 		authStorage.keys.setRuntime("openrouter", "openrouter-key");
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { "runtime-provider/runtime-model": ["openrouter/z-ai/glm-4.7@chutes"] },
 		});
 
-		const { session, startupModelFallback } = await createAgentSession(
+		const { session } = await createAgentSession(
 			subagentSessionOptions(modelRegistry, authStorage, settings, "runtime-provider/runtime-model", parentPattern),
 		);
 
 		try {
-			expect(`${session.model?.provider}/${session.model?.id}`).toBe("openrouter/z-ai/glm-4.7");
-			expect(startupModelFallback?.model).toBe("openrouter/z-ai/glm-4.7@chutes");
+			expect(await promptModels(session)).toEqual(["openrouter/z-ai/glm-4.7"]);
+			expect(session.model && formatModelStringWithRouting(session.model)).toBe("openrouter/z-ai/glm-4.7@chutes");
 		} finally {
 			await session.dispose();
 		}
@@ -1462,20 +1512,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(message).toContain("nosuch-provider/never-model");
 	});
 
-	test("walks the fallback chain of a subagent model absent from the catalog and marks the fallback", async () => {
+	test("requests the first model of its chain in place of a subagent model absent from the catalog", async () => {
 		const { authStorage, modelRegistry, parentPattern } = registryWithKeys(["runtime-model"]);
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { "nosuch-provider/never-model": ["runtime-provider/runtime-model"] },
 		});
 
-		const { session, modelFallbackMessage } = await createAgentSession(
+		const { session } = await createAgentSession(
 			subagentSessionOptions(modelRegistry, authStorage, settings, "nosuch-provider/never-model", parentPattern),
 		);
 
 		try {
-			expect(session.model?.id).toBe("runtime-model");
-			expect(session.servingModel?.isFallback).toBe(true);
-			expect(modelFallbackMessage).toContain("nosuch-provider/never-model");
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-model"]);
 		} finally {
 			await session.dispose();
 		}
@@ -1527,8 +1576,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		});
 		expect(modelKey(session.model)).toBe(RUNTIME);
 		expect(session.settings.getModelRole(role)).toBe(RUNTIME);
-		expect(cfgRetryFallbackChains.get(session.settings)[role]).toEqual([RUNTIME_FALLBACK]);
+		expect(cfgRetryFallbackChains.get(session.settings)[role]).toEqual(inherited ? [] : [RUNTIME_FALLBACK]);
 		expect(modelFallbackMessage).toBeUndefined();
+		if (inherited) {
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
+			const registry = session.modelRegistry;
+			vi.spyOn(registry, "getApiKey").mockResolvedValue("runtime-key");
+			registry.suppressSelector("runtime-provider/runtime-model", Date.now() + 60_000);
+			try {
+				expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
+			} finally {
+				registry.clearSuppressedSelectors();
+			}
+		}
 	});
 
 	function mockUsage(primary: UsageState, others: UsageState = "healthy") {
@@ -1542,29 +1602,31 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	test.each([
 		["depleted", "runtime-model"],
 		["reserve", "runtime-m"],
-	] as const)("resolves the source selector when skipping a %s startup model", async (state, pattern) => {
-		mockUsage(state);
-		const { session, modelFallbackMessage } = await deferred("task", {
-			settings: usageSettings("confirm", `${pattern},${RUNTIME_FALLBACK}`),
-			modelPatternFallbackRole: "subagent:usage-aware",
-			hasUI: false,
-		});
-		expect(modelKey(session.model)).toBe(RUNTIME_FALLBACK);
-		expect(modelFallbackMessage).toContain(`${RUNTIME} -> ${RUNTIME_FALLBACK}`);
-		expect(modelFallbackMessage).toMatch(/preflight/i);
-		expect(modelFallbackMessage).toMatch(/no request.*source model/i);
-	});
+	] as const)(
+		"passes over a %s requested model at its first run, to the next model of its list",
+		async (state, pattern) => {
+			mockUsage(state);
+			const { session, modelFallbackMessage } = await deferred("task", {
+				settings: usageSettings("confirm", `${pattern},${RUNTIME_FALLBACK}`),
+				modelPatternFallbackRole: "subagent:usage-aware",
+				hasUI: false,
+			});
+			expect(selectorOf(session.requestedModel)).toBe(RUNTIME);
+			expect(modelFallbackMessage).toBeUndefined();
+			expect(await promptModels(session)).toEqual([RUNTIME_FALLBACK]);
+		},
+	);
 
-	test("rejects a depleted terminal fallback after startup skips the primary", async () => {
-		const usageHealth = mockUsage("depleted", "depleted");
-		const { session, modelFallbackMessage } = await deferred("task", {
+	test("sends nothing to a depleted fallback when every model of the list is depleted", async () => {
+		mockUsage("depleted", "depleted");
+		const { session } = await deferred("task", {
 			settings: usageSettings("confirm", `${RUNTIME},${RUNTIME_FALLBACK}`),
 			modelPatternFallbackRole: "subagent:usage-aware-terminal",
 			hasUI: false,
 		});
-		expect(usageHealth).toHaveBeenCalledTimes(2);
-		expect(session.model).toBeUndefined();
-		expect(modelFallbackMessage).toContain("not found");
+		expect(selectorOf(session.requestedModel)).toBe(RUNTIME);
+		const { requests } = await promptOutcome(session);
+		expect(requests.map(request => request.model)).not.toContain(RUNTIME_FALLBACK);
 	});
 
 	test("defers ACP reserve fallback until prompt-time capabilities are configured", async () => {
@@ -1578,11 +1640,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelKey(session.model)).toBe(RUNTIME);
 	});
 
-	test("enforces fail-closed reserve policy without requiring a fallback candidate", async () => {
+	test("enforces fail-closed reserve policy at the run without requiring a fallback candidate", async () => {
 		mockUsage("reserve");
-		await expect(deferred(RUNTIME, { settings: usageSettings("fail-closed"), hasUI: false })).rejects.toThrow(
-			"reserve policy is fail-closed",
-		);
+		const { session } = await deferred(RUNTIME, { settings: usageSettings("fail-closed"), hasUI: false });
+		const { requests, failure } = await promptOutcome(session);
+		expect(requests).toEqual([]);
+		// The run's route hook ends the run with the usage check's refusal: the prompt resolves, the stop says why.
+		expect(failure).toBeUndefined();
+		expect(session.lastRouteStop).toMatchObject({ code: "no_route", retryable: false });
+		expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 	});
 
 	test("keeps an explicitly empty inherited chain empty for a deferred singleton sharing the default model", async () => {

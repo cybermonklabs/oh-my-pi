@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 
 import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
@@ -57,7 +58,9 @@ describe("AuthStorage session account restrictions", () => {
 		expect(fixture.auth.oauth.identity(PROVIDER, "allowed")?.accountId).toBe("acc-a");
 		expect((await fixture.auth.oauth.access(PROVIDER, "allowed"))?.accessToken).toBe("access-a");
 		for (const sessionId of ["missing", "empty"]) {
-			await expect(fixture.auth.keys.get(PROVIDER, sessionId)).rejects.toThrow(
+			const error = await fixture.auth.keys.get(PROVIDER, sessionId).catch((failure: unknown) => failure);
+			expect(error).toBeInstanceOf(AIError.AccountPoolUnavailableError);
+			expect((error as Error).message).toStartWith(
 				`No API key for provider: ${PROVIDER} (session ${sessionId} is restricted to its OAuth account pool`,
 			);
 		}
@@ -70,9 +73,11 @@ describe("AuthStorage session account restrictions", () => {
 		// A config key marks the provider's endpoint (often a proxy) as taking that
 		// key: the pooled session fails rather than sending it an OAuth token.
 		fixture.auth.keys.setConfig(PROVIDER, "config-key");
-		await expect(fixture.auth.keys.get(PROVIDER, "allowed")).rejects.toThrow(
-			"pooled OAuth tokens are never sent past it",
-		);
+		const conflict = await fixture.auth.keys.get(PROVIDER, "allowed").catch((failure: unknown) => failure);
+		expect(conflict).toBeInstanceOf(AIError.MissingApiKeyError);
+		// A config-key refusal is final, not temporarily unavailable pool capacity.
+		expect(conflict).not.toBeInstanceOf(AIError.AccountPoolUnavailableError);
+		expect((conflict as Error).message).toContain("pooled OAuth tokens are never sent past it");
 		expect(await fixture.auth.oauth.access(PROVIDER, "allowed")).toBeUndefined();
 		expect(fixture.auth.oauth.identity(PROVIDER, "allowed")).toBeUndefined();
 		expect(await fixture.auth.keys.get(PROVIDER, "unrestricted")).toBe("runtime-key");

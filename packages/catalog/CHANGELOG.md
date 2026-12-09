@@ -4,6 +4,7 @@
 
 ### Added
 
+- `productIdentityKey` (`@oh-my-pi/pi-catalog/identity`) gives one key to a model across its providers, spellings and routes, and separate keys to products that share a class, family and revision; `productIdentityKeys` gives a row the keys of both the id its provider is sent and its own catalog id ([#19682](https://github.com/can1357/oh-my-pi/pull/19682) by [@sjawhar](https://github.com/sjawhar))
 - Added `getCacheTokenPrices()`, the per-token cache read and write prices at a five-minute or one-hour lifetime for a request not yet sent, priced the way usage is billed (long-context tiers and time-based prices included); a card that prices cache reads but no cache write gets its writes at the input rate at either lifetime, since its provider bills the tokens a request writes as uncached input, and a card that prices neither a cache read nor a cache write gets both at 0
 
 ### Fixed

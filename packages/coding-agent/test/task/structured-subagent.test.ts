@@ -772,6 +772,90 @@ describe("structured subagent artifacts and results", () => {
 		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		await expect(fs.stat(artifactsDir() ?? "")).resolves.toBeDefined();
 	});
+
+	it("hands a detached run's owner a disposal of its temporary artifacts that waits for the cleanup the run left going on", async () => {
+		mockDiscovery();
+		const lateCleanup = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			options.onCleanupDeferred?.(lateCleanup.promise);
+			return result();
+		});
+		let dispose: (() => Promise<void>) | undefined;
+		const settled = await runStructuredSubagent(
+			request({
+				detached: true,
+				retainArtifacts: true,
+				onArtifactsRetained: cleanup => {
+					dispose = cleanup;
+				},
+			}),
+		);
+		try {
+			expect(settled.temporaryArtifacts).toBe(true);
+			const removals = vi.spyOn(fs, "rm");
+			const disposed = dispose?.();
+			expect(removals.mock.calls.some(([target]) => target === settled.artifactsDir)).toBe(false);
+			lateCleanup.resolve();
+			await disposed;
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+		} finally {
+			lateCleanup.resolve();
+			await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	/**
+	 * Mock an isolated run that holds peer messages back for its whole run and, as `runIsolatedSubprocess` does at its
+	 * end, hands that hold to its caller when the caller takes it over, else lets them wake the agent before it returns;
+	 * the merge records its turn in `order` before it ends as `merge` says.
+	 */
+	function mockIsolatedRunAndMerge(order: string[], merge: () => Promise<void>): void {
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
+		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async ({ baseOptions }) => {
+			const releaseWakes = (): void => {
+				order.push("wakes released");
+			};
+			if (baseOptions.deferIrcWakeRelease) baseOptions.deferIrcWakeRelease(releaseWakes);
+			else releaseWakes();
+			return { ...result(), patchPath: "/artifacts/Worker.patch", hasRootChanges: true };
+		});
+		vi.spyOn(isolationRunner, "mergeIsolatedChanges").mockImplementation(async () => {
+			order.push("merge");
+			await merge();
+			return { summary: "", changesApplied: true, hadAnyChanges: true, mergedBranchForNestedPatches: false };
+		});
+		vi.spyOn(isolationRunner, "applyEligibleNestedPatches").mockImplementation(async () => {
+			order.push("nested apply");
+			return "";
+		});
+	}
+
+	it("lets held peer messages wake an isolated agent only after its parent merged its changes", async () => {
+		// If this regresses, a peer message held during the run wakes a turn in the worktree while the parent still
+		// applies the run's patch, and a release can then write that turn's change into the patch being applied.
+		mockDiscovery();
+		const order: string[] = [];
+		mockIsolatedRunAndMerge(order, async () => {});
+
+		const settled = await runStructuredSubagent(request(isolated()));
+
+		expect(settled.changesApplied).toBe(true);
+		expect(order).toEqual(["merge", "nested apply", "wakes released"]);
+		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+	});
+
+	it("lets held peer messages wake an isolated agent once its parent's merge threw", async () => {
+		// If this regresses, a merge that throws leaves the run's held peer messages held: they never wake the agent.
+		mockDiscovery();
+		const order: string[] = [];
+		mockIsolatedRunAndMerge(order, async () => {
+			throw new Error("apply failed");
+		});
+
+		await expect(runStructuredSubagent(request(isolated()))).rejects.toThrow("apply failed");
+
+		expect(order).toEqual(["merge", "wakes released"]);
+	});
 });
 
 describe("per-call model preflight", () => {
@@ -790,6 +874,7 @@ describe("per-call model preflight", () => {
 	function perCallSession({ config, sessionAgents = [], cold, refreshing }: Omit<PerCallCase, "call">): ToolSession {
 		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
 			getActiveModelString: () => "mock/parent",
+			getRequestedModelPatterns: () => ["mock/parent"],
 			modelRegistry: {
 				getAll: () => [target, painter],
 				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
