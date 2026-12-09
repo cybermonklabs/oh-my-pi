@@ -100,7 +100,7 @@ for (const b of backends)
 			expect(JSON.parse((await h.storage.readText(P)).split("\n")[0]).id).toBe(A);
 			console.log("LONG_HEADER", b.name, JSON.stringify(await h.rows()));
 			// Changed: the header line counts only when it ends within the file's first 64 KiB, the store's window on every
-			// path (a cap the review accepted), so a header line longer than that gives no row.
+			// path, so a header line longer than that gives no row.
 			expect(await h.rows()).toEqual([]);
 		});
 		it.skipIf(!b.url)("a batch landing at zero after a peer truncate uses the new header", async () => {
@@ -218,7 +218,7 @@ describe("redis script failures", () => {
 				const row = await admin.hget(prefix + "ids", P);
 				console.log("REDIS_DENIED_HDEL", JSON.stringify({ body, row }));
 				const major = Number(/redis_version:(\d+)/.exec(String(await admin.send("INFO", ["server"])))?.[1]);
-				// Redis 6 has no redis.acl_check_cmd: item 2 of the round-2 review of the id table allows an extra id row, never a stored file without its row.
+				// Redis 6 has no redis.acl_check_cmd, so a refused script may leave an extra id row, never a stored file without its row.
 				if (major < 7) {
 					if (body) expect(row).toBe(A);
 					else expect((await storage.findPathsById(A))?.map(r => r.path)).toEqual([]);

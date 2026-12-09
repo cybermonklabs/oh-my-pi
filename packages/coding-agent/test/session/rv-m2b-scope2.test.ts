@@ -1,7 +1,7 @@
 /**
- * Review checks of the scoped index, what a session sees when it writes a new file in a directory the
+ * The scoped index: what a session sees when it writes a new file in a directory the
  * SQL store has not loaded: the persistence error the agent and the user hear, flush() and close(), and the
- * bytes stored after each. SQLite files, no server; runs at the base and at the head.
+ * bytes stored after each. SQLite files, no server.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -58,7 +58,7 @@ async function settle(run: () => Promise<unknown>): Promise<string | null> {
 	}
 }
 
-describe("scoped index review: a new file in a directory the store has not loaded", () => {
+describe("scoped index: a new file in a directory the store has not loaded", () => {
 	let dir: TempDir;
 	let db: string;
 	const clients: SQL[] = [];

@@ -1,9 +1,9 @@
 /**
- * Review check of the scoped index: two more paths a role takes, on a SQL store that loaded nothing: the
+ * The scoped index: two more paths a role takes, on a SQL store that loaded nothing: the
  * `/resume` picker's listings (`SessionManager.list` for the folder, `SessionManager.listAll` for every project)
  * and `omp gc --blobs` (dry run), whose census must keep a blob that a session outside the role's directory
- * names. SQLite file through the configured-storage env this test sets to its own DSN file; runs at the base
- * and at the head.
+ * names. SQLite file through the configured-storage env this test sets to its own
+ * DSN file.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as crypto from "node:crypto";
@@ -40,7 +40,7 @@ function sessionText(id: string, cwd: string, reply: string): string {
 	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
 }
 
-describe("scoped index review: picker and gc on a store that loaded nothing", () => {
+describe("scoped index: picker and gc on a store that loaded nothing", () => {
 	const originalAgentDir = getAgentDir();
 	const savedEnv = { storage: process.env.OMP_SESSION_STORAGE, dsn: process.env.OMP_SESSION_SQL_DSN_FILE };
 	let home: TempDir;

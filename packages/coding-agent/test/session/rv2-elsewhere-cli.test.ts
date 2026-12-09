@@ -1,5 +1,5 @@
 /**
- * Review of the scoped index: a whole-id lookup outside the role's own directory, through the CLI's own start:
+ * The scoped index: a whole-id lookup outside the role's own directory, through the CLI's own start:
  * `--resume <whole id>` and `--session-id <whole id>` (createSessionManager, as `omp` runs them), on a store whose
  * other project directories hold files the id table does not name. Outside the role's own directory the start may
  * read only the files the table names (R1), plus the heads a continuation search reads in the directory of the file

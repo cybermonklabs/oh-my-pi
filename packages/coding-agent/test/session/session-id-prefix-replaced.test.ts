@@ -2,13 +2,13 @@
  * `--resume <prefix of a canonical id>`, where the file named for that id in another project's directory was replaced
  * (it now holds another session) and a sibling copy continues the session it was named for. The answers differ:
  *
- * - At 71ad0dcb4153 the lookup loads every session, finds the replaced file by its name, and opens the copy that
+ * - A lookup that loads every session finds the replaced file by its name and opens the copy that
  *   continues it.
- * - At the head the lookup reads the id table by a range of its index for the prefix and loads no list of every
+ * - The id-table lookup reads the table by a range of its index for the prefix and loads no list of every
  *   session. The table names no file of that directory for the prefix: the replaced file's row names the session it
  *   holds, and the copy's names its own id. So nothing opens.
  *
- * The test runs unchanged at both and prints its answer as `REPLACED_PREFIX`; the expectations pin the head's.
+ * The test prints its answer as `REPLACED_PREFIX`; the expectations pin the id-table lookup's answer.
  * SQLite file, no server.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";

@@ -1,8 +1,8 @@
 /**
- * Review check of the scoped index: `--resume <prefix of a canonical session id>` of a session stored in
+ * The scoped index: `--resume <prefix of a canonical session id>` of a session stored in
  * another project's directory. R1: "A lookup by a prefix of a canonical session id reads the table by a range of
- * its index"; docs/session.md at the head names only "an interactive `--resume` whose key is no id prefix" among
- * the callers that load every row. SQLite file, no server; runs at the head.
+ * its index"; docs/session.md names only "an interactive `--resume` whose key is no id prefix" among
+ * the callers that load every row. SQLite file, no server.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -31,7 +31,7 @@ function sessionText(id: string, cwd: string): string {
 	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
 }
 
-describe("scoped index review: --resume by an id prefix", () => {
+describe("scoped index: --resume by an id prefix", () => {
 	const originalAgentDir = getAgentDir();
 	let home: TempDir;
 	const clients: SQL[] = [];

@@ -1,9 +1,9 @@
 /**
- * A reviewer's case: a nested file the id table names, found by a prefix lookup (from `rv5-sol.test.ts`), unchanged
- * except formatting, the imports, constants and other cases of that file it does not use, and the type
- * `SessionStorage` given to the first store, whose optional `findPathsById` the type check then accepts as a
- * condition: a session X written at `<role session directory>/parent/Sub.jsonl`, which the id table names, is found
- * by a prefix of X as it is by X itself. SQLite always; PostgreSQL with and without the C index, MariaDB and Redis
+ * A nested file the id table names, found by a prefix lookup: a session X written at
+ * `<role session directory>/parent/Sub.jsonl`, which the id table names, is found by a prefix of X as it is by X
+ * itself. The first store is typed `SessionStorage`, so the type check accepts its optional `findPathsById` as a
+ * condition.
+ * SQLite always; PostgreSQL with and without the C index, MariaDB and Redis
  * where `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
  */
 import { expect, it } from "bun:test";

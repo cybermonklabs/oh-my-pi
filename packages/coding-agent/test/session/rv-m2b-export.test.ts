@@ -1,7 +1,7 @@
 /**
- * Review check of the scoped index: `omp --export <session.jsonl>` on SQL storage, as main.ts runs it:
+ * The scoped index: `omp --export <session.jsonl>` on SQL storage, as main.ts runs it:
  * the configured store installed as the default with nothing else loaded, then `exportFromFile`. SQLite file,
- * no server; runs at the base and at the head.
+ * no server.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -41,7 +41,7 @@ function sessionText(id: string, cwd: string, marker: string): string {
 	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
 }
 
-describe("scoped index review: omp --export on SQL storage", () => {
+describe("scoped index: omp --export on SQL storage", () => {
 	let dir: TempDir;
 	let previous: SessionStorage;
 	const clients: SQL[] = [];

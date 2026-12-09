@@ -1,8 +1,8 @@
 /**
- * Review check of the scoped index, the claim race of `--session-id` in the role's own directory: another
+ * The scoped index, the claim race of `--session-id` in the role's own directory: another
  * launch stores the session under the id, named for it in the role's own directory, after this launch's first
  * lookup found none and before the check made once it holds the id. The launch resumes that session and writes
- * no second one. SQLite file, a claimless store; runs at the base and at the head.
+ * no second one. SQLite file, a claimless store.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -38,7 +38,7 @@ function sessionText(id: string, cwd: string): string {
 	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
 }
 
-describe("scoped index review: --session-id claim race in the role's own directory", () => {
+describe("scoped index: --session-id claim race in the role's own directory", () => {
 	const originalAgentDir = getAgentDir();
 	let home: TempDir;
 	let previous: SessionStorage;

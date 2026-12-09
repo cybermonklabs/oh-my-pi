@@ -1,6 +1,6 @@
-// A reviewer's two cases of a local id-prefix resume (from `test/session/round2-sol.test.ts`), unchanged except
-// formatting: a canonical prefix reads the id table, not unrelated sessions (LOCAL_PREFIX), and the CLI never opens a
-// file whose stored header names another id (LOCAL_REPLACED_CLI); its `world` helper keeps only what the two use.
+// Two cases of a local id-prefix resume: a canonical prefix reads the id table, not unrelated sessions
+// (LOCAL_PREFIX), and the CLI never opens a file whose stored header names another id (LOCAL_REPLACED_CLI); the
+// `world` helper keeps only what the two use.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";

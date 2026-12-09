@@ -1,14 +1,14 @@
 /**
- * Review of the scoped index: the write gate. A session created in a directory the store has not loaded
+ * The scoped index: the write gate. A session created in a directory the store has not loaded
  * writes nothing until that directory's load lands. What happens when that load fails: the entries, flush(),
  * close(), isSessionOnDisk(), and whether a SessionIndexScopeError leaks. On SQLite, a wrapped client fails every
  * directory load while `failing` is set, with an outage error (the store is down) or a plain error.
  *
- * Changed, two things: the write gate now loads the session file by its key (`... WHERE path IN (...)`), not its
- * directory, so `isDirectoryLoad` counts that key load too (without it no load of the gate failed, and the four cases
- * that expect a failed first flush failed for that alone); and "directory loads that fail through close" with a plain
- * error now expects close to reject and nothing to be held (see the case). Nothing else differs from the reviewer's
- * file but the formatter's line breaks.
+ * The write gate loads the session file by its key (`... WHERE path IN (...)`), not its
+ * directory, so `isDirectoryLoad` counts that key load too: without it no load of the gate would fail,
+ * and the four cases that expect a failed first flush would fail for that alone. With a plain error,
+ * "directory loads that fail through close" expects close to reject and nothing to be held (see the
+ * case).
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -257,11 +257,11 @@ describe("the write gate when the directory load fails", () => {
 			};
 			console.log("GATE_FAILS", kind, JSON.stringify(report));
 			expect(flush1).not.toBeNull();
-			// Changed: with the gate's key load counted, every load of the session rows fails through
+			// With the gate's key load counted, every load of the session rows fails through
 			// close, close's own keyed reads included, so close lands nothing and rejects. A transcript is held for a
-			// later send only when the store is down (an outage); a plain failure is reported and not held, as the
-			// reviewer's GATE_DOWN case recorded for it. Was `toBe(true)` for both kinds: before that change, close's
-			// keyed reads did not fail, and close stored the transcript itself.
+			// later send only when the store is down (an outage); a plain failure is reported and not held. In both
+			// kinds close's keyed reads fail, so close cannot store the transcript itself; only the outage's held
+			// copy reaches the store once it is back.
 			if (kind === "outage") {
 				expect(report.storedLater).toBe(true);
 			} else {
