@@ -212,6 +212,28 @@ describe("read group", () => {
 		expect(paint(withSelector).plain).toContain("# Title");
 		expect(paint(withSelector).plain).toContain("Some **bold** text.");
 	});
+
+	it("keeps a large Markdown preview as the expanded prefix with a minimum hidden-line count", () => {
+		const text = Array.from(
+			{ length: 60 },
+			(_, i) =>
+				`## Section ${i}\n\nParagraph ${i} carries enough ordinary words to wrap across rows at narrow widths.\n\nMore text for section ${i}.`,
+		).join("\n\n");
+		expect(text.length).toBeGreaterThanOrEqual(4 * 1024);
+		const group = new ReadGroup({ showContentPreview: true });
+		addRead(group, path.resolve("/tmp/README.md"), { text, details: { contentType: "text/markdown" } });
+
+		const collapsed = paint(group).plain.split("\n");
+		group.setExpanded(true);
+		const expanded = paint(group).plain.split("\n");
+		const footer = collapsed.findIndex(row => /… \d+\+? more lines/.test(row));
+		expect(footer).toBeGreaterThan(0);
+		expect(collapsed.slice(0, footer)).toEqual(expanded.slice(0, footer));
+		const hidden = /… (\d+)\+ more lines/.exec(collapsed[footer]!);
+		expect(hidden).not.toBeNull();
+		expect(Number(hidden![1])).toBeGreaterThan(0);
+		expect(Number(hidden![1])).toBeLessThanOrEqual(expanded.length - collapsed.length + 1);
+	});
 });
 
 describe("readArgsCollapseIntoGroup", () => {
