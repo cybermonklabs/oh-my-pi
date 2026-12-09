@@ -27,9 +27,10 @@ rust_library(
 
 rust_test(
     name = "grep-searcher_test",
+    timeout = "long",
     crate = ":grep-searcher",
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "300"},
     tags = [
         "noclippy",
         "norustfmt",

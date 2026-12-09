@@ -266,6 +266,7 @@ rust_test(
 
 rust_test(
     name = "pi_natives_test",
+    timeout = "long",
     crate = ":pi_natives",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),

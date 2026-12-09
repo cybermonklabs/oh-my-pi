@@ -67,3 +67,14 @@ threads-required = "num-test-threads"
 [[profile.ci.overrides]]
 filter = 'test(/^rsync::conformance::/)'
 threads-required = "num-test-threads"
+
+# omp-ast's whole-repository corpus test sweeps every file of the repository.
+# Its bound is 10 periods of 60 s (600 s), below the 1,200 s Bazel gives the
+# gate's ignored runs.
+[[profile.default.overrides]]
+filter = 'package(omp-ast) & test(=block::tests::pruned_walk_matches_unpruned_on_full_repo_corpus)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[[profile.ci.overrides]]
+filter = 'package(omp-ast) & test(=block::tests::pruned_walk_matches_unpruned_on_full_repo_corpus)'
+slow-timeout = { period = "60s", terminate-after = 10 }
