@@ -2717,7 +2717,8 @@ export class AcpAgent implements Agent {
 	async #applyPlanModel(record: ManagedSessionRecord): Promise<void> {
 		const { session } = record;
 		if (session.getPlanModeState()?.enabled) {
-			const current = session.model;
+			// The pre-plan choice is the requested model, not a fallback serving it meanwhile.
+			const current = session.requestedModel ?? session.model;
 			const resolved = session.resolveRoleModelWithThinking("plan");
 			if (!resolved.model) return;
 			if (current) {
@@ -2731,7 +2732,7 @@ export class AcpAgent implements Agent {
 			}
 		} else if (record.prePlanModel) {
 			const { model, thinkingLevel } = record.prePlanModel;
-			if (routedModelsAreEqual(session.model, model)) {
+			if (routedModelsAreEqual(session.requestedModel ?? session.model, model)) {
 				session.setThinkingLevel(thinkingLevel);
 			} else {
 				await session.setModelTemporary(model, thinkingLevel);

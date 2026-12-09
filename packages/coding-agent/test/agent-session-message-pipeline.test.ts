@@ -851,6 +851,38 @@ describe("AgentSession message pipeline", () => {
 		expect(hookErrors).toHaveLength(3);
 	});
 
+	it("applies transformContext before convertToLlm", async () => {
+		const inputMessages: AgentMessage[] = [{ role: "user", content: "hello", timestamp: Date.now() }];
+		const transformedMessages: AgentMessage[] = [
+			...inputMessages,
+			{ role: "user", content: "injected context", timestamp: Date.now() },
+		];
+		const convertedMessages: Message[] = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "converted" }],
+				attribution: "user",
+				timestamp: Date.now(),
+			},
+		];
+		const transformContext = vi.fn(async (messages: AgentMessage[], signal?: AbortSignal) => {
+			expect(signal).toBe(abortController.signal);
+			return [...messages, ...transformedMessages.slice(messages.length)];
+		});
+		const convertToLlm = vi.fn(async (_messages: AgentMessage[]) => {
+			return convertedMessages;
+		});
+		const abortController = new AbortController();
+		const session = makeSession({ transformContext, convertToLlm });
+
+		const result = await session.convertMessagesToLlm(inputMessages, abortController.signal);
+
+		expect(transformContext).toHaveBeenCalledWith(inputMessages, abortController.signal);
+		// The conversion also gets the route the request goes to (the serving route here), so it builds for that route.
+		expect(convertToLlm.mock.calls[0]?.[0]).toEqual(transformedMessages);
+		expect(result).toEqual(convertedMessages);
+	});
+
 	it("applies the destination's reasoning policy to notes added by a context transform", async () => {
 		const note: AgentMessage = {
 			role: "custom",

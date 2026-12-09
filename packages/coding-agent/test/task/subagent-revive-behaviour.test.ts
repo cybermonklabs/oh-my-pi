@@ -37,6 +37,7 @@ import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/conte
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createEvalCustomTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
@@ -381,6 +382,45 @@ describe("a session-local model switch in the transcript", () => {
 	}, 30_000);
 });
 
+describe("a prewalk hand-off, then the router's move off it, in the transcript", () => {
+	const id = "HandoffThenMoved";
+	let env: ReviveEnv | undefined;
+	let cold: RevivedSubagent | undefined;
+	let request: RecordedRequest | undefined;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess();
+		env = opened.env;
+		env.addModel("mock-thinking", { thinking: true });
+		env.addModel("mock-switched", { thinking: true });
+		env.addModel("mock-chain");
+		// The spawn arms a prewalk to the switched model; its hand-off is recorded, then a move of the route to a
+		// fallback, written as the router writes it (the fallback role, flagged, with its cause).
+		const agent = fixtureAgent({ prewalk: SWITCHED_MODEL });
+		await env.spawn(taskSpawn(env, opened.root.toolSession, id, { agent, modelOverride: THINKING_MODEL }));
+		recordSessionLocalSwitch(id, SWITCHED_MODEL);
+		liveSession(id).sessionManager.appendModelChange(CHAIN_MODEL, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: `${SWITCHED_MODEL}:high`, trigger: "request-error", reason: "503 Service Unavailable" },
+		});
+		await env.park(id);
+		cold = await reviveCold(env, id);
+		request = await wakeWithin(env, cold.session, id);
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("the cold revive builds on the hand-off's model at the transcript's level and does not arm the spent prewalk again", () => {
+		if (!env || !cold) throw new Error("The test process did not start");
+		const armed = spawnBuildOptions(env, id).prewalk;
+		expect(armed ? formatModelStringWithRouting(armed.target) : undefined).toBe(SWITCHED_MODEL);
+		expect(cold.session.getPrewalkState()).toBeUndefined();
+		expect(request?.model).toBe(SWITCHED_MODEL);
+		expect(request?.reasoning).toBe(Effort.High);
+	}, 30_000);
+});
+
 describe("a wake limit of 2000 ms at spawn, the live setting 0 at the revive", () => {
 	const id = "WakeLimit";
 	let env: ReviveEnv | undefined;
@@ -516,6 +556,56 @@ describe("a retryable failure after either revive", () => {
 		// The first attempt of each wake turn went to the spawn's model and was refused.
 		expect(warmModels[0]).toBe(SPAWN_MODEL);
 		expect(coldModels).toEqual(warmModels);
+	}, 30_000);
+});
+
+describe("a subagent that moved to its chain's model and stopped", () => {
+	const id = "MovedToChain";
+	let env: ReviveEnv | undefined;
+	let spawnModels: string[] = [];
+	let moves: string[] = [];
+	let cold: RevivedSubagent | undefined;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({
+			"retry.enabled": true,
+			"retry.maxRetries": 0,
+			"retry.baseDelayMs": 1,
+			"retry.fallbackChains": { [THINKING_MODEL]: [CHAIN_MODEL] },
+		});
+		env = opened.env;
+		env.addModel("mock-thinking", { thinking: true });
+		env.addModel("mock-chain");
+		// Each request to the spawn's own model fails, so the spawn moves to its chain's model and ends there.
+		env.respond = request =>
+			request.model === THINKING_MODEL ? { throw: "overloaded_error: provider returned error 503" } : undefined;
+		await env.spawn(taskSpawn(env, opened.root.toolSession, id, { modelOverride: THINKING_MODEL }));
+		env.respond = undefined;
+		spawnModels = env.requests.map(request => request.model);
+		moves = liveSession(id)
+			.sessionManager.getBranch()
+			.flatMap(entry =>
+				entry.type === "model_change" && entry.resolvedModelIsFallback === true ? [entry.model] : [],
+			);
+		await env.park(id);
+		cold = await reviveCold(env, id);
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("the cold revive restores the spawn's model as the requested model, at the spawn's thinking level", () => {
+		// The spawn served on the chain's model, and its transcript recorded the move.
+		expect(spawnModels[0]).toBe(THINKING_MODEL);
+		expect(spawnModels.at(-1)).toBe(CHAIN_MODEL);
+		expect(moves).toEqual([CHAIN_MODEL]);
+		const model = cold?.build.options.model;
+		expect(model && formatModelStringWithRouting(model)).toBe(THINKING_MODEL);
+		expect(cold?.build.options.thinkingLevel).toBe(Effort.Low);
+		const requested = cold?.session.requestedModel;
+		expect(requested && formatModelStringWithRouting(requested)).toBe(THINKING_MODEL);
+		expect(cold?.session.configuredThinkingLevel()).toBe(Effort.Low);
 	}, 30_000);
 });
 
@@ -1178,6 +1268,39 @@ describe("a chain whose every model is gone after discovery", () => {
 		if (!warn) throw new Error("The test process did not start");
 		expect(request?.model).toBe(SPAWN_MODEL);
 		expect(moveLogged(warn, id, LEAVING_MODEL, SPAWN_MODEL)).toBe(true);
+	}, 30_000);
+});
+
+describe("a named model held to its own list whose model is gone", () => {
+	const id = "HeldModelGone";
+	let env: ReviveEnv | undefined;
+	let failure: unknown;
+
+	beforeAll(async () => {
+		const opened = await openTestProcess({
+			"task.namedModelFallback": false,
+			"retry.fallbackChains": { [LEAVING_MODEL]: [CHAIN_MODEL], default: [CHAIN_MODEL] },
+		});
+		env = opened.env;
+		env.scriptDiscovery();
+		env.addModel("mock-leaving");
+		env.addModel("mock-chain");
+		await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: LEAVING_MODEL }));
+		env.removeModel(LEAVING_MODEL);
+		try {
+			await reviveCold(env, id);
+		} catch (error) {
+			failure = error;
+		}
+	}, 60_000);
+
+	afterAll(async () => {
+		await env?.close();
+	}, 30_000);
+
+	it("refuses the cold revive instead of starting on the live parent's model", () => {
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message).toContain(`its named model ${LEAVING_MODEL} is no longer available`);
 	}, 30_000);
 });
 

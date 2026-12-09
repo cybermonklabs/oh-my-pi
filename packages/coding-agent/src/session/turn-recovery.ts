@@ -166,11 +166,19 @@ const GENERIC_ABORT_MESSAGES: Record<string, true> = {
 
 /**
  * The cause a route change records when no request of the session failed: the router passed over the routes
- * before (`passedOver`, the router's reason), a provider without a credential or a cooling route.
+ * before (`passedOver`, the router's reason): a provider without a credential (`missing-credential`), a spent
+ * usage or one at its reserve (`usage-preflight`: usage health moved the request before it was sent), a model
+ * with no effort at or under the session's effort cap (`effort-cap`), or a cooling route.
  */
 function passedOverCause(passedOver: string): RetryFallbackCause {
 	return {
-		trigger: passedOver.startsWith("no credential for ") ? "missing-credential" : "request-error",
+		trigger: passedOver.startsWith("no credential for ")
+			? "missing-credential"
+			: passedOver.startsWith("usage ")
+				? "usage-preflight"
+				: passedOver.startsWith("effort cap ")
+					? "effort-cap"
+					: "request-error",
 		reason: passedOver,
 	};
 }
@@ -591,10 +599,11 @@ export class TurnRecovery {
 	#retryResolve: (() => void) | undefined;
 	/**
 	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`): the
-	 * chain key that names it, and whether a turn on it has settled (gates the one-shot
-	 * `retry_fallback_succeeded`).
+	 * chain key that names it, whether a turn on it has settled (gates the one-shot
+	 * `retry_fallback_succeeded`), and whether the transcript recorded a move to it (`recorded`: the return
+	 * then records itself too).
 	 */
-	#routedFallback: { role: string; served: boolean } | undefined;
+	#routedFallback: { role: string; served: boolean; recorded: boolean } | undefined;
 	/**
 	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from (the requested
 	 * model only until the next walk, which may go back to it once its cooldown ends), and each route it held
@@ -2622,9 +2631,13 @@ export class TurnRecovery {
 		if (!requested || toRoute === formatModelStringWithRouting(requested)) {
 			// A return is a move only from a fallback this transcript served on (a new session starts fresh).
 			const returning = this.#fallbackRouted;
+			const recorded = this.#routedFallback?.recorded === true;
 			this.#fallbackRoutedFor = undefined;
 			this.#routedFallback = undefined;
-			if (returning) this.#noteServingChange(fromSelector, from, "The primary model is available again.");
+			if (returning) {
+				this.#noteServingChange(fromSelector, from, "The primary model is available again.");
+				if (requested && recorded) this.#recordReturn(toRoute);
+			}
 			return;
 		}
 		this.#markFallbackRouted();
@@ -2632,14 +2645,19 @@ export class TurnRecovery {
 		this.#lastFailureCause = undefined;
 		const cause = failure ?? (passedOver ? passedOverCause(passedOver) : undefined);
 		const reason = failure ? fallbackReason(from, to, failure) : passedOver;
-		this.#routedFallback = { role: this.resolveRetryFallbackRole(fromSelector, from) ?? "fallback", served: false };
+		this.#routedFallback = {
+			role: this.resolveRetryFallbackRole(fromSelector, from) ?? "fallback",
+			served: false,
+			recorded: cause !== undefined || this.#routedFallback?.recorded === true,
+		};
 		this.#noteServingChange(fromSelector, from, reason);
-		// The transcript keeps the move, flagged `resolvedModelIsFallback` with its cause, so a restore skips it and
-		// the session's default stays the requested model.
+		// The transcript keeps the move, flagged `resolvedModelIsFallback` with its cause, under the fallback role, which a
+		// restore passes over, so the session's default stays the requested model.
 		if (cause) {
 			this.#host.sessionManager.appendModelChange(toRoute, EPHEMERAL_MODEL_CHANGE_ROLE, {
 				fallback: { from: fromSelector, ...cause },
 			});
+			this.#repeatThinkingAfterMove();
 		}
 		await this.#host.emitSessionEvent({
 			type: "retry_fallback_applied",
@@ -2663,8 +2681,42 @@ export class TurnRecovery {
 			if (!this.#fallbackRouted) await this.#announceRouteInstalled(requested, route, requested, passedOver);
 			return;
 		}
+		const returning = this.#fallbackRouted;
+		const recorded = this.#routedFallback?.recorded === true;
 		this.#fallbackRoutedFor = undefined;
 		this.#routedFallback = undefined;
+		// A route back on the requested model that no hook installed: the transcript keeps the return all the same.
+		if (returning && recorded && requested) this.#recordReturn(formatModelStringWithRouting(route));
+	}
+
+	/**
+	 * The transcript keeps a return to the requested model (`route`) after a recorded move to a fallback: an unflagged
+	 * `model_change` under the fallback role, marked `fallbackReturn`, which a restore passes over like the move's
+	 * (`isRouterModelChange`). A reader of the newest entry (the Agent Hub's model of a transcript in which no turn
+	 * produced output, `persisted-scan.ts`) then reports the requested model, not the fallback.
+	 */
+	#recordReturn(route: string): void {
+		this.#host.sessionManager.appendModelChange(route, EPHEMERAL_MODEL_CHANGE_ROLE, { fallbackReturn: true });
+	}
+
+	/**
+	 * Repeats the session's thinking level right after a recorded move. A restore takes the thinking entry that
+	 * directly follows a move as the fallback's own level and undoes it (`buildSessionContext`): a fallback that
+	 * set its own level recorded it there. The router sets a fallback's effort on the agent alone, so without this
+	 * entry the change a person makes next, with nothing between, would be the one undone. The entry repeats the
+	 * newest thinking entry, so undoing it changes nothing; a branch with none has nothing a restore would undo.
+	 */
+	#repeatThinkingAfterMove(): void {
+		const branch = this.#host.sessionManager.getBranchView();
+		for (let index = branch.length - 1; index >= 0; index--) {
+			const entry = branch[index];
+			if (entry.type !== "thinking_level_change") continue;
+			this.#host.sessionManager.appendThinkingLevelChange(
+				entry.thinkingLevel ?? undefined,
+				entry.configured ?? undefined,
+			);
+			return;
+		}
 	}
 
 	/**

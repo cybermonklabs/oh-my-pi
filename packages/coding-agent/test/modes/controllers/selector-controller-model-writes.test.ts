@@ -306,6 +306,53 @@ describe("SelectorController model selector writes", () => {
 		expect(session?.model && formatModelStringWithRouting(session.model)).toBe(fallback);
 	});
 
+	const SONNET_TO_HAIKU = { "anthropic/claude-sonnet-4-5": ["anthropic/claude-haiku-4-5"] };
+
+	/** `requested` cools, so its chain's Haiku serves the session while `requested` stays its requested model. */
+	async function servedByFallback(requested: Model): Promise<void> {
+		session!.modelRegistry.suppressSelector(
+			formatModelStringWithRouting(requested),
+			Date.now() + 60 * 60_000,
+			"error: 503 Service Unavailable",
+		);
+		await session!.setModelTemporary(requested);
+		expect(session!.requestedModel?.id).toBe(requested.id);
+		expect(session!.model?.id).toBe("claude-haiku-4-5");
+	}
+
+	it("marks the requested model in the hub, not the fallback serving it", async () => {
+		const settings = await projectSettings({ retry: { fallbackChains: SONNET_TO_HAIKU } });
+		const sonnet = model("claude-sonnet-4-5");
+		const { controller } = start(settings, sonnet);
+		await servedByFallback(sonnet);
+		let currentSelector: string | undefined;
+		vi.spyOn(modelHubModule, "ModelHub").mockImplementation(props => {
+			currentSelector = props.options?.currentSelector;
+			return jsx("picker", {});
+		});
+
+		controller.showModelSelector();
+
+		expect(currentSelector).toBe("anthropic/claude-sonnet-4-5");
+	});
+
+	it("leaves a session whose requested model is the persisted default alone while a fallback serves it", async () => {
+		const settings = await projectSettings({
+			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+			retry: { fallbackChains: SONNET_TO_HAIKU },
+		});
+		const sonnet = model("claude-sonnet-4-5");
+		const { controller, showError } = start(settings, sonnet);
+		await servedByFallback(sonnet);
+		const setModel = vi.spyOn(session!, "setModel");
+
+		await openModelHub(controller).onUnassign("default");
+
+		expect(showError).not.toHaveBeenCalled();
+		expect(setModel).not.toHaveBeenCalled();
+		expect(session?.requestedModel?.id).toBe(sonnet.id);
+	});
+
 	it("refreshes the open hub once a confirmed compaction point has moved the model to its extended window", async () => {
 		const { controller, showError } = start(await projectSettings(), model("claude-sonnet-4-5"));
 		const registry = session!.modelRegistry;

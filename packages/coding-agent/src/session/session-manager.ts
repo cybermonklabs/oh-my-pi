@@ -78,6 +78,7 @@ import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	PREWALK_MODEL_CHANGE_ROLE,
 	TEMPORARY_MODEL_CHANGE_ROLE,
+	isRouterModelChange,
 	type FileEntry,
 	type LabelEntry,
 	type ModeChangeEntry,
@@ -682,14 +683,18 @@ function sameTreePosition(a: SessionTreePosition | undefined, b: SessionTreePosi
  * The most recent model role on `branch`, or undefined when no model change
  * was recorded. `skipEphemeral` passes over temporary switches (retry fallback
  * hops, prewalk, context promotion), returning the role last assigned.
+ * `skipRouterMoves` passes over only the router's records of its route (a move to a
+ * fallback and the return from it, {@link isRouterModelChange}), returning the role the
+ * requested model's own entry was written under: what a resume or a session switch restores.
  */
 export function lastModelChangeRole(
 	branch: readonly SessionEntry[],
-	options?: { skipEphemeral?: boolean },
+	options?: { skipEphemeral?: boolean; skipRouterMoves?: boolean },
 ): string | undefined {
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index];
 		if (entry.type !== "model_change") continue;
+		if (options?.skipRouterMoves && isRouterModelChange(entry)) continue;
 		const role = entry.role ?? "default";
 		if (options?.skipEphemeral && (role === EPHEMERAL_MODEL_CHANGE_ROLE || role === PREWALK_MODEL_CHANGE_ROLE)) {
 			continue;
@@ -4629,8 +4634,13 @@ export class SessionManager {
 	 * @param model Model in "provider/modelId" format
 	 * @param role Optional role (default: "default")
 	 * @param options.fallback Why a retry fallback selected this model; it marks the entry `resolvedModelIsFallback`
+	 * @param options.fallbackReturn The router's return to the requested model after a recorded move (`fallbackReturn`)
 	 */
-	appendModelChange(model: string, role?: string, options?: { fallback?: ModelFallbackCause }): string {
+	appendModelChange(
+		model: string,
+		role?: string,
+		options?: { fallback?: ModelFallbackCause; fallbackReturn?: true },
+	): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),
@@ -4638,6 +4648,7 @@ export class SessionManager {
 			role,
 			resolvedModelIsFallback: options?.fallback !== undefined,
 			fallback: options?.fallback,
+			...(options?.fallbackReturn ? { fallbackReturn: true as const } : {}),
 		};
 		this.#recordEntry(entry);
 		return entry.id;
@@ -4849,22 +4860,25 @@ export class SessionManager {
 	 * The most recent model role on the current branch, or undefined when no
 	 * model change has been recorded. `skipEphemeral` passes over temporary
 	 * switches (retry fallback hops, prewalk, context promotion), returning the
-	 * role the session was last assigned.
+	 * role the session was last assigned. `skipRouterMoves` passes over only the
+	 * router's move to a fallback and its return ({@link lastModelChangeRole}).
 	 */
-	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
+	getLastModelChangeRole(options?: { skipEphemeral?: boolean; skipRouterMoves?: boolean }): string | undefined {
 		return lastModelChangeRole(this.#index.branchView(), options);
 	}
 
 	/**
 	 * The newest model change on the current branch when it selected a model for
 	 * this session only (`temporary`, or a prewalk handoff); undefined when the
-	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
+	 * newest change assigned a role, was a context promotion, or none was recorded.
+	 * The router's move to a fallback and its return ({@link isRouterModelChange}) are
+	 * passed over: the route serving the session is not its choice.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
-		const branch = this.getBranch();
+		const branch = this.#index.branchView();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
-			if (entry.type !== "model_change") continue;
+			if (entry.type !== "model_change" || isRouterModelChange(entry)) continue;
 			return entry.role === TEMPORARY_MODEL_CHANGE_ROLE || entry.role === PREWALK_MODEL_CHANGE_ROLE
 				? entry
 				: undefined;

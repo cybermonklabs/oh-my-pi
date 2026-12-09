@@ -28,6 +28,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, SILENT_ABORT_MARKER, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { formatNumber, TempDir } from "@oh-my-pi/pi-utils";
@@ -219,6 +220,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		// The shared registry holds the router's cooldowns: a route one row cools would hold the next row's requests.
+		modelRegistry.clearSuppressedSelectors();
 		mode?.stop();
 		await mode?.shell.stop();
 		term?.dispose();
@@ -1136,6 +1139,33 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(review.mock.calls[0]?.[2][2]).toMatchObject({
 			id: "keep",
 			meta: `~${compactNumber(180_000)} / ${compactNumber(executionWindow)}`,
+		});
+	});
+
+	it("measures keep-context approval against the requested model, not a fallback serving it, without a pre-plan model", async () => {
+		const requested = modelRegistry.find("anthropic", SONNET_ID)!;
+		const fallback = modelRegistry.find("anthropic", "claude-opus-4-6")!;
+		const requestedWindow = requested.contextWindow!;
+		expect(fallback.contextWindow!).toBeGreaterThan(requestedWindow);
+		// Sonnet cools, so its chain's Opus serves the session while Sonnet stays the requested model.
+		cfgRetryFallbackChains.override(session.settings, { [SONNET]: ["anthropic/claude-opus-4-6"] });
+		modelRegistry.suppressSelector(SONNET, Date.now() + 60 * 60_000, "error: 503 Service Unavailable");
+		await session.setModelTemporary(requested);
+		expect(session.requestedModel?.id).toBe(SONNET_ID);
+		expect(session.model?.id).toBe("claude-opus-4-6");
+		// Plan mode without a captured pre-plan model: keep-context reads the session's requested model.
+		await planReady();
+		const tokens = Math.round(requestedWindow * 0.98);
+		const usage = contextUsage(tokens);
+		const review = pick("refine");
+
+		await approve();
+
+		expect(usage).toHaveBeenCalledWith({ contextWindow: requestedWindow });
+		expect(review.mock.calls[0]?.[2][2]).toMatchObject({
+			id: "keep",
+			meta: `~${compactNumber(tokens)} / ${compactNumber(requestedWindow)}`,
+			disabled: "Context is over 95% full",
 		});
 	});
 

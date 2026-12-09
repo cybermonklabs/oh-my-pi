@@ -2085,7 +2085,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			});
 		},
 		notifyConfigChanged: async () => {
-			output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
+			// The configuration a client set: the requested model (`get_state.model` is the route serving it).
+			output({
+				type: "config_update",
+				model: session.requestedModel ?? session.model,
+				thinkingLevel: session.thinkingLevel,
+			});
 		},
 		// `/live on|off|status` typed as a `prompt`, or sent through `sendUserInput`, drive this server's live call.
 		live: liveBridge,

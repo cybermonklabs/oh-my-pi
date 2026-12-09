@@ -14,6 +14,7 @@ import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { AgentSession, RouteHolds } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CostCapRefusal, CostGateApi } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import {
 	clockAt,
@@ -116,7 +117,7 @@ describe("c-return-in-run: a fallback run hands off to the requested model at th
 		{ label: "Opus 5.5 requested, GPT-6.2 Sol serving", requested: "opus", serving: SOL_ROUTE, back: OPUS_ROUTE },
 		{ label: "GPT-6.2 Sol requested, Opus 5.5 serving", requested: "sol", serving: OPUS_ROUTE, back: SOL_ROUTE },
 	] as const)(
-		"one prompt, $label: Sol, Sol, Opus in runs 1, 1, 2 (the other direction mirrored), each tool once, the requested model kept, and nothing the return records",
+		"one prompt, $label: Sol, Sol, Opus in runs 1, 1, 2 (the other direction mirrored), each tool once, the requested model kept, and the return's one record its unflagged fallback-role entry",
 		async ({ requested, serving, back }) => {
 			const start = Date.now();
 			clockAt(start);
@@ -168,16 +169,26 @@ describe("c-return-in-run: a fallback run hands off to the requested model at th
 			expect(ids).toHaveLength(2);
 			expect(new Set(ids).size).toBe(2);
 			expect(occurrences(requestText(returned), "Work through the proof")).toBe(1);
-			// No failure, cooldown, retry or model_change comes from the return.
+			// No failure, cooldown or retry comes from the return. Its one record is the transcript's entry for it: an
+			// unflagged `model_change` under the fallback role, naming the requested route.
 			expect(events.filter(event => event.afterRequests > 0)).toEqual([]);
 			expect(stops.every(stop => stop === undefined)).toBe(true);
 			expect(rows.isCooling(serving)).toBe(false);
 			expect(rows.coolingUntil(back) ?? 0).toBeLessThanOrEqual(until);
 			expect(rows.coolingUntil(GEMINI_ROUTE)).toBe(otherUntil);
 			expect(modelChangesBeforeReturn).toBeDefined();
-			expect(live.sessionManager.getEntries().filter(entry => entry.type === "model_change").length).toBe(
-				modelChangesBeforeReturn!,
-			);
+			const modelChanges = live.sessionManager
+				.getEntries()
+				.flatMap(entry => (entry.type === "model_change" ? [entry] : []));
+			expect(modelChanges).toHaveLength(modelChangesBeforeReturn! + 1);
+			const returnEntry = modelChanges.at(-1);
+			expect(returnEntry).toMatchObject({
+				model: back,
+				role: EPHEMERAL_MODEL_CHANGE_ROLE,
+				resolvedModelIsFallback: false,
+				fallbackReturn: true,
+			});
+			expect(returnEntry?.fallback).toBeUndefined();
 		},
 	);
 

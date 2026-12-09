@@ -5065,7 +5065,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return this.#blockRun(this.#router.stopFor(answer.cooling));
 				case "none": {
 					const keyless = keylessServing(answer.keyless, [requested]);
-					if (keyless) return this.#routeChoice(keyless, serving);
+					if (keyless) {
+						this.#routePassReason = answer.passedOver;
+						return this.#routeChoice(keyless, serving);
+					}
 					const ceiling = this.#models.thinkingLevelCeilingFor(requested);
 					return this.#blockRun(
 						noRouteStop(
@@ -5204,7 +5207,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// flight keeps its route, and the turns it serves on a fallback stay that fallback's.
 		this.#recovery.onRequestedModelChanged(this.agent.state.isStreaming);
 		const switched = await this.#serveRequestedModel();
-		if (!switched && (!previous || formatModelStringWithRouting(previous) !== formatModelStringWithRouting(model))) {
+		// Route identity, not its display: a literal ID that renders like a pinned route is another model.
+		if (!switched && !routedModelsAreEqual(previous, model)) {
 			this.#emit({ type: "model_changed" });
 		}
 	}
@@ -16680,8 +16684,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * strings). Returns whether the route changed (`model_changed` went out).
 	 */
 	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<boolean> {
-		const isChanging =
-			!currentModel || formatModelStringWithRouting(currentModel) !== formatModelStringWithRouting(model);
+		// Route identity, not its display: a literal ID that renders like a pinned route is another model.
+		const isChanging = !routedModelsAreEqual(currentModel, model);
 		if (currentModel) {
 			this.#closeProviderSessionsForModelSwitch(currentModel, model, this.agent.waitForIdle());
 			this.#providerFallbacks.sync();
@@ -17769,9 +17773,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let sessionContext = this.buildDisplaySessionContext();
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
+			// The router's move to a fallback and its return name no choice: the role
+			// of the requested model's own entry decides what the switch restores.
 			const targetModelStrings = getRestorableSessionModels(
 				sessionContext.models,
-				this.sessionManager.getLastModelChangeRole(),
+				this.sessionManager.getLastModelChangeRole({ skipRouterMoves: true }),
 			);
 			// The target's routing inputs, as startup reads them from its transcript: the candidates its list gave
 			// its requested model (that model is restored without a key, its candidates serve) and its cooldowns.

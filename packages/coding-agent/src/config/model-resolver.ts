@@ -2157,6 +2157,12 @@ export interface ModelOverrideAuthResolution {
  * was given or could replace it; it stays false when an authenticated later
  * entry of the override list replaces the primary, since that list is the
  * caller's own choice.
+ *
+ * `allowParentFallback: false` (a subagent held to its named models) never
+ * substitutes the parent's model: when no entry of the list has working
+ * credentials, it returns no model and `unauthenticatedModels`, for the
+ * caller to refuse the spawn with; when `allowedProvider` (offline mode)
+ * leaves no entry of the list, it returns no model either.
  */
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
@@ -2180,7 +2186,13 @@ export async function resolveModelOverrideWithAuthFallback(
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
-	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
+	if (
+		!primary.model &&
+		allowParentFallback &&
+		options?.allowedProvider !== undefined &&
+		parentActiveModelPattern &&
+		!options.exactOnly
+	) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true, primaryAuthFailed: false };
 	}

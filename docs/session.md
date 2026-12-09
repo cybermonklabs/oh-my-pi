@@ -318,15 +318,17 @@ its count and `duration` are still visible.
 
 `role` is optional; missing is treated as `default` in context reconstruction.
 `resolvedModelIsFallback` optionally marks a transition onto a model other than
-the requested one: a retry fallback, or a model that replaced the requested one
-when the session started. The reserved role `fallback` is ephemeral: model
-restoration prefers the configured default instead of restoring that role's
-temporary model.
+the requested one: a run's route moving onto a fallback. Startup records the
+requested model unflagged, also when a fallback will serve its first run. The
+reserved role `fallback` is ephemeral: model restoration prefers the configured
+default instead of restoring that role's temporary model.
 
 A fallback's entry also carries `fallback`: the selector it replaced (`from`),
 what moved it (`trigger`: `request-error`, `agent-loop` when the agent loop
 stopped the turn itself and no request failed, `usage-preflight`,
-`missing-credential`, or `model-unavailable` for a startup replacement), and
+`missing-credential`, `effort-cap` when `from` has no effort at or under the
+session's effort cap, or `model-unavailable` for a startup replacement, which
+only a transcript an older build wrote carries), and
 the error or condition (`reason`):
 
 ```json
@@ -346,6 +348,37 @@ the error or condition (`reason`):
 Anonymized exports keep `from` with the same model-identity rule as `model`,
 keep `trigger`, and redact `reason` like `errorMessage`, since a provider error
 can echo request content.
+
+When the run's route goes back to the requested model after such a move, the
+transcript records the return as an entry under the same `fallback` role,
+without the flag and without `fallback`, naming the requested model and marked
+`fallbackReturn`:
+
+```json
+{
+	"type": "model_change",
+	"model": "anthropic/claude-sonnet-4-5",
+	"role": "fallback",
+	"resolvedModelIsFallback": false,
+	"fallbackReturn": true
+}
+```
+
+A context promotion also writes the `fallback` role unflagged, but never
+`fallbackReturn`. Model restoration (a resume, a session switch, a revived
+subagent) passes over the router's records, the flagged move and the marked
+return, and nothing else: it restores what the requested model's own entry
+names, so a session-local pick (`temporary`, a prewalk hand-off) outlives a move
+and its return, and a promotion restores the configured default as before. A
+reader of the newest entry (the Agent Hub's model of a transcript in which no
+turn produced output) names the requested model after the return, not the
+fallback.
+
+Restoration also undoes the `thinking_level_change` that directly follows a
+move, as the level a fallback set for itself. The router sets a fallback's
+effort on the agent alone, so right after each move it repeats the session's
+newest thinking entry; undoing that copy leaves the level as it was, and a
+person's change made next is kept.
 
 ### `service_tier_change`
 

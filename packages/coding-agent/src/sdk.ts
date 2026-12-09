@@ -2585,9 +2585,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
+	// The router's move to a fallback and its return name no choice: the role of
+	// the requested model's own entry decides what the session restores.
 	const sessionModelStrings =
 		!hasExplicitModel && hasExistingSession
-			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
+			? getRestorableSessionModels(
+					existingSession.models,
+					sessionManager.getLastModelChangeRole({ skipRouterMoves: true }),
+				)
 			: [];
 	const modelMatchPreferences = getModelMatchPreferences(settings);
 	const defaultRoleValue = settings.getModelRole("default");
@@ -6080,8 +6085,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		} else {
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
 			if (model) {
-				// The model startup chose is the requested model, with its `@upstream` route: `model_change` entries
-				// record only the requested model (each reply records the route that answered it).
+				// The model startup chose is the requested model, with its `@upstream` route: an unflagged `model_change`
+				// records the requested model (a fallback's entry is flagged `resolvedModelIsFallback`, and each reply
+				// records the route that answered it).
 				recordInitialModelChange(formatModelStringWithRouting(model));
 			}
 			if (!autoThinking) {

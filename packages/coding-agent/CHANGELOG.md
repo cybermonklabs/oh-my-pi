@@ -47,6 +47,7 @@
 
 ### Changed
 
+- A session's transcript records each move of its route onto a fallback model, as a `model_change` under the `fallback` role flagged `resolvedModelIsFallback`, with the model it left and what moved it in `fallback` (`usage-preflight` when its usage was spent or at its reserve, the new `effort-cap` when the model has no effort at or under the session's effort cap). The return to the requested model is recorded under the same role, unflagged and marked `fallbackReturn`. A resumed session, a session switch and a revived subagent still restore the requested model and its thinking level after a move, a session-local pick or prewalk hand-off included, without arming a spent prewalk again.
 - A retry that ends with an error names a fallback as skipped for context fit only when the model router passed it over because another model that can serve fits the conversation. When no fallback fits, the router keeps the fallback and compacts the conversation to fit it before sending it anything (the turn stops with `context_overflow` when no compaction fits), so no skipped fallback is named.
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - `read` now refuses `offset`, `limit`, `start_line`, `end_line`, `view_range` and `range` arguments with an error naming the `path:A-B` selector to use, instead of ignoring them and returning the whole file

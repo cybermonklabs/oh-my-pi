@@ -650,7 +650,10 @@ export interface CompactOptions {
 export interface ExtensionModelQuery {
 	/** Authenticated models available this session (the same set `--model` selection sees). */
 	list(): Model[];
-	/** The route serving the session now (it can differ from the requested model while that model cools). */
+	/**
+	 * The route serving the session now. It differs from the requested model while that model cannot serve: it
+	 * cools, has no usable credential, or its usage is spent.
+	 */
 	current(): Model | undefined;
 	/**
 	 * Resolve a model string (`provider/id`, bare id) or role alias (`@slow`, a
