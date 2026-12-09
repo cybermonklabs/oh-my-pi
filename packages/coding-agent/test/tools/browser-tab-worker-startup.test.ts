@@ -5,6 +5,8 @@ declare const devicePixelRatio: number;
 declare const window: { open(url: string, target: string, features: string): unknown };
 
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as attach from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import {
 	acquireBrowser,
 	type BrowserHandle,
@@ -23,7 +25,8 @@ import {
 	runInTab,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import type { CDPSession } from "puppeteer-core";
+import { errorMessage } from "@oh-my-pi/pi-utils";
+import type { Browser, CDPSession } from "puppeteer-core";
 import { chromiumAvailable, visibleBrowserAvailable } from "./chromium-probe";
 
 setDefaultTimeout(45_000);
@@ -37,9 +40,241 @@ const VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" &
 // way another test reads.
 let sharedHeadless: PuppeteerBrowserHandle | undefined;
 
+// When the shared browser is lost, later scenarios get a replaced browser, and no error carries how the first one
+// ended. So for each browser it acquires, the fixture keeps what it can observe of that browser's end, and writes
+// it to the test log once that browser is lost. It attributes no cause: a recorded call shows only that it was
+// made, so its outcome is recorded with it.
+const LOSS_LINE_PREFIX = "OMP_BROWSER_LOSS ";
+const STDERR_TAIL_BYTES = 4_096;
+const EXIT_SETTLE_MS = 2_000;
+const CALL_STACK_FRAMES = 6;
+
+type JsonScalar = string | number | boolean | null;
+type CallArgs = Record<string, JsonScalar>;
+/** Calls that can end the process, calls that ask whether it exists, and calls that dispose of the browser. */
+type CallKind = "termination" | "existence" | "disposal";
+
+interface ObservedCall {
+	kind: CallKind;
+	operation: string;
+	at: string;
+	args: CallArgs;
+	stack: string[];
+	/** Null until the call returns or throws, or until its promise settles. */
+	outcome: { returned: JsonScalar } | { threw: string } | null;
+}
+
+/** What the fixture observed of one browser it acquired: a record not seen yet is null, and a list is empty. */
+interface WatchedBrowser {
+	/** 1 for the browser of `beforeAll`, then one more for each replacement. */
+	ordinal: number;
+	pid: number | null;
+	exit: { code: number | null; signal: string | null; at: string } | null;
+	closeAt: string | null;
+	disconnectedAt: string | null;
+	refCountAtDisconnect: number | null;
+	stderrTail: Buffer | null;
+	calls: ObservedCall[];
+	events: Array<"disconnected" | "exit" | "close">;
+	linesWritten: number;
+	cancelExitTimer?: () => void;
+}
+
+const watchedByBrowser = new Map<Browser, WatchedBrowser>();
+const watchedByPid = new Map<number, WatchedBrowser>();
+const lossRestores: Array<() => void> = [];
+let lossTeardownStarted = false;
+
+/** Spies that pass every call through, and record the calls on a watched browser's process or Browser. */
+function installLossSpies(): void {
+	const { gracefulKillTreeOnce, killTreeOnce } = attach;
+	const { closeLaunchedBrowser } = launch;
+	const processKill = process.kill.bind(process);
+	const spies = [
+		spyOn(attach, "killTreeOnce").mockImplementation(pid => {
+			const watched = watchedByPid.get(pid);
+			if (!watched) return killTreeOnce(pid);
+			const call = recordCall(watched, "termination", "killTreeOnce", { pid });
+			return settleAsync(call, () => killTreeOnce(pid));
+		}),
+		spyOn(attach, "gracefulKillTreeOnce").mockImplementation((...args) => {
+			const [pid, gracePeriodMs] = args;
+			const watched = watchedByPid.get(pid);
+			if (!watched) return gracefulKillTreeOnce(...args);
+			const recorded = { pid, gracePeriodMs: gracePeriodMs ?? null };
+			const call = recordCall(watched, "termination", "gracefulKillTreeOnce", recorded);
+			return settleAsync(call, () => gracefulKillTreeOnce(...args));
+		}),
+		spyOn(process, "kill").mockImplementation((...args) => {
+			const [pid, signal] = args;
+			const watched = watchedByPid.get(Math.abs(pid));
+			if (!watched) return processKill(...args);
+			// Signal 0 sends nothing: it asks whether the process exists.
+			const kind = signal === 0 ? "existence" : "termination";
+			const call = recordCall(watched, kind, "process.kill", { pid, signal: signal ?? null });
+			return settleSync(call, () => processKill(...args));
+		}),
+		spyOn(launch, "closeLaunchedBrowser").mockImplementation(options => {
+			const watched = watchedByBrowser.get(options.browser);
+			if (!watched) return closeLaunchedBrowser(options);
+			// The Browser is no JSON value: its pid stands for it.
+			const recorded = { pid: watched.pid, userDataDir: options.userDataDir ?? null };
+			const call = recordCall(watched, "disposal", "closeLaunchedBrowser", recorded);
+			return settleAsync(call, () => closeLaunchedBrowser(options));
+		}),
+	];
+	for (const spy of spies) lossRestores.push(() => spy.mockRestore());
+}
+
+/** Starts keeping the records of a browser the fixture acquired. */
+function watchForLoss(handle: PuppeteerBrowserHandle): void {
+	const { browser } = handle;
+	if (watchedByBrowser.has(browser)) return;
+	const child = browser.process();
+	const watched: WatchedBrowser = {
+		ordinal: watchedByBrowser.size + 1,
+		pid: child?.pid ?? null,
+		exit: null,
+		closeAt: null,
+		disconnectedAt: null,
+		refCountAtDisconnect: null,
+		stderrTail: null,
+		calls: [],
+		events: [],
+		linesWritten: 0,
+	};
+	watchedByBrowser.set(browser, watched);
+	if (watched.pid !== null) watchedByPid.set(watched.pid, watched);
+	browser.on("disconnected", () => {
+		watched.events.push("disconnected");
+		watched.disconnectedAt = new Date().toISOString();
+		// The count only: it records no disposal or kill.
+		watched.refCountAtDisconnect = handle.refCount;
+		if (!lossTeardownStarted) writeLossLine(watched, 1, "disconnected");
+	});
+	const close = browser.close.bind(browser);
+	wrapOwn(browser, "close", () => {
+		const call = recordCall(watched, "disposal", "browser.close", {});
+		return settleAsync(call, close);
+	});
+	const disconnect = browser.disconnect.bind(browser);
+	wrapOwn(browser, "disconnect", () => {
+		const call = recordCall(watched, "disposal", "browser.disconnect", {});
+		return settleAsync(call, disconnect);
+	});
+	if (!child) return;
+	child.on("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+		watched.events.push("exit");
+		watched.exit = { code, signal, at: new Date().toISOString() };
+		if (lossTeardownStarted) return;
+		writeLossLine(watched, 1, "exit");
+		if (watched.linesWritten === 2) return;
+		// Real time, as this times a real Chromium's end; nothing waits on the timer, and line 2 cancels it.
+		const timer = setTimeout(() => writeLossLine(watched, 2, `${EXIT_SETTLE_MS} ms after exit`), EXIT_SETTLE_MS);
+		watched.cancelExitTimer = () => clearTimeout(timer);
+	});
+	child.on("close", () => {
+		watched.events.push("close");
+		watched.closeAt = new Date().toISOString();
+		if (!lossTeardownStarted) writeLossLine(watched, 2, "close");
+	});
+	// Puppeteer's launcher pipes this stream and reads it too, and one more listener changes nothing for it.
+	// Bytes that Chromium wrote before this listener attached are not in the tail.
+	child.stderr?.on("data", (chunk: Buffer | string) => {
+		const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+		const tail = watched.stderrTail ? Buffer.concat([watched.stderrTail, bytes]) : bytes;
+		watched.stderrTail = tail.subarray(Math.max(0, tail.length - STDERR_TAIL_BYTES));
+	});
+	const kill = child.kill.bind(child);
+	wrapOwn(child, "kill", (...args) => {
+		const recorded = { pid: watched.pid, signal: args[0] ?? null };
+		const call = recordCall(watched, "termination", "childProcess.kill", recorded);
+		return settleSync(call, () => kill(...args));
+	});
+}
+
+/** Replaces an instance's method with an own property; teardown puts back what was there. */
+function wrapOwn<T extends object, K extends keyof T>(target: T, name: K, replacement: T[K]): void {
+	const own = Object.getOwnPropertyDescriptor(target, name);
+	target[name] = replacement;
+	lossRestores.push(() => {
+		if (own) Object.defineProperty(target, name, own);
+		else Reflect.deleteProperty(target, name);
+	});
+}
+
+/** Records a call on a watched browser as it starts, with the first frames of its caller's stack. */
+function recordCall(watched: WatchedBrowser, kind: CallKind, operation: string, args: CallArgs): ObservedCall {
+	const frames = (new Error().stack ?? "").split("\n").slice(1);
+	// The recorder's own frames lead the stack: keep the frames from the first one outside this file.
+	const first = Math.max(0, frames.findIndex(frame => !frame.includes(import.meta.path)));
+	const call: ObservedCall = {
+		kind,
+		operation,
+		at: new Date().toISOString(),
+		args,
+		stack: frames.slice(first, first + CALL_STACK_FRAMES).map(frame => frame.trim()),
+		outcome: null,
+	};
+	watched.calls.push(call);
+	return call;
+}
+
+/** Runs the call, records what it returned or threw, and returns or throws that same value. */
+function settleSync<T>(call: ObservedCall, run: () => T): T {
+	try {
+		const value = run();
+		call.outcome = { returned: jsonScalar(value) };
+		return value;
+	} catch (error) {
+		call.outcome = { threw: errorMessage(error) };
+		throw error;
+	}
+}
+
+/** Runs the call, records what its promise resolved to or rejected with, and resolves or rejects with that. */
+async function settleAsync<T>(call: ObservedCall, run: () => Promise<T>): Promise<T> {
+	try {
+		const value = await run();
+		call.outcome = { returned: jsonScalar(value) };
+		return value;
+	} catch (error) {
+		call.outcome = { threw: errorMessage(error) };
+		throw error;
+	}
+}
+
+/** The value itself when JSON carries it as it is, else the name of its type. */
+function jsonScalar(value: unknown): JsonScalar {
+	if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+	return typeof value === "number" && Number.isFinite(value) ? value : typeof value;
+}
+
+/** Writes line 1 of a browser's loss, or line 2 once line 1 is out; no line is written twice. */
+function writeLossLine(watched: WatchedBrowser, line: 1 | 2, reason: string): void {
+	if (watched.linesWritten !== line - 1) return;
+	watched.linesWritten = line;
+	if (line === 2) watched.cancelExitTimer?.();
+	const record = {
+		line,
+		reason,
+		events: watched.events,
+		browser: watched.ordinal,
+		pid: watched.pid,
+		exit: watched.exit,
+		closeAt: watched.closeAt,
+		disconnectedAt: watched.disconnectedAt,
+		refCountAtDisconnect: watched.refCountAtDisconnect,
+		stderrTail: watched.stderrTail?.toString("utf8") ?? null,
+		calls: watched.calls,
+	};
+	process.stderr.write(`${LOSS_LINE_PREFIX}${JSON.stringify(record)}\n`);
+}
+
 async function acquireSharedHeadless(): Promise<PuppeteerBrowserHandle> {
 	const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 	if (!("browser" in launched)) throw new Error("Expected a Puppeteer browser");
+	watchForLoss(launched);
 	holdBrowser(launched);
 	sharedHeadless = launched;
 	return launched;
@@ -47,11 +282,18 @@ async function acquireSharedHeadless(): Promise<PuppeteerBrowserHandle> {
 
 beforeAll(async () => {
 	if (!CHROMIUM_AVAILABLE) return;
+	installLossSpies();
 	await acquireSharedHeadless();
 });
 
 afterAll(async () => {
-	if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
+	lossTeardownStarted = true;
+	for (const watched of watchedByBrowser.values()) writeLossLine(watched, 2, "afterAll");
+	try {
+		if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
+	} finally {
+		for (const restore of lossRestores.splice(0).reverse()) restore();
+	}
 });
 
 async function headless(): Promise<PuppeteerBrowserHandle> {
