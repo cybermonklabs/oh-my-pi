@@ -1,5 +1,5 @@
 /**
- * Review of the id table's round 2: two stores on one database, as two processes.
+ * The id table with two stores on one database, as two processes.
  * Each case orders two store operations with a row lock a third connection holds for a moment, as a slow
  * statement would, and then compares the id rows with the files the database holds.
  *
