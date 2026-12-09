@@ -303,6 +303,13 @@ export interface AdvisorStats {
 	advisors: PerAdvisorStat[];
 }
 
+/** An advisor's own holds: the routes that refused its content, and the routes its batch's walk holds. */
+export interface AdvisorRouteHolds {
+	name: string;
+	refusedRoutes: string[];
+	heldRoutes: string[];
+}
+
 /** One advisor's status, token usage, cost, and message counts. */
 export interface PerAdvisorStat {
 	name: string;
@@ -1558,6 +1565,8 @@ export class SessionAdvisors {
 			advisorAgent.modelCallScope = this.#host.agent.modelCallScope;
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
 			let advisorLoopGuardStopped = false;
+			// The prompt in flight's signal for the recovery of a failed returned request; the facade's abort and reset end it.
+			let advisorReturnAbort: AbortController | undefined;
 			// The advisor's own loop needs the same repeated-tool-call bound the
 			// primary gets from `LoopGuards`; nothing else stops it reissuing one
 			// failing call until the update is abandoned.
@@ -1581,6 +1590,8 @@ export class SessionAdvisors {
 					let quarantined: string | undefined;
 					advisorLoopGuard.reset();
 					advisorLoopGuardStopped = false;
+					const returnAbort = new AbortController();
+					advisorReturnAbort = returnAbort;
 					try {
 						quarantinedAdvisorOutput = undefined;
 						// Multi-message input (candidate 4) must serialize deterministically
@@ -1605,11 +1616,20 @@ export class SessionAdvisors {
 							!advisorAgent.state.error
 						) {
 							advisorRef.returnOwed = false;
+							const kept = advisorAgent.state.messages.length;
 							await advisorAgent.continue();
+							// A returned request that fails at once goes on from the batch's history, not from the start.
+							if (
+								advisorAgent.state.error &&
+								(await this.#recoverReturnedAdvisorRequest(advisorRef, kept, returnAbort.signal))
+							) {
+								advisorRef.returnOwed = true;
+							}
 						}
 						quarantined = quarantinedAdvisorOutput;
 					} finally {
 						advisorRef.returnOwed = false;
+						if (advisorReturnAbort === returnAbort) advisorReturnAbort = undefined;
 						if (advisorLoopGuardStopped) {
 							// A loop guard stop is a deliberate, bounded silent review, not
 							// a provider failure for AdvisorRuntime to retry/fallback.
@@ -1623,10 +1643,12 @@ export class SessionAdvisors {
 				},
 				abort: reason => {
 					advisorRef.returnOwed = false;
+					advisorReturnAbort?.abort(reason);
 					advisorAgent.abort(reason);
 				},
 				reset: () => {
 					advisorRef.returnOwed = false;
+					advisorReturnAbort?.abort();
 					advisorLoopGuard.reset();
 					advisorLoopGuardStopped = false;
 					advisorAgent.reset();
@@ -2408,11 +2430,44 @@ export class SessionAdvisors {
 		) {
 			return undefined;
 		}
+		// The fallback answered the batch's turns so far: it served, as the batch's end would have reported had the batch
+		// stayed on it. The returned route's install clears `routedFallback`, so the report goes out now.
+		const fallback = advisor.routedFallback;
+		if (fallback && !fallback.served) {
+			fallback.served = true;
+			await this.#host.emitSessionEvent({
+				type: "retry_fallback_succeeded",
+				model: formatRetryFallbackSelector(call.model, advisor.thinkingLevel),
+				role: fallback.role,
+			});
+		}
 		advisor.returnOwed = true;
 		return {
 			stop: true,
 			reason: `${requestedRoute} can serve the advisor again: the review goes on on it in a new run.`,
 		};
+	}
+
+	/**
+	 * A returned request that fails at once (the run the advisor's prompt went on in after
+	 * {@link #returnAdvisorToRequestedModel}, failing before any other reply) is a new failure of the requested model,
+	 * and the advisor's record site takes it as for any failure ({@link #recoverAdvisorTurn}: the cooldown, the hold,
+	 * the walk). Only the failed reply leaves the history (`kept` is its length before that run), as a session's
+	 * record site drops only the failed reply, so the batch goes on from the work it did on the fallback, on the route
+	 * the walk chose, and sends none of it again. True when the batch goes on so; false leaves the failure to the
+	 * runtime's own handling of a failed batch.
+	 */
+	async #recoverReturnedAdvisorRequest(advisor: ActiveAdvisor, kept: number, signal: AbortSignal): Promise<boolean> {
+		const messages = advisor.agent.state.messages;
+		const failed = messages.slice(kept);
+		const reply = failed[0];
+		if (failed.length !== 1 || reply?.role !== "assistant" || reply.stopReason !== "error") return false;
+		const outcome = await this.#recoverAdvisorTurn(advisor, new Error(advisor.agent.state.error), failed, signal);
+		if (outcome === false || signal.aborted) return false;
+		messages.length = kept;
+		advisor.agent.appendOnlyContext?.resetSyncCursor();
+		advisor.agent.state.error = undefined;
+		return true;
 	}
 
 	/**
@@ -3183,6 +3238,15 @@ export class SessionAdvisors {
 	 */
 	getAdvisorAgent(): Agent | undefined {
 		return this.#advisors[0]?.agent;
+	}
+
+	/** Each advisor's own holds, sorted: the routes that refused its content and the routes its batch's walk holds. */
+	getAdvisorRouteHolds(): AdvisorRouteHolds[] {
+		return this.#advisors.map(advisor => ({
+			name: advisor.name,
+			refusedRoutes: [...advisor.refusedRoutes].sort(),
+			heldRoutes: [...advisor.heldRoutes].sort(),
+		}));
 	}
 
 	/**

@@ -5925,7 +5925,7 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(final.model).toBe(retryModel.id);
 	});
 
-	// INFRA-1824, c-boundary (1): a gate that ends a run to hand the task to another model (a return to the requested
+	// A gate that ends a run to hand the task to another model (a return to the requested
 	// model) stops only where a request opens a new turn. The loop says so with each call (`turnBoundary`).
 	it("tells the gate a Harmony re-sample inside the open turn is no turn boundary, so a gate that stops only at one lets it through", async () => {
 		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
@@ -5957,6 +5957,40 @@ describe("agentLoop pre-model-call gate", () => {
 		if (final?.role !== "assistant") throw new Error("expected the re-sampled reply");
 		expect(final.stopReason).toBe("stop");
 		expect(messages.some(message => message.role === "assistant" && message.stopReason === "aborted")).toBe(false);
+	});
+
+	it("tells the gate a Harmony re-sample after a completed tool turn is no turn boundary: the request after the tool turn is one, its re-sample in the open turn is not", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			provider: "openai-codex",
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } }] },
+				{ content: ["Some prose. analysis to=functions.edit code"] },
+				{ content: ["recovered"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: harmonyMitigationModel,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		expect(executed).toEqual(["first"]);
+		expect(boundaries).toEqual([false, true, false]);
+		expect(mock.calls).toHaveLength(3);
+		const final = messages.at(-1);
+		if (final?.role !== "assistant") throw new Error("expected the re-sampled reply");
+		expect(final.stopReason).toBe("stop");
 	});
 
 	it("tells the gate the request after a completed tool turn opens a new turn; a stop there records its input, leaves no turn open and adds no stop reply", async () => {
@@ -6027,7 +6061,7 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(messages.at(-1)?.role).toBe("assistant");
 	});
 
-	// INFRA-1824 review round 1: a continuation the loop makes as the rest of the same turn is no turn boundary, whatever
+	// A continuation the loop makes as the rest of the same turn is no turn boundary, whatever
 	// input the boundary folded in after the reply it continues.
 	it("tells the gate a pause_turn re-sample is no turn boundary when a steer queued during the paused reply joins it", async () => {
 		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
@@ -6132,7 +6166,7 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(mock.calls).toHaveLength(2);
 	});
 
-	// INFRA-1824, the census's composition row: the agent passes the call's turn-boundary information to its host gate
+	// The agent passes the call's turn-boundary information to its host gate
 	// and to every added gate.
 	it("passes the turn-boundary information and the request's model to the host gate and to every added gate", async () => {
 		const executed: string[] = [];
@@ -6171,7 +6205,7 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(executed).toEqual(["first"]);
 	});
 
-	// INFRA-1824: a host whose gate is always registered (a return to the requested model) must not change what a user
+	// A host whose gate is always registered (a return to the requested model) must not change what a user
 	// abort before the next request leaves: the interrupted turn a retry resumes, never a clean stop.
 	it.each([
 		["no gate", "none"],

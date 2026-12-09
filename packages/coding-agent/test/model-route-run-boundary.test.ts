@@ -361,7 +361,7 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 	});
 
 	/**
-	 * INFRA-1824, c-boundary (4): a session that asks for Claude serves on GPT while Claude cools, on GPT's remotely
+	 * c-boundary (4): a session that asks for Claude serves on GPT while Claude cools, on GPT's remotely
 	 * compacted history; GPT's first tool call moves the clock to before Claude's cooldown ends, the second past it.
 	 */
 	function startReturnSession(autoCompaction: boolean): {
@@ -409,7 +409,7 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		["with automatic compaction on", true],
 		["with automatic compaction off", false],
 	])(
-		"INFRA-1824 c-boundary (4): a remotely compacted fallback history goes back to Claude at the turn after Claude's cooldown ends, in one prompt, on a context Claude reads and that fits it, %s",
+		"c-boundary (4): a remotely compacted fallback history goes back to Claude at the turn after Claude's cooldown ends, in one prompt, on a context Claude reads and that fits it, %s",
 		async (_label, autoCompaction) => {
 			const { gpt, claude } = models();
 			const summarizers = stubSummaries();
@@ -433,7 +433,7 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		},
 	);
 
-	it("INFRA-1824 c-boundary (4): a fallback history that no compaction fits to Claude ends the returned run with context_overflow, and Claude is sent nothing", async () => {
+	it("c-boundary (4): a fallback history that no compaction fits to Claude ends the returned run with context_overflow, and Claude is sent nothing", async () => {
 		const { gpt, claude } = models();
 		// Every summary is larger than Claude's window.
 		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({

@@ -564,6 +564,7 @@ import {
 } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
+	type AdvisorRouteHolds,
 	type AdvisorStats,
 	type AdvisorStatusOverviewEntry,
 	SessionAdvisors,
@@ -657,6 +658,7 @@ import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey }
 import {
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type RetryFallbackStateSnapshot,
+	type RouteHolds,
 	TurnRecovery,
 	type TurnRecoveryHost,
 } from "./turn-recovery";
@@ -665,7 +667,8 @@ import { YieldQueue } from "./yield-queue";
 export * from "./agent-session-events";
 export * from "./agent-session-types";
 export { ModelCooldownError } from "./model-router";
-export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
+export type { AdvisorRouteHolds, AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
+export type { RouteHolds } from "./turn-recovery";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
 /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
@@ -5486,6 +5489,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
 		this.emitNotice("error", refusal.message, COST_GATE_NOTICE_SOURCE);
+	}
+
+	/** The holds of the turn's walk that the router's choices read: its refused models and held routes. */
+	get routeHolds(): RouteHolds {
+		return this.#recovery.routeHolds();
+	}
+
+	/** Each advisor's own holds: the routes that refused its content and the routes its batch's walk holds. */
+	getAdvisorRouteHolds(): AdvisorRouteHolds[] {
+		return this.#advisors.getAdvisorRouteHolds();
 	}
 
 	/** The session tree's cyber-policy closure; its subagents share it. */

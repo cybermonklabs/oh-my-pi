@@ -1,5 +1,5 @@
 /**
- * The rows of INFRA-1824 (`c-return-in-run`, `c-boundary`, `c-rule`, the session and subagent rows of `c-agents`): a
+ * The return rows (`c-return-in-run`, `c-boundary`, `c-rule`, the session and subagent rows of `c-agents`): a
  * session whose run serves a route other than its requested model goes back to the requested model at the next turn
  * once the router would choose it again, in the same task and with no new prompt. The route stays fixed within each
  * run: the fallback run ends before the request that opens its next turn, and the task goes on in a new run that the
@@ -12,7 +12,7 @@ import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, RouteHolds } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { CostCapRefusal, CostGateApi } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
 import {
@@ -111,7 +111,7 @@ const occurrences = (haystack: string, text: string): number => haystack.split(t
 const lastReplyText = (live: AgentSession): string =>
 	(lastAssistant(live)?.content ?? []).flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
 
-describe("INFRA-1824 c-return-in-run: a fallback run hands off to the requested model at the next turn", () => {
+describe("c-return-in-run: a fallback run hands off to the requested model at the next turn", () => {
 	it.each([
 		{ label: "Opus 5.5 requested, GPT-6.2 Sol serving", requested: "opus", serving: SOL_ROUTE, back: OPUS_ROUTE },
 		{ label: "GPT-6.2 Sol requested, Opus 5.5 serving", requested: "sol", serving: OPUS_ROUTE, back: SOL_ROUTE },
@@ -232,7 +232,7 @@ describe("INFRA-1824 c-return-in-run: a fallback run hands off to the requested 
 	});
 });
 
-describe("INFRA-1824 c-boundary: the return loses and repeats no work", () => {
+describe("c-boundary: the return loses and repeats no work", () => {
 	it("(2) a steering message, a follow-up and an aside queued during the fallback's tool run each reach the returned model once", async () => {
 		const start = Date.now();
 		clockAt(start);
@@ -392,8 +392,8 @@ describe("INFRA-1824 c-boundary: the return loses and repeats no work", () => {
 		expect(occurrences(requestText(control), "The primary model is available again.")).toBe(1);
 	});
 
-	// Review round 1 (cross-family Sol reviewer): a continuation the loop makes as the rest of the same turn is no turn
-	// boundary, also when input queued during the reply it continues joins its request.
+	// A continuation the loop makes as the rest of the same turn is no turn boundary, also when input queued during the
+	// reply it continues joins its request.
 	it.each(["steer", "aside"] as const)(
 		"(1) a paused fallback reply (pause_turn) with a queued %s, after Opus's cooldown ended, is re-sampled on Sol in the same run",
 		async delivery => {
@@ -459,7 +459,7 @@ describe("INFRA-1824 c-boundary: the return loses and repeats no work", () => {
 		expect(executed).toEqual([]);
 	});
 
-	// The review's own probe (ReviewSol, round 1), as pasted, on the exact GPT-6.1 Sol route the fleet uses.
+	// The same rows on the exact GPT-6.1 Sol route the fleet uses.
 	it.each(["steer", "aside"] as const)(
 		"a paused fallback reply with a queued %s remains a same-turn re-sample",
 		async delivery => {
@@ -560,7 +560,7 @@ describe("INFRA-1824 c-boundary: the return loses and repeats no work", () => {
 	);
 });
 
-describe("INFRA-1824 c-rule: the return changes nothing else of the router's rule", () => {
+describe("c-rule: the return changes nothing else of the router's rule", () => {
 	it("(1) the requested model is out of its cooldown while the refusal walk's hold still holds it (the fallback's reply produced no output yet): the turn boundary keeps the fallback, and the return comes only once the hold is released", async () => {
 		let refusedAt = 0;
 		const session = rows.session({
@@ -682,6 +682,41 @@ describe("INFRA-1824 c-rule: the return changes nothing else of the router's rul
 		expect(stops).toEqual([undefined]);
 	});
 
+	it("(4) the return leaves the walk's holds as they were: Sol, which the walk left for Gemini, is still held when the returned request goes to Opus", async () => {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + 10 * MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+		let before: RouteHolds | undefined;
+		let after: RouteHolds | undefined;
+		const session = rows.session({
+			model: rows.opus,
+			chains: { [OPUS_ROUTE]: [SOL_ROUTE, GEMINI_ROUTE] },
+			maxRetries: 0,
+			answer: model => {
+				const route = routeOf(model);
+				if (route === SOL_ROUTE) return OVERLOADED;
+				if (route === GEMINI_ROUTE) {
+					// Gemini's reply has no output, so the walk (and its hold of Sol) is still open at the boundary
+					// of the queued follow-up; Opus's cooldown has ended by then.
+					before = session.live.routeHolds;
+					clockAt(until + MINUTE_MS);
+					void session.live.followUp("FOLLOW-UP-MESSAGE");
+					return { content: [{ type: "thinking", thinking: "Thinking only." }], delayMs: 50 };
+				}
+				after = session.live.routeHolds;
+				return { content: ["back on Opus"] };
+			},
+		});
+		const { live, requests } = session;
+
+		await turn(live, "Walk from Sol to Gemini, then return");
+
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, GEMINI_ROUTE, OPUS_ROUTE]);
+		expect(before?.heldRoutes.length).toBeGreaterThan(0);
+		expect(after).toEqual(before);
+	});
+
 	it("(5) a return that fails again records the new cooldown and walks as before, and no request goes to the requested model before that cooldown ends", async () => {
 		const start = Date.now();
 		clockAt(start);
@@ -723,7 +758,7 @@ describe("INFRA-1824 c-rule: the return changes nothing else of the router's rul
 	});
 });
 
-describe("INFRA-1824 c-agents: every agent the router serves, and a stopped session", () => {
+describe("c-agents: every agent the router serves, and a stopped session", () => {
 	it("a task subagent on a list [A, B] whose A cools serves on B, and its next turn after A's cooldown goes back to A", async () => {
 		const start = Date.now();
 		clockAt(start);

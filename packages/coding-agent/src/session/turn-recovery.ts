@@ -639,6 +639,12 @@ export interface RetryFallbackStateSnapshot {
 		| undefined;
 }
 
+/** The holds of a turn's walk that every route choice reads: the models that refused, and the routes the walk left. */
+export interface RouteHolds {
+	refusedModels: string[];
+	heldRoutes: string[];
+}
+
 type PendingRetryError = {
 	entryId: string;
 	persistenceKey: string;
@@ -1571,6 +1577,11 @@ export class TurnRecovery {
 	#recordRefusedModel(model: Model): void {
 		this.#refusedModels.add(`${model.provider}/${model.id}`);
 		for (const key of productIdentityKeys(model)) this.#refusedIdentities.add(key);
+	}
+
+	/** The turn's walk holds every route choice reads (`routeRequest`): the refused models and the held routes, sorted. */
+	routeHolds(): RouteHolds {
+		return { refusedModels: [...this.#refusedModels].sort(), heldRoutes: [...this.#heldRoutes].sort() };
 	}
 
 	/**

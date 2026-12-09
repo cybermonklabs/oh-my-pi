@@ -1,5 +1,5 @@
 /**
- * INFRA-1824's census (`c-agents`; the plan's `t-member` census table): every agent with a route hook and every writer
+ * The return's census (`c-agents`; the plan's `t-member` census table): every agent with a route hook and every writer
  * and reader of `AgentBeforeModelCall` in `packages/<name>/src`, each with how the return to the requested model reaches
  * it. A new route-hook agent, gate writer or gate reader fails this test until it is added to the table with its return
  * gate (or a reason it has none). The gate composition's behavior (each gate receives the call's turn-boundary flag) is
@@ -23,7 +23,7 @@ function sites(pattern: RegExp): Record<string, number> {
 
 const read = (file: string): string => fs.readFileSync(path.join(REPO, file), "utf8");
 
-describe("INFRA-1824 census: route-hook agents and the pre-model-call gate", () => {
+describe("census: route-hook agents and the pre-model-call gate", () => {
 	it("every agent with a route hook has the return gate, except the autolearn capture turn", () => {
 		// `setRouteHook(` calls; the method's own definition (`setRouteHook(hook:`) is no call.
 		expect(sites(/\.setRouteHook\((?!hook:)/g)).toEqual({
