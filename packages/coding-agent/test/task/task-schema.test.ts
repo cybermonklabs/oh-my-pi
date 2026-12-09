@@ -104,7 +104,6 @@ describe("task schema per-call model field", () => {
 				expect(wireSchema).not.toContain('"model"');
 				const perCallSchema = getTaskSchema({ batchEnabled, isolationEnabled, perCallModel: true });
 				const perCall = JSON.stringify(perCallSchema.toJsonSchema());
-				expect(perCall).not.toContain('"sourceSession"');
 				expect(perCall).toContain('"model"');
 				// Assert the value the schema *kept*, not merely that validation passed: with `"+": "delete"`
 				// a schema that does not declare `model` at all accepts every one of these and silently

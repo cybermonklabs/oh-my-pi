@@ -728,8 +728,8 @@ describe("batch model placement", () => {
 		},
 	);
 
-	// Regression: some OpenAI models fill every declared task-tool property. With seance advertised one sent
-	// this call (captured on the wire, 2026-11-04) and the per-call gate refused `model: ""`: nothing spawned.
+	// Regression: some OpenAI models fill every declared task-tool property, including `model: ""`.
+	// Blank model placeholders must not trigger the per-call gate or prevent spawning.
 	it.each([
 		["off", { tools: [], model: "", isolated: false }],
 		["off", { model: "   " }],
@@ -754,20 +754,20 @@ describe("batch model placement", () => {
 		expect(run.mock.calls[0]?.[0].perCallModelGrants).toBeUndefined();
 	});
 
-	it.each([false, true])("drops per-call placeholders for a custom seance agent (batch %s)", async batch => {
-		mockDiscovery({ ...taskAgent, name: "seance", source: "project" });
+	it.each([false, true])("drops per-call placeholders for a custom agent (batch %s)", async batch => {
+		mockDiscovery({ ...taskAgent, name: "custom-worker", source: "project" });
 		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Custom"));
 		const tool = await TaskTool.create(
 			createSession({ "task.batch": batch, "async.enabled": false, "task.perCallModel": "off" }),
 		);
-		const work = { agent: "seance", task: "Do work.", solutionSpace: "one way", model: "" };
+		const work = { agent: "custom-worker", task: "Do work.", solutionSpace: "one way", model: "" };
 		const args = validateAgentToolArguments(tool as unknown as AgentTool, {
 			type: "toolCall",
-			id: "custom-seance-placeholder",
+			id: "custom-agent-placeholder",
 			name: tool.name,
 			arguments: batch ? { context: "Shared context", tasks: [work] } : work,
 		});
-		const result = await tool.execute("custom-seance-placeholder", args as TaskParams);
+		const result = await tool.execute("custom-agent-placeholder", args as TaskParams);
 		expect(result.isError).toBeFalsy();
 		expect(run).toHaveBeenCalledTimes(1);
 		expect(run.mock.calls[0]?.[0].perCallModelGrants).toBeUndefined();
@@ -1004,7 +1004,7 @@ describe("batch model placement", () => {
 	// An item's `model` must reach the per-call gate, so a call naming a model the settings forbid is
 	// refused rather than quietly run on the agent's own. Since upstream gated the field on
 	// `task.perCallModel`, the item schema declares no `model` while the gate is off, and
-	// `keepGatedItemKeys` in ./types is what carries an undeclared one through validation. This pins
+	// `keepItemModelKey` in ./types is what carries an undeclared one through validation. This pins
 	// that it does.
 	it("keeps an undeclared batch item's real model, so the disabled gate still refuses it", async () => {
 		mockDiscovery();
@@ -1029,7 +1029,7 @@ describe("batch model placement", () => {
 	});
 
 	// Skipped because the guarantee is missing, not because the case stopped mattering. A call whose
-	// arguments need repair (`name: 5` here) loses the key before `keepGatedItemKeys` can carry it:
+	// arguments need repair (`name: 5` here) loses the key before `keepItemModelKey` can carry it:
 	// `validateToolArguments` repairs against the advertised schema, `coerceArgsFromIssues` deletes the
 	// value at an unrecognized key's path at any depth, and only keys dropped at the ROOT are put back.
 	// The child then runs on the agent's own model and preflight never refuses it. A call the repair
