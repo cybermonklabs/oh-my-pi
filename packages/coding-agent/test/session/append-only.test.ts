@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import { type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import * as capabilities from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -1220,6 +1221,79 @@ inventory("model-switch retry.fallbackChains", target => {
 		},
 	};
 });
+
+for (const target of APPEND_ONLY_TARGETS) {
+	it(`model-switch rebuild committed across fallback / ${target.name}`, async () => {
+		using dir = TempDir.createSync("@pi-append-only-hop-render-");
+		await writeModels(dir, target);
+		const capture = captureRequests((_request, turn) =>
+			turn === 1
+				? Response.json(
+						{ error: { code: "overloaded_error", message: "Service unavailable: overloaded" } },
+						{ status: 503, headers: { "x-should-retry": "false" } },
+					)
+				: undefined,
+		);
+		const loadCapability = capabilities.loadCapability;
+		const waiting = Promise.withResolvers<void>();
+		const switched = Promise.withResolvers<void>();
+		let armed = false;
+		const discovery = vi.spyOn(capabilities, "loadCapability").mockImplementation(async (id, options) => {
+			if (id === "system-prompt" && armed) {
+				armed = false;
+				waiting.resolve();
+				await switched.promise;
+			}
+			return await loadCapability(id, options);
+		});
+		try {
+			await withSession(
+				dir,
+				target,
+				{
+					settings: Settings.isolated({
+						...defaultSettings,
+						"retry.enabled": true,
+						"retry.modelFallback": true,
+						"retry.maxRetries": 1,
+						"retry.baseDelayMs": 1,
+						"retry.fallbackChains": { default: [`openai/${GPT61}`] },
+					}),
+				},
+				async ({ session }) => {
+					await session.runToolRegistryMutation(async () => undefined);
+					const unsubscribe = session.subscribe(event => {
+						if (event.type === "model_changed" && session.model?.id === GPT61) switched.resolve();
+					});
+					// Discovery runs after the render has read GPT-6.2's Model line. Hold that render until the hop writes
+					// GPT-6.1, then let it commit ahead of the hop's prompt sync in the tool-registry queue.
+					armed = true;
+					const rebuild = session.refreshBaseSystemPrompt();
+					try {
+						await withTimeout(waiting.promise, 10_000, "The rebuild did not reach system-prompt discovery");
+						await session.prompt("Trigger the configured fallback while the rebuild waits.");
+						await rebuild;
+						expect(capture.errors).toEqual([]);
+						expect(capture.requests.map(request => request.body.model)).toEqual([GPT62, GPT61]);
+						const hopped = capture.requests[1]!.logical;
+						const system = textOf([hopped.instructions, hopped.input?.filter(item => item.role === "developer")]);
+						// This hop changes the append-only layout, so it shares no cached prefix and must name GPT-6.1.
+						expect(/- Model: (\S+)/.exec(system)?.[1]).toBe(`openai/${GPT61}`);
+					} finally {
+						switched.resolve();
+						await rebuild;
+						unsubscribe();
+					}
+				},
+				() => undefined,
+			);
+		} finally {
+			switched.resolve();
+			discovery.mockRestore();
+			capture.restore();
+		}
+	}, 30_000);
+}
 
 inventory("compaction", target => ({
 	count: target.model === OPUS ? 6 : 4,
