@@ -110,8 +110,10 @@ function afterTerminate(worker: { terminate(): Promise<void> }, after: () => Pro
 	});
 }
 
-async function liveTargetIds(): Promise<string[]> {
-	const watcher = await (await headless()).browser.target().createCDPSession();
+/** Use the scenario's handle so a replacement browser cannot hide a disconnection. */
+async function liveTargetIds(handle: PuppeteerBrowserHandle): Promise<string[]> {
+	if (!handle.browser.connected) throw new Error("The scenario's browser disconnected");
+	const watcher = await handle.browser.target().createCDPSession();
 	const { targetInfos } = await watcher.send("Target.getTargets");
 	await watcher.detach();
 	return targetInfos.map(info => info.targetId);
@@ -832,7 +834,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 
 	it("fails a call on a tab whose renderer crashed while idle at once, with the page reloaded for the next and closed on release", async () => {
 		await withTab({}, async (name, url) => {
-			const { targetId } = workerTab(name);
+			const { browser, targetId } = workerTab(name);
 			await crashRenderer(url);
 			const idle = await failure(name, TITLE);
 			expect(idle).toContain("Browser tab's renderer");
@@ -840,7 +842,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 			expect(await run(name, TITLE)).toBe(name);
 			// Releasing the reattached headless tab closes its page.
 			await releaseTab(name, { kill: false });
-			expect(await liveTargetIds()).not.toContain(targetId);
+			expect(await liveTargetIds(browser)).not.toContain(targetId);
 		});
 	});
 
@@ -1073,7 +1075,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
 				});
 			});
 			await releaseTab(name, { kill: false });
-			expect(await liveTargetIds()).not.toContain(targetId);
+			expect(await liveTargetIds(tab.browser)).not.toContain(targetId);
 		} finally {
 			await releaseTab(name, { kill: true });
 		}
