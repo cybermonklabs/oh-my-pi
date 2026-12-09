@@ -4472,10 +4472,10 @@ function automaticSession(cdp: FakeCdpSocket, tabId: number, run = "run-1"): str
 function expectCommandError(cdp: FakeCdpSocket, id: number, message?: string): void {
 	const replies = cdp.messages.filter(reply => reply.id === id);
 	expect(replies).toHaveLength(1);
-	expect(replies[0]).toMatchObject({
-		id,
-		error: { code: expect.any(Number), message: message ?? expect.any(String) },
-	});
+	expect(replies[0]!.id).toBe(id);
+	const error = replies[0]!.error as { code?: unknown; message?: unknown } | undefined;
+	expect(error?.code).toEqual(expect.any(Number));
+	expect(error?.message).toEqual(message ?? expect.any(String));
 	expect(replies[0]).not.toHaveProperty("result");
 }
 
@@ -6599,7 +6599,11 @@ describe("RelayBridge visibility consumers and offers", () => {
 		await flush();
 		const start = c.messages.length;
 		await answerCapturedRpc(bridge, ext, a, { ok: true, result: {} });
-		expect(c.messages.slice(start).filter(message => message.method === "Target.attachedToTarget")).toEqual([]);
+		expect(
+			targetNotices(c, targetId(2, "tab"), "Target.attachedToTarget").filter(
+				message => c.messages.indexOf(message) >= start,
+			),
+		).toEqual([]);
 		expectNoRetirementSince(c, start);
 		for (const id of config) expect(c.messages.filter(message => message.id === id)).toEqual([{ id, result: {} }]);
 		expect(ext.rpcs("detach")).toEqual([]);
@@ -9998,5 +10002,388 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			expect(ext.rpcs("send").slice(start)).toEqual([]);
 			await expectPageUsable(bridge, ext, c, cc, fresh);
 		}
+	});
+});
+
+describe("RelayBridge complete-round continuations", () => {
+	const autoAttachParams = { autoAttach: true, waitForDebuggerOnStart: false, flatten: true };
+	const childAttach: ExtToRelayMessage = {
+		t: "cdpEvent",
+		tabId: 1,
+		method: "Target.attachedToTarget",
+		params: { sessionId: "CHILD1", targetInfo: { targetId: "FRAME1", type: "iframe" } },
+	};
+	const nestedAttach: ExtToRelayMessage = {
+		t: "cdpEvent",
+		tabId: 1,
+		sessionId: "CHILD1",
+		method: "Target.attachedToTarget",
+		params: { sessionId: "CHILD2", targetInfo: { targetId: "FRAME2", type: "iframe" } },
+	};
+
+	async function deliverFrame(bridge: RelayBridge, ext: FakeExtSocket, frame: ExtToRelayMessage): Promise<void> {
+		bridge.extMessage(ext, JSON.stringify(frame));
+		await flush();
+	}
+
+	async function openBridge(tabs: TabSnapshot[]) {
+		const bridge = new RelayBridge({});
+		const ext = new FakeExtSocket();
+		await connectInstanceEach(bridge, ext, "chrome", tabs, [], "run-1");
+		await flush();
+		const c = new FakeCdpSocket();
+		const cc = bridge.cdpConnected(c);
+		await flush();
+		return { bridge, ext, c, cc };
+	}
+
+	function expectSuccess(cdp: FakeCdpSocket, id: number, result: object = {}, sessionId?: string): void {
+		expect(cdp.messages.filter(message => message.id === id)).toEqual([
+			{ id, ...(sessionId === undefined ? {} : { sessionId }), result },
+		]);
+	}
+
+	/** Acquire one page without batching attach answers or adding a trailing drain. */
+	async function acquirePage(bridge: RelayBridge, ext: FakeExtSocket, cdp: FakeCdpSocket, conn: number) {
+		const id = request(bridge, conn, "Target.attachToTarget", { targetId: targetId(1), flatten: true });
+		await flush();
+		const attaches = ext.pending("attach").filter(rpc => rpc.tabId === 1);
+		if (attaches.length > 0) {
+			expect(attaches).toHaveLength(1);
+			await answerCapturedRpc(bridge, ext, attaches[0]!, { ok: true, result: {} });
+		}
+		const page = session(cdp, id);
+		expectSuccess(cdp, id, { sessionId: page });
+		return page;
+	}
+
+	function armSends(ext: FakeExtSocket, realSessionId?: string): Array<ExtRpc<"send">> {
+		return ext
+			.rpcs("send")
+			.filter(rpc => rpc.tabId === 1 && rpc.method === "Target.setAutoAttach" && rpc.sessionId === realSessionId);
+	}
+
+	/** Only setup arms use this helper; overlapping commands retain their individual RPC ids. */
+	async function armTarget(
+		bridge: RelayBridge,
+		ext: FakeExtSocket,
+		cdp: FakeCdpSocket,
+		conn: number,
+		parent: string,
+		realSessionId?: string,
+	): Promise<void> {
+		const before = new Set(armSends(ext, realSessionId).map(rpc => rpc.id));
+		const id = request(bridge, conn, "Target.setAutoAttach", autoAttachParams, parent);
+		await flush();
+		const sends = armSends(ext, realSessionId).filter(rpc => !before.has(rpc.id));
+		expect(sends).toHaveLength(1);
+		await answerCapturedRpc(bridge, ext, sends[0]!, { ok: true, result: {} });
+		expectSuccess(cdp, id, {}, parent);
+	}
+
+	function childLifecycle(cdp: FakeCdpSocket, child: string): Array<Record<string, unknown>> {
+		return cdp.messages.filter(
+			message =>
+				(message.method === "Target.attachedToTarget" || message.method === "Target.detachedFromTarget") &&
+				(message.params as { sessionId?: string } | undefined)?.sessionId === child,
+		);
+	}
+
+	it.each([{ failure: "chrome-error" }, { failure: "timeout" }] as const)(
+		"does not retry a close against a URL changed before its failure ($failure)",
+		async ({ failure }) => {
+			jest.useFakeTimers();
+			try {
+				const original = tab({ tabId: 2, url: "https://example.com/original" });
+				const changed = { ...original, url: "https://example.com/changed" };
+				const { bridge, ext, c, cc } = await openBridge([original]);
+				const id = request(bridge, cc, "Target.closeTarget", { targetId: targetId(2) });
+				await flush();
+				const closes = ext.pending("removeTab");
+				expect(closes.map(rpc => rpc.tabId)).toEqual([2]);
+				await deliverFrame(bridge, ext, { t: "tabUpdated", tab: changed });
+				if (failure === "timeout") {
+					jest.advanceTimersByTime(20_000);
+					await flush();
+				} else {
+					await answerCapturedRpc(bridge, ext, closes[0]!, { ok: false, error: "dragging" });
+				}
+				expectCommandError(
+					c,
+					id,
+					failure === "timeout" ? "extension rpc 'removeTab' timed out after 20000ms" : "dragging",
+				);
+				const start = ext.rpcs("removeTab").length;
+				bridge.extMessage(ext, helloWith([changed]));
+				await flush();
+				expect(ext.rpcs("removeTab").slice(start)).toEqual([]);
+				expectCommandError(c, id);
+			} finally {
+				jest.useRealTimers();
+			}
+		},
+	);
+
+	it.each([{ url: "matching" }, { url: "changed" }] as const)(
+		"retries a late-created tab close only for its captured URL ($url)",
+		async ({ url }) => {
+			jest.useFakeTimers();
+			try {
+				const { bridge, ext, c, cc } = await openBridge([]);
+				const original = tab({ tabId: 9, url: "https://example.com/late" });
+				const id = request(bridge, cc, "Target.createTarget", { url: original.url });
+				await flush();
+				const creates = ext.pending("createTab");
+				expect(creates).toHaveLength(1);
+				jest.advanceTimersByTime(20_000);
+				await flush();
+				expectCommandError(c, id, "extension rpc 'createTab' timed out after 20000ms");
+				await answerCapturedRpc(bridge, ext, creates[0]!, { ok: true, result: { tab: original } });
+				expect(bridge.listTargets()).toEqual([]);
+				const closes = ext.pending("removeTab");
+				expect(closes.map(rpc => rpc.tabId)).toEqual([9]);
+				await answerCapturedRpc(bridge, ext, closes[0]!, { ok: false, error: "dragging" });
+				const start = ext.rpcs("removeTab").length;
+				const current = url === "matching" ? original : { ...original, url: "https://example.com/changed" };
+				bridge.extMessage(ext, helloWith([current]));
+				await flush();
+				expect(
+					ext
+						.rpcs("removeTab")
+						.slice(start)
+						.map(rpc => rpc.tabId),
+				).toEqual(url === "matching" ? [9] : []);
+				expectCommandError(c, id, "extension rpc 'createTab' timed out after 20000ms");
+			} finally {
+				jest.useRealTimers();
+			}
+		},
+	);
+
+	async function expectNavigatedRefusalIgnored(consumer: "explicit" | "helper" | "create", returned = false) {
+		const original = tab({ tabId: 2, url: "https://example.com/original", title: "Original" });
+		const changed = { ...original, url: "https://example.com/changed", title: "Changed" };
+		const { bridge, ext, c, cc } = await openBridge(consumer === "explicit" ? [original] : []);
+		const discover = request(bridge, cc, "Target.setDiscoverTargets", { discover: true });
+		await flush();
+		expectSuccess(c, discover);
+		let id: number | undefined;
+		if (consumer === "explicit") {
+			id = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(2), flatten: true });
+			await flush();
+		} else {
+			const auto = request(bridge, cc, "Target.setAutoAttach", autoAttachParams);
+			await flush();
+			expectSuccess(c, auto);
+			if (consumer === "helper") {
+				await deliverFrame(bridge, ext, { t: "tabCreated", tab: original });
+			} else {
+				id = request(bridge, cc, "Target.createTarget", { url: original.url });
+				await flush();
+				const creates = ext.pending("createTab");
+				expect(creates).toHaveLength(1);
+				await answerCapturedRpc(bridge, ext, creates[0]!, { ok: true, result: { tab: original } });
+			}
+		}
+		const attaches = ext.pending("attach").filter(rpc => rpc.tabId === 2);
+		expect(attaches).toHaveLength(1);
+		const old = attaches[0]!;
+		await deliverFrame(bridge, ext, { t: "tabUpdated", tab: changed });
+		if (returned) await deliverFrame(bridge, ext, { t: "tabUpdated", tab: original });
+		const current = returned ? original : changed;
+		const start = c.messages.length;
+		const cause = "Host access is restricted by policy.";
+		await answerCapturedRpc(bridge, ext, old, { ok: false, error: cause });
+		// Finish an erroneous cleanup by its own id so a held create reply cannot mask the violation.
+		const obsoleteCloses = ext.pending("removeTab");
+		const obsoleteDetaches = ext.pending("detach");
+		for (const rpc of [...obsoleteCloses, ...obsoleteDetaches]) {
+			await answerCapturedRpc(bridge, ext, rpc, { ok: true, result: {} });
+		}
+		if (id !== undefined) {
+			expectCommandError(c, id);
+			const error = c.messages.find(message => message.id === id)?.error as { message?: unknown } | undefined;
+			expect(error?.message).toEqual(expect.stringContaining(cause));
+		} else {
+			expect(c.messages.slice(start).filter(message => typeof message.id === "number")).toEqual([]);
+		}
+		expect(obsoleteCloses).toEqual([]);
+		expect(obsoleteDetaches).toEqual([]);
+		expectNoRetirementSince(c, start);
+		expect(bridge.listTargets()).toContainEqual(
+			expect.objectContaining({ id: targetId(2), url: current.url, title: current.title }),
+		);
+		const fresh = request(bridge, cc, "Target.attachToTarget", { targetId: targetId(2), flatten: true });
+		await flush();
+		const freshAttaches = ext.pending("attach").filter(rpc => rpc.tabId === 2);
+		expect(freshAttaches).toHaveLength(1);
+		await answerCapturedRpc(bridge, ext, freshAttaches[0]!, { ok: true, result: {} });
+		const page = session(c, fresh);
+		expectSuccess(c, fresh, { sessionId: page });
+		expect(targetNotices(c, targetId(2), "Target.attachedToTarget")).toEqual([
+			expect.objectContaining({
+				params: expect.objectContaining({
+					sessionId: page,
+					targetInfo: expect.objectContaining({ url: current.url, title: current.title }),
+				}),
+			}),
+		]);
+		if (id !== undefined) expectCommandError(c, id);
+	}
+
+	it.each([{ consumer: "explicit" }, { consumer: "helper" }, { consumer: "create" }] as const)(
+		"does not apply an old attach refusal after navigation ($consumer)",
+		async ({ consumer }) => {
+			await expectNavigatedRefusalIgnored(consumer);
+		},
+	);
+
+	it("does not restore an old refusal after navigating back to the same URL", async () => {
+		await expectNavigatedRefusalIgnored("explicit", true);
+	});
+
+	it("keeps a pipelined page auto-attach arm after an earlier command fails", async () => {
+		const { bridge, ext, c, cc } = await openBridge([tab({ tabId: 1 })]);
+		const page = await acquirePage(bridge, ext, c, cc);
+		const aCommand = request(bridge, cc, "Target.setAutoAttach", autoAttachParams, page);
+		await flush();
+		const aSends = armSends(ext);
+		expect(aSends).toHaveLength(1);
+		const a = aSends[0]!;
+		const bCommand = request(bridge, cc, "Target.setAutoAttach", autoAttachParams, page);
+		await flush();
+		await answerCapturedRpc(bridge, ext, a, { ok: false, error: "Target.setAutoAttach failed" });
+		// B can already be on the wire or become pending within A's one fixed drain.
+		const b = armSends(ext).find(rpc => rpc.id !== a.id);
+		expect(b).toBeDefined();
+		await answerCapturedRpc(bridge, ext, b!, { ok: true, result: {} });
+		expectCommandError(c, aCommand, "Target.setAutoAttach failed");
+		expectSuccess(c, bCommand, {}, page);
+		await deliverFrame(bridge, ext, childAttach);
+		expect(childLifecycle(c, "CHILD1")).toEqual([
+			{
+				sessionId: page,
+				method: "Target.attachedToTarget",
+				params: { sessionId: "CHILD1", targetInfo: { targetId: "FRAME1", type: "iframe" } },
+			},
+		]);
+	});
+
+	it("rejects a queued page auto-attach command after its session is released", async () => {
+		const { bridge, ext, c, cc } = await openBridge([tab({ tabId: 1 })]);
+		const page = await acquirePage(bridge, ext, c, cc);
+		const holder = await acquirePage(bridge, ext, c, cc);
+		expect(holder).not.toBe(page);
+		request(bridge, cc, "Target.setAutoAttach", autoAttachParams, page);
+		await flush();
+		const aSends = armSends(ext);
+		expect(aSends).toHaveLength(1);
+		const a = aSends[0]!;
+		const bCommand = request(bridge, cc, "Target.setAutoAttach", autoAttachParams, page);
+		await flush();
+		const release = request(bridge, cc, "Target.detachFromTarget", { sessionId: page });
+		await flush();
+		expectSuccess(c, release);
+		expect(c.messages.filter(message => message.method === "Target.detachedFromTarget")).toEqual([
+			expect.objectContaining({ params: expect.objectContaining({ sessionId: page }) }),
+		]);
+		await answerCapturedRpc(bridge, ext, a, { ok: true, result: {} });
+		expectCommandError(c, bCommand);
+		expect(armSends(ext)).toEqual([a]);
+		expect(ext.rpcs("detach")).toEqual([]);
+		expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(1) }));
+	});
+
+	it("does not overwrite a user group chosen while grouping is queued", async () => {
+		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
+		const ext = new FakeExtSocket();
+		const waiting = tab({ tabId: 2 });
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 1 }), waiting], [], "run-1");
+		await flush();
+		bridge.cdpConnected(new FakeCdpSocket(), targetId(1));
+		await flush();
+		const groups = ext.pending("group");
+		expect(groups.map(rpc => rpc.tabIds)).toEqual([[1]]);
+		bridge.cdpConnected(new FakeCdpSocket(), targetId(2));
+		await flush();
+		expect(ext.rpcs("group")).toEqual(groups);
+		await deliverFrame(bridge, ext, { t: "tabUpdated", tab: { ...waiting, groupId: 77 } });
+		await answerCapturedRpc(bridge, ext, groups[0]!, { ok: true, result: { grouped: { "1": 42 } } });
+		expect(ext.rpcs("group").filter(rpc => rpc.tabIds.includes(2))).toEqual([]);
+		expect(ext.rpcs("ungroup").filter(rpc => rpc.tabIds.includes(2))).toEqual([]);
+		expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(2), url: waiting.url }));
+	});
+
+	it("does not announce new children to a connection closed during child auto-attach", async () => {
+		const { bridge, ext, c: d, cc: dc } = await openBridge([tab({ tabId: 1 })]);
+		const dPage = await acquirePage(bridge, ext, d, dc);
+		await armTarget(bridge, ext, d, dc, dPage);
+		await deliverFrame(bridge, ext, childAttach);
+		await armTarget(bridge, ext, d, dc, "CHILD1", "CHILD1");
+		const c = new FakeCdpSocket();
+		const cc = bridge.cdpConnected(c);
+		await flush();
+		const cPage = await acquirePage(bridge, ext, c, cc);
+		await armTarget(bridge, ext, c, cc, cPage);
+		expect(childLifecycle(c, "CHILD1")).toHaveLength(1);
+		const before = new Set(armSends(ext, "CHILD1").map(rpc => rpc.id));
+		request(bridge, cc, "Target.setAutoAttach", autoAttachParams, "CHILD1");
+		await flush();
+		const sends = armSends(ext, "CHILD1").filter(rpc => !before.has(rpc.id));
+		expect(sends).toHaveLength(1);
+		bridge.cdpClosed(cc);
+		await flush();
+		await deliverFrame(bridge, ext, nestedAttach);
+		await answerCapturedRpc(bridge, ext, sends[0]!, { ok: true, result: {} });
+		expect(childLifecycle(c, "CHILD2")).toEqual([]);
+		expect(childLifecycle(d, "CHILD2")).toEqual([
+			{
+				sessionId: "CHILD1",
+				method: "Target.attachedToTarget",
+				params: { sessionId: "CHILD2", targetInfo: { targetId: "FRAME2", type: "iframe" } },
+			},
+		]);
+		expect(ext.rpcs("detach")).toEqual([]);
+	});
+
+	it("does not replay nested children after their parent ends during child auto-attach", async () => {
+		const { bridge, ext, c: d, cc: dc } = await openBridge([tab({ tabId: 1 })]);
+		const dPage = await acquirePage(bridge, ext, d, dc);
+		await armTarget(bridge, ext, d, dc, dPage);
+		await deliverFrame(bridge, ext, childAttach);
+		await armTarget(bridge, ext, d, dc, "CHILD1", "CHILD1");
+		await deliverFrame(bridge, ext, nestedAttach);
+		expect(childLifecycle(d, "CHILD2")).toHaveLength(1);
+		// C learns CHILD1 only after CHILD2's live event, so only the held replay can announce CHILD2.
+		const c = new FakeCdpSocket();
+		const cc = bridge.cdpConnected(c);
+		await flush();
+		const cPage = await acquirePage(bridge, ext, c, cc);
+		await armTarget(bridge, ext, c, cc, cPage);
+		expect(childLifecycle(c, "CHILD1")).toEqual([
+			expect.objectContaining({ sessionId: cPage, method: "Target.attachedToTarget" }),
+		]);
+		expect(childLifecycle(c, "CHILD2")).toEqual([]);
+		const before = new Set(armSends(ext, "CHILD1").map(rpc => rpc.id));
+		const id = request(bridge, cc, "Target.setAutoAttach", autoAttachParams, "CHILD1");
+		await flush();
+		const sends = armSends(ext, "CHILD1").filter(rpc => !before.has(rpc.id));
+		expect(sends).toHaveLength(1);
+		await deliverFrame(bridge, ext, {
+			t: "cdpEvent",
+			tabId: 1,
+			method: "Target.detachedFromTarget",
+			params: { sessionId: "CHILD1" },
+		});
+		expect(childLifecycle(c, "CHILD1")).toEqual([
+			expect.objectContaining({ sessionId: cPage, method: "Target.attachedToTarget" }),
+			{ sessionId: cPage, method: "Target.detachedFromTarget", params: { sessionId: "CHILD1" } },
+		]);
+		await answerCapturedRpc(bridge, ext, sends[0]!, { ok: true, result: {} });
+		expect(childLifecycle(c, "CHILD2")).toEqual([]);
+		expectSuccess(c, id, {}, "CHILD1");
+		expect(ext.rpcs("detach")).toEqual([]);
+		expect(ext.rpcs("removeTab")).toEqual([]);
+		expect(bridge.listTargets()).toContainEqual(expect.objectContaining({ id: targetId(1) }));
 	});
 });

@@ -778,3 +778,72 @@ describe("relay extension self-update on a real relay", () => {
 		expect((await fs.readdir(dir)).filter(name => name.endsWith(".tmp") || name.endsWith(".bak"))).toEqual([]);
 	});
 });
+
+describe("relay extension updater invocation ownership", () => {
+	function bridgeWithDeferredInvocations() {
+		const calls: Array<{ extensionId: string; resolve: (updated: boolean) => void }> = [];
+		const bridge = new RelayBridge({
+			updateExtension: extensionId => {
+				const { promise, resolve } = Promise.withResolvers<boolean>();
+				calls.push({ extensionId, resolve });
+				return promise;
+			},
+		});
+		return { bridge, calls };
+	}
+
+	/** A hello on an already connected socket, including repeated same-socket hellos. */
+	async function deliverUpdateHello(bridge: RelayBridge, socket: FakeExtSocket, ompVersion = OLD): Promise<void> {
+		bridge.extMessage(
+			socket,
+			JSON.stringify({
+				t: "hello",
+				instanceId: "chrome",
+				userAgent: "test",
+				browserVersion: "Chrome/155.0.0.0",
+				discardedTabsProtocol: 1,
+				ompVersion,
+				reloadProtocol: 1,
+				tabs: [tab(1)],
+				attachedTabIds: [],
+			}),
+		);
+		await flushMicrotasks();
+	}
+
+	it.each([{ updated: false }, { updated: true }])(
+		"ignores an older updater completion while a newer same-socket update waits ($updated)",
+		async ({ updated }) => {
+			const { bridge, calls } = bridgeWithDeferredInvocations();
+			const socket = new FakeExtSocket();
+			bridge.extConnected(socket, EXTENSION_ID);
+			await flushMicrotasks();
+			await deliverUpdateHello(bridge, socket);
+			expect(calls.map(call => call.extensionId)).toEqual([EXTENSION_ID]);
+			expect(bridge.ready).toBe(false);
+			await deliverUpdateHello(bridge, socket);
+			expect(calls.map(call => call.extensionId)).toEqual([EXTENSION_ID, EXTENSION_ID]);
+			const a = calls[0]!;
+			const b = calls[1]!;
+			a.resolve(updated);
+			await flushMicrotasks();
+			expect(socket.reloads).toBe(0);
+			expect(bridge.ready).toBe(false);
+			expect(socket.closed).toBe(false);
+			b.resolve(true);
+			await flushMicrotasks();
+			expect(socket.reloads).toBe(1);
+			expect(socket.closed).toBe(true);
+			expect(bridge.ready).toBe(false);
+			const compatible = new FakeExtSocket();
+			bridge.extConnected(compatible, EXTENSION_ID);
+			await flushMicrotasks();
+			await deliverUpdateHello(bridge, compatible, VERSION);
+			expect(bridge.ready).toBe(true);
+			expect(bridge.versionInfo("ws://x/cdp").ompExtensionVersion).toBe(VERSION);
+			expect(calls).toHaveLength(2);
+			expect(socket.reloads).toBe(1);
+			expect(compatible.reloads).toBe(0);
+		},
+	);
+});
