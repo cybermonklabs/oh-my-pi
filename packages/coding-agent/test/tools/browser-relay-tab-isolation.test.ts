@@ -22,6 +22,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import {
 	acquireTab,
+	type AcquireTabResult,
 	getTabsMapForTest,
 	releaseTab,
 	releaseTabsForOwner,
@@ -747,13 +748,35 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			await workerOp(fixture, { op: "release", gate: "hello" });
 			helloReleased = true;
 			expect(fixture.server.bridge.ready).toBeTrue();
-			const inFirst = await acquireTab(names[0]!, relay, { target: "Human sentinel", timeoutMs: 15_000 });
+			let inFirst: AcquireTabResult;
+			try {
+				inFirst = await acquireTab(names[0]!, relay, { target: "Human sentinel", timeoutMs: 15_000 });
+			} catch (error) {
+				throw new Error(`first borrow (acquireTab #1): ${error instanceof Error ? error.message : String(error)}`, {
+					cause: error,
+				});
+			}
 			const other = await fixture.launchBrowser();
 			await secondBrowser.promise;
 			await (await other.browser.newPage()).goto(`${fixture.origin}/first`);
-			const inSecond = await acquireTab(names[1]!, relay, { target: "First", timeoutMs: 15_000 });
+			let inSecond: AcquireTabResult;
+			try {
+				inSecond = await acquireTab(names[1]!, relay, { target: "First", timeoutMs: 15_000 });
+			} catch (error) {
+				throw new Error(
+					`second borrow (acquireTab #2): ${error instanceof Error ? error.message : String(error)}`,
+					{ cause: error },
+				);
+			}
 			expect(browserOf(inSecond.tab.targetId)).not.toBe(browserOf(inFirst.tab.targetId));
-			const owned = await acquireTab(names[2]!, relay, { url: `${fixture.origin}/second`, timeoutMs: 15_000 });
+			let owned: AcquireTabResult;
+			try {
+				owned = await acquireTab(names[2]!, relay, { url: `${fixture.origin}/second`, timeoutMs: 15_000 });
+			} catch (error) {
+				throw new Error(`owned create (acquireTab #3): ${error instanceof Error ? error.message : String(error)}`, {
+					cause: error,
+				});
+			}
 			expect(browserOf(owned.tab.targetId)).toBe(browserOf(inSecond.tab.targetId));
 		} finally {
 			abort.abort();
