@@ -466,6 +466,9 @@ def cmd_plan():
     # A control must have its job in the run: one on a row that does not run would pass quietly.
     names = {n for _, n in planned} | ({"platforms"} if "platforms" in jobs else set())
     names |= {"macos-bash"} if ("platforms", "macos") in planned else set()
+    if control_files:
+        # A control run replaces the coding-agent shards with its one ts-ca-control job.
+        names = (names - {m["name"] for m in ts_matrix()}) | {"ts-ca-control"}
     if silent and silent not in names:
         sys.exit(f"::error::the silent input names the job '{silent}', which this run does not run (its rows: {', '.join(rows)})")
     if plant and plant not in PLANTS:
