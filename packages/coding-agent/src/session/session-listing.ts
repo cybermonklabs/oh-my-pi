@@ -2063,14 +2063,16 @@ async function findSessionInDirectory(
 	const own = path.resolve(dir);
 	// The id table holds a row only for an id its rule keys (`sessionIdRowKey`).
 	const rows = sessionIdRowKey(id) === undefined ? undefined : await storage.findPathsById?.(id);
-	const rowed = new Set(
-		(rows ?? []).map(row => row.path).filter(file => path.dirname(path.resolve(file)) === own),
-	);
+	const rowed = new Set((rows ?? []).map(row => row.path).filter(file => path.dirname(path.resolve(file)) === own));
 	const files = [...new Set([...storage.listFilesSync(dir, "*.jsonl"), ...rowed])];
 	const key = id.toLowerCase();
 	const named = files.filter(file => parseSessionFileName(file)?.id.toLowerCase() === key);
 	const scan = async (candidates: string[]): Promise<SessionInfo | undefined> =>
-		findResumeMatch(await collectSessionsFromFiles(candidates, storage, { withStatus: false, fresh: true }), id, true);
+		findResumeMatch(
+			await collectSessionsFromFiles(candidates, storage, { withStatus: false, fresh: true }),
+			id,
+			true,
+		);
 	const others = files.filter(file => !named.includes(file));
 	return (
 		(await scan(named)) ??
