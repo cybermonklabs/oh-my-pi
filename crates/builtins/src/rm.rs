@@ -2698,12 +2698,11 @@ mod tests {
 		std::fs::write(deepest.join("f"), b"").unwrap();
 		let (mut host, capture) = Host::for_test(Rm::NAME, "", cwd.path());
 		let rm = Rm::try_parse_from(["rm", "-rf", "tree"]).unwrap();
-		// Four free descriptor numbers below the limit cannot fit this chain
-		// in the walk's sixteen-descriptor window. A free number below the
-		// highest open one counts too: the kernel hands out the lowest free
-		// number, so the limit is set past the fourth free one, not above the
-		// highest open one. The listing's own descriptor is counted as open
-		// and is free again once the listing ends.
+		// Five free descriptors cannot fit this chain in the walk's
+		// sixteen-descriptor window. Allow four absent numbers below the
+		// limit, plus the listing's descriptor once the iterator closes.
+		// Count holes too: the kernel hands out the lowest free number,
+		// not the number above the highest inherited descriptor.
 		let open = std::fs::read_dir("/proc/self/fd")
 			.unwrap()
 			.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<libc::rlim_t>().ok())
