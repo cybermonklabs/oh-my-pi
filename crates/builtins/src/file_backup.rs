@@ -344,7 +344,7 @@ fn name_limit(filesystem: &BlockingFs, dir: &Path) -> Option<usize> {
 
 /// Directory-relative counterpart of `name_limit`, including its errno and
 /// no-limit rules. The caller has already established native authority.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "util.cp", feature = "util.mv", test)))]
 pub(crate) fn name_limit_at(dir: std::os::fd::BorrowedFd<'_>) -> Option<usize> {
 	use std::os::fd::AsRawFd as _;
 	nix::errno::Errno::clear();

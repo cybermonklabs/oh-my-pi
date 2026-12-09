@@ -177,19 +177,6 @@ fn utility<U: Utility>(invocation: Invocation) -> BoxFuture<'static, i32> {
 	Box::pin(run_utility::<U>(invocation))
 }
 
-fn async_utility<U: AsyncUtility>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_async_utility::<U>(invocation))
-}
-
-fn process<P: Process>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_process::<P>(invocation))
-}
-
-/// clap's verdict on `argv`: an option the parser does not know.
-fn unknown_argument<T: clap::Parser>(argv: &[std::ffi::OsString]) -> bool {
-	matches!(T::try_parse_from(argv), Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument)
-}
-
 fn utility_lacks<U: Utility>(argv: Vec<OsString>) -> bool {
 	utility_lacks_with::<U>(argv, |_| false)
 }
@@ -204,18 +191,6 @@ fn utility_lacks_with<U: Utility>(argv: Vec<OsString>, unsupported: impl FnOnce(
 		})
 }
 
-fn async_utility_lacks<U: AsyncUtility>(argv: Vec<OsString>) -> bool {
-	U::rewrite_argv(argv)
-		.is_ok_and(|argv| unknown_argument::<U>(&argv))
-}
-
-fn process_lacks<P: Process>(argv: Vec<OsString>) -> bool {
-	match P::try_parse_from(P::rewrite_argv(argv)) {
-		Ok(parsed) => parsed.lacks_option(),
-		Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
-	}
-}
-
 macro_rules! extra_row {
 	(utility, $name:literal, $ty:path) => {
 		Extra {
@@ -225,17 +200,42 @@ macro_rules! extra_row {
 			lacks: utility_lacks::<$ty>,
 		}
 	};
-	(async_utility, $name:literal, $ty:path) => {
+	(async_utility, $name:literal, $ty:path) => {{
+		fn async_utility<U: AsyncUtility>(invocation: Invocation) -> BoxFuture<'static, i32> {
+			Box::pin(run_async_utility::<U>(invocation))
+		}
+
+		/// clap's verdict on `argv`: an option the parser does not know.
+		fn unknown_argument<T: clap::Parser>(argv: &[std::ffi::OsString]) -> bool {
+			matches!(T::try_parse_from(argv), Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument)
+		}
+
+		fn async_utility_lacks<U: AsyncUtility>(argv: Vec<OsString>) -> bool {
+			U::rewrite_argv(argv)
+				.is_ok_and(|argv| unknown_argument::<U>(&argv))
+		}
+
 		Extra {
 			name: $name,
 			kind:  ExtraKind::Utility { runs_commands: <$ty as AsyncUtility>::RUNS_COMMANDS },
 			run:   async_utility::<$ty>,
 			lacks: async_utility_lacks::<$ty>,
 		}
-	};
-	(process, $name:literal, $ty:path) => {
+	}};
+	(process, $name:literal, $ty:path) => {{
+		fn process<P: Process>(invocation: Invocation) -> BoxFuture<'static, i32> {
+			Box::pin(run_process::<P>(invocation))
+		}
+
+		fn process_lacks<P: Process>(argv: Vec<OsString>) -> bool {
+			match P::try_parse_from(P::rewrite_argv(argv)) {
+				Ok(parsed) => parsed.lacks_option(),
+				Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
+			}
+		}
+
 		Extra { name: $name, kind: ExtraKind::Process, run: process::<$ty>, lacks: process_lacks::<$ty> }
-	};
+	}};
 }
 
 macro_rules! extra_table {

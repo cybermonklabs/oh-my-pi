@@ -798,6 +798,7 @@ impl Attributes {
 	const LINKS: Self = Self { links: Preserve::Yes { required: true }, ..Self::NONE };
 	/// What GNU mv carries over when it copies between filesystems: all of
 	/// `-a`, but failing to preserve an attribute does not fail the move.
+	#[cfg(feature = "util.mv")]
 	const MOVE: Self = Self {
 		ownership:  Preserve::Yes { required: false },
 		mode:       Preserve::Yes { required: false },
@@ -1174,11 +1175,13 @@ impl CopyState {
 /// gone, without failing the move over an attribute it cannot preserve.
 /// Hard links are remembered across every operand of one `mv`, so the later
 /// names of a moved file become links to its copy.
+#[cfg(feature = "util.mv")]
 pub(crate) struct MoveCopier {
 	options: Options,
 	state:   CopyState,
 }
 
+#[cfg(feature = "util.mv")]
 impl MoveCopier {
 	/// `verbose` reports a moved directory and each entry below it as GNU's mv
 	/// does: `created directory` for a directory, `copied` for anything else.
@@ -4051,7 +4054,7 @@ fn copy_data(
 			}
 		} else {
 			// The clone creates `dest` without the filesystem facade.
-			filesystem.note_change(&dest_fs);
+			host.inner.fs().note_change(&dest_fs);
 			let cloned = clone_native(host, source_native, &source_fs, &dest_fs);
 			match cloned {
 				Ok(clone) => {
@@ -7840,6 +7843,88 @@ mod tests {
 				fs::remove_file(&dest).unwrap();
 			}
 		}
+	}
+
+	/// A forced clone reports its destination write even when the filesystem
+	/// refuses reflinks. Redundant dots exercise the overlong native route.
+	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+	#[test]
+	fn an_overlong_native_clone_reports_its_destination_write() {
+		use std::{
+			path::{Path, PathBuf},
+			sync::{
+				Arc,
+				atomic::{AtomicBool, Ordering},
+			},
+		};
+
+		use omp_vfs::{ChangeSink, FileAccess};
+		use uucore::display::Quotable as _;
+
+		struct Writes {
+			path: PathBuf,
+			seen: AtomicBool,
+		}
+
+		impl ChangeSink for Writes {
+			fn wants(&self, _: &Path) -> bool {
+				false
+			}
+
+			fn changed(&self, _: PathBuf, _: Option<Vec<u8>>, _: Option<Vec<u8>>) {
+				panic!("content snapshots were declined");
+			}
+
+			fn accessed(&self, access: FileAccess, path: Option<&Path>) {
+				if access == FileAccess::Write && path == Some(self.path.as_path()) {
+					self.seen.store(true, Ordering::Relaxed);
+				}
+			}
+		}
+
+		let fixture = crate::deep_tree::tempdir();
+		let source = fixture.path().join("a");
+		fs::write(&source, b"A").unwrap();
+		let probe = fixture.path().join("probe");
+		let answer = omp_iso::cow::clone_file(&source, &probe).map(drop);
+		if answer.is_ok() {
+			fs::remove_file(&probe).unwrap();
+		}
+		let mut dest = fixture.path().to_path_buf();
+		let path_max = usize::try_from(libc::PATH_MAX).unwrap();
+		dest.extend(std::iter::repeat_n(".", path_max / 2 + 1));
+		dest.push("b");
+		assert!(dest.as_os_str().len() > path_max);
+		assert_eq!(fs::metadata(&dest).unwrap_err().raw_os_error(), Some(libc::ENAMETOOLONG), "the premise");
+		let writes = Arc::new(Writes { path: dest.clone(), seen: AtomicBool::new(false) });
+		let filesystem = omp_vfs::Fs::native().with_change_sink(writes.clone());
+		let (code, capture) = crate::host::run_util_on::<Cp>(
+			&filesystem,
+			&["--reflink=always", "a", dest.to_str().unwrap()],
+			"",
+			fixture.path(),
+		);
+		match answer {
+			Ok(()) => {
+				assert_eq!((code, capture.err()), (0, String::new()));
+				assert_eq!(fs::read(fixture.path().join("b")).unwrap(), b"A");
+			},
+			Err(error) => {
+				assert_eq!(
+					(code, capture.err()),
+					(
+						1,
+						format!(
+							"cp: failed to clone {} from 'a': {}\n",
+							dest.quote(),
+							crate::host::strip_errno(&error)
+						)
+					)
+				);
+				assert!(!fixture.path().join("b").exists());
+			},
+		}
+		assert!(writes.seen.load(Ordering::Relaxed), "the clone destination write was not reported");
 	}
 
 	/// `cp --reflink=always` reports the answer of the clone itself, as GNU
