@@ -6027,6 +6027,111 @@ describe("agentLoop pre-model-call gate", () => {
 		expect(messages.at(-1)?.role).toBe("assistant");
 	});
 
+	// INFRA-1824 review round 1: a continuation the loop makes as the rest of the same turn is no turn boundary, whatever
+	// input the boundary folded in after the reply it continues.
+	it("tells the gate a pause_turn re-sample is no turn boundary when a steer queued during the paused reply joins it", async () => {
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const mock = createMockModel({
+			responses: [
+				{ content: ["progress so far"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				{ content: ["done"] },
+			],
+		});
+		let steered = false;
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getSteeringMessages: async () => {
+				if (steered || mock.calls.length === 0) return [];
+				steered = true;
+				return [createUserMessage("steer during the paused reply")];
+			},
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+		const messages = await stream.result();
+
+		expect(steered).toBe(true);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.at(-1)?.role).toBe("assistant");
+	});
+
+	it("tells the gate the continuation after a reply cut at its output limit (length) is no turn boundary", async () => {
+		const executed: string[] = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed)] };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "cut" } }],
+					stopReason: "length",
+				},
+				{ content: ["done"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		// The cut call is paired with a skipped result and the turn goes on: the continuation is the rest of this turn.
+		expect(executed).toEqual([]);
+		expect(boundaries).toEqual([false, false]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	it("tells the gate a soft tool requirement's forced turn is no turn boundary, and the turn after the required call is", async () => {
+		const executed: string[] = [];
+		const required: AgentTool<typeof echoToolSchema> = { ...echoTool(executed), name: "required" };
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [echoTool(executed), required] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "detour" } }] },
+				{ content: [{ type: "toolCall", id: "tool-2", name: "required", arguments: { value: "required" } }] },
+				{ content: ["should not be reached"] },
+			],
+		});
+		const boundaries: Array<boolean | undefined> = [];
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: identityConverter,
+			getToolChoice: () => ({ soft: true, id: "pending-action", toolName: "required", reminder: [] }),
+			beforeModelCall: (_context, _signal, call) => {
+				boundaries.push(call?.turnBoundary);
+				return call?.turnBoundary ? { stop: true, reason: "hand the task to another model" } : undefined;
+			},
+		};
+
+		const stream = agentLoop([createUserMessage("start")], context, config, undefined, mock.stream);
+		for await (const _event of stream) {
+			// drain
+		}
+
+		// The detour is skipped and the next request forces the required tool (the same turn); once it ran, the next
+		// request opens a new turn, where a gate may stop.
+		expect(executed).toEqual(["required"]);
+		expect(boundaries).toEqual([false, false, true]);
+		expect(mock.calls).toHaveLength(2);
+	});
+
 	// INFRA-1824, the census's composition row: the agent passes the call's turn-boundary information to its host gate
 	// and to every added gate.
 	it("passes the turn-boundary information and the request's model to the host gate and to every added gate", async () => {

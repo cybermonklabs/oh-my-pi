@@ -27,6 +27,7 @@ import {
 	routesOf,
 	runTaskSubagent,
 	SOL_ROUTE,
+	settle,
 	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
@@ -307,7 +308,7 @@ describe("INFRA-1824 c-boundary: the return loses and repeats no work", () => {
 		const [fallback, , returned, control] = requests as [RouteRequest, RouteRequest, RouteRequest, RouteRequest];
 		const surface = (request: RouteRequest) => ({
 			systemPrompt: request.context.systemPrompt,
-			tools: (request.context.tools ?? []).map(tool => tool.name),
+			tools: request.context.tools ?? [],
 			promptCacheKey: request.options?.promptCacheKey,
 			sessionId: request.options?.sessionId,
 		});
@@ -368,7 +369,7 @@ describe("INFRA-1824 c-boundary: the return loses and repeats no work", () => {
 		// The returned request's prompt and tools are the requested model's, those of a fresh run on it.
 		const surface = (request: RouteRequest) => ({
 			systemPrompt: request.context.systemPrompt,
-			tools: (request.context.tools ?? []).map(tool => tool.name),
+			tools: request.context.tools ?? [],
 			promptCacheKey: request.options?.promptCacheKey,
 		});
 		expect(surface(returned)).toEqual(surface(control));
@@ -390,6 +391,112 @@ describe("INFRA-1824 c-boundary: the return loses and repeats no work", () => {
 		expect(occurrences(requestText(returned), "The primary model is available again.")).toBe(0);
 		expect(occurrences(requestText(control), "The primary model is available again.")).toBe(1);
 	});
+
+	// Review round 1 (cross-family Sol reviewer): a continuation the loop makes as the rest of the same turn is no turn
+	// boundary, also when input queued during the reply it continues joins its request.
+	it.each(["steer", "aside"] as const)(
+		"(1) a paused fallback reply (pause_turn) with a queued %s, after Opus's cooldown ended, is re-sampled on Sol in the same run",
+		async delivery => {
+			const start = Date.now();
+			clockAt(start);
+			const until = start + 10 * MINUTE_MS;
+			rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+			const session = rows.session({
+				model: rows.opus,
+				chains: OPUS_TO_SOL,
+				answer: (model, attempt) => {
+					if (routeOf(model) === SOL_ROUTE && attempt === 1) {
+						clockAt(until + MINUTE_MS);
+						if (delivery === "steer") void session.live.steer("INPUT-DURING-PAUSE");
+						else
+							void session.live.sendCustomMessage(
+								{ customType: "paused-aside", content: "INPUT-DURING-PAUSE", display: false },
+								{ deliverAs: "aside" },
+							);
+						return {
+							content: ["Progress so far"],
+							stopReason: "stop",
+							stopDetails: { type: "pause_turn" },
+							delayMs: 50,
+						};
+					}
+					return { content: ["done"] };
+				},
+			});
+			const { live, requests } = session;
+
+			await turn(live, "Continue this one task");
+
+			expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE]);
+			expect(requests.map(request => request.run)).toEqual([1, 1]);
+			expect(requestText(requests[1])).toContain("INPUT-DURING-PAUSE");
+		},
+	);
+
+	it("(1) a fallback reply cut at its output limit after Opus's cooldown ended is continued on Sol in the same run, its cut call not run", async () => {
+		const start = Date.now();
+		clockAt(start);
+		const until = start + 10 * MINUTE_MS;
+		rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+		const executed: number[] = [];
+		const { live, requests } = rows.session({
+			model: rows.opus,
+			chains: OPUS_TO_SOL,
+			tools: [advanceTool(() => undefined, executed)],
+			answer: (model, attempt) => {
+				if (routeOf(model) === SOL_ROUTE && attempt === 1) {
+					clockAt(until + MINUTE_MS);
+					return { ...ADVANCE, stopReason: "length" };
+				}
+				return { content: ["done"] };
+			},
+		});
+
+		await turn(live, "Continue this one task");
+
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, SOL_ROUTE]);
+		expect(requests.map(request => request.run)).toEqual([1, 1]);
+		expect(executed).toEqual([]);
+	});
+
+	// The review's own probe (ReviewSol, round 1), as pasted, on the exact GPT-6.1 Sol route the fleet uses.
+	it.each(["steer", "aside"] as const)(
+		"a paused fallback reply with a queued %s remains a same-turn re-sample",
+		async delivery => {
+			const sol = "openai/gpt-6.1-sol";
+			const start = Date.now();
+			clockAt(start);
+			const until = start + 600_000;
+			rows.registry.suppressSelector(OPUS_ROUTE, until, "error: 503 Service Unavailable");
+			const session = rows.session({
+				model: rows.opus,
+				chains: { [OPUS_ROUTE]: [sol] },
+				answer: (model, attempt) => {
+					if (routeOf(model) === sol && attempt === 1) {
+						clockAt(until + 60_000);
+						if (delivery === "steer") {
+							void session.live.steer("INPUT-DURING-PAUSE");
+						} else {
+							void session.live.sendCustomMessage(
+								{ customType: "paused-aside", content: "INPUT-DURING-PAUSE", display: false },
+								{ deliverAs: "aside" },
+							);
+						}
+						return {
+							content: ["Progress so far"],
+							stopReason: "stop",
+							stopDetails: { type: "pause_turn" },
+							delayMs: 50,
+						};
+					}
+					return { content: ["done"] };
+				},
+			});
+			await turn(session.live, "continue this one task");
+			expect(routesOf(session.requests)).toEqual([sol, sol]);
+			expect(session.requests.map(request => request.run)).toEqual([1, 1]);
+		},
+	);
 
 	it("(5) a final answer on the fallback after the requested model's cooldown ended, with nothing queued, starts no new run", async () => {
 		const start = Date.now();
@@ -644,7 +751,7 @@ describe("INFRA-1824 c-agents: every agent the router serves, and a stopped sess
 		expect(run.requests).toEqual(["turn-return-b", "turn-return-b", "turn-return-a"]);
 	});
 
-	it.each(["aborted", "capped", "requested model changed", "moved to a new session"] as const)(
+	it.each(["aborted", "capped", "requested model changed", "moved to a new session", "disposed"] as const)(
 		"a session %s while the return's readiness check reads the requested model's key starts no continuation and sends the requested model nothing",
 		async condition => {
 			const start = Date.now();
@@ -685,11 +792,13 @@ describe("INFRA-1824 c-agents: every agent the router serves, and a stopped sess
 						? gate.reach()
 						: condition === "requested model changed"
 							? live.setModel(rows.sol)
-							: live.newSession();
+							: condition === "moved to a new session"
+								? live.newSession()
+								: live.dispose();
 			release.resolve();
 			await applied;
-			await prompt;
-			await live.waitForIdle();
+			await settle(prompt);
+			if (condition !== "disposed") await live.waitForIdle();
 
 			// The condition landed while the check read the key.
 			expect(held).toBe(true);

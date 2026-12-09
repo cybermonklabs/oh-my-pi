@@ -1737,6 +1737,11 @@ async function runLoopBody(
 		// Whether a reply of this run has come back: the run's first request, the one its route was chosen for, opens no
 		// turn a gate may hand to another run ({@link AgentModelCall.turnBoundary}).
 		let answeredInRun = false;
+		// Whether the next request is the rest of the turn the last reply left open, not a new turn: a re-sample of a
+		// paused reply (`pause_turn`), the continuation after a reply cut at its output limit, the forced turn of a soft
+		// tool requirement, the nudge after a tool call leaked as text. Input the boundary folds in (a steer, an aside)
+		// joins that request and does not make it a new turn.
+		let continuesTurn = false;
 		// A trailing assistant message with unpaired tool calls: the harness
 		// stripped the failed/aborted results so this run re-executes the calls
 		// (AgentSession.retry's tool replay). Run them before the first model
@@ -2070,12 +2075,13 @@ async function runLoopBody(
 					if (liveDeferred.length === 0) {
 						preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					}
-					// A request opens a new turn when no turn is open, the run has had a reply, and the context ends on
-					// input to answer rather than on a reply a re-sample continues. The turn's reminder leaves the history
-					// when a gate stops the request, so it is no such input.
+					// A request opens a new turn when no turn is open, the run has had a reply, the request is not the rest
+					// of the turn that reply left open (`continuesTurn`), and the context ends on input to answer. The
+					// turn's reminder leaves the history when a gate stops the request, so it is no such input.
 					const turnBoundary =
 						!turnOpen &&
 						answeredInRun &&
+						!continuesTurn &&
 						currentContext.messages.findLast(message => message !== toolFreeReminder)?.role !== "assistant";
 					gateResult =
 						(await config.beforeModelCall?.(preparedProviderCall.context, signal, {
@@ -2381,6 +2387,7 @@ async function runLoopBody(
 				}
 				newMessages.push(message);
 				answeredInRun = true;
+				continuesTurn = false;
 
 				// The escalation choice (if any) applied to the call above; clear it so
 				// only the single escalation turn carries the forced choice.
@@ -2515,6 +2522,7 @@ async function runLoopBody(
 					softRequirementState.forcedToolChoice = { type: "tool", name: softRequiredTool };
 					softRequirementState.escalations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (hasMoreToolCalls) {
 					const executionResult = await executeToolCalls(
 						currentContext,
@@ -2574,11 +2582,13 @@ async function runLoopBody(
 							(message.stopReason === "length" || message.content.at(-1)?.type === "toolCall")
 						) {
 							hasMoreToolCalls = true;
+							continuesTurn = true;
 							directiveResolvedForTurn = true;
 							toolFreeContinuation = true;
 						}
 					} else if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
+						continuesTurn = true;
 						// The continuation is the rest of this turn: a turn that takes no tool call keeps that decision
 						// through it, where a fresh resolution would let a tool call run.
 						if (turnToolChoice === "none") directiveResolvedForTurn = true;
@@ -2607,6 +2617,7 @@ async function runLoopBody(
 					// mid-work turn.
 					pausedTurnContinuations++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				} else if (
 					!hasMoreToolCalls &&
 					message.stopReason === "stop" &&
@@ -2626,6 +2637,7 @@ async function runLoopBody(
 					if (nudge) additionalMessages.push(nudge);
 					dsmlLeakNudges++;
 					hasMoreToolCalls = true;
+					continuesTurn = true;
 				}
 
 				modelCallOwed = hasMoreToolCalls;

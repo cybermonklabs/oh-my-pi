@@ -185,10 +185,12 @@ export interface AgentModelCall {
 	model: Model;
 	/**
 	 * True when the request opens a new turn after a turn of this run ended: no turn is open, the run has had a reply
-	 * (so this is not the run's first request after its route was chosen), and the context ends on input to answer,
-	 * not on a reply a re-sample continues (`pause_turn`). False for a re-sample or retry inside an open turn. A gate
-	 * that stops here ends the run as a turn boundary does: the turn's input is recorded, no turn is left open, and a
-	 * host can go on in a new run, whose route hook chooses again.
+	 * (so this is not the run's first request after its route was chosen), and the request is not the rest of the turn
+	 * that reply left open. False for a re-sample or retry inside an open turn (a Harmony re-sample) and for a
+	 * continuation of the same turn: a re-sample of a paused reply (`pause_turn`), the continuation after a reply cut at
+	 * its output limit, a soft tool requirement's forced turn, the nudge after a tool call leaked as text, whatever
+	 * steer or aside joins it. A gate that stops here ends the run as a turn boundary does: the turn's input is
+	 * recorded, no turn is left open, and a host can go on in a new run, whose route hook chooses again.
 	 */
 	turnBoundary: boolean;
 }

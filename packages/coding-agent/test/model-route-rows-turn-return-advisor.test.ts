@@ -145,7 +145,7 @@ describe("INFRA-1824 c-agents: an advisor batch returns to the advisor's request
 		expect(control.route).toBe(SONNET_ROUTE);
 		const surface = (request: RouteRequest) => ({
 			systemPrompt: request.context.systemPrompt,
-			tools: (request.context.tools ?? []).map(tool => tool.name),
+			tools: request.context.tools ?? [],
 			promptCacheKey: request.options?.promptCacheKey,
 			sessionId: request.options?.sessionId,
 		});
