@@ -534,7 +534,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 let markSeq = 0;
 
 /**
- * A fresh table on `adapter`'s database, as the review's paired cases store a session there: `seed` writes `text` at
+ * A fresh table on `adapter`'s database, where the paired cases below store a session: `seed` writes `text` at
  * `file`, its first two lines whole and the rest in appends of just over 64 KiB; `open` gives a store of the table, and
  * `close` drops its tables.
  */
@@ -580,7 +580,7 @@ function snapshotOf(manager: SessionManager): unknown {
 	);
 }
 
-/** The review's paired model driver, shared by whole-text and streamed opens. */
+/** The paired cases' model driver, shared by whole-text and streamed opens. */
 async function modelAnswers(opened: OpenedSession): Promise<unknown> {
 	const errors: unknown[] = [];
 	await initializeExtensions(opened.session, {
@@ -607,7 +607,7 @@ async function modelAnswers(opened: OpenedSession): Promise<unknown> {
 }
 
 /**
- * The review's paired cases of a session under 8 MiB with a record whose line starts with a byte-order mark: at the
+ * Paired cases of a session under 8 MiB with a record whose line starts with a byte-order mark: at the
  * newest compaction's first kept entry, and at an older label before the cut. A full open parses such a session as
  * whole text, which skips that record as malformed; a resume from the compaction, and its read of the older entries,
  * give that open's context, usage, requests and entries. If this regresses, the resume keeps the marked record: its
@@ -641,7 +641,7 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 		root?.removeSync();
 	});
 
-	/** The review's `bom-at-cut` shape: its newest compaction keeps 25 messages, the line of the first one marked. */
+	/** The `bom-at-cut` shape: its newest compaction keeps 25 messages, the line of the first one marked. */
 	async function markedAtCut(): Promise<string> {
 		const setup = deterministic();
 		try {
@@ -682,9 +682,9 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 					}
 					console.log(`PAIR ${adapter} bom-at-cut ${digest(answers[0])} ${digest(answers[1])}`);
 					expect(digest(answers[0])).toBe(digest(answers[1]));
-					// The review's path assertion (review-sol-reader.test.ts:110) expected the bounded open to stay partial;
-					// by the recorded decision (dispatch://INFRA-7923/comment/a0c33402-9a75-4170-8af1-ceba4a3807b9) it reads
-					// whole: the full open skips the cut's marked first entry, which the compaction's record names as its cut.
+					// The open that may read from the cut reads whole here too: the compaction's record names the marked
+					// first entry as its cut, and the full open skips that entry as malformed, so a read from the cut
+					// would not give the full open's answers.
 					expect(paths).toEqual(["full", "full"]);
 				} finally {
 					await d.close();
@@ -807,7 +807,7 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 	});
 
 	/**
-	 * What a resume opened by `open` gives, as the review's paired cases read it: the path it took, its context, messages,
+	 * What a resume opened by `open` gives, as the paired cases read it: the path it took, its context, messages,
 	 * usage and totals, the first and later requests and the replies, and every entry once the older ones are read.
 	 */
 	async function resumeAnswers(open: () => Promise<OpenedSession>) {

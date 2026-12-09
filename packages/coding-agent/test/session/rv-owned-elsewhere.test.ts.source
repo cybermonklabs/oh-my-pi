@@ -1,10 +1,10 @@
 /**
- * Reviewer's probe (INFRA-7923 reader review), runnable at 49f67861 and at 71ad0dcb: resume a session that another
- * writer holds, then append and flush, as a resume next to a live omp process does.
+ * Resume a session that another writer holds, then append and flush, as a resume next to a live omp process
+ * does.
  *
  * `$RV_SESSION` names a session file with a compaction near its end (1 MB, from rv-reads-head.test.ts). A holder
  * opens a copy by a full read and writes to it, so it holds the session's lease. A guest then opens the same file,
- * by the storage's default open (partial at the head) and by a full read, appends one message and flushes. Prints
+ * by the storage's default open (the partial read) and by a full read, appends one message and flushes. Prints
  * what each guest got: the flush's error, whether it moved to a sibling, and what a full read of the sibling and of
  * the original file then holds, before and after the guest's close.
  */
@@ -29,7 +29,7 @@ async function wholeEntries(file: string): Promise<string[]> {
 	}
 }
 
-describe("reviewer probe: append to a resumed session another writer holds", () => {
+describe("append to a resumed session another writer holds", () => {
 	for (const guestRead of ["default", "whole"] as const) {
 		it(`a guest opened by the ${guestRead} read appends and flushes`, async () => {
 			const source = process.env.RV_SESSION;

@@ -1,5 +1,5 @@
 /**
- * Round 3 review: the recall a resume restores in the one case the scope and text keys do not cover: two recalls of
+ * The recall a resume restores in the one case the scope and text keys do not cover: two recalls of
  * one scope with the same text, the newer followed by no message, and a compaction that keeps no entry. The reader
  * over the whole session against its reducer read from the record plus the entries from the cut on.
  */

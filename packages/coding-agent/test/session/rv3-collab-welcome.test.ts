@@ -1,5 +1,5 @@
 /**
- * Round 3 review, item 14: a collab guest gets no copy of an entry the host does not replicate, on both of the
+ * A collab guest gets no copy of an entry the host does not replicate, on both of the
  * host's send paths: the live entry (`serializeReplicatedEntry`) and the welcome snapshot a joining guest gets
  * (`CollabHost#serializeSnapshotEntries`, which sends `JSON.stringify(entry)` for an entry under the payload cap).
  * The host here holds a real session whose compaction carries a resume record with a copy of a `custom` entry and

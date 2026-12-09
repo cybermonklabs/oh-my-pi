@@ -705,7 +705,7 @@ it.skipIf(!PG)(
 	60_000,
 );
 
-// ---- 6. MySQL at REPEATABLE READ: the member's own "delete of the path" case, with each statement logged --------
+// ---- 6. MySQL at REPEATABLE READ: a delete of a path an older build emptied, with each statement logged ---------
 it.skipIf(!MY)(
 	"REPRO mysql at REPEATABLE READ: a delete of a path an older build emptied while another store writes it again",
 	async () => {
@@ -1081,7 +1081,7 @@ function fuzzBody(r: () => number, n: number): string {
 	return `${slot}${line}${r() < 0.92 ? "\n" : ""}${r() < 0.5 ? turn("t") : ""}`;
 }
 
-/** Bodies beside the random ones, at edges the review names. */
+/** Bodies beside the random ones, at the edges of header parsing. */
 const EDGES: string[] = [
 	`{"deep":${"[".repeat(1001)}${"]".repeat(1001)},"type":"session","id":"${sid(1)}"}\n`,
 	`{"deep":${"[".repeat(1000)}${"]".repeat(1000)},"type":"session","id":"${sid(2)}"}\n`,
@@ -1109,7 +1109,7 @@ for (const way of ["fill", "append"] as const) {
 	it.skipIf(!RD)(
 		`FUZZ redis ${way}: storedSessionHeader, the Lua HEADER and JSON.parse give each body the same row`,
 		async () => {
-			// The head exports storedSessionHeader; the control (e3aab60a) has only storedSessionId.
+			// The module's storedSessionHeader, or storedSessionId on a build that exports only that.
 			const helpers = storage_ as unknown as {
 				storedSessionHeader?: (head: string) => { id: string | undefined } | undefined;
 			};
