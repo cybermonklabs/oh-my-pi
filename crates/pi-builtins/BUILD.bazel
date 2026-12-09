@@ -1,107 +1,114 @@
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
 exports_files(["Cargo.toml"])
 
+# Feature list mirrors cargo's resolved default set. The test target compiles the
+# same sources, so it takes the same list: a module gated on a feature (`locale`)
+# is otherwise missing from the test build.
+PI_BUILTINS_FEATURES = [
+    "util.ast-grep",
+    "util.b2sum",
+    "util.base32",
+    "util.base64",
+    "util.basename",
+    "util.bre",
+    "util.cat",
+    "util.chmod",
+    "util.cksum",
+    "util.cmp",
+    "util.combine",
+    "util.comm",
+    "util.cp",
+    "util.cut",
+    "util.date",
+    "util.dd",
+    "util.df",
+    "util.diff",
+    "util.dirname",
+    "util.du",
+    "util.env",
+    "util.errno",
+    "util.fd",
+    "util.find",
+    "util.fold",
+    "util.grep",
+    "util.head",
+    "util.hostname",
+    "util.id",
+    "util.ifne",
+    "util.isutf8",
+    "util.jq",
+    "util.ln",
+    "util.ls",
+    "util.md5sum",
+    "util.mkdir",
+    "util.mktemp",
+    "util.mv",
+    "util.nl",
+    "util.nproc",
+    "util.od",
+    "util.paste",
+    "util.pgrep",
+    "util.pidwait",
+    "util.pkill",
+    "util.printenv",
+    "util.proc-match",
+    "util.procs",
+    "util.ps",
+    "util.readlink",
+    "util.realpath",
+    "util.rg",
+    "util.rm",
+    "util.rmdir",
+    "util.rsync",
+    "util.sd",
+    "util.sed",
+    "util.seq",
+    "util.sha1sum",
+    "util.sha224sum",
+    "util.sha256sum",
+    "util.sha384sum",
+    "util.sha512sum",
+    "util.sleep",
+    "util.sort",
+    "util.sponge",
+    "util.stat",
+    "util.tac",
+    "util.tail",
+    "util.tee",
+    "util.top",
+    "util.touch",
+    "util.tr",
+    "util.truncate",
+    "util.ts",
+    "util.uname",
+    "util.uniq",
+    "util.uptime",
+    "util.wc",
+    "util.which",
+    "util.whoami",
+    "util.xargs",
+    "util.yes",
+    "utils",
+]
+
 # First-party: the in-process command-line utilities and process builtins the
-# shell ships. Feature list mirrors cargo's resolved default set.
+# shell ships.
 rust_library(
     name = "pi-builtins",
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     compile_data = glob([
         "src/*.txt",
+        "src/*.txt.zst",
         # `include_bytes!` wire captures for the rsync sender tests.
         "src/rsync/sender/testdata/*",
     ]),
-    crate_features = [
-        "util.ast-grep",
-        "util.b2sum",
-        "util.base32",
-        "util.base64",
-        "util.basename",
-        "util.bre",
-        "util.cat",
-        "util.chmod",
-        "util.cksum",
-        "util.cmp",
-        "util.combine",
-        "util.comm",
-        "util.cp",
-        "util.cut",
-        "util.date",
-        "util.dd",
-        "util.df",
-        "util.diff",
-        "util.dirname",
-        "util.du",
-        "util.env",
-        "util.errno",
-        "util.fd",
-        "util.find",
-        "util.fold",
-        "util.grep",
-        "util.head",
-        "util.hostname",
-        "util.id",
-        "util.ifne",
-        "util.isutf8",
-        "util.jq",
-        "util.ln",
-        "util.ls",
-        "util.md5sum",
-        "util.mkdir",
-        "util.mktemp",
-        "util.mv",
-        "util.nl",
-        "util.nproc",
-        "util.od",
-        "util.paste",
-        "util.pgrep",
-        "util.pidwait",
-        "util.pkill",
-        "util.printenv",
-        "util.proc-match",
-        "util.procs",
-        "util.ps",
-        "util.readlink",
-        "util.realpath",
-        "util.rg",
-        "util.rm",
-        "util.rmdir",
-        "util.rsync",
-        "util.sd",
-        "util.sed",
-        "util.seq",
-        "util.sha1sum",
-        "util.sha224sum",
-        "util.sha256sum",
-        "util.sha384sum",
-        "util.sha512sum",
-        "util.sleep",
-        "util.sort",
-        "util.sponge",
-        "util.stat",
-        "util.tac",
-        "util.tail",
-        "util.tee",
-        "util.top",
-        "util.touch",
-        "util.tr",
-        "util.truncate",
-        "util.ts",
-        "util.uname",
-        "util.uniq",
-        "util.uptime",
-        "util.wc",
-        "util.which",
-        "util.whoami",
-        "util.xargs",
-        "util.yes",
-        "utils",
-    ],
+    crate_features = PI_BUILTINS_FEATURES,
     crate_name = "pi_builtins",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
@@ -117,10 +124,58 @@ rust_library(
     ],
 )
 
+# Tests of the real ownership rule plant a symlink owned by another user, which
+# only root outside a one-uid user namespace can do. Bazel's linux-sandbox runs
+# a test in a user namespace that maps one uid, so those tests (named by their
+# `foreign_owner` modules) run from a target of their own with no sandbox, and
+# the main target skips them. Run that target as root: otherwise each of its
+# tests prints "not run: ..." on stderr and passes. It runs the main target's
+# test binary, so the two cannot differ in what they build.
+FOREIGN_OWNER_TESTS = "::foreign_owner::"
+
+# The gate runs this target's one libtest process under
+# .github/sami/libtest-bound.py, which fails a test that has made no progress
+# within its .config/nextest.toml bound by name: 240 s, 300 s for each of cp's
+# four probe-matrix pieces and 60 s for each symlink-swap piece. Bazel's
+# timeout must leave the longest bound after the longest correct run, and be
+# at least twice that run. It was set when the matrix was one test with
+# 1,200 s: the longest of three gate runs (sami-checks runs 45722788663,
+# 45722800123 and 45722811150, 2026-11-26) took 197.0 s, so
+# max(2 x 197.0, 197.0 + 1,200) = 1,397 s, past "long" (900 s): "eternal"
+# (3,600 s). With the pieces' 300 s, "long" would meet the rule for the
+# longest correct gate run since (312.6 s, run 46072839846): 625.2 s. It stays
+# "eternal": it bounds only a hang, which the per-test bounds fail by name
+# first. (The runner refuses to run a target whose timeout is not above each
+# selected test's bound.)
 rust_test(
     name = "pi-builtins_test",
+    timeout = "eternal",
+    args = [
+        "--skip",
+        FOREIGN_OWNER_TESTS,
+    ],
     crate = ":pi-builtins",
+    crate_features = PI_BUILTINS_FEATURES,
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + ["//crates/vendor/grep-searcher"],
+    deps = all_crate_deps(normal_dev = True) + [
+        "//crates/pi-shell",
+        "//crates/vendor/grep-searcher",
+    ],
+)
+
+native_test(
+    name = "pi-builtins_foreign_owner_test",
+    src = ":pi-builtins_test",
+    out = "pi-builtins_foreign_owner_test.bin",
+    args = [FOREIGN_OWNER_TESTS],
+    tags = ["no-sandbox"],
+)
+
+# rustdoc compiles the crate's sources too, so it takes the same list.
+rust_doc_test(
+    name = "pi-builtins_doc_test",
+    crate = ":pi-builtins",
+    crate_features = PI_BUILTINS_FEATURES,
+    deps = all_crate_deps(normal_dev = True),
 )

@@ -1,15 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { SpeculativeOperationContext } from "@oh-my-pi/pi-agent-core";
+import type { SpeculativeOperationContext, SpeculativePhysicalOutcome } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import { CodingAgentSpeculativeExecutionHost } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getConflictHistory } from "@oh-my-pi/pi-coding-agent/tools/conflict-detect";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { EditStore } from "@oh-my-pi/pi-natives";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
 const TINY_PNG_BASE64 =
@@ -27,6 +28,42 @@ function createSession(cwd: string): ToolSession {
 			{ label: "Image #1", uri: "attachment://1", image, sourcePath: path.join(cwd, "image.png") },
 		],
 	};
+}
+
+/** Every edit store a snapshot is recorded into while `run` runs: a speculative read's private store among them. */
+async function storesRecordedDuring(run: () => Promise<unknown>): Promise<EditStore[]> {
+	const stores = new Set<EditStore>();
+	const record = EditStore.prototype.recordSnapshot;
+	const recordFile = EditStore.prototype.recordSnapshotFile;
+	const spies = [
+		vi.spyOn(EditStore.prototype, "recordSnapshot").mockImplementation(function (
+			this: EditStore,
+			...args: Parameters<EditStore["recordSnapshot"]>
+		) {
+			stores.add(this);
+			return record.apply(this, args);
+		}),
+		vi.spyOn(EditStore.prototype, "recordSnapshotFile").mockImplementation(function (
+			this: EditStore,
+			...args: Parameters<EditStore["recordSnapshotFile"]>
+		) {
+			stores.add(this);
+			return recordFile.apply(this, args);
+		}),
+	];
+	try {
+		await run();
+	} finally {
+		for (const spy of spies) spy.mockRestore();
+	}
+	return [...stores];
+}
+
+/** What a store keeps of `file` now, and of a snapshot a late call records into it: both null once it is closed. */
+function keptBy(store: EditStore, file: string): { kept: string | null; keptLate: string | null } {
+	const kept = store.headText(file);
+	store.recordSnapshot(file, "recorded late\n", undefined);
+	return { kept, keptLate: store.headText(file) };
 }
 
 describe("read speculation assessment", () => {
@@ -167,6 +204,114 @@ describe("read speculation assessment", () => {
 		expect(store.headText(absolutePath)).toBe("plain text");
 		expect(snapshotHash ? store.seenLines(absolutePath, snapshotHash) : null).toEqual([1]);
 	});
+
+	// A speculative read snapshots into a private native store (up to 4 MiB of file text) behind a small JS
+	// wrapper that never pressures a collection into freeing it: each way a candidate ends must close it.
+	it("closes a discarded speculative read's private edit store", async () => {
+		const session = createSession(testDir);
+		const tool = new ReadTool(session);
+		const policy = tool.speculation.finalized;
+		const args = { path: "plain.txt" };
+		const toolCall = { type: "toolCall" as const, id: "discarded-private-read", name: "read", arguments: args };
+		const assessment = await policy.assess({ args });
+		if (!assessment.eligible) throw new Error("expected speculative read admission");
+		const context = { toolCall, args, effect: assessment.effect };
+		const absolutePath = fs.realpathSync(path.join(testDir, "plain.txt"));
+
+		const stores = await storesRecordedDuring(() => policy.execute(context, new AbortController().signal));
+		expect(stores).toHaveLength(1);
+		expect(stores[0].headText(absolutePath)).toBe("plain text");
+		await policy.discard?.({ ...context, reason: "candidate discarded" });
+
+		expect(keptBy(stores[0], absolutePath)).toEqual({ kept: null, keptLate: null });
+	});
+
+	it("closes the private edit store of a speculative read discarded while it runs", async () => {
+		const session = createSession(testDir);
+		const tool = new ReadTool(session);
+		const policy = tool.speculation.finalized;
+		const args = { path: "plain.txt" };
+		const toolCall = { type: "toolCall" as const, id: "racing-private-read", name: "read", arguments: args };
+		const assessment = await policy.assess({ args });
+		if (!assessment.eligible) throw new Error("expected speculative read admission");
+		const context = { toolCall, args, effect: assessment.effect };
+		const absolutePath = fs.realpathSync(path.join(testDir, "plain.txt"));
+
+		const stores = await storesRecordedDuring(async () => {
+			const outcome = policy.execute(context, new AbortController().signal);
+			await policy.discard?.({ ...context, reason: "candidate discarded" });
+			await outcome;
+		});
+
+		expect(stores).toHaveLength(1);
+		expect(keptBy(stores[0], absolutePath)).toEqual({ kept: null, keptLate: null });
+	});
+
+	it("closes a committed speculative read's private edit store once the session's store holds the snapshot", async () => {
+		const session = createSession(testDir);
+		const tool = new ReadTool(session);
+		const policy = tool.speculation.finalized;
+		const args = { path: "plain.txt" };
+		const toolCall = { type: "toolCall" as const, id: "committed-private-read", name: "read", arguments: args };
+		const assessment = await policy.assess({ args });
+		if (!assessment.eligible) throw new Error("expected speculative read admission");
+		const context = { toolCall, args, effect: assessment.effect };
+		const absolutePath = fs.realpathSync(path.join(testDir, "plain.txt"));
+		let outcome: SpeculativePhysicalOutcome | undefined;
+		const stores = await storesRecordedDuring(async () => {
+			outcome = await policy.execute(context, new AbortController().signal);
+		});
+		if (!outcome) throw new Error("expected speculative read outcome");
+		expect(stores).toHaveLength(1);
+
+		await policy.commit?.({ ...context, physicalOutcome: outcome }, outcome);
+
+		// The commit hands the snapshot and its provenance to the session's store first.
+		const store = getEditStore(session);
+		const snapshotHash = store.headHash(absolutePath);
+		expect(store.headText(absolutePath)).toBe("plain text");
+		expect(snapshotHash ? store.seenLines(absolutePath, snapshotHash) : null).toEqual([1]);
+		expect(keptBy(stores[0], absolutePath)).toEqual({ kept: null, keptLate: null });
+	});
+
+	it("closes the private edit store of a speculative read that fails", async () => {
+		const conflictPath = path.join(testDir, "conflict.txt");
+		fs.writeFileSync(conflictPath, "<<<<<<< ours\nnew ours\n=======\nnew theirs\n>>>>>>> theirs\n");
+		const session = createSession(testDir);
+		const tool = new ReadTool(session);
+		const policy = tool.speculation.finalized;
+		const args = { path: "conflict.txt" };
+		const toolCall = { type: "toolCall" as const, id: "failed-private-read", name: "read", arguments: args };
+		const assessment = await policy.assess({ args });
+		if (!assessment.eligible) throw new Error("expected speculative read admission");
+		const context = { toolCall, args, effect: assessment.effect };
+
+		const stores = await storesRecordedDuring(async () => {
+			await expect(policy.execute(context, new AbortController().signal)).rejects.toThrow(
+				"Conflict-aware reads require authoritative execution",
+			);
+		});
+
+		expect(stores).toHaveLength(1);
+		expect(keptBy(stores[0], fs.realpathSync(conflictPath))).toEqual({ kept: null, keptLate: null });
+	});
+
+	// If this regresses, each speculative read whose target does not resolve keeps an entry for the life of the tool.
+	it("drops a speculative read's entry when its target does not resolve", async () => {
+		const tool = new ReadTool(createSession(testDir));
+		const policy = tool.speculation.finalized;
+		const args = { path: "missing.txt" };
+		const toolCall = { type: "toolCall" as const, id: "missing-read", name: "read", arguments: args };
+		const assessment = await policy.assess({ args });
+		if (!assessment.eligible) throw new Error("expected speculative read admission");
+		const context = { toolCall, args, effect: assessment.effect };
+
+		await expect(policy.execute(context, new AbortController().signal)).rejects.toThrow(
+			"Speculative read target is unavailable",
+		);
+		expect(tool.speculativeReadsInFlight).toBe(0);
+	}, 10_000);
+
 	it("renders speculative symlink reads under the requested lexical path", async () => {
 		const targetPath = path.join(testDir, "real.txt");
 		fs.writeFileSync(targetPath, "linked content");
