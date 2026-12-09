@@ -126,6 +126,32 @@ function connectInstance(
 	);
 }
 
+/** Deliver an instance's connect and identical hello as separate events, draining between them. */
+async function connectInstanceEach(
+	bridge: RelayBridge,
+	socket: FakeExtSocket,
+	instanceId: string,
+	tabs: TabSnapshot[],
+	attachedTabIds: number[] = [],
+	browserSession?: string,
+): Promise<void> {
+	bridge.extConnected(socket);
+	await flush();
+	bridge.extMessage(
+		socket,
+		JSON.stringify({
+			t: "hello",
+			instanceId,
+			browserSession,
+			userAgent: "test",
+			browserVersion: instanceId === "edge" ? "Edg/151.0.0.0" : "Chrome/151.0.0.0",
+			discardedTabsProtocol: 1,
+			tabs,
+			attachedTabIds,
+		}),
+	);
+}
+
 /** Answer every unanswered extension RPC of `op` with `ok: true` and `result`. */
 function ack(bridge: RelayBridge, socket: FakeExtSocket, op: RelayRpcRequest["op"], result: unknown = {}): void {
 	for (const rpc of socket.pending(op)) {
@@ -1735,9 +1761,9 @@ describe("RelayBridge multiple extension instances", () => {
 			const tabTarget = `TAB${instanceCode("chrome/run-1")}.1`;
 			const pageTarget = pageId(1, "chrome/run-1");
 			const otherTabTarget = `TAB${instanceCode("edge")}.1`;
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
-			connectInstance(bridge, edge, "edge", [other]);
+			await connectInstanceEach(bridge, edge, "edge", [other]);
 			await flush();
 			const d = new FakeCdpSocket();
 			const dConn = bridge.cdpConnected(d);
@@ -1780,7 +1806,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const edgeAttaches = edge.rpcs("attach");
 
 			const reconnected = new FakeExtSocket();
-			connectInstance(bridge, reconnected, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, reconnected, "chrome", [current], [], "run-1");
 			await flush();
 			await ackEach(bridge, reconnected, "attach");
 			await flush();
@@ -1857,7 +1883,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const current = tab({ tabId: 1 });
 			const tabTarget = `TAB${instanceCode("chrome/run-1")}.1`;
 			const pageTarget = pageId(1, "chrome/run-1");
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dConn = bridge.cdpConnected(d);
@@ -1877,7 +1903,7 @@ describe("RelayBridge multiple extension instances", () => {
 			expect(notices(c, "Target.targetCreated")).toEqual([]);
 			expect(notices(c, "Target.attachedToTarget")).toEqual([]);
 			const reconnected = new FakeExtSocket();
-			connectInstance(bridge, reconnected, "chrome", [current], [1], "run-1");
+			await connectInstanceEach(bridge, reconnected, "chrome", [current], [1], "run-1");
 			await flush();
 			for (const client of [d, c]) {
 				expect(notices(client, "Target.targetCreated")).toHaveLength(2);
@@ -1918,7 +1944,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const old = tab({ tabId: 1, url: "https://example.com/old-run" });
 			const oldTab = `TAB${instanceCode("chrome/run-1")}.1`;
 			const oldPage = pageId(1, "chrome/run-1");
-			connectInstance(bridge, ext, "chrome", [old], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [old], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dConn = bridge.cdpConnected(d);
@@ -1941,7 +1967,7 @@ describe("RelayBridge multiple extension instances", () => {
 
 			const reconnected = new FakeExtSocket();
 			const fresh = tab({ tabId: 1, url: "https://example.com/new-run" });
-			connectInstance(bridge, reconnected, "chrome", [fresh], [], "run-2");
+			await connectInstanceEach(bridge, reconnected, "chrome", [fresh], [], "run-2");
 			await flush();
 			await ackEach(bridge, reconnected, "attach");
 			await flush();
@@ -1973,7 +1999,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const final = tab({ tabId: 1, url: "https://example.com/final", title: "Final metadata" });
 			const tabTarget = `TAB${instanceCode("chrome/run-1")}.1`;
 			const pageTarget = pageId(1, "chrome/run-1");
-			connectInstance(bridge, ext, "chrome", [snapshot], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [snapshot], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dConn = bridge.cdpConnected(d);
@@ -2029,7 +2055,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const current = tab({ tabId: 1 });
 			const tabTarget = `TAB${instanceCode("chrome/run-1")}.1`;
 			const pageTarget = pageId(1, "chrome/run-1");
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dConn = bridge.cdpConnected(d);
@@ -2085,7 +2111,7 @@ describe("RelayBridge multiple extension instances", () => {
 				tab({ tabId: 3, discarded: true }),
 				tab({ tabId: 4, url: "chrome://extensions/" }),
 			];
-			connectInstance(bridge, ext, "chrome", snapshots, [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", snapshots, [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dConn = bridge.cdpConnected(d);
@@ -2123,7 +2149,7 @@ describe("RelayBridge multiple extension instances", () => {
 			expect(notices(c, "Target.targetCreated")).toEqual([]);
 			expect(notices(c, "Target.attachedToTarget")).toEqual([]);
 			const reconnected = new FakeExtSocket();
-			connectInstance(bridge, reconnected, "chrome", snapshots, [], "run-1");
+			await connectInstanceEach(bridge, reconnected, "chrome", snapshots, [], "run-1");
 			await flush();
 			await ackEach(bridge, reconnected, "attach");
 			await flush();
@@ -2281,7 +2307,7 @@ describe("RelayBridge multiple extension instances", () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
 				const baseline = tab({ tabId: 1, url: "https://example.com/stable" });
-				connectInstance(bridge, ext, "chrome", [baseline], [], "run-1");
+				await connectInstanceEach(bridge, ext, "chrome", [baseline], [], "run-1");
 				await flush();
 				const cdp = new FakeCdpSocket();
 				const connId = bridge.cdpConnected(cdp);
@@ -2324,7 +2350,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1, url: "https://example.com/stable" });
-			connectInstance(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -2388,7 +2414,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
 			const original = tab({ tabId: 2, url: "https://example.com/original" });
-			connectInstance(bridge, ext, "chrome", [baseline, original], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline, original], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -2443,7 +2469,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
 			const original = tab({ tabId: 2, url: "https://example.com/original" });
-			connectInstance(bridge, ext, "chrome", [baseline, original], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline, original], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -2494,7 +2520,7 @@ describe("RelayBridge multiple extension instances", () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
 				const baseline = tab({ tabId: 1 });
-				connectInstance(
+				await connectInstanceEach(
 					bridge,
 					ext,
 					"chrome",
@@ -2572,7 +2598,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
-			connectInstance(bridge, ext, "chrome", [baseline], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -2633,7 +2659,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
-			connectInstance(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -2690,7 +2716,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
-			connectInstance(bridge, ext, "chrome", [baseline], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -2752,7 +2778,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
 			const original = tab({ tabId: 2, url: "https://example.com/original" });
-			connectInstance(bridge, ext, "chrome", [baseline, original], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline, original], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -2837,7 +2863,7 @@ describe("RelayBridge multiple extension instances", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
-			connectInstance(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
 			await flush();
 			const cdp = new FakeCdpSocket();
 			const connId = bridge.cdpConnected(cdp);
@@ -4546,7 +4572,7 @@ describe("RelayBridge retained-state inventory", () => {
 	async function setupInformedAndOffline(tabs: TabSnapshot[], attachTabIds: number[] = [2]) {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", tabs, [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", tabs, [], "run-1");
 		await flush();
 		const d = new FakeCdpSocket();
 		const dConn = bridge.cdpConnected(d);
@@ -4728,10 +4754,11 @@ describe("RelayBridge retained-state inventory", () => {
 			run: async () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
-				connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+				await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 				await flush();
 				const d = new FakeCdpSocket();
 				const dConn = bridge.cdpConnected(d);
+				await flush();
 				request(bridge, dConn, "Target.setDiscoverTargets", { discover: true });
 				await flush();
 				const dPage = await attachPage(bridge, ext, d, dConn, 2, "chrome/run-1");
@@ -4750,6 +4777,7 @@ describe("RelayBridge retained-state inventory", () => {
 				// Unarmed holder + discoverer C holds a page session on tab 2 without arming child auto-attach.
 				const c = new FakeCdpSocket();
 				const cConn = bridge.cdpConnected(c);
+				await flush();
 				request(bridge, cConn, "Target.setDiscoverTargets", { discover: true });
 				await flush();
 				await attachPage(bridge, ext, c, cConn, 2, "chrome/run-1");
@@ -4757,6 +4785,7 @@ describe("RelayBridge retained-state inventory", () => {
 				await flush();
 				const back = new FakeExtSocket();
 				bridge.extConnected(back);
+				await flush();
 				const dStart = d.messages.length;
 				const cStart = c.messages.length;
 				for (const frame of [CHILD_ATTACH_FRAME, CHILD_EVENT_FRAME, CHILD_DETACH_FRAME]) {
@@ -4987,10 +5016,11 @@ describe("RelayBridge retained-state inventory", () => {
 			run: async () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
-				connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+				await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 				await flush();
 				const d = new FakeCdpSocket();
 				const conn = bridge.cdpConnected(d);
+				await flush();
 				request(bridge, conn, "Target.setDiscoverTargets", { discover: true });
 				await flush();
 				await attachPage(bridge, ext, d, conn, 2, "chrome/run-1");
@@ -4998,6 +5028,7 @@ describe("RelayBridge retained-state inventory", () => {
 				await flush();
 				const back = new FakeExtSocket();
 				bridge.extConnected(back);
+				await flush();
 				const start = d.messages.length;
 				bridge.extMessage(back, helloWith([tab({ tabId: 2 })], [2]));
 				await flush();
@@ -5091,16 +5122,21 @@ describe("RelayBridge retained-state inventory", () => {
 			run: async () => {
 				const bridge = new RelayBridge({});
 				const ext = new FakeExtSocket();
-				connectInstance(bridge, ext, "chrome", [tab({ tabId: 1 })], [], "run-1");
+				await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 1 })], [], "run-1");
 				await flush();
 				const d = new FakeCdpSocket();
-				request(bridge, bridge.cdpConnected(d), "Target.setDiscoverTargets", { discover: true });
+				const dConn = bridge.cdpConnected(d);
+				await flush();
+				request(bridge, dConn, "Target.setDiscoverTargets", { discover: true });
 				await flush();
 				const c = new FakeCdpSocket();
-				request(bridge, bridge.cdpConnected(c), "Target.setDiscoverTargets", { discover: true });
+				const cConn = bridge.cdpConnected(c);
+				await flush();
+				request(bridge, cConn, "Target.setDiscoverTargets", { discover: true });
 				await flush();
 				const creator = new FakeCdpSocket();
 				const creatorConn = bridge.cdpConnected(creator);
+				await flush();
 				// 1. Unknown-id create reply: upserts tab 3, announces creation pair to both D and C, replies targetId.
 				const unknownReq = request(bridge, creatorConn, "Target.createTarget", { url: "https://example.com/3" });
 				await flush();
@@ -5163,13 +5199,17 @@ describe("RelayBridge retained-state inventory", () => {
 				{
 					const bridge = new RelayBridge({});
 					const ext = new FakeExtSocket();
-					connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
+					await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
 					await flush();
 					const d = new FakeCdpSocket();
-					request(bridge, bridge.cdpConnected(d), "Target.setDiscoverTargets", { discover: true });
+					const dConn = bridge.cdpConnected(d);
+					await flush();
+					request(bridge, dConn, "Target.setDiscoverTargets", { discover: true });
 					await flush();
 					const auto = new FakeCdpSocket();
-					const autoId = request(bridge, bridge.cdpConnected(auto), "Target.setAutoAttach", {
+					const autoConn = bridge.cdpConnected(auto);
+					await flush();
+					const autoId = request(bridge, autoConn, "Target.setAutoAttach", {
 						autoAttach: true,
 						flatten: true,
 					});
@@ -5213,17 +5253,18 @@ describe("RelayBridge retained-state inventory", () => {
 				{
 					const bridge = new RelayBridge({});
 					const ext = new FakeExtSocket();
-					connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
+					await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
 					await flush();
 					const d = new FakeCdpSocket();
 					const dConn = bridge.cdpConnected(d);
+					await flush();
 					request(bridge, dConn, "Target.setDiscoverTargets", { discover: true });
 					await flush();
 					const page2 = await attachPage(bridge, ext, d, dConn, 2, "chrome/run-1");
 					const page3 = await attachPage(bridge, ext, d, dConn, 3, "chrome/run-1");
 					const dStart = d.messages.length;
 					const back = new FakeExtSocket();
-					connectInstance(bridge, back, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
+					await connectInstanceEach(bridge, back, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
 					await flush();
 					await deliverRpcResult(
 						bridge,
@@ -5260,10 +5301,11 @@ describe("RelayBridge retained-state inventory", () => {
 				{
 					const bridge = new RelayBridge({});
 					const ext = new FakeExtSocket();
-					connectInstance(bridge, ext, "chrome", [tab({ tabId: 1 })], [], "run-1");
+					await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 1 })], [], "run-1");
 					await flush();
 					const x = new FakeCdpSocket();
 					const xConn = bridge.cdpConnected(x);
+					await flush();
 					request(bridge, xConn, "Target.setAutoAttach", { autoAttach: true, flatten: true });
 					await flush();
 					await deliverRpcResult(
@@ -5326,15 +5368,19 @@ describe("RelayBridge retained-state inventory", () => {
 				{
 					const bridge = new RelayBridge({});
 					const ext = new FakeExtSocket();
-					connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
+					await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 3 })], [], "run-1");
 					await flush();
 					const d = new FakeCdpSocket();
-					request(bridge, bridge.cdpConnected(d), "Target.setDiscoverTargets", { discover: true });
+					const dConn = bridge.cdpConnected(d);
+					await flush();
+					request(bridge, dConn, "Target.setDiscoverTargets", { discover: true });
 					await flush();
 					const nonDiscovering = new FakeCdpSocket();
 					bridge.cdpConnected(nonDiscovering);
+					await flush();
 					const x = new FakeCdpSocket();
 					const xConn = bridge.cdpConnected(x);
+					await flush();
 					const okId = request(bridge, xConn, "Target.attachToTarget", { targetId: targetId(2), flatten: true });
 					await flush();
 					await deliverRpcResult(
@@ -5366,7 +5412,9 @@ describe("RelayBridge retained-state inventory", () => {
 					expectDestructionPair(d, 3);
 					// Uninformed discoverer C connects while tab 3 is refused, then tab 3 navigates to an allowed URL (V1).
 					const c = new FakeCdpSocket();
-					request(bridge, bridge.cdpConnected(c), "Target.setDiscoverTargets", { discover: true });
+					const cConn = bridge.cdpConnected(c);
+					await flush();
+					request(bridge, cConn, "Target.setDiscoverTargets", { discover: true });
 					await flush();
 					expectNoTargetNotices(c, 3);
 					const dAfterRefusal = d.messages.length;
@@ -5394,14 +5442,17 @@ describe("RelayBridge retained-state inventory", () => {
 			run: async () => {
 				const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 				const ext = new FakeExtSocket();
-				connectInstance(bridge, ext, "chrome", [tab({ tabId: 1 }), tab({ tabId: 2 })], [], "run-1");
+				await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 1 }), tab({ tabId: 2 })], [], "run-1");
 				await flush();
 				const d = new FakeCdpSocket();
-				request(bridge, bridge.cdpConnected(d), "Target.setDiscoverTargets", { discover: true });
+				const dConn = bridge.cdpConnected(d);
+				await flush();
+				request(bridge, dConn, "Target.setDiscoverTargets", { discover: true });
 				await flush();
 				// 1. Answer arrives before its own groupId update -> sets grouped/ompGroupId, so later opt-out is honored.
 				const w1 = new FakeCdpSocket();
 				const w1Conn = bridge.cdpConnected(w1, targetId(1));
+				await flush();
 				await attachPage(bridge, ext, w1, w1Conn, 1, "chrome/run-1");
 				const dBeforeGroup1 = d.messages.length;
 				const group1 = ext.pending("group")[0]!;
@@ -5415,12 +5466,13 @@ describe("RelayBridge retained-state inventory", () => {
 				bridge.extClosed(ext);
 				await flush();
 				const next = new FakeExtSocket();
-				connectInstance(bridge, next, "chrome", [tab({ tabId: 1 }), tab({ tabId: 2 })], [1], "run-1");
+				await connectInstanceEach(bridge, next, "chrome", [tab({ tabId: 1 }), tab({ tabId: 2 })], [1], "run-1");
 				await flush();
 				expect(next.rpcs("group")).toEqual([]);
 				// 2. Newer conflicting update arrives before group answer -> opt-out wins across reconnect.
 				const w2 = new FakeCdpSocket();
 				const w2Conn = bridge.cdpConnected(w2, targetId(2));
+				await flush();
 				await attachPage(bridge, next, w2, w2Conn, 2, "chrome/run-1");
 				const group2 = next.pending("group")[0]!;
 				expect(group2.tabIds).toEqual([2]);
@@ -5434,7 +5486,14 @@ describe("RelayBridge retained-state inventory", () => {
 				bridge.extClosed(next);
 				await flush();
 				const reconnected = new FakeExtSocket();
-				connectInstance(bridge, reconnected, "chrome", [tab({ tabId: 1 }), tab({ tabId: 2 })], [1, 2], "run-1");
+				await connectInstanceEach(
+					bridge,
+					reconnected,
+					"chrome",
+					[tab({ tabId: 1 }), tab({ tabId: 2 })],
+					[1, 2],
+					"run-1",
+				);
 				await flush();
 				expect(reconnected.rpcs("group")).toEqual([]);
 			},
@@ -5457,13 +5516,17 @@ describe("RelayBridge retained-state inventory", () => {
 				const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 				const ext = new FakeExtSocket();
 				bridge.extConnected(ext);
+				await flush();
 				bridge.extMessage(ext, helloFrame([tab({ tabId: 2 })], [], "run-1", { downloadsProtocol: 1 }));
 				await flush();
 				const d = new FakeCdpSocket();
-				request(bridge, bridge.cdpConnected(d), "Target.setDiscoverTargets", { discover: true });
+				const dConn = bridge.cdpConnected(d);
+				await flush();
+				request(bridge, dConn, "Target.setDiscoverTargets", { discover: true });
 				await flush();
 				const caller = new FakeCdpSocket();
 				const callerConn = bridge.cdpConnected(caller, targetId(2));
+				await flush();
 				const page = await attachPage(bridge, ext, caller, callerConn, 2, "chrome/run-1");
 				await deliverRpcResult(bridge, ext, ext.pending("group")[0]!, {
 					ok: true,
@@ -5511,7 +5574,9 @@ describe("RelayBridge retained-state inventory", () => {
 				await deliverRpcResult(bridge, ext, ungroupRpc, { ok: true, result: {} });
 				// 6. removeTab (Target.closeTarget reply carries no tab snapshot; tab lifecycle waits for tabRemoved)
 				const closer = new FakeCdpSocket();
-				const closeId = request(bridge, bridge.cdpConnected(closer), "Target.closeTarget", {
+				const closerConn = bridge.cdpConnected(closer);
+				await flush();
+				const closeId = request(bridge, closerConn, "Target.closeTarget", {
 					targetId: targetId(2),
 				});
 				await flush();
@@ -5551,7 +5616,7 @@ describe("RelayBridge retained-state inventory", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dc = bridge.cdpConnected(d);
@@ -5614,7 +5679,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const d = new FakeCdpSocket();
 		const conn = bridge.cdpConnected(d);
@@ -5629,7 +5694,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 		bridge.extClosed(ext);
 		await flush();
 		const back = new FakeExtSocket();
-		connectInstance(bridge, back, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, back, "chrome", [current], [], "run-1");
 		await flush();
 		const attaches = back.pending("attach");
 		expect(attaches.map(rpc => rpc.tabId)).toEqual([2]);
@@ -5654,7 +5719,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const original = tab({ tabId: 2, title: "Original" });
-			connectInstance(bridge, ext, "chrome", [original], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [original], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const conn = bridge.cdpConnected(d);
@@ -5672,7 +5737,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 			const current =
 				change === "metadata" ? { ...original, url: "https://example.com/new", title: "New" } : original;
 			const back = new FakeExtSocket();
-			connectInstance(bridge, back, "chrome", [current], [2], "run-1");
+			await connectInstanceEach(bridge, back, "chrome", [current], [2], "run-1");
 			await flush();
 			for (const kind of ["tab", "page"] as const) {
 				const changes = targetNotices(d, targetId(2, kind), "Target.targetInfoChanged").filter(
@@ -5711,7 +5776,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 			const ext = new FakeExtSocket();
 			const run = identity === "named" ? "run-1" : "";
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], run);
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], run);
 			await flush();
 			const d = new FakeCdpSocket();
 			const conn = bridge.cdpConnected(d);
@@ -5764,7 +5829,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const d = new FakeCdpSocket();
 		const conn = bridge.cdpConnected(d);
@@ -5812,7 +5877,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 	it("errors once when a created tab is removed while its attachment answer is pending", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const conn = bridge.cdpConnected(c);
@@ -5842,9 +5907,9 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 		const ext = new FakeExtSocket();
 		const edge = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
-		connectInstance(bridge, edge, "edge", [tab({ tabId: 1 })]);
+		await connectInstanceEach(bridge, edge, "edge", [tab({ tabId: 1 })]);
 		await flush();
 		const x = new FakeCdpSocket();
 		const xc = bridge.cdpConnected(x);
@@ -5891,7 +5956,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dc = bridge.cdpConnected(d);
@@ -5992,7 +6057,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 	it("retires an explicitly refused current target only for clients that knew it", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 		await flush();
 		const d = new FakeCdpSocket();
 		const dConn = bridge.cdpConnected(d);
@@ -6025,7 +6090,7 @@ describe("RelayBridge complete visibility and attach contracts", () => {
 	it("releases a hello-adopted attachment with no client when its target becomes restricted", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [2], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [2], "run-1");
 		await flush();
 		await answerSwitches(bridge, ext);
 		bridge.extMessage(ext, JSON.stringify({ t: "tabUpdated", tab: tab({ tabId: 2, url: "chrome://settings/" }) }));
@@ -6052,7 +6117,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 			const ext = new FakeExtSocket();
 			const baseline = tab({ tabId: 1 });
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [baseline, current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [baseline, current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dc = bridge.cdpConnected(d);
@@ -6131,7 +6196,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 	it("creates and attaches a refused target for waiting clients when a worker claims it", async () => {
 		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 1 }), tab({ tabId: 2 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 1 }), tab({ tabId: 2 })], [], "run-1");
 		await flush();
 		const x = new FakeCdpSocket();
 		const xc = bridge.cdpConnected(x);
@@ -6172,7 +6237,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dConn = bridge.cdpConnected(d);
@@ -6236,7 +6301,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -6264,7 +6329,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -6310,14 +6375,14 @@ describe("RelayBridge visibility consumers and offers", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const d = new FakeCdpSocket();
 		const dc = bridge.cdpConnected(d);
 		await flush();
 		const page = await attachPage(bridge, ext, d, dc, 2, "chrome/run-1");
 		const back = new FakeExtSocket();
-		connectInstance(bridge, back, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, back, "chrome", [current], [], "run-1");
 		await flush();
 		const a = back.pending("attach")[0]!;
 		bridge.extMessage(back, JSON.stringify({ t: "tabUpdated", tab: { ...current, url: "chrome://settings/" } }));
@@ -6342,7 +6407,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 1 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dc = bridge.cdpConnected(d);
@@ -6416,7 +6481,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -6466,7 +6531,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 	it("does not retract a replacement when an obsolete explicit attach is refused", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -6502,7 +6567,7 @@ describe("RelayBridge visibility consumers and offers", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const baseline = tab({ tabId: 1 });
-		connectInstance(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [baseline, tab({ tabId: 2 })], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -6566,7 +6631,7 @@ describe("RelayBridge transport and create outcomes", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const d = new FakeCdpSocket();
 			const dc = bridge.cdpConnected(d);
@@ -6580,7 +6645,7 @@ describe("RelayBridge transport and create outcomes", () => {
 				await flush();
 			}
 			const reconciling = new FakeExtSocket();
-			connectInstance(bridge, reconciling, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, reconciling, "chrome", [current], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -6598,7 +6663,7 @@ describe("RelayBridge transport and create outcomes", () => {
 				await flush();
 				expectNoRetirementSince(d, start);
 			}
-			connectInstance(bridge, back, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, back, "chrome", [current], [], "run-1");
 			await flush();
 			for (const rpc of back.pending("attach")) await answerCapturedRpc(bridge, back, rpc, { ok: true, result: {} });
 			await answerSwitches(bridge, back);
@@ -6618,7 +6683,7 @@ describe("RelayBridge transport and create outcomes", () => {
 			const ext = new FakeExtSocket();
 			const run = identity === "named" ? "run-1" : "";
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], run);
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], run);
 			await flush();
 			const x = new FakeCdpSocket();
 			const xc = bridge.cdpConnected(x);
@@ -6638,7 +6703,7 @@ describe("RelayBridge transport and create outcomes", () => {
 				bridge.extClosed(ext);
 				await flush();
 			} else {
-				connectInstance(bridge, back, "chrome", [current], probe === "attached" ? [2] : [], run);
+				await connectInstanceEach(bridge, back, "chrome", [current], probe === "attached" ? [2] : [], run);
 				await flush();
 			}
 			const erroneous = back.pending("attach");
@@ -6653,7 +6718,7 @@ describe("RelayBridge transport and create outcomes", () => {
 			);
 			expect(y.attachedSessions()).toEqual([]);
 			if (disconnect === "close-first") {
-				connectInstance(bridge, back, "chrome", [current], [], run);
+				await connectInstanceEach(bridge, back, "chrome", [current], [], run);
 				await flush();
 			}
 			await answerSwitches(bridge, back);
@@ -6687,7 +6752,7 @@ describe("RelayBridge transport and create outcomes", () => {
 			const ext = new FakeExtSocket();
 			const run = identity === "named" ? "run-1" : "";
 			const current = tab({ tabId: 2, url: "https://example.com/created" });
-			connectInstance(bridge, ext, "chrome", [], [], run);
+			await connectInstanceEach(bridge, ext, "chrome", [], [], run);
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -6717,7 +6782,7 @@ describe("RelayBridge transport and create outcomes", () => {
 				bridge.extClosed(ext);
 				await flush();
 			} else {
-				connectInstance(bridge, back, "chrome", [current], probe === "attached" ? [2] : [], run);
+				await connectInstanceEach(bridge, back, "chrome", [current], probe === "attached" ? [2] : [], run);
 				await flush();
 			}
 			const extraAttaches = back.pending("attach");
@@ -6747,7 +6812,7 @@ describe("RelayBridge transport and create outcomes", () => {
 			if (disconnect === "close-first") {
 				const reported =
 					recovery === "changed-url" ? { ...current, url: "https://example.com/new-owner" } : current;
-				connectInstance(bridge, back, "chrome", [reported], [], run);
+				await connectInstanceEach(bridge, back, "chrome", [reported], [], run);
 				await flush();
 				if (recovery === "changed-url") {
 					expect(back.rpcs("removeTab")).toEqual([]);
@@ -6810,7 +6875,7 @@ describe("RelayBridge transport and create outcomes", () => {
 	it("closes an omitted unreturned created tab before its single error", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -6843,7 +6908,7 @@ describe("RelayBridge transport and create outcomes", () => {
 		async ({ recovery }) => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
-			connectInstance(bridge, ext, "chrome", [], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -6867,7 +6932,7 @@ describe("RelayBridge transport and create outcomes", () => {
 			const back = new FakeExtSocket();
 			const run = recovery === "changed-run" ? "run-2" : "run-1";
 			const current = recovery === "changed-url" ? { ...created, url: "https://example.com/user" } : created;
-			connectInstance(bridge, back, "chrome", [current], [], run);
+			await connectInstanceEach(bridge, back, "chrome", [current], [], run);
 			await flush();
 			if (recovery === "matching") {
 				expect(back.pending("removeTab").map(rpc => rpc.tabId)).toEqual([2]);
@@ -6891,7 +6956,7 @@ describe("RelayBridge original create and attach run", () => {
 	it("rejects a late create answer from a previous browser run without upserting it", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -6942,7 +7007,7 @@ describe("RelayBridge original create and attach run", () => {
 	it("returns the live same-run replacement id after an old create attachment succeeds", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -6991,7 +7056,7 @@ describe("RelayBridge original create and attach run", () => {
 	it("does not close a reused created-tab id after its browser run changed", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -7066,7 +7131,7 @@ describe("RelayBridge original create and attach run", () => {
 		async () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
-			connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -7122,7 +7187,7 @@ async function switchRelease(identity: PeerIdentity = "named"): Promise<SwitchRe
 	const ext = new FakeExtSocket();
 	const run = identity === "named" ? "run-1" : "";
 	const current = tab({ tabId: 2, title: "Original" });
-	connectInstance(bridge, ext, "chrome", [current], [], run);
+	await connectInstanceEach(bridge, ext, "chrome", [current], [], run);
 	await flush();
 	const cdp = new FakeCdpSocket();
 	const conn = bridge.cdpConnected(cdp);
@@ -7303,7 +7368,7 @@ describe("RelayBridge release commit and acquisition barriers", () => {
 				f.bridge.extClosed(f.ext);
 				await flush();
 			} else {
-				connectInstance(f.bridge, back, "chrome", [replacement], probe === "attached" ? [2] : [], f.run);
+				await connectInstanceEach(f.bridge, back, "chrome", [replacement], probe === "attached" ? [2] : [], f.run);
 				await flush();
 			}
 			for (const rpc of back.pending("attach"))
@@ -7316,7 +7381,7 @@ describe("RelayBridge release commit and acquisition barriers", () => {
 				`Cannot attach to tab ${code}:2 (${replacement.url}): relay extension socket lost: ${disconnect === "replacement" ? "a new socket replaced it" : "it closed"}`,
 			);
 			if (disconnect === "close-first") {
-				connectInstance(f.bridge, back, "chrome", [replacement], [], f.run);
+				await connectInstanceEach(f.bridge, back, "chrome", [replacement], [], f.run);
 				await flush();
 			}
 			await answerSwitches(f.bridge, back);
@@ -7349,7 +7414,7 @@ describe("RelayBridge release commit and acquisition barriers", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -7384,7 +7449,7 @@ async function boundRelease(separateDeadline = false): Promise<BoundReleaseFixtu
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
 	const current = tab({ tabId: 2, url: "https://example.com/replacement" });
-	connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 	await flush();
 	const cdp = new FakeCdpSocket();
 	const conn = bridge.cdpConnected(cdp);
@@ -7553,7 +7618,7 @@ describe("RelayBridge overlapping logical releases", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const x = new FakeCdpSocket();
 			const xc = bridge.cdpConnected(x);
@@ -7645,10 +7710,11 @@ describe("RelayBridge replacement cleanup and switch demand", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
+			await flush();
 			request(bridge, cc, "Target.setDiscoverTargets", { discover: true });
 			await flush();
 			const page = await attachPage(bridge, ext, c, cc, 2, "chrome/run-1");
@@ -7656,7 +7722,7 @@ describe("RelayBridge replacement cleanup and switch demand", () => {
 			await flush();
 			expect(ext.pending("detach").map(rpc => rpc.tabId)).toEqual([2]);
 			const back = new FakeExtSocket();
-			connectInstance(
+			await connectInstanceEach(
 				bridge,
 				back,
 				"chrome",
@@ -7740,7 +7806,7 @@ describe("RelayBridge replacement cleanup and switch demand", () => {
 	it("keeps close attribution while another close remains pending", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -7771,7 +7837,7 @@ describe("RelayBridge replacement cleanup and switch demand", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const x = new FakeCdpSocket();
 		const xc = bridge.cdpConnected(x);
@@ -7820,7 +7886,7 @@ describe("RelayBridge replacement cleanup and switch demand", () => {
 			const ext = new FakeExtSocket();
 			const run = identity === "named" ? "run-1" : "";
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], run);
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], run);
 			await flush();
 			bridge.extClosed(ext);
 			await flush();
@@ -7856,7 +7922,7 @@ describe("RelayBridge replacement cleanup and switch demand", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -7960,7 +8026,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 			const bridge = new RelayBridge({});
 			const first = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(
+			await connectInstanceEach(
 				bridge,
 				first,
 				"chrome",
@@ -7985,7 +8051,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 					await flush();
 				}
 				ext = new FakeExtSocket();
-				connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+				await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 				await flush();
 			} else if (consumer === "explicit") {
 				request(bridge, cc, "Target.attachToTarget", { targetId: targetId(2), flatten: true });
@@ -8030,7 +8096,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const observer = new FakeCdpSocket();
 		const observerConn = bridge.cdpConnected(observer);
@@ -8091,7 +8157,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 	it("keeps an acquisition that another undecided consumer joined after its first consumer left", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 1 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 }), tab({ tabId: 1 })], [], "run-1");
 		await flush();
 		const y = new FakeCdpSocket();
 		const yc = bridge.cdpConnected(y);
@@ -8127,7 +8193,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
 			const other = tab({ tabId: 1 });
-			connectInstance(bridge, ext, "chrome", [current, other], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current, other], [], "run-1");
 			await flush();
 			const x = new FakeCdpSocket();
 			const xc = bridge.cdpConnected(x);
@@ -8166,7 +8232,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 	it("keeps an obsolete acquisition when an unattached replacement requests release", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 		await flush();
 		const x = new FakeCdpSocket();
 		const xc = bridge.cdpConnected(x);
@@ -8201,7 +8267,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 	it("keeps the undecided count after a create that waited and never joined", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -8219,7 +8285,7 @@ describe("RelayBridge undecided consumers and acquired cleanup", () => {
 		await flush();
 		await answerCapturedRpc(bridge, ext, create, { ok: true, result: { tab: created } });
 		const back = new FakeExtSocket();
-		connectInstance(bridge, back, "chrome", [created], [2], "run-1");
+		await connectInstanceEach(bridge, back, "chrome", [created], [2], "run-1");
 		await flush();
 		const unexpected = back.pending("attach");
 		for (const rpc of unexpected) await answerCapturedRpc(bridge, back, rpc, { ok: true, result: {} });
@@ -8262,7 +8328,7 @@ describe("RelayBridge acquired-candidate lifetimes", () => {
 	it("consumes an obsolete candidate when another object's detach commits", async () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [], "run-1");
 		await flush();
 		const x = new FakeCdpSocket();
 		const xc = bridge.cdpConnected(x);
@@ -8315,7 +8381,7 @@ describe("RelayBridge acquired-candidate lifetimes", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const x = new FakeCdpSocket();
 			const xc = bridge.cdpConnected(x);
@@ -8451,7 +8517,7 @@ describe("RelayBridge acquired-candidate lifetimes", () => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const observer = new FakeCdpSocket();
 		const observerConn = bridge.cdpConnected(observer);
@@ -8485,7 +8551,7 @@ describe("RelayBridge acquired-candidate lifetimes", () => {
 	] as const)("tab retirement sources ($caller)", async ({ caller }) => {
 		const bridge = new RelayBridge({});
 		const ext = new FakeExtSocket();
-		connectInstance(bridge, ext, "chrome", [tab({ tabId: 2 })], [2], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [tab({ tabId: 2 })], [2], "run-1");
 		await flush();
 		await answerSwitches(bridge, ext);
 		const c = new FakeCdpSocket();
@@ -8562,7 +8628,7 @@ describe("RelayBridge Runtime and grouping send authority", () => {
 			const one = tab({ tabId: 1 });
 			const two = tab({ tabId: 2 });
 			const three = tab({ tabId: 3 });
-			connectInstance(bridge, ext, "chrome", [one, two, three], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [one, two, three], [], "run-1");
 			await flush();
 			bridge.cdpConnected(new FakeCdpSocket(), targetId(1));
 			await flush();
@@ -8597,7 +8663,7 @@ describe("RelayBridge Runtime and grouping send authority", () => {
 			const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			bridge.cdpConnected(new FakeCdpSocket(), targetId(2));
 			await flush();
@@ -8639,7 +8705,7 @@ describe("RelayBridge Runtime and grouping send authority", () => {
 			const one = tab({ tabId: 1 });
 			const two = tab({ tabId: 2 });
 			const opted = tab({ tabId: 3 });
-			connectInstance(bridge, ext, "chrome", [one, two, opted], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [one, two, opted], [], "run-1");
 			await flush();
 			// A genuine opt-out is established before replacement and must remain independent.
 			bridge.cdpConnected(new FakeCdpSocket(), targetId(3));
@@ -8654,7 +8720,7 @@ describe("RelayBridge Runtime and grouping send authority", () => {
 			let expected = [2];
 			if (variant === "waiting") {
 				const edge = new FakeExtSocket();
-				connectInstance(bridge, edge, "edge", [tab({ tabId: 7 }), tab({ tabId: 8 })], [], "run-1");
+				await connectInstanceEach(bridge, edge, "edge", [tab({ tabId: 7 }), tab({ tabId: 8 })], [], "run-1");
 				await flush();
 				bridge.cdpConnected(new FakeCdpSocket(), pageId(7, "edge/run-1"));
 				await flush();
@@ -8681,7 +8747,7 @@ describe("RelayBridge Runtime and grouping send authority", () => {
 					await answerCapturedRpc(bridge, ext, waited, { ok: true, result: { grouped: { "2": 42 } } });
 			}
 			const back = new FakeExtSocket();
-			connectInstance(bridge, back, "chrome", [one, two, opted], [], "run-1");
+			await connectInstanceEach(bridge, back, "chrome", [one, two, opted], [], "run-1");
 			await flush();
 			if (variant === "waiting" && waited)
 				await answerCapturedRpc(bridge, socket, waited, { ok: true, result: { grouped: {} } });
@@ -8708,7 +8774,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 			await flush();
 			const x = new FakeCdpSocket();
 			const xc = bridge.cdpConnected(x);
@@ -8766,7 +8832,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current]);
+			await connectInstanceEach(bridge, ext, "chrome", [current]);
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -8782,7 +8848,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 			const admitted = ext.rpcs("send").filter(rpc => rpc.params?.testCommand === "lost-owner");
 			expect(admitted).toHaveLength(peer === "sessionless/admitted" ? 1 : 0);
 			const back = new FakeExtSocket();
-			connectInstance(bridge, back, "chrome", [current], [2]);
+			await connectInstanceEach(bridge, back, "chrome", [current], [2]);
 			await flush();
 			const cross = back.pending("send").filter(rpc => rpc.params?.testCommand === "lost-owner");
 			for (const rpc of cross) await answerCapturedRpc(bridge, back, rpc, { ok: true, result: {} });
@@ -8800,7 +8866,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const current = tab({ tabId: 2 });
-			connectInstance(bridge, ext, "chrome", [current]);
+			await connectInstanceEach(bridge, ext, "chrome", [current]);
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -8825,7 +8891,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 			expect(ext.messages).toHaveLength(before);
 			const back = new FakeExtSocket();
 			const replacement = entry === "offline-close" ? { ...current, url: "https://example.com/new-owner" } : current;
-			connectInstance(bridge, back, "chrome", [replacement], [2]);
+			await connectInstanceEach(bridge, back, "chrome", [replacement], [2]);
 			await flush();
 			if (entry === "owner") expect(switchSends(back, FOCUS)).toEqual([true]);
 			if (entry === "offline-close") {
@@ -8850,7 +8916,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 		try {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
-			connectInstance(bridge, ext, "chrome", [], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -8923,7 +8989,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 				f.bridge.extClosed(f.ext);
 				await flush();
 			}
-			connectInstance(f.bridge, back, "chrome", [tab({ tabId: 2 })], [], "run-1");
+			await connectInstanceEach(f.bridge, back, "chrome", [tab({ tabId: 2 })], [], "run-1");
 			await flush();
 			if (chain === "replaced-then-closed") {
 				f.bridge.extClosed(back);
@@ -8947,7 +9013,7 @@ describe("RelayBridge queued owner authority and failure attribution", () => {
 		expect(f.ext.messages).toHaveLength(sent);
 		expect(f.ext.rpcs("detach")).toEqual([]);
 		const back = new FakeExtSocket();
-		connectInstance(f.bridge, back, "chrome", [f.current], [2], "run-1");
+		await connectInstanceEach(f.bridge, back, "chrome", [f.current], [2], "run-1");
 		await flush();
 		await answerSwitches(f.bridge, back);
 		const id = request(f.bridge, f.conn, "Target.getTargets");
@@ -9011,7 +9077,7 @@ function bridgeWithUpdater(group?: { title: string; color: string }): {
 async function runCreateAnswerAfterRunChange(creator: "connected" | "departed", holds: "yes" | "no") {
 	const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 	const ext = new FakeExtSocket();
-	connectInstance(bridge, ext, "chrome", [], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9045,7 +9111,7 @@ async function runCreateAnswerAfterRunChange(creator: "connected" | "departed", 
 async function runCreateAttachAfterRunChange(outcome: "success" | "refusal") {
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
-	connectInstance(bridge, ext, "chrome", [], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9088,7 +9154,7 @@ async function runCreateAttachAfterRunChange(outcome: "success" | "refusal") {
 async function runLateCreateRunChange() {
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
-	connectInstance(bridge, ext, "chrome", [], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9120,7 +9186,7 @@ async function runDiscardRevivalRetryAfterRunChange() {
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
 	const current = tab({ tabId: 2 });
-	connectInstance(bridge, ext, "chrome", [], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [], [], "run-1");
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9172,7 +9238,7 @@ async function runCloseDirectReplacement(identity: PeerIdentity, recovery: "matc
 	const ext = new FakeExtSocket();
 	const run = identity === "named" ? "run-1" : "";
 	const current = tab({ tabId: 2 });
-	connectInstance(bridge, ext, "chrome", [current], [], run);
+	await connectInstanceEach(bridge, ext, "chrome", [current], [], run);
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9184,7 +9250,7 @@ async function runCloseDirectReplacement(identity: PeerIdentity, recovery: "matc
 	const back = new FakeExtSocket();
 	const nextRun = recovery === "changed-run" ? "run-2" : run;
 	const replacement = recovery === "changed-url" ? { ...current, url: "https://example.com/new-owner" } : current;
-	connectInstance(bridge, back, "chrome", [replacement], [2], nextRun);
+	await connectInstanceEach(bridge, back, "chrome", [replacement], [2], nextRun);
 	await flush();
 	return { bridge, ext, back, c, cc, page, id, initialCloseTabIds, nextRun, replacement };
 }
@@ -9193,7 +9259,7 @@ async function runSwitchRepairOnDirectReplacement(path: "release" | "owner-comma
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
 	const current = tab({ tabId: 2 });
-	connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 	await flush();
 	const x = new FakeCdpSocket();
 	const xc = bridge.cdpConnected(x);
@@ -9211,7 +9277,7 @@ async function runSwitchRepairOnDirectReplacement(path: "release" | "owner-comma
 	await flush();
 	const heldFocusSends = ext.pending("send").filter(rpc => rpc.method === FOCUS);
 	const back = new FakeExtSocket();
-	connectInstance(bridge, back, "chrome", [current], [2], "run-1");
+	await connectInstanceEach(bridge, back, "chrome", [current], [2], "run-1");
 	await flush();
 	const repair = back.pending("send").filter(rpc => rpc.method === FOCUS);
 	return { bridge, ext, back, x, xc, z, zc, xp, zp, id, heldFocusSends, repair };
@@ -9221,7 +9287,7 @@ async function runDiscardCancellationAcrossHello() {
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
 	const current = tab({ tabId: 2 });
-	connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9245,7 +9311,7 @@ async function runExplicitRemovalCleanup(phase: "settled-acquisition" | "switch-
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
 	const current = tab({ tabId: 2 });
-	connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 	await flush();
 	const observer = new FakeCdpSocket();
 	const observerConn = bridge.cdpConnected(observer);
@@ -9284,7 +9350,7 @@ async function runObsoleteRuntimeCycle(cut: "run-change" | "omission" | "removal
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
 	const current = tab({ tabId: 2 });
-	connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9319,7 +9385,7 @@ async function runAdmittedCloseFailure(failure: "Chrome error" | "timeout") {
 	const bridge = new RelayBridge({});
 	const ext = new FakeExtSocket();
 	const current = tab({ tabId: 2 });
-	connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+	await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 	await flush();
 	const c = new FakeCdpSocket();
 	const cc = bridge.cdpConnected(c);
@@ -9358,7 +9424,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 		const ext = new FakeExtSocket();
 		const current = tab({ tabId: 2 });
-		connectInstance(bridge, ext, "chrome", [current], [], "run-1");
+		await connectInstanceEach(bridge, ext, "chrome", [current], [], "run-1");
 		await flush();
 		const c = new FakeCdpSocket();
 		const cc = bridge.cdpConnected(c);
@@ -9786,7 +9852,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			const bridge = new RelayBridge({});
 			const ext = new FakeExtSocket();
 			const original = tab({ tabId: 2, url: "https://example.com/original" });
-			connectInstance(bridge, ext, "chrome", [original], [], "run-1");
+			await connectInstanceEach(bridge, ext, "chrome", [original], [], "run-1");
 			await flush();
 			const c = new FakeCdpSocket();
 			const cc = bridge.cdpConnected(c);
@@ -9903,7 +9969,7 @@ describe("RelayBridge physical-operation and send inventories", () => {
 			await flush();
 			expect(ext.rpcs("createTab")).toEqual([]);
 			const back = new FakeExtSocket();
-			connectInstance(bridge, back, "chrome", [current], [2], "run-1");
+			await connectInstanceEach(bridge, back, "chrome", [current], [2], "run-1");
 			await flush();
 			const create = back.pending("createTab");
 			expect(create).toHaveLength(1);
