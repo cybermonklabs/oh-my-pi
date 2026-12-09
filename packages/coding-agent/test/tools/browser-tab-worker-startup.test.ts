@@ -350,17 +350,16 @@ interface PopupFixture {
 }
 
 /**
- * Run `setup`, then `body`, against a load gate and a real server whose responses wait on it. Cleanup covers the
- * server from its creation, before anything that can fail, so a failed setup cannot leave it listening. It then
- * releases the gate, stops the server, and only then closes the opener `setup` returned, so a close that hangs
- * cannot hold the listener open.
+ * Control only, never shipped: run `setup` before cleanup protection, then `body` against the load gate and real
+ * server. A setup error leaves the listener open. Only after setup succeeds does cleanup follow the fixed order:
+ * release the gate, stop the server, then close the opener, so an opener close that hangs cannot hold the
+ * listener open.
  */
 async function withPopupSetup<Setup extends { opener: { close(): Promise<void> } }>(
 	setup: (fixture: PopupFixture) => Promise<Setup>,
 	body: (fixture: PopupFixture, prepared: Setup) => Promise<void>,
 ): Promise<void> {
 	const loadGate = Promise.withResolvers<void>();
-	let opener: { close(): Promise<void> } | undefined;
 	// Whether setup or body threw, kept apart from what it threw: a callback may throw `undefined`.
 	let runFailed = false;
 	let runError: unknown;
@@ -374,7 +373,7 @@ async function withPopupSetup<Setup extends { opener: { close(): Promise<void> }
 	// Control only, never shipped: the original boundary, with setup outside the cleanup's protection.
 	const fixture: PopupFixture = { server, loadGate };
 	const prepared = await setup(fixture);
-	opener = prepared.opener;
+	const opener = prepared.opener;
 	try {
 		await body(fixture, prepared);
 	} catch (error) {
