@@ -4845,9 +4845,11 @@ describe("H2 CommonJS namespaces", () => {
 });
 
 // C-MODULE-FIELD. An extension package with `"type": "module"` reaches a dependency under node_modules from
-// an ES file and from a CommonJS file. Natively Bun 1.4.5 resolves a package root with no exports map by its
-// `main` field, never its `module` field. R1's seventh difference: where such a package has both `module` and
-// `main`, a static import or a literal import() of its root in a graph file loads `module`, or `main` where the
+// an ES file and from a CommonJS file. At run time Bun 1.4.5 does not prefer the `module` field of a package
+// root with no exports map: where `module` resolves, it takes `main` if that resolves, else `index` when the
+// manifest names no `main`, else `module`; where `module` does not resolve, it takes `main`, then `index`.
+// R1's seventh difference: where such a package has both `module` and `main`, a static import or a literal
+// import() of its root in a graph file loads `module`, or `main` where the
 // `module` file does not exist. Every other reach follows native: a computed import(), require,
 // require.resolve, createRequire and import.meta.resolve, a subpath import, and a package with an exports map.
 // Each file of a package exports a marker that names it; a reach records the marker it loads, or the path it
@@ -5006,7 +5008,8 @@ describe("H2 package module field", () => {
 	// The computed import() alone. These packages have no static or literal reach, and none has both a `module`
 	// and a `main` that resolve, so R1's seventh difference does not apply: each target is the one Bun gives at
 	// run time. Where `module` resolves, Bun takes `main` if it resolves, else `index` when the manifest names
-	// no `main`, else `module`.
+	// no `main`, else `module`. The CommonJS file sits in `sub/` beside its own copy of the package, whose
+	// markers name that copy, so its computed import() shows which directory it resolves from.
 	interface ComputedFieldCell extends ModuleFieldCell {
 		/** The file that native's computed import() loads, which the setup guard requires. */
 		readonly target: string;
@@ -5036,22 +5039,21 @@ describe("H2 package module field", () => {
 	};
 	/**
 	 * The extension, its CommonJS file and the dependency, which each file reaches by a computed import(). With
-	 * `staticReach`, the ES file also imports the package statically and records what that import loads.
+	 * `staticReach`, the ES file also imports the package statically, and each computed import() records whether
+	 * it gives that import's namespace; the CommonJS file sits beside the ES file. Without it, the CommonJS file
+	 * is `sub/c.cjs`, with its own copy of the package in `sub/node_modules`, whose markers start with `sub/`.
 	 */
 	function computedFieldFiles(name: string, cell: ComputedFieldCell, staticReach = false): Record<string, string> {
 		const packageName = cell.specifier.split("/")[0];
+		const specifier = JSON.stringify(cell.specifier);
 		// The specifier, built when the import runs.
 		const computed = `${JSON.stringify(cell.specifier.split("/"))}.join("/")`;
+		const cjsFile = staticReach ? "c.cjs" : "sub/c.cjs";
 		const files: Record<string, string> = {
 			"package.json": pkg(name),
-			[`node_modules/${packageName}/package.json`]: JSON.stringify({
-				name: packageName,
-				version: "1.0.0",
-				...cell.manifest,
-			}),
 			"e.mjs": [
-				...(staticReach ? [`import { marker } from ${JSON.stringify(cell.specifier)};`] : []),
-				'import cjsReaches from "./c.cjs";',
+				...(staticReach ? [`import { marker } from ${specifier};`, `import * as staticNs from ${specifier};`] : []),
+				`import cjsReaches from "./${cjsFile}";`,
 				"const settle = async reach => {",
 				"\ttry {",
 				"\t\treturn await reach();",
@@ -5062,23 +5064,33 @@ describe("H2 package module field", () => {
 				"const facts = {",
 				...(staticReach ? ["\tstatic: marker,"] : []),
 				`\tesComputed: await settle(async () => (await import(${computed})).marker),`,
-				"\t...(await cjsReaches(settle)),",
+				...(staticReach ? [`\tesSame: await settle(async () => (await import(${computed})) === staticNs),`] : []),
+				`\t...(await cjsReaches(${staticReach ? "settle, staticNs" : "settle"})),`,
 				"};",
 				`${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
 				"export const key = import.meta.url;",
 				"",
 			].join("\n"),
-			"c.cjs": [
-				"module.exports = async settle => ({",
+			[cjsFile]: [
+				`module.exports = async ${staticReach ? "(settle, staticNs)" : "settle"} => ({`,
 				`\tcjsComputed: await settle(async () => (await import(${computed})).marker),`,
+				...(staticReach ? [`\tcjsSame: await settle(async () => (await import(${computed})) === staticNs),`] : []),
 				"});",
 				"",
 			].join("\n"),
 		};
-		for (const file of cell.files) {
-			files[`node_modules/${packageName}/${file}`] = file.endsWith(".cjs")
-				? `module.exports = { marker: ${JSON.stringify(file)} };\n`
-				: `export const marker = ${JSON.stringify(file)};\n`;
+		for (const copy of staticReach ? [""] : ["", "sub/"]) {
+			files[`${copy}node_modules/${packageName}/package.json`] = JSON.stringify({
+				name: packageName,
+				version: "1.0.0",
+				...cell.manifest,
+			});
+			for (const file of cell.files) {
+				const marker = JSON.stringify(`${copy}${file}`);
+				files[`${copy}node_modules/${packageName}/${file}`] = file.endsWith(".cjs")
+					? `module.exports = { marker: ${marker} };\n`
+					: `export const marker = ${marker};\n`;
+			}
 		}
 		return files;
 	}
@@ -5093,10 +5105,10 @@ describe("H2 package module field", () => {
 				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
 				const [nativeFacts] = loggedFacts(nativeId, "reaches");
 				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
-				expect(nativeFacts, `${id}: setup: each native computed import loads ${cell.target}`).toEqual({
-					esComputed: cell.target,
-					cjsComputed: cell.target,
-				});
+				expect(
+					nativeFacts,
+					`${id}: setup: native's computed import loads ${cell.target} from e.mjs and sub/${cell.target} from sub/c.cjs`,
+				).toEqual({ esComputed: cell.target, cjsComputed: `sub/${cell.target}` });
 				const root = await writePackage(computedFieldFiles(id, cell));
 				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
 				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
@@ -5107,8 +5119,8 @@ describe("H2 package module field", () => {
 			});
 
 	// The same shapes with a static import of the package beside the computed ones. A target of the package is
-	// then in the graph, and each computed import() must still take native's order: `index.js` for `modindex`,
-	// whatever the static import put in the graph.
+	// then in the graph, and each computed import() must still take native's order, `index.js` for `modindex`,
+	// and give the static import's own namespace, so a resolver that names a file beside the graph's record fails.
 	for (const [cellName, cell] of Object.entries(computedFieldCells))
 		for (const family of ["mtime", "omp-context"] as const)
 			it(`C-MODULE-FIELD.${cellName}.static/${family} with a static import of the package beside it, ${cell.title}`, async () => {
@@ -5122,8 +5134,14 @@ describe("H2 package module field", () => {
 				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
 				expect(
 					nativeFacts,
-					`${id}: setup: native's static import and each computed import load ${cell.target}`,
-				).toEqual({ static: cell.target, esComputed: cell.target, cjsComputed: cell.target });
+					`${id}: setup: native's static import and each computed import load ${cell.target}, one namespace`,
+				).toEqual({
+					static: cell.target,
+					esComputed: cell.target,
+					esSame: true,
+					cjsComputed: cell.target,
+					cjsSame: true,
+				});
 				const root = await writePackage(computedFieldFiles(id, cell, true));
 				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
 				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
