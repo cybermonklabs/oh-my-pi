@@ -1,11 +1,11 @@
 # One-use proof tooling, not a release member or a permanent CI lane.
 # It runs, as root, the two Darwin directory-handle tests that print UNKNOWN
 # as a nonroot user (run 48421235421), so their root halves are observed.
-# A workflow-only child of SOURCE_SHA: it runs only on a push to the verify
-# branch below and tests SOURCE_SHA's own tree. No source, test or config
-# edits, no skips, no profile overrides.
+# A workflow-only proof commit: it runs only on a push to the verify branch
+# below and checks out SOURCE_SHA's own tree. No source, test or config edits,
+# no skips, no profile overrides.
 name: VFS directory-handle root proof
-run-name: VFS directory-handle root proof at 22fc97a61e9f
+run-name: VFS directory-handle root proof at 077d7cc7874d
 
 "on":
   push:
@@ -20,9 +20,9 @@ concurrency:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  SOURCE_SHA: 22fc97a61e9fa4b409dbde77df98f2e46bcd221a
-  SOURCE_TREE: 58dc546d1c347de3dd60cf19b011696640d6a1f9
-  SOURCE_PARENT: b7e7a7f537439a4e967535111048e23019e35389
+  SOURCE_SHA: 077d7cc7874ddf0ee0b1dff8f4f3ad91deb54bfe
+  SOURCE_TREE: b5a3280a0b3d26f99acd6eb00a7180e198263754
+  SOURCE_PARENT: 22fc97a61e9fa4b409dbde77df98f2e46bcd221a
   PROOF_BRANCH: verify/vfs-dir-handle-root-proof-22fc97a6
   RUST_CHANNEL: nightly-2026-11-08
   NEXTEST_VERSION: "0.9.149"
