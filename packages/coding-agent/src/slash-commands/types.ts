@@ -5,6 +5,7 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
+import type { InputOrigin } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -78,6 +79,15 @@ export interface SlashCommandRuntime {
 	signal?: AbortSignal;
 	/** Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. */
 	output: (text: string) => Promise<void> | void;
+	/**
+	 * `"outside"` when a client or a person typed the command over RPC, ACP or print, or when an extension
+	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to
+	 * a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the TUI's
+	 * `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when
+	 * the session or an extension runs a command of its own. It changes no behaviour: no command ends the
+	 * session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 */
+	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
 	/**
@@ -142,7 +152,54 @@ export interface SlashCommandRuntime {
 	 * (RPC) ignore the flag and always push.
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
+	/**
+	 * The host's live voice call, which `/live on|off|status` drives. RPC mode provides it (its
+	 * `RpcLiveBridge`); hosts without one (ACP, print mode, subagents) answer `/live` as not available.
+	 */
+	live?: SlashCommandLiveHost;
 }
+
+/** State of a host's live voice call, as `/live status` reports it. */
+export type LiveCallStatus =
+	| { state: "off" }
+	| {
+			state: "starting" | "open";
+			provider: string;
+			/** The voice in use; none on GPT-Live's API (`live.provider: openai`), which gets none from omp. */
+			voice?: string;
+			/** When the call was asked for. */
+			since: Date;
+			muted: boolean;
+	  };
+
+/** One live voice call at a time on the host's audio (microphone and speaker). */
+export interface SlashCommandLiveHost {
+	/** Starts a call; resolves once it records, rejects with the reason it cannot start. */
+	start(): Promise<{ voice?: string }>;
+	/** Ends the call, if one is open; resolves once it has ended. */
+	stop(): Promise<void>;
+	status(): LiveCallStatus;
+}
+
+/**
+ * The host side of {@link SlashCommandRuntime}: where a built-in's output goes, how the host's
+ * client hears about command-list, plugin, title and config changes, the host's live MCP
+ * manager, and its live voice call. A host builds it once and passes the same hooks to its own
+ * typed-input dispatch and to extension `sendUserInput`, so a built-in reaches the client, and `/mcp`
+ * the same servers, from either. Hooks scoped to one host request (`signal`, `keepTurnOpenUntilIdle`,
+ * `runCommandInBackground`) stay with that request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "notifyTitleChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+	| "live"
+>;
 
 /**
  * Runtime visible to TUI-only handlers (`handleTui`). Carries the interactive
@@ -180,6 +237,12 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	 * not silently drop it from `available_commands_update`.
 	 */
 	acpInputHint?: string;
+	/**
+	 * Not offered to ACP clients (`available_commands_update`), though ACP still runs `handle` when the
+	 * command is typed: the command needs what no ACP host has (`/live` drives the host's live call, which
+	 * only RPC mode and the terminal run), so ACP answers it as not available. RPC mode still lists it.
+	 */
+	acpHidden?: boolean;
 	/**
 	 * Text/ACP-mode handler. The same body is invoked from the ACP dispatcher
 	 * and, via the TUI adapter, when no `handleTui` override is provided.
