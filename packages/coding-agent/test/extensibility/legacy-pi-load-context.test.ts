@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+import { Type as TypeBoxShimType } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-typebox";
 import {
 	__rewriteLegacyExtensionSourceForTests,
 	loadLegacyPiModule,
@@ -5550,4 +5551,138 @@ describe("H2 package module field", () => {
 			console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
 			expect(loaderFacts, `${id}: the computed import gives the static import's module`).toEqual(nativeFacts);
 		});
+
+	// Anchor the static namespace to the real host before asking either importer for its computed namespace.
+	// A fixture-local package cannot stand in for this control, and an unhooked child has no legacy host remap.
+	// Static imports cannot exercise the computed-expression import route these fixtures must retain.
+	function canonicalHostFiles(name: string, importer: "cjs" | "es"): Record<string, string> {
+		const computed = '["@earendil-works", "pi-ai"].join("/")';
+		return {
+			"package.json": pkg(name),
+			"e.mjs": [
+				'import * as staticNs from "@earendil-works/pi-ai";',
+				...(importer === "cjs" ? ['import cjsReach from "./sub/c.cjs";'] : []),
+				"export { staticNs };",
+				"export const probe = staticNs.Type;",
+				"export const key = import.meta.url;",
+				"export async function computedReach() {",
+				"\ttry {",
+				`\t\tconst computed = await ${importer === "cjs" ? "cjsReach()" : `import(${computed})`};`,
+				"\t\tconst facts = { sameNamespace: computed === staticNs, error: null };",
+				`\t\t${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"\t\treturn computed;",
+				"\t} catch (error) {",
+				'\t\tconst facts = { sameNamespace: false, error: "throws " + (error?.constructor?.name ?? typeof error) };',
+				`\t\t${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"\t\treturn null;",
+				"\t}",
+				"}",
+				"",
+			].join("\n"),
+			...(importer === "cjs" ? { "sub/c.cjs": `module.exports = () => import(${computed});\n` } : {}),
+		};
+	}
+	for (const importer of ["cjs", "es"] as const)
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`C-MODULE-FIELD.${importer}-pi-ai-host/${family} a computed import() of legacy pi-ai from ${importer === "cjs" ? "a nested CommonJS file" : "the ES entry"} gives the canonical host namespace of the ES entry's static import`, async () => {
+				const id = `C-MODULE-FIELD.${importer}-pi-ai-host.${family}`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const root = await writePackage(canonicalHostFiles(id, importer));
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				expect(mod.probe, `${id}: setup: the static namespace exports the direct host's Type`).toBe(
+					TypeBoxShimType,
+				);
+				const computed = await call(mod, "computedReach");
+				const [loaderFacts] = loggedFacts(id, "reaches");
+				assert(isRecord(loaderFacts), `${id}: setup: the computed reach logs its outcome`);
+				console.info(
+					JSON.stringify({
+						case: id,
+						bun: Bun.version,
+						host: { staticTypeIsHost: mod.probe === TypeBoxShimType },
+						loader: loaderFacts,
+					}),
+				);
+				expect(computed, `${id}: the computed import gives the static import's canonical host namespace`).toBe(
+					mod.staticNs,
+				);
+			});
+
+	// Each call creates its own thrown value. Compare only its local identity receipt with the native child's
+	// receipt, never sentinels across processes, and keep every Proxy read even when resolution replaces the error.
+	// Static imports cannot exercise runtime option getters or preserve the values they throw.
+	function cjsGetterErrorFiles(name: string, getter: "with" | "type", sentinel: string): Record<string, string> {
+		const options =
+			getter === "with"
+				? 'logged("options", { get with() { throw sentinel; } })'
+				: 'logged("options", { with: logged("attributes", { get type() { throw sentinel; } }) })';
+		return {
+			"package.json": pkg(name),
+			"e.mjs": [
+				'import cjsReach from "./sub/c.cjs";',
+				"const facts = await cjsReach();",
+				`${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+			"sub/c.cjs": [
+				"module.exports = async () => {",
+				...loggedOptionsLines,
+				`\tconst sentinel = ${sentinel};`,
+				`\tconst options = ${options};`,
+				"\ttry {",
+				'\t\tawait import([".", "getter-missing.mjs"].join("/"), options);',
+				"\t\treturn { sameThrown: false, reads };",
+				"\t} catch (rejection) {",
+				"\t\treturn { sameThrown: rejection === sentinel, reads };",
+				"\t}",
+				"};",
+				"",
+			].join("\n"),
+		};
+	}
+	const getterSentinels = {
+		Error: 'new Error("getter sentinel")',
+		TypeError: 'new TypeError("getter sentinel")',
+		object: '{ token: "getter sentinel" }',
+	};
+	for (const getter of ["with", "type"] as const)
+		for (const [thrown, sentinel] of Object.entries(getterSentinels))
+			for (const family of ["mtime", "omp-context"] as const)
+				it(`C-MODULE-FIELD.cjs-getter-${getter}-${thrown}/${family} a computed import() of a missing relative file preserves the ${thrown} sentinel thrown by ${getter === "with" ? "options.with" : "attributes.type"} and reads options as native`, async () => {
+					const id = `C-MODULE-FIELD.cjs-getter-${getter}-${thrown}.${family}`;
+					const nativeId = `${id}.native`;
+					const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+					const nativeRoot = await writePackage(cjsGetterErrorFiles(nativeId, getter, sentinel));
+					const root = await writePackage(cjsGetterErrorFiles(id, getter, sentinel));
+					for (const base of [nativeRoot, root]) {
+						expect(
+							fs.existsSync(path.join(base, "sub/getter-missing.mjs")),
+							`${id}: setup: the relative target does not exist`,
+						).toBe(false);
+						expect(
+							() => Bun.resolveSync("./getter-missing.mjs", path.join(base, "sub")),
+							`${id}: setup: the relative specifier does not resolve from sub/c.cjs`,
+						).toThrow();
+					}
+					const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+					expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+					const [nativeFacts] = loggedFacts(nativeId, "reaches");
+					assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+					expect(nativeFacts.sameThrown, `${id}: setup: native preserves its own getter's sentinel`).toBe(true);
+					expect(
+						nativeFacts.reads,
+						`${id}: setup: native's complete options and attributes read sequence`,
+					).toEqual(getter === "with" ? ["options.get:with"] : attributeReads);
+					const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+					expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+					const [loaderFacts] = loggedFacts(id, "reaches");
+					assert(isRecord(loaderFacts), `${id}: setup: the load logs its reaches`);
+					console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+					expect(
+						loaderFacts,
+						`${id}: preservation of the getter's own sentinel and every options and attributes read are native's`,
+					).toEqual(nativeFacts);
+				});
 });
