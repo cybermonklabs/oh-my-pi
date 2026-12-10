@@ -501,6 +501,20 @@ fn exec_and_setup_errors_fail_the_spawn_and_leave_no_child() {
 	);
 }
 
+/// The signals the calling thread blocks.
+#[cfg(target_os = "linux")]
+fn blocked_here() -> Vec<i32> {
+	// SAFETY: sigset_t is plain data, valid zeroed; a null new set only
+	// queries the mask.
+	unsafe {
+		let mut now = std::mem::zeroed::<libc::sigset_t>();
+		libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut now);
+		(1..=64)
+			.filter(|&n| libc::sigismember(&raw const now, n) == 1)
+			.collect()
+	}
+}
+
 /// The calling thread's mask as the kernel holds it, the libcs' own signals
 /// included: bit `n - 1` for signal `n`; `None` where the read failed (its
 /// errno is set). A null new set only reads. `/proc`'s `SigBlk` line says
@@ -529,6 +543,33 @@ fn thread_mask() -> u64 {
 		Some(mask) => mask,
 		None => panic!("the mask read failed: {}", io::Error::last_os_error()),
 	}
+}
+
+/// Failure mode: the program starts with the signals its spawning thread
+/// blocks still blocked (a TERM would not end it), or the spawn leaves the
+/// spawning thread with another mask than it had.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_child_starts_with_no_signal_blocked_and_the_thread_keeps_its_mask() {
+	let (status, blocked) = thread::spawn(|| {
+		// SAFETY: sigset_t is plain data, valid zeroed; the calls only read
+		// and write the sets passed.
+		unsafe {
+			let mut term = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigemptyset(&raw mut term);
+			libc::sigaddset(&raw mut term, libc::SIGTERM);
+			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const term, std::ptr::null_mut());
+		}
+		let env = EnvView::default();
+		let a = argv(&["/bin/sleep", "30"]);
+		let mut p = NativeSpawner::default().spawn(spec(&a, &env, NEW)).unwrap();
+		p.signal(Signal::Term).unwrap();
+		(wait(&mut p), blocked_here())
+	})
+	.join()
+	.unwrap();
+	assert_eq!(status, ExitStatus::Signaled(Signal::Term), "TERM stayed blocked in the child");
+	assert_eq!(blocked, [libc::SIGTERM], "the spawning thread's mask");
 }
 
 /// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
