@@ -148,6 +148,7 @@ import {
 	type HeldSettingRecord,
 	isHeldSettingRecords,
 	isListedSkill,
+	isPromptRestoringModel,
 	type StoredSystemPrompt,
 	storedPromptDigestOf,
 	storedPromptOfData,
@@ -1034,12 +1035,16 @@ interface HoldFold {
  * ({@link storedPromptOfEntry}). A fold over the session's entries keeps that record's entry beside it
  * ({@link storedPromptEntries}), not its prompt, so a record that goes cold keeps its blocks in the store until a read
  * asks for them ({@link promptOfRecord}). A bounded state keeps the prompt compressed for a resume that holds no
- * entry before its cut; decoding the reducer state must not keep the prompt's blocks resident either.
+ * entry before its cut, for the newest prompts only; decoding the reducer state must not keep the prompt's blocks
+ * resident either.
  */
 export interface StoredPromptRecord {
 	readonly digest: string;
 	readonly id: string;
-	/** Base64 zstd JSON of the prompt, in a bounded state only; decoded only for the read that needs it. */
+	/**
+	 * Base64 zstd JSON of the prompt, in a bounded state only and for the prompts it keeps a copy of; decoded only for
+	 * the read that needs it.
+	 */
 	readonly prompt?: string;
 }
 
@@ -1070,17 +1075,26 @@ function promptOfRecord(record: StoredPromptRecord): StoredSystemPrompt | undefi
 }
 
 /**
- * Whether `value` is a {@link StoredPromptRecord} as a bounded state stores it: with a compressed copy that decodes to
- * a stored prompt of the digest it is kept under. A copy that does not refuses the whole resume record, which a
- * resume then reads past by reading every entry. The decoded prompt is dropped once checked.
+ * Whether the prompt `record` stores lies only before a resume record's cut: the bound dropped its copy, and no entry
+ * a fold read holds it. A read of it reaches past the bound ({@link readStoredPromptAhead}).
+ */
+function storedPromptBeforeCut(record: StoredPromptRecord): boolean {
+	return record.prompt === undefined && !storedPromptEntries.has(record);
+}
+
+/**
+ * Whether `value` is a {@link StoredPromptRecord} as a bounded state stores it: a digest and a record id, and where
+ * the state keeps the prompt, a compressed copy that decodes to a stored prompt of the digest it is kept under. A copy
+ * that does not refuses the whole resume record, which a resume then reads past by reading every entry. The decoded
+ * prompt is dropped once checked.
  */
 function isBoundedPromptRecord(value: unknown): value is StoredPromptRecord {
 	return (
 		isRecord(value) &&
 		typeof value.digest === "string" &&
 		typeof value.id === "string" &&
-		typeof value.prompt === "string" &&
-		decodedPrompt(value.prompt)?.digest === value.digest
+		(value.prompt === undefined ||
+			(typeof value.prompt === "string" && decodedPrompt(value.prompt)?.digest === value.digest))
 	);
 }
 
@@ -1091,8 +1105,6 @@ function isBoundedPromptRecord(value: unknown): value is StoredPromptRecord {
  */
 export interface PromptRecordsState {
 	stored: StoredPromptRecord[];
-	/** Whether a bounded state dropped older stored prompts. */
-	storedTrimmed: boolean;
 	promptDigest?: { value: string | undefined };
 	toolsDigest?: { value: string | undefined };
 	holds: Record<string, HoldFold>;
@@ -1102,7 +1114,8 @@ export interface PromptRecordsState {
  * What a read of {@link promptRecordsReducer} names: `undefined` for the newest digests alone; a prompt digest for its
  * stored prompt and holds too; `{ record: digest }` for its holds and the record that stores its prompt
  * ({@link PromptRecordsAnswer.storedPromptRecord}) instead of the prompt, so the read brings no record back from the
- * store.
+ * store. A `{ record }` read answers from a bounded state for every digest; a prompt read reaches past the bound for a
+ * prompt whose copy the bound dropped.
  */
 export type PromptRecordsQuery = string | undefined | { readonly record: string };
 
@@ -1120,23 +1133,25 @@ export interface PromptRecordsAnswer {
 	hold: RecordedHold | undefined;
 }
 
-/** Stored prompts a bounded {@link PromptRecordsState} keeps: the newest ones written. */
+/** Stored prompts whose copy a bounded {@link PromptRecordsState} keeps: the newest ones written. */
 const KEPT_STORED_PROMPTS = 2;
 
 /**
  * The prompt record readers of `SessionTools` (`recordedPromptDigest`, `recordedToolsDigest`, `#storedPrompt`,
  * `#recordedHold`) as a fold: stored prompts and digests over the branch, holds over every entry. A cold prompt
  * record tells its digest from its mark ({@link storedPromptDigestOf}), so the fold reads no record back from the
- * store.
+ * store. A bounded state keeps the record of every stored prompt, so whether the branch stores a digest is answered
+ * from it, but a copy of the prompt only for the newest ones and the newest digest's.
  */
 export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptRecordsAnswer, PromptRecordsQuery> = {
 	id: "core.prompt-records",
-	version: 2,
+	version: 3,
 	scope: "file",
 	retains:
-		"the newest prompt and tool definitions digests, the newest stored prompts and the stored prompt of the newest " +
-		"digest, and the holds of the prompts since the branch last recorded another prompt",
-	init: () => ({ stored: [], storedTrimmed: false, holds: {} }),
+		"the newest prompt and tool definitions digests, the digest and record id of every stored prompt with the " +
+		"prompts of the newest ones and of the newest digest, and the holds of the prompts since the branch last " +
+		"recorded another prompt",
+	init: () => ({ stored: [], holds: {} }),
 	step(state, entry, { onPath }) {
 		if (onPath) {
 			const storedDigest = storedPromptDigestOf(entry);
@@ -1181,23 +1196,19 @@ export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptReco
 	},
 	bound(state) {
 		const newest = state.promptDigest?.value;
-		const kept: StoredPromptRecord[] = [];
-		for (let index = 0; index < state.stored.length; index++) {
-			const record = state.stored[index]!;
-			if (index < state.stored.length - KEPT_STORED_PROMPTS && record.digest !== newest) continue;
-			if (record.prompt !== undefined) {
-				kept.push(record);
-				continue;
-			}
-			// Keep no decoded blocks in the record's state cache, even after a partial open.
-			const stored = promptOfRecord(record);
-			if (!stored) continue;
-			const prompt = Buffer.from(
-				Bun.zstdCompressSync(Buffer.from(stringifyDeepJson(stored)!), { level: BLOCK_ZSTD_LEVEL }),
+		const stored = state.stored.map((record, index): StoredPromptRecord => {
+			const copied = index >= state.stored.length - KEPT_STORED_PROMPTS || record.digest === newest;
+			if (copied && record.prompt !== undefined) return record;
+			// Keep no decoded blocks in the record's state cache, even after a partial open. A prompt whose copy an
+			// earlier bound dropped, and whose entry lies before that bound's cut, stays without one.
+			const prompt = copied ? promptOfRecord(record) : undefined;
+			if (!prompt) return { digest: record.digest, id: record.id };
+			const copy = Buffer.from(
+				Bun.zstdCompressSync(Buffer.from(stringifyDeepJson(prompt)!), { level: BLOCK_ZSTD_LEVEL }),
 			).toString("base64");
-			kept.push({ digest: record.digest, id: record.id, prompt });
-		}
-		return { ...state, stored: kept, storedTrimmed: state.storedTrimmed || kept.length < state.stored.length };
+			return { digest: record.digest, id: record.id, prompt: copy };
+		});
+		return { ...state, stored };
 	},
 	read(state, _now, query) {
 		const digest = typeof query === "object" ? query.record : query;
@@ -1205,9 +1216,6 @@ export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptReco
 		let hold: RecordedHold | undefined;
 		if (digest !== undefined) {
 			record = state.stored.find(stored => stored.digest === digest);
-			if (!record && state.storedTrimmed) {
-				throw pastReducerBound(promptRecordsReducer, `a stored prompt from before the cut (${digest})`);
-			}
 			const fold = Object.hasOwn(state.holds, digest) ? state.holds[digest] : undefined;
 			if (fold?.since !== undefined) {
 				const settings = new Map(fold.settings.map(held => [held.id, held]));
@@ -1230,15 +1238,29 @@ export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptReco
 				hold,
 			};
 		}
+		if (record && storedPromptBeforeCut(record)) {
+			throw pastReducerBound(promptRecordsReducer, `a stored prompt whose copy the record dropped (${digest})`);
+		}
 		return { recordedPromptDigest, recordedToolsDigest, storedPrompt: record && promptOfRecord(record), hold };
 	},
 	validate: (state): state is PromptRecordsState =>
 		isRecord(state) &&
 		Array.isArray(state.stored) &&
 		state.stored.every(isBoundedPromptRecord) &&
-		typeof state.storedTrimmed === "boolean" &&
 		isRecord(state.holds),
 };
+
+/**
+ * Reads, ahead of a synchronous read of it, the prompt the current branch stores for `digest` where that read would
+ * reach past a resume record's bound: one whose copy the record dropped, of a session read from its newest compaction
+ * on, for which `SessionManager.withHistory` reads the whole history first. Reads no prompt back for any other digest:
+ * the record of every stored prompt answers whether the branch stores one.
+ */
+export function readStoredPromptAhead(manager: SessionManager, digest: string): void {
+	if (manager.isHistoryLoaded()) return;
+	const record = manager.readReducer(promptRecordsReducer, { record: digest }).storedPromptRecord;
+	if (record && storedPromptBeforeCut(record)) manager.readReducer(promptRecordsReducer, digest);
+}
 
 /** `setting` with `value`, as a {@link HeldSettingRecord} gives it. */
 function heldSettingRecord(setting: AnySetting, value: unknown): HeldSettingRecord {
@@ -3842,6 +3864,15 @@ export class SessionTools {
 					rebuiltXdevCatalogNames = built.xdevCatalogNames;
 					rebuiltSettingsRead = built.settingsRead;
 					candidateSurface = candidate;
+					// The commit reads what the branch stores for these bytes ({@link #recordBasePromptListing}) at
+					// once, unless the transcript's binding keeps this implicit rebuild out.
+					const reading = this.#readStoredPromptAhead(() => {
+						const binding = forcePromptRefresh ? "free" : this.#implicitRebuildBinding();
+						const digest = systemPromptDigest(built.systemPrompt);
+						if (binding === "free") return digest;
+						return typeof binding === "object" && binding.promptDigest === digest ? digest : undefined;
+					});
+					if (reading) await reading;
 				}
 			}
 			signal?.throwIfAborted();
@@ -4283,8 +4314,7 @@ export class SessionTools {
 	 */
 	#storePromptBlocks(digest: string): void {
 		const operatorDigest = this.#operatorPromptDigest;
-		const model = this.#host.model();
-		if (operatorDigest === undefined || model?.thinking?.prefixBinding !== true || isAppendOnlyModel(model)) return;
+		if (operatorDigest === undefined || !isPromptRestoringModel(this.#host.model())) return;
 		if (this.#storedPromptRecord(digest) !== undefined || digest !== this.currentPromptDigest()) return;
 		const stored: StoredSystemPrompt = {
 			digest,
@@ -4302,14 +4332,33 @@ export class SessionTools {
 	/**
 	 * The newest prompt the current branch stores for `digest`, read from its record ({@link #storedPromptRecord}),
 	 * from the store if it went cold: the session's own entry while the session holds it. The copy a resume record
-	 * keeps of a record before its cut serves a session read from that cut on, which holds no entry before it.
+	 * keeps of a record before its cut serves a session read from that cut on, which holds no entry before it; a
+	 * record whose copy the bound dropped reads past the bound until the session holds every entry
+	 * ({@link readStoredPromptAhead}).
 	 */
 	#storedPrompt(digest: string): StoredSystemPrompt | undefined {
 		const record = this.#storedPromptRecord(digest);
 		if (!record) return undefined;
+		if (storedPromptEntries.has(record)) return promptOfRecord(record);
 		const manager = this.#host.sessionManager;
-		const held = record.prompt && manager.isHistoryLoaded() ? manager.getEntry(record.id) : undefined;
-		return held ? storedPromptOfEntry(held) : promptOfRecord(record);
+		const held = manager.isHistoryLoaded() ? manager.getEntry(record.id) : undefined;
+		if (held) return storedPromptOfEntry(held);
+		return storedPromptBeforeCut(record)
+			? manager.readReducer(promptRecordsReducer, digest).storedPrompt
+			: promptOfRecord(record);
+	}
+
+	/**
+	 * Reads ahead the prompt the branch stores for the digest `digestOf` gives, for a commit that reads it at once
+	 * ({@link #recordBasePromptListing}): a session read from its newest compaction on reads the whole history first
+	 * for one whose copy its record dropped ({@link readStoredPromptAhead}). Undefined, nothing to await, when the
+	 * session holds every entry or `digestOf` gives no digest.
+	 */
+	#readStoredPromptAhead(digestOf: () => string | undefined): Promise<void> | undefined {
+		const manager = this.#host.sessionManager;
+		if (manager.isHistoryLoaded()) return undefined;
+		const digest = digestOf();
+		return digest === undefined ? undefined : manager.withHistory(() => readStoredPromptAhead(manager, digest));
 	}
 
 	/**
@@ -4507,20 +4556,15 @@ export class SessionTools {
 	 * as well.
 	 */
 	#restoreTranscriptPrompt(): void {
-		// Append-only requests read their leading items from the branch without replacing the live build.
-		if (isAppendOnlyModel(this.#host.model())) return;
+		// A model that binds no prefix keeps the fresh build, and append-only requests read their leading items from the
+		// branch without replacing the live build.
+		if (!isPromptRestoringModel(this.#host.model())) return;
 		const restored = this.#restoredTranscript;
 		const promptDigest = restored?.promptDigest;
 		// The operator inputs the stored prompt must have been built from: this process's own, or a `/tan` clone's
 		// parent's, whose build the clone's fixed prompt is. A prompt function cannot be compared, so it restores none.
 		const operatorDigest = this.#storedPromptOperatorDigest;
-		if (
-			!restored ||
-			!promptDigest ||
-			this.#operatorPromptDigest === undefined ||
-			operatorDigest === undefined ||
-			this.#host.model()?.thinking?.prefixBinding !== true
-		) {
+		if (!restored || !promptDigest || this.#operatorPromptDigest === undefined || operatorDigest === undefined) {
 			return;
 		}
 		if (systemPromptDigest(this.#baseSystemPrompt) !== promptDigest) {
@@ -4948,8 +4992,7 @@ export class SessionTools {
 	 * or switched in later, stays frozen.
 	 */
 	#implicitRebuildBinding(): "free" | "frozen" | { promptDigest: string } {
-		const model = this.#host.model();
-		if (model?.thinking?.prefixBinding !== true || isAppendOnlyModel(model) || this.#promptUnanswered) return "free";
+		if (!isPromptRestoringModel(this.#host.model()) || this.#promptUnanswered) return "free";
 		const latest = this.#latestReply();
 		const restored = this.#restoredTranscript;
 		// No reply yet: the call in flight binds the prompt it was sent with.
@@ -7460,6 +7503,9 @@ export class SessionTools {
 		const signature = this.#promptSurfaceScope.run(candidate, () =>
 			this.#computeAppliedToolSignature(activeToolNames, promptTools, mountedSignatureTools),
 		);
+		// The commit reads what the branch stores for these bytes ({@link #recordBasePromptListing}) at once.
+		const reading = held ? undefined : this.#readStoredPromptAhead(() => systemPromptDigest(built.systemPrompt));
+		if (reading) await reading;
 		return {
 			systemPrompt: built.systemPrompt,
 			settingsRead: built.settingsRead,

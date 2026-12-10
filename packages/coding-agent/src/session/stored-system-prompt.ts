@@ -3,12 +3,25 @@
  * ({@link SYSTEM_PROMPT_CUSTOM_TYPE} records), read by one rule for the
  * session's lookup of a stored prompt (`session-tools.ts`) and for the mark a
  * record keeps as it goes cold (`convertToColdEntry` in `cold-entries.ts`),
- * which imports nothing of the session's tools.
+ * which imports nothing of the session's tools; and the models the session
+ * stores them for ({@link isPromptRestoringModel}), which `sdk.ts` reads too.
  */
+import type { Model } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRecord, isStringList } from "@oh-my-pi/pi-utils";
 import { SYSTEM_PROMPT_CUSTOM_TYPE } from "./append-only-system-prompt";
 import { coldStoredPromptDigestMark } from "./cold-message";
 import type { SessionEntry } from "./session-entries";
+
+/**
+ * Whether the session stores the prompt a reply under `model` was sent with, and sends a stored prompt again after a
+ * resume (`SessionTools`): a model that binds its signed thinking to the prompt prefix, unless it is an append-only
+ * Responses model, whose requests read their leading items from the branch. Any other model rebuilds its prompt
+ * freely, so nothing reads a stored one for it.
+ */
+export function isPromptRestoringModel(model: Model | undefined): boolean {
+	return model?.thinking?.prefixBinding === true && !isAppendOnlyModel(model);
+}
 
 /** Data of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} entry: a prompt a resumed process may send again. */
 export interface StoredSystemPrompt {
