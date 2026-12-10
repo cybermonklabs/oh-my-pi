@@ -46,12 +46,24 @@ fn yield_turn<T>(tcx: &Context<'_>, key: T) -> T {
 /// the bytes kept so far are freed.
 fn input_too_large(input: &mut Vec<u8>, limit: usize) -> BString {
 	drop(std::mem::take(input));
+	limit_message(limit)
+}
+
+/// The text of [`input_too_large`] for `limit`.
+fn limit_message(limit: usize) -> BString {
 	let size = if limit.is_multiple_of(1 << 20) {
 		format!("{} MiB", limit >> 20)
 	} else {
 		format!("{limit} bytes")
 	};
 	BString::from(format!("input exceeds {size}, the most a read keeps"))
+}
+
+/// Whether `msg`, a failed read's answer (`ProbeResult::Bytes(Err)`), is the
+/// engine's bound on one read ([`input_too_large`]) rather than the
+/// `strerror` text of a read the system failed.
+pub fn over_input_limit(k: &Kernel, msg: &[u8]) -> bool {
+	msg == limit_message(k.engine.config().input_limit).as_slice()
 }
 
 /// The cached answer to `p`.

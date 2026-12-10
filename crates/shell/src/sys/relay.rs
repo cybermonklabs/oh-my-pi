@@ -379,6 +379,10 @@ impl ExtProc for Relayed {
 	fn usage(&mut self) -> Option<ProcUsage> {
 		self.child.usage()
 	}
+
+	fn release(&mut self) {
+		self.child.release();
+	}
 }
 
 impl Drop for Relayed {

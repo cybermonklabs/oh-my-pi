@@ -1042,6 +1042,10 @@ impl ExtProc for Observed {
 	fn usage(&mut self) -> Option<ProcUsage> {
 		self.child.usage()
 	}
+
+	fn release(&mut self) {
+		self.child.release();
+	}
 }
 
 impl Drop for Observed {

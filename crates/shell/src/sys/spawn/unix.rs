@@ -117,11 +117,13 @@ fn watch(pid: i32, tracker: Arc<Tracker>, shared: Arc<Shared>) -> io::Result<()>
 	}
 	let mb =
 		Arc::new(Mailbox { job: Mutex::new(Some((pid, tracker, shared))), ready: Condvar::new() });
-	thread::Builder::new()
-		.name("obash-wait".into())
-		.stack_size(SMALL_STACK)
-		.spawn(move || waiter(&mb))
-		.map(drop)
+	crate::sys::thread::spawn_helper(
+		thread::Builder::new()
+			.name("obash-wait".into())
+			.stack_size(SMALL_STACK),
+		move || waiter(&mb),
+	)
+	.map(drop)
 }
 
 /// A waiter thread: wait for each external handed to `mb`, park in
@@ -1703,8 +1705,9 @@ struct UnixProc {
 	scope:     Scope,
 	tracker:   Arc<Tracker>,
 	shared:    Arc<Shared>,
-	/// [`crate::bash::Lineage::detached`]: dropping it while it runs releases
-	/// the process instead of escalating TERM → KILL.
+	/// [`crate::bash::Lineage::detached`], or [`ExtProc::release`]d: dropping
+	/// it while it runs releases the process instead of escalating TERM →
+	/// KILL.
 	detached:  bool,
 	/// [`ExtProc::usage`] reaped it already: dropping it must not reap again
 	/// (the pid may name another child by then).
@@ -1902,6 +1905,13 @@ impl ExtProc for UnixProc {
 		};
 		Some(usage)
 	}
+
+	/// Drop then releases it as a detached one ([`Self::detached`]). Its
+	/// scope stays recorded: [`kill_leftovers`] (which only the test kit
+	/// calls) still reaches it; nothing else ends it.
+	fn release(&mut self) {
+		self.detached = true;
+	}
 }
 
 impl Drop for UnixProc {
@@ -1984,10 +1994,12 @@ fn escalate_at(tracker: &Arc<Tracker>, scope: Scope, kill_at: Instant, family: V
 	// A failed thread spawn drops its closure: share the family with it.
 	let family: Arc<[ProcInfo]> = family.into();
 	let theirs = Arc::clone(&family);
-	let started = thread::Builder::new()
-		.name("obash-kill".into())
-		.stack_size(SMALL_STACK)
-		.spawn(move || escalate(&waiter, scope, kill_at, &theirs));
+	let started = crate::sys::thread::spawn_helper(
+		thread::Builder::new()
+			.name("obash-kill".into())
+			.stack_size(SMALL_STACK),
+		move || escalate(&waiter, scope, kill_at, &theirs),
+	);
 	if started.is_err() {
 		let now = Instant::now();
 		tracker.lock().schedule_kill(now);
