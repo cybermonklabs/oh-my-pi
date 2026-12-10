@@ -1620,6 +1620,155 @@ describe("H2 cache records", () => {
 				).toHaveLength(1);
 		}
 	});
+
+	// Before the first require. The entry imports dep.cjs, statically or by a dynamic import() it makes
+	// later, and nothing has required the file yet: natively its one key already holds the CommonJS
+	// record that the body filled. The native twin is an isolated child with no Bun plugin; its driver
+	// reads, under native's plain key, the facts that `cacheRecordFacts` reads here. No require has
+	// returned a value yet, so `holdsReturned` is read against the body's own `module.exports`, the
+	// object that a later require returns.
+	interface ImportRecordFacts {
+		cache: CacheRecordFacts;
+		/** The record under the key is the module object that the body got. */
+		record: boolean;
+		keys: number;
+		/** A second import of the key gives the first import's namespace. */
+		again: boolean;
+	}
+	/** Whether a native child's logged facts have the shape that {@link compareCacheRecords} reads. */
+	function isImportRecordFacts(value: unknown): value is ImportRecordFacts {
+		const isView = (view: unknown) =>
+			view === null || (isRecord(view) && typeof view.tag === "string" && typeof view.holdsReturned === "boolean");
+		return (
+			isRecord(value) &&
+			isRecord(value.cache) &&
+			isView(value.cache.host) &&
+			isView(value.cache.reader) &&
+			typeof value.record === "boolean" &&
+			typeof value.keys === "number" &&
+			typeof value.again === "boolean"
+		);
+	}
+	/** {@link files} with a logged dep.cjs, an entry that imports it dynamically, and the native twin's driver. */
+	function importFiles(name: string, reach: "static" | "dynamic"): Record<string, string> {
+		return {
+			...files,
+			"dep.cjs": [
+				event(name, "dep", "cjs"),
+				'module.exports = { name: "dep", obj: {} };',
+				`${ref(name)}.observations.push(module);`,
+				"",
+			].join("\n"),
+			"dynamic.mjs": [
+				'import reader from "./reader.cjs";',
+				"export { reader };",
+				"export let ns;",
+				"export const importDep = async () => {",
+				'\tns = await import("./dep.cjs");',
+				"};",
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+			"drive.mjs": [
+				'import { createRequire } from "node:module";',
+				`const log = ${ref(name)};`,
+				"const cache = createRequire(import.meta.url).cache;",
+				'const file = import.meta.dir + "/dep.cjs";',
+				`const mod = await import(${JSON.stringify(reach === "static" ? "./entry.mjs" : "./dynamic.mjs")});`,
+				...(reach === "dynamic" ? ["await mod.importDep();"] : []),
+				"const [depModule] = log.observations;",
+				"const returned = depModule.exports;",
+				"const namespaceDefault = mod.ns.default;",
+				"const view = entry =>",
+				"\tentry === undefined",
+				"\t\t? null",
+				"\t\t: {",
+				"\t\t\t\ttag: Object.prototype.toString.call(entry.exports),",
+				"\t\t\t\tloaded: entry.loaded,",
+				"\t\t\t\tholdsReturned: entry.exports === returned,",
+				"\t\t\t\tholdsDefault: entry.exports === namespaceDefault,",
+				"\t\t\t};",
+				"const host = view(cache[file]);",
+				"const byReturned = mod.reader(file, returned).find(row => row.key === file);",
+				"const byDefault = mod.reader(file, namespaceDefault).find(row => row.key === file);",
+				"const reader =",
+				"\tbyReturned && byDefault",
+				"\t\t? {",
+				"\t\t\t\ttag: byReturned.tag,",
+				"\t\t\t\tloaded: byReturned.loaded,",
+				"\t\t\t\tholdsReturned: byReturned.holds,",
+				"\t\t\t\tholdsDefault: byDefault.holds,",
+				"\t\t\t}",
+				"\t\t: null;",
+				"const record = cache[file] === depModule;",
+				'const keys = Object.keys(cache).filter(key => key === file || key.startsWith(file + "?")).length;',
+				"const again = (await import(file)) === mod.ns;",
+				"log.events.push({",
+				'\tfile: "record",',
+				'\tphase: "complete",',
+				"\tfacts: { cache: { host, reader }, record, keys, again },",
+				"});",
+				"",
+			].join("\n"),
+		};
+	}
+
+	for (const reach of ["static", "dynamic"] as const)
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`CR-IMPORT.${reach}/${family} a CommonJS file that an ES entry imports holds its CommonJS record under the load's key before the first require, as native`, async () => {
+				const id = `CR-IMPORT.${reach}.${family}`;
+				const nativeId = `${id}.native`;
+				const nativeRoot = await writePackage(importFiles(nativeId, reach));
+				const nativeEntry = await nativeChildImport(nativeRoot, "drive.mjs", nativeId);
+				const [native] = loggedFacts(nativeId, "record");
+				assert(
+					nativeEntry.ok && isImportRecordFacts(native),
+					`${id}: setup: the native child's driver logs its record facts`,
+				);
+				const root = await writePackage(importFiles(id, reach));
+				const mod = await load(
+					path.join(root, reach === "static" ? "entry.mjs" : "dynamic.mjs"),
+					family === "mtime" ? "default" : "memo",
+				);
+				if (reach === "dynamic") await call(mod, "importDep");
+				const file = path.join(root, "dep.cjs");
+				const loadRank = rank(String(mod.key));
+				assert(loadRank !== null, `${id}: setup: the entry's key has the load's rank`);
+				const key = `${file}?${family}=${loadRank}`;
+				const depModule = state(id).observations[0];
+				const returned = record(depModule).exports;
+				const ns = record(mod.ns);
+				// The same reads in the same order as the native driver, and no require before them.
+				const facts = cacheRecordFacts(mod, file, key, returned);
+				const recordHeld = hostRequire.cache[key] === depModule;
+				const keys = codeKeys(file);
+				expect(keys, `${id}: setup: host code lists the load's key of dep.cjs`).toContain(key);
+				const again = (await nativeImport(key)) === ns;
+				const planted = compareCacheRecords(native.cache, {
+					...native.cache,
+					host: recordView({ exports: ns, loaded: true }, returned, ns.default),
+				});
+				expect(
+					planted.map(difference => difference.slice(0, difference.indexOf(":"))),
+					`${id}: the comparison fails a planted ES record`,
+				).toEqual(["host.tag", "host.holdsReturned", "host.holdsDefault"]);
+				expect(
+					{
+						differences: compareCacheRecords(native.cache, facts),
+						record: recordHeld,
+						keys: keys.length,
+						again,
+						evaluations: events(id, "dep").length,
+					},
+					`${id}: the record under the load's key before the first require, as native`,
+				).toEqual({
+					differences: [],
+					record: native.record,
+					keys: native.keys,
+					again: native.again,
+					evaluations: events(nativeId, "dep").length,
+				});
+			});
 });
 
 describe("v18 host selection", () => {
@@ -3308,6 +3457,13 @@ function bodyPhases(id: string): string[] {
 		.map(entry => entry.phase);
 }
 
+/** Each `facts` that a fixture logged under `file`, in log order; a native child's log joins its id's state. */
+function loggedFacts(id: string, file: string): unknown[] {
+	return state(id)
+		.events.filter(entry => entry.file === file)
+		.map(entry => Reflect.get(entry, "facts"));
+}
+
 const UNREADABLE_CHILD = path.join(import.meta.dir, "../fixtures/legacy-pi-load-context/unreadable-child.ts");
 const UNREADABLE_LOADER = url.fileURLToPath(
 	import.meta.resolve("@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat"),
@@ -4119,4 +4275,185 @@ describe("H2 parser inputs", () => {
 				clock.mockRestore();
 			}
 		});
+});
+
+// H2 CommonJS host failures. A retained load owns c.cjs, which only an uncalled lazy import of its
+// entry reaches, so the load has not evaluated it. Host code then imports c.cjs by its plain path,
+// which the load's record answers, and the body throws on its first evaluation only. Natively the
+// failed import is kept: a second import and a require throw the same value, the body does not run
+// again, and the file has no require-cache key. The native twin runs the same host reaches in an
+// isolated child with no Bun plugin.
+describe("H2 CommonJS host failures", () => {
+	/** What the body throws on its first evaluation: the guard's own error, or another value. */
+	const thrownValues = {
+		error: "ompFirst",
+		undefined: "undefined",
+		null: "null",
+		"frozen-object": "Object.freeze({ bad: 17 })",
+		symbol: 'Symbol("bad")',
+	};
+	function hostFailureFiles(name: string, thrown: string): Record<string, string> {
+		return {
+			"package.json": pkg(name),
+			"c.cjs": [
+				event(name, "C", "cjs", "v1", "start"),
+				"try {",
+				PARSER_RETRY_GUARD,
+				"} catch (ompFirst) {",
+				`\tconst ompThrown = ${thrown};`,
+				`\t${ref(name)}.observations.push(ompThrown);`,
+				"\tthrow ompThrown;",
+				"}",
+				"module.exports = { obj: {} };",
+				event(name, "C", "cjs"),
+				"",
+			].join("\n"),
+			"e.ts": 'export const lazy = () => import("./c.cjs");\nexport const key = import.meta.url;\n',
+			// Host code: no load holds it, so its import and its require of c.cjs are host reaches.
+			"drive.mjs": [
+				'import { createRequire } from "node:module";',
+				`const log = ${ref(name)};`,
+				'const subject = import.meta.dir + "/c.cjs";',
+				"const hostRequire = createRequire(import.meta.url);",
+				"let first = null;",
+				'for (const [n, reach] of ["import", "import", "require"].entries()) {',
+				"\tlet failure = null;",
+				"\ttry {",
+				'\t\tif (reach === "import") await import(subject);',
+				"\t\telse hostRequire(subject);",
+				"\t} catch (error) {",
+				"\t\tfailure = { error };",
+				"\t}",
+				"\tif (n === 0) first = failure;",
+				"\tlog.events.push({",
+				'\t\tfile: "reach",',
+				'\t\tphase: failure === null ? "complete" : "failed",',
+				"\t\tfacts: {",
+				"\t\t\treach,",
+				"\t\t\tok: failure === null,",
+				"\t\t\ttag: failure === null ? null : Object.prototype.toString.call(failure.error),",
+				"\t\t\tthrown: failure !== null && Object.is(failure.error, log.observations[0]),",
+				"\t\t\tfirst: failure !== null && first !== null && Object.is(failure.error, first.error),",
+				'\t\t\tevaluations: log.events.filter(item => item.file === "C" && item.phase === "start").length,',
+				"\t\t\tkeys: Object.keys(hostRequire.cache)",
+				'\t\t\t\t.filter(key => key === subject || key.startsWith(subject + "?"))',
+				'\t\t\t\t.map(key => key.slice(import.meta.dir.length + 1).split("?")[0]),',
+				"\t\t},",
+				"\t});",
+				"}",
+				"",
+			].join("\n"),
+		};
+	}
+	for (const [thrown, expression] of Object.entries(thrownValues))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`CJS-HOST-FAIL.${thrown}/${family} a host import of an owned CommonJS file's plain path whose body throws keeps that failure for a second import and a require, as native`, async () => {
+				const id = `CJS-HOST-FAIL.${thrown}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(hostFailureFiles(nativeId, expression));
+				const native = await nativeChildImport(nativeRoot, "drive.mjs", nativeId);
+				expect(native.ok, `${id}: setup: the native child's host reaches complete`).toBe(true);
+				const root = await writePackage(hostFailureFiles(id, expression));
+				try {
+					const mod = await load(path.join(root, "e.ts"), family === "mtime" ? "default" : "memo");
+					const loadRank = rank(String(mod.key));
+					expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+					expect(events(id, "C", "start"), `${id}: setup: the load has not evaluated c.cjs`).toEqual([]);
+					await nativeImport(path.join(root, "drive.mjs"));
+					expect(
+						events(id, "C", "start").filter(entry => rank(entry.key) !== loadRank),
+						`${id}: setup: every evaluation of c.cjs is the load's record`,
+					).toEqual([]);
+					expect(
+						loggedFacts(id, "reach"),
+						`${id}: each reach's outcome, thrown value, evaluations and keys, as native`,
+					).toEqual(loggedFacts(nativeId, "reach"));
+				} finally {
+					// The guard's first-attempt flag is a process global keyed by the physical subject.
+					Reflect.deleteProperty(
+						globalThis,
+						Symbol.for(`omp.test.parser-input.attempt:${path.join(root, "c.cjs")}`),
+					);
+				}
+			});
+});
+
+// H2 CommonJS interop. An ES entry imports one CommonJS file statically and another by a dynamic
+// import(), then requires both; both files export the same value. Natively a truthy `__esModule` data
+// property gives an ES module's namespace: the marker is no name, and an own `default` is the default
+// export. A false marker, or one that an accessor defines, gives the plain CommonJS namespace: every
+// own name, with `module.exports` as the default. The native twin imports the same entry in an
+// isolated child with no Bun plugin. Each value is read through its property descriptor: a direct
+// read of a namespace's `__esModule` gave `undefined` in one of two identical native runs on this Bun.
+describe("H2 CommonJS interop", () => {
+	/** The `module.exports` of both files, by marker shape. */
+	const markerShapes = {
+		"true-default": '{ __esModule: true, v: 17, default: "chosen" }',
+		"true-no-default": "{ __esModule: true, v: 17 }",
+		"false-default": '{ __esModule: false, v: 17, default: "chosen" }',
+		accessor: '{ v: 17, default: "chosen", get __esModule() { return true; } }',
+	};
+	function interopSubject(name: string, file: string, exportsExpression: string): string {
+		return [
+			event(name, file, "cjs"),
+			`module.exports = ${exportsExpression};`,
+			`${ref(name)}.observations.push({ file: ${JSON.stringify(file)}, exports: module.exports });`,
+			"",
+		].join("\n");
+	}
+	function interopFiles(name: string, exportsExpression: string): Record<string, string> {
+		return {
+			"package.json": pkg(name),
+			"static.cjs": interopSubject(name, "static", exportsExpression),
+			"dynamic.cjs": interopSubject(name, "dynamic", exportsExpression),
+			"e.ts": [
+				'import * as staticNs from "./static.cjs";',
+				`const log = ${ref(name)};`,
+				"const observe = (reach, ns, required) => {",
+				"\tconst exported = log.observations.find(item => item.file === reach).exports;",
+				"\tconst value = key => Object.getOwnPropertyDescriptor(ns, key)?.value;",
+				"\tconst names = Object.keys(ns);",
+				'\tconst fallback = value("default");',
+				"\treturn {",
+				"\t\treach,",
+				"\t\tnames,",
+				'\t\tdefault: fallback === exported ? "module.exports" : String(fallback),',
+				'\t\tnamed: Object.fromEntries(names.filter(key => key !== "default").map(key => [key, value(key)])),',
+				"\t\trequired: required === exported,",
+				"\t};",
+				"};",
+				'const dynamicNs = await import("./dynamic.cjs");',
+				'const staticFacts = observe("static", staticNs, require("./static.cjs"));',
+				'const dynamicFacts = observe("dynamic", dynamicNs, require("./dynamic.cjs"));',
+				"for (const facts of [staticFacts, dynamicFacts])",
+				'\tlog.events.push({ file: "namespace", phase: "complete", facts });',
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+		};
+	}
+	function observed(id: string) {
+		return {
+			namespaces: loggedFacts(id, "namespace"),
+			evaluations: ["static", "dynamic"].map(file => events(id, file).length),
+		};
+	}
+	for (const [shape, expression] of Object.entries(markerShapes))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`CJS-ESMODULE.${shape}/${family} a CommonJS file's __esModule marker gives a static and a dynamic import native's namespace, and require native's exports`, async () => {
+				const id = `CJS-ESMODULE.${shape}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(interopFiles(nativeId, expression));
+				const native = await nativeChildImport(nativeRoot, "e.ts", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const root = await writePackage(interopFiles(id, expression));
+				const mod = await load(path.join(root, "e.ts"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				expect(
+					observed(id),
+					`${id}: each namespace's names and values, what require returns and the evaluations, as native`,
+				).toEqual(observed(nativeId));
+			});
 });
