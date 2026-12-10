@@ -162,10 +162,10 @@ describe("coworkFetch abort before response headers", () => {
 	});
 });
 
-// Completed responses and synchronous `https.request` refusals must leave
-// the caller signal's abort-listener count unchanged. Before the fix, each
-// refusal left a listener; a later abort of that signal threw an uncaught
-// `ReferenceError: Cannot access 'request' before initialization`.
+// A streamed response read to its end, and a synchronous `https.request`
+// refusal, must each leave the caller signal's abort-listener count unchanged.
+// Before the fix, each refusal left a listener; a later abort of that signal
+// threw an uncaught `ReferenceError: Cannot access 'request' before initialization`.
 describe("coworkFetch abort listener retention", () => {
 	it("holds no listener per completed response on one long-lived signal", async () => {
 		const controller = new AbortController();
