@@ -1001,7 +1001,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 			helloReleased = true;
 			expect(fixture.server.bridge.ready).toBeTrue();
 			const firstBorrow = acquireTab(names[0]!, relay, { target: "Human sentinel", timeoutMs: 15_000 });
-			await expect(firstBorrow).resolves.toMatchObject({ tab: { targetId: expect.any(String) } });
+			await expect(firstBorrow.then(result => typeof result.tab.targetId)).resolves.toBe("string");
 			const inFirst = await firstBorrow;
 			const other = await fixture.launchBrowser();
 			await secondBrowser.promise;
@@ -1015,7 +1015,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 					{ cause: error },
 				);
 			}
-			console.log("X-DT-B12-DIAG", JSON.stringify({ type: typeof inFirst.tab.targetId, value: Bun.inspect(inFirst.tab.targetId), state: inFirst.tab.state }));
 			expect(browserOf(inSecond.tab.targetId)).not.toBe(browserOf(inFirst.tab.targetId));
 			let owned: AcquireTabResult;
 			try {
