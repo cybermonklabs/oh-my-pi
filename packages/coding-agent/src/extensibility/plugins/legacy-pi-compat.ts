@@ -4670,6 +4670,14 @@ function resolveNodePackageExport(
 	return typeof target === "string" ? resolvePackageTarget(packageRoot, target, match.wildcard) : null;
 }
 
+/**
+ * The target of a package root with no `exports` map, or of a subpath below
+ * it, for a static import or a literal `import()` in a graph file. Where the
+ * manifest has both a `module` and a `main` field, the root takes `module`
+ * first, then `main`, then `index`: a deliberate difference from Bun, which
+ * takes `main`, that upstream keeps. Any other root takes Bun's own target
+ * ({@link resolveNativePackageRoot}).
+ */
 function resolveNodePackageFallback(
 	packageRoot: string,
 	subpath: string | null,
@@ -4677,6 +4685,9 @@ function resolveNodePackageFallback(
 ): string | null {
 	if (subpath) {
 		return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, subpath));
+	}
+	if (typeof manifest.module !== "string" || typeof manifest.main !== "string") {
+		return resolveNativePackageRoot(packageRoot, manifest);
 	}
 	for (const field of ["module", "main"]) {
 		const target = manifest[field];
@@ -4691,10 +4702,10 @@ function resolveNodePackageFallback(
 /**
  * Which target an import of a package root with no `exports` map takes. A
  * static import or a literal `import()` in a graph file takes `module` first
- * (`"module-first"`, {@link resolveNodePackageFallback}), a deliberate
- * difference from Bun that upstream keeps. A computed `import()` takes the
- * target Bun itself takes at run time (`"native"`,
- * {@link resolveNativePackageRoot}).
+ * where the manifest has both `module` and `main` (`"module-first"`,
+ * {@link resolveNodePackageFallback}), a deliberate difference from Bun that
+ * upstream keeps. A computed `import()` takes the target Bun itself takes at
+ * run time (`"native"`, {@link resolveNativePackageRoot}).
  */
 type PackageRootTarget = "module-first" | "native";
 
@@ -5986,8 +5997,8 @@ function importWithRuntimeOptions(
  * Evaluate the original specifier and options once. A computed reach adds no
  * graph edge, but a known target still uses the originating context's key.
  * A package root with no `exports` map resolves as Bun resolves it at run
- * time, `main` before `module` ({@link resolveNativePackageRoot}), where a
- * static import or a literal `import()` takes `module` first.
+ * time ({@link resolveNativePackageRoot}), where a static import or a literal
+ * `import()` of a root with both `module` and `main` takes `module` first.
  * Native import validates the copied options and supplies unsupported errors.
  */
 function importComputed(
