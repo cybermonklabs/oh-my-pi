@@ -29,6 +29,8 @@
 
 ### Added
 
+- Session readers replay entry patches in activity rows, picker previews and status, memory extraction, parked-agent metrics, RPC clients and collab replicas. Transcript viewers replay patches across read windows.
+- `persistCopy()` preserves independent Date and Map values in custom entries alongside deeply nested JSON trees.
 - Session storages can implement `readChunks(path, fromByte?)`; indexed backends can implement `readChunks` and `writeFullStream` so long transcripts load and rewrite without one whole-transcript string.
 - Indexed backends can implement `appendBatch(path, lines, mtimeMs, expectedSize?)`. A batch that stored no lines throws `SessionAppendBatchRolledBackError`, after which the store retries the lines individually.
 - Session storages can implement `waitForAppendAdmission(signal?)`. Indexed stores pause turns above 64 MiB of queued appends across the process and warn after a 10-second wait; appends arriving meanwhile still queue, so this is an admission gate rather than a hard queue bound.

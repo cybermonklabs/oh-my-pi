@@ -91,6 +91,7 @@ export type CollabFrame =
 	 * guest can finalize the replica session.
 	 */
 	| { t: "snapshot-chunk"; entries: SessionEntry[]; final: boolean }
+	/** Live entry frames also carry custom entry_patch records; snapshots already hold their fields. */
 	| { t: "entry"; entry: SessionEntry }
 	| { t: "event"; event: AgentSessionEvent }
 	| { t: "state"; state: CollabSessionState }

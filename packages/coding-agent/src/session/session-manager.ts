@@ -11,7 +11,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import {
 	$env,
-	cloneJsonTree,
+	structuredCloneDeep,
 	directoryIsEnterable,
 	directoryIsMissing,
 	getAgentDir,
@@ -6771,7 +6771,10 @@ export class SessionManager {
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
-		manager.#entries = this.#entries.map(entry => (isColdEntry(entry) ? copyColdEntry(entry) : cloneJsonTree(entry)));
+		// Preserve structured values in custom entries as well as deeply nested JSON trees.
+		manager.#entries = this.#entries.map(entry =>
+			isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(entry),
+		);
 		manager.#loadRevision++;
 		manager.#adoptColdStore(this.#coldStore);
 		manager.#reindexEntries();

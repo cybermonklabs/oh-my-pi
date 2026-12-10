@@ -1,7 +1,8 @@
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { applyEntryPatches } from "@oh-my-pi/pi-utils/entry-patches";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
-import { applyEntryPatchesInWindow } from "../../session/entry-patches";
+import { WINDOW_ENTRY_PATCH_HOOKS } from "../../session/entry-patches";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
 import { type AgentProgress } from "../../task/task-details";
@@ -76,7 +77,8 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
  * rewritten since the caller's last read), reads the transcript again from its
  * start and reports `reset`, so the caller drops what it read before. A
  * rewrite that still ends a record right before the cursor goes unseen: the
- * read then goes on from the cursor in the new body.
+ * read then goes on from the cursor in the new body. Records apply to this
+ * window's entries and remain among the raw entries for clients that hold earlier windows.
  */
 export async function readRpcSubagentTranscript(
 	sessionFile: string,
@@ -112,7 +114,7 @@ export async function readRpcSubagentTranscript(
 	const lastNewline = text.lastIndexOf("\n");
 	const completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
 	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
-	applyEntryPatchesInWindow(entries);
+	applyEntryPatches(entries, WINDOW_ENTRY_PATCH_HOOKS);
 	const nextByte = startByte + Buffer.byteLength(completeText, "utf8");
 
 	return {

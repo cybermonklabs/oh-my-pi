@@ -1,3 +1,4 @@
+import type { EntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { SessionMessageEntryLike } from "../../../session/transcript/transcript-entry";
 
 /**
@@ -7,7 +8,8 @@ import type { SessionMessageEntryLike } from "../../../session/transcript/transc
 export type AgentTranscriptEntry =
 	| SessionMessageEntryLike
 	| { type: "model_change"; model: string }
-	| { type: "custom"; customType: string; timestamp: string; data?: unknown };
+	| { type: "custom"; customType: string; timestamp: string; data?: unknown }
+	| (EntryPatchRecord & { timestamp: string });
 
 /** Size and modification time of a stored transcript. */
 export interface AgentTranscriptStat {

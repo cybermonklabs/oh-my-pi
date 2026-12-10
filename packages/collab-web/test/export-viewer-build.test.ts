@@ -44,6 +44,14 @@ it("pins the exact uploaded bytes and removes only obsolete content-addressed fi
 	expect((await fs.stat(directory)).isDirectory()).toBe(true);
 });
 
+it("reproduces the generated viewer's exact-byte pin from the same sources", async () => {
+	const repeatedDir = path.join(outDir, "repeated");
+	const repeated = await buildExportViewer({ outDir: repeatedDir });
+	expect(repeated).toEqual(metadata);
+	expect(await Bun.file(path.join(repeatedDir, "viewer.generated.json")).json()).toEqual(metadata);
+	expect(await Bun.file(path.join(repeatedDir, repeated.file)).bytes()).toEqual(bytes);
+});
+
 const highlight = (code: string) => ({ value: `<span class="shared-highlight">${code}</span>` });
 const hljs = { getLanguage: () => true, highlight, highlightAuto: highlight };
 

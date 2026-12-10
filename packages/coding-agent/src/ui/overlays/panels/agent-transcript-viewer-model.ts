@@ -12,6 +12,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { type Accessor, signal, untrack } from "@oh-my-pi/pi-tui";
 import { formatDuration, logger } from "@oh-my-pi/pi-utils";
+import { EntryPatchReplay, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../../atoms";
 import type { Settings } from "../../../config/settings";
@@ -227,6 +228,8 @@ export class AgentTranscriptViewerModel {
 	#disposed = false;
 	/** The registry entry and progress last shown. */
 	#meta: string;
+	readonly #patches = new EntryPatchReplay<AgentTranscriptEntry>();
+	#rendered: ViewerEntry[] = [];
 
 	constructor(readonly deps: AgentTranscriptViewerDeps) {
 		this.revealEntry = deps.initialEntryId;
@@ -353,6 +356,7 @@ export class AgentTranscriptViewerModel {
 		this.#local = undefined;
 		this.#localUnavailable = reason;
 		this.model = undefined;
+		this.#patches.clear();
 		this.#rebuild([]);
 	}
 
@@ -396,7 +400,10 @@ export class AgentTranscriptViewerModel {
 		const answered = { ...stat, size: Math.min(stat.size, Buffer.byteLength(text, "utf8")) };
 		this.#local = { path: file, seen: answered, offset, ...sentinelsOf(complete, offset) };
 		this.model = undefined;
-		this.#rebuild(this.#messages(source.parseEntries(complete)));
+		this.#patches.clear();
+		const entries = source.parseEntries(complete);
+		this.#patches.add(entries, 0);
+		this.#rebuild(this.#messages(entries));
 	}
 
 	#appendLocal(stat: AgentTranscriptStat, state: LocalState, rest: string): void {
@@ -411,9 +418,8 @@ export class AgentTranscriptViewerModel {
 			tail: windows.tail,
 		};
 		const previousModel = this.model;
-		const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
-		if (parsed.length > 0) this.#append(parsed);
-		else if (this.model !== previousModel) this.touch();
+		const entries = complete ? this.deps.transcript.parseEntries(complete) : [];
+		if (!this.#renderWindow(entries, state.offset) && this.model !== previousModel) this.touch();
 	}
 
 	#fetchRemote(): void {
@@ -451,6 +457,7 @@ export class AgentTranscriptViewerModel {
 					this.remoteError = "";
 					this.hasRemoteData = false;
 					this.model = undefined;
+					this.#patches.clear();
 					this.#rebuild([]);
 					this.#fetchRemote();
 					return;
@@ -461,9 +468,8 @@ export class AgentTranscriptViewerModel {
 				const { complete } = splitComplete(result.text);
 				this.#remoteBytes = from + Buffer.byteLength(complete, "utf-8");
 				this.#remoteFile = result.file;
-				const parsed = complete ? this.#messages(this.deps.transcript.parseEntries(complete)) : [];
-				if (parsed.length > 0) this.#append(parsed);
-				else this.touch();
+				const entries = complete ? this.deps.transcript.parseEntries(complete) : [];
+				if (!this.#renderWindow(entries, from)) this.touch();
 			})
 			.catch((error: unknown) => {
 				if (token === this.#remoteToken) this.#remoteInFlight = false;
@@ -471,10 +477,24 @@ export class AgentTranscriptViewerModel {
 			});
 	}
 
+	/** A later record may change a message from a previous window; rebuild the cards in that case. */
+	#renderWindow(entries: AgentTranscriptEntry[], start: number): boolean {
+		const patchedEarlier = this.#patches.add(entries, start).length > 0;
+		const messages = this.#messages(entries);
+		if (patchedEarlier) {
+			this.#rebuild([...this.#rendered, ...messages]);
+			return true;
+		}
+		if (messages.length === 0) return false;
+		this.#append(messages);
+		return true;
+	}
+
 	/** Message entries and recorded job frames, noting the model (the first reply's, a model change's). */
 	#messages(entries: readonly AgentTranscriptEntry[]): ViewerEntry[] {
 		const messages: ViewerEntry[] = [];
 		for (const entry of entries) {
+			if (isEntryPatchRecord(entry)) continue;
 			if (entry.type === "message") {
 				messages.push(entry);
 				if (!this.model && entry.message.role === "assistant") this.model = entry.message.model;
@@ -498,6 +518,7 @@ export class AgentTranscriptViewerModel {
 	}
 
 	#rebuild(entries: readonly ViewerEntry[]): void {
+		this.#rendered = [];
 		this.#retireCalls();
 		this.#tally.reset();
 		this.#turnStartedAt = undefined;
@@ -507,6 +528,7 @@ export class AgentTranscriptViewerModel {
 	#append(entries: readonly ViewerEntry[]): void {
 		const added: ViewerBlock[] = [];
 		for (const entry of entries) {
+			this.#rendered.push(entry);
 			if (entry.type === "jobResult") {
 				// The job's last frame supersedes the call's "running" result; its files follow from when it settled.
 				const { toolCallId, toolName, result: frame } = entry.data;

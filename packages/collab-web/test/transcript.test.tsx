@@ -1,4 +1,5 @@
-import { expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
+import type { SessionEntry } from "@oh-my-pi/pi-wire";
 import { renderToStaticMarkup } from "react-dom/server";
 import "./transcript-dom-shim";
 import { followTranscriptTail, Transcript, updateTranscriptTailLock } from "../src/components/transcript/Transcript";
@@ -86,4 +87,33 @@ it("mounts only the newest 100 entries and offers the rest", () => {
 	expect(html).toContain("message-2-end");
 	expect(html).not.toContain("message-1-end");
 	expect(html).toContain("show 2 earlier");
+});
+describe("Transcript context-only entries", () => {
+	it("shows no row for a /clear boundary or a context notebook revision a host sends", () => {
+		const user = (id: string, content: string): SessionEntry => ({
+			type: "message",
+			id,
+			parentId: null,
+			timestamp: "2026-07-15T00:00:00Z",
+			message: { role: "user", content, timestamp: 1 },
+		});
+		const contextOnly: SessionEntry[] = [
+			{ type: "reset_boundary", id: "r1", parentId: "m1", timestamp: "2026-07-15T00:00:01Z" },
+			{
+				type: "custom",
+				customType: "experimental_context_notes",
+				id: "n1",
+				parentId: "r1",
+				timestamp: "2026-07-15T00:00:02Z",
+				data: { version: 1, text: "Keep the rollback plan." },
+			},
+		];
+		const shown = render({ entries: [user("m1", "before"), user("m2", "after")], working: false });
+		const html = render({
+			entries: [user("m1", "before"), ...contextOnly, user("m2", "after")],
+			working: false,
+		});
+		expect(html).toBe(shown);
+		expect(html).not.toContain("rollback plan");
+	});
 });

@@ -41,7 +41,8 @@ import {
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
 import { resolveBundledModelSpec } from "@oh-my-pi/pi-catalog/models";
-import { getAgentDbPath, isEnoent } from "@oh-my-pi/pi-utils";
+import { getAgentDbPath, isEnoent, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import { applyEntryPatches } from "@oh-my-pi/pi-utils/entry-patches";
 import SYSTEM_PROMPT from "./audit-prompt.md" with { type: "text" };
 
 const SESSIONS_ROOT = path.join(os.homedir(), ".omp", "agent", "sessions");
@@ -67,7 +68,7 @@ interface CliOptions {
 	noCache: boolean;
 }
 
-function parseSince(raw: string): number {
+export function parseSince(raw: string): number {
 	const m = /^(\d+)?\s*(h|d|w|mo|m)$/.exec(raw.trim());
 	if (!m) throw new Error(`invalid --since "${raw}" (use e.g. 12h, 3d, 1w, 1mo)`);
 	const n = m[1] ? Number.parseInt(m[1], 10) : 1;
@@ -244,7 +245,7 @@ const TRUNCATED_RESULT_RE = /\[Output truncated - (\d+) tokens?\]/;
 
 /** Group key for repeated-read detection: keep `scheme://` URLs intact and
  * strip trailing line/raw selectors (`:50-200`, `:raw`, `:2-4:raw`, …). */
-function normalizeReadPath(p: string): string {
+export function normalizeReadPath(p: string): string {
 	let out = p;
 	for (;;) {
 		const next = out.replace(/:(?:raw|conflicts|[0-9][0-9+\-,]*)$/i, "");
@@ -307,7 +308,7 @@ interface PendingCall {
 	requestIndex: number;
 }
 
-async function scanFile(filePath: string): Promise<FileScan | undefined> {
+export async function scanFile(filePath: string): Promise<FileScan | undefined> {
 	let text: string;
 	try {
 		text = await Bun.file(filePath).text();
@@ -349,14 +350,12 @@ async function scanFile(filePath: string): Promise<FileScan | undefined> {
 		return agg;
 	};
 
-	for (const line of text.split("\n")) {
-		if (!line) continue;
-		let entry: Record<string, unknown>;
-		try {
-			entry = JSON.parse(line);
-		} catch {
-			continue; // torn tail line from a crashed writer
-		}
+	// A torn tail line from a crashed writer is skipped.
+	const entries = parseJsonlLenient<Record<string, unknown>>(text);
+	// Entries carry the fields their `entry_patch` records set: an elided output reads as its placeholder.
+	applyEntryPatches(entries);
+
+	for (const entry of entries) {
 		const type = entry.type;
 		if (type === "session") {
 			scan.title = (entry.title as string) ?? undefined;

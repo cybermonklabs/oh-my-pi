@@ -1,3 +1,4 @@
+import { applyEntryPatches, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { AgentHubRemote } from "./view-model/overlays/agent-hub";
 import { type AgentCostSnapshot, type AgentTreeSpend, aggregateCost } from "./view-model/overlays/agent-hub-projection";
 import type { AgentTranscriptEntry, AgentTranscriptSource } from "./view-model/overlays/agent-transcript-viewer";
@@ -10,7 +11,7 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
-import { applyEntryPatchesInWindow } from "../session/entry-patches";
+import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
 import type { UsageStatistics } from "../session/session-entries";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import { jobResultOf } from "../session/transcript/tool-execution";
@@ -40,13 +41,16 @@ function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource 
 			).text,
 		parseEntries: text => {
 			const parsed = parseSessionEntries(text);
-			applyEntryPatchesInWindow(parsed);
+			applyEntryPatches(parsed, WINDOW_ENTRY_PATCH_HOOKS);
 			const entries: AgentTranscriptEntry[] = [];
 			for (const entry of parsed) {
 				if (entry.type === "message") {
 					if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
 					entries.push(entry);
-				} else if (entry.type === "model_change" || (entry.type === "custom" && jobResultOf(entry))) {
+				} else if (
+					entry.type === "model_change" ||
+					(entry.type === "custom" && (isEntryPatchRecord(entry) || jobResultOf(entry)))
+				) {
 					entries.push(entry);
 				}
 			}

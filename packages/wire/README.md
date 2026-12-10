@@ -13,7 +13,7 @@ import { COLLAB_PROTO, DEFAULT_RELAY_URL, ENVELOPE_HEADER_LENGTH } from "@oh-my-
 
 Key groups:
 
-- message and transcript entry shapes rendered by collab guests,
+- message and transcript entry shapes rendered by collab guests, context-only reset/notebook entries, and live-only `EntryPatchEntry` records that update previously sent entries without showing a row,
 - live agent event and task-subagent bus payload shapes,
 - `GuestFrame`, `HostFrame`, and `WireFrame` unions for AES-GCM sealed payloads,
 - relay control TEXT messages,

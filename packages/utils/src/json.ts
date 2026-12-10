@@ -134,6 +134,12 @@ export interface DeepJsonTextOptions extends DeepJsonOptions {
 	readonly probeDepth?: boolean;
 }
 
+/** Options for a one-line writer that can stop after the requested display prefix. */
+export interface IterativeJsonOptions extends DeepJsonOptions {
+	/** Stop after passing this many characters, writing the member that crosses the limit whole. */
+	readonly limit?: number;
+}
+
 /** Levels past which {@link stringifyDeepJson} writes a value without the indentation it was asked for. */
 export const INDENTED_JSON_LEVELS = 1_000;
 
@@ -205,15 +211,18 @@ const JSON_PIECES_PER_CHUNK = 1024;
  * {@link stringifyDeepJson} runs this writer where `JSON.stringify` runs out
  * of stack, and a caller that knows a value is deep can call it directly.
  */
-export function stringifyJsonIteratively(value: unknown, options?: DeepJsonOptions): string | undefined {
+export function stringifyJsonIteratively(value: unknown, options?: IterativeJsonOptions): string | undefined {
 	const bigintAsString = options?.bigintAsString === true;
+	const limit = options?.limit ?? Number.POSITIVE_INFINITY;
 	const root = jsonValueOf(value, "");
 	if (!isJsonContainer(root)) return scalarJson(root, bigintAsString);
 	// The text so far: chunks of joined pieces, and the pieces since, so the engine holds a few
 	// long strings instead of one short string per value (millions for a long session's tree).
 	const chunks: string[] = [];
 	let parts: string[] = [];
+	let length = 0;
 	const write = (piece: string): void => {
+		length += piece.length;
 		parts.push(piece);
 		if (parts.length < JSON_PIECES_PER_CHUNK) return;
 		chunks.push(parts.join(""));
@@ -246,7 +255,7 @@ export function stringifyJsonIteratively(value: unknown, options?: DeepJsonOptio
 		}
 	};
 	enter(root);
-	while (stack.length > 0) {
+	while (stack.length > 0 && length <= limit) {
 		const frame = stack[stack.length - 1]!;
 		if (frame.index === frame.length) {
 			write(frame.keys ? "}" : "]");
