@@ -28,19 +28,9 @@ mod stack;
 #[cfg(any(feature = "util.awk", feature = "util.perl"))]
 mod deep;
 mod stdio;
-/// The shell's locale categories, shared by the locale-aware utilities.
-#[cfg(any(
-	feature = "util.column",
-	feature = "util.date",
-	feature = "util.df",
-	feature = "util.du",
-	feature = "util.env",
-	feature = "util.fold",
-	feature = "util.grep",
-	feature = "util.sed",
-	feature = "util.sort",
-	feature = "util.uniq"
-))]
+/// The shell's locale categories, shared by the locale-aware utilities, and
+/// the GNU name quoting [`extras`] re-exports for the shell's own commands
+/// (`timeout`, `nohup`): compiled in every build, as `extras` is.
 mod locale;
 /// GNU `QUOTING_STYLE` names, shared by the utilities that honor them.
 #[cfg(any(feature = "util.du", feature = "util.env"))]
@@ -49,13 +39,16 @@ mod quoting_style;
 #[cfg(any(
 	feature = "util.awk",
 	feature = "util.date",
+	feature = "util.diff",
 	feature = "util.direnv",
 	feature = "util.du",
 	feature = "util.file",
+	feature = "util.find",
 	feature = "util.fswatch",
 	feature = "util.ls",
 	feature = "util.perl",
 	feature = "util.rsync",
+	feature = "util.stat",
 	feature = "util.tar",
 	feature = "util.touch",
 	feature = "util.uptime"

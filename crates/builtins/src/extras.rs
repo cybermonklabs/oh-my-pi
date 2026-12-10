@@ -174,68 +174,49 @@ struct Extra {
 	lacks: LacksFn,
 }
 
-fn utility<U: Utility>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_utility::<U>(invocation))
-}
-
-fn async_utility<U: AsyncUtility>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_async_utility::<U>(invocation))
-}
-
-fn process<P: Process>(invocation: Invocation) -> BoxFuture<'static, i32> {
-	Box::pin(run_process::<P>(invocation))
-}
-
-/// clap's verdict on `argv`: an option the parser does not know.
-fn unknown_argument<T: clap::Parser>(argv: &[std::ffi::OsString]) -> bool {
-	matches!(T::try_parse_from(argv), Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument)
-}
-
-fn utility_lacks<U: Utility>(argv: Vec<OsString>) -> bool {
-	utility_lacks_with::<U>(argv, |_| false)
-}
-
-fn utility_lacks_with<U: Utility>(argv: Vec<OsString>, unsupported: impl FnOnce(&U) -> bool) -> bool {
-	U::DEFERS_TO_PATH
-		&& U::rewrite_argv(argv).is_ok_and(|argv| {
-			match U::try_parse_from(argv) {
-				Ok(parsed) => unsupported(&parsed),
-				Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
-			}
-		})
-}
-
-fn async_utility_lacks<U: AsyncUtility>(argv: Vec<OsString>) -> bool {
-	U::rewrite_argv(argv)
-		.is_ok_and(|argv| unknown_argument::<U>(&argv))
-}
-
-fn process_lacks<P: Process>(argv: Vec<OsString>) -> bool {
-	match P::try_parse_from(P::rewrite_argv(argv)) {
-		Ok(parsed) => parsed.lacks_option(),
+/// clap's verdict on `argv` for the parser `T` of an extra: an option it does
+/// not know, or, once `argv` parses, what `unsupported` finds in it. Every
+/// kind of row asks this, so it is compiled whichever kinds the enabled
+/// features name; each kind's own adapters are written in its arm of
+/// `extra_row!`.
+fn parser_lacks<T: clap::Parser>(argv: Vec<OsString>, unsupported: impl FnOnce(&T) -> bool) -> bool {
+	match T::try_parse_from(argv) {
+		Ok(parsed) => unsupported(&parsed),
 		Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
 	}
 }
 
+/// One row of the table. A kind's adapters live in its arm, so a build has
+/// only those of the kinds its features compile.
 macro_rules! extra_row {
 	(utility, $name:literal, $ty:path) => {
 		Extra {
 			name: $name,
 			kind:  ExtraKind::Utility { runs_commands: <$ty as Utility>::RUNS_COMMANDS },
-			run:   utility::<$ty>,
-			lacks: utility_lacks::<$ty>,
+			run:   |invocation| Box::pin(run_utility::<$ty>(invocation)),
+			lacks: |argv| {
+				<$ty as Utility>::DEFERS_TO_PATH
+					&& <$ty as Utility>::rewrite_argv(argv).is_ok_and(|argv| parser_lacks::<$ty>(argv, |_| false))
+			},
 		}
 	};
 	(async_utility, $name:literal, $ty:path) => {
 		Extra {
 			name: $name,
 			kind:  ExtraKind::Utility { runs_commands: <$ty as AsyncUtility>::RUNS_COMMANDS },
-			run:   async_utility::<$ty>,
-			lacks: async_utility_lacks::<$ty>,
+			run:   |invocation| Box::pin(run_async_utility::<$ty>(invocation)),
+			lacks: |argv| {
+				<$ty as AsyncUtility>::rewrite_argv(argv).is_ok_and(|argv| parser_lacks::<$ty>(argv, |_| false))
+			},
 		}
 	};
 	(process, $name:literal, $ty:path) => {
-		Extra { name: $name, kind: ExtraKind::Process, run: process::<$ty>, lacks: process_lacks::<$ty> }
+		Extra {
+			name: $name,
+			kind:  ExtraKind::Process,
+			run:   |invocation| Box::pin(run_process::<$ty>(invocation)),
+			lacks: |argv| parser_lacks::<$ty>(<$ty as Process>::rewrite_argv(argv), <$ty as Process>::lacks_option),
+		}
 	};
 }
 
@@ -277,7 +258,9 @@ pub fn kind(name: &str) -> Option<ExtraKind> {
 pub fn lacks_option(name: &str, argv: Vec<OsString>) -> bool {
 	#[cfg(all(feature = "util.chmod", target_os = "macos"))]
 	if name == chmod::Chmod::NAME {
-		return utility_lacks_with(argv, chmod::Chmod::has_acl_mode);
+		return <chmod::Chmod as Utility>::DEFERS_TO_PATH
+			&& <chmod::Chmod as Utility>::rewrite_argv(argv)
+				.is_ok_and(|argv| parser_lacks::<chmod::Chmod>(argv, chmod::Chmod::has_acl_mode));
 	}
 	find(name).is_some_and(|extra| (extra.lacks)(argv))
 }
@@ -303,15 +286,21 @@ pub async fn run(invocation: Invocation) -> i32 {
 
 #[cfg(test)]
 mod tests {
+	#[cfg(any(feature = "util.cat", feature = "util.sleep"))]
+	use std::time::Duration;
 	use std::{
 		ffi::OsString,
 		io::{PipeReader, PipeWriter, Read as _, Write as _},
-		time::Duration,
 	};
 
+	#[cfg(any(feature = "util.cat", feature = "util.sleep"))]
 	use tokio_util::sync::CancellationToken;
 
-	use super::{ExtraKind, Fd, Invocation, extras, kind, lacks_option, run};
+	#[cfg(any(feature = "util.cat", feature = "util.ps", feature = "util.xargs"))]
+	use super::ExtraKind;
+	use super::{Fd, Invocation, extras, kind, run};
+	#[cfg(any(all(feature = "util.cat", feature = "util.ps"), feature = "util.basename"))]
+	use super::lacks_option;
 
 	/// An invocation of `argv` with pipes on fds 0, 1, and 2 and no shell.
 	/// Returns it with the write end of stdin and the read ends of stdout
@@ -344,6 +333,7 @@ mod tests {
 		(code, read_all(stdout), read_all(stderr))
 	}
 
+	#[cfg(any(all(feature = "util.cat", feature = "util.ps"), feature = "util.basename"))]
 	fn argv(args: &[&str]) -> Vec<OsString> {
 		args.iter().map(OsString::from).collect()
 	}

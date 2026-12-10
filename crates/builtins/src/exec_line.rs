@@ -3,10 +3,9 @@
 //! environment and POSIX's 2048 bytes of headroom (Windows: `CreateProcess`'s
 //! 32767-character command line).
 
-use std::{
-	ffi::{OsStr, OsString},
-	io,
-};
+use std::ffi::OsStr;
+#[cfg(any(feature = "util.fd", feature = "util.find"))]
+use std::{ffi::OsString, io};
 
 /// What an argument takes besides its string: its `argv` pointer on Unix;
 /// nothing on Windows, where the command line is one string.
@@ -52,13 +51,16 @@ pub fn system_room<K: AsRef<OsStr>, V: AsRef<OsStr>>(_env: impl IntoIterator<Ite
 }
 
 /// A command line filled argument by argument; it refuses any argument that
-/// would not fit in one `exec` under this process's environment.
+/// would not fit in one `exec` under this process's environment. `xargs`
+/// sizes its lines with [`system_room`] and [`string_size`] alone.
+#[cfg(any(feature = "util.fd", feature = "util.find"))]
 pub struct ExecLine {
 	argv: Vec<OsString>,
 	/// What is left of the room.
 	room: usize,
 }
 
+#[cfg(any(feature = "util.fd", feature = "util.find"))]
 impl ExecLine {
 	/// `program` alone.
 	pub fn new(program: impl Into<OsString>) -> Self {
@@ -68,6 +70,7 @@ impl ExecLine {
 	}
 
 	/// Whether `args` would all fit.
+	#[cfg(feature = "util.fd")]
 	pub fn fits<'a>(&self, args: impl IntoIterator<Item = &'a OsStr>) -> bool {
 		args.into_iter().map(cost).sum::<usize>() <= self.room
 	}
@@ -101,10 +104,12 @@ impl ExecLine {
 }
 
 /// What `arg` takes of the room.
+#[cfg(any(feature = "util.fd", feature = "util.find"))]
 fn cost(arg: &OsStr) -> usize {
 	string_size(arg) + ARG_OVERHEAD
 }
 
+#[cfg(any(feature = "util.fd", feature = "util.find"))]
 fn too_long() -> io::Error {
 	#[cfg(unix)]
 	return io::Error::from_raw_os_error(libc::E2BIG);
