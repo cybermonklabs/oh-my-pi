@@ -3777,6 +3777,20 @@ describe("H2 resolver corrections", () => {
 				const root = await fixture(id, manifest);
 				const native = await outcome(() => nativeImport(path.join(nativeRoot, "entry.ts")));
 				const owned = await outcome(() => load(path.join(root, "entry.ts")));
+				if (variant === "unknown-type") {
+					// An unrecognized type decides no kind: native takes the file's own syntax, ES, and the loader's walk
+					// takes it as CommonJS. So the loader follows a twin whose nested manifest says commonjs. Under a
+					// module root this guards the boundary: a loader that skipped the nested manifest and took the root's
+					// module would give ES. Under a commonjs root the row cannot tell that boundary from inheritance.
+					expect(kindsOf(`${id}.native`), `${id}: setup: native gives the ES kind`).toEqual(["undefined"]);
+					const twinRoot = await fixture(`${id}.twin`, '{"type":"commonjs"}\n');
+					const twin = await outcome(() => nativeImport(path.join(twinRoot, "entry.ts")));
+					expect({ outcome: failureCategory(owned), kinds: kindsOf(id) }, `${id}: outcome and kind`).toEqual({
+						outcome: failureCategory(twin),
+						kinds: kindsOf(`${id}.twin`),
+					});
+					return;
+				}
 				expect({ outcome: failureCategory(owned), kinds: kindsOf(id) }, `${id}: outcome and kind`).toEqual({
 					outcome: failureCategory(native),
 					kinds: kindsOf(`${id}.native`),
@@ -4617,10 +4631,87 @@ describe("H2 CommonJS namespaces", () => {
 			].join("\n"),
 		};
 	}
+	/** The value that the loader's namespace lists for each getter that R1's sixth difference keeps. */
+	const keptGetterValues = { hidden: "number:4", hiddenBoom: "undefined:undefined" };
+	/**
+	 * One namespace fact with the names that R1's sixth difference keeps, which native leaves out, set aside
+	 * from its `names` and `named`. Every other fact stays as logged.
+	 */
+	function setAside(facts: unknown, kept: readonly string[]): unknown {
+		assert(isRecord(facts), "setup: a namespace fact is a record");
+		const { names, named } = facts;
+		return {
+			...facts,
+			names: Array.isArray(names) ? names.filter(name => !kept.includes(name)) : names,
+			named: isRecord(named)
+				? Object.fromEntries(Object.entries(named).filter(([key]) => !kept.includes(key)))
+				: named,
+		};
+	}
+	/** The value that one namespace fact lists for each kept name, or `null` where the import threw. */
+	function keptValues(facts: unknown, kept: readonly string[]): unknown {
+		assert(isRecord(facts), "setup: a namespace fact is a record");
+		const { named } = facts;
+		return isRecord(named) ? Object.fromEntries(kept.map(key => [key, named[key]])) : null;
+	}
 	for (const [shape, body] of Object.entries(unmarkedShapes))
 		for (const family of ["mtime", "omp-context"] as const)
 			it(`CJS-NOMARKER.${shape}/${family} a CommonJS file with no __esModule marker gives a static and a dynamic import native's outcome, names and values, and require native's exports`, async () => {
 				const id = `CJS-NOMARKER.${shape}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(unmarkedFiles(nativeId, body));
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const root = await writePackage(unmarkedFiles(id, body));
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				// R1's sixth difference keeps `hidden`, a getter that is not enumerable, which native leaves out: the
+				// comparison sets it aside, and the loader lists it in each namespace with its getter's value.
+				const keepsHidden = shape !== "walkable";
+				const loaderFacts = loggedFacts(id, "namespace");
+				expect(
+					keepsHidden ? loaderFacts.map(facts => setAside(facts, ["hidden"])) : loaderFacts,
+					`${id}: each import's outcome, names and values, and what require returns, as native`,
+				).toEqual(loggedFacts(nativeId, "namespace"));
+				if (keepsHidden)
+					expect(
+						loaderFacts.map(facts => keptValues(facts, ["hidden"])),
+						`${id}: each namespace lists hidden with its getter's value`,
+					).toEqual([{ hidden: keptGetterValues.hidden }, { hidden: keptGetterValues.hidden }]);
+			});
+
+	// CJS-PROXY. The same files with a Proxy as `module.exports`, over a plain object with no marker. Natively
+	// Bun never walks a Proxy from its structure. It takes the target's own names, non-enumerable ones
+	// included, leaves out `constructor` and reads each value through the `get` trap: a non-enumerable
+	// accessor of the target stays, and each value is the trap's, not the target's data value. A `get` trap
+	// that throws fails the import, static and dynamic, where a getter that throws gives `undefined`; so one
+	// cell shows where each value comes from and the other adds an own key whose trap throws.
+	/** For each own key the trap gives a value other than the target's; for `boom` it throws. */
+	const proxyHandler = [
+		"module.exports = new Proxy(target, {",
+		"\tget(object, key, receiver) {",
+		'\t\tif (key === "boom") throw new Error("boom");',
+		"\t\tconst value = Reflect.get(object, key, receiver);",
+		'\t\treturn Object.hasOwn(object, key) ? "get " + String(value) : value;',
+		"\t},",
+		"});",
+	];
+	/** The target. `plainHidden` is writable and configurable, so that the trap may give another value. */
+	const proxyTarget = [
+		'const target = { a: 1, constructor: "c" };',
+		'Object.defineProperty(target, "plainHidden", { value: 3, writable: true, configurable: true });',
+		'Object.defineProperty(target, "hidden", { get: () => 4, configurable: true });',
+	];
+	/** The body of both subjects, by cell: `throwing` adds an own `boom`. */
+	const proxyShapes = {
+		values: [...proxyTarget, ...proxyHandler],
+		throwing: [...proxyTarget, "target.boom = 0;", ...proxyHandler],
+	};
+	for (const [shape, body] of Object.entries(proxyShapes))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`CJS-PROXY.${shape}/${family} a CommonJS file whose module.exports is a Proxy with no __esModule marker gives a static and a dynamic import native's outcome, names and values, and require native's exports`, async () => {
+				const id = `CJS-PROXY.${shape}.${family}`;
 				const nativeId = `${id}.native`;
 				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
 				const nativeRoot = await writePackage(unmarkedFiles(nativeId, body));
@@ -4634,4 +4725,121 @@ describe("H2 CommonJS namespaces", () => {
 					`${id}: each import's outcome, names and values, and what require returns, as native`,
 				).toEqual(loggedFacts(nativeId, "namespace"));
 			});
+
+	// CJS-GETTER. A CommonJS file whose `module.exports` has an own getter that is not enumerable, `hidden`,
+	// beside the CJS-NOMARKER neighbours and `hiddenBoom`, a getter that is not enumerable and throws. Natively,
+	// with no marker, a static named import of `hidden` fails with a SyntaxError that names it, and each
+	// namespace leaves out both getters. R1's sixth difference keeps both as named exports: `hidden` with the
+	// value it returns and `hiddenBoom` with `undefined`, with no import throwing; every other name and value
+	// follows native. With an `__esModule` marker added, both getters follow native in both copies. Three files
+	// with one body, one for each way in: a static named import, a static namespace import and a dynamic import().
+	const hiddenBoom =
+		'Object.defineProperty(module.exports, "hiddenBoom", { get: () => { throw new Error("hiddenBoom"); } });';
+	/** The body of all three subjects, by the shape of `module.exports`. */
+	const getterShapes = {
+		object: [...unmarkedShapes.object, hiddenBoom],
+		function: [...unmarkedShapes.function, hiddenBoom],
+	};
+	/**
+	 * The three subjects, their two static importers and the entry. The entry labels each value as the
+	 * CJS-NOMARKER entry does, and records an import's error by its class and message, with each quoted
+	 * module specifier reduced to its file name: each copy has its own directory and key.
+	 */
+	function getterFiles(name: string, body: readonly string[]): Record<string, string> {
+		return {
+			"package.json": pkg(name, { type: undefined }),
+			"named.cjs": unmarkedSubject(name, "named", body),
+			"static.cjs": unmarkedSubject(name, "static", body),
+			"dynamic.cjs": unmarkedSubject(name, "dynamic", body),
+			"named.mjs": 'import { hidden } from "./named.cjs";\nexport { hidden };\n',
+			"importer.mjs": 'import * as namespace from "./static.cjs";\nexport { namespace };\n',
+			"e.mjs": [
+				`const log = ${ref(name)};`,
+				"const label = (value, exported) =>",
+				'\tvalue === exported ? "module.exports" : Object(value) === value ? typeof value : typeof value + ":" + String(value);',
+				"const failure = error => ({",
+				"\tclass: error?.constructor?.name ?? typeof error,",
+				"\tmessage: String(error?.message).replace(/'(?:[^']*\\/)?([^'/?]+)(?:\\?[^']*)?'/g, \"'$1'\"),",
+				"});",
+				"const ways = [",
+				'\t["named", "named", async () => (await import("./named.mjs")).hidden],',
+				'\t["namespace", "static", async () => (await import("./importer.mjs")).namespace],',
+				'\t["dynamic", "dynamic", () => import("./dynamic.cjs")],',
+				"];",
+				"for (const [way, file, reach] of ways) {",
+				"\tlet result = null;",
+				"\tlet error = null;",
+				"\ttry {",
+				"\t\tresult = await reach();",
+				"\t} catch (caught) {",
+				"\t\terror = failure(caught);",
+				"\t}",
+				"\tconst exported = error === null ? log.observations.find(item => item.file === file).exports : null;",
+				"\tconst value = key => label(Object.getOwnPropertyDescriptor(result, key)?.value, exported);",
+				'\tconst names = error === null && way !== "named" ? Object.keys(result).sort() : null;',
+				'\tconst named = names && Object.fromEntries(names.filter(key => key !== "default").map(key => [key, value(key)]));',
+				"\tconst outcome = { way, threw: error !== null, error };",
+				"\tconst facts =",
+				'\t\tway === "named"',
+				"\t\t\t? { ...outcome, value: error === null ? label(result, exported) : null }",
+				'\t\t\t: { ...outcome, names, named, default: names && value("default") };',
+				'\tlog.events.push({ file: "way", phase: "complete", facts });',
+				"}",
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+		};
+	}
+	for (const [shape, body] of Object.entries(getterShapes))
+		for (const marked of [false, true])
+			for (const family of ["mtime", "omp-context"] as const) {
+				const variant = marked ? "marked" : "unmarked";
+				const title = marked
+					? "with an __esModule marker, an own getter that is not enumerable follows native for a static named import, a namespace import and a dynamic import"
+					: "a CommonJS file with no __esModule marker keeps an own getter that is not enumerable as a named export for a static named import, a namespace import and a dynamic import, where native refuses it, and every other name and value as native";
+				it(`CJS-GETTER.${shape}.${variant}/${family} ${title}`, async () => {
+					const id = `CJS-GETTER.${shape}.${variant}.${family}`;
+					const nativeId = `${id}.native`;
+					const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+					const subjectBody = marked ? [...body, "module.exports.__esModule = true;"] : body;
+					const nativeRoot = await writePackage(getterFiles(nativeId, subjectBody));
+					const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+					expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+					const nativeFacts = loggedFacts(nativeId, "way");
+					const [nativeNamed, ...nativeNamespaces] = nativeFacts;
+					const nativeError = isRecord(nativeNamed) && isRecord(nativeNamed.error) ? nativeNamed.error : null;
+					expect(
+						nativeError?.class === "SyntaxError" && String(nativeError.message).includes("'hidden'"),
+						`${id}: setup: native's static named import fails with a SyntaxError that names hidden`,
+					).toBe(true);
+					const root = await writePackage(getterFiles(id, subjectBody));
+					const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+					expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+					const loaderFacts = loggedFacts(id, "way");
+					console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+					if (marked) {
+						expect(
+							loaderFacts,
+							`${id}: with the marker, each way in follows native, the named import's SyntaxError included`,
+						).toEqual(nativeFacts);
+					} else {
+						const kept = Object.keys(keptGetterValues);
+						const [loaderNamed, ...loaderNamespaces] = loaderFacts;
+						expect(loaderNamed, `${id}: the static named import loads and gives the getter's value`).toEqual({
+							way: "named",
+							threw: false,
+							error: null,
+							value: keptGetterValues.hidden,
+						});
+						expect(
+							loaderNamespaces.map(facts => setAside(facts, kept)),
+							`${id}: no import throws, and every other name and value of each namespace, default included, is native's`,
+						).toEqual(nativeNamespaces);
+						expect(
+							loaderNamespaces.map(facts => keptValues(facts, kept)),
+							`${id}: each namespace lists hidden with its getter's value and hiddenBoom with undefined`,
+						).toEqual([keptGetterValues, keptGetterValues]);
+					}
+				});
+			}
 });
