@@ -82,6 +82,7 @@
 		["NK-HINT-PATH/imports/js/typeless/E-same-mode", ["none"], "kind-open", ["D2.2"]],
 		["NK-HINT-PATH/imports/js/typeless/R", ["none"], "kind-open", ["D2.2"]],
 		["NK-HINT-PATH/imports/js/typeless/R-same-mode", ["none"], "kind-open", ["D2.2"]],
+		["NK-HINT-PATH/module-main/js/typeless/E", ["none"], "kind-open", ["D2.2"]],
 		["NK-HINT-PATH/module-main/js/typeless/R", ["none"], "kind-open", ["D2.2"]],
 		["NK-HINT-PATH/module-unknown-type/js/module/E", ["manifest-type:unrecognized"], "kind-open", ["D2.2"]],
 		["NK-HINT-PATH/module-unknown-type/js/module/R", ["manifest-type:unrecognized"], "kind-open", ["D2.2"]],

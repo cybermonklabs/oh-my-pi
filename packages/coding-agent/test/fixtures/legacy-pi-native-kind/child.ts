@@ -111,6 +111,8 @@ interface CellRecord {
 	/** The host `require.cache` keys of the file the cell's own reach starts from ({@link entryFileOf}). */
 	entryKeys: string[];
 	joined?: { outcomes: string[]; sameError: boolean };
+	/** All host cache keys inside the module/main import fixture, not a list of expected paths. */
+	selectedFiles?: string[];
 }
 
 const hostRequire = createRequire(import.meta.url);
@@ -462,6 +464,11 @@ async function observe(plan: ChildPlan, side: Side, loader: LoadLegacyPiModule |
 	record.completeCount = countEvents(rows, "complete");
 	record.recordKeys = cacheKeys(path.join(plan.root, plan.reached));
 	record.entryKeys = cacheKeys(path.join(plan.root, entryFileOf(plan)));
+	if (plan.route === "module-main" && plan.routeAcquisition === "import") {
+		record.selectedFiles = Object.keys(hostRequire.cache)
+			.filter(key => key.startsWith(`${plan.root}${path.sep}`))
+			.sort();
+	}
 	current = undefined;
 	console.log(`${CELL_MARKER}${JSON.stringify(record)}`);
 }
