@@ -200,6 +200,12 @@ export interface MessageCountOptions {
 	excludeEncryptedReasoning?: boolean;
 }
 
+/** Read only the optional resolution hint; the shared image guard does not validate it. */
+function imageDetail(image: object): ImageDetail {
+	const detail = "detail" in image ? image.detail : undefined;
+	return detail === "low" || detail === "high" || detail === "original" || detail === "auto" ? detail : undefined;
+}
+
 function byteEstimate(text: string): number {
 	return (Buffer.byteLength(text, "utf-8") + 3) >> 2;
 }
@@ -277,7 +283,7 @@ function messageCounterOptions(
 		image: image =>
 			isImageBlock(image)
 				? (imagePlaceholderTokens ??
-					estimateImageTokens(base64ImageSize(image.data), image.detail, frameBilling.rule))
+					estimateImageTokens(base64ImageSize(image.data), imageDetail(image), frameBilling.rule))
 				: 0,
 		// One snapcompact frame at the model's price for its pixel size; unreadable frames cost the ceiling.
 		frame: data => {
@@ -630,7 +636,8 @@ export class Tokenizer {
 				);
 				if (isImageBlock(file.image)) {
 					tokens +=
-						this.#imagePlaceholderTokens ?? this.imageTokens(base64ImageSize(file.image.data), file.image.detail);
+						this.#imagePlaceholderTokens ??
+						this.imageTokens(base64ImageSize(file.image.data), imageDetail(file.image));
 				}
 			}
 			return tokens;

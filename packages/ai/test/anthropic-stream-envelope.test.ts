@@ -1182,8 +1182,13 @@ describe("anthropic stream envelope handling", () => {
 	}, 30_000);
 
 	describe("demoted cross-model reasoning", () => {
-		// Gemini's reasoning crosses APIs and Kimi's signature cannot verify on official Anthropic,
-		// so both are demoted. Opus signed its own turn here: its unsigned block is the turn's own.
+		// Native foreign thinking is dropped even on relocation opt-in. Only reasoning
+		// embedded in reply text can supply structured tool-result context. The target's
+		// signed native turn and visible note survive; its unsigned native trace does not.
+		const reasoningModel = { ...model, id: "claude-opus-4-5" };
+		const GEMINI_NATIVE = "native Gemini trace";
+		const KIMI_NATIVE = "native Kimi trace";
+		const OWN_UNSIGNED_NATIVE = "unsigned native own trace";
 		const GEMINI_SPEC = "- `src/migrate.ts:12`: `schemaVersion = 3`";
 		const KIMI_SPEC = "- `src/index.ts:44`: `dropLegacyIndex()` runs after copy";
 		const CODEX_SPEC = "- `src/codex.ts:8`: `batchSize = 64`";
@@ -1226,7 +1231,8 @@ describe("anthropic stream envelope handling", () => {
 					"google",
 					"gemini-3-pro-preview",
 					[
-						{ type: "thinking", thinking: `WHOA!\n${GEMINI_SPEC}` },
+						{ type: "thinking", thinking: GEMINI_NATIVE },
+						{ type: "text", text: `<think>\nWHOA!\n${GEMINI_SPEC}\n</think>` },
 						{ type: "text", text: "Gemini answer" },
 						{ type: "toolCall", id: "toolu_gem", name: "read", arguments: {} },
 					],
@@ -1239,7 +1245,8 @@ describe("anthropic stream envelope handling", () => {
 					"kimi-code",
 					"k3",
 					[
-						{ type: "thinking", thinking: KIMI_SPEC, thinkingSignature: "kimi-signature" },
+						{ type: "thinking", thinking: KIMI_NATIVE, thinkingSignature: "kimi-signature" },
+						{ type: "text", text: `<think>\n${KIMI_SPEC}\n</think>` },
 						{ type: "text", text: "Kimi answer" },
 						{ type: "toolCall", id: "toolu_kimi", name: "read", arguments: {} },
 					],
@@ -1247,9 +1254,10 @@ describe("anthropic stream envelope handling", () => {
 				),
 				resultOf("toolu_kimi", "index.ts contents"),
 				{ role: "user", content: "Check it", timestamp: 0 },
-				assistant("anthropic-messages", "anthropic", "claude-opus-4-5", [
+				assistant(reasoningModel.api, reasoningModel.provider, reasoningModel.id, [
 					{ type: "thinking", thinking: "opus signed plan", thinkingSignature: "sig_opus" },
-					{ type: "thinking", thinking: "opus unsigned note" },
+					{ type: "thinking", thinking: OWN_UNSIGNED_NATIVE },
+					{ type: "text", text: "opus unsigned note" },
 					{ type: "text", text: "Opus answer" },
 				]),
 				{ role: "user", content: "Ship it", timestamp: 0 },
@@ -1269,9 +1277,9 @@ describe("anthropic stream envelope handling", () => {
 			return JSON.stringify(calls[0]?.params);
 		};
 
-		it("reports relocated foreign reasoning blocks on a refused request", async () => {
+		it("reports relocated inline foreign reasoning on a refused request while dropping native traces", async () => {
 			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, {
+			const result = await streamAnthropic(reasoningModel, reasoningContext, {
 				client,
 				relocateDemotedReasoning: true,
 			}).result();
@@ -1281,6 +1289,11 @@ describe("anthropic stream envelope handling", () => {
 				expect(sent).toContain(reasoning);
 			}
 			expect(sent).not.toContain("WHOA");
+			for (const native of [GEMINI_NATIVE, KIMI_NATIVE, OWN_UNSIGNED_NATIVE, "kimi-signature"]) {
+				expect(sent).not.toContain(native);
+			}
+			expect(sent).toContain("opus signed plan");
+			expect(sent).toContain("sig_opus");
 			expect(result.errorMessage).toBe("Refusal (reasoning_extraction)");
 			expect(result.demotedReasoningBlocks).toBe(2);
 		});
@@ -1293,11 +1306,14 @@ describe("anthropic stream envelope handling", () => {
 			],
 		])("leaves foreign reasoning out %s and keeps a turn's own", async (_, options) => {
 			const { client, calls } = refusingClient();
-			const result = await streamAnthropic(model, reasoningContext, { client, ...options }).result();
+			const result = await streamAnthropic(reasoningModel, reasoningContext, { client, ...options }).result();
 
 			const sent = sentBody(calls);
 			expect(sent).not.toContain(GEMINI_SPEC);
 			expect(sent).not.toContain(KIMI_SPEC);
+			for (const native of [GEMINI_NATIVE, KIMI_NATIVE, OWN_UNSIGNED_NATIVE, "kimi-signature"]) {
+				expect(sent).not.toContain(native);
+			}
 			for (const kept of [
 				"Gemini answer",
 				"Kimi answer",
@@ -1389,7 +1405,7 @@ describe("anthropic stream envelope handling", () => {
 				explanation: null,
 				fallback_credit_token: "fct_carried",
 			});
-			const refused = await streamAnthropic(model, reasoningContext, {
+			const refused = await streamAnthropic(reasoningModel, reasoningContext, {
 				client: refusing.client,
 				relocateDemotedReasoning: true,
 			}).result();

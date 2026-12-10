@@ -271,6 +271,46 @@ test("charges blocked images and archive frames as their image placeholder text"
 	expect(tokenizer.countMessage(archived)).toBe(tokenizer.countMessage(summary) + tokenizer.countTokens(notice));
 });
 
+test.each<{ detail: unknown; expected: ImageContent["detail"] }>([
+	{ detail: "low", expected: "low" },
+	{ detail: "high", expected: "high" },
+	{ detail: "original", expected: "original" },
+	{ detail: "auto", expected: "auto" },
+	{ detail: undefined, expected: undefined },
+	{ detail: "unsupported", expected: undefined },
+	{ detail: 1, expected: undefined },
+	{ detail: {}, expected: undefined },
+])("prices unchecked message and file-mention images with detail $detail", ({ detail, expected }) => {
+	const tokenizer = new Tokenizer();
+	const image = { type: "image", data: IMAGE.data, detail };
+	const user = { role: "user", content: [], timestamp: 0 };
+	const mention = { role: "fileMention", files: [{ path: "screenshot.png", content: "" }], timestamp: 0 };
+	const count = (message: unknown) => tokenizer.countMessage(message as AgentMessage);
+	const pixels = tokenizer.imageTokens(null, expected);
+	expect(count({ ...user, content: [image] }) - count(user)).toBe(pixels);
+	expect(count({ ...mention, files: [{ ...mention.files[0], image }] }) - count(mention)).toBe(pixels);
+
+	const notice = "Image reading is disabled.";
+	const blocked = new Tokenizer(undefined, { imagePlaceholder: notice });
+	const blockedCount = (message: unknown) => blocked.countMessage(message as AgentMessage);
+	const placeholder = blocked.countTokens(notice);
+	expect(blockedCount({ ...user, content: [image] }) - blockedCount(user)).toBe(placeholder);
+	expect(blockedCount({ ...mention, files: [{ ...mention.files[0], image }] }) - blockedCount(mention)).toBe(
+		placeholder,
+	);
+});
+
+test("keeps distinct low and high pixel charges for unchecked image blocks", () => {
+	const tokenizer = new Tokenizer();
+	const count = (detail: "low" | "high") =>
+		tokenizer.countMessage({
+			role: "user",
+			content: [{ type: "image", data: IMAGE.data, detail }],
+			timestamp: 0,
+		} as unknown as AgentMessage);
+	expect(count("high")).toBeGreaterThan(count("low"));
+});
+
 // The coding-agent's app roles count what its `convertToLlm` sends for them: a `$` cell or `@file`
 // mention counted as free reads a large context as small; a `!!` run no request carries must count 0.
 describe("countMessage app roles", () => {
