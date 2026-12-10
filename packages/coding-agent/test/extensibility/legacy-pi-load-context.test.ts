@@ -5260,4 +5260,198 @@ describe("H2 package module field", () => {
 					nativeFacts,
 				);
 			});
+
+	// Computed imports from the nested CommonJS file that Bun refuses. Bun checks an import()'s options before
+	// it resolves the specifier, so invalid options give its TypeError whether or not the specifier resolves,
+	// and valid options leave the resolution error. A resolution error names the importing file: the native copy
+	// names `sub/c.cjs` by its plain path, and a load names it with its key's query.
+	interface CjsErrorCell {
+		readonly title: string;
+		/** What `sub/c.cjs` imports, built when the import runs. */
+		readonly specifier: string;
+		/** The options that `sub/c.cjs` builds when the import runs and passes to it, if any. */
+		readonly options?: unknown;
+		/** The fixture's files beside `sub/c.cjs`; the setup guard requires each to exist. */
+		readonly files: Readonly<Record<string, string>>;
+		/** Fixture paths that the setup guard requires to be absent. */
+		readonly absent?: readonly string[];
+		/** Native's outcome and error code, which the setup guard requires. */
+		readonly expected: { readonly outcome: string; readonly code: string | null };
+		/** Whether the error's message and stack name `sub/c.cjs`, plain in native's copy and keyed in a load. */
+		readonly namesImporter?: boolean;
+	}
+	const typeError = { outcome: "throws TypeError", code: null };
+	const notFound = { outcome: "throws ResolveMessage", code: "ERR_MODULE_NOT_FOUND" };
+	const cjsErrorCells: Readonly<Record<string, CjsErrorCell>> = {
+		"cjs-options-invalid-missing": {
+			title: "a computed import() with invalid options of a package that does not resolve from a nested CommonJS file gives native's TypeError",
+			specifier: "nopkg",
+			options: { with: 5 },
+			files: {},
+			expected: typeError,
+		},
+		"cjs-options-invalid-existing": {
+			title: "a computed import() with invalid options of an existing file outside the graph from a nested CommonJS file gives native's TypeError",
+			specifier: "./opt.mjs",
+			options: { with: 5 },
+			files: { "sub/opt.mjs": 'export const marker = "sub/opt.mjs";\n' },
+			expected: typeError,
+		},
+		"cjs-options-valid-missing": {
+			title: "a computed import() with valid options of a package that does not resolve from a nested CommonJS file gives native's resolution error",
+			specifier: "nopkg",
+			options: { with: { type: "json" } },
+			files: {},
+			expected: notFound,
+		},
+		"cjs-message-missing": {
+			title: "a computed import() of a missing relative file from a nested CommonJS file gives native's error, whose message and stack name the file with its key",
+			specifier: "./missing.mjs",
+			files: {},
+			expected: notFound,
+			namesImporter: true,
+		},
+		"cjs-message-up": {
+			title: "a computed import() of a parent-relative file that exists only beside a nested CommonJS file gives native's error, whose message and stack name the file with its key",
+			specifier: "../up.mjs",
+			files: { "sub/up.mjs": 'export const marker = "sub/up.mjs";\n' },
+			absent: ["up.mjs"],
+			expected: notFound,
+			namesImporter: true,
+		},
+	};
+	/** The extension and its nested CommonJS file, which records its computed import()'s outcome and error. */
+	function cjsErrorFiles(name: string, cell: CjsErrorCell): Record<string, string> {
+		// The specifier and the options, built when the import runs.
+		const computed = `${JSON.stringify(cell.specifier.split("/"))}.join("/")`;
+		const options = cell.options === undefined ? "" : `, JSON.parse(${JSON.stringify(JSON.stringify(cell.options))})`;
+		return {
+			"package.json": pkg(name),
+			"e.mjs": [
+				'import cjsReach from "./sub/c.cjs";',
+				"const facts = await cjsReach();",
+				`${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+			"sub/c.cjs": [
+				"module.exports = async () => {",
+				"\ttry {",
+				`\t\tconst loaded = await import(${computed}${options});`,
+				'\t\treturn { outcome: typeof loaded.marker === "string" ? loaded.marker : "loaded without a marker", code: null };',
+				"\t} catch (error) {",
+				"\t\treturn {",
+				'\t\t\toutcome: "throws " + (error?.constructor?.name ?? typeof error),',
+				"\t\t\tcode: error?.code ?? null,",
+				"\t\t\tmessage: String(error?.message),",
+				"\t\t\tstack: String(error?.stack),",
+				"\t\t};",
+				"\t}",
+				"};",
+				"",
+			].join("\n"),
+			...cell.files,
+		};
+	}
+	for (const [cellName, cell] of Object.entries(cjsErrorCells))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`C-MODULE-FIELD.${cellName}/${family} ${cell.title}`, async () => {
+				const id = `C-MODULE-FIELD.${cellName}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const outcomeOf = (facts: Mod) => ({ outcome: facts.outcome, code: facts.code });
+				// The path of `sub/c.cjs` alone in native's copy, and followed by the load's key in the loader's.
+				const plainImporter = (base: string) => new RegExp(`${RegExp.escape(path.join(base, "sub/c.cjs"))}(?!\\?)`);
+				const keyedImporter = (base: string) =>
+					new RegExp(`${RegExp.escape(path.join(base, "sub/c.cjs"))}\\?${family}=\\d+`);
+				const nativeRoot = await writePackage(cjsErrorFiles(nativeId, cell));
+				const root = await writePackage(cjsErrorFiles(id, cell));
+				for (const base of [nativeRoot, root]) {
+					for (const file of Object.keys(cell.files))
+						expect(fs.existsSync(path.join(base, file)), `${id}: setup: ${file} exists`).toBe(true);
+					for (const file of cell.absent ?? [])
+						expect(fs.existsSync(path.join(base, file)), `${id}: setup: ${file} does not exist`).toBe(false);
+				}
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const [nativeFacts] = loggedFacts(nativeId, "reaches");
+				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+				expect(outcomeOf(nativeFacts), `${id}: setup: native's outcome and error code`).toEqual(cell.expected);
+				if (cell.namesImporter) {
+					expect(String(nativeFacts.message), `${id}: setup: native's message names sub/c.cjs`).toMatch(
+						plainImporter(nativeRoot),
+					);
+					expect(String(nativeFacts.stack), `${id}: setup: native's stack names sub/c.cjs`).toMatch(
+						plainImporter(nativeRoot),
+					);
+				}
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				const [loaderFacts] = loggedFacts(id, "reaches");
+				assert(isRecord(loaderFacts), `${id}: setup: the load logs its reaches`);
+				console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+				expect(outcomeOf(loaderFacts), `${id}: the outcome and error code are native's`).toEqual(
+					outcomeOf(nativeFacts),
+				);
+				if (cell.namesImporter) {
+					expect(String(loaderFacts.message), `${id}: the message names sub/c.cjs with the load's key`).toMatch(
+						keyedImporter(root),
+					);
+					expect(String(loaderFacts.stack), `${id}: the stack names sub/c.cjs with the load's key`).toMatch(
+						keyedImporter(root),
+					);
+				}
+			});
+
+	// TypeBox is host-served: an ES file's import of it gets the host's module. A computed import() of it from
+	// the nested CommonJS file must give that same module. The fixture holds a small package of that name, so
+	// that the native copy, which has no host, loads one module for both reaches.
+	function typeBoxFiles(name: string): Record<string, string> {
+		return {
+			"package.json": pkg(name),
+			"node_modules/@sinclair/typebox/package.json": JSON.stringify({
+				name: "@sinclair/typebox",
+				version: "1.0.0",
+				main: "index.mjs",
+			}),
+			"node_modules/@sinclair/typebox/index.mjs": 'export const marker = "fixture typebox";\n',
+			"e.mjs": [
+				'import * as staticNs from "@sinclair/typebox";',
+				'import cjsReach from "./sub/c.cjs";',
+				"const facts = { cjsSame: await cjsReach(staticNs) };",
+				`${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+			"sub/c.cjs": [
+				"module.exports = async staticNs => {",
+				"\ttry {",
+				`\t\treturn (await import(${JSON.stringify(["@sinclair", "typebox"])}.join("/"))) === staticNs;`,
+				"\t} catch (error) {",
+				'\t\treturn "throws " + (error?.constructor?.name ?? typeof error);',
+				"\t}",
+				"};",
+				"",
+			].join("\n"),
+		};
+	}
+	for (const family of ["mtime", "omp-context"] as const)
+		it(`C-MODULE-FIELD.cjs-typebox/${family} a computed import() of TypeBox from a nested CommonJS file gives the module of the ES entry's static import`, async () => {
+			const id = `C-MODULE-FIELD.cjs-typebox.${family}`;
+			const nativeId = `${id}.native`;
+			const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+			const nativeRoot = await writePackage(typeBoxFiles(nativeId));
+			const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+			expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+			const [nativeFacts] = loggedFacts(nativeId, "reaches");
+			assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+			expect(nativeFacts, `${id}: setup: native's two reaches give one module`).toEqual({ cjsSame: true });
+			const root = await writePackage(typeBoxFiles(id));
+			const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+			expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+			const [loaderFacts] = loggedFacts(id, "reaches");
+			assert(isRecord(loaderFacts), `${id}: setup: the load logs its reaches`);
+			console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+			expect(loaderFacts, `${id}: the computed import gives the static import's module`).toEqual(nativeFacts);
+		});
 });
