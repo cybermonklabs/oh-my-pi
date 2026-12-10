@@ -1,3 +1,5 @@
+import { isProviderCatalogEndpointUrl } from "../compat/catalog-endpoint";
+import { isGeneratedProvider } from "../models";
 import { providerEntry } from "../compat/providers";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
@@ -341,7 +343,14 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			// v4: rows cached before discovery dropped Fusion pairings and folded
 			// `-fast` lanes into `priorityLane` list 1000+ duplicate rows.
 			return "devin:models-v4";
-		default:
-			return providerId;
+		default: {
+			const baseUrl = options.baseUrl?.trim().replace(/\/+$/, "");
+			// Only redirected generated providers get an endpoint-scoped namespace.
+			// Local/custom providers keep the id their own manager writes.
+			if (!baseUrl || !isGeneratedProvider(providerId) || isProviderCatalogEndpointUrl(providerId, baseUrl)) {
+				return providerId;
+			}
+			return `${providerId}:models-v1:${Bun.hash(baseUrl).toString(36)}`;
+		}
 	}
 }

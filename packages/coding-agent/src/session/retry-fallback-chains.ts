@@ -403,7 +403,17 @@ export function validateRetryFallbackChains(
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
 				} else if (
 					!resolveRoutedModelSelector(modelRegistry, parsedKey.raw) &&
-					!isDiscoveryPending(parsedKey.provider)
+					!isDiscoveryPending(parsedKey.provider) &&
+					!(
+						!modelRegistry.hasProvider(parsedKey.provider) &&
+						Array.isArray(chain) &&
+						chain.length > 0 &&
+						chain.every(
+							selector =>
+								typeof selector === "string" &&
+								resolveRoutedModelSelector(modelRegistry, selector) !== undefined,
+						)
+					)
 				) {
 					report(`retry.fallbackChains key references unknown model: ${key}`);
 				}

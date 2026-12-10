@@ -615,6 +615,8 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
+import { sessionModelRestoreMessage } from "./model-restore-error";
+import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./retired-session-model";
 import {
 	areCandidatesOf,
 	type ModelCandidates,
@@ -20386,7 +20388,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run and any in-flight turn has already been aborted (the target's models are
 	 * only known once its file is loaded). A session created with `allowSessionModelFallback` (and
 	 * `retry.modelFallback` on) instead keeps its current model and reports a
-	 * warning. Reloading the current session keeps the current model.
+	 * warning, except when the saved provider was removed and no exact
+	 * `retry.fallbackChains` key migrates it: that switch always refuses.
+	 * Reloading the current session keeps the current model.
 	 *
 	 * The target's routing inputs come with it, as at startup: the candidates its
 	 * list gave its requested model (`model-candidates`; that model restores without
@@ -20597,19 +20601,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: readModelCandidatesEntry(this.sessionManager.getBranchView());
 			this.#restoreRecordedCooldowns();
 			let targetModel = explicitModel;
+			let migratedThinkingLevel: ConfiguredThinkingLevel | undefined;
 			let modelFallbackWarning: string | undefined;
 			if (!targetModel && !options?.keepModel && targetModelStrings.length > 0) {
-				targetModel = await this.#resolveSessionModel(targetModelStrings, targetCandidates);
+				const restored = await this.#resolveSessionModel(targetModelStrings, targetCandidates);
+				if (restored && "refusedSelector" in restored) {
+					// A refused migration cannot replace the model on another session,
+					// but reloading this session must still keep its current model.
+					if (switchingToDifferentSession) {
+						throw new Error(sessionModelRestoreMessage(restored.refusedSelector, true));
+					}
+				} else {
+					targetModel = restored?.model;
+					migratedThinkingLevel = restored?.thinkingLevel;
+				}
 				if (!targetModel && switchingToDifferentSession) {
 					// Like startup resume: never hand the transcript to a model the
 					// session did not choose unless a UI can say so.
 					if (!this.#allowSessionModelFallback || !cfgRetryModelFallback.get(this.settings)) {
-						throw new Error(`Could not restore model ${targetModelStrings[0]}`);
+						throw new Error(sessionModelRestoreMessage(targetModelStrings[0], false));
 					}
 					const currentModel = this.model;
 					modelFallbackWarning = currentModel
 						? `Could not restore model ${targetModelStrings[0]}. Using ${currentModel.provider}/${currentModel.id}`
-						: `Could not restore model ${targetModelStrings[0]}`;
+						: sessionModelRestoreMessage(targetModelStrings[0], false);
 				}
 			}
 			// The candidates are the requested model's: the target's list's when the session now requests its model
@@ -20731,7 +20746,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? AUTO_THINKING
 						: (sessionContext.thinkingLevel as ThinkingLevel | undefined)
 					: defaultThinkingLevel;
-			this.#models.restoreThinkingLevel(restoredThinkingLevel);
+			this.#models.restoreThinkingLevel(migratedThinkingLevel ?? restoredThinkingLevel);
 			this.#models.restoreServiceTiers(
 				hasServiceTierEntry ? (sessionContext.serviceTier ?? {}) : configuredServiceTierByFamily,
 			);
@@ -20932,17 +20947,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * First restorable saved session model, resolved like startup resume: when
 	 * none is in the catalog, refresh the discovery-backed providers among them
-	 * once and retry. A saved model restores when it has configured auth, or, without a key, when it is the
-	 * requested model of `listed`, the candidates the transcript's list gave it: they serve while it has none.
+	 * once and retry, then migrate a removed provider through its exact model-key chain.
+	 * Only migrations override saved thinking with a selector suffix. A saved model
+	 * also restores without auth when it is the requested model of `listed`, whose
+	 * candidates serve it. A refused migration is returned so a reload can keep its model.
 	 */
-	async #resolveSessionModel(selectors: readonly string[], listed?: ModelCandidates): Promise<Model | undefined> {
-		const resolve = (): Model | undefined => {
+	async #resolveSessionModel(
+		selectors: readonly string[],
+		listed?: ModelCandidates,
+	): Promise<{ model: Model; thinkingLevel?: ConfiguredThinkingLevel } | { refusedSelector: string } | undefined> {
+		const resolveSelector = (selector: string): { model: Model } | undefined => {
+			const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
+			if (restored) return { model: restored.model };
+			if (listed === undefined) return undefined;
+			const unkeyed = resolveSessionModelSelector(this.#modelRegistry, selector, { requireAuth: false });
+			return unkeyed && areCandidatesOf(listed, unkeyed.model, this.#modelRegistry)
+				? { model: unkeyed.model }
+				: undefined;
+		};
+		const resolve = (): { model: Model } | undefined => {
 			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
-				if (restored) return restored.model;
-				if (listed === undefined) continue;
-				const unkeyed = resolveSessionModelSelector(this.#modelRegistry, selector, { requireAuth: false });
-				if (unkeyed && areCandidatesOf(listed, unkeyed.model, this.#modelRegistry)) return unkeyed.model;
+				const restored = resolveSelector(selector);
+				if (restored) return restored;
+				// Settle the preferred selector's discovery and migration before
+				// considering a model saved under an older role.
+				if (resolveRetiredSessionModel(this.#modelRegistry, this.settings, selector).kind !== "present") {
+					return undefined;
+				}
 			}
 			return undefined;
 		};
@@ -20953,9 +20984,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			selectors,
 			disabledProviderIds(this.settings),
 		);
-		if (providers.size === 0) return undefined;
-		await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
-		return resolve();
+		for (const selector of selectors) {
+			for (const provider of retiredSessionModelMigrationProviders(this.#modelRegistry, this.settings, selector)) {
+				providers.add(provider);
+			}
+		}
+		if (providers.size > 0) {
+			await this.#modelRegistry.refreshDiscoverableProviders(providers, "online-if-uncached");
+			const discovered = resolve();
+			if (discovered) return discovered;
+		}
+		for (const selector of selectors) {
+			const restored = resolveSelector(selector);
+			if (restored) return restored;
+			const resolution = resolveRetiredSessionModel(this.#modelRegistry, this.settings, selector);
+			if (resolution.kind === "present") continue;
+			if (resolution.kind === "refused") return { refusedSelector: selector };
+			return resolution;
+		}
+		return undefined;
 	}
 
 	/**

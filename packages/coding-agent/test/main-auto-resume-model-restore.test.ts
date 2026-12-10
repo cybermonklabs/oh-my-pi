@@ -233,7 +233,8 @@ describe("implicit auto-resume model restoration", () => {
 			{
 				type: "notice",
 				level: "error",
-				message: "Could not restore model lost/missing",
+				message:
+					"Could not restore model lost/missing. Use --model to choose a model, or add a retry.fallbackChains key that maps the old selector to the new one.",
 				source: "session-model-restore",
 			},
 		]);

@@ -53,6 +53,7 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { isProviderCatalogEndpointUrl, providerOwnsModelId } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -100,6 +101,7 @@ import {
 	getBundledModels,
 	getBundledModelSlice,
 	getBundledProviders,
+	isGeneratedProvider,
 } from "@oh-my-pi/pi-catalog/models";
 import {
 	isCredentialScopedModelCacheProvider,
@@ -4372,9 +4374,10 @@ export class ModelRegistry {
 		const identity = getOAuthCredentialsForProvider(this.authStorage, descriptor.providerId).find(
 			credential => credential.access === apiKey,
 		);
+		const providerBaseUrl = this.#descriptorBaseUrl(descriptor.providerId);
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
-			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
+			baseUrl: providerBaseUrl,
 			fetch: this.#fetch,
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,
@@ -4382,7 +4385,52 @@ export class ModelRegistry {
 		};
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
-		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		let managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		const fetchVendorModels = managerOptions.fetchDynamicModels;
+		// Redirected vendors keep only their own model classes. Managers with an
+		// explicit namespace (aggregators and local servers) keep their full roster.
+		const isRedirectedBuiltIn =
+			providerBaseUrl !== undefined &&
+			fetchVendorModels !== undefined &&
+			managerOptions.cacheProviderId === undefined &&
+			isGeneratedProvider(descriptor.providerId) &&
+			!isProviderCatalogEndpointUrl(descriptor.providerId, providerBaseUrl);
+		if (isRedirectedBuiltIn) {
+			managerOptions = {
+				...managerOptions,
+				cacheProviderId: resolveModelCacheProviderId(descriptor.providerId, { baseUrl: providerBaseUrl }),
+				fetchDynamicModels: async signal => {
+					const models = await fetchVendorModels(signal);
+					if (!models) return null;
+					// A prefixed row has default metadata. If its bare id already
+					// exists, keep that richer row instead of replacing its image input.
+					const ownPrefix = `${descriptor.providerId}/`;
+					const bundledIds = new Set<string>();
+					for (const bundled of getBundledModels(descriptor.providerId)) {
+						while (sliceExpired()) await nextSlice();
+						bundledIds.add(bundled.id);
+					}
+					const bareIds = new Set<string>();
+					for (const model of models) {
+						while (sliceExpired()) await nextSlice();
+						if (!model.id.startsWith(ownPrefix)) bareIds.add(model.id);
+					}
+					const seen = new Set<string>();
+					const filtered: ModelSpec<Api>[] = [];
+					for (const model of models) {
+						while (sliceExpired()) await nextSlice();
+						const prefixed = model.id.startsWith(ownPrefix);
+						const id = prefixed ? model.id.slice(ownPrefix.length) : model.id;
+						if (!providerOwnsModelId(descriptor.providerId, id)) continue;
+						if (prefixed && (bundledIds.has(id) || bareIds.has(id))) continue;
+						if (seen.has(id)) continue;
+						seen.add(id);
+						filtered.push(id === model.id ? model : { ...model, id });
+					}
+					return filtered;
+				},
+			};
+		}
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
