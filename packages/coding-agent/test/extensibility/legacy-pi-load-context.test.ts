@@ -5152,4 +5152,112 @@ describe("H2 package module field", () => {
 					nativeFacts,
 				);
 			});
+
+	// A nested CommonJS file's computed import() of targets that are not package roots: a relative file and a
+	// `#imports` name of its own package, neither in the graph, and a bare package that the fixture lacks but
+	// that the loader's own module could find. Bun resolves each from `sub/c.cjs`'s own location, so it loads
+	// `sub/rel.mjs` and `sub/dep.mjs` and refuses the package; a resolution from any other place differs.
+	interface CjsComputedCell {
+		readonly title: string;
+		/** What `sub/c.cjs` imports, built when the import runs. */
+		readonly specifier: string;
+		/** The fixture's files beside `sub/c.cjs`; each loadable file exports a marker naming its path. */
+		readonly files: Readonly<Record<string, string>>;
+		/** What native's computed import() gives, which the setup guard requires. */
+		readonly target: string;
+		/** Whether the specifier must resolve from the loader module's own directory, which the setup guard checks. */
+		readonly fromLoader?: boolean;
+	}
+	const cjsComputedCells: Readonly<Record<string, CjsComputedCell>> = {
+		"cjs-relative": {
+			title: "a computed import() of a relative file outside the graph from a nested CommonJS file loads the file beside it, as native",
+			specifier: "./rel.mjs",
+			files: { "sub/rel.mjs": 'export const marker = "sub/rel.mjs";\n' },
+			target: "sub/rel.mjs",
+		},
+		"cjs-imports": {
+			title: "a computed import() of a #imports name from a nested CommonJS file loads the target of its own package's imports map, as native",
+			specifier: "#dep",
+			files: {
+				"sub/package.json": JSON.stringify({ imports: { "#dep": "./dep.mjs" } }),
+				"sub/dep.mjs": 'export const marker = "sub/dep.mjs";\n',
+			},
+			target: "sub/dep.mjs",
+		},
+		"cjs-loader-only": {
+			title: "a computed import() from a nested CommonJS file of a package that only the loader's own directory holds fails, as native",
+			// The loader requires this dependency itself, so it resolves from the loader module's directory.
+			specifier: "@babel/parser",
+			files: {},
+			target: "throws ResolveMessage",
+			fromLoader: true,
+		},
+	};
+	/** The extension, its nested CommonJS file and the cell's files; the ES entry only imports `sub/c.cjs`. */
+	function cjsComputedFiles(name: string, cell: CjsComputedCell): Record<string, string> {
+		// The specifier, built when the import runs.
+		const computed = `${JSON.stringify(cell.specifier.split("/"))}.join("/")`;
+		return {
+			"package.json": pkg(name),
+			"e.mjs": [
+				'import cjsReach from "./sub/c.cjs";',
+				"const settle = async reach => {",
+				"\ttry {",
+				"\t\treturn await reach();",
+				"\t} catch (error) {",
+				'\t\treturn "throws " + (error?.constructor?.name ?? typeof error);',
+				"\t}",
+				"};",
+				"const facts = { cjsComputed: await cjsReach(settle) };",
+				`${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+			"sub/c.cjs": [
+				"module.exports = settle =>",
+				"\tsettle(async () => {",
+				`\t\tconst loaded = await import(${computed});`,
+				'\t\treturn typeof loaded.marker === "string" ? loaded.marker : "loaded without a marker";',
+				"\t});",
+				"",
+			].join("\n"),
+			...cell.files,
+		};
+	}
+	for (const [cellName, cell] of Object.entries(cjsComputedCells))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`C-MODULE-FIELD.${cellName}/${family} ${cell.title}`, async () => {
+				const id = `C-MODULE-FIELD.${cellName}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				if (cell.fromLoader) {
+					let fromLoader: string | null = null;
+					try {
+						fromLoader = Bun.resolveSync(cell.specifier, path.dirname(UNREADABLE_LOADER));
+					} catch {
+						// The guard below names the failure.
+					}
+					expect(
+						typeof fromLoader,
+						`${id}: setup: ${cell.specifier} resolves from the loader module's directory`,
+					).toBe("string");
+				}
+				const nativeRoot = await writePackage(cjsComputedFiles(nativeId, cell));
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const [nativeFacts] = loggedFacts(nativeId, "reaches");
+				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+				expect(nativeFacts, `${id}: setup: native's computed import from sub/c.cjs gives ${cell.target}`).toEqual({
+					cjsComputed: cell.target,
+				});
+				const root = await writePackage(cjsComputedFiles(id, cell));
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				const [loaderFacts] = loggedFacts(id, "reaches");
+				assert(isRecord(loaderFacts), `${id}: setup: the load logs its reaches`);
+				console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+				expect(loaderFacts, `${id}: the computed import from sub/c.cjs gives native's outcome`).toEqual(
+					nativeFacts,
+				);
+			});
 });
