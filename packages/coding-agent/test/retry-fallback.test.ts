@@ -216,6 +216,15 @@ describe("retry fallback selector resolution", () => {
 		expect(expanded.web).toBeUndefined();
 	});
 
+	it("inherits the default chain for a role named __proto__ as an own chain", () => {
+		// If this regresses, a model role named `__proto__` gets no fallback chain, or the expanded chains take the
+		// default chain as their prototype.
+		const defaultChain = ["openai/gpt-4o-mini"];
+		const expanded = expandDefaultRetryFallbackChains({ default: defaultChain }, ["__proto__"]);
+		expect(Object.getOwnPropertyDescriptor(expanded, "__proto__")?.value).toBe(defaultChain);
+		expect(Object.getPrototypeOf(expanded)).toBe(Object.prototype);
+	});
+
 	const gemini = getBundledModel("google", "gemini-3.5-flash");
 	const base = "google/gemini-3.5-flash";
 	const low = `${base}:low`;

@@ -1,6 +1,6 @@
 //! JSON nested deeper than `serde_json` reads.
 //!
-//! `serde_json` parses at most 128 levels, and decoding a [`Value`] into
+//! `serde_json` parses at most 127 levels, and decoding a [`Value`] into
 //! another and dropping one both recurse once per level, which overflows the
 //! stack long before the tree of a long session ends: `get_tree` nests each
 //! entry two levels under its parent. [`parse`] builds a value on a stack of
@@ -81,8 +81,8 @@ pub fn drop_deep(value: Value) {
 }
 
 /// How many levels of arrays and objects `serde_json` reads and decodes at
-/// most.
-pub(crate) const SERDE_JSON_MAX_DEPTH: usize = 128;
+/// most: it refuses an array or object that opens 128 levels deep.
+pub(crate) const SERDE_JSON_MAX_DEPTH: usize = 127;
 
 /// Whether `value` nests more than `levels` levels of arrays and objects.
 pub(crate) fn nests_deeper_than(value: &Value, levels: usize) -> bool {
@@ -664,6 +664,36 @@ mod tests {
 				if let Ok(value) = parse(get_tree_answer(data).as_bytes()) {
 					drop_deep(value);
 					panic!("answer {index} was taken");
+				}
+			}
+		});
+	}
+
+	// If this regresses, a `get_tree` answer whose `tree` nests deeper than
+	// `serde_json` reads is taken with a member outside its `tree` that nests as
+	// deep as `serde_json` refuses, where the client documents a protocol error,
+	// or refused with one that nests as deep as `serde_json` reads.
+	#[test]
+	fn reads_as_deep_as_serde_json_outside_the_tree_of_a_get_tree_answer() {
+		on_a_reader_stack(|| {
+			let deep = deep();
+			// The deepest nesting `serde_json` reads, and the first it refuses.
+			let limit = SERDE_JSON_MAX_DEPTH;
+			for levels in [limit, limit + 1] {
+				// The answer and its `data` are the first two of these levels.
+				let pad = format!("{}{}", "[".repeat(levels - 2), "]".repeat(levels - 2));
+				let shallow = get_tree_answer(&format!(r#"{{"tree":[],"pad":{pad}}}"#));
+				let read = serde_json::from_str::<Value>(&shallow).is_ok();
+				assert_eq!(read, levels <= limit, "serde_json at {levels} levels");
+				// With a `tree` deeper than `serde_json` reads, `parse` reads the
+				// answer itself.
+				let text = get_tree_answer(&format!(r#"{{"tree":{deep},"pad":{pad}}}"#));
+				match parse(text.as_bytes()) {
+					Ok(value) => {
+						drop_deep(value);
+						assert!(read, "took {levels} levels outside the tree");
+					},
+					Err(_) => assert!(!read, "refused {levels} levels outside the tree"),
 				}
 			}
 		});

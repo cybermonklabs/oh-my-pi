@@ -120,7 +120,7 @@ pub enum Event {
 	Notification(RpcNotification),
 	/// A response whose id matched no pending call (one that timed out, among
 	/// others). Its `data` is `None` when it nested deeper than `serde_json`
-	/// reads (128 levels), as a long session's `get_tree` answer does: such a
+	/// reads (127 levels), as a long session's `get_tree` answer does: such a
 	/// value is dropped with [`drop_deep`](crate::drop_deep), since dropping it
 	/// by recursion would overflow the stack.
 	UnmatchedResponse(RpcResponse),

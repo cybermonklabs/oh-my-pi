@@ -438,8 +438,9 @@ fn prompt(message: &str) -> PromptCommand {
 }
 
 /// More entries than any limit a decoder once stopped at: `serde_json` reads
-/// 128 levels (64 entries, since `get_tree` nests each entry two levels under
-/// its parent), and decoding or dropping a `Value` recurses once per level.
+/// 127 levels (about 60 entries, since `get_tree` nests each entry two levels
+/// under its parent), and decoding or dropping a `Value` recurses once per
+/// level.
 const DEEP_CHAIN_ENTRIES: usize = 100_000;
 
 /// Writes, as `test/rpc-get-tree.test.ts` does, a session that is one chain of

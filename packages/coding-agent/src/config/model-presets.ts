@@ -21,7 +21,7 @@ import type { AgentSession } from "../session/agent-session";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
 import { cfgModelPresets, type ModelPreset } from "./model-settings";
-import type { Settings, SettingProvenance } from "./settings";
+import { setOwn, type Settings, type SettingProvenance } from "./settings";
 
 /** Preset names: a letter, then letters, digits, `-` or `_` (the model hub's role-name rule). */
 const PRESET_NAME_PATTERN = /^[a-zA-Z][\w-]*$/;
@@ -41,7 +41,7 @@ function parseModelPreset(raw: unknown): ModelPreset | string {
 	for (const role of Object.keys(roles)) {
 		const value = roles[role];
 		if (typeof value !== "string" || value.trim() === "") return `role \`${role}\` is not a model selector`;
-		modelRoles[role] = value;
+		setOwn(modelRoles, role, value);
 	}
 	const level = raw.defaultThinkingLevel;
 	if (level === undefined) return { modelRoles };
@@ -87,9 +87,9 @@ export function applyModelPresetOverrides(
 	// `null` tombstones hide roles from lower layers. The preset's record wins whole.
 	const roles: Record<string, string | null> = {};
 	for (const role of Object.keys(settings.getModelRoles())) {
-		if (!Object.hasOwn(preset.modelRoles, role)) roles[role] = null;
+		if (!Object.hasOwn(preset.modelRoles, role)) setOwn(roles, role, null);
 	}
-	Object.assign(roles, preset.modelRoles);
+	for (const [role, selector] of Object.entries(preset.modelRoles)) setOwn(roles, role, selector);
 	settings.overrideModelRolesWhole(roles, { untrusted: owned.source === "project" });
 	if (preset.defaultThinkingLevel !== undefined) {
 		cfgDefaultThinkingLevel.override(settings, preset.defaultThinkingLevel);
@@ -155,7 +155,7 @@ export function saveModelPreset(settings: Settings, name: string): ModelPreset {
 	}
 	const modelRoles: Record<string, string> = {};
 	for (const [role, selector] of Object.entries(settings.getModelRoles())) {
-		if (selector) modelRoles[role] = selector;
+		if (selector) setOwn(modelRoles, role, selector);
 	}
 	const preset: ModelPreset = { modelRoles, defaultThinkingLevel: cfgDefaultThinkingLevel.get(settings) };
 	cfgModelPresets.setEntry(settings, name, preset);

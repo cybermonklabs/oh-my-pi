@@ -81,7 +81,8 @@
 ### Fixed
 
 - Parked task subagents retain a spec digest and small revive cache instead of their whole spawn recipe and rendered peer roster. Warm revival reads the recipe and roster from the transcript, preserves process-local SDK schemas and per-model effort ceilings, and restores the run's settings writes over the live parent settings.
-- Warm subagent revival preserves explicit own-`undefined` settings writes, nested undefined members and own `__proto__` data keys without changing the settings object's prototype.
+- Warm subagent revival keeps a record setting's own `undefined` member that the stored spec's JSON drops, and an own `__proto__` key in such a record (a `__proto__` model role, say) as an own key without changing the record's prototype.
+- A model role named `__proto__` is no longer dropped: it is listed with the other model roles (role chains, per-call model grants, retry fallback chains, the model hub), survives an edit of another role, saves to and reloads from config.yml and model presets, inherits the default retry chain, and restores its model when a session resumes.
 - A refused live-session resend keeps its retry ownership when a rewrite is skipped and waits for queued-conflict recovery when that recovery takes over, instead of treating either outcome as a stored transcript.
 - A next-run steer does not count as a pending wake: it starts no turn by itself, so it no longer suppresses the stalled-waiter notice or makes a waiting agent expect an autonomous reply.
 - A late advisor concern below `advisor.continueSeverity` stays a visible card when only a next-run steer is queued. A deferred rule reminder whose injection left the queue no longer starts a turn for that held steer either.

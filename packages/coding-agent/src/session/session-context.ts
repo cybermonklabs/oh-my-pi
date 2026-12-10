@@ -15,7 +15,7 @@ import {
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, stringProperty } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import {
 	createBranchSummaryMessage,
@@ -208,7 +208,7 @@ export function getRestorableSessionModels(
 		return defaultModel ? [defaultModel] : [];
 	}
 
-	const roleModel = models[lastModelChangeRole];
+	const roleModel = stringProperty(models, lastModelChangeRole);
 	if (!roleModel) return defaultModel ? [defaultModel] : [];
 	if (!defaultModel || roleModel === defaultModel) return [roleModel];
 	return [roleModel, defaultModel];
@@ -520,7 +520,13 @@ export function buildSessionContext(
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
 				const role = entry.role ?? "default";
-				models[role] = entry.model;
+				// An own key: assigning a role named `__proto__` would set the map's prototype instead.
+				Object.defineProperty(models, role, {
+					value: entry.model,
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				});
 				if (role === "default") {
 					hasExplicitDefaultModel = true;
 				}
