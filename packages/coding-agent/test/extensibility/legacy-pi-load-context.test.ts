@@ -4379,13 +4379,17 @@ describe("H2 CommonJS host failures", () => {
 			});
 });
 
-// H2 CommonJS interop. An ES entry imports one CommonJS file statically and another by a dynamic
-// import(), then requires both; both files export the same value. Natively a truthy `__esModule` data
-// property gives an ES module's namespace: the marker is no name, and an own `default` is the default
-// export. A false marker, or one that an accessor defines, gives the plain CommonJS namespace: every
-// own name, with `module.exports` as the default. The native twin imports the same entry in an
-// isolated child with no Bun plugin. Each value is read through its property descriptor: a direct
-// read of a namespace's `__esModule` gave `undefined` in one of two identical native runs on this Bun.
+// H2 CommonJS interop. An ES importer imports CommonJS files statically and by a dynamic import(),
+// then requires them. Natively a truthy `__esModule` data property gives an ES module's namespace, whose
+// names leave out the marker and whose default is an own `default`, unless the package.json nearest the
+// CommonJS file has `"type": "module"`: Bun then ignores the marker. A false marker, or one that an
+// accessor defines, gives the plain CommonJS namespace: every own name, with `module.exports` as the
+// default. The shape-named cells keep the importer and its files in one `"type": "module"` package. The
+// crossed cells put a .mjs, a .js and a .ts importer in one package and their files in a nested package,
+// each package with `"type": "module"`, `"type": "commonjs"` or no type. Every expected value is the
+// native twin's: the same files imported in an isolated child with no Bun plugin. Each value is read
+// through its property descriptor: a direct read of a namespace's `__esModule` gave `undefined` in one
+// of two identical native runs on this Bun.
 describe("H2 CommonJS interop", () => {
 	/** The `module.exports` of both files, by marker shape. */
 	const markerShapes = {
@@ -4402,6 +4406,22 @@ describe("H2 CommonJS interop", () => {
 			"",
 		].join("\n");
 	}
+	/** The importer's observation of one subject: its namespace's names and values, and its require value. */
+	const observeSource = [
+		"const observe = (reach, ns, required) => {",
+		"\tconst exported = log.observations.find(item => item.file === reach).exports;",
+		"\tconst value = key => Object.getOwnPropertyDescriptor(ns, key)?.value;",
+		"\tconst names = Object.keys(ns);",
+		'\tconst fallback = value("default");',
+		"\treturn {",
+		"\t\treach,",
+		"\t\tnames,",
+		'\t\tdefault: fallback === exported ? "module.exports" : String(fallback),',
+		'\t\tnamed: Object.fromEntries(names.filter(key => key !== "default").map(key => [key, value(key)])),',
+		"\t\trequired: required === exported,",
+		"\t};",
+		"};",
+	];
 	function interopFiles(name: string, exportsExpression: string): Record<string, string> {
 		return {
 			"package.json": pkg(name),
@@ -4410,19 +4430,7 @@ describe("H2 CommonJS interop", () => {
 			"e.ts": [
 				'import * as staticNs from "./static.cjs";',
 				`const log = ${ref(name)};`,
-				"const observe = (reach, ns, required) => {",
-				"\tconst exported = log.observations.find(item => item.file === reach).exports;",
-				"\tconst value = key => Object.getOwnPropertyDescriptor(ns, key)?.value;",
-				"\tconst names = Object.keys(ns);",
-				'\tconst fallback = value("default");',
-				"\treturn {",
-				"\t\treach,",
-				"\t\tnames,",
-				'\t\tdefault: fallback === exported ? "module.exports" : String(fallback),',
-				'\t\tnamed: Object.fromEntries(names.filter(key => key !== "default").map(key => [key, value(key)])),',
-				"\t\trequired: required === exported,",
-				"\t};",
-				"};",
+				...observeSource,
 				'const dynamicNs = await import("./dynamic.cjs");',
 				'const staticFacts = observe("static", staticNs, require("./static.cjs"));',
 				'const dynamicFacts = observe("dynamic", dynamicNs, require("./dynamic.cjs"));',
@@ -4433,10 +4441,10 @@ describe("H2 CommonJS interop", () => {
 			].join("\n"),
 		};
 	}
-	function observed(id: string) {
+	function observed(id: string, subjects: readonly string[]) {
 		return {
 			namespaces: loggedFacts(id, "namespace"),
-			evaluations: ["static", "dynamic"].map(file => events(id, file).length),
+			evaluations: subjects.map(file => events(id, file).length),
 		};
 	}
 	for (const [shape, expression] of Object.entries(markerShapes))
@@ -4452,8 +4460,73 @@ describe("H2 CommonJS interop", () => {
 				const mod = await load(path.join(root, "e.ts"), family === "mtime" ? "default" : "memo");
 				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
 				expect(
-					observed(id),
+					observed(id, ["static", "dynamic"]),
 					`${id}: each namespace's names and values, what require returns and the evaluations, as native`,
-				).toEqual(observed(nativeId));
+				).toEqual(observed(nativeId, ["static", "dynamic"]));
 			});
+
+	// The crossed cells. One cell for each importer package type, file package type and key family holds
+	// the three importer extensions, the four shapes and both reaches, so that each cell needs one native
+	// child: 18 children rather than 54.
+	const packageTypes = ["module", "commonjs", "none"] as const;
+	type PackageType = (typeof packageTypes)[number];
+	const importerExtensions = ["mjs", "js", "ts"] as const;
+	/** Each subject of the crossed cells, `lib/<extension>-<shape>-<reach>.cjs`, in log order. */
+	const crossedSubjects = importerExtensions.flatMap(extension =>
+		Object.keys(markerShapes).flatMap(shape => [`${extension}-${shape}-static`, `${extension}-${shape}-dynamic`]),
+	);
+	function crossedFiles(name: string, importerType: PackageType, fileType: PackageType): Record<string, string> {
+		const files: Record<string, string> = {
+			"package.json": pkg(name, { type: importerType === "none" ? undefined : importerType }),
+			"lib/package.json": pkg(`${name}.lib`, { type: fileType === "none" ? undefined : fileType }),
+			"entry.mjs": [
+				...importerExtensions.map(extension => `await import("./e.${extension}");`),
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+		};
+		for (const extension of importerExtensions) {
+			const imports: string[] = [];
+			const dynamicImports: string[] = [];
+			const reports: string[] = [];
+			for (const [n, [shape, expression]] of Object.entries(markerShapes).entries()) {
+				const subject = (reach: string) => `${extension}-${shape}-${reach}`;
+				imports.push(`import * as static${n} from "./lib/${subject("static")}.cjs";`);
+				dynamicImports.push(`const dynamic${n} = await import("./lib/${subject("dynamic")}.cjs");`);
+				for (const reach of ["static", "dynamic"]) {
+					files[`lib/${subject(reach)}.cjs`] = interopSubject(name, subject(reach), expression);
+					reports.push(`report("${subject(reach)}", ${reach}${n}, require("./lib/${subject(reach)}.cjs"));`);
+				}
+			}
+			files[`e.${extension}`] = [
+				...imports,
+				`const log = ${ref(name)};`,
+				...observeSource,
+				"const report = (subject, ns, required) =>",
+				'\tlog.events.push({ file: "namespace", phase: "complete", facts: observe(subject, ns, required) });',
+				...dynamicImports,
+				...reports,
+				"",
+			].join("\n");
+		}
+		return files;
+	}
+	for (const importerType of packageTypes)
+		for (const fileType of packageTypes)
+			for (const family of ["mtime", "omp-context"] as const)
+				it(`CJS-ESMODULE.${importerType}-importer.${fileType}-file/${family} a CommonJS file's __esModule marker gives a .mjs, a .js and a .ts importer's static and dynamic imports native's namespace across two packages, and require native's exports`, async () => {
+					const id = `CJS-ESMODULE.${importerType}-importer.${fileType}-file.${family}`;
+					const nativeId = `${id}.native`;
+					const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+					const nativeRoot = await writePackage(crossedFiles(nativeId, importerType, fileType));
+					const native = await nativeChildImport(nativeRoot, "entry.mjs", nativeId);
+					expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+					const root = await writePackage(crossedFiles(id, importerType, fileType));
+					const mod = await load(path.join(root, "entry.mjs"), family === "mtime" ? "default" : "memo");
+					expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+					expect(
+						observed(id, crossedSubjects),
+						`${id}: each namespace's names and values, what require returns and the evaluations, as native`,
+					).toEqual(observed(nativeId, crossedSubjects));
+				});
 });
