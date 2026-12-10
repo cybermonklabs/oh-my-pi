@@ -13,8 +13,14 @@ export interface YieldDispatcher<P> {
 export interface YieldQueueOptions {
 	isStreaming: () => boolean;
 	injectStreaming?(msg: AgentMessage): void;
-	injectIdle(messages: AgentMessage[]): Promise<void>;
-	scheduleIdleFlush(run: () => Promise<void>): void;
+	/**
+	 * Delivers `messages` while no run streams; `signal` is the scheduled flush's: it aborts when the host cancels the
+	 * flush. Their receipts settle when it returns, unless it returns `"deferred"`: it then handed them to a path that
+	 * writes them to the transcript later, and each one's commit or discard hook settles its receipt there.
+	 */
+	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "deferred">;
+	/** Runs `run` as host-scheduled work, passing the signal that cancels it. */
+	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>): void;
 }
 
 type YieldFlushMode = "streaming" | "idle";
@@ -132,7 +138,7 @@ export class YieldQueue {
 		}
 	}
 
-	async flush(mode: YieldFlushMode): Promise<void> {
+	async flush(mode: YieldFlushMode, signal?: AbortSignal): Promise<void> {
 		if (mode === "idle") {
 			this.#idleFlushPending = false;
 		}
@@ -160,9 +166,14 @@ export class YieldQueue {
 		if (mode === "idle" && idleMessages.length > 0) {
 			for (const item of idleMessages) this.#attachEntrySettlement(item);
 			try {
-				await this.#options.injectIdle(idleMessages.map(item => item.message));
-				for (const item of idleMessages) {
-					(item.message as AgentMessage & { [ASIDE_MESSAGE_COMMIT]?: () => void })[ASIDE_MESSAGE_COMMIT]?.();
+				const injection = await this.#options.injectIdle(
+					idleMessages.map(item => item.message),
+					signal,
+				);
+				if (injection !== "deferred") {
+					for (const item of idleMessages) {
+						(item.message as AgentMessage & { [ASIDE_MESSAGE_COMMIT]?: () => void })[ASIDE_MESSAGE_COMMIT]?.();
+					}
 				}
 			} catch (error) {
 				const dispatchError = toError(error);
@@ -222,10 +233,10 @@ export class YieldQueue {
 		if (this.#idleFlushPending) return;
 		this.#idleFlushPending = true;
 		try {
-			this.#options.scheduleIdleFlush(async () => {
+			this.#options.scheduleIdleFlush(async signal => {
 				this.#idleFlushPending = false;
 				if (this.#options.isStreaming()) return;
-				await this.flush("idle");
+				await this.flush("idle", signal);
 			});
 		} catch (error) {
 			this.#idleFlushPending = false;
@@ -277,22 +288,36 @@ export class YieldQueue {
 	}
 
 	#attachEntrySettlement(built: BuiltMessage): void {
-		let settled = false;
-		Object.defineProperties(built.message, {
+		const { message } = built;
+		// The message stays in the agent's context for the session's life, and an idle flush holds
+		// `built` until the whole turn its injection started has ended. Once the message settles, the
+		// message, `built` and these hooks must no longer reach the entries: an entry's value can hold
+		// a finished job and everything that job references.
+		let pending: StoredEntry[] | undefined = built.entries;
+		const settle = (): StoredEntry[] | undefined => {
+			const entries = pending;
+			// Settled already. A saved hook called again must leave alone the hooks a later delivery of
+			// the same message object attached.
+			if (!entries) return undefined;
+			pending = undefined;
+			built.entries = [];
+			Reflect.deleteProperty(message, ASIDE_MESSAGE_COMMIT);
+			Reflect.deleteProperty(message, ASIDE_MESSAGE_DISCARD);
+			return entries;
+		};
+		Object.defineProperties(message, {
 			[ASIDE_MESSAGE_COMMIT]: {
 				configurable: true,
 				value: () => {
-					if (settled) return;
-					settled = true;
-					this.#resolveEntries(built.entries);
+					const entries = settle();
+					if (entries) this.#resolveEntries(entries);
 				},
 			},
 			[ASIDE_MESSAGE_DISCARD]: {
 				configurable: true,
 				value: (error: Error) => {
-					if (settled) return;
-					settled = true;
-					this.#rejectEntries(built.entries, error);
+					const entries = settle();
+					if (entries) this.#rejectEntries(entries, error);
 				},
 			},
 		});
