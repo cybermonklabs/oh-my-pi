@@ -88,7 +88,7 @@
 
 ### Fixed
 
-- Context hooks allocate less memory when processing long conversations without changing their message isolation
+- An extension's `context` hook again preserves native objects and shared references in shallow tool-result details
 - Eval-state notices no longer reread compacted message bodies on each context rebuild
 - Stored system prompts before the current compaction can leave memory, and append-only ones are not reread on resume
 - A session or task subagent that serves on a fallback model goes back to its requested model at the first turn after that model can serve again (its cooldown ended, its key present, its usage admitted, no hold of the turn's walk), in the same task with no new prompt, where it used to stay on the fallback until the run ended, which in an autonomous task lasted hours. The run on the fallback ends before that turn's request, with the turn's tool results, steers, follow-ups and asides recorded once, and the task goes on in a new run on the requested model with its own prompt, tools, prompt cache key and a history fitted to it (or a `context_overflow` stop that sends nothing). The route still stays fixed within each run; the return records no failure, cooldown, retry or `model_change`, and an aborted, capped or superseded session starts no new run for it. An advisor goes back to its requested model at its next batch, as before: each batch chooses its route and keeps it to the batch's end.

@@ -9,7 +9,7 @@ import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentMessage, type AgentTool, type AgentToolContext, runInToolCall } from "@oh-my-pi/pi-agent-core";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { isPerCallContextMessage, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -1170,6 +1170,16 @@ describe("ExtensionRunner", () => {
 			expect(isPerCallContextMessage(copied)).toBe(false);
 		});
 
+		const readToolResult = (details: unknown): ToolResultMessage => ({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "read a.ts" }],
+			details,
+			isError: false,
+			timestamp: 2,
+		});
+
 		// A tool result's details are any value the tool returned; a handler reading a Map in them must get a Map.
 		it("hands a handler the Map a tool result's details hold, not the `{}` a JSON copy leaves", async () => {
 			await Bun.write(
@@ -1191,20 +1201,133 @@ describe("ExtensionRunner", () => {
 				sessionManager,
 				modelRegistry,
 			);
-			const toolResult: AgentMessage = {
-				role: "toolResult",
-				toolCallId: "call-1",
-				toolName: "read",
-				content: [{ type: "text", text: "read a.ts" }],
-				details: { lines: new Map([["a.ts", 12]]) },
-				isError: false,
-				timestamp: 2,
-			};
+			const toolResult = readToolResult({ lines: new Map([["a.ts", 12]]) });
 
 			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, toolResult]);
 
 			const rewritten = projected[1];
 			expect(rewritten?.role === "toolResult" && rewritten.content).toEqual([{ type: "text", text: "a.ts has 12" }]);
+		});
+
+		it("keeps a shallow tool result's Map/plain aliases consistent without mutating history", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "context-details-alias.ts"),
+				`export default pi => pi.on("context", event => {
+					const message = event.messages.find(message => message.role === "toolResult");
+					message.details.shared.lines = 0;
+					message.details.files.set("b.ts", { lines: 3 });
+					message.content = [{ type: "text", text: "a.ts has " + message.details.files.get("a.ts").lines }];
+					return { messages: event.messages };
+				});`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const shared = { lines: 12 };
+			const details = { shared, files: new Map([["a.ts", shared]]) };
+			const toolResult = readToolResult(details);
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, toolResult]);
+
+			const rewritten = projected[1];
+			if (rewritten?.role !== "toolResult") throw new Error("Expected the tool result");
+			const copiedDetails = rewritten.details as typeof details;
+			expect(rewritten.content).toEqual([{ type: "text", text: "a.ts has 0" }]);
+			expect(copiedDetails.files.get("a.ts")).toBe(copiedDetails.shared);
+			expect(copiedDetails.shared).not.toBe(shared);
+			expect(shared.lines).toBe(12);
+			expect([...details.files]).toEqual([["a.ts", { lines: 12 }]]);
+			expect(toolResult.content).toEqual([{ type: "text", text: "read a.ts" }]);
+			expect(isPerCallContextMessage(rewritten)).toBe(true);
+			expect(isPerCallContextMessage(toolResult)).toBe(false);
+		});
+
+		it("preserves native Map, Date and Blob brands behind Object.prototype for context handlers", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "context-native-brands.ts"),
+				`export default pi => pi.on("context", async event => {
+					const message = event.messages.find(message => message.role === "toolResult");
+					const { files, at, blob } = message.details;
+					files.set("a.ts", 0);
+					at.setTime(2000);
+					message.content = [{
+						type: "text",
+						text: [files.get("a.ts"), at.getTime(), await blob.text()].join("|"),
+					}];
+					return { messages: event.messages };
+				});`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const details = {
+				files: new Map([["a.ts", 12]]),
+				at: new Date(1_000),
+				blob: new Blob(["a.ts"], { type: "text/plain" }),
+			};
+			for (const value of Object.values(details)) Object.setPrototypeOf(value, Object.prototype);
+			const toolResult = readToolResult(details);
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, toolResult]);
+
+			const rewritten = projected[1];
+			expect(rewritten?.role === "toolResult" && rewritten.content).toEqual([{ type: "text", text: "0|2000|a.ts" }]);
+			expect(Map.prototype.get.call(details.files, "a.ts")).toBe(12);
+			expect(Date.prototype.getTime.call(details.at)).toBe(1_000);
+			expect(await Blob.prototype.text.call(details.blob)).toBe("a.ts");
+			expect(toolResult.content).toEqual([{ type: "text", text: "read a.ts" }]);
+		});
+
+		it("keeps enumerable symbol tags and their raw values without marking untouched history per-call", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "context-symbol-tags.ts"),
+				`export default pi => pi.on("context", event => ({
+					messages: event.messages.map(message => ({ ...message })),
+				}));`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const tag = Symbol("context-tag");
+			const hidden = Symbol("hidden");
+			const state = { parsed: 3, parse: () => 3 };
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call-1",
+				name: "read",
+				arguments: { path: "a.ts" },
+				[tag]: state,
+			};
+			Object.defineProperty(toolCall, hidden, { value: "internal", enumerable: false });
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall], [tag]: "entry-1" };
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, assistant]);
+
+			const copy = projected[1];
+			if (copy?.role !== "assistant") throw new Error("Expected the assistant message");
+			const call = copy.content[0];
+			if (!call) throw new Error("Expected the tool call");
+			expect(call).not.toBe(toolCall);
+			expect(Reflect.get(copy, tag)).toBe("entry-1");
+			expect(Reflect.get(call, tag)).toBe(state);
+			expect(Object.hasOwn(call, hidden)).toBe(false);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+			expect(isPerCallContextMessage(assistant)).toBe(false);
 		});
 
 		// A tool result's details are any value the tool returned, and a live one can refer to itself. The handler's
@@ -1213,15 +1336,7 @@ describe("ExtensionRunner", () => {
 		const cyclicToolResult = (): AgentMessage => {
 			const details: Record<string, unknown> = { path: "a.ts" };
 			details.self = details;
-			return {
-				role: "toolResult",
-				toolCallId: "call-1",
-				toolName: "read",
-				content: [{ type: "text", text: "read a.ts" }],
-				details,
-				isError: false,
-				timestamp: 2,
-			};
+			return readToolResult(details);
 		};
 
 		it("keeps the copy a no-op handler leaves of tool result details that refer to themselves", async () => {

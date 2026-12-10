@@ -1,11 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-	cloneContainersKeepingSymbolKeys,
-	cloneJsonTree,
-	isStackOverflow,
-	structuredCloneDeep,
-	structuredCloneJSON,
-} from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, isStackOverflow, structuredCloneDeep, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 describe("cloneJsonTree", () => {
@@ -254,72 +248,4 @@ describe("structuredCloneJSON", () => {
 			keys: ["deep"],
 		});
 	}, 30_000);
-});
-
-describe("cloneContainersKeepingSymbolKeys", () => {
-	// A context hook may edit the messages it is given in place; the edit must not reach the session's history.
-	test("hands back a copy whose nested objects, arrays and Maps a write does not take back to the source", () => {
-		const source = {
-			content: [{ type: "text", text: "read a.ts" }],
-			details: { lines: new Map([["a.ts", 12]]) },
-		};
-
-		const copy = cloneContainersKeepingSymbolKeys(source);
-		copy.content[0]!.text = "rewritten";
-		copy.content.push({ type: "text", text: "noted" });
-		copy.details.lines.set("a.ts", 0);
-
-		expect(source).toEqual({
-			content: [{ type: "text", text: "read a.ts" }],
-			details: { lines: new Map([["a.ts", 12]]) },
-		});
-		expect(copy.details.lines).toBeInstanceOf(Map);
-	});
-
-	// A message's session entry id and a block's parse state are symbol-keyed tags `Bun.deepEquals` compares: a copy
-	// without them reads as changed, and a hook's untouched message leaves the cached prompt prefix.
-	test("keeps each container's enumerable symbol-keyed properties at every depth, with the same value", () => {
-		const tag = Symbol("tag");
-		const hidden = Symbol("hidden");
-		const state = { parsed: 3 };
-		const block: Record<string | symbol, unknown> = { type: "toolCall", [tag]: state };
-		Object.defineProperty(block, hidden, { value: "internal", enumerable: false });
-		const source = [{ role: "assistant", content: [block], [tag]: "entry-1" }];
-
-		const copy = cloneContainersKeepingSymbolKeys(source);
-		const copiedBlock = copy[0]!.content[0]!;
-
-		expect(copiedBlock).not.toBe(block);
-		expect(copy[0]![tag]).toBe("entry-1");
-		// The tag's value is the source's own object, not a copy of it.
-		expect(copiedBlock[tag]).toBe(state);
-		expect(Object.getOwnPropertySymbols(copiedBlock)).toEqual([tag]);
-		expect(Bun.deepEquals(copy, source)).toBe(true);
-	});
-
-	// A tool's details can share an object or refer to themselves; the copy must keep that shape, not copy the shared
-	// object twice or walk the cycle until memory runs out.
-	test("copies a shared object once and keeps a cycle a cycle", () => {
-		const shared = { path: "a.ts" };
-		const source: Record<string, unknown> = { first: shared, second: [shared] };
-		source.self = source;
-
-		const copy = cloneContainersKeepingSymbolKeys(source);
-
-		expect(copy.first).not.toBe(shared);
-		expect((copy.second as unknown[])[0]).toBe(copy.first);
-		expect(copy.self).toBe(copy);
-	});
-
-	// A tool call's arguments are any JSON, as deep as a transcript line nests; a recursive copy stops near 22,000
-	// levels and `structuredClone` near 40,000.
-	test("copies a chain nested 50,000 levels, and a write to the source's bottom does not reach the copy", () => {
-		const bottom = { leaf: "bottom" };
-		const source = nestedChain(bottom);
-
-		const copy = cloneContainersKeepingSymbolKeys(source);
-		bottom.leaf = "changed";
-
-		expect(nestingOf(copy)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
-	});
 });

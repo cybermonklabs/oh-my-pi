@@ -78,32 +78,8 @@ export function structuredCloneDeep<T>(value: T): T {
 		return structuredClone(value);
 	} catch (error) {
 		if (!isStackOverflow(error)) throw error;
-		return structuredCloneIteratively(value, false) as T;
+		return structuredCloneIteratively(value) as T;
 	}
-}
-
-/**
- * A copy of `value` that copies its arrays and plain objects and shares every
- * primitive, for a caller that hands a large value to code that may write to
- * it (a context hook's messages, before each provider request). Each array,
- * and each object whose prototype is `Object.prototype` or `null`, is copied
- * as {@link structuredCloneIteratively} copies it, on a stack of its own, so a
- * value of any depth is copied; a string is shared, where `structuredClone`
- * copies its text. Each of those copies also gets the own enumerable
- * symbol-keyed properties of its source (a message's session entry id, a
- * streamed tool call's parse state on its block), read when the walk meets the
- * source, before its string keys, and set with the same value, uncopied:
- * `structuredClone` drops them, and `Bun.deepEquals` compares them, so an
- * untouched copy equals its source. A non-enumerable one is left out. An
- * array or plain object met twice is copied once, so what they share stays
- * shared and a cycle through them stays a cycle. Any other object (a `Map`,
- * `Date`, class instance, typed array) is copied by a `structuredClone` call
- * of its own, which drops its symbol-keyed properties: a `Map`, `Date` or
- * typed array keeps its type and a class instance becomes a plain object. A
- * function or symbol under a string key throws its `DataCloneError`.
- */
-export function cloneContainersKeepingSymbolKeys<T>(value: T): T {
-	return structuredCloneIteratively(value, true) as T;
 }
 
 /** An array or plain object {@link structuredCloneIteratively} is filling: its source, its copy, and the source's keys from `index` on still to read. */
@@ -129,12 +105,9 @@ interface CloneFrame {
  * stays shared and a cycle through them stays a cycle. Each of those
  * `structuredClone` calls copies apart from the rest: an object both inside
  * one and elsewhere (a buffer two typed arrays view, say) is copied once for
- * each, and a value nested past its reach inside one still overflows. With
- * `keepSymbolKeys`, each array and plain object copied also gets the own
- * enumerable symbol-keyed properties of its source, read when the walk meets
- * it ({@link cloneContainersKeepingSymbolKeys}).
+ * each, and a value nested past its reach inside one still overflows.
  */
-function structuredCloneIteratively(root: unknown, keepSymbolKeys: boolean): unknown {
+function structuredCloneIteratively(root: unknown): unknown {
 	const copies = new Map<object, unknown>();
 	const stack: CloneFrame[] = [];
 	// An array or plain object is copied empty here and filled by the loop below, before the key after it is read.
@@ -151,12 +124,10 @@ function structuredCloneIteratively(root: unknown, keepSymbolKeys: boolean): unk
 			const array: unknown[] = [];
 			array.length = value.length;
 			stack.push({ source: value, copy: array, keys: Object.keys(value), index: 0 });
-			if (keepSymbolKeys) copyEnumerableSymbolKeys(value, array);
 			copy = array;
 		} else if (isJsonRecord(value)) {
 			const record: Record<string, unknown> = {};
 			stack.push({ source: value, copy: record, keys: Object.keys(value), index: 0 });
-			if (keepSymbolKeys) copyEnumerableSymbolKeys(value, record);
 			copy = record;
 		} else {
 			copy = structuredClone(value);
@@ -182,13 +153,6 @@ function structuredCloneIteratively(root: unknown, keepSymbolKeys: boolean): unk
 		}
 	}
 	return copy;
-}
-
-/** Sets each own enumerable symbol-keyed property of `source` on `copy`, with the same value. */
-function copyEnumerableSymbolKeys(source: object, copy: object): void {
-	for (const key of Object.getOwnPropertySymbols(source)) {
-		if (Object.prototype.propertyIsEnumerable.call(source, key)) Reflect.set(copy, key, Reflect.get(source, key));
-	}
 }
 
 /** {@link cloneJsonTree} of `value`, an object `path` is inside of; each child object is a nested step. */
