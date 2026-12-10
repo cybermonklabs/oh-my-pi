@@ -1156,23 +1156,36 @@ mod unix {
 	/// The user a test acts as where it needs one that is not root.
 	const OTHER: libc::uid_t = 65534;
 
-	/// While it lives, this process's effective user is `uid`; root again
-	/// after. For a test in a process of its own that runs as root.
-	struct ActAs;
+	/// While it lives, this process's effective user is `uid`; after, the
+	/// one it replaced, also when a panic ends its scope. For a test in a
+	/// process of its own that runs as root: its saved user stays root, so
+	/// it may act as root again while it acts as another user.
+	struct ActAs(libc::uid_t);
 
 	impl ActAs {
 		fn user(uid: libc::uid_t) -> Self {
+			// SAFETY: `geteuid` has no preconditions.
+			let replaced = unsafe { libc::geteuid() };
 			// SAFETY: `seteuid` has no preconditions; the test runs alone.
 			let set = unsafe { libc::seteuid(uid) };
 			assert_eq!(set, 0, "seteuid({uid}): {}", io::Error::last_os_error());
-			Self
+			Self(replaced)
 		}
 	}
 
 	impl Drop for ActAs {
 		fn drop(&mut self) {
-			// SAFETY: as above; the saved user is root.
-			unsafe { libc::seteuid(0) };
+			let uid = self.0;
+			// SAFETY: as above; the saved user is root, so any user may be
+			// taken again.
+			let set = unsafe { libc::seteuid(uid) };
+			// Under a panic the test fails already, and a second one would
+			// abort the run.
+			assert!(
+				set == 0 || std::thread::panicking(),
+				"seteuid({uid}): {}",
+				io::Error::last_os_error()
+			);
 		}
 	}
 
@@ -1180,13 +1193,14 @@ mod unix {
 	/// mode again, by every way the mode is set ([`mode_routes`]), sync and
 	/// async. First as any user: a test seam makes each mode change fail with
 	/// `EPERM` after it ran, and the call must return that error. Then as
-	/// root only: a directory root owns is renamed in at the name between
-	/// `mkdirat` and the mode change while the process acts as another user,
-	/// who may not set its mode (`EPERM`, or `EACCES` where `/proc/self/fd`
-	/// is closed to a process whose effective user changed); the call must
-	/// fail and the directory keep its mode. As another user that second half
-	/// checks nothing and says so. In a process of its own, whose effective
-	/// user, seam and way of setting the mode this test sets.
+	/// root only: the call acts as another user, and between its `mkdirat`
+	/// and its mode change root renames a directory it owns in at the name
+	/// (as root, since macOS lets only a user who may write a directory
+	/// rename it); that user may not set its mode (`EPERM`, or `EACCES` where
+	/// `/proc/self/fd` is closed to a process whose effective user changed);
+	/// the call must fail and the directory keep its mode. As another user
+	/// that second half checks nothing and says so. In a process of its own,
+	/// whose effective user, seam and way of setting the mode this test sets.
 	#[test]
 	fn a_masked_create_dir_at_returns_the_error_of_setting_the_mode() {
 		if crate::dir_handle::alone(
@@ -1258,6 +1272,11 @@ mod unix {
 					.unwrap();
 				let (made, target) = (tree.at(&name), tree.at(&victim));
 				super::super::native::after_create_dir(name.as_bytes(), move || {
+					// Root makes the swap, and the call goes on as the other
+					// user once this returns: macOS lets only a user who may
+					// write a directory rename it, even within its parent,
+					// and the other user may not write root's 755.
+					let _root = ActAs::user(0);
 					std::fs::remove_dir(&made).unwrap();
 					std::fs::rename(&target, &made).unwrap();
 				});
