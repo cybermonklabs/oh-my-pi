@@ -101,6 +101,11 @@ export const IMAGE_ATTACHMENT_TYPE = "image-attachment";
  */
 export const SESSION_AGENT_NOTICE_TYPE = "session-agent-notice";
 
+/** Whether `message` is a {@link SESSION_AGENT_NOTICE_TYPE} notice. */
+export function isSessionAgentNotice(message: AgentMessage): message is CustomMessage {
+	return message.role === "custom" && message.customType === SESSION_AGENT_NOTICE_TYPE;
+}
+
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */
 export function isHiddenUserCompanion(message: AgentMessage): boolean {
 	if (message.role !== "custom" || message.display !== false) return false;
