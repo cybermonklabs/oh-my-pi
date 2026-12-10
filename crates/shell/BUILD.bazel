@@ -190,6 +190,17 @@ rust_test(
 )
 
 rust_test(
+    name = "discard_ends_a_subshell_test",
+    srcs = ["tests/discard_ends_a_subshell.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/discard_ends_a_subshell.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
     name = "file_substitution_test",
     srcs = ["tests/file_substitution.rs"] + glob(["tests/obash_support/**/*.rs"]),
     crate_root = "tests/file_substitution.rs",
@@ -215,6 +226,28 @@ rust_test(
     name = "job_states_after_exits_test",
     srcs = ["tests/job_states_after_exits.rs"] + glob(["tests/obash_support/**/*.rs"]),
     crate_root = "tests/job_states_after_exits.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "time_reports_a_jump_out_test",
+    srcs = ["tests/time_reports_a_jump_out.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/time_reports_a_jump_out.rs",
+    data = [":obash"],
+    edition = "2024",
+    env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
+    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [":shell"],
+)
+
+rust_test(
+    name = "timed_subshell_reports_in_its_fork_test",
+    srcs = ["tests/timed_subshell_reports_in_its_fork.rs"] + glob(["tests/obash_support/**/*.rs"]),
+    crate_root = "tests/timed_subshell_reports_in_its_fork.rs",
     data = [":obash"],
     edition = "2024",
     env = {"CARGO_BIN_EXE_obash": "$(rootpath :obash)"},
