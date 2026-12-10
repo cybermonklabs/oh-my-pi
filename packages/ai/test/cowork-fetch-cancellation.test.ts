@@ -162,11 +162,10 @@ describe("coworkFetch abort before response headers", () => {
 	});
 });
 
-// A session keeps one abort signal for a whole turn and sends many requests
-// through it, so a request that registers an abort listener and never removes
-// it leaves a closure holding that request — its headers, its body, and every
-// tool definition in it — for the rest of the session. The observable contract
-// is therefore a count that does not grow with the number of requests.
+// Completed responses and synchronous `https.request` refusals must leave
+// the caller signal's abort-listener count unchanged. Before the fix, each
+// refusal left a listener; a later abort of that signal threw an uncaught
+// `ReferenceError: Cannot access 'request' before initialization`.
 describe("coworkFetch abort listener retention", () => {
 	it("holds no listener per completed response on one long-lived signal", async () => {
 		const controller = new AbortController();
