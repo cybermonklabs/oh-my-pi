@@ -4530,3 +4530,108 @@ describe("H2 CommonJS interop", () => {
 					).toEqual(observed(nativeId, crossedSubjects));
 				});
 });
+
+// H2 CommonJS namespaces. An ES entry imports CommonJS files that have no `__esModule` marker by a dynamic
+// import(), and statically through a module that it imports, so that it sees whether each import throws; then
+// it requires them. Natively Bun lists the exports of a walkable object, one with data properties only, from
+// its structure: each own name, `constructor` and a non-enumerable one included. It lists any other exports,
+// an object with an accessor or a function, by their own names: it leaves out `constructor` and each
+// non-enumerable accessor, keeps each non-enumerable data property, reads each enumerable getter and gives
+// `undefined` for a getter that throws, so that the import does not throw. A require gives `module.exports`
+// itself. Every expected value is the native twin's: the same files, in a package with no type, imported in
+// an isolated child with no Bun plugin.
+describe("H2 CommonJS namespaces", () => {
+	/** The properties that the object and the function shapes get once `module.exports` is set. */
+	const accessorProperties = [
+		"module.exports.a = 1;",
+		'Object.defineProperty(module.exports, "shown", { enumerable: true, get: () => 2 });',
+		'Object.defineProperty(module.exports, "boom", { enumerable: true, get: () => { throw new Error("boom"); } });',
+		'Object.defineProperty(module.exports, "hidden", { get: () => 4 });',
+		'Object.defineProperty(module.exports, "plainHidden", { value: 3 });',
+		'module.exports.constructor = "c";',
+	];
+	/** The body of both subjects, by the shape of `module.exports`: only `walkable` has no accessor. */
+	const unmarkedShapes = {
+		object: ["module.exports = {};", ...accessorProperties],
+		function: ["module.exports = function exported() {};", ...accessorProperties],
+		walkable: [
+			'module.exports = { a: 1, constructor: "c" };',
+			'Object.defineProperty(module.exports, "plainHidden", { value: 3 });',
+		],
+	};
+	/** The names that the entry reads from what require returns, for every shape. */
+	const readNames = ["a", "shown", "boom", "hidden", "plainHidden", "constructor"];
+	function unmarkedSubject(name: string, file: string, body: readonly string[]): string {
+		return [
+			...body,
+			`${ref(name)}.observations.push({ file: ${JSON.stringify(file)}, exports: module.exports });`,
+			"",
+		].join("\n");
+	}
+	/**
+	 * The subjects, the static importer and the entry. The entry labels each value: `module.exports` by
+	 * identity, any other object by its type, a primitive by its type and text. An import that throws
+	 * leaves the namespace `null`; a read that throws gives its message.
+	 */
+	function unmarkedFiles(name: string, body: readonly string[]): Record<string, string> {
+		return {
+			"package.json": pkg(name, { type: undefined }),
+			"static.cjs": unmarkedSubject(name, "static", body),
+			"dynamic.cjs": unmarkedSubject(name, "dynamic", body),
+			"importer.mjs": 'import * as namespace from "./static.cjs";\nexport { namespace };\n',
+			"e.mjs": [
+				`const log = ${ref(name)};`,
+				`const readNames = ${JSON.stringify(readNames)};`,
+				"const label = (value, exported) =>",
+				'\tvalue === exported ? "module.exports" : Object(value) === value ? typeof value : typeof value + ":" + String(value);',
+				"const observe = async (reach, importNamespace, requireExports) => {",
+				"\tlet namespace = null;",
+				"\ttry {",
+				"\t\tnamespace = await importNamespace();",
+				"\t} catch {}",
+				"\tconst required = requireExports();",
+				"\tconst exported = log.observations.find(item => item.file === reach).exports;",
+				"\tconst value = key => label(Object.getOwnPropertyDescriptor(namespace, key)?.value, exported);",
+				"\tconst read = key => {",
+				"\t\ttry {",
+				"\t\t\treturn label(required[key], exported);",
+				"\t\t} catch (error) {",
+				'\t\t\treturn "throws " + error.message;',
+				"\t\t}",
+				"\t};",
+				"\tconst names = namespace === null ? null : Object.keys(namespace).sort();",
+				'\tlog.events.push({ file: "namespace", phase: "complete", facts: {',
+				"\t\treach,",
+				"\t\tthrew: namespace === null,",
+				"\t\tnames,",
+				'\t\tnamed: names && Object.fromEntries(names.filter(key => key !== "default").map(key => [key, value(key)])),',
+				'\t\tdefault: names && value("default"),',
+				"\t\trequired: required === exported,",
+				"\t\treads: Object.fromEntries(readNames.map(key => [key, read(key)])),",
+				"\t} });",
+				"};",
+				'await observe("static", async () => (await import("./importer.mjs")).namespace, () => require("./static.cjs"));',
+				'await observe("dynamic", () => import("./dynamic.cjs"), () => require("./dynamic.cjs"));',
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+		};
+	}
+	for (const [shape, body] of Object.entries(unmarkedShapes))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`CJS-NOMARKER.${shape}/${family} a CommonJS file with no __esModule marker gives a static and a dynamic import native's outcome, names and values, and require native's exports`, async () => {
+				const id = `CJS-NOMARKER.${shape}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(unmarkedFiles(nativeId, body));
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const root = await writePackage(unmarkedFiles(id, body));
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				expect(
+					loggedFacts(id, "namespace"),
+					`${id}: each import's outcome, names and values, and what require returns, as native`,
+				).toEqual(loggedFacts(nativeId, "namespace"));
+			});
+});
