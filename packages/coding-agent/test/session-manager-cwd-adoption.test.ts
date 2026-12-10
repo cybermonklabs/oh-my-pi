@@ -70,6 +70,34 @@ class CountingFileSessionStorage extends FileSessionStorage {
 	}
 }
 
+/** A transcript large enough for resume to stream it rather than keep its header probe's whole read. */
+function longTranscript(id: string, cwd: string): string {
+	const timestamp = "2026-11-18T00:00:00.000Z";
+	return [
+		{ type: "session", version: 3, id, timestamp, cwd },
+		{ type: "custom", id: "pad", parentId: null, timestamp, customType: "pad", data: "x".repeat(9 * 1024 * 1024) },
+	]
+		.map(entry => `${JSON.stringify(entry)}\n`)
+		.join("");
+}
+
+/** Replace a transcript at the second chunked read, after the resume's header probe but before its load. */
+class ReplacedAfterProbeStorage extends FileSessionStorage {
+	reads = 0;
+
+	constructor(
+		readonly file: string,
+		readonly replacement: string,
+	) {
+		super();
+	}
+
+	override async *readChunks(filePath: string, fromByte?: number): AsyncGenerator<Uint8Array> {
+		if (filePath === this.file && ++this.reads === 2) await Bun.write(filePath, this.replacement);
+		yield* super.readChunks(filePath, fromByte);
+	}
+}
+
 describe("SessionManager cwd adoption on resume", () => {
 	it("adopts the resumed session's cwd and session directory, and restores them on rollback", async () => {
 		const projectA = makeTempDir();
@@ -182,4 +210,43 @@ describe("SessionManager cwd adoption on resume", () => {
 			probe.mockRestore();
 		}
 	});
+
+	// If this regresses, a long session another process replaced between the header probe and the load
+	// resumes as the replacement but in the replaced session's project. The replacement chooses as it would
+	// alone: its own project and the file's directory when that project exists, else the launch directory.
+	it.each(["existing", "missing"] as const)(
+		"adopts a streamed replacement's cwd after the header probe when its project is %s",
+		async project => {
+			const launch = makeTempDir();
+			const probedProject = makeTempDir();
+			const store = makeTempDir();
+			const replacementProject = project === "existing" ? makeTempDir() : path.join(store, "gone");
+			const expectedCwd = project === "existing" ? replacementProject : launch;
+			const expectedSessionDir =
+				project === "existing" ? path.resolve(store) : SessionManager.getDefaultSessionDir(launch);
+			const file = path.join(store, "long.jsonl");
+			await Bun.write(file, longTranscript("probed", probedProject));
+			const storage = new ReplacedAfterProbeStorage(file, longTranscript("replacement", replacementProject));
+
+			const manager = await SessionManager.open(file, undefined, storage, {
+				initialCwd: launch,
+				suppressBreadcrumb: true,
+			});
+			try {
+				expect({
+					sessionId: manager.getSessionId(),
+					cwd: manager.getCwd(),
+					sessionDir: manager.getSessionDir(),
+					chunkedReads: storage.reads,
+				}).toEqual({
+					sessionId: "replacement",
+					cwd: path.resolve(expectedCwd),
+					sessionDir: expectedSessionDir,
+					chunkedReads: 2,
+				});
+			} finally {
+				await manager.close();
+			}
+		},
+	);
 });

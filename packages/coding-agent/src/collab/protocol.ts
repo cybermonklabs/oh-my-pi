@@ -110,6 +110,12 @@ export type CollabFrame =
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
 
+/**
+ * Max bytes served per fetch-transcript reply (a guest re-requests from `newSize`). A session line this long
+ * or longer cannot be fetched whole, so the session manager rewrites the file rather than patch such a line.
+ */
+export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Pre-serialized frames: the host bounds replicated payloads by serializing
 // them, so the frames that carry them are assembled from that JSON instead of

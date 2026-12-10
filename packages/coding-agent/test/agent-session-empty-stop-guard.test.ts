@@ -147,7 +147,8 @@ function branchMessages(session: AgentSession): AgentMessage[] {
  * No blank turn survives in live state or on the active branch. A discarded blank turn stays in the journal off the
  * active branch, and a branch marker appended after it selects its parent: the loader rebuilds the leaf from the last
  * physical entry, so the turn cannot resurface as the active leaf on reload even if the process is killed before the
- * recovery turn lands. `journaled`, when given, is how many blank turns the journal keeps.
+ * recovery turn lands. The marker also records the turn's final `errorMessage`, when it has one: its own line on disk
+ * was written before a retry cap set it. `journaled`, when given, is how many blank turns the journal keeps.
  */
 function expectNoBlankTurns(session: AgentSession, journaled?: number): void {
 	for (const messages of [session.agent.state.messages, branchMessages(session)]) {
@@ -159,10 +160,17 @@ function expectNoBlankTurns(session: AgentSession, journaled?: number): void {
 	);
 	if (journaled !== undefined) expect(kept).toHaveLength(journaled);
 	for (const index of kept) {
+		const turn = journal[index];
+		const errorMessage =
+			turn?.type === "message" && turn.message.role === "assistant" ? turn.message.errorMessage : undefined;
 		expect(journal.slice(index + 1)).toContainEqual(
 			expect.objectContaining({
 				type: "branch_summary",
-				details: { kind: "discarded-entry-branch", discardedEntryId: journal[index]?.id },
+				details: {
+					kind: "discarded-entry-branch",
+					discardedEntryId: turn?.id,
+					...(errorMessage === undefined ? {} : { errorMessage }),
+				},
 			}),
 		);
 	}
@@ -207,8 +215,12 @@ describe("AgentSession empty stop guard", () => {
 		expect(h.mock.calls).toHaveLength(5);
 		expect(h.reminderCount()).toBe(3);
 		expectNoBlankTurns(h.session, journaled);
-		// The marker durably selects the discarded turn's parent, so reload cannot reactivate it.
-		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject(discardMarker);
+		// The marker durably selects the discarded turn's parent, so reload cannot reactivate it. The cap sets its error
+		// on the last stop after the session recorded that stop, so the marker records the error.
+		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject({
+			...discardMarker,
+			details: { ...discardMarker.details, errorMessage: expect.stringContaining("after retry cap") },
+		});
 		expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
 		expect(h.retryStarts).toEqual([]);
 		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);

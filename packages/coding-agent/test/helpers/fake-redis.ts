@@ -23,9 +23,9 @@ export interface FakeRedis extends RedisSessionStorageClient {
 	strings: Map<string, string>;
 	hashes: Map<string, Map<string, string>>;
 	/**
-	 * Fail the next call to `method` with `error`: a client method, or a write command a script runs (in lower
-	 * case), which fails that script at that command: the script's commands before it stay as they ran, as on a
-	 * server.
+	 * Fail the next call to `method` with `error`: a client method, or a command a script runs (in lower case). A
+	 * script's write command fails the script there, and the script's commands before it stay as they ran, as on a
+	 * server; `hget` fails a move at its title read, before the move's first write.
 	 */
 	failNext(method: string, error: Error): void;
 	exists(key: string): Promise<boolean>;
@@ -364,6 +364,9 @@ export function createFakeRedis(): FakeRedis {
 		},
 		"-- OMP_MOVE": ([srcKey, dstKey, metaKey, titleKey, generationKey], [src, dst, mtimeMs, noReplace, token]) => {
 			if (noReplace === "1" && strings.has(dstKey)) return 0;
+			// The script's reads of the hashes it writes, before its first write; the first, the title read, fails the
+			// script there, as the test set.
+			checkFailure("hget");
 			const title = readField(titleKey, src);
 			hashAt(metaKey);
 			hashAt(generationKey);

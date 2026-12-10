@@ -27,22 +27,6 @@ export function ownerPrivateDirError(stat: OwnerPrivateDirStat, expectedUid: num
 }
 
 /**
- * Throw unless `dir`, read with `lstat`, is a directory (not a link to one)
- * that account `uid` owns with mode 0700: `mkdirSync` takes a directory that
- * exists as it is, which another account could have made first, or left open
- * to others. Unlike {@link assertOwnerPrivateDir} it changes nothing, so a
- * caller that cannot use the directory can go without it.
- */
-function assertAccountPrivateDir(dir: string, uid: number, label: string): void {
-	const stat = fs.lstatSync(dir);
-	const reason = ownerPrivateDirError(
-		{ isSymlink: stat.isSymbolicLink(), isDir: stat.isDirectory(), uid: stat.uid, mode: stat.mode },
-		uid,
-	);
-	if (reason) throw new Error(`${label} ${dir} ${reason}`);
-}
-
-/**
  * The directory under `os.tmpdir()` for account `uid`'s private temporary
  * files of kind `prefix`: one per account, as the temporary directory is
  * shared between accounts and a directory another account made first would
@@ -108,7 +92,7 @@ export type { PrivateTempFile };
 export function openPrivateTempFile(prefix: string, uid: number, label: string): PrivateTempFile {
 	const dir = privateTempDir(prefix, uid);
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	assertAccountPrivateDir(dir, uid, label);
+	assertOwnerPrivateDir(dir, label, { uid, repairMode: false });
 	const file = path.join(dir, `${process.pid}-${crypto.randomUUID()}`);
 	const fd = fs.openSync(file, "wx+", 0o600);
 	try {
@@ -119,6 +103,36 @@ export function openPrivateTempFile(prefix: string, uid: number, label: string):
 		throw error;
 	}
 	return new PrivateTempFile(fd);
+}
+
+/** {@link openPrivateTempFile} through asynchronous opens and writes, leaving the event loop free. */
+export async function openPrivateTempFileAsync(prefix: string, uid: number, label: string): Promise<PrivateTempFile> {
+	const dir = privateTempDir(prefix, uid);
+	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+	assertOwnerPrivateDir(dir, label, { uid, repairMode: false });
+	const file = path.join(dir, `${process.pid}-${crypto.randomUUID()}`);
+	const { promise, resolve, reject } = Promise.withResolvers<number>();
+	fs.open(file, "wx+", 0o600, (err, fd) => {
+		if (err) reject(err);
+		else resolve(fd);
+	});
+	const fd = await promise;
+	try {
+		await fs.promises.unlink(file);
+	} catch (error) {
+		fs.closeSync(fd);
+		await fs.promises.rm(file, { force: true });
+		throw error;
+	}
+	return new PrivateTempFile(fd);
+}
+
+/** How {@link assertOwnerPrivateDir} checks a directory. */
+export interface OwnerPrivateDirOptions {
+	/** The required owner; by default this process's account, none on platforms without account ids. */
+	uid?: number;
+	/** Make an owned directory 0700 by default; false refuses its mode without changing it. */
+	repairMode?: boolean;
 }
 
 /**
@@ -148,8 +162,8 @@ export function openPrivateTempFile(prefix: string, uid: number, label: string):
  *
  * @param label Human-readable directory role prefixed to the thrown message.
  */
-export function assertOwnerPrivateDir(dir: string, label: string): void {
-	const uid = process.getuid?.();
+export function assertOwnerPrivateDir(dir: string, label: string, options: OwnerPrivateDirOptions = {}): void {
+	const { uid = process.getuid?.(), repairMode = true } = options;
 	let fd: number;
 	try {
 		fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY);
@@ -181,7 +195,7 @@ export function assertOwnerPrivateDir(dir: string, label: string): void {
 		const owner = Number(pinned.uid);
 		// Normalize perms on the pinned inode only when it is ours; never fchmod a
 		// directory another user owns.
-		if ((uid === undefined || owner === uid) && (mode & 0o777) !== 0o700) {
+		if (repairMode && (uid === undefined || owner === uid) && (mode & 0o777) !== 0o700) {
 			try {
 				fs.fchmodSync(fd, 0o700);
 				mode = fs.fstatSync(fd).mode;

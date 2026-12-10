@@ -53,6 +53,7 @@ import {
 	formatCollabWebLink,
 	generateRoomId,
 	parseCollabLink,
+	TRANSCRIPT_READ_CAP,
 } from "./protocol";
 import {
 	type CollabAccess,
@@ -71,6 +72,9 @@ import {
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
 } from "./replication-shrink";
+
+/** The fetch cap {@link CollabHost} serves transcripts by; defined in `./protocol`, which the session layer reads. */
+export { TRANSCRIPT_READ_CAP };
 
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
@@ -214,8 +218,6 @@ function progressKey(data: unknown): string | undefined {
 	return `bus-progress:${data.progress.id}`;
 }
 const CONNECT_TIMEOUT_MS = 15_000;
-/** Max bytes served per fetch-transcript reply (guest re-requests from `newSize`). */
-export const TRANSCRIPT_READ_CAP = 4 * 1024 * 1024;
 const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fetch cap (${TRANSCRIPT_READ_CAP} bytes)`;
 /**
  * Soft byte cap per `snapshot-chunk` frame. The first MB of a snapshot takes

@@ -19,7 +19,8 @@
  *   visible after an explicit re-scan;
  * - a move takes the key's mtime and title with it, `renameNoReplace`
  *   leaves a destination another client set as it was, and a move whose meta
- *   hash key holds another type fails before it changes anything;
+ *   hash key holds another type, or whose title read Redis refuses, fails
+ *   before it changes anything;
  * - a full write, a title update or a removal whose hash key holds another
  *   type fails before it changes anything;
  * - every read takes a session's title metadata in the script that reads its
@@ -84,6 +85,18 @@ function slotLine(update: SessionTitleUpdate): string {
 /** A session's header and one entry naming it, so a read shows whose body it got. */
 function bodyOf(name: string): string {
 	return `${SESSION_HEADER}${JSON.stringify({ type: "custom", customType: "body", data: name })}\n`;
+}
+
+/** What `storage` gives of each path: its text (the title laid over its head) and time, or the code its read fails with. */
+async function sessionsOf(storage: RedisSessionStorage, paths: string[]): Promise<Record<string, unknown>> {
+	const sessions: Record<string, unknown> = {};
+	for (const path of paths) {
+		sessions[path] = await storage.readText(path).then(
+			text => ({ text, mtimeMs: storage.statSync(path).mtimeMs }),
+			(error: NodeJS.ErrnoException) => error.code,
+		);
+	}
+	return sessions;
 }
 
 const fileKey = (path: string) => `omp:sessions:file:${path}`;
@@ -373,6 +386,30 @@ describe("RedisSessionStorage", () => {
 
 		expect(storage.existsSync("/sessions/p/a.jsonl")).toBe(true);
 		expect(storage.existsSync("/sessions/p/b.jsonl")).toBe(false);
+	}, 30_000);
+
+	// If this regresses, a move whose title read Redis refuses (an account without HGET) has moved the body before the
+	// script fails: `rename()` rejects, yet the destination session is lost under the source's body and the source is
+	// gone, on this store and on any other.
+	it("leaves both sessions, their times and titles as they were when Redis refuses a move's title read", async () => {
+		const src = "/s/moving.jsonl";
+		const dst = "/s/staying.jsonl";
+		for (const [path, name] of [
+			[src, "Source"],
+			[dst, "Destination"],
+		]) {
+			const written = serializeTitleSlot({ title: `${name} as written`, source: "auto", updatedAt: "t1" });
+			await storage.writeText(path, `${written}${bodyOf(name)}`);
+			await storage.updateSessionTitle(path, { title: `${name} renamed`, source: "user", updatedAt: "t2" });
+		}
+		const before = await sessionsOf(await RedisSessionStorage.create({ client: redis }), [src, dst]);
+
+		redis.failNext("hget", new Error("NOPERM this user has no permissions to run the 'hget' command"));
+		await expect(storage.rename(src, dst)).rejects.toThrow("NOPERM");
+		expect({
+			stored: await sessionsOf(await RedisSessionStorage.create({ client: redis }), [src, dst]),
+			local: await sessionsOf(storage, [src, dst]),
+		}).toEqual({ stored: before, local: before });
 	}, 30_000);
 
 	it("refresh() reloads the metadata index from Redis after out-of-band writes", async () => {

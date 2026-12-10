@@ -1,8 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -32,6 +33,9 @@ async function appendTurn(session: SessionManager, text: string): Promise<void> 
 
 describe("omp session unpack against a local copy", () => {
 	const dirs = useTempAgentDir("omp-session-transfer-copy-");
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
 
 	/** A one-turn laptop session packed to `out.tar`; returns its file and id. */
 	async function laptopSessionPacked(): Promise<{ file: string; id: string }> {
@@ -42,8 +46,8 @@ describe("omp session unpack against a local copy", () => {
 		return { file, id: session.getSessionId() };
 	}
 
-	/** Unpacks `out.tar` on the cloud, adds a turn, packs it back, then unpacks that on the laptop. */
-	async function roundTripThroughCloud() {
+	/** Unpacks `out.tar` on the cloud, adds a turn, and packs it back to `back.tar`; returns the cloud cwd. */
+	async function continueOnCloud(): Promise<string> {
 		const laptopAgent = dirs.dir;
 		const cloudCwd = path.join(dirs.dir, "cloud", "project");
 		fs.mkdirSync(cloudCwd, { recursive: true });
@@ -52,7 +56,40 @@ describe("omp session unpack against a local copy", () => {
 		await appendTurn(await SessionManager.open(unpacked.sessionFile), "cloud work");
 		await packSession(unpacked.sessionFile, path.join(dirs.dir, "back.tar"));
 		setAgentDir(laptopAgent);
+		return cloudCwd;
+	}
+
+	/** {@link continueOnCloud}, then unpacks `back.tar` on the laptop. */
+	async function roundTripThroughCloud() {
+		const cloudCwd = await continueOnCloud();
 		return { cloudCwd, result: await unpackSession(path.join(dirs.dir, "back.tar"), { cwd: dirs.cwd }) };
+	}
+
+	/**
+	 * A laptop session packed, continued on the laptop so it diverged, continued on the cloud and packed back to
+	 * `back.tar`, plus a second laptop copy under another name that unpack finds by its name and header.
+	 */
+	async function divergedWithSecondCopy(): Promise<{ file: string; secondCopy: string; id: string }> {
+		const { file, id } = await laptopSessionPacked();
+		await appendTurn(await SessionManager.open(file), "laptop work");
+		await continueOnCloud();
+		const secondCopy = path.join(path.dirname(file), `2000-01-01T00-00-00-000Z_${id}.jsonl`);
+		fs.copyFileSync(file, secondCopy);
+		return { file, secondCopy, id };
+	}
+
+	/** Run `change` once, right before unpack's prefix check reads `file`; returns whether it ran. */
+	function beforePrefixCheckOf(file: string, change: () => Promise<void>): () => boolean {
+		const visit = sessionLoader.visitSessionFile;
+		let changed = false;
+		vi.spyOn(sessionLoader, "visitSessionFile").mockImplementation(async (filePath, storage, visitor, options) => {
+			if (!changed && path.basename(filePath) === path.basename(file)) {
+				await change();
+				changed = true;
+			}
+			return visit(filePath, storage, visitor, options);
+		});
+		return () => changed;
 	}
 
 	it("replaces a stale prefix copy, keeping one live copy", async () => {
@@ -82,5 +119,36 @@ describe("omp session unpack against a local copy", () => {
 		expect(header).toMatchObject({ parentSession: id, cwd: path.resolve(dirs.cwd) });
 		expect(await userTexts(result.sessionFile)).toEqual(["first", "cloud work"]);
 		expect(await userTexts(file)).toEqual(["first", "laptop work"]);
+	});
+
+	it("forks when one local copy diverged and another was removed after unpack found it", async () => {
+		const { file, secondCopy, id } = await divergedWithSecondCopy();
+		const removed = beforePrefixCheckOf(secondCopy, () => fs.promises.rm(secondCopy));
+
+		const result = await unpackSession(path.join(dirs.dir, "back.tar"), { cwd: dirs.cwd });
+
+		expect(removed()).toBe(true);
+		expect(result.mode).toBe("forked");
+		const header = (await loadEntriesFromFile(result.sessionFile))[0] as SessionHeader;
+		expect(header.parentSession).toBe(id);
+		expect(await userTexts(result.sessionFile)).toEqual(["first", "cloud work"]);
+		expect(await userTexts(file)).toEqual(["first", "laptop work"]);
+	});
+
+	it("refuses to unpack when a local copy it found fails to read for a reason other than its removal", async () => {
+		const { file, secondCopy } = await divergedWithSecondCopy();
+		const replaced = beforePrefixCheckOf(secondCopy, async () => {
+			await fs.promises.rm(secondCopy);
+			await fs.promises.mkdir(secondCopy);
+		});
+
+		await expect(unpackSession(path.join(dirs.dir, "back.tar"), { cwd: dirs.cwd })).rejects.toMatchObject({
+			code: "EISDIR",
+		});
+
+		expect(replaced()).toBe(true);
+		// No fork was placed beside the local copies.
+		const sessionFiles = fs.readdirSync(path.dirname(file)).filter(name => name.endsWith(".jsonl"));
+		expect(sessionFiles.sort()).toEqual([path.basename(secondCopy), path.basename(file)].sort());
 	});
 });

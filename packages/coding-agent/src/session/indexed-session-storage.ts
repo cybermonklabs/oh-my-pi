@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ConcatSink, logger, toError } from "@oh-my-pi/pi-utils";
-import { type FullBody, FullBodies } from "./session-body";
+import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
 	byteLimit,
 	byteOffset,
@@ -235,6 +235,12 @@ interface EnqueueOptions {
 	onAbort?: (error: unknown) => void;
 }
 
+/** Places taken by an asynchronous write before its first await on each path it changes. */
+interface AsyncWriteReservation {
+	readonly turn: Promise<void>;
+	readonly release: () => void;
+}
+
 /** Optimistic index entry a queued append installed, kept for failure rollback. */
 interface IndexAppend {
 	mtimeMs: number;
@@ -246,10 +252,10 @@ interface IndexAppend {
 /**
  * A line queued on a path's append batch: its optimistic index frame, the
  * error of the writer that queued it, and its own outcome, which settles its
- * frame and its bytes of the process's queued appends ({@link appendAdmission}).
+ * frame and its bytes of its store's queued appends ({@link AppendAdmission}).
  */
 interface QueuedLine {
-	readonly line: string;
+	line: string;
 	/** The line's UTF-8 byte length. */
 	readonly bytes: number;
 	readonly frame: IndexAppend;
@@ -278,27 +284,23 @@ function appendsChain(lines: readonly QueuedLine[]): boolean {
 const RESOLVED = Promise.resolve();
 
 /**
- * UTF-8 bytes of appended lines that every {@link IndexedSessionStorage} in
- * this process together holds queued and unsettled past which
- * {@link IndexedSessionStorage.waitForAppendAdmission} waits. Not a hard
- * bound: `appendSync` queues its line whatever the queue holds, and an async
- * `append` queues its line before it waits, so the queue passes it by what
- * they add while turns wait.
+ * Queued, unsettled append bytes on one store, across all its paths, above
+ * which turns wait for admission. Writers still queue their lines: this is
+ * an admission threshold, not a hard bound, and no other store holds it.
  */
 const APPEND_ADMISSION_BYTES = 64 * 1024 * 1024;
 
 /**
  * How long an admission waits before it logs a warning, once: queued lines
  * that take this long to settle (a backend whose connection hangs) hold every
- * turn of the process before each model request and each tool result.
+ * turn on the store before each model request and each tool result.
  */
 const APPEND_ADMISSION_WARN_MS = 10_000;
 
 /**
- * The process's queued appends: the UTF-8 bytes of the lines every path of
- * every {@link IndexedSessionStorage} queued, each counted from when it
- * queues until its backend write settles, either way; and the admissions
- * waiting for them to fall to {@link APPEND_ADMISSION_BYTES}.
+ * One store's queued appends: each line counts from when it queues until its
+ * backend write settles, either way; admissions wait for their total to fall
+ * to {@link APPEND_ADMISSION_BYTES}.
  */
 class AppendAdmission {
 	#queuedBytes = 0;
@@ -320,9 +322,9 @@ class AppendAdmission {
 		this.#waiters.clear();
 	}
 
-	/** Resolve once the queued bytes are at or under {@link APPEND_ADMISSION_BYTES}, or `signal` fires; at once when either holds now. */
-	wait(signal: AbortSignal | undefined): Promise<void> {
-		if (this.admits || signal?.aborted) return RESOLVED;
+	/** Nothing to await when admitted already; otherwise settle when the queue admits more or the signal fires. */
+	wait(signal: AbortSignal | undefined): Promise<void> | undefined {
+		if (this.admits || signal?.aborted) return undefined;
 		return this.#waitFor(signal);
 	}
 
@@ -352,8 +354,6 @@ class AppendAdmission {
 		logger.debug("Session append admission waited", { queuedBytes, waitMs: Math.round(performance.now() - started) });
 	}
 }
-
-const appendAdmission = new AppendAdmission();
 
 function matchesGlobSegment(name: string, pattern: string): boolean {
 	if (pattern === "*") return true;
@@ -501,6 +501,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * own start, closes it, so later lines start the next batch.
 	 */
 	readonly #gathering = new Map<string, QueuedLine[]>();
+	readonly #appendAdmission = new AppendAdmission();
+	/**
+	 * Last async write called on each path. These tails resolve after all
+	 * preceding writes settle, even when preparation fails before enqueueing.
+	 */
+	readonly #asyncWriteTail = new Map<string, Promise<void>>();
 	#nextMtimeMs = 0;
 	/** Paths changed locally while each in-flight {@link refresh} read the backend. */
 	readonly #refreshWindows = new Set<Set<string>>();
@@ -530,7 +536,7 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	constructor(backend: SessionStorageBackend) {
 		this.#backend = backend;
-		this.#bodies = new FullBodies(backend, path => this.#backendChunks(path, 0));
+		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
 		if (backend.readChunks) this.readChunks = (path, fromByte = 0) => this.#readChunks(path, fromByte);
 	}
 
@@ -633,8 +639,13 @@ export class IndexedSessionStorage implements SessionStorage {
 		// just before a terminal seal is still on the wire with
 		// `trackDrain: false`, and a graceful shutdown (SessionManager.close)
 		// must not return while it can still publish under a reopened path.
-		while (this.#drainPending.size > 0 || this.#pathPending.size > 0) {
-			await Promise.allSettled([...this.#drainPending, ...this.#pathPending.values()]);
+		// Include writes still preparing a body or waiting for their place in the path's write order.
+		while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
+			await Promise.allSettled([
+				...this.#drainPending,
+				...this.#pathPending.values(),
+				...this.#asyncWriteTail.values(),
+			]);
 		}
 		if (path === undefined) {
 			const first = this.#drainErrors.values().next().value;
@@ -689,20 +700,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * {@link SessionStorage.waitForAppendAdmission}. A wait lasts while the
-	 * lines that every path of every `IndexedSessionStorage` in this process
-	 * has queued to append hold more than 64 MiB, each counted from when it
-	 * queues until its backend write settles, either way; a line a waiting
-	 * caller appends next is not counted, so no caller waits for capacity only
-	 * its own write would free. That is where turns start to wait, not a hard
-	 * bound: `appendSync` never waits, and `append` queues its line, then
-	 * waits. A wait that lasts 10 s logs a warning once, with the bytes queued
-	 * then (`Session append admission still waiting`); a wait that waited logs
-	 * the bytes queued when it began and how long it took (`Session append
-	 * admission waited`).
+	 * Wait while this store holds over 64 MiB of queued append lines, not
+	 * another store's queue. Writers never wait for admission themselves.
+	 * A wait logs once after 10 s and records its initial bytes and elapsed
+	 * time on settlement; an already-admitted store returns nothing to await.
 	 */
-	waitForAppendAdmission(signal?: AbortSignal): Promise<void> {
-		return appendAdmission.wait(signal);
+	waitForAppendAdmission(signal?: AbortSignal): Promise<void> | undefined {
+		return this.#appendAdmission.wait(signal);
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
@@ -715,17 +719,20 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * file, or, where the platform has no account ids, into compressed blocks
 	 * in memory, and publishes the body from there, so it is never one string.
 	 * When the spool cannot be used it streams the lines to the backend instead
-	 * (see {@link FullBodies.lines}). A subclass or spy that intercepts
-	 * {@link writeTextSync} still sees every full rewrite: the lines are then
-	 * joined and routed through it.
+	 * (see {@link FullBodies.linesSync}). A subclass or spy that intercepts
+	 * {@link writeTextSync} sees full rewrites joined and routed through it,
+	 * unless it also intercepts the line writer, which keeps the streamed path.
 	 */
 	writeLinesSync(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void {
-		if (this.writeTextSync !== IndexedSessionStorage.prototype.writeTextSync) {
+		if (
+			this.writeTextSync !== IndexedSessionStorage.prototype.writeTextSync &&
+			this.writeLinesSync === IndexedSessionStorage.prototype.writeLinesSync
+		) {
 			this.writeTextSync(path, Array.from(lines).join(""), options);
 			return;
 		}
 		this.#assertExpectedSize(path, options?.expectedSize);
-		this.#queueFullWrite(path, this.#bodies.lines(path, lines), options?.expectedSize);
+		this.#queueFullWrite(path, this.#bodies.linesSync(path, lines), options?.expectedSize);
 	}
 
 	/** Install `body` in the index and queue its publish, tracked by {@link drain}. */
@@ -745,21 +752,22 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#awaitPath(path);
-		const previous = this.#index.get(path);
-		if (!previous) throw enoent(path);
-		const mtimeMs = this.#allocMtimeMs();
-		this.#index.set(path, { ...previous, mtimeMs });
-		this.#pushFrame(path, { mtimeMs, previous });
-		const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
-			trackDrain: false,
+		await this.#inAsyncWriteOrder([path], async () => {
+			const previous = this.#index.get(path);
+			if (!previous) throw enoent(path);
+			const mtimeMs = this.#allocMtimeMs();
+			this.#index.set(path, { ...previous, mtimeMs });
+			this.#pushFrame(path, { mtimeMs, previous });
+			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
+				trackDrain: false,
+			});
+			this.#trackFrame(path, mtimeMs, pending);
+			try {
+				await pending;
+			} catch (err) {
+				throw toError(err);
+			}
 		});
-		this.#trackFrame(path, mtimeMs, pending);
-		try {
-			await pending;
-		} catch (err) {
-			throw toError(err);
-		}
 	}
 
 	statSync(path: string): SessionStorageStat {
@@ -905,6 +913,24 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (fromByte < bytes.byteLength) yield bytes.subarray(fromByte);
 	}
 
+	/** Read raw stored bytes for confirmation, stopping at the first chunk beyond the intended body's size. */
+	async *#storedChunks(path: string, maxBytes: number): AsyncGenerator<Uint8Array> {
+		let chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+		if (this.#backend.readChunks) {
+			chunks = this.#backendChunks(path, 0);
+		} else {
+			const read = await this.#backend.readFull(path);
+			if (read === null) throw enoent(path);
+			chunks = encodeLines([read.text], true);
+		}
+		let bytes = 0;
+		for await (const chunk of chunks) {
+			bytes += chunk.byteLength;
+			yield chunk;
+			if (bytes > maxBytes) return;
+		}
+	}
+
 	async scanLines(path: string, visit: (line: string) => boolean): Promise<void> {
 		// Each line decodes on its own; only the first, the start of the text, drops a byte order mark.
 		const rest = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -922,13 +948,14 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async writeText(path: string, content: string): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#awaitPath(path);
-		const { mtimeMs, title } = this.#indexWrite(path, content);
-		const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
-			trackDrain: false,
+		await this.#inAsyncWriteOrder([path], async () => {
+			const { mtimeMs, title } = this.#indexWrite(path, content);
+			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
+				trackDrain: false,
+			});
+			this.#trackFrame(path, mtimeMs, pending);
+			await pending;
 		});
-		this.#trackFrame(path, mtimeMs, pending);
-		await pending;
 	}
 
 	async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
@@ -936,61 +963,68 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Streaming {@link writeTextAtomic}: spools `lines` to a temporary file and
-	 * publishes it from there, and after a failed publish compares the stored
-	 * bytes with the spool by size and SHA-256. When the spool cannot be used
-	 * it streams the lines to the backend instead (see {@link FullBodies.lines}). A
-	 * subclass or spy that intercepts {@link writeTextAtomic} still sees every
-	 * full rewrite: the lines are then joined and routed through it.
+	 * Streaming {@link writeTextAtomic}: asynchronously spools `lines` to a temporary file and
+	 * publishes it from there, comparing exact raw stored bytes by size and SHA-256 on a failed reply.
+	 * Without streamed writes it joins the lines directly; an unusable spool streams repeatable lines
+	 * (see {@link FullBodies.lines}). A subclass or spy that intercepts
+	 * {@link writeTextAtomic} sees full rewrites joined and routed through it,
+	 * unless it also intercepts the line writer, which keeps the streamed path.
 	 */
 	async writeLinesAtomic(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void> {
-		if (this.writeTextAtomic !== IndexedSessionStorage.prototype.writeTextAtomic) {
+		if (
+			this.writeTextAtomic !== IndexedSessionStorage.prototype.writeTextAtomic &&
+			this.writeLinesAtomic === IndexedSessionStorage.prototype.writeLinesAtomic
+		) {
 			return this.writeTextAtomic(path, Array.from(lines).join(""), options);
 		}
 		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
 	}
 
 	/**
-	 * Publish the body `prepare` makes once the guards pass, then settle the
-	 * optimistic index frame: a failed publish whose body the backend holds
-	 * anyway counts as landed.
+	 * Reserve the path's write order at call time, then prepare the body while
+	 * earlier writes settle. A later async writer cannot pass this preparation
+	 * or its read-back; synchronous writers still queue and update the index at once.
 	 */
 	async #publishAtomic(
 		path: string,
 		options: WriteTextAtomicOptions | undefined,
-		prepare: () => FullBody,
+		prepare: () => FullBody | Promise<FullBody>,
 	): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
-		await this.#awaitPath(path);
-		// A concurrent flushSync (writeTextSync) may have taken over during the
-		// awaitPath yield and bumped the epoch. Re-check before touching the
-		// index or enqueueing the backend publish.
-		if (commitGuard && !commitGuard()) return;
-		this.#assertExpectedSize(path, options?.expectedSize);
-		const body = prepare();
+		const reservation = this.#reserveAsyncWrite([path]);
+		// Preparation may fail without awaiting the turn; its predecessor's error has its own caller.
+		reservation.turn.catch(() => {});
+		let body: FullBody | undefined;
 		try {
+			const prepared = prepare();
+			const ready = prepared instanceof Promise ? await prepared : prepared;
+			body = ready;
+			await reservation.turn;
+			if (commitGuard && !commitGuard()) return;
+			this.#assertExpectedSize(path, options?.expectedSize);
 			const previous = this.#index.get(path);
 			const mtimeMs = this.#allocMtimeMs();
-			this.#setIndex(path, body.byteLength, mtimeMs);
+			this.#setIndex(path, ready.byteLength, mtimeMs);
 			this.#pushFrame(path, { mtimeMs, previous });
+			let refused = false;
+			const mayPublish =
+				commitGuard &&
+				(() => {
+					if (commitGuard()) return true;
+					const current = this.#index.get(path);
+					if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
+					this.#abandonFrame(path, mtimeMs);
+					refused = true;
+					return false;
+				});
 			try {
 				await this.#enqueuePath(
 					path,
 					async () => {
-						// Final guard immediately before the backend actually publishes.
-						// If a concurrent writer has advanced the index past our
-						// optimistic entry, leave that newer state alone; otherwise
-						// restore the pre-write snapshot so readers do not observe a
-						// body we never wrote.
-						if (commitGuard && !commitGuard()) {
-							const current = this.#index.get(path);
-							if (current?.mtimeMs === mtimeMs) this.#restoreIndex(path, previous);
-							this.#abandonFrame(path, mtimeMs);
-							return false;
-						}
-						await body.publish(mtimeMs, options?.expectedSize);
+						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
+						if (refused) return false;
 					},
 					{ trackDrain: false },
 				);
@@ -998,7 +1032,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				const error = toError(err);
 				try {
-					if (await body.isStored()) {
+					if (await ready.isStored()) {
 						this.#dropFrame(path, mtimeMs);
 						return;
 					}
@@ -1009,7 +1043,8 @@ export class IndexedSessionStorage implements SessionStorage {
 				throw error;
 			}
 		} finally {
-			body.release?.();
+			reservation.release();
+			body?.release?.();
 		}
 	}
 
@@ -1028,46 +1063,55 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async #rename(src: string, dst: string, noReplace: boolean): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#awaitPath(src);
-		await this.#awaitPath(dst);
-		const entry = this.#index.get(src);
-		if (!entry) throw enoent(src);
-		if (src === dst) {
-			await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
-			return;
-		}
-		const dstPrevious = this.#index.get(dst);
-		if (noReplace && dstPrevious) throw eexist(dst);
-		this.#index.delete(src);
-		this.#index.set(dst, { ...entry });
-		this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
-		this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+		const reservation = this.#reserveAsyncWrite([src, dst]);
 		try {
-			await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
-				trackDrain: false,
-			});
-			this.#dropFrame(src, entry.mtimeMs);
-			this.#dropFrame(dst, entry.mtimeMs);
-		} catch (err) {
-			this.#failFrame(src, entry.mtimeMs);
-			this.#failFrame(dst, entry.mtimeMs);
-			throw toError(err);
+			await reservation.turn;
+			const entry = this.#index.get(src);
+			if (!entry) throw enoent(src);
+			if (src === dst) {
+				await this.#enqueuePath(src, () => this.#backend.move(src, dst, entry.mtimeMs), { trackDrain: false });
+				return;
+			}
+			const dstPrevious = this.#index.get(dst);
+			if (noReplace && dstPrevious) throw eexist(dst);
+			this.#index.delete(src);
+			this.#index.set(dst, { ...entry });
+			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
+			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
+			try {
+				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
+					trackDrain: false,
+				});
+				this.#dropFrame(src, entry.mtimeMs);
+				this.#dropFrame(dst, entry.mtimeMs);
+			} catch (err) {
+				this.#failFrame(src, entry.mtimeMs);
+				this.#failFrame(dst, entry.mtimeMs);
+				throw toError(err);
+			}
+		} finally {
+			reservation.release();
 		}
 	}
 
 	async unlink(path: string): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		await this.#awaitPath(path);
-		const previous = this.#index.get(path);
-		if (!previous) throw enoent(path);
-		this.#index.delete(path);
-		this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
+		const reservation = this.#reserveAsyncWrite([path]);
 		try {
-			await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
-			this.#dropFrame(path, previous.mtimeMs);
-		} catch (err) {
-			this.#failFrame(path, previous.mtimeMs);
-			throw toError(err);
+			await reservation.turn;
+			const previous = this.#index.get(path);
+			if (!previous) throw enoent(path);
+			this.#index.delete(path);
+			this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
+			try {
+				await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
+				this.#dropFrame(path, previous.mtimeMs);
+			} catch (err) {
+				this.#failFrame(path, previous.mtimeMs);
+				throw toError(err);
+			}
+		} finally {
+			reservation.release();
 		}
 	}
 
@@ -1076,85 +1120,97 @@ export class IndexedSessionStorage implements SessionStorage {
 		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		// Rows another client committed under the artifacts directory (a
-		// subagent transcript, a draft) go too: the refresh brings the ones
-		// committed so far into this view, and the backend removes every key
-		// under the directory it holds when the removal runs, so one committed
-		// after the refresh goes as well.
-		await this.refresh();
-		await this.#awaitPath(sessionPath);
-		const sessionEntry = this.#index.get(sessionPath);
-		if (!sessionEntry) throw enoent(sessionPath);
-		// Capture the transcript before removal. History/stats are purged once
-		// the transcript is gone (on a successful remove, or after a partial
-		// remove that already dropped the transcript), so a remove that failed
-		// before touching it does not drop rows for a live session. An
-		// unreadable transcript still deletes; its id cannot be resolved.
-		let content: string | undefined;
-		try {
-			content = await this.readText(sessionPath);
-		} catch {}
-
 		const artifactsDir = sessionPath.slice(0, -6);
 		const prefix = artifactsDir.endsWith("/") ? artifactsDir : `${artifactsDir}/`;
-		const paths = [sessionPath];
-		for (const key of this.#index.keys()) {
-			if (key.startsWith(prefix)) paths.push(key);
-		}
-
-		for (const path of paths) await this.#awaitPath(path);
-
-		const previous = new Map<string, IndexEntry>();
-		for (const path of paths) {
-			const entry = this.#index.get(path);
-			if (entry) previous.set(path, entry);
-			this.#index.delete(path);
-		}
-		for (const [path, entry] of previous) {
-			this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
-		}
-
-		let removeError: Error | undefined;
+		const reservation = this.#reserveAsyncWrite([
+			sessionPath,
+			...[...this.#index.keys()].filter(key => key.startsWith(prefix)),
+		]);
 		try {
-			await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
-			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
-		} catch (err) {
-			// Restore the index even if removal reached the backend before its
-			// acknowledgement failed. A manager must re-establish the row with
-			// a size-checked full publish before appending again.
-			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
-			removeError = toError(err);
-			// A backend that removes the transcript before failing (a non-transactional
-			// backend, or a commit/script whose reply was lost after deleting the
-			// transcript) leaves the transcript already gone. A later retry cannot read
-			// its id back, so purge with the captured content once the backend confirms
-			// the transcript is gone.
-			let transcriptGone = false;
+			await reservation.turn;
+			// Rows another client committed under the artifacts directory (a
+			// subagent transcript, a draft) go too: the refresh brings the ones
+			// committed so far into this view, and the backend removes every key
+			// under the directory it holds when the removal runs, so one committed
+			// after the refresh goes as well.
+			await this.refresh();
+			await this.#awaitPath(sessionPath);
+			const sessionEntry = this.#index.get(sessionPath);
+			if (!sessionEntry) throw enoent(sessionPath);
+			// Capture the transcript before removal. History/stats are purged once
+			// the transcript is gone (on a successful remove, or after a partial
+			// remove that already dropped the transcript), so a remove that failed
+			// before touching it does not drop rows for a live session. An
+			// unreadable transcript still deletes; its id cannot be resolved.
+			let content: string | undefined;
 			try {
-				transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+				content = await this.readText(sessionPath);
 			} catch {}
-			if (!transcriptGone) throw removeError;
-		}
-		// Best-effort: a busy dashboard store never fails the delete itself.
-		try {
-			purgeDeletedSessionRows(sessionPath, {
-				content,
-				historyDbPath: options?.historyDbPath,
-				statsDbPath: options?.statsDbPath,
-				recapJournalPath: options?.recapJournalPath,
-			});
-		} catch {}
-		if (removeError) throw removeError;
-		// Tool artifacts and sidecars stay on local disk whatever holds the
-		// transcripts, so removing the session removes them as the file
-		// backend's delete does.
-		try {
-			await fs.promises.rm(artifactsDir, { recursive: true, force: true });
-		} catch (err) {
-			const error = toError(err);
-			throw new Error(`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`, {
-				cause: error,
-			});
+
+			const paths = [sessionPath];
+			for (const key of this.#index.keys()) {
+				if (key.startsWith(prefix)) paths.push(key);
+			}
+
+			for (const path of paths) await this.#awaitPath(path);
+
+			const previous = new Map<string, IndexEntry>();
+			for (const path of paths) {
+				const entry = this.#index.get(path);
+				if (entry) previous.set(path, entry);
+				this.#index.delete(path);
+			}
+			for (const [path, entry] of previous) {
+				this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
+			}
+
+			let removeError: Error | undefined;
+			try {
+				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
+				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
+			} catch (err) {
+				// Restore the index even if removal reached the backend before its
+				// acknowledgement failed. A manager must re-establish the row with
+				// a size-checked full publish before appending again.
+				for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
+				removeError = toError(err);
+				// A backend that removes the transcript before failing (a non-transactional
+				// backend, or a commit/script whose reply was lost after deleting the
+				// transcript) leaves the transcript already gone. A later retry cannot read
+				// its id back, so purge with the captured content once the backend confirms
+				// the transcript is gone.
+				let transcriptGone = false;
+				try {
+					transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+				} catch {}
+				if (!transcriptGone) throw removeError;
+			}
+			// Best-effort: a busy dashboard store never fails the delete itself.
+			try {
+				purgeDeletedSessionRows(sessionPath, {
+					content,
+					historyDbPath: options?.historyDbPath,
+					statsDbPath: options?.statsDbPath,
+					recapJournalPath: options?.recapJournalPath,
+				});
+			} catch {}
+			if (removeError) throw removeError;
+			// Tool artifacts and sidecars stay on local disk whatever holds the
+			// transcripts, so removing the session removes them as the file
+			// backend's delete does.
+			try {
+				await fs.promises.rm(artifactsDir, { recursive: true, force: true });
+			} catch (err) {
+				const error = toError(err);
+				throw new Error(
+					`Session deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
+					{
+						cause: error,
+					},
+				);
+			}
+		} finally {
+			reservation.release();
 		}
 	}
 
@@ -1201,8 +1257,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * Queue the publish of `line` on `path`: it joins the path's batch still
 	 * gathering lines ({@link #gathering}), or starts one, which goes to the
 	 * backend once the path's earlier operations settle. The promise is the
-	 * line's own outcome; its index frame and its bytes of the process's
-	 * queued appends ({@link appendAdmission}) settle with it.
+	 * line's own outcome; its index frame and its bytes of this store's
+	 * queued appends ({@link AppendAdmission}) settle with it.
 	 */
 	_queueAppend(path: string, line: string, append: IndexAppend, getError?: () => Error | undefined): Promise<void> {
 		const { mtimeMs } = append;
@@ -1212,15 +1268,15 @@ export class IndexedSessionStorage implements SessionStorage {
 		const gathering = this.#gathering.get(path);
 		if (gathering) gathering.push(queued);
 		else this.#queueBatch(path, [queued]);
-		appendAdmission.queue(bytes);
+		this.#appendAdmission.queue(bytes);
 		const settled = queued.settled.promise;
 		void settled.then(
 			() => {
-				appendAdmission.settle(bytes);
+				this.#appendAdmission.settle(bytes);
 				this.#dropFrame(path, mtimeMs);
 			},
 			() => {
-				appendAdmission.settle(bytes);
+				this.#appendAdmission.settle(bytes);
 				this.#failFrame(path, mtimeMs);
 			},
 		);
@@ -1284,6 +1340,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			const error = queued.getError?.();
 			if (error) throw error;
 			await this.#backend.append(path, queued.line, queued.frame.mtimeMs, queued.frame.previous?.size ?? 0);
+			queued.line = "";
 			queued.settled.resolve();
 		}
 	}
@@ -1484,6 +1541,47 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#gathering.delete(path);
 		return this.#pathPending.get(path) ?? RESOLVED;
 	}
+
+	/**
+	 * Reserve all paths at once, before preparation or any await. An early
+	 * failure releases only its own place, never letting a later write pass
+	 * unsettled predecessors. Backend operations queued synchronously are
+	 * awaited when the async turn arrives, so they retain their immediate order.
+	 */
+	#reserveAsyncWrite(paths: readonly string[]): AsyncWriteReservation {
+		const unique = uniquePaths(paths);
+		const ahead: Promise<void>[] = [];
+		for (const path of unique) {
+			const tail = this.#asyncWriteTail.get(path);
+			if (tail) ahead.push(tail);
+		}
+		const settled = Promise.withResolvers<void>();
+		const tail = ahead.length === 0 ? settled.promise : Promise.all([...ahead, settled.promise]).then(() => {});
+		for (const path of unique) this.#asyncWriteTail.set(path, tail);
+		void tail.then(() => {
+			for (const path of unique) {
+				if (this.#asyncWriteTail.get(path) === tail) this.#asyncWriteTail.delete(path);
+			}
+		});
+		const queued = (): Promise<void> =>
+			unique.length === 1
+				? this.#awaitPath(unique[0])
+				: Promise.all(unique.map(path => this.#awaitPath(path))).then(() => {});
+		return {
+			turn: ahead.length === 0 ? queued() : Promise.all(ahead).then(queued),
+			release: () => settled.resolve(),
+		};
+	}
+
+	async #inAsyncWriteOrder(paths: readonly string[], write: () => Promise<void>): Promise<void> {
+		const reservation = this.#reserveAsyncWrite(paths);
+		try {
+			await reservation.turn;
+			await write();
+		} finally {
+			reservation.release();
+		}
+	}
 }
 
 class IndexedSessionStorageWriter implements SessionStorageWriter {
@@ -1537,19 +1635,11 @@ class IndexedSessionStorageWriter implements SessionStorageWriter {
 		void this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
 	}
 
-	/**
-	 * Queue `line` at once, in call order, as {@link appendSync} does; resolve
-	 * once it is stored and the process's queued appends admit more
-	 * ({@link IndexedSessionStorage.waitForAppendAdmission}), so a caller that
-	 * awaits each append queues no more while the queue is past 64 MiB. A
-	 * line that fails rejects as it settles, without waiting for admission.
-	 */
 	async append(line: string): Promise<void> {
 		if (this.#closed) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		const append = this.#storage._appendForWriter(this.#path, line);
 		await this.#trackPromise(this.#storage._queueAppend(this.#path, line, append, () => this.#error));
-		await this.#storage.waitForAppendAdmission();
 	}
 
 	async flush(): Promise<void> {
