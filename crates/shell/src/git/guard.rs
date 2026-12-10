@@ -2569,6 +2569,7 @@ mod tests {
 						runtime: tokio::runtime::Handle::current(),
 						extras: None,
 						output_decoding: None,
+						term_grace: crate::host::TERM_GRACE,
 					})
 					.expect("session");
 					let stdio = RunStdio {

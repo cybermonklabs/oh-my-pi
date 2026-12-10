@@ -1060,7 +1060,7 @@ fn child_steps(
 	let mut add = Vec::with_capacity(2);
 	match r.op {
 		RedirKind::Close => {
-			add.push(ChildRedir::Close { fd: target_fd(k, vp, cx, r, true, false, line)? })
+			add.push(ChildRedir::Close { fd: target_fd(k, vp, cx, r, true, false, line)? });
 		},
 		RedirKind::DupIn | RedirKind::DupOut if target.as_slice() == b"-" => {
 			add.push(ChildRedir::Close { fd: target_fd(k, vp, cx, r, true, false, line)? });

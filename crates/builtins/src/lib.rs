@@ -24,9 +24,6 @@ mod deep_tree;
 /// Runs tests that change or observe process-wide state in their own process.
 #[cfg(test)]
 mod own_process;
-/// Writes executable test fixtures from a child so concurrent forks cannot hold them busy.
-#[cfg(all(test, unix, feature = "util.rsync"))]
-mod testprog;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
 mod host;
@@ -324,9 +321,6 @@ mod whoami;
 mod xargs;
 #[cfg(feature = "util.yes")]
 mod yes;
-/// Runs a test that changes or reads process-wide state in its own process.
-#[cfg(test)]
-mod own_process;
 
 pub use duration::parse_duration;
 pub use host::{panic_scope_active, rayon_global_pool_available, set_rayon_global_pool_available};

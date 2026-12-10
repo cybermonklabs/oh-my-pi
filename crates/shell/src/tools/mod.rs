@@ -1049,6 +1049,7 @@ mod tests {
 					lineage,
 					redirs: None,
 					ctty: None,
+					on_busy: crate::bash::OnBusy::Retry,
 				})
 				.expect("spawn /bin/sleep");
 			log.track(lineage, child)

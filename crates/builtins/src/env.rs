@@ -671,8 +671,9 @@ impl Run<'_> {
 		terminator: u8,
 	) -> Result<Exit, Exit> {
 		// Options, assignments and env0 files change only the output environment,
-		// never the host locale used to encode it.
-		let encoding = if locale::ctype_is_utf8(self.host) {
+		// never the host locale used to encode it, which is the host's
+		// `LC_CTYPE` alone, whatever its other categories name.
+		let encoding = if locale::ctype_alone_is_utf8(self.host) {
 			UEncoding::Utf8
 		} else {
 			UEncoding::Ascii

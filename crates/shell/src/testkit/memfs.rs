@@ -973,15 +973,16 @@ mod tests {
 
 		for res in [Ok(7), Err(io::ErrorKind::NotFound.into())] {
 			let expected = res.as_ref().copied().map_err(io::Error::kind);
-			let mut p = Delayed::start(res, 0);
-			while Arc::strong_count(&p.waker) > 1 {
-				thread::yield_now();
-			}
-			std::sync::atomic::fence(Ordering::Acquire);
+			// The timer starts at the first poll, as for the unit answer above.
+			let mut p = Delayed::new(res, 0);
 			let wakes = Arc::new(Count(AtomicU64::new(0)));
 			let waker = Waker::from(Arc::clone(&wakes));
 			let mut cx = Context::from_waker(&waker);
 			assert!(p.poll(&mut cx).is_pending());
+			while Arc::strong_count(&p.waker) > 1 {
+				thread::yield_now();
+			}
+			std::sync::atomic::fence(Ordering::Acquire);
 			assert_eq!(wakes.0.load(Ordering::Relaxed), 1, "the poller is told to come back");
 			let Poll::Ready(got) = p.poll(&mut cx) else {
 				panic!("the second poll is pending");

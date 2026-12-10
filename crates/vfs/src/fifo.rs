@@ -35,8 +35,10 @@ use crate::file::POLL_SLICE;
 ///
 /// Dropping an open whose result was not taken leaves no end of the FIFO
 /// behind once the drop returns, but for a helper it leaves (below). A
-/// helper that has not passed its check of the cancel opens nothing, and a
-/// result it stored that was not taken is closed. A helper that passed its
+/// helper that has not passed its check of the cancel opens nothing, and
+/// holds neither the pin nor a directory entry's duplicate of its directory
+/// (below): they close with the drop, whenever that helper runs. A result
+/// it stored that was not taken is closed. A helper that passed its
 /// check is in `open(2)`, or about to enter it: the drop holds the FIFO open
 /// for reading and writing, which never waits on a FIFO and completes that
 /// open whether it waits already or not yet, until the helper has ended,
@@ -555,7 +557,7 @@ impl<T: TruncateRegular + Send + 'static> FifoOpen<T> {
 	{
 		let node = Arc::new(node);
 		let shared = Arc::new(Shared { slot: Mutex::new(Slot::default()), done: Condvar::new() });
-		let helper = match spawn_helper(Arc::clone(&shared), Arc::clone(&node), open) {
+		let helper = match spawn_helper(Arc::clone(&shared), &node, open) {
 			Ok(helper) => Some(helper),
 			Err(e) => {
 				let mut s = shared.slot.lock();
@@ -637,7 +639,10 @@ impl<T> Drop for Exit<T> {
 }
 
 /// Starts the thread that opens `node` with `open`, unless the open is
-/// cancelled before it gets there.
+/// cancelled before it gets there. Until its check of the cancel the thread
+/// holds `node` only weakly, so an open dropped before that check closes
+/// the pin (and a directory entry's duplicate of its directory) in its drop,
+/// not when the thread gets to run.
 ///
 /// The thread starts with every signal blocked but those a fault raises in
 /// the faulting thread itself ([`SignalsBlocked`]): a signal sent to the
@@ -646,7 +651,7 @@ impl<T> Drop for Exit<T> {
 /// signal, and its main thread may act on later input first).
 fn spawn_helper<T, F>(
 	shared: Arc<Shared<T>>,
-	node: Arc<Node>,
+	node: &Arc<Node>,
 	open: F,
 ) -> io::Result<thread::JoinHandle<()>>
 where
@@ -656,27 +661,34 @@ where
 	// The new thread inherits the calling thread's mask, so it never runs
 	// with the signals open; the guard restores the caller's mask.
 	let _blocked = SignalsBlocked::new();
+	let weak = Arc::downgrade(node);
+	#[cfg(test)]
+	let name = node.name.path().to_path_buf();
 	thread::Builder::new()
 		.name("fifo-open".to_owned())
 		.stack_size(64 << 10)
 		.spawn(move || {
 			let _exit = Exit(Arc::clone(&shared));
 			#[cfg(test)]
-			let _end = hooks::End(node.name.path().to_path_buf());
+			let _end = hooks::End(name);
 			#[cfg(test)]
 			let after = seam::before_open();
-			{
+			let node = {
 				let mut s = shared.slot.lock();
-				if s.cancelled {
+				// Not cancelled: the open has not been dropped, so its node
+				// is still there to take.
+				let node = if s.cancelled { None } else { weak.upgrade() };
+				let Some(node) = node else {
 					drop(s);
 					#[cfg(test)]
 					if let Some(after) = after {
 						after(false);
 					}
 					return;
-				}
+				};
 				s.opening = true;
-			}
+				node
+			};
 			#[cfg(test)]
 			{
 				let seam_hold = seam::reached_after_check();
@@ -1250,7 +1262,7 @@ mod tests {
 	fn helper(path: &Path, slot: Slot<fs::File>, creates: bool, open: Open) -> FifoOpen<fs::File> {
 		let node = Arc::new(Node::new(path, &fs::metadata(path).unwrap(), false, creates));
 		let shared = Arc::new(Shared { slot: Mutex::new(slot), done: Condvar::new() });
-		let helper = spawn_helper(Arc::clone(&shared), Arc::clone(&node), open).unwrap();
+		let helper = spawn_helper(Arc::clone(&shared), &node, open).unwrap();
 		FifoOpen { shared, node, helper: Some(helper) }
 	}
 
@@ -1462,7 +1474,7 @@ mod tests {
 		}
 		let slot = Slot { hold: true, ..Slot::default() };
 		let shared = Arc::new(Shared { slot: Mutex::new(slot), done: Condvar::new() });
-		let helper = spawn_helper(Arc::clone(&shared), Arc::clone(&node), write_end).unwrap();
+		let helper = spawn_helper(Arc::clone(&shared), &node, write_end).unwrap();
 		let opened = FifoOpen { shared: Arc::clone(&shared), node, helper: Some(helper) };
 		while !shared.slot.lock().opening {
 			thread::yield_now();
@@ -1534,7 +1546,7 @@ mod tests {
 		});
 		let node = Arc::new(Node::new(&path, &fs::metadata(&path).unwrap(), false, true));
 		let shared = Arc::new(Shared { slot: Mutex::new(Slot::default()), done: Condvar::new() });
-		let helper = spawn_helper(Arc::clone(&shared), Arc::clone(&node), write_end).unwrap();
+		let helper = spawn_helper(Arc::clone(&shared), &node, write_end).unwrap();
 		let opened = FifoOpen { shared: Arc::clone(&shared), node, helper: Some(helper) };
 		let tid = swapped
 			.recv_timeout(LIMIT)
@@ -1631,7 +1643,7 @@ mod tests {
 		let node = Arc::new(Node::new(&path, &fs::metadata(&path).unwrap(), false, true));
 		let slot = Slot { hold: true, ..Slot::default() };
 		let shared = Arc::new(Shared { slot: Mutex::new(slot), done: Condvar::new() });
-		let helper = spawn_helper(Arc::clone(&shared), Arc::clone(&node), write_end).unwrap();
+		let helper = spawn_helper(Arc::clone(&shared), &node, write_end).unwrap();
 		let opened =
 			FifoOpen { shared: Arc::clone(&shared), node: Arc::clone(&node), helper: Some(helper) };
 		while !shared.slot.lock().opening {
@@ -1781,7 +1793,7 @@ mod tests {
 		let node = Arc::new(Node::new(&path, &fs::metadata(&path).unwrap(), false, true));
 		let slot = Slot { probe: Some(swap_in_another_fifo), ..Slot::default() };
 		let shared = Arc::new(Shared { slot: Mutex::new(slot), done: Condvar::new() });
-		let helper = spawn_helper(Arc::clone(&shared), Arc::clone(&node), write_end).unwrap();
+		let helper = spawn_helper(Arc::clone(&shared), &node, write_end).unwrap();
 		let opened = FifoOpen { shared: Arc::clone(&shared), node, helper: Some(helper) };
 		let tid = tid.recv_timeout(LIMIT);
 		let peer_held = shared.slot.lock().peer_held;

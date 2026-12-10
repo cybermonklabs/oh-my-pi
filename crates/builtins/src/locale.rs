@@ -170,20 +170,34 @@ pub(crate) fn ctype_is_utf8(host: &Host) -> bool {
 	codeset_is_utf8(name)
 }
 
+/// Whether the shell's `LC_CTYPE` alone names a UTF-8 locale this process
+/// can load, whatever the other categories name: the encoding `env` prints
+/// the environment in, and [`locale_is_utf8`]'s answer under a shell-only
+/// `LOCPATH`. [`ctype_is_utf8`] asks GNU's question instead, which fails
+/// when any category does not load.
+pub(crate) fn ctype_alone_is_utf8(host: &Host) -> bool {
+	let Some(name) = shell_locale(host, "LC_CTYPE") else {
+		return false;
+	};
+	#[cfg(unix)]
+	if !locale_loadable(name, libc::LC_CTYPE_MASK) {
+		return false;
+	}
+	codeset_is_utf8(name)
+}
+
 /// Whether the shell's locale is a UTF-8 one as GNU grep reads it. GNU sets
 /// its locale once with `setlocale(LC_ALL, "")`, which changes nothing when
 /// any category the environment names fails to load: the process then stays
 /// in the C locale whatever `LC_CTYPE` names.
 pub(crate) fn locale_is_utf8(host: &Host) -> bool {
-	if !ctype_is_utf8(host) {
-		return false;
-	}
-	// A shell-only LOCPATH may contain locales the process cannot probe.
+	// A shell-only LOCPATH may contain locales the process cannot probe:
+	// past `LC_CTYPE`, the categories are trusted.
 	#[cfg(unix)]
 	if !newlocale_searches_shells_locpath(&|key| host.var(key)) {
-		return true;
+		return ctype_alone_is_utf8(host);
 	}
-	named_categories_load(&|key| host.var(key))
+	ctype_is_utf8(host) && named_categories_load(&|key| host.var(key))
 }
 
 /// Whether every named category loads through the process's `LOCPATH`.
