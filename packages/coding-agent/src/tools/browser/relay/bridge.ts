@@ -826,9 +826,9 @@ export class RelayBridge {
 	/**
 	 * `socket`, adopted by `inst`, closed or a new socket replaced it. Its first loss error rejects every RPC still waiting
 	 * on it, and answers every later check of an operation that began on it. Synchronously, before a replacement hello
-	 * reconciles, the key ledger forgets the socket's sent attaches and committed detaches, unbinds the releases bound to
-	 * those, and drops the duty to release: the next hello's probe reports what is still attached. Undecided consumers
-	 * stay counted until they decide.
+	 * reconciles, the key ledger forgets the socket's sent attaches and committed detaches, unbinds every release bound
+	 * to an operation of the socket, settled or not, and drops the duty to release: the next hello's probe reports what
+	 * is still attached. Undecided consumers stay counted until they decide.
 	 * The loss names `by`, the token of the hello whose new socket replaced `socket`, or 0 when it closed.
 	 */
 	#loseSocket(inst: ExtInstance, socket: RelaySocket, reason: string, by: number): void {
@@ -848,22 +848,19 @@ export class RelayBridge {
 		for (const entry of [...this.#keys.values()]) {
 			if (!entry.key.startsWith(codePrefix)) continue;
 			for (const sent of entry.attaches) if (sent.socket === socket) entry.attaches.delete(sent);
-			const committed = entry.committed;
-			if (committed?.socket === socket) {
-				entry.committed = null;
-				for (const release of entry.releases) {
-					if (release.bound !== committed) continue;
-					if (release.committed) {
-						// Its detach went out on the lost socket: a later request starts a release of its own.
-						entry.releases.delete(release);
-						if (release.tab.release === release) {
-							release.tab.release = null;
-							release.tab.detaching = null;
-						}
-					} else {
-						release.bound = null;
-						release.mark = null;
+			if (entry.committed?.socket === socket) entry.committed = null;
+			for (const release of entry.releases) {
+				if (release.bound?.socket !== socket) continue;
+				if (release.committed) {
+					// Its detach went out or joined on the lost socket: a later request starts a release of its own.
+					entry.releases.delete(release);
+					if (release.tab.release === release) {
+						release.tab.release = null;
+						release.tab.detaching = null;
 					}
+				} else {
+					release.bound = null;
+					release.mark = null;
 				}
 			}
 			entry.candidate = null;
