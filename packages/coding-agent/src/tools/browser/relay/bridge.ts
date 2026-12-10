@@ -158,7 +158,11 @@ class CdpConnection {
  * an extension's answer, so it is retryable and never taken for Chrome refusing a tab.
  */
 class ExtensionSocketLostError extends Error {
-	constructor(reason: string) {
+	constructor(
+		reason: string,
+		/** The token of the accepted hello whose new socket replaced the lost one, or 0 when the socket closed. */
+		readonly by: number,
+	) {
 		super(`relay extension socket lost: ${reason}`);
 	}
 }
@@ -207,9 +211,10 @@ interface SendAuthority {
 
 /**
  * How an attach came out. A failure is exactly one of: the operation's original socket was lost (`cause` is that
- * loss), its authority went stale before the relay sent anything, the socket threw on sending the attach frame so
- * Chrome never saw it (`cause` is that error), or none of these (`cause` is Chrome's refusal, or Chrome ending the
- * attachment while the call was in flight). Every outcome carries `sendFailed`, so a reader can test it unnarrowed.
+ * loss), its authority went stale before the relay sent anything, its attach was a frame that never reached the
+ * extension, or got no answer in time, which is no refusal (`sendFailed`; `cause` is that error), or none of these
+ * (`cause` is Chrome's refusal, or Chrome ending the attachment while the call was in flight). Every outcome carries
+ * `sendFailed`, so a reader can test it unnarrowed.
  */
 type AttachOutcome =
 	| { readonly attached: true; readonly sendFailed: false }
@@ -329,6 +334,12 @@ function refusedOutcome(err: unknown): AttachOutcome {
 		cause: err instanceof Error ? err.message : String(err),
 	};
 }
+
+/**
+ * One tab close, as its operation decided it: the page it meant to close, and its owner, the object the close is for
+ * (none when the key showed no object as the close began). A failed close is queued as this record (see `#closeTab`).
+ */
+type CloseIntent = { url: string; owner: TabState | undefined };
 
 /** A queued group request; the tab's `grouping` names the entry that owns its grouping state. */
 interface GroupEntry {
@@ -484,6 +495,11 @@ class TabState {
 		readonly extCode: string,
 		readonly tabId: number,
 		snap: TabSnapshot,
+		/**
+		 * The token of the hello whose tab list or replayed report created this object, or 0 when a live report or a
+		 * create answer did. An update keeps it.
+		 */
+		readonly restoredBy: number,
 	) {
 		this.tabKey = tabKeyOf(extCode, tabId);
 		this.url = snap.url;
@@ -584,6 +600,8 @@ export class RelayBridge {
 	#connSeq = 0;
 	#sessionSeq = 0;
 	#rpcSeq = 0;
+	/** The last accepted hello's token: names the objects that hello creates and a socket loss its new socket causes. */
+	#helloSeq = 0;
 	/** Connected extension browser instances, keyed by stable instance id. */
 	#instances = new Map<string, ExtInstance>();
 	#socketInstance = new Map<RelaySocket, string>();
@@ -603,10 +621,14 @@ export class RelayBridge {
 	#lastHelloInstance: string | null = null;
 	#extensionSeen = false;
 	/**
-	 * Tabs omp opened whose close failed while their browser was offline (see {@link #closeTab}), by tab key, with
-	 * the URL the tab showed: closed at that browser's next hello, unless the tab is gone or shows another page.
+	 * Tabs omp opened whose close failed (see {@link #closeTab}), by tab key, each with the URL the close meant and its
+	 * owner, the object it was for. A failed close is queued only while the key shows no object, its owner, or an
+	 * object restored by the hello whose new socket lost the close's socket. The browser's next hello drops the entry,
+	 * and closes the tab only if it still shows that URL and is the owner or an object that same hello restored. A
+	 * close whose socket a new socket replaced retries its own entry there at once, while the key shows its URL; a
+	 * refused retry leaves the entry for the next hello.
 	 */
-	#closeOnHello = new Map<string, string>();
+	#closeOnHello = new Map<string, CloseIntent>();
 	/** `Date.now()` when the last ready extension socket closed; null while one is ready or none ever was. */
 	#extensionGoneSince: number | null = null;
 	#pendingRpc = new Map<
@@ -805,14 +827,15 @@ export class RelayBridge {
 	/**
 	 * `socket`, adopted by `inst`, closed or a new socket replaced it. Its first loss error rejects every RPC still waiting
 	 * on it, and answers every later check of an operation that began on it. Synchronously, before a replacement hello
-	 * reconciles, the key ledger forgets the socket's sent attaches and committed detaches, unbinds the releases bound to
-	 * those, and drops the duty to release: the next hello's probe reports what is still attached. Undecided consumers
-	 * stay counted until they decide.
+	 * reconciles, the key ledger forgets the socket's sent attaches and committed detaches, unbinds every release bound
+	 * to an operation of the socket, settled or not, and drops the duty to release: the next hello's probe reports what
+	 * is still attached. Undecided consumers stay counted until they decide.
+	 * The loss names `by`, the token of the hello whose new socket replaced `socket`, or 0 when it closed.
 	 */
-	#loseSocket(inst: ExtInstance, socket: RelaySocket, reason: string): void {
+	#loseSocket(inst: ExtInstance, socket: RelaySocket, reason: string, by: number): void {
 		let lost = this.#socketLoss.get(socket);
 		if (!lost) {
-			lost = new ExtensionSocketLostError(reason);
+			lost = new ExtensionSocketLostError(reason, by);
 			this.#socketLoss.set(socket, lost);
 		}
 		const prefix = `${inst.instanceId}:`;
@@ -826,22 +849,19 @@ export class RelayBridge {
 		for (const entry of [...this.#keys.values()]) {
 			if (!entry.key.startsWith(codePrefix)) continue;
 			for (const sent of entry.attaches) if (sent.socket === socket) entry.attaches.delete(sent);
-			const committed = entry.committed;
-			if (committed?.socket === socket) {
-				entry.committed = null;
-				for (const release of entry.releases) {
-					if (release.bound !== committed) continue;
-					if (release.committed) {
-						// Its detach went out on the lost socket: a later request starts a release of its own.
-						entry.releases.delete(release);
-						if (release.tab.release === release) {
-							release.tab.release = null;
-							release.tab.detaching = null;
-						}
-					} else {
-						release.bound = null;
-						release.mark = null;
+			if (entry.committed?.socket === socket) entry.committed = null;
+			for (const release of entry.releases) {
+				if (release.bound?.socket !== socket) continue;
+				if (release.committed) {
+					// Its detach went out or joined on the lost socket: a later request starts a release of its own.
+					entry.releases.delete(release);
+					if (release.tab.release === release) {
+						release.tab.release = null;
+						release.tab.detaching = null;
 					}
+				} else {
+					release.bound = null;
+					release.mark = null;
 				}
 			}
 			entry.candidate = null;
@@ -879,7 +899,7 @@ export class RelayBridge {
 		inst.socket = null;
 		inst.goneSince = Date.now();
 		inst.updating = false;
-		this.#loseSocket(inst, socket, "it closed");
+		this.#loseSocket(inst, socket, "it closed", 0);
 		// Keep the instance's tabs listed (the browser may reconnect), but drop
 		// debugger state: the attachment died with the service worker.
 		for (const tab of this.#tabs.values()) {
@@ -914,12 +934,15 @@ export class RelayBridge {
 		this.#onExtMessage(socket, instanceId, msg);
 	}
 
-	/** A message from `socket`, which a hello made the socket of instance `instanceId`. */
+	/**
+	 * A message from `socket`, which a hello made the socket of instance `instanceId`. `hello` is the token of the hello
+	 * that replays it from before that hello, or 0 for a live message.
+	 */
 	#onExtMessage(
 		socket: RelaySocket,
 		instanceId: string,
 		msg: Exclude<ExtToRelayMessage, { t: "hello" }>,
-		replaying = false,
+		hello = 0,
 	): void {
 		const inst = this.#instances.get(instanceId);
 		if (!inst || inst.socket !== socket) return;
@@ -946,11 +969,11 @@ export class RelayBridge {
 				this.#onCdpEvent(tabKeyOf(inst.code, msg.tabId), msg.sessionId, msg.method, msg.params);
 				return;
 			case "detached":
-				this.#onTabDetached(tabKeyOf(inst.code, msg.tabId), msg.reason, msg.relayInitiated === true, replaying);
+				this.#onTabDetached(tabKeyOf(inst.code, msg.tabId), msg.reason, msg.relayInitiated === true, hello > 0);
 				return;
 			case "tabCreated":
 			case "tabUpdated":
-				this.#onTabUpsert(msg.tab, instanceId, { replaying });
+				this.#onTabUpsert(msg.tab, instanceId, { replaying: hello > 0, hello });
 				return;
 			case "tabRemoved": {
 				// Chrome gives no other tab this id in this run: no later cleanup may act for the key.
@@ -984,11 +1007,12 @@ export class RelayBridge {
 	 * The extension sent those before it read the hello's `tabs`, which already shows them: applied over it, they would
 	 * bring back a tab closed since, or an old URL. The later ones describe changes `tabs` may lack, and the debugger
 	 * events come from attachments that outlived the extension's previous socket. An older extension's hello has no
-	 * count: then every event applies. The hello runs this after its attachment bookkeeping and before it retires
-	 * anything, so the sessions of the tabs its list omits or shows discarded, and the children of a tab it shows
-	 * unattached, still get their events.
+	 * count: then every event applies. The hello whose token is `hello` runs this after its attachment bookkeeping and
+	 * before it retires anything, so the sessions of the tabs its list omits or shows discarded, and the children of a
+	 * tab it shows unattached, still get their events. Each event replays under that token, so an object a replayed
+	 * report creates counts as that hello's.
 	 */
-	#applyEarlyEvents(socket: RelaySocket, superseded = 0): void {
+	#applyEarlyEvents(socket: RelaySocket, superseded = 0, hello: number): void {
 		const early = this.#earlyEvents.get(socket);
 		const instanceId = this.#socketInstance.get(socket);
 		this.#earlyEvents.delete(socket);
@@ -1007,7 +1031,7 @@ export class RelayBridge {
 				}
 				continue;
 			}
-			this.#onExtMessage(socket, instanceId, event, true);
+			this.#onExtMessage(socket, instanceId, event, hello);
 		}
 	}
 
@@ -1017,6 +1041,8 @@ export class RelayBridge {
 		const instanceId = typeof msg.instanceId === "string" && msg.instanceId.length > 0 ? msg.instanceId : "anon";
 		const browserSession = typeof msg.browserSession === "string" ? msg.browserSession : "";
 		const code = instanceCode(instanceId, browserSession);
+		// This hello's token: it names the objects this hello creates and the loss of a socket it replaces.
+		const hello = ++this.#helloSeq;
 		let inst = this.#instances.get(instanceId);
 		if (!inst) {
 			inst = {
@@ -1038,7 +1064,7 @@ export class RelayBridge {
 			// the old attachment; the hello's attachedTabIds reconciliation runs right after. The extension dissolved its
 			// omp groups with the old socket, so a dissolved group is no user opt-out: claimed tabs regroup below.
 			const old = inst.socket;
-			this.#loseSocket(inst, old, "a new socket replaced it");
+			this.#loseSocket(inst, old, "a new socket replaced it", hello);
 			for (const tab of this.#tabs.values()) {
 				if (tab.instanceId !== instanceId) continue;
 				this.#resetRuntime(tab);
@@ -1093,7 +1119,7 @@ export class RelayBridge {
 		for (const tab of this.#tabs.values()) if (tab.instanceId === instanceId) known.add(tab.tabKey);
 		for (const snap of msg.tabs) {
 			seen.add(snap.tabId);
-			this.#onTabUpsert(snap, instanceId, { silent: true });
+			this.#onTabUpsert(snap, instanceId, { silent: true, hello });
 		}
 		// Keep omitted tabs' sessions until the events sent before the hello reach them. Omission retires current state,
 		// but only an explicit tabRemoved frame prevents a later live report from restoring the tab.
@@ -1114,7 +1140,7 @@ export class RelayBridge {
 			if (tab.attempt && tab.attempt.socket !== socket) tab.attempt = null;
 		}
 		// Then the events sent before the hello, while every session and child they were sent to is still there.
-		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot);
+		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot, hello);
 		// Only then retire listed targets that replay removed or made unavailable, without a debugger-detached notice
 		// for a hidden snapshot survivor. Counted removals also override a stale listed snapshot.
 		for (const tab of listed) {
@@ -1147,14 +1173,15 @@ export class RelayBridge {
 			const entry = this.#keys.get(key);
 			if (entry?.candidate) this.#cleanupKey(entry);
 		}
-		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
-		// the id now names another page. Each retry is this hello's own operation.
-		for (const [key, url] of this.#closeOnHello) {
+		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile, the
+		// id now names another page, or the key's object is neither the one the close was for nor one this hello
+		// restored: another owner's tab. Each retry is this hello's own operation.
+		for (const [key, intent] of this.#closeOnHello) {
 			if (!key.startsWith(`${inst.code}:`)) continue;
 			this.#closeOnHello.delete(key);
 			const closed = this.#tabs.get(key);
-			if (closed?.url === url) {
-				void this.#closeTab(key, closed.tabId, this.#helloAuthority(inst, socket, closed), url).catch(
+			if (closed && closed.url === intent.url && (closed === intent.owner || closed.restoredBy === hello)) {
+				void this.#closeTab(key, closed.tabId, this.#helloAuthority(inst, socket, closed), intent.url).catch(
 					() => undefined,
 				);
 			}
@@ -1781,10 +1808,10 @@ export class RelayBridge {
 		this.#syncTabGrouping(tab);
 	}
 
-	/** True while any downstream connection claims the tab as its drive target. */
-	#claimed(tabKey: string): boolean {
+	/** True while any downstream connection, other than `except` when given, claims the tab as its drive target. */
+	#claimed(tabKey: string, except?: CdpConnection): boolean {
 		for (const conn of this.#conns.values()) {
-			if (conn.claims.has(tabKey)) return true;
+			if (conn !== except && conn.claims.has(tabKey)) return true;
 		}
 		return false;
 	}
@@ -1876,8 +1903,9 @@ export class RelayBridge {
 					);
 					for (const [index, { tab, consumer }] of offers.entries()) {
 						const outcome = outcomes[index];
-						// Each captured entry decides for itself: an obsolete object, a lost socket, a send that threw or a
-						// superseded attempt gives no authority to retire or offer the target now at its key.
+						// Each captured entry decides for itself: an obsolete object, a lost socket, a send that threw,
+						// an attach that got no answer in time or a superseded attempt gives no authority to retire
+						// or offer the target now at its key.
 						if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) continue;
 						if (
 							!outcome.attached &&
@@ -1925,10 +1953,10 @@ export class RelayBridge {
 				try {
 					const outcome = await this.#attach(tab, auth, consumer);
 					if (!outcome.attached) {
-						// Chrome's refusal; or the extension's socket lost before Chrome answered, or a send that threw,
-						// which refuse nothing: the caller can call again. Only this current object's own genuine refusal
-						// retires it, for the connections that knew it. The cause is this operation's own, never a refusal
-						// read afresh.
+						// Chrome's refusal; or the extension's socket lost before Chrome answered, or a frame that never
+						// reached the extension, or got no answer in time, which refuse nothing: the caller can call again.
+						// Only this current object's own genuine refusal retires it, for the connections that knew it. The
+						// cause is this operation's own, never a refusal read afresh.
 						const cause = outcome.cause;
 						this.#replyError(
 							conn,
@@ -2095,8 +2123,9 @@ export class RelayBridge {
 	 * removed, a changed run or a lost socket gets one error and no id, and is never upserted, claimed or closed in
 	 * another run. Puppeteer waits for the new page's auto-attach, so answer once that settled: a tab Chrome refuses (an
 	 * extension debugger policy refuses every tab) would otherwise hold the open for its whole timeout. Only a live
-	 * target's id is ever returned; an unreturned created tab is closed by its own key, run and URL, and never a tab
-	 * that replaced it.
+	 * target's id is ever returned. An unreturned created tab is closed by its own key, run and URL: its own object, or,
+	 * once its socket was lost, the object the replacing hello restored at the created URL while no client holds it and
+	 * no other client claims it. Another owner's tab is never closed.
 	 */
 	async #settleCreatedTab(
 		conn: CdpConnection,
@@ -2130,15 +2159,18 @@ export class RelayBridge {
 		// Creating a tab is an explicit act of driving it.
 		this.#claimTab(conn, createdKey);
 		const created = this.#tabs.get(createdKey);
-		if (!conn.autoAttach || !created) {
-			this.#reply(conn, msg, { targetId: pageTargetIdFromKey(createdKey) });
+		if (!created) {
+			this.#replyError(conn, msg, `The new tab ${createdKey} closed before Chrome finished opening it`);
 			return;
 		}
 		// What the created tab showed, for a close after its object may have retired.
 		const createdUrl = created.url;
 		const consumer = newAttachConsumer();
 		try {
-			let outcome = await this.#attach(created, { ...createdAuth, tab: created }, consumer);
+			// Without automatic attach no attach runs: the created target's current eligibility alone decides.
+			let outcome: AttachOutcome = conn.autoAttach
+				? await this.#attach(created, { ...createdAuth, tab: created }, consumer)
+				: ATTACHED;
 			let attempt = consumer.attempt;
 			// A newer attempt of this object superseded the joined one: its outcome decides.
 			while (
@@ -2164,8 +2196,29 @@ export class RelayBridge {
 			let closeUrl = createdUrl;
 			if (lost !== undefined) {
 				// The original socket went first: its cause, never an id. The close below keeps that socket's authority,
-				// so it runs on a socket that has replaced it or at the hello that lists the tab unchanged.
+				// so it runs on a socket that has replaced it or at the next hello, and only for the tab this create
+				// opened: its own object, none, or the object the replacing hello restored at the created URL that no
+				// client holds and no other client claims. Another owner's object gets one error, and nothing closed or
+				// queued.
 				reason = `Cannot attach to the new tab ${createdKey}: ${lost}`;
+				// The original socket's first loss: `by` names the hello whose new socket replaced it, 0 when it closed.
+				const err = lifetime instanceof ExtensionSocketLostError ? lifetime : undefined;
+				const current = this.#tabs.get(createdKey);
+				if (!current || current === created) {
+					closeAuth = { ...createdAuth, tab: created };
+				} else if (
+					err !== undefined &&
+					err.by > 0 &&
+					current.restoredBy === err.by &&
+					current.url === createdUrl &&
+					this.#sessionHolders(createdKey).length === 0 &&
+					!this.#claimed(createdKey, conn)
+				) {
+					closeAuth = { ...createdAuth, tab: current };
+				} else {
+					this.#replyError(conn, msg, reason);
+					return;
+				}
 			} else {
 				if (lifetime) {
 					// Removed while attaching, or its browser run changed: one error, and nothing to close in this run.
@@ -2174,46 +2227,61 @@ export class RelayBridge {
 				}
 				const current = this.#tabs.get(createdKey);
 				const live = current !== undefined && !current.discarded && this.#eligible(current);
-				if (outcome.attached && live) {
+				const departed = this.#conns.get(conn.id) !== conn;
+				if (outcome.attached && live && !departed) {
 					// The created target, or a live same-run replacement that an old successful attach may return.
 					this.#reply(conn, msg, { targetId: pageTargetIdFromKey(createdKey) });
 					return;
 				}
-				const cause = outcome.attached ? undefined : outcome.cause;
-				if (current && current !== created) {
-					// A replacement owns the key: one error, and nothing done on the old object's behalf.
-					this.#replyError(
-						conn,
-						msg,
-						`Cannot attach to the new tab ${createdKey}: it was replaced during the attach`,
-					);
-					return;
-				}
-				if (current && live && !outcome.sendFailed) {
-					// An older attempt's failure after the tab navigated: the target stays eligible, and usable later.
-					this.#replyError(
-						conn,
-						msg,
-						`Cannot attach to the new tab ${createdKey}: ${cause ?? "the attach failed"}`,
-					);
-					return;
-				}
-				// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its attach
-				// frame's send threw, which Chrome never saw and so never refused; its late unheld attachment is released
-				// once this command has decided.
-				reason =
-					current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
-						? `Chrome refused to attach to the new tab: ${current.refusal}`
-						: `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`;
-				if (current) {
-					this.#detachIfUnheld(current);
+				if (outcome.attached && live) {
+					// The client left during the attach, so nobody learns this tab's id.
+					if (current !== created) return; // a live replacement owns the key
+					// Decide before the awaited close, so the key's cleanup and its detach do not wait for the close.
+					this.#decide(consumer);
+					reason = `The client that opened the new tab ${createdKey} left during the attach`;
 					closeAuth = { ...createdAuth, tab: current };
 					closeUrl = current.url;
+				} else {
+					const cause = outcome.attached ? undefined : outcome.cause;
+					if (current && current !== created) {
+						// A replacement owns the key: one error, and nothing done on the old object's behalf.
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to the new tab ${createdKey}: it was replaced during the attach`,
+						);
+						return;
+					}
+					if (current && live && !outcome.sendFailed) {
+						// An older attempt's failure after the tab navigated: the target stays eligible, and usable later.
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to the new tab ${createdKey}: ${cause ?? "the attach failed"}`,
+						);
+						return;
+					}
+					// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its
+					// attach was a frame that never reached the extension, or got no answer in time, which is no refusal;
+					// its late unheld attachment is released once this command has decided. Without automatic attach
+					// (which, once on, stays on) no attach ran: the target was hidden when Chrome answered the create.
+					reason =
+						current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
+							? `Chrome refused to attach to the new tab: ${current.refusal}`
+							: conn.autoAttach
+								? `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`
+								: `The new tab ${createdKey} became unavailable before Chrome finished opening it`;
+					if (current) {
+						this.#detachIfUnheld(current);
+						closeAuth = { ...createdAuth, tab: current };
+						closeUrl = current.url;
+					}
 				}
 			}
-			// Nobody learns the unreturned tab's id: close it by its own key and URL, before its one error.
+			// Nobody learns the unreturned tab's id: close it by its own key and URL, before its one error. A client that
+			// left gets no reply.
 			await this.#closeTab(createdKey, snap.tabId, closeAuth, closeUrl).catch(() => undefined);
-			this.#replyError(conn, msg, reason);
+			if (this.#conns.get(conn.id) === conn) this.#replyError(conn, msg, reason);
 		} finally {
 			this.#decide(consumer);
 		}
@@ -2382,7 +2450,11 @@ export class RelayBridge {
 		for (const conn of this.#conns.values()) conn.claims.delete(tabKey);
 	}
 
-	#onTabUpsert(snap: TabSnapshot, instanceId: string, opts: { silent?: boolean; replaying?: boolean } = {}): void {
+	#onTabUpsert(
+		snap: TabSnapshot,
+		instanceId: string,
+		opts: { silent?: boolean; replaying?: boolean; hello?: number } = {},
+	): void {
 		const inst = this.#instances.get(instanceId);
 		if (!inst) return;
 		// A report about a tab removed in this browser run, such as Chrome's late answer about its activation or a hello
@@ -2392,7 +2464,7 @@ export class RelayBridge {
 		let tab = this.#tabs.get(key);
 		const becameActive = snap.active && (!tab || !tab.active || tab.windowId !== snap.windowId);
 		if (!tab) {
-			tab = new TabState(instanceId, inst.code, snap.tabId, snap);
+			tab = new TabState(instanceId, inst.code, snap.tabId, snap, opts.hello ?? 0);
 			this.#tabs.set(key, tab);
 		} else {
 			// A new page: an attach answer about the previous one no longer decides whether Chrome refuses the tab.
@@ -2488,8 +2560,9 @@ export class RelayBridge {
 			// An obsolete object acts on nothing at its key, and transport loss is no reason to retire anything.
 			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
 			if (!outcome.attached) {
-				// Only this current object's own genuine refusal retires the target. A lost socket, a send that threw, or
-				// an attempt a newer one superseded, cannot turn its failure into authority over its sessions.
+				// Only this current object's own genuine refusal retires the target. A lost socket, a send that threw, an
+				// attach that got no answer in time, or an attempt a newer one superseded, cannot turn its failure into
+				// authority over its sessions.
 				if (
 					!outcome.socketLost &&
 					!outcome.stale &&
@@ -2519,8 +2592,8 @@ export class RelayBridge {
 			const outcome = await this.#attach(tab, auth, consumer);
 			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
 			if (!outcome.attached) {
-				// A transport loss, a send that threw or a superseded attempt is not Chrome refusing this current
-				// attachment.
+				// A transport loss, a send that threw, an attach that got no answer in time or a superseded attempt is
+				// not Chrome refusing this current attachment.
 				if (
 					!outcome.socketLost &&
 					!outcome.stale &&
@@ -3166,7 +3239,7 @@ export class RelayBridge {
 	 * acquisition. It first waits out this object's release and the key's committed detach, and after each wait checks
 	 * the operation's original socket, run, removal and object before any shortcut, join or RPC. A failure says why:
 	 * Chrome refused, the original socket was lost (its first cause), the authority went stale, or the socket threw on
-	 * sending the attach frame, which records no refusal.
+	 * sending the attach frame or the attach got no answer in time, which records no refusal.
 	 */
 	async #attach(
 		tab: TabState,
@@ -3178,8 +3251,7 @@ export class RelayBridge {
 		for (;;) {
 			const refused = this.#refusal(auth);
 			if (refused) return refusedOutcome(refused);
-			// The extension emits the detach echo before resolving the RPC. Waiting prevents an attach racing this
-			// object's release, or a detach another object of the key committed.
+			// Wait until this object's release and the key's committed detach settle.
 			const wait = tab.detaching ?? this.#keys.get(tab.tabKey)?.committed?.settled.promise;
 			if (!wait) break;
 			await wait;
@@ -3252,9 +3324,9 @@ export class RelayBridge {
 				if (err instanceof ExtensionSocketLostError) {
 					return { attached: false, socketLost: true, stale: false, sendFailed: false, cause: err.message };
 				}
-				// The attach frame never reached the extension, so Chrome assessed nothing: no refusal is recorded, and
-				// the tab stays attachable.
-				if (err instanceof TransportSendError) {
+				// A frame that never reached the extension, or got no answer in time, is not Chrome's refusal: no
+				// refusal is recorded, and the tab stays attachable.
+				if (err instanceof TransportSendError || err instanceof RpcTimeoutError) {
 					return { attached: false, socketLost: false, stale: false, sendFailed: true, cause: error };
 				}
 				const cause = error || "Chrome refused the attach";
@@ -3524,15 +3596,22 @@ export class RelayBridge {
 
 	/**
 	 * Close a tab omp opened, under `auth`, the authority of the operation that decided to close it, and `closeUrl`, the
-	 * page it meant to close, captured as it decided. The extension retries a close Chrome refuses before answering, so
-	 * the caller holds its relay lease through the retry. Only an admitted close marks its tab closing, while it is
+	 * page it meant to close, captured as it decided. Its owner is the object the close is for: `auth.tab`, else the
+	 * key's object as the close begins, before any await. The extension retries a close Chrome refuses before answering,
+	 * so the caller holds its relay lease through the retry. Only an admitted close marks its tab closing, while it is
 	 * pending and once it succeeded; another close's failure never clears that. A close that fails (Chrome refusing every
-	 * try, a timeout, its socket lost, or begun offline) is closed at that browser's next hello, unless the user closed
-	 * the tab or it shows another page by then. A stale one (its object replaced, its id removed, its named run ended)
-	 * is not. One whose socket a new socket replaced is retried at once on the replacing socket, under the same key and
-	 * URL checks: as this same close when nothing was sent, else as that close's own cleanup.
+	 * try, a timeout, its socket lost, or begun offline) is queued with its URL and owner for that browser's next hello,
+	 * unless the key shows another owner's object by then: one that is not the owner and that the hello whose new
+	 * socket lost this close's socket did not restore. A stale one (its object replaced, its id removed, its named run
+	 * ended) is not queued. The next hello closes the queued tab only if it still shows that URL and is the owner or an
+	 * object that same hello restored. One whose socket a new socket replaced is retried at once on the replacing
+	 * socket, while the queue holds this close's own entry and the key shows its URL: as this same close when nothing
+	 * was sent, else as that close's own cleanup; a refused retry leaves the entry for the next hello. This checks no
+	 * session holder or claim, so an explicit close of a held tab still goes out: a caller that must spare a held tab
+	 * checks that before it calls.
 	 */
 	async #closeTab(key: string, tabId: number, auth: SendAuthority, closeUrl: string): Promise<void> {
+		const intent: CloseIntent = { url: closeUrl, owner: auth.tab ?? this.#tabs.get(key) };
 		const admission: { sent: boolean; tab: TabState | undefined; socket: RelaySocket | null } = {
 			sent: false,
 			tab: undefined,
@@ -3556,15 +3635,23 @@ export class RelayBridge {
 			if (admission.tab) admission.tab.closes--;
 			const inst = auth.inst;
 			if (err instanceof StaleSendError || inst.code !== auth.code || inst.removedTabIds.has(tabId)) throw err;
-			this.#closeOnHello.set(key, closeUrl);
-			// The socket that failed this close was replaced by another adopted one: drain the queued close there now,
-			// once, if the key still shows the same page in the same run. A failed retry queues again, and retries only
-			// after yet another replacement.
+			// Another owner's object holds the key: a queued close must never reach it. An object the hello whose new
+			// socket lost this close's socket restored is this tab, back under that hello.
+			const current = this.#tabs.get(key);
+			if (
+				current &&
+				current !== intent.owner &&
+				!(err instanceof ExtensionSocketLostError && err.by > 0 && current.restoredBy === err.by)
+			)
+				throw err;
+			this.#closeOnHello.set(key, intent);
+			// The socket that failed this close was replaced by another adopted one: drain this close's own queue entry
+			// there now, once, if the key still shows the same page in the same run. A failed retry queues again, and
+			// retries only after yet another replacement.
 			const failed = admission.sent ? admission.socket : auth.socket;
 			const replacing = inst.socket;
 			if (!(err instanceof ExtensionSocketLostError) || !replacing || replacing === failed) throw err;
-			const current = this.#tabs.get(key);
-			if (this.#closeOnHello.get(key) !== closeUrl || current?.url !== closeUrl) throw err;
+			if (this.#closeOnHello.get(key) !== intent || current?.url !== closeUrl) throw err;
 			this.#closeOnHello.delete(key);
 			const retry = this.#closeTab(
 				key,

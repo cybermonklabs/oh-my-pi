@@ -88,7 +88,29 @@
 
 ### Fixed
 
+- Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear
+- Fixed tabs missing or remaining listed after an extension reconnect, stale hellos replacing newer tab lists, and interrupted attaches remaining hidden or unattached
+- Fixed older tab changes overwriting a reconnect snapshot, debugger events lost during reconnect, missing socket-loss causes, and interrupted attaches failing on an attachment the extension already holds
+- Fixed closed tabs losing their buffered debugger events, non-matching Chrome attach refusals being accepted, and late activation reports overwriting a newer snapshot
+- Fixed buffered page and frame events losing their recipient sessions when reconnect reconciliation retires tabs or attachments
+- Fixed late answers restoring closed tabs or older tab metadata, cancelled attaches appearing attached, and grouping overriding a user's opt-out
+- Fixed a connection closed for excessive pre-hello events accepting later frames or a late hello and hiding newer tabs
 - Live browser tabs omitted by a stale reconnect snapshot reappear after a later tab update or fresh snapshot
+- Fixed a retried tab close using the tab's newest URL instead of the page it was asked to close
+- Fixed an outdated automatic attach answer attaching or offering a tab that a newer report had replaced
+- Fixed an explicit attach returning a session for a tab that was replaced or removed while Chrome answered
+- Fixed clients connected while the extension reconnected missing tabs and sessions, or getting them twice, after it came back
+- Fixed an outdated extension self-update completion reloading the extension or blocking a later update
+- Fixed relay commands, attaches and releases sent for a browser run, connection or tab that had ended or changed
+- Fixed a tab close lost with its extension connection waiting for a later reconnect instead of retrying at once on the new connection
+- Fixed a debugger attachment released while a client that joined an attached tab was still deciding to use it
+- Fixed an attach whose message could not reach the extension marking the tab as refused by Chrome
+- Fixed an attach cut off by a Chrome detach or a cancelled debugging bar reporting a later, unrelated refusal as its cause
+- Fixed a failed or queued tab close closing a newer tab that another client used under the same tab id
+- Fixed a tab opened for a client that disconnected during its attach staying open in the browser
+- Fixed opening a tab without automatic attach returning the id of a tab that had become hidden, discarded or refused
+- Fixed a debugger attachment staying held after an extension reconnect when its release waited on a detach of the old connection
+- Fixed an attach that Chrome did not answer in time hiding the tab as refused until it navigated
 - Recovery and checkpoint-rewind copies keep their usage and cache-refresh state without billing the same call twice. Journal-wide totals count each serialized `copyOf ?? id` once, including repeated copies and forks without the original; older readers still double-count copies.
 - A reopened session keeps the rows saved after a turn that a recovery drops by moving the branch back past it (an empty `length` stop that the next prompt retries, a turn that a context promotion or a recovery compaction replaces, an empty stop before its retry, the last stop of the length-retry cap, a Gemini header-runaway interrupt), such as a message an extension saves at `session_start` after a stopped last turn: the branch now takes a copy of each row in its place, after the discard marker on the durable paths, as the live context keeps it, so a relaunch sends the request prefix the live requests sent, where it used to leave those rows out. The live context now drops the turn wherever it sits, with the results of its tool calls, which leave the branch too, and a recovery compaction that rolls back restores the turn once, after those rows, in both; a label on a copied row marks the copy, and a copied compaction keeps the region it kept; and the empty-stop retry's reminder is stored, as the length-stop retry's is, so a reopened session sends it where the live requests did
 - A queued continuation whose preparation can switch models still holds its usage probe before dequeue, so removing its only queued input cancels the hold and settles the session without starting a run. That first probe neither refuses nor admits the run; request admission checks the serving route again after preparation, without reusing the probe's result. A continuation whose preparation cannot switch models retains the existing refusal before dispatch.
