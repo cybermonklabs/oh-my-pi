@@ -95,6 +95,8 @@ interface CellRecord {
 	identity?: boolean;
 	error?: ErrorInfo;
 	extra: Json;
+	/** The key a pending-state cell requires: the one key of its subject that the frame of its gate read names. */
+	pendingKey?: string;
 	pendingRequire?: Attempt;
 	settledRequire?: Attempt;
 	lazy?: Attempt;
@@ -113,6 +115,8 @@ interface CellRecord {
 	joined?: { outcomes: string[]; sameError: boolean };
 	/** All host cache keys inside the module/main import fixture, not a list of expected paths. */
 	selectedFiles?: string[];
+	/** Evidence the cell's observer needed and did not get: a failed setup, never an observation. */
+	setup?: string[];
 }
 
 const hostRequire = createRequire(import.meta.url);
@@ -231,14 +235,38 @@ function countEvents(rows: readonly Json[], event: string): number {
 	return rows.filter(row => field(row, "event") === event).length;
 }
 
-/** Waits until a body has started or the reach has settled, so a pending record exists. */
-async function untilBodyOrSettled(rows: readonly Json[], pending: Promise<unknown>): Promise<void> {
+/** Waits until a body has started or the reach has settled, so a pending record exists; true when it settled. */
+async function untilBodyOrSettled(rows: readonly Json[], pending: Promise<unknown>): Promise<boolean> {
 	let settled = false;
 	const settle = () => {
 		settled = true;
 	};
 	pending.then(settle, settle);
 	for (let tick = 0; tick < 5000 && !settled && countEvents(rows, "body") === 0; tick++) await Bun.sleep(1);
+	return settled;
+}
+
+/**
+ * The key of the record a pending body runs in: the one key of `file` that the frames of its gate
+ * reads name before a line and column, the plain path natively and a keyed path under the loader.
+ * No such key, or more than one, is the cell's failed setup, and the cell then requires nothing.
+ */
+function pendingKeyOf(record: CellRecord, reads: readonly string[], file: string, side: Side): string | null {
+	const named = new Set<string>();
+	for (const line of reads.join("\n").split("\n")) {
+		for (let at = line.indexOf(file); at !== -1; at = line.indexOf(file, at + file.length)) {
+			const location = /^(\?[^\s:()]+)?:\d+:\d+/.exec(line.slice(at + file.length));
+			if (location) named.add(`${file}${location[1] ?? ""}`);
+		}
+	}
+	const keyed = side === "loader";
+	const keys = [...named].filter(key => key.includes("?") === keyed);
+	if (keys.length === 1) return keys[0];
+	const shown = [...named].sort().join(", ") || "nothing";
+	record.setup = [
+		`no single ${keyed ? "keyed" : "plain"} record of ${file} in the frames of the pending import's ${reads.length} gate reads; they name ${shown}`,
+	];
+	return null;
 }
 
 async function runCell(record: CellRecord, plan: ChildPlan, side: Side, loader: LoadLegacyPiModule | null) {
@@ -302,22 +330,40 @@ async function runCell(record: CellRecord, plan: ChildPlan, side: Side, loader: 
 	}
 	if (plan.operation === "tla-state") {
 		const gate = Promise.withResolvers<void>();
-		Reflect.set(globalThis, "__nkGate", gate.promise);
-		const pending = side === "loader" ? load(plan.subject) : import(subjectURL);
-		pending.catch(() => {});
-		await untilBodyOrSettled(record.events, pending);
-		// Host code requires the record it imported by its key: the plain path natively, the load's key under the loader.
-		const key = side === "loader" ? cacheKeys(subject).find(candidate => candidate.includes("?")) : subject;
-		const requireRecord = (): unknown => {
-			if (key === undefined) throw new Error("no keyed record of the pending entry in the host require cache");
-			return side === "loader" ? hostRequire(key) : nativeRequire(key);
-		};
-		record.pendingRequire = await attempt(requireRecord);
-		gate.resolve();
-		const value = await pending;
-		record.settledRequire = await attempt(requireRecord);
-		record.value = describe(value);
-		record.outcome = "ok";
+		// The subject awaits `globalThis.__nkGate`. This getter returns that same promise and keeps the
+		// stack of each read, in which the subject's own frame names the record its body runs in.
+		const reads: string[] = [];
+		Object.defineProperty(globalThis, "__nkGate", {
+			configurable: true,
+			enumerable: true,
+			get: () => {
+				reads.push(String(new Error().stack));
+				return gate.promise;
+			},
+		});
+		try {
+			const pending = side === "loader" ? load(plan.subject) : import(subjectURL);
+			pending.catch(() => {});
+			const settled = await untilBodyOrSettled(record.events, pending);
+			// A reach that settled before any gate read held no pending record: its own result is the observation.
+			const key = settled && reads.length === 0 ? null : pendingKeyOf(record, reads, subject, side);
+			// Host code requires the record its body runs in by that record's key.
+			const requireRecord = side === "loader" ? hostRequire : nativeRequire;
+			if (key !== null) {
+				record.pendingKey = key;
+				record.pendingRequire = await attempt(() => requireRecord(key));
+			}
+			gate.resolve();
+			const value = await pending;
+			if (key !== null) record.settledRequire = await attempt(() => requireRecord(key));
+			record.value = describe(value);
+			record.outcome = "ok";
+		} finally {
+			// The gate is released and a plain property again, also when the import or its key failed.
+			gate.resolve();
+			Reflect.deleteProperty(globalThis, "__nkGate");
+			Reflect.set(globalThis, "__nkGate", gate.promise);
+		}
 		return;
 	}
 	if (plan.oracleOrder) {

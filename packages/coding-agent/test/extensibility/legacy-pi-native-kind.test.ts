@@ -18,7 +18,9 @@
  * hold an observed body and its empty-body twin to the same key relations and identity, and
  * each body to its own native shape. Negative controls plant one wrong observable at a time
  * into real captured records and require `verdictOf`, or the NK-ORACLE neutrality comparison,
- * to reject each with a difference, never with a setup failure.
+ * to reject each with a difference, never with a setup failure. A record whose child reports
+ * its own failed setup, such as a pending record without one key in its gate read's frames,
+ * is a failed setup on either side, never a comparison.
  *
  * Approved loader exceptions replace parity for the exact cells listed in
  * `../fixtures/legacy-pi-native-kind/exceptions.ts`; there the native child must still give
@@ -295,6 +297,10 @@ function setupOf(cell: NativeCell, label: string, result: SideResult | undefined
 		reasons.push(`${label}: the unreadable manifest ran as root`);
 	if (cell.mutation === "unreadable" && record.uidAfterMutation === 0) {
 		reasons.push(`${label}: the unreadable lazy target was read as root`);
+	}
+	// Evidence the child's observer needed and did not get, such as the one key of a pending record.
+	if (Array.isArray(record.setup)) {
+		for (const reason of record.setup) reasons.push(`${label}: ${String(reason)}`);
 	}
 	return reasons;
 }
@@ -1529,6 +1535,41 @@ describe("native-kind comparator negative controls", () => {
 			RUN_TIMEOUT_MS,
 		);
 	}
+	it(
+		"verdictOf reports a pending-state record's own failed setup on either side, never a comparison",
+		async () => {
+			const run = await nativeKindRun();
+			const id = "NK-ES/pending-settled/js/typeless/entry";
+			const cell = cellById.get(id);
+			const native = run.native.get(id);
+			if (!cell || !native?.record) throw new Error(`failed setup: no record of ${id}`);
+			const conforming = conformingRecord(cell, native);
+			// A child that finds no single key of the pending record requires nothing and says why.
+			const unkeyed = (record: JsonObject): JsonObject => {
+				const copy: JsonObject = { ...record, setup: [PLANT] };
+				for (const name of ["pendingKey", "pendingRequire", "settledRequire"]) delete copy[name];
+				return copy;
+			};
+			const runs: Record<Side, Run> = {
+				native: {
+					native: new Map(run.native).set(id, { ...native, record: unkeyed(native.record) }),
+					loader: new Map<string, SideResult>([[id, { ...native, record: conforming }]]),
+					children: run.children,
+				},
+				loader: {
+					native: run.native,
+					loader: new Map<string, SideResult>([[id, { ...native, record: unkeyed(conforming) }]]),
+					children: run.children,
+				},
+			};
+			for (const side of SIDES) {
+				const result = verdictOf(cell, runs[side]);
+				expect(result.setup, `the ${side} record's failed setup`).toEqual([`${side}: ${PLANT}`]);
+				expect(result.differences, `the ${side} record was compared`).toEqual([]);
+			}
+		},
+		RUN_TIMEOUT_MS,
+	);
 	/** The rank of the empty body's conforming copy in an NK-ORACLE control: another load's rank. */
 	const EMPTY_RANK = String(Number(CONTROL_RANK) + 1);
 	/**
