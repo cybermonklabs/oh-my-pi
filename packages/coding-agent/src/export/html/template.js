@@ -429,6 +429,10 @@
         return p;
       }
 
+      // The viewer bundle exposes pi-utils' depth-safe writer. Bounded labels
+      // stop at their cut instead of serializing the whole argument tree.
+      const { stringifyJsonIteratively } = globalThis.ompJson;
+
       function formatToolCall(name, args) {
         switch (name) {
           case 'read': {
@@ -461,8 +465,8 @@
           case 'ls':
             return `[ls: ${shortenPath(String(args.path || '.'))}]`;
           default: {
-            const argsStr = JSON.stringify(args).slice(0, 40);
-            return `[${name}: ${argsStr}${JSON.stringify(args).length > 40 ? '...' : ''}]`;
+            const argsHead = stringifyJsonIteratively(args, { limit: 40 }) ?? '';
+            return `[${name}: ${argsHead.slice(0, 40)}${argsHead.length > 40 ? '...' : ''}]`;
           }
         }
       }
@@ -1268,7 +1272,7 @@
         if (entry.type === 'custom_message' && entry.display) {
           return `<div class="hook-message" id="${entryId}">${tsHtml}
             <div class="hook-type">[${escapeHtml(entry.customType)}]</div>
-            <div class="markdown-content">${safeMarkedParse(typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content))}</div>
+            <div class="markdown-content">${safeMarkedParse(typeof entry.content === 'string' ? entry.content : (stringifyJsonIteratively(entry.content) ?? ''))}</div>
           </div>`;
         }
 

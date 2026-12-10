@@ -1,5 +1,8 @@
-import { stringifyJsonLine } from "../json";
+import { escapeJsonLineBreakers, stringifyDeepJson } from "../json";
 import type { AnyMessage } from "./transport";
+
+/** Session updates can carry tool arguments deeper than `JSON.stringify` can write. */
+const MESSAGE_JSON = { probeDepth: true } as const;
 
 /** Bidirectional JSON-RPC message transport. */
 export interface Stream {
@@ -15,7 +18,9 @@ export function ndJsonStream(output: WritableStream<Uint8Array>, input: Readable
 		async write(message) {
 			const writer = output.getWriter();
 			try {
-				await writer.write(encoder.encode(`${stringifyJsonLine(message)}\n`));
+				await writer.write(
+					encoder.encode(`${escapeJsonLineBreakers(stringifyDeepJson(message, MESSAGE_JSON)!)}\n`),
+				);
 			} finally {
 				writer.releaseLock();
 			}

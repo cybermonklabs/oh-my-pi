@@ -384,4 +384,54 @@ describe("one-shot side request state", () => {
 			sent?.messages.some(message => message.role === "user" && message.content === "Earlier side question"),
 		).toBe(true);
 	}, 30_000);
+
+	it("sends a side question's history with a Date and a Map as the caller passed them", async () => {
+		const model = getBundledModel("openai", "gpt-5-mini");
+		const call: AssistantMessage = {
+			...assistantMessage("", { api: model.api, provider: model.provider, model: model.id }),
+			content: [{ type: "toolCall", id: "call-1", name: "inspect", arguments: { since: new Date(0) } }],
+			stopReason: "toolUse",
+		};
+		const result: Message = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "inspect",
+			content: [{ type: "text", text: "ok" }],
+			details: { files: new Map([["a.ts", 1]]) },
+			isError: false,
+			timestamp: 3,
+		};
+		let sent: Context | undefined;
+		const { session } = harness.create({
+			model,
+			messages: [userMessage("Main question")],
+			config: {
+				sideStreamFn: (_model, context) => {
+					sent = context;
+					const stream = new AssistantMessageEventStream();
+					const message: AssistantMessage = {
+						...call,
+						content: [{ type: "text", text: "Answer" }],
+						stopReason: "stop",
+					};
+					queueMicrotask(() => {
+						stream.push({ type: "start", partial: message });
+						stream.push({ type: "done", reason: "stop", message });
+					});
+					return stream;
+				},
+			},
+		});
+
+		await session.runEphemeralTurn({ promptText: "Side question", history: [call, result] });
+
+		const sentCall = sent?.messages.find(message => message.role === "assistant");
+		const sentArguments = sentCall?.role === "assistant" ? sentCall.content[0] : undefined;
+		expect(sentArguments?.type === "toolCall" && sentArguments.arguments.since).toBeInstanceOf(Date);
+		const sentResult = sent?.messages.find(message => message.role === "toolResult");
+		const details = sentResult?.role === "toolResult" ? sentResult.details : undefined;
+		expect(typeof details === "object" && details !== null && "files" in details && details.files).toBeInstanceOf(
+			Map,
+		);
+	});
 });

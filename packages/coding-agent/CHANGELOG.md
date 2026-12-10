@@ -29,6 +29,9 @@
 
 ### Added
 
+- Print events, TTSR checks, extension rewrites, ACP approval comparisons and HTML exports handle deeply nested tool arguments.
+- Persistence rebuilds retain the first value read from each getter, including reentrant writes, and preserve encrypted compaction items only in provider replay slots.
+- Side-question history keeps Date and Map values alongside deeply nested JSON.
 - Session readers replay entry patches in activity rows, picker previews and status, memory extraction, parked-agent metrics, RPC clients and collab replicas. Transcript viewers replay patches across read windows.
 - `persistCopy()` preserves independent Date and Map values in custom entries alongside deeply nested JSON trees.
 - Session storages can implement `readChunks(path, fromByte?)`; indexed backends can implement `readChunks` and `writeFullStream` so long transcripts load and rewrite without one whole-transcript string.

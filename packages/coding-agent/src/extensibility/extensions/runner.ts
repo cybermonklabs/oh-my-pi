@@ -30,7 +30,13 @@ import { canonicalKeyId, type KeyId } from "../../config/keybindings/key-id";
 import { KeybindingsManager } from "../../config/keybindings/keybindings";
 import { KEYBINDINGS, type Keybinding } from "../../config/keybindings/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "../../config/keybindings/matchers";
-import { cloneContainersKeepingSymbolKeys, deepEqualsAnyDepth, isRecord, logger } from "@oh-my-pi/pi-utils";
+import {
+	cloneContainersKeepingSymbolKeys,
+	deepEqualsAnyDepth,
+	isRecord,
+	logger,
+	structuredCloneDeep,
+} from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -2724,7 +2730,7 @@ export class ExtensionRunner {
 				if (signal?.aborted) break extensions;
 				// Detach the whole message, not just `content`: in-place edits to `usage`
 				// or other fields must not leak into the finalized message.
-				const presented = structuredClone({ ...message, content: currentContent() });
+				const presented = structuredCloneDeep({ ...message, content: currentContent() });
 				const event: AssistantMessageRewriteEvent = { type: "assistant_message", message: presented };
 				const result = (await this.#runHandlerWithTimeout(
 					handler,
@@ -2739,18 +2745,18 @@ export class ExtensionRunner {
 				if (result?.content === undefined) continue;
 				const replacement = result.content;
 				// Compare against a fresh clone: the handler may have mutated `presented`.
-				const expected = structuredClone(currentContent());
+				const expected = structuredCloneDeep(currentContent());
 				if (
 					!Array.isArray(replacement) ||
 					replacement.length !== expected.length ||
 					replacement.some((block, index) => {
 						const previous = expected[index];
 						if (!block || typeof block !== "object" || block.type !== previous?.type) return true;
-						if (block.type !== "text") return !Bun.deepEquals(block, previous);
+						if (block.type !== "text") return !deepEqualsAnyDepth(block, previous);
 						return (
 							typeof block.text !== "string" ||
 							previous?.type !== "text" ||
-							!Bun.deepEquals(textMetadata(block), textMetadata(previous))
+							!deepEqualsAnyDepth(textMetadata(block), textMetadata(previous))
 						);
 					})
 				) {

@@ -208,6 +208,9 @@ describe("reconcileEmbeddingModel on store open", () => {
 			expect(storedEmbeddings(db)).toEqual(vectors(NEW_MODEL));
 			expect(rows).toHaveLength(10);
 			expect(summaries).toEqual(count === 10 ? [] : [{ skipped: count, logged: 10 }]);
+			for (const fields of rows) {
+				expect(fields).toMatchObject({ table: "working_memory", idType: "text", contentType: "blob" });
+			}
 		}
 	});
 });

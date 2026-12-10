@@ -154,12 +154,11 @@ export const DEEP_JSON_LEVELS = 10_000;
 /**
  * `JSON.stringify(value)` ({@link stringifyJson} with `bigintAsString`), also
  * for a value nested deeper than the engine's recursion allows (Bun's throws a
- * `RangeError` at 40,000 levels, while its `JSON.parse` reads 400,000): on that
- * `RangeError` the value is written again by {@link stringifyJsonIteratively},
- * which gives the same bytes. Any value `JSON.stringify` writes gets its
- * result, and any other error is its own. A `RangeError` from elsewhere (a
- * `toJSON` that throws one) recurs in the second walk and surfaces from it, so
- * the `toJSON` methods ahead of it run twice on that path. With `space`, a
+ * stack overflow at 40,000 levels, while its `JSON.parse` reads 400,000): on
+ * that overflow ({@link isStackOverflow}) the value is written again by
+ * {@link stringifyJsonIteratively}, which gives the same bytes. Any other
+ * error is its own, including a `RangeError` a getter or `toJSON` throws, so
+ * user callbacks are not repeated for those errors. With `space`, a
  * value nested past {@link INDENTED_JSON_LEVELS} levels, and with
  * `probeDepth` one nested past {@link DEEP_JSON_LEVELS} ({@link nestsDeeperThan}),
  * goes to {@link stringifyJsonIteratively} directly, without indentation;
@@ -172,7 +171,7 @@ export function stringifyDeepJson(value: unknown, options?: DeepJsonTextOptions)
 	try {
 		return options?.bigintAsString ? stringifyJson(value, space) : JSON.stringify(value, undefined, space);
 	} catch (error) {
-		if (!(error instanceof RangeError)) throw error;
+		if (!isStackOverflow(error)) throw error;
 		return stringifyJsonIteratively(value, options);
 	}
 }

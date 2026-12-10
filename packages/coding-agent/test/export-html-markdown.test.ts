@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Element } from "@oh-my-pi/pi-utils/dom";
+import { nestedChain, nestedChainJson } from "../../ai/test/helpers/deep-nesting";
 import { messageEntry, renderExportViewer } from "./helpers/codingagen-18";
 
 function renderMarkdown(source: string): Element {
@@ -38,5 +39,51 @@ describe("HTML export Markdown", () => {
 		expect(document.querySelectorAll(".tree-node").length).toBe(1);
 		expect(document.querySelector(".tree-node.active")?.getAttribute("data-id")).toBe("message-0");
 		expect(document.querySelector("#messages")?.textContent).toContain("root");
+	});
+
+	test("renders custom content nested past JSON.stringify's reach", () => {
+		const { document } = renderExportViewer(
+			[
+				{
+					type: "custom_message",
+					id: "custom-deep",
+					parentId: null,
+					timestamp: "2026-01-01T00:00:00.000Z",
+					customType: "deep-value",
+					content: nestedChain(),
+					display: true,
+				},
+			],
+			"custom-deep",
+		);
+		expect(document.querySelector(".hook-message .markdown-content")?.textContent?.trim()).toBe(nestedChainJson());
+	});
+
+	test("bounds an unknown tool's label while its arguments nest past JSON.stringify's reach", () => {
+		const args = { note: nestedChain() };
+		// The sidebar labels a call on its result's row; a call-only assistant row is hidden.
+		const { document } = renderExportViewer(
+			[
+				messageEntry("deep-call", null, {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "call-1", name: "custom-tool", arguments: args }],
+				}),
+				messageEntry(
+					"deep-result",
+					"deep-call",
+					{
+						role: "toolResult",
+						toolCallId: "call-1",
+						toolName: "custom-tool",
+						content: [{ type: "text", text: "ok" }],
+						isError: false,
+					},
+					1,
+				),
+			],
+			"deep-result",
+		);
+		const prefix = `{"note":${nestedChainJson()}}`.slice(0, 40);
+		expect(document.querySelector(".tree-role-tool")?.textContent).toBe(`[custom-tool: ${prefix}...]`);
 	});
 });

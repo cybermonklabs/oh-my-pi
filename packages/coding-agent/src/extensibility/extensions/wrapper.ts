@@ -11,7 +11,7 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { deepEqualsAnyDepth, prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
@@ -451,11 +451,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Check the actual target against local policy, but never let a masked target
 		// consume or create a cached grant, or reuse approval of different ACP input.
 		const privateApproval = privateParams !== effectiveParams || observableArgs !== displayedArgs;
+		// ACP arguments and their approval snapshot may nest as deep as a transcript line.
 		const acpBypass =
 			!privateApproval &&
 			context !== undefined &&
 			Object.hasOwn(context, "acpApprovedArgs") &&
-			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
+			deepEqualsAnyDepth(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(privateParams, context);
 		this.tool.bindApprovalTargets?.(resolvedArgs);
 		const resolved = resolveApproval(

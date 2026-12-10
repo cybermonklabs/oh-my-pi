@@ -1,11 +1,11 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { grep, HeldFileKind, heldFileKind, Shell } from "../native/index.js";
 import { installSqliteLockShim } from "../native/sqlite-locks.js";
 import { useTempDirs } from "./helpers/tnatives1";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 const tempDir = useTempDirs();
 
@@ -48,7 +48,7 @@ describe.skipIf(process.platform !== "linux")("SQLite OFD locks", () => {
 			fs.copyFileSync(`${dbPath}-shm`, path.join(dir, "copy"));
 			// The addon's own opens and closes: native grep and the bash tool's builtins.
 			await grep({ pattern: "x", path: dir, hidden: true, gitignore: false });
-			await new Shell({ sessionEnv: { HOME: os.homedir(), PATH: "/usr/bin:/bin" } }).run(
+			await new Shell({ sessionEnv: createProductionChildEnv({ PATH: "/usr/bin:/bin" }) }).run(
 				{ command: `cat agent.db-shm > /dev/null; cp agent.db ${dir}/copy2; grep -rl x . > /dev/null`, cwd: dir },
 				() => {},
 			);

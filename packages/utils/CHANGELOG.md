@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `getPrivateTempDir(prefix, uid)` for an account-specific directory under the OS temp directory.
 - Added `@oh-my-pi/pi-utils/entry-patches` for transcript patch validation, whole-file application and cross-window replay, including duplicate target ids and records read before their targets.
 - Added `readFileRange` for positioned reads through one held file descriptor and a bounded `limit` option for `stringifyJsonIteratively`.
 - Added `ptree.spawnToolProcess`, `ptree.exec`'s `toolOomScore` option, and `@oh-my-pi/pi-utils/oom-score` helpers to start Linux tool processes with `oom_score_adj` 1000 while keeping the caller's adjustment and the program's exec errors, arguments and environment.
@@ -45,6 +46,8 @@
 - `writeTarArchive` holds a `Blob` member's stream and padding to the size its header records, so a file that grows or shrinks while it is packed fails the write instead of being written under a header with its old size; it also takes an async iterable of members, each taken once the one before it is written
 - `ArchiveReader.readFileChunks` refuses a member over `maxMemberSize` naming the member size limit, not memory, since a chunked read never holds the member whole
 - Fixed `writeChunksToFile` leaving the tail of a longer existing file after the chunks it wrote
+- ACP notifications serialize deeply nested tool arguments while preserving splitlines-safe JSON records.
+- `stringifyDeepJson` preserves a user-thrown `RangeError` without repeating getters or `toJSON` callbacks.
 - Process-group cancellation escalates to SIGKILL even if the group leader exits before its descendants.
 - Process waits report an unusable retained Windows handle when descendant cleanup fails after the root exits.
 - Process-tree cancellation escalates owned Unix groups after their leader exits and reports unusable Windows handles when descendants still hold output pipes.

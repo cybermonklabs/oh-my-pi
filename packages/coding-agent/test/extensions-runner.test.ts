@@ -62,7 +62,8 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
-import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
@@ -729,6 +730,141 @@ describe("ExtensionRunner", () => {
 			} finally {
 				Reflect.deleteProperty(globalThis, "__started");
 			}
+		});
+
+		it("rewrites text beside a tool call nested past JSON.stringify's reach", async () => {
+			const { runner } = await setup({
+				"assistant-message-deep.ts": ext(`pi.on("assistant_message", event => ({
+					content: [{ ...event.message.content[0], text: "rewritten" }, event.message.content[1]],
+				}));`),
+			});
+			const deepCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { note: nestedChain() } };
+			const rewritten = await runner.emitAssistantMessage(message({ type: "text", text: "original" }, deepCall));
+			expect(rewritten?.[0]).toEqual({ type: "text", text: "rewritten" });
+			expect(rewritten?.[1]).toBe(deepCall);
+		});
+	});
+
+	describe("context deep values", () => {
+		it("detaches deep history and marks only a handler's edited message per-call", async () => {
+			const { runner } = await setup({
+				"context-deep.ts": ext(`pi.on("context", event => {
+					event.messages.find(message => message.role === "assistant").content.push({ type: "text", text: "noted" });
+					return { messages: event.messages.map(message => ({ ...message })) };
+				});`),
+			});
+			const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { note: nestedChain() } };
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall] };
+			const untouched = { ...createAssistantMessage("reading again"), content: [{ ...toolCall, id: "call-2" }] };
+			const projected = await runner.emitContext([
+				{ role: "user", content: "read it", timestamp: 1 },
+				assistant,
+				untouched,
+			]);
+			expect(assistant.content).toHaveLength(1);
+			const rewritten = projected[1];
+			if (rewritten?.role !== "assistant") throw new Error("Expected the assistant message");
+			expect(rewritten.content.map(block => block.type)).toEqual(["toolCall", "text"]);
+			const call = rewritten.content[0];
+			expect(call?.type === "toolCall" && nestingOf(call.arguments.note)).toEqual({
+				levels: DEEP_LEVELS,
+				bottom: { leaf: "bottom" },
+			});
+			expect(isPerCallContextMessage(rewritten)).toBe(true);
+			expect(projected[2] && isPerCallContextMessage(projected[2])).toBe(false);
+		});
+
+		it("compares a handler's structured copy of history nested 20,000 levels", async () => {
+			const { runner } = await setup({
+				"context-structured-copy.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => structuredClone(message)),
+				}));`),
+			});
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call-1",
+				name: "read",
+				arguments: { note: nestedChain({ leaf: "bottom" }, 20_000) },
+			};
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall] };
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, assistant]);
+			const copied = projected[1];
+			if (copied?.role !== "assistant") throw new Error("Expected the assistant message");
+			const call = copied.content[0];
+			expect(call?.type === "toolCall" && nestingOf(call.arguments.note)).toEqual({
+				levels: 20_000,
+				bottom: { leaf: "bottom" },
+			});
+			expect(isPerCallContextMessage(copied)).toBe(false);
+		});
+
+		it("preserves a Map in tool result details for a context handler", async () => {
+			const { runner } = await setup({
+				"context-details-map.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => {
+						if (message.role !== "toolResult") return message;
+						const lines = message.details.lines;
+						const text = lines instanceof Map ? "a.ts has " + lines.get("a.ts") : "lines is " + JSON.stringify(lines);
+						return { ...message, content: [{ type: "text", text }] };
+					}),
+				}));`),
+			});
+			const result: AgentMessage = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "read a.ts" }],
+				details: { lines: new Map([["a.ts", 12]]) },
+				isError: false,
+				timestamp: 2,
+			};
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, result]);
+			expect(projected[1]?.role === "toolResult" && projected[1].content).toEqual([
+				{ type: "text", text: "a.ts has 12" },
+			]);
+		});
+
+		const cyclicToolResult = (): AgentMessage => {
+			const details: Record<string, unknown> = { path: "a.ts" };
+			details.self = details;
+			return {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "read a.ts" }],
+				details,
+				isError: false,
+				timestamp: 2,
+			};
+		};
+
+		it("keeps an unchanged copy of self-referencing details in the cached prefix", async () => {
+			const { runner } = await setup({ "context-noop.ts": ext(`pi.on("context", () => undefined);`) });
+			const original = cyclicToolResult();
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, original]);
+			const copy = projected[1];
+			if (copy?.role !== "toolResult" || !isRecord(copy.details)) throw new Error("Expected the tool result");
+			expect(copy).not.toBe(original);
+			expect(copy.details.self).toBe(copy.details);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+		});
+
+		it("marks a rewrite to a differently shaped cycle per-call", async () => {
+			const { runner } = await setup({
+				"context-cycle.ts": ext(`pi.on("context", event => ({
+					messages: event.messages.map(message => {
+						if (message.role !== "toolResult") return message;
+						const outer = { path: "a.ts" };
+						outer.self = { path: "a.ts", self: outer };
+						return { ...message, details: outer };
+					}),
+				}));`),
+			});
+			const projected = await runner.emitContext([
+				{ role: "user", content: "read it", timestamp: 1 },
+				cyclicToolResult(),
+			]);
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, true]);
 		});
 	});
 
