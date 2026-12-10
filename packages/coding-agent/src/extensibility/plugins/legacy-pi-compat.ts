@@ -6897,25 +6897,35 @@ function hasWalkableStructure(value: object): boolean {
 }
 
 /**
- * Copy the named exports that Bun gives exports with an `__esModule` marker
- * (jsc/bindings/JSCommonJSModule.cpp:1141-1198): every name but the marker's,
- * an own `default` included. A walkable object ({@link hasWalkableStructure})
- * gives each own data property, enumerable or not. Any other gives its own
- * enumerable names but `constructor`, each read through its getter; a getter
- * that throws gives `undefined`.
+ * Copy the named exports that Bun lists for CommonJS `moduleExports`
+ * (jsc/bindings/JSCommonJSModule.cpp:1141-1250): every own string name but
+ * `skipped`, which is the marker's name for exports with an `__esModule`
+ * marker and `default` for exports without one. A walkable object
+ * ({@link hasWalkableStructure}) gives each own data property, enumerable or
+ * not, `constructor` included, without running a getter. Any other gives
+ * each own name but `constructor` whose descriptor `listed` accepts, read
+ * through its getter; a getter that throws gives `undefined`.
  */
-function copyEsModuleExports(moduleExports: object, moduleNamespace: Record<string, unknown>): void {
+function copyCommonJsExports(
+	moduleExports: object,
+	moduleNamespace: Record<string, unknown>,
+	skipped: "__esModule" | "default",
+	listed: (descriptor: PropertyDescriptor) => boolean,
+): void {
 	const walkable = hasWalkableStructure(moduleExports);
 	for (const key of Object.getOwnPropertyNames(moduleExports)) {
-		if (key === "__esModule") continue;
+		if (key === skipped) continue;
 		if (walkable) {
 			moduleNamespace[key] = Reflect.getOwnPropertyDescriptor(moduleExports, key)?.value;
-		} else if (key !== "constructor" && Object.prototype.propertyIsEnumerable.call(moduleExports, key)) {
-			try {
-				moduleNamespace[key] = Reflect.get(moduleExports, key);
-			} catch {
-				moduleNamespace[key] = undefined;
-			}
+			continue;
+		}
+		if (key === "constructor") continue;
+		const descriptor = Reflect.getOwnPropertyDescriptor(moduleExports, key);
+		if (!descriptor || !listed(descriptor)) continue;
+		try {
+			moduleNamespace[key] = Reflect.get(moduleExports, key);
+		} catch {
+			moduleNamespace[key] = undefined;
 		}
 	}
 }
@@ -6925,13 +6935,15 @@ function copyEsModuleExports(moduleExports: object, moduleNamespace: Record<stri
  * names and default of the namespace that Bun gives an import of the file at
  * `modulePath`. A native empty parse result contributes no exports. Exports
  * with an `__esModule` marker ({@link hasEsModuleMarker}) give an ES module's
- * names ({@link copyEsModuleExports}), with the whole `module.exports` as the
+ * names ({@link copyCommonJsExports}), with the whole `module.exports` as the
  * default only when they hold no `default` of their own
  * (jsc/bindings/JSCommonJSModule.cpp:1253-1256), unless the `package.json`
  * nearest the file has `"type": "module"`: Bun then ignores the marker
  * (jsc/bindings/JSCommonJSModule.cpp:1268,1513,1593,1645;
  * runtime/jsc_hooks.rs:2942-2991,3194-3236). Otherwise `module.exports` is
- * the default export, and each of its own properties but `default` a named one.
+ * the default export, and its own names but `default` are named ones, as Bun
+ * lists exports with no marker (jsc/bindings/JSCommonJSModule.cpp:1199-1250),
+ * with two departures that the comment at that branch names.
  */
 function commonJsObjectModule(
 	moduleExports: unknown,
@@ -6945,16 +6957,95 @@ function commonJsObjectModule(
 		hasEsModuleMarker(moduleExports) &&
 		nearestPackageType(modulePath) !== "module"
 	) {
-		copyEsModuleExports(moduleExports, moduleNamespace);
+		// Bun takes only enumerable names of exports it cannot walk
+		// (`DontEnumPropertiesMode::Exclude`, jsc/bindings/JSCommonJSModule.cpp:1157-1158).
+		copyCommonJsExports(moduleExports, moduleNamespace, "__esModule", descriptor => descriptor.enumerable === true);
 		if (!Object.hasOwn(moduleNamespace, "default")) moduleNamespace.default = moduleExports;
 		return { exports: moduleNamespace, loader: "object" };
 	}
 	moduleNamespace.default = moduleExports;
+	// Exports with no marker follow pinned Bun
+	// (src/jsc/bindings/JSCommonJSModule.cpp:1199-1250):
+	//
+	//     } else if (canPerformFastEnumeration(structure)) {
+	//         exports->structure()->forEachProperty(vm, [&](const PropertyTableEntry& entry) -> bool {
+	//             auto key = entry.key();
+	//             if (key->isSymbol() || key == vm.propertyNames->defaultKeyword)
+	//                 return true;
+	//
+	//             JSValue value = exports->getDirect(entry.offset());
+	//
+	//             exportNames.append(Identifier::fromUid(vm, key));
+	//             exportValues.append(value);
+	//             return true;
+	//         });
+	//     } else {
+	//         JSC::PropertyNameArrayBuilder properties(vm, JSC::PropertyNameMode::Strings, JSC::PrivateSymbolMode::Exclude);
+	//         exports->methodTable()->getOwnPropertyNames(exports, globalObject, properties, DontEnumPropertiesMode::Include);
+	//         RETURN_IF_EXCEPTION(scope, );
+	//
+	//         for (auto property : properties) {
+	//             if (property.isEmpty() || property.isNull() || property == vm.propertyNames->defaultKeyword || property.isPrivateName() || property.isSymbol()) [[unlikely]]
+	//                 continue;
+	//
+	//             // ignore constructor
+	//             if (property == vm.propertyNames->constructor)
+	//                 continue;
+	//
+	//             JSC::PropertySlot slot(exports, PropertySlot::InternalMethodType::Get);
+	//             auto has = exports->getPropertySlot(globalObject, property, slot);
+	//             RETURN_IF_EXCEPTION(scope, );
+	//             if (!has) continue;
+	//
+	//             if (slot.attributes() & PropertyAttribute::DontEnum) {
+	//                 // Allow DontEnum properties which are not getter/setters
+	//                 // https://github.com/oven-sh/bun/issues/4432
+	//                 if (!(slot.isValue() || slot.isCustom())) {
+	//                     continue;
+	//                 }
+	//             }
+	//
+	//             exportNames.append(property);
+	//
+	//             JSValue getterResult = slot.getValue(globalObject, property);
+	//
+	//             // If it throws, we keep them in the exports list, but mark it as undefined
+	//             // This is consistent with what Node.js does.
+	//             if (scope.exception()) [[unlikely]] {
+	//                 (void)scope.tryClearException();
+	//                 getterResult = jsUndefined();
+	//             }
+	//
+	//             exportValues.append(getterResult);
+	//         }
+	//     }
+	//
+	// Two departures from these lines as JavaScript reads them:
+	// - An own getter that is not enumerable stays a named export, with the
+	//   value it returns, or `undefined` if it throws, so no import throws.
+	//   Bun leaves it out at :1229-1235, and a static named import of it fails
+	//   there with a SyntaxError; the loader keeps it, on purpose, so that an
+	//   extension whose named import of such a getter loads today keeps loading.
+	// - A Proxy is never walked. Its lookup at :1224-1226 runs the `get` trap,
+	//   so the slot shows no accessor: each own name of the target but
+	//   `default` and `constructor` is listed, a non-enumerable accessor too,
+	//   with the trap's value. A trap that throws fails the import there, before
+	//   :1243-1246 could clear it.
 	if (isObjectValue(moduleExports)) {
-		for (const key of Object.getOwnPropertyNames(moduleExports)) {
-			if (key !== "default") {
-				moduleNamespace[key] = Reflect.get(moduleExports, key);
+		if (isProxy(moduleExports)) {
+			for (const key of Object.getOwnPropertyNames(moduleExports)) {
+				if (key !== "default" && key !== "constructor") moduleNamespace[key] = Reflect.get(moduleExports, key);
 			}
+		} else {
+			// Bun takes non-enumerable names too and then leaves out a
+			// non-enumerable accessor (:1213,1229-1235). The first departure keeps
+			// one that has a getter; one with no getter stays out, as in Bun.
+			copyCommonJsExports(
+				moduleExports,
+				moduleNamespace,
+				"default",
+				descriptor => descriptor.enumerable === true || "value" in descriptor || descriptor.get !== undefined,
+			);
 		}
 	}
 	return { exports: moduleNamespace, loader: "object" };
