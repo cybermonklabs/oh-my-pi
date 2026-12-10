@@ -59,10 +59,12 @@ await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 registerCarryRule("test.memory-window-padding", "none");
 
 type Engine = "hindsight-last-turn" | "hindsight-append" | "hindsight-full-session" | "mnemopi";
-type Mutation = "patch-u4" | "patch-u5" | "prune-u4" | "forward-u5";
+type Mutation = "patch-u4" | "patch-u5" | "patch-u4-twice" | "prune-u4" | "forward-u5";
 const ENGINES: readonly Engine[] = ["hindsight-last-turn", "hindsight-append", "hindsight-full-session", "mnemopi"];
 const cleanup: Array<() => void | Promise<void>> = [];
 const TARGET = "__MEMORY_WINDOW_TARGET__";
+/** The text of the older of `patch-u4-twice`'s two patches of U4's content, which the newer one replaces. */
+const OLDER_U4_PATCH = "older U4 patch";
 const PROMPT = "question 6: use the earlier conversation";
 const admissions = { generated: 0, rejected: 0 };
 const requireAllStores = process.env.OMP_TEST_MEMORY_REQUIRE_ALL_STORES === "1";
@@ -178,7 +180,12 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 									content: [
 										{
 											type: "text",
-											text: mutation === "forward-u5" ? "forward U5 target" : "patched U4 target",
+											text:
+												mutation === "forward-u5"
+													? "forward U5 target"
+													: mutation === "patch-u4-twice"
+														? OLDER_U4_PATCH
+														: "patched U4 target",
 										},
 									],
 								},
@@ -194,7 +201,7 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 	let seedText = "";
 	for (let number = 1; number <= 5; number++) {
 		turns.push(turn(manager, number));
-		if (number === 4 && mutation === "patch-u5") {
+		if (number === 4 && (mutation === "patch-u5" || mutation === "patch-u4-twice")) {
 			manager.appendCustomEntry("entry_patch", {
 				patches: [{ entryId: TARGET, message: { content: [{ type: "text", text: "patched U4 target" }] } }],
 			});
@@ -244,7 +251,7 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 		const target =
 			mutation === "prune-u4" ? turns[3]!.result : mutation === "forward-u5" ? turns[4]!.user : turns[3]!.user;
 		const stored = await Bun.file(file).text();
-		await storage.writeText(file, stored.replace(TARGET, target));
+		await storage.writeText(file, stored.replaceAll(TARGET, target));
 		manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
 		await manager.loadHistory();
 	}
@@ -651,6 +658,57 @@ for (const kind of MEMORY_STORES) {
 			});
 		}
 
+		it("patch-u4-twice applies two pre-cut patches of one field in file order, as a full open does", async () => {
+			const data = await fixture("hindsight-append", "patch-u4-twice");
+			expect(data.compaction.resume).toBeDefined();
+			const target = data.turns[3]!.user;
+			const state = decodeReducerState(
+				data.compaction.resume!.reducers,
+				memoryTranscriptReducer.id,
+			) as MemoryTranscriptState;
+			// Both patches set U4's content before the cut, and the record keeps both, the older first.
+			const patches = state.mutations.filter(item => item.targets.includes(target));
+			expect(patches).toHaveLength(2);
+			expect(state.items[patches[0]!.id]!.line!.start).toBeLessThan(state.items[patches[1]!.id]!.line!.start);
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			// A full open applies the records in file order: the newer patch's content stands.
+			expect(JSON.stringify(full.getEntry(target))).toContain("patched U4 target");
+			expect(JSON.stringify(full.getEntry(target))).not.toContain(OLDER_U4_PATCH);
+			const query = {
+				scope: data.scope,
+				append: {
+					everyNTurns: 2,
+					options: { cwd: data.dir.path(), excludePatterns: [], editMode: "replace" as never },
+				},
+				documentId: appendDocumentId(partial.getSessionId(), data.scope),
+			};
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				Date.now(),
+				query,
+			);
+			const warn = vi.spyOn(logger, "warn");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			store.counter.start(true);
+			const answer = await readMemoryTranscript(partial, query);
+			const reads = store.counter.stop();
+			// The window reader answers from its own ranges only with the patches applied in file order: in another order
+			// U4's body disagrees with the record's digest, which reports a defect and answers from a full read.
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			expect(chunks).not.toHaveBeenCalled();
+			expect(answer.appendWindow).toEqual(expected.appendWindow);
+			const named = answer.appendWindow!.find(entry => entry.entryId === target);
+			expect(JSON.stringify(named)).toContain("patched U4 target");
+			expect(JSON.stringify(named)).not.toContain(OLDER_U4_PATCH);
+			expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
+			expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
+			expect(reads.bytes).toBeLessThan(100_000);
+		});
+
 		it("full-session Hindsight reads the prefix once into its own cache, then extends it without splicing manager history", async () => {
 			const data = await fixture("hindsight-full-session");
 			const store = await newStore(kind);
@@ -676,6 +734,50 @@ for (const kind of MEMORY_STORES) {
 			expect(actual.transcripts()).toEqual(reference.transcripts());
 			expect(actual.transcripts()[1]).toContain("question 1:");
 			expect(actual.transcripts()[1]).toContain("answer 7");
+			expect(chunks).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+
+		it("full-session Hindsight extends its cache across a compaction written between two retains, reading no byte before the cut", async () => {
+			const data = await fixture("hindsight-full-session");
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			const actual = await reader("hindsight-full-session", partial, data);
+			const reference = await reader("hindsight-full-session", full, data);
+			await reference.retain();
+			await actual.retain();
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			turn(partial, 6);
+			turn(full, 6);
+			const seven = { partial: turn(partial, 7), full: turn(full, 7) };
+			await partial.flush();
+			await full.flush();
+			// A compaction in this process keeps from turn 7, as an auto-compaction does: its cut moves past the entry the
+			// first retain's cache covers through, and past turn 6, which no retain sent yet.
+			const compaction = partial.appendCompaction("summary before turn seven", undefined, seven.partial.user, 100);
+			full.appendCompaction("summary before turn seven", undefined, seven.full.user, 100);
+			await partial.flush();
+			await full.flush();
+			const written = partial.getEntry(compaction);
+			expect(written?.type === "compaction" ? written.resume?.cutEntryId : undefined).toBe(seven.partial.user);
+			turn(partial, 8);
+			turn(full, 8);
+			await partial.flush();
+			await full.flush();
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const load = vi.spyOn(partial, "loadHistory");
+			await reference.retain();
+			await actual.retain();
+			expect(actual.transcripts()).toHaveLength(2);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[1]).toContain("question 1:");
+			expect(actual.transcripts()[1]).toContain("answer 6");
+			expect(actual.transcripts()[1]).toContain("answer 8");
+			// Only the first retain after a partial resume reads the whole transcript; a later one extends that cache
+			// from the entries the manager holds, and reads no stored byte before the cut.
 			expect(chunks).not.toHaveBeenCalled();
 			expect(ranges).not.toHaveBeenCalled();
 			expect(load).not.toHaveBeenCalled();

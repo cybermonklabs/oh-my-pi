@@ -105,16 +105,47 @@ export function countUserTurns(sessionManager: ReadonlySessionManagerLike): numb
 	return count;
 }
 
-/** Sum message estimate versions for retention-cache validation without materializing cold bodies. */
-export function retainedMessageVersions(entries: readonly SessionEntry[], from: number, through: number): number {
-	let versions = 0;
+/**
+ * A copy of `into` with the estimate version of each user and assistant message of `entries[from…through]` whose
+ * version is not 0, by entry id; read without materializing cold bodies. Every in-place rewrite of a message bumps its
+ * version, so a transcript cache that keeps them sees the rewrite ({@link sameMessageVersions}).
+ */
+export function messageVersions(
+	entries: readonly SessionEntry[],
+	from: number,
+	through: number,
+	into?: ReadonlyMap<string, number>,
+): Map<string, number> {
+	const versions = new Map(into);
 	for (let index = from; index <= through; index++) {
 		const entry = entries[index]!;
 		if (entry.type !== "message") continue;
 		const role = entry.message.role;
-		if (role === "user" || role === "assistant") versions += messageEstimateVersion(entry.message);
+		if (role !== "user" && role !== "assistant") continue;
+		const version = messageEstimateVersion(entry.message);
+		if (version !== 0) versions.set(entry.id, version);
 	}
 	return versions;
+}
+
+/**
+ * Whether each user and assistant message of `entries[from…through]` has the estimate version `versions` holds for it,
+ * 0 where it holds none ({@link messageVersions}); read without materializing cold bodies.
+ */
+export function sameMessageVersions(
+	entries: readonly SessionEntry[],
+	from: number,
+	through: number,
+	versions: ReadonlyMap<string, number>,
+): boolean {
+	for (let index = from; index <= through; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const role = entry.message.role;
+		if (role !== "user" && role !== "assistant") continue;
+		if (messageEstimateVersion(entry.message) !== (versions.get(entry.id) ?? 0)) return false;
+	}
+	return true;
 }
 
 /**

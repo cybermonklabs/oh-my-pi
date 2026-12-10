@@ -39,7 +39,7 @@ An unavailable older body is reported. A recall that cannot read its older trans
 
 If a record's stored ranges, entry ids or body digests disagree with the transcript, the operation reports the defect and reads the complete transcript into a temporary snapshot. It does not permanently refuse memory or splice that snapshot into the running session.
 
-Hindsight's default `full-session` mode needs every message for its first retain after a partial resume. It reads the full transcript into its own operation, then validates and extends its existing transcript cache on later retains. This first full-session read is not a bounded window read.
+Hindsight's default `full-session` mode needs every message for its first retain after a partial resume. It reads the full transcript into its own operation, then validates and extends its existing transcript cache on later retains. This first full-session read is not a bounded window read. The cache is kept by the session, the read of it, and the newest entry it covers, by id and file order, so a later retain extends it after a compaction in the same process too, from the messages the session holds. The full transcript is read again only when the cache no longer matches: another session, a reload of the file, an entry removed or inserted before that newest entry, a covered message rewritten in place, or a compaction whose record no longer holds every entry after that newest entry.
 
 ### Reading memory artifacts
 

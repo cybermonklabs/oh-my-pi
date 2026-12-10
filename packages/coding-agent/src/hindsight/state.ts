@@ -59,8 +59,8 @@ import {
 	type AppendExtractOptions,
 	extractMessages,
 	extractMessagesFrom,
-	retainedMessageVersions,
-	type ReadonlySessionManagerLike,
+	messageVersions,
+	sameMessageVersions,
 } from "./transcript";
 import { type DrainResult, HindsightOutbox, type RetainInput } from "./outbox";
 
@@ -353,17 +353,26 @@ export interface HindsightConversationTracking {
 }
 
 /**
- * The session entries the full-session transcript cache covers,
- * `getEntries()[0, lastIndex]`. A retain extends the cache while they are the
- * same objects and none of their user or assistant messages was rewritten in
- * place: every in-place rewrite bumps its message's estimate version.
+ * What the full-session transcript cache covers: every entry of the session file, its header aside, through the entry
+ * `lastId` at file order `lastOrder` (its index among them: a whole manager's `getEntries()` index, the order a partial
+ * manager's memory reducer keeps across records). A retain extends the cache from the entry after it while the session
+ * and the read of it are the same, that entry is still at that order (no entry at or before it was removed or
+ * inserted), and no covered user or assistant message the retain reads was rewritten in place: every in-place rewrite
+ * bumps its message's estimate version.
  */
 export interface RetainedEntries {
-	first: SessionEntry;
-	last: SessionEntry;
-	lastIndex: number;
-	versions: number;
+	/** The session's header id. */
+	headerId: string | undefined;
+	/** The manager's {@link SessionManager.readRevision}: a read of the session again replaces every entry. */
+	readRevision: number;
+	lastId: string;
+	lastOrder: number;
+	/** The estimate version of each covered user or assistant message whose version is not 0, by entry id. */
+	versions: ReadonlyMap<string, number>;
 }
+
+/** What the transcript cache is kept by besides the entries it covers ({@link RetainedEntries}). */
+type RetainSource = Pick<RetainedEntries, "headerId" | "readRevision">;
 
 /** A retain an `agent_end` owes, and how many messages it read for it. */
 interface PendingRetain {
@@ -675,72 +684,42 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/**
 	 * The `full-session` retain an `agent_end` owes, reading only the messages it sends: the
-	 * messages after the entries the transcript cache covers (all of them again once those
-	 * entries changed). Undefined when the session holds no message. A `last-turn` retain
-	 * reads its window in {@link #retainSinceMarker}.
+	 * messages after the entry the transcript cache covers through (all of them again once the
+	 * cache no longer covers the entries as it was built, {@link #coveredIndex}). Undefined when
+	 * the session holds no message. A `last-turn` retain reads its window in {@link #retainSinceMarker}.
 	 */
-	#fullSessionRetain(
-		sessionManager: ReadonlySessionManagerLike,
-		forced: boolean,
-		userTurns: number,
-	): PendingRetain | undefined {
+	#fullSessionRetain(sessionManager: SessionManager, forced: boolean, userTurns: number): PendingRetain | undefined {
+		const source = this.#retainSource(sessionManager);
 		const entries = sessionManager.getEntries();
-		const covered = this.#retainedEntries;
-		let from = 0;
-		let coveredVersions = 0;
-		if (
-			covered &&
-			entries[0] === covered.first &&
-			entries[covered.lastIndex] === covered.last &&
-			retainedMessageVersions(entries, 0, covered.lastIndex) === covered.versions
-		) {
-			from = covered.lastIndex + 1;
-			coveredVersions = covered.versions;
-		} else {
-			this.#resetRetentionCache();
-		}
-		const messages = extractMessagesFrom(entries, from);
-		if (from === 0 && messages.length === 0 && !(forced && this.#cachedTranscript)) return undefined;
-		const lastIndex = entries.length - 1;
-		const covers: RetainedEntries = {
-			first: entries[0]!,
-			last: entries[lastIndex]!,
-			lastIndex,
-			versions: coveredVersions + retainedMessageVersions(entries, from, lastIndex),
-		};
-		return {
-			retain: () => this.#retainEntryMessages(covers, messages, forced),
-			messages: messages.length,
-			userTurns,
-		};
+		const start = this.#coveredIndex(source, entries, 0) + 1;
+		if (start === 0) this.#resetRetentionCache();
+		return this.#retainFrom(source, entries, 0, start, forced, userTurns);
 	}
 
 	/**
 	 * A partial manager stays partial. Its first full-session retain reads every older message into the operation's
-	 * own map; subsequent retains validate and extend the same transcript cache against the reducer's resident tail.
-	 * The cache covers that tail as the reducer holds it, where an entry that is no message is the reducer's position
-	 * of it, not the manager's entry: the next retain's identity check then compares the same objects.
+	 * own map; later retains validate and extend the same transcript cache over the entries the reducer holds from the
+	 * newest entry the cache covers on: its resident tail, and, once a compaction in this process moved the cut past
+	 * that entry, the stored frames from it to the tail with their messages as the manager holds them (`residentTail`).
+	 * A cut the cache cannot follow (the record dropped an entry after the one it covers through), or a cache that no
+	 * longer covers those entries as it was built, reads every older message again. Covered messages the reducer no
+	 * longer holds are not compared: a patch of one leaves unused every record whose cut follows it, so the fold's tail
+	 * holds the message again or the read refuses, and a rewrite of the session file loads the whole history first.
 	 */
 	async #partialFullSessionRetain(
 		sessionManager: SessionManager,
 		forced: boolean,
 	): Promise<PendingRetain | undefined> {
-		let resident: { entries: SessionEntry[]; versions: number } | undefined;
+		// Taken in the same tick as the full read's own snapshot of the manager's entries below, before it awaits.
+		const source = this.#retainSource(sessionManager);
 		try {
-			const read = sessionManager.readReducer(memoryTranscriptReducer, { residentTail: true });
+			const read = sessionManager.readReducer(memoryTranscriptReducer, {
+				residentTail: { from: this.#retainedEntries?.lastOrder },
+			});
 			if (!forced && read.userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return undefined;
-			const entries = read.residentTail!;
-			const covered = this.#retainedEntries;
-			if (
-				covered &&
-				entries[0] === covered.first &&
-				entries[covered.lastIndex] === covered.last &&
-				retainedMessageVersions(entries, 0, covered.lastIndex) === covered.versions
-			) {
-				return this.#fullSessionRetain({ getEntries: () => entries }, forced, read.userTurns);
-			}
-			// Taken in the same tick as the full read's own snapshot of the tail below, before either awaits.
-			resident = { entries, versions: retainedMessageVersions(entries, 0, entries.length - 1) };
+			const { entries, from } = read.residentTail!;
+			const start = this.#coveredIndex(source, entries, from) + 1;
+			if (start > 0) return this.#retainFrom(source, entries, from, start, forced, read.userTurns);
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 		}
@@ -754,15 +733,63 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			(!forced && userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns)
 		)
 			return undefined;
-		const tail = resident?.entries ?? full.residentTail;
+		const tail = full.residentTail;
 		const lastIndex = tail.length - 1;
 		const covers: RetainedEntries = {
-			first: tail[0]!,
-			last: tail[lastIndex]!,
-			lastIndex,
-			versions: resident?.versions ?? full.residentVersions,
+			...source,
+			lastId: tail[lastIndex]!.id,
+			lastOrder: full.residentFrom + lastIndex,
+			versions: full.residentVersions,
 		};
 		this.#resetRetentionCache();
+		return {
+			retain: () => this.#retainEntryMessages(covers, messages, forced),
+			messages: messages.length,
+			userTurns,
+		};
+	}
+
+	/** The session `sessionManager` holds and its read of it: what the transcript cache is kept by. */
+	#retainSource(sessionManager: SessionManager): RetainSource {
+		return { headerId: sessionManager.getHeader?.()?.id, readRevision: sessionManager.readRevision };
+	}
+
+	/**
+	 * The index in `entries`, the session file's entries from file order `from` on, of the newest entry the transcript
+	 * cache covers; -1 when the cache covers none of `entries` as it was built: there is no cache, the session or its
+	 * read changed, that entry is not at its order (an entry at or before it was removed or inserted), or a covered
+	 * user or assistant message among `entries` was rewritten in place since.
+	 */
+	#coveredIndex(source: RetainSource, entries: readonly SessionEntry[], from: number): number {
+		const covered = this.#retainedEntries;
+		if (!covered || covered.headerId !== source.headerId || covered.readRevision !== source.readRevision) return -1;
+		const index = covered.lastOrder - from;
+		if (index < 0 || index >= entries.length || entries[index]!.id !== covered.lastId) return -1;
+		return sameMessageVersions(entries, 0, index, covered.versions) ? index : -1;
+	}
+
+	/**
+	 * The full-session retain of the messages of `entries[start…]`, where `entries` are the session file's entries from
+	 * file order `from` on and the cache covers those before `start`; the cache then covers every one of `entries`.
+	 * Undefined when the session holds no message.
+	 */
+	#retainFrom(
+		source: RetainSource,
+		entries: readonly SessionEntry[],
+		from: number,
+		start: number,
+		forced: boolean,
+		userTurns: number,
+	): PendingRetain | undefined {
+		const messages = extractMessagesFrom(entries, start);
+		if (start === 0 && messages.length === 0 && !(forced && this.#cachedTranscript)) return undefined;
+		const lastIndex = entries.length - 1;
+		const covers: RetainedEntries = {
+			...source,
+			lastId: entries[lastIndex]!.id,
+			lastOrder: from + lastIndex,
+			versions: messageVersions(entries, start, lastIndex, this.#retainedEntries?.versions),
+		};
 		return {
 			retain: () => this.#retainEntryMessages(covers, messages, forced),
 			messages: messages.length,

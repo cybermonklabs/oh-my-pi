@@ -14,6 +14,7 @@ import { isSettingsInitialized, Settings } from "../config/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mnemopi/settings";
 import type { ResumeRecord, SessionEntry } from "../session/session-entries";
+import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import type { SessionManager } from "../session/session-manager";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "../session/messages";
 import {
@@ -219,8 +220,12 @@ export interface MemoryTranscriptQuery {
 	readonly metadataOnly?: boolean;
 	readonly hasEntry?: string;
 	readonly completing?: { readonly pendingEntryId: string; readonly lastEntryId: string };
-	/** Loaded entries only, for validating the existing full-session retention cache; never a full-transcript answer. */
-	readonly residentTail?: boolean;
+	/**
+	 * Loaded entries only, for validating and extending the full-session retention cache; never a full-transcript
+	 * answer. `from` is the file order of the newest entry the cache covers, which the answer reaches back to where the
+	 * fold's tail starts after it ({@link residentEntries}).
+	 */
+	readonly residentTail?: { readonly from?: number };
 	readonly resolveAppendResults?: boolean;
 	readonly resolveDocuments?: boolean;
 	/** Ask for the document's whole text, as a replace sends it ({@link appendRequestText}). */
@@ -258,7 +263,8 @@ export interface MemoryTranscriptAnswer {
 	mayComplete?: boolean;
 	/** The messages of the newest `recallTurns` user turns (`sliceLastTurnsByUserBoundary` of `extractMessages`). */
 	recallMessages?: HindsightMessage[];
-	residentTail?: SessionEntry[];
+	/** {@link MemoryTranscriptQuery.residentTail}: entries in file order, the first of them at file order `from`. */
+	residentTail?: { entries: SessionEntry[]; from: number };
 }
 
 function isHindsightRecord(entry: SessionEntry): boolean {
@@ -692,6 +698,42 @@ function readBodies(
 	return whole;
 }
 
+/**
+ * The entries a full-session retain validates and extends its transcript cache over
+ * ({@link MemoryTranscriptQuery.residentTail}): the fold's tail, which the manager holds whole. Where the newest entry
+ * the cache covers, at file order `from`, lies before the tail (a compaction since moved the cut past it), the frames
+ * from that entry to the tail come first, each message a Hindsight transcript keeps read whole through `history`, its
+ * digest checked ({@link readBodies}). The tail alone where the state lacks a frame of that run (the bound dropped
+ * one) or the reader cannot give a body as the record holds it: the retain cannot follow the cut, and reads the whole
+ * transcript instead.
+ */
+function residentEntries(
+	state: MemoryTranscriptState,
+	from: number | undefined,
+	history: SessionEntryReader | undefined,
+): { entries: SessionEntry[]; from: number } {
+	const { journal, frames, orders } = state;
+	const tail = journal.slice(frames);
+	const tailFrom = state.nextOrder - tail.length;
+	if (from === undefined || from >= tailFrom || !history) return { entries: tail, from: tailFrom };
+	// Back from the tail over frames that each hold the entry just before the next in file order, to the one at `from`.
+	const offset = tailFrom - frames;
+	let start = frames;
+	while (start > 0 && offset + start > from && orders[start - 1] === offset + start - 1) start--;
+	if (offset + start !== from) return { entries: tail, from: tailFrom };
+	const run = journal.slice(start, frames);
+	const kept: number[] = [];
+	run.forEach((entry, index) => {
+		if (messageFrameOf(entry)?.kept) kept.push(index);
+	});
+	try {
+		return { entries: [...readBodies(run, kept, history, state.items), ...tail], from };
+	} catch (error) {
+		if (error instanceof SessionHistoryNotLoadedError) return { entries: tail, from: tailFrom };
+		throw error;
+	}
+}
+
 interface TranscriptBodyPlan {
 	readonly needed: Set<number>;
 	readonly firstAppendFrom: number | undefined;
@@ -994,7 +1036,7 @@ export const memoryTranscriptReducer: SessionReducer<
 			);
 		}
 		if (query.hasEntry !== undefined) answer.hasEntry = journal.some(entry => entry.id === query.hasEntry);
-		if (query.residentTail) answer.residentTail = state.journal.slice(state.frames);
+		if (query.residentTail) answer.residentTail = residentEntries(state, query.residentTail.from, history);
 		const { scope } = query;
 		if (scope === undefined) return answer;
 		const position = retainedPosition(journal, scope);

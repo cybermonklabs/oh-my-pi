@@ -44,7 +44,7 @@ import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundle
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
-import { retainedMessageVersions } from "../hindsight/transcript";
+import { messageVersions } from "../hindsight/transcript";
 import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
 import {
 	coalesceStoredSessionLines,
@@ -2002,6 +2002,8 @@ export class SessionManager {
 	#bodyRevision = 0;
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
+	/** Bumped each time the entries are replaced by entries read in whole ({@link readRevision}). */
+	#readRevision = 0;
 	/** The session reducers' states over this session's entries ({@link readReducer}). */
 	readonly #reducerReads = new SessionReducerReads();
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
@@ -5091,6 +5093,7 @@ export class SessionManager {
 		this.#adoptHeader(header);
 		this.#entries = entries;
 		this.#loadRevision++;
+		this.#readRevision++;
 		warnRepairedUsage(normalizeLoadedUsage(entries));
 		// Entries that replace the session's whole: the index starts afresh, fenced at the cut when they are a
 		// session's from a compaction's cut on.
@@ -6033,6 +6036,7 @@ export class SessionManager {
 		this.#historyLoad = undefined;
 		this.#entries = loaded.entries;
 		this.#loadRevision++;
+		this.#readRevision++;
 		this.#index = loaded.index;
 		// The load built the index unfenced, to place the cold boundary on the entries it read; walks now meet the cut.
 		if (loaded.history) this.#index.setFence(this.#pathFence);
@@ -7503,6 +7507,7 @@ export class SessionManager {
 			isColdEntry(entry) ? copyColdEntry(entry) : structuredCloneDeep(entry),
 		);
 		manager.#loadRevision++;
+		manager.#readRevision++;
 		manager.#adoptColdStore(this.#coldStore);
 		manager.#reindexEntries();
 		manager.#forceFileCreation = true;
@@ -8729,21 +8734,29 @@ export class SessionManager {
 	/**
 	 * The first Hindsight full-session retain is the one exception to the memory-window byte bound: its upsert needs
 	 * every message. Read the prefix once into this operation's own map, never into the manager, then use its cache.
+	 * With the messages come the entries the manager holds (`residentTail`, from a partial open's cut on), the file
+	 * order of the first of them (`residentFrom`: the count of entries before the cut, which the history load checks)
+	 * and their messages' estimate versions (`messageVersions`), all taken before the read awaits, for the cache to
+	 * cover.
 	 */
 	async readFullRetentionMessages(): Promise<{
 		messages: SessionEntry[];
 		residentTail: SessionEntry[];
-		residentVersions: number;
+		residentFrom: number;
+		residentVersions: Map<string, number>;
 	}> {
 		const residentTail = this.#entries.slice();
-		const residentVersions = retainedMessageVersions(residentTail, 0, residentTail.length - 1);
+		const residentVersions = messageVersions(residentTail, 0, residentTail.length - 1);
 		const history = this.#history;
-		if (!history)
-			return { messages: residentTail.filter(entry => entry.type === "message"), residentTail, residentVersions };
+		if (!history) {
+			const messages = residentTail.filter(entry => entry.type === "message");
+			return { messages, residentTail, residentFrom: 0, residentVersions };
+		}
 		const tail = structuredCloneDeep(residentTail);
 		return {
 			messages: (await this.#memoryOperationEntries(history, tail)).filter(entry => entry.type === "message"),
 			residentTail,
+			residentFrom: history.entryCount,
 			residentVersions,
 		};
 	}
@@ -9119,6 +9132,17 @@ export class SessionManager {
 	 */
 	get loadRevision(): number {
 		return this.#loadRevision;
+	}
+
+	/**
+	 * Bumped each time the entries are replaced by entries read in whole, where {@link loadRevision} is: a session file
+	 * opened, resumed or read again, copied into a new session, a captured state restored. Not when this manager writes
+	 * a compaction's resume record or loads the entries before a partial open's cut, which {@link loadRevision} also
+	 * counts: neither changes an entry the manager held. A cache of what the entries hold (Hindsight's full-session
+	 * transcript) is kept by it: a read may bring what another process wrote over them.
+	 */
+	get readRevision(): number {
+		return this.#readRevision;
 	}
 
 	/** Tracks user rename requests; background title updates do not invalidate them. */
@@ -10655,6 +10679,7 @@ export class SessionManager {
 		const history = loaded.entries;
 		manager.#entries = history;
 		manager.#loadRevision++;
+		manager.#readRevision++;
 		manager.#index = loaded.index;
 		manager.#resetColdCut(loaded.coldStore, false);
 		// Stripped replay metadata changed loaded entries in place, as a resume counts it.
