@@ -75,13 +75,7 @@ const COMPILED =
 	import.meta.url.includes("%7EBUN");
 
 /** The `jsx` values that Bun's tsconfig reader takes, after lower-casing; it ignores any other. */
-const TSCONFIG_JSX_MODES: Readonly<Record<string, true>> = {
-	classic: true,
-	automatic: true,
-	react: true,
-	"react-jsx": true,
-	"react-jsxdev": true,
-};
+const TSCONFIG_JSX_MODES: ReadonlySet<string> = new Set(["classic", "automatic", "react", "react-jsx", "react-jsxdev"]);
 /** The `bunfig.toml` `jsx` values, as the tsconfig modes they select. */
 const BUNFIG_JSX_MODES: Readonly<Record<string, string>> = {
 	react: "react",
@@ -95,16 +89,22 @@ const CLI_JSX_RUNTIMES: Readonly<Record<string, string>> = {
 	fallback: "classic",
 };
 /** The startup flags that take a value, as the next argument or after `=`. */
-const VALUE_FLAGS: Readonly<Record<string, true>> = {
-	"--tsconfig-override": true,
-	"--jsx-runtime": true,
-	"--jsx-factory": true,
-	"--jsx-fragment": true,
-	"--jsx-import-source": true,
-};
+const VALUE_FLAGS: ReadonlySet<string> = new Set([
+	"--tsconfig-override",
+	"--jsx-runtime",
+	"--jsx-factory",
+	"--jsx-fragment",
+	"--jsx-import-source",
+]);
 const BOOLEAN_OPTIONS = ["useDefineForClassFields", "experimentalDecorators", "emitDecoratorMetadata"] as const;
 const MAX_CONFIG_CHAIN = 64;
 const JSON_NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+/** The JSON literal names and their values. */
+const JSON_LITERALS = [
+	["true", true],
+	["false", false],
+	["null", null],
+] as const;
 const IDENTIFIER = /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*$/u;
 
 /**
@@ -186,11 +186,7 @@ function parseFirstWinsJsonc(text: string): JsonValue | null {
 			return array;
 		}
 		if (char === '"') return parseString();
-		for (const [word, value] of [
-			["true", true],
-			["false", false],
-			["null", null],
-		] as const) {
+		for (const [word, value] of JSON_LITERALS) {
 			if (text.startsWith(word, at)) {
 				at += word.length;
 				return value;
@@ -232,7 +228,7 @@ function ownCompilerOptions(config: JsonObject): MutableOptions {
 	if (!(compilerOptions instanceof Map)) return options;
 	const jsx = compilerOptions.get("jsx");
 	const mode = typeof jsx === "string" ? jsx.toLowerCase() : undefined;
-	if (mode !== undefined && Object.hasOwn(TSCONFIG_JSX_MODES, mode)) options.jsx = mode;
+	if (mode !== undefined && TSCONFIG_JSX_MODES.has(mode)) options.jsx = mode;
 	for (const name of ["jsxFactory", "jsxFragmentFactory"] as const) {
 		const value = compilerOptions.get(name);
 		const parts = typeof value === "string" ? value.split(".").filter(part => part.length > 0) : [];
@@ -314,15 +310,15 @@ function readBunfig(file: string): MutableOptions {
 		return options;
 	}
 	if (typeof config !== "object" || config === null) return options;
-	const entries = new Map<string, unknown>(Object.entries(config));
-	const jsx = entries.get("jsx");
+	const table = config as Record<string, unknown>;
+	const jsx = Object.hasOwn(table, "jsx") ? table.jsx : undefined;
 	if (typeof jsx === "string" && Object.hasOwn(BUNFIG_JSX_MODES, jsx)) options.jsx = BUNFIG_JSX_MODES[jsx];
 	for (const [key, name] of [
 		["jsxFactory", "jsxFactory"],
 		["jsxFragment", "jsxFragmentFactory"],
 		["jsxImportSource", "jsxImportSource"],
 	] as const) {
-		const value = entries.get(key);
+		const value = Object.hasOwn(table, key) ? table[key] : undefined;
 		if (typeof value === "string" && value.length > 0) options[name] = value;
 	}
 	return options;
@@ -348,7 +344,7 @@ function readStartupFlags(argv: readonly string[]): StartupFlags {
 			if (equals !== -1) config = argument.slice(equals + 1);
 			continue;
 		}
-		if (!Object.hasOwn(VALUE_FLAGS, name)) continue;
+		if (!VALUE_FLAGS.has(name)) continue;
 		const value = equals === -1 ? argv[++index] : argument.slice(equals + 1);
 		if (value === undefined) break;
 		switch (name) {

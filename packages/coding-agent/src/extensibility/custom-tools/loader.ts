@@ -95,6 +95,21 @@ async function loadTool(
 		// `reload: false` reuses one context, graph walk and entry import per
 		// canonical entry. Other entries and default reloads use separate source
 		// records, including helpers. Each session calls the factory with its own API.
+		// Apart from their keys and per-context records, graph files load as native
+		// Bun 1.4.5 loads them, with three differences (docs/extension-loading.md,
+		// "Differences from native Bun"):
+		// - a graph CommonJS file's `require` has a private prototype whose `cache`
+		//   getter gives a live view of Bun's cache without ES-module keys; the
+		//   rest of that `require` is native;
+		// - in a CommonJS file with no `__esModule` marker, a non-enumerable getter
+		//   stays a named export, where a static named import of it fails in Bun
+		//   with a SyntaxError;
+		// - a static or literal `import()` of a package root with no `exports` map
+		//   and with `module` and `main` loads `module` where Bun loads `main`; a
+		//   computed `import()`, `require`, `require.resolve`, `createRequire`,
+		//   `import.meta.resolve`, a subpath and an `exports` map stay native.
+		// A graph CommonJS file's `import.meta` shows no difference from Bun's, so
+		// it has no Proxy-detection or inspection cost.
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath, { reload: false }))) as {
 			default?: unknown;
 		};

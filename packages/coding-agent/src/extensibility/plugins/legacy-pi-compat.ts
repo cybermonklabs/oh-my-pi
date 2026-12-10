@@ -1046,6 +1046,8 @@ function collectCommonJsMetaSpans(ast: ParseResult): CommonJsMetaSpan[] {
 		}
 		for (const key in node) {
 			if (isAstMetadataKey(key)) continue;
+			const value = node[key];
+			if (typeof value !== "object" || value === null) continue;
 			const inPattern = isPatternChild(node, key, item.inPattern);
 			const child = {
 				thisNested: item.thisNested || bindsOwnThis(node, key),
@@ -1054,7 +1056,6 @@ function collectCommonJsMetaSpans(ast: ParseResult): CommonJsMetaSpan[] {
 				deleted: node.type === "UnaryExpression" && node.operator === "delete" && key === "argument",
 				inType: item.inType || node.type === "TSTypeQuery",
 			};
-			const value = node[key];
 			if (Array.isArray(value)) {
 				for (const element of value) {
 					const childNode = asAstNode(element);
@@ -1680,11 +1681,7 @@ interface ExtensionSourceReferences {
  * file; the calls through functions it imports, which may be another file's;
  * and whether one of its `require` functions leaves the analysis.
  */
-function collectExtensionSpecifierReferences(
-	source: string,
-	importerPath: string,
-	ast: ParseResult = parseExtensionSource(source, importerPath),
-): ExtensionSourceReferences {
+function collectExtensionSpecifierReferences(ast: ParseResult): ExtensionSourceReferences {
 	const references: ExtensionSpecifierReference[] = [];
 	const createRequireCallees: CreateRequireCallee[] = [];
 	const exportedRequires: string[] = [];
@@ -2247,6 +2244,15 @@ function isNativeEmptySource(source: string): boolean {
 	return source.length < 33 && NATIVE_EMPTY_SOURCE.test(source);
 }
 
+/** Record a value use of `name` in `scope` under the scope that binds it, if any. */
+function recordRuntimeUse(runtimeUses: Map<BindingScope, Set<string>>, scope: BindingScope, name: string): void {
+	const binding = bindingScopeOf(scope, name, "valueNames");
+	if (!binding) return;
+	let uses = runtimeUses.get(binding);
+	if (!uses) runtimeUses.set(binding, (uses = new Set()));
+	uses.add(name);
+}
+
 function collectExtensionKindFacts(
 	source: string,
 	ast: ParseResult,
@@ -2297,12 +2303,7 @@ function collectExtensionKindFacts(
 			forEachPatternName(node.id, name => otherModuleBindings.add(name));
 		}
 		if (node.type === "Identifier" && typeof node.name === "string" && kindUseRole(scoped, nodes) !== null) {
-			const binding = bindingScopeOf(scope, node.name, "valueNames");
-			if (binding) {
-				let uses = runtimeUses.get(binding);
-				if (!uses) runtimeUses.set(binding, (uses = new Set()));
-				uses.add(node.name);
-			}
+			recordRuntimeUse(runtimeUses, scope, node.name);
 		}
 		if (
 			node.type === "JSXIdentifier" &&
@@ -2312,16 +2313,12 @@ function collectExtensionKindFacts(
 				node.name[0]?.toUpperCase() === node.name[0]) ||
 				(scoped.parent?.type === "JSXMemberExpression" && scoped.parentKey === "object"))
 		) {
-			const binding = bindingScopeOf(scope, node.name, "valueNames");
-			if (binding) {
-				let uses = runtimeUses.get(binding);
-				if (!uses) runtimeUses.set(binding, (uses = new Set()));
-				uses.add(node.name);
-			}
+			recordRuntimeUse(runtimeUses, scope, node.name);
 		}
 	}
 	const imports: KindImport[] = [];
 	const ambientUses: KindNameUse[] = [];
+	const ambientUseKeys = new Set<string>();
 	let esExport = false;
 	let commonJsExport = false;
 	let commonJsImport = false;
@@ -2407,7 +2404,12 @@ function collectExtensionKindFacts(
 			guarded: context.guarded,
 			live: context.live,
 		};
-		ambientUses.push(use);
+		// Each distinct use once: every reader asks only whether some use matches.
+		const useKey = `${use.name}:${use.binding}:${use.role}:${use.consumed}:${use.guarded}:${use.live}`;
+		if (!ambientUseKeys.has(useKey)) {
+			ambientUseKeys.add(useKey);
+			ambientUses.push(use);
+		}
 		if (!context.live && use.binding !== "local") deadMarker = true;
 		if (use.binding === "local" || !context.live) continue;
 		if ((node.name === "exports" || node.name === "module") && isMemberNode(parent) && parentKey === "object") {
@@ -2712,7 +2714,6 @@ interface ExtensionSourceAnalysis extends ExtensionSourceReferences {
 interface ExtensionParseCacheRow {
 	source_type: "script" | "module";
 	references: string;
-	commonjs_syntax: number;
 }
 
 let extensionParseCacheDb: Database | null | undefined;
@@ -2978,7 +2979,7 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 	try {
 		const row = db
 			?.query<ExtensionParseCacheRow, [string]>(
-				"SELECT source_type, [references], commonjs_syntax FROM extension_parse_cache WHERE cache_key = ?",
+				"SELECT source_type, [references] FROM extension_parse_cache WHERE cache_key = ?",
 			)
 			.get(cacheKey);
 		if (row) {
@@ -2995,7 +2996,7 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 	}
 
 	const ast = parseExtensionSource(source, importerPath);
-	const references = collectExtensionSpecifierReferences(source, importerPath, ast);
+	const references = collectExtensionSpecifierReferences(ast);
 	const kindFacts = collectExtensionKindFacts(source, ast, references);
 	const analysis: ExtensionSourceAnalysis = {
 		sourceType: ast.program.sourceType,
@@ -3820,19 +3821,11 @@ function rewriteLegacyExtensionSource(
 			resolved = TYPEBOX_SHIM_PATH;
 		}
 		if (resolved) {
-			replacement = toGraphImportSpecifier(
-				resolved,
-				tags.resolved("import", resolved),
-				contextRankFor(tags, resolved),
-			);
+			replacement = graphImportSpecifier(resolved, tags);
 		} else if (specifier.startsWith("#") || isBareExtensionDependencySpecifier(specifier)) {
 			resolved = resolvedGraphImport = resolveGraphImport(specifier, importerPath);
 			if (resolved) {
-				replacement = toGraphImportSpecifier(
-					resolved,
-					tags.resolved("import", resolved),
-					contextRankFor(tags, resolved),
-				);
+				replacement = graphImportSpecifier(resolved, tags);
 			}
 		} else if (RELATIVE_SPECIFIER.test(specifier) && !specifier.includes("?")) {
 			try {
@@ -3914,6 +3907,11 @@ function toGraphImportSpecifier(resolvedPath: string, tag: string | null, contex
 	if (isBundledVirtualSpecifier(resolvedPath)) return resolvedPath;
 	const physical = stripWindowsExtendedLengthPathPrefix(contextRank ? realpathOrSelf(resolvedPath) : resolvedPath);
 	return tag || contextRank ? withLoadKey(physical, tag, contextRank) : url.pathToFileURL(physical).href;
+}
+
+/** A host or package import's graph specifier, with its target's tag and rank. */
+function graphImportSpecifier(target: string, tags: GraphSpecifierTags): string {
+	return toGraphImportSpecifier(target, tags.resolved("import", target), contextRankFor(tags, target));
 }
 
 function hasSourceModuleExtension(p: string): boolean {
@@ -4511,7 +4509,7 @@ function nativeModuleKind(
 	// exception, Bun's synthetic CommonJS `(function(){})`
 	// (runtime/jsc_hooks.rs:2873-2885), and the rules below decide it.
 	if (facts.nativeEmpty && extension !== ".cjs" && extension !== ".cts") return "esm";
-	const typescript = extension === ".ts" || extension === ".tsx" || extension === ".mts" || extension === ".cts";
+	const typescript = isTypeScriptExtension(extension);
 	const classicJsx = compilerOptions.jsx === "react" || compilerOptions.jsx === "classic";
 	const factoryPath = compilerOptions.jsxFactory ?? "React";
 	const fragmentPath = compilerOptions.jsxFragmentFactory ?? "React";
@@ -4554,7 +4552,7 @@ function nativeModuleKind(
 		return "commonjs";
 	}
 	// A strict directive plus import.meta selects CJS only without a package
-	// hint (the W1/meta-strict controls); with a hint, import.meta wins.
+	// hint (the NK-ES/meta-strict fixture cells); with a hint, import.meta wins.
 	if (facts.strictDirective && facts.importMeta && !facts.importDeclaration && hint === undefined && !forcedEsm) {
 		return "commonjs";
 	}
@@ -4674,9 +4672,9 @@ function resolveNodePackageExport(
  * The target of a package root with no `exports` map, or of a subpath below
  * it, for a static import or a literal `import()` in a graph file. Where the
  * manifest has both a `module` and a `main` field, the root takes `module`
- * first, then `main`, then `index`: a deliberate difference from Bun, which
- * takes `main`, that upstream keeps. Any other root takes Bun's own target
- * ({@link resolveNativePackageRoot}).
+ * first, then `main`, then `index`, where native Bun takes `main` (see
+ * "Differences from native Bun" in `docs/extension-loading.md`). Any other
+ * root takes Bun's own target ({@link resolveNativePackageRoot}).
  */
 function resolveNodePackageFallback(
 	packageRoot: string,
@@ -4703,9 +4701,9 @@ function resolveNodePackageFallback(
  * Which target an import of a package root with no `exports` map takes. A
  * static import or a literal `import()` in a graph file takes `module` first
  * where the manifest has both `module` and `main` (`"module-first"`,
- * {@link resolveNodePackageFallback}), a deliberate difference from Bun that
- * upstream keeps. A computed `import()` takes the target Bun itself takes at
- * run time (`"native"`, {@link resolveNativePackageRoot}).
+ * {@link resolveNodePackageFallback}; see "Differences from native Bun" in
+ * `docs/extension-loading.md`). A computed `import()` takes the target Bun
+ * itself takes at run time (`"native"`, {@link resolveNativePackageRoot}).
  */
 type PackageRootTarget = "module-first" | "native";
 
@@ -4934,10 +4932,7 @@ function resolveExtensionCommonJsRequire(
 		}
 		return resolveExtensionCommonJsRequire(filePath, importerPath, sources);
 	}
-	if (
-		specifier.startsWith(".") ||
-		(path.isAbsolute(specifier) && !specifier.includes("?") && !specifier.includes("#"))
-	) {
+	if (specifier.startsWith(".") || isAbsoluteOrFileUrlSpecifier(specifier)) {
 		return sources
 			? sources.resolveRelativeRequire(specifier, importerPath)
 			: resolveRelativeCommonJsRequire(specifier, importerPath);
@@ -5082,7 +5077,7 @@ function resolveRequireExport(
 	try {
 		analysis = sources
 			? sources.analyzeSync(exporterPath)
-			: getExtensionSourceAnalysis(fs.readFileSync(exporterPath, "utf8"), exporterPath);
+			: getExtensionSourceAnalysis(readSourceSync(exporterPath), exporterPath);
 	} catch {
 		// Unreadable here: the import reports it when it runs.
 		return null;

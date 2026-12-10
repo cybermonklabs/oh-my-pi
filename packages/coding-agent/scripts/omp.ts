@@ -10,8 +10,9 @@
  * imports run, so it restores the user's real working directory in time for
  * import-time snapshots (e.g. `getProjectDir()` in `@oh-my-pi/pi-utils/dirs`).
  */
-// Bun took its startup JSX and TypeScript configuration from the launch
-// directory; this import snapshots it there, before the `chdir` below.
+// Bun took its startup JSX and TypeScript configuration from the directory it
+// started in (the launcher's empty one); this import snapshots it there,
+// before the `chdir` below.
 import "../src/extensibility/plugins/startup-tsconfig";
 
 const launchCwd = process.env.OMP_LAUNCH_CWD;
