@@ -156,6 +156,7 @@ impl Process {
 
 	/// Gracefully terminate this process and its descendants.
 	///
+	/// By default this waits 1000ms after polite termination before
 	/// hard-killing. Pass `graceful_ms < 0` to skip the graceful phase.
 	#[napi]
 	pub fn terminate<'env>(
