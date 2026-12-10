@@ -3086,6 +3086,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 			const log = JSON.stringify(added);
 			const keys = loads.map(mod => codeKey(String(mod.entryUrl)));
+			expect(keys[1]?.rank, "The two loads carry different ranks").not.toBe(keys[0]?.rank);
 			for (const [index, mod] of loads.entries()) {
 				const name = entryNames[index];
 				expect(
@@ -3114,6 +3115,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 					`in ${name}'s load, pkg-s's package-name import "pkg-a/a" got another pkg-a/a.ts object than ${name}'s package-name import "pkg-a/a". Evaluations in the two loads: ${log}`,
 				).toBe(mod.direct);
 			}
+			expect(
+				loads[1]?.direct,
+				`the two loads shared one pkg-a/a.ts object instead of one each. Evaluations in the two loads: ${log}`,
+			).not.toBe(loads[0]?.direct);
 		});
 
 		it("loads the JSON, createRequire and node: imports of a dependency file that relatively imports a file the entry imports", async () => {
@@ -4852,9 +4857,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives an untagged CommonJS file's import and owned require one record, and an unowned require no third, before, while and after another load that tags the file is in flight", async () => {
 			const dir = await fs.realpath(
 				await writePackage({ ...untaggedRequirerFiles("I72"), "second.ts": heldEntryImportingC("I72") }),
@@ -4873,9 +4878,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives an untagged CommonJS file's import and owned require one record, and an unowned require the in-flight tagging load's record, when the load first reaches the file while another load that tags it is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(
@@ -4899,6 +4904,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let hostDuring: Record<string, unknown>;
 			let addedByHostDuring: string[];
 			let beforeSecondSettles: number;
+			let second: Record<string, unknown>;
 			try {
 				const beforeSecondRequire = evaluations("I75").length;
 				secondRequiredBefore = requireTargetAfterLoad(held.pending);
@@ -4920,8 +4926,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			} finally {
 				beforeSecondSettles = evaluations("I75").length;
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const bySecondSettlement = evaluations("I75").length - beforeSecondSettles;
 			const beforeOwnedAfter = evaluations("I75").length;
 			const requiredAfter = requireTargetAfterLoad(first);
@@ -5019,9 +5025,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toEqual({ tagger: 1, consumer: 1, hostPlain: 0 });
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives a load's untagged chain one record of a CommonJS file and of the file it requires, and an unowned require the in-flight tagging load's records, when the chain first reaches the file while another load that tags both is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(
@@ -5071,6 +5077,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let hostC: Record<string, unknown>;
 			let hostD: Record<string, unknown>;
 			let byHost: { c: number; d: number };
+			let second: Record<string, unknown>;
 			try {
 				const beforeSecondRequires = logged();
 				secondRequiredC = callReach(held.pending, "requireTarget");
@@ -5091,8 +5098,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				byHost = addedSince(beforeHost);
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const beforeAfter = logged();
 			const importedAfter = await importedC(first);
 			const requiredCAfter = callReach(first, "loadC");
@@ -5209,9 +5216,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a file that one load reaches untagged while another load that tags it is in flight", () => {
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives each kind of untagged reach of a CommonJS file that the loader writes the load's one record, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the files is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(untaggedPlacesFiles("I77")));
@@ -5246,6 +5253,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let byOwnedDuring: Record<string, number>;
 			let hostDuring: Record<string, unknown>;
 			let byHostDuring: Record<string, number>;
+			let second: Record<string, unknown>;
 			try {
 				assert(isRecord(tagged), "second.ts published no direct objects");
 				const beforeOwnedDuring = placeEvaluations("I77");
@@ -5258,8 +5266,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				byHostDuring = placeEvaluationsSince("I77", beforeHost);
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const beforeOwnedAfter = placeEvaluations("I77");
 			const secondOwnedAfter = callReach(second, "requireAll");
 			const ownedAfter = ownedPlaceReaches(first);
@@ -5324,9 +5332,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			}
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives a reload: false load's CommonJS entry and its owned require one record, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the entry is in flight", async () => {
 			const dir = await fs.realpath(await writePackage(untaggedCommonJsEntryFiles("I78")));
 
@@ -5343,9 +5351,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives an untagged ES module's Bun require of a computed name the load's record of a CommonJS file, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the file is in flight", async () => {
 			const dir = await fs.realpath(await writePackage(untaggedModuleRequireFiles("I79", "require")));
 
@@ -5362,9 +5370,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives an untagged ES module's import.meta.require of a computed name the load's record of a CommonJS file, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the file is in flight", async () => {
 			const dir = await fs.realpath(await writePackage(untaggedModuleRequireFiles("I80", "import.meta.require")));
 
@@ -5382,7 +5390,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		});
 
 		// The package exception creates an owner-free plain record, separate from both contexts.
-		// Source-derived H0 prediction: the first host require evaluates nothing, not the required plain evaluation.
 		it("gives an untagged ES module's import and owned require one record, and an unowned require the package dependency's plain-path record, before, while and after another load that tags the file is in flight", async () => {
 			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I81")));
 
@@ -5401,7 +5408,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		});
 
 		// The package exception creates an owner-free plain record while the earlier tagger holds.
-		// Source-derived H0 prediction: host code shares A's package record instead.
 		it("gives an untagged ES module's import and owned require one record, and an unowned require the package dependency's plain-path record, when the load first reaches the file while another load that tags it is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I82")));
@@ -5422,6 +5428,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let addedBySecondRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let addedByHostDuring: string[];
+			let second: Record<string, unknown>;
 			try {
 				const beforeSecondRequire = evaluations("I82").length;
 				secondRequiredBefore = requireTargetAfterLoad(held.pending);
@@ -5442,8 +5449,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				addedByHostDuring = evaluations("I82").slice(beforeHost);
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const beforeOwnedAfter = evaluations("I82").length;
 			const requiredAfter = requireTargetAfterLoad(first);
 			const secondRequiredAfter = requireTargetAfterLoad(second);
@@ -5529,9 +5536,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toEqual([...addedBySecond, ...addedByFirst, ...addedByHostDuring]);
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives a reload: false load's untagged import and owned require of an own ES module one record, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the file is in flight", async () => {
 			const dir = await fs.realpath(await writePackage(ownEsmTargetFiles("I84")));
 
@@ -5548,9 +5555,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives a reload: false load's untagged import and owned require of an own ES module one record, and an unowned require the in-flight tagging load's record, when the load first reaches the file while another load that tags it is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(ownEsmTargetFiles("I85")));
@@ -5571,6 +5578,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let addedBySecondRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let addedByHostDuring: string[];
+			let second: Record<string, unknown>;
 			try {
 				const beforeSecondRequire = evaluations("I85").length;
 				secondRequiredBefore = requireTargetAfterLoad(held.pending);
@@ -5591,8 +5599,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				addedByHostDuring = evaluations("I85").slice(beforeHost);
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const beforeOwnedAfter = evaluations("I85").length;
 			const requiredAfter = requireTargetAfterLoad(first);
 			const secondRequiredAfter = requireTargetAfterLoad(second);
@@ -5680,9 +5688,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 	describe("a file that only a held load that tags it imports, which host code requires by its plain path", () => {
 		// R1's package-dependency exception makes the missing plain-path record once.
-		// Predicted at the member head: passes; host code adds one evaluation and keeps its separate plain-path record.
-		// Predicted at 2d2c3e339550: fails; second.ts's pending require makes a plain-path record, not its tagged import.
-		// Predicted at d23523483a7a: passes; its untagged ES-module hook evaluates the plain path once for host code.
+		// Upstream reference: 2d2c3e339550. The held load's pending require must
+		// share its tagged import's object, not host code's plain-path object.
 		it("gives host code's require of a package-dependency ES module's plain path its own record, evaluated once and kept while and after the tagging load holds at its top-level await", async () => {
 			const dir = await fs.realpath(await writePackage(heldPackageDependencyFiles("I83")));
 
@@ -5695,9 +5702,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
+		// An unowned require shares the in-flight tagging load's evaluation.
+		// With two tagging loads in flight, it uses the one that started first
+		// and makes no third evaluation.
 		it("gives host code's require of an own ES module's plain path the record of the in-flight load that tags the file, and later loads their own records, one evaluation per load", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(ownEsmTargetFiles("I86")));
@@ -5959,6 +5966,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let addedBySecondRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let addedByHostDuring: string[];
+			let second: Record<string, unknown>;
 			try {
 				const beforeSecondRequire = evaluations("I89").length;
 				secondRequiredDuring = requireTargetAfterLoad(held.pending);
@@ -5969,8 +5977,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				addedByHostDuring = evaluations("I89").slice(beforeHost);
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const { result: secondRequiredAfter, added: addedBySecondRequireAfter } = await counting("I89", async () =>
 				requireTargetAfterLoad(second),
 			);
@@ -6054,6 +6062,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let addedBySecondRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let addedByHostDuring: string[];
+			let second: Record<string, unknown>;
 			try {
 				const beforeSecondRequire = evaluations("I90").length;
 				secondRequiredDuring = requireTargetAfterLoad(held.pending);
@@ -6064,8 +6073,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				addedByHostDuring = evaluations("I90").slice(beforeHost);
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const { result: secondRequiredAfter, added: addedBySecondRequireAfter } = await counting("I90", async () =>
 				requireTargetAfterLoad(second),
 			);
@@ -6187,6 +6196,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let firstDuring: { importG: unknown; requireG: unknown; importH: unknown; requireH: unknown };
 			let byFirstDuring: { g: string[]; h: string[] };
 			let beforeSecondSettled: { g: number; h: number };
+			let second: Record<string, unknown>;
 			try {
 				// Host code imports the reserved native plain path, then requires it.
 				const beforeHostImport = logged();
@@ -6204,8 +6214,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			} finally {
 				beforeSecondSettled = logged();
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const bySecondSettled = addedSince(beforeSecondSettled);
 			// After second.ts's load settled: host code's require, then its import(), and each load's reaches again.
 			const beforeHostRequireAfter = logged();
@@ -6456,6 +6466,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 				let byFirstDuring: { f: string[]; d: string[] };
 				let hostDuring: Record<string, unknown>;
 				let byHostDuring: { f: string[]; d: string[] };
+				let second: Record<string, unknown>;
 				try {
 					const beforeSecondRequire = logged();
 					secondRequiredDuring = requireTargetAfterLoad(held.pending);
@@ -6471,8 +6482,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 					byHostDuring = addedSince(beforeHost);
 				} finally {
 					held.release();
+					second = await held.settled;
 				}
-				const second = await held.settled;
 				const beforeOwnedAfter = logged();
 				const importedAfter = await importTargetAfterLoad(first);
 				const requiredAfter = requireTargetAfterLoad(first);
@@ -6728,8 +6739,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 					hostLaterRequire = hostRequire(target);
 				} finally {
 					held.release();
+					await held.settled;
 				}
-				await held.settled;
 				const beforeFirstAfter = evaluations(fixtureId).length;
 				const importedAfter = await importTargetAfterLoad(first);
 				const requiredAfter = requireTargetAfterLoad(first);
@@ -6802,15 +6813,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// an extension's file by its plain path before the loader's hook serves
 		// that file: host code's first import() here. Its native evaluation and
 		// holder are counted apart from both contexts and the later plain exception.
-		// Predicted at 2d2c3e339550: fails at the check that host code's require
-		// while second.ts's load holds gets the record of that load, the one in
-		// flight that tags the file: it got host code's first record, the native
-		// ES record that Bun keeps under the plain path, as no loader code
-		// serves a path that Bun already holds. Every check before it passes.
-		// Predicted at d23523483a7a: fails at the check that host code's require
-		// while second.ts's load holds gets the record of that load, the one in
-		// flight that tags the file: it got host code's first record, which the
-		// loader keeps. Every check before it passes.
+		// Upstream reference: 2d2c3e339550. A native import before graph discovery
+		// must not make host code's later require reuse that native object
+		// instead of the in-flight tagging load's object.
 		it("gives host code's require of the plain path the in-flight tagging load's record and each load its own record, and makes no evaluation but one per load, after host code's native import of the file", async () => {
 			const { oneRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(lateReachPackageDependencyFiles("I95", false)));
@@ -6832,6 +6837,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let byFirstReaches: string[];
 			let hostLater: Record<string, unknown>;
 			let byHostLater: string[];
+			let second: Record<string, unknown>;
 			try {
 				// Host code requires the plain path while second.ts's load holds, before any walk counts the file as a package dependency.
 				({ result: hostDuring, added: byHostDuring } = await counting("I95", async () => hostRequire(target)));
@@ -6846,8 +6852,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				({ result: hostLater, added: byHostLater } = await counting("I95", async () => hostRequire(target)));
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const beforeFirstAfter = evaluations("I95").length;
 			const importedAfter = await importTargetAfterLoad(first);
 			const requiredAfter = requireTargetAfterLoad(first);
@@ -6926,11 +6932,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// these ways, Oh My Pi gives every reach of that file in that load one
 		// module record: an import that gets the load's `?mtime=` tag, an import
 		// that does not, and a `require()`."
-		// Predicted at the member head: passes.
-		// Observed at 2d2c3e339550: fails before its first check: host code's
-		// final require of pkg-f/index.ts throws a TypeError because Bun refuses
-		// to require a module served by an asynchronous load hook.
-		// Source-derived H0 prediction: A adopts the native record and evaluates F zero times instead of once.
+		// Upstream reference: 2d2c3e339550. Host code's later require must keep
+		// its native holder without merging either load's contextual record.
 		it("keeps the reserved native holder apart from both reload: false contexts' direct and through-M records (I96)", async () => {
 			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(sharedPackageDependencyFiles("I96", true)));
@@ -7030,17 +7033,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// "Only a call through an excluded, unowned function uses the record of the
 		// one load that tags its target, or of the load that started first. It
 		// makes no third record."
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that second.ts's pending
-		// require("./c.cjs") gets the object of its tagged import: no loader code
-		// binds a load's require, so Bun's require of the path that the rewrite
-		// pins gets host code's first record, which Bun keeps in require.cache.
-		// The checks before it pass.
-		// Predicted at d23523483a7a: fails at the check that host code's require
-		// while second.ts's load holds gets the record of that load, the one in
-		// flight that tags the file: it got host code's first record, which Bun
-		// keeps in require.cache, as the loader drops the plain-path records of
-		// ES modules only. Every check before it passes.
+		// Upstream reference: 2d2c3e339550. The held load's pending require must
+		// share its tagged import, while host code follows the in-flight tagger.
 		it("gives host code's require of the file the record of the in-flight load that tags it, and makes no third record, when host code first required it before any hook served it", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(nativeFirstCommonJsFiles("I98")));
@@ -7057,6 +7051,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let bySecondRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let byHostDuring: string[];
+			let second: Record<string, unknown>;
 			try {
 				({ result: secondRequiredDuring, added: bySecondRequireDuring } = await counting("I98", async () =>
 					requireTargetAfterLoad(held.pending),
@@ -7065,8 +7060,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				({ result: hostDuring, added: byHostDuring } = await counting("I98", async () => hostRequire(target)));
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 			const { result: secondRequiredAfter, added: bySecondRequireAfter } = await counting("I98", async () =>
 				requireTargetAfterLoad(second),
 			);
@@ -7133,16 +7128,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// module record: an import that gets the load's `?mtime=` tag, an import
 		// that does not, and a `require()`." "A call through an owned function
 		// always uses its own load's record for a known graph target."
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails in the loop, in the I99 fixture, at
-		// the check that index.ts's load gets one pkg-f/index.ts object through
-		// pkg-m and by its own import: pkg-m's package-name import of pkg-f
-		// carries no tag, so it takes the plain path, whose record second.ts's
-		// reload: false load made. The checks before it pass.
-		// Predicted at d23523483a7a: every check in the loop passes; the first
-		// check after it fails with { I99: true, "I99-create-require": true,
-		// "I99-commonjs": false }: the CommonJS hook gives second.ts's untagged
-		// import of pkg-m the in-flight index.ts load's record.
+		// Upstream reference: 2d2c3e339550. Each load's direct and through-pkg-m
+		// reaches must share that load's object, not the other load's object.
 		it("gives a reload: false load's own reach of an ES module and its reaches through a package that another load also holds one record, never the record of that load, which tags the file and holds", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, noThirdRecord } = OVERLAP_PROMISES;
 			/** Whether pkg-m's import of pkg-f/index.ts in second.ts's load got second.ts's object, by fixture. */
@@ -7169,6 +7156,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 				let sharedDuring: Record<string, unknown>;
 				let requiredDuring: Record<string, unknown>;
 				let byShared: string[];
+				let first: Record<string, unknown>;
 				try {
 					// second.ts's load reaches pkg-f through pkg-m while index.ts's load holds: pkg-m's import, then its require.
 					const beforeShared = evaluations(fixtureId).length;
@@ -7177,8 +7165,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 					byShared = evaluations(fixtureId).slice(beforeShared);
 				} finally {
 					held.release();
+					first = await held.settled;
 				}
-				const first = await held.settled;
 				// second.ts's load reaches pkg-f through pkg-m's require once more after index.ts's load settled.
 				const beforeAfter = evaluations(fixtureId).length;
 				const requiredAfter = callReach(await callImport(second, "importShared"), "requireF");
@@ -7272,8 +7260,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				));
 			} finally {
 				held.release();
+				await held.settled;
 			}
-			await held.settled;
 			const { result: requiredAfter, added: byRequireAfter } = await counting("I100", async () =>
 				callReach(first, "requireG"),
 			);
@@ -7334,19 +7322,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// that does not, and a `require()`."
 		// The row's paths are its own (splitKindFiles), so esm-user.ts's walk, the
 		// row's first, registers the first hook for shared.js: an ES module hook.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that cjs-user.ts's load
-		// evaluates shared.js once: it evaluates it twice, an "es record" and a
-		// "commonjs context". Bun runs only the first hook whose filter matches
-		// the path, so the load's tagged import gets an ES record from
-		// esm-user.ts's hook, and helper.cjs's require gets a CommonJS
-		// evaluation from the loader's evaluator. The check before it passes.
-		// Predicted at d23523483a7a: fails at the check that cjs-user.ts's load
-		// evaluates shared.js once: it evaluates it twice, an "es record" and a
-		// "commonjs context". Bun runs only the first hook whose filter matches
-		// the path, so the load's tagged import gets an ES record from
-		// esm-user.ts's hook, and helper.cjs's require gets the load's CommonJS
-		// context. The check before it passes.
+		// Upstream reference: 2d2c3e339550. The later CommonJS load's import and
+		// require must share one evaluation despite the earlier ES-module hook.
 		it("gives a tagged load whose walk classes a file as CommonJS one record of it through its import and its require, when an earlier load's walk classed the file as an ES module", async () => {
 			const { oneRecord, taggedOnce } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(splitKindFiles("I101")));
@@ -7453,19 +7430,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// started first."
 		// The row's paths are its own (splitKindFiles), so cjs-user.ts's walk, the
 		// row's first, registers the first hook for shared.js: a CommonJS hook.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that esm-user.ts's load
-		// got a record of shared.js that is not cjs-user.ts's: esm.js's import,
-		// by the file's plain path, goes to cjs-user.ts's CommonJS hook, whose
-		// evaluator caches each file by its path alone until a load ends, so it
-		// gives the held load's context, and esm-user.ts's load evaluates
-		// nothing. The checks before it pass.
-		// Predicted at d23523483a7a: fails at the check that esm-user.ts's load
-		// got a record of shared.js that is not cjs-user.ts's: esm.js's import, by
-		// the file's plain path, goes to cjs-user.ts's CommonJS hook, which gives
-		// a plain path the context of the in-flight load that tags the file,
-		// cjs-user.ts's, and esm-user.ts's load evaluates nothing. The checks
-		// before it pass.
+		// Upstream reference: 2d2c3e339550. The later ES load must get its own
+		// record, not the held CommonJS load's record, even though that load
+		// registered the path's hook first.
 		it("gives a reload: false load whose walk classes a file as an ES module its own record of it, not the record of a held load whose walk classed the file as CommonJS first and which tags it", async () => {
 			const { oneRecord, taggedOnce } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(splitKindFiles("I103", { heldCommonJsUser: true })));
@@ -7477,6 +7444,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			);
 			let first: Record<string, unknown>;
 			let byFirst: string[];
+			let second: Record<string, unknown>;
 			try {
 				// esm-user.ts's reload: false walk classes shared.js as an ES module and counts it as a package dependency; esm.js's import reaches it by its plain path while cjs-user.ts's load holds.
 				({ result: first, added: byFirst } = await counting("I103", () =>
@@ -7484,8 +7452,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 				));
 			} finally {
 				held.release();
+				second = await held.settled;
 			}
-			const second = await held.settled;
 
 			const all = evaluations("I103").slice(start);
 			const heldRecord = sharedRecord(held.pending.imported);
@@ -7526,17 +7494,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// the load's `?mtime=` tag, an import that does not, and a `require()`."
 		// The row's paths are its own (splitKindFiles), so cjs-user.ts's walk, the
 		// row's first, registers the first hook for shared.js: a CommonJS hook.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: passes: esm.js's tagged import goes to
-		// cjs-user.ts's CommonJS hook, and the evaluator, which keeps every graph
-		// CommonJS path for the process, reads shared.js from disk again: one
-		// evaluation in each load, and esm-user.ts's own require, of the plain
-		// path, gets that evaluation's record through the same hook.
-		// Predicted at d23523483a7a: fails at the check that esm-user.ts's load
-		// loads: it rejects with "Missing graph-owned CommonJS definition:
-		// <dir>/node_modules/dual/shared.js". esm.js's tagged import goes to
-		// cjs-user.ts's CommonJS hook, and esm-user.ts's walk prepared no
-		// CommonJS definition of the file. The check before it passes.
+		// Upstream reference: 2d2c3e339550. The later ES load must use its own
+		// kind and record for both reaches despite the earlier CommonJS hook.
 		it("loads a tagged load whose walk classes a file as an ES module, and gives its import and its require of the file one record of its own, when an earlier load's walk classed the file as CommonJS", async () => {
 			const { oneRecord, ownedRecord, taggedOnce } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(splitKindFiles("I104", { esmUserRequires: true })));
@@ -7657,18 +7616,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// syntax: CommonJS before the edit, an ES module after it. The first
 		// load's walk registers the first hook for lib.js, a CommonJS hook, and
 		// Bun keeps it for the process.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: fails at the check that the reload loads: it
-		// rejects with a SyntaxError. The reload's tagged import of lib.js goes
-		// to the first load's CommonJS hook, and the evaluator, which keeps
-		// lib.js as a graph CommonJS path for the process, reads the edited ES
-		// module from disk and compiles it as a CommonJS function body. The
-		// checks before it pass.
-		// Predicted at d23523483a7a: fails at the check that the reload loads: it
-		// rejects with "Missing graph-owned CommonJS definition: <dir>/lib.js".
-		// The reload's walk classes lib.js as an ES module and prepares no
-		// CommonJS definition of it, and the reload's tagged import of lib.js
-		// goes to the first load's CommonJS hook. The checks before it pass.
+		// Upstream reference: 2d2c3e339550. The reload must use the edited ES
+		// source for its import and require, not compile it as the earlier
+		// load's CommonJS function body.
 		it("reloads an extension whose file an edit turns from CommonJS into an ES module, and gives the reload's import and require of the file the edited module", async () => {
 			const { oneRecord, taggedOnce } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(
@@ -7732,41 +7682,14 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// whether or not it is the walk's entry. A .js entry whose package has
 		// "type": "commonjs" is an ES module in its own walk, by the entry rule,
 		// and CommonJS in user.ts's walk, by its package's "type".
-		// Predicted at the member head: passes: user.ts's tagged import takes the
-		// kind that user.ts's walk gives the file, as the one hook of a path
-		// serves either kind, so it shares helper.cjs's require's record, the one
-		// evaluation in user.ts's CommonJS context.
-		// Predicted at 2d2c3e339550: fails at the check that user.ts's load
-		// evaluates pkg-k/index.js once: it evaluates it twice, an "es record"
-		// and a "commonjs context". The entry's own walk registers the first hook
-		// for the file, an ES module hook, so user.ts's tagged import gets an ES
-		// record from it, and helper.cjs's require gets a CommonJS evaluation
-		// from the loader's evaluator. The checks before it pass.
-		// Predicted at d23523483a7a: fails at the check that user.ts's load
-		// evaluates pkg-k/index.js once: it evaluates it twice, an "es record"
-		// and a "commonjs context". The entry's own walk registers the first hook
-		// for the file, an ES module hook, so user.ts's tagged import gets an ES
-		// record from it, and helper.cjs's require gets user.ts's CommonJS
-		// context. The checks before it pass.
+		// Upstream reference: 2d2c3e339550. user.ts's import and require must
+		// share its CommonJS record even when the entry's own ES walk ran first.
 		it("gives the entry's own load and another load that requires it one record each, when the entry's own walk registers the first hook for it", async () => {
 			await expectCommonJsTypeEntryLoads("I107", true);
 		});
 
-		// Predicted at the member head: passes: the entry's tagged import takes
-		// the kind that its own walk gives the file, as the one hook of a path
-		// serves either kind, and gets an ES record of its own.
-		// Predicted at 2d2c3e339550: passes: user.ts's walk registers the first
-		// hook for the file, a CommonJS hook, which serves the entry's tagged
-		// import too, and the evaluator, which keeps every graph CommonJS path
-		// for the process, evaluates the file again for it: one record in each
-		// load, two evaluations in all.
-		// Predicted at d23523483a7a: fails at the check that the entry's own
-		// load loads, the row's first check: it rejects with "Missing
-		// graph-owned CommonJS definition:
-		// <dir>/node_modules/pkg-k/index.js". user.ts's walk registers the first
-		// hook for the file, a CommonJS hook, so the entry's tagged import goes
-		// to it, and the entry's own walk, which classes the file as an ES
-		// module, prepared no CommonJS definition of it.
+		// Upstream reference: 2d2c3e339550. The entry's own ES load must get its
+		// own record even when user.ts registered the path's CommonJS hook first.
 		it("gives the entry's own load and another load that requires it one record each, when the other load's walk registers the first hook for it", async () => {
 			await expectCommonJsTypeEntryLoads("I107-reversed", false);
 		});
@@ -7782,8 +7705,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// classes shared.js as an ES module and counts it as the extension's own;
 		// cjs-reach-user.ts's walk classes it as CommonJS. Neither load writes
 		// the plain path: a load writes it only for an ES module that its walk
-		// counts as a package dependency and that the load leaves untagged
-		// (plainPathModules). esm-own-user.ts's load reaches the file under the
+		// counts as a package dependency and that the load leaves untagged.
+		// esm-own-user.ts's load reaches the file under the
 		// ES untagged marker, by its imports and by its own require, as its walk
 		// counts the file as its own; cjs-reach-user.ts's load reaches it under
 		// the CommonJS untagged marker by its imports, and in the untagged
@@ -7813,19 +7736,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// tag gets host code's one record compares the kinds of record that its
 		// reaches got: one ES and one CommonJS evaluation of the file are all
 		// that there may be, and that import() may evaluate nothing.
-		// Predicted at the member head: passes.
-		// Observed at 2d2c3e339550: fails before its first check in the fixture
-		// where esm-own-user.ts's walk runs first: its requireShared call from
-		// reachAgain, through callReach, throws a TypeError because Bun refuses
-		// to require shared.js through its asynchronous load hook. The reversed
-		// fixture never runs.
-		// Predicted at d23523483a7a: fails, in the fixture where
-		// esm-own-user.ts's walk runs first, at the check that helper.cjs's
-		// require in cjs-reach-user.ts's load gets the record of the load's
-		// static import: a reload: false load reaches every file by its plain
-		// path, so the import gets esm-own-user.ts's ES record, which the ES
-		// module hook that the first walk registered made, and the require gets
-		// the untagged CommonJS context. The checks before it pass.
+		// Upstream reference: 2d2c3e339550. Both walk orders must preserve each
+		// load's owned identity and give host code one record without another
+		// evaluation through the unrelated tag.
 		it("gives host code one record of the file across all its reaches, evaluates it at most once in each load and never a third time, and keeps each load's own record, whichever walk runs first", async () => {
 			const { oneRecord, ownedRecord, noThirdRecord } = OVERLAP_PROMISES;
 			for (const [fixtureId, esmWalkFirst] of [
@@ -7967,18 +7880,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// require and import() may each get one of two records and no other: its
 		// first record, the untagged CommonJS one, which the loader may restore,
 		// or held.ts's load's record.
-		// Predicted at the member head: passes.
-		// Observed at 2d2c3e339550: fails at its first check:
-		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
-		// instead of at most once. Evaluations:
-		// ["commonjs context","commonjs context"].
-		// Predicted at d23523483a7a: fails before its first check: held.ts's load
-		// rejects with "Missing graph-owned CommonJS definition:
-		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
-		// cjs-reach-user.ts's walk registers the first hook for shared.js, a
-		// CommonJS hook, which serves every key of the path; held.ts's walk
-		// classes the file as an ES module and prepares no CommonJS definition of
-		// it, and its tagged import goes to that hook.
+		// Upstream reference: 2d2c3e339550. Each load may evaluate shared.js at
+		// most once; host code's retained CommonJS record must not prevent the
+		// later tagging load from loading its own ES record.
 		it("gives host code's require of the plain path the record of the in-flight load that tags the file while it holds, evaluates the file at most once in each load and never a third time, and keeps the held load's own record", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldSplitKindOwnFiles("I109")));
@@ -8142,7 +8046,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// runs once in each tagged load and once at most for its plain path come
 		// first; the package-dependency check of host code's require while
 		// held.ts's load holds comes last.
-		// Source-derived H0 prediction: second.ts adopts plain F and evaluates it zero times instead of once.
 		it("gives host code's require of the plain path its existing record, and keeps one record in each load and one evaluation in each tagged load and for the plain path", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldSharedPackageDependencyFiles("I110")));
@@ -8260,13 +8163,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// as a package dependency. Its contextual ES record is separate from
 		// the earlier ES-own context and the retained CommonJS plain holder.
 		// Host code keeps its existing holders across the tagged overlap.
-		// Observed at 2d2c3e339550: fails at its first check:
-		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
-		// instead of at most once. Evaluations:
-		// ["commonjs context","commonjs context"].
-		// Predicted at d23523483a7a: fails before its first check, as I109 does:
-		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
-		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
+		// Upstream reference: 2d2c3e339550. Retained host holders and an earlier
+		// CommonJS walk must not merge the new package context's ES record
+		// with either earlier context.
 		it("keeps the retained host holders while a new package context evaluates its own ES record without sharing earlier contexts (I111)", async () => {
 			const { oneRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldSplitKindOwnFiles("I111")));
@@ -8426,19 +8325,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// has no identity, so the checks compare the values that host code's
 		// reaches got, the require.cache entry of the plain path before and after
 		// esm-own-user.ts's walk, and the evaluations.
-		// Predicted at the member head: passes.
-		// Predicted at 2d2c3e339550: passes: cjs-reach-user.ts's walk registers
-		// the first hook for shared.js, a CommonJS hook, no loader code changes
-		// the plain path's entry, and esm-own-user.ts's load reaches the file by
-		// its plain path, so every reach gets the one CommonJS record and host
-		// code's four reaches the string: evaluations of shared.js
-		// ["commonjs context"].
-		// Predicted at d23523483a7a: passes: cjs-reach-user.ts's walk registers
-		// the first hook for shared.js, a CommonJS hook, no loader code changes
-		// the plain path's entry, and esm-own-user.ts's load reaches the file by
-		// its plain path, so every reach gets the one CommonJS record and host
-		// code's four reaches the string: evaluations of shared.js
-		// ["commonjs context"].
+		// Upstream reference: 2d2c3e339550. A primitive export cannot establish
+		// identity, so values, cache entries and evaluation counts together
+		// check that host code keeps its first record.
 		it("gives host code's require and import() of the plain path one record, its first, and evaluates the file at most once in each load and never a third time, when the file's CommonJS module.exports is a primitive", async () => {
 			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(primitiveSplitKindOwnFiles("I112")));
@@ -8532,8 +8421,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// package dependency, and its load leaves the file untagged. As the
 		// file's kind is open and its plain path keeps host code's CommonJS
 		// record (keptCommonJsPlainPaths), that walk leaves the plain path to
-		// host code (reservesPlainPath): the file does not join
-		// plainPathModules, and the load's rewrite writes the file's marked key
+		// host code. The load's rewrite writes the file's marked key
 		// in its import of "dual/shared.js", as it does for a file that its walk
 		// counts as its own, not the plain path. The load then reaches the file
 		// by its import() and its own require, and host code requires and
@@ -8541,13 +8429,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// load, by object or by kind, and one record through all its reaches;
 		// host code keeps its earlier holders. The new package entry has a
 		// separate ES record and one evaluation of its own.
-		// Observed at 2d2c3e339550: fails at its first check:
-		// cjs-reach-user.ts's reload: false load evaluates shared.js twice
-		// instead of at most once. Evaluations:
-		// ["commonjs context","commonjs context"].
-		// Predicted at d23523483a7a: fails before its first check, as I109 does:
-		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
-		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
+		// Upstream reference: 2d2c3e339550. The package-path load must keep one
+		// ES record of its own while host code keeps its earlier holders.
 		it("gives a reload: false load whose walk counts the file as a package dependency and that imports it by its package path one record of its own kind, never a record of a load that tags the file, and host code one of the two records that it held, after the load that tags the file settled", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldSplitKindPackagePathFiles("I113")));
@@ -9046,13 +8929,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// host code imports the file's plain path, of which no reach has made a
 		// record, while no load that tags the file is in flight. The hook serves
 		// that path as a re-export of the record under the untagged marker
-		// (serveOwnModulePlainPath), which must write its `export { default }`
+		// and writes its `export { default }`
 		// line from that record's own exports, not from the file as it is on
 		// disk now. Both fixtures run before the one check, which compares what
 		// host code's import() got in each with that record.
-		// Predicted at the member head: passes: the re-export reads the record that the untagged marker's key holds, of version 1, in require.cache (serveReexport), and writes its `export { default }` line only where that record has a default export, so host code's import() links, evaluates nothing and gets that record's own exports in both fixtures.
-		// Predicted at 2d2c3e339550: passes; index.ts's load made the v1 record under the plain path, and host code's import() gets that record as it is.
-		// Predicted at d23523483a7a: passes; index.ts's load made the v1 record under the plain path, and host code's import() gets that record as it is.
+		// Upstream reference: 2d2c3e339550. The plain-path import must keep the
+		// held record's exports rather than take its default shape from disk.
 		it("gives host code's import() of the plain path the reload: false load's record of the file, with that record's own default export or none, and evaluates nothing, after an edit adds or removes the file's default export", async () => {
 			// A version of lib/e.ts (esmFileUnderTest) that ends with this line also exports its obj as its default export.
 			const defaultExport = "export default obj;";
@@ -9131,9 +9013,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// (servedCommonJsExports), shared.js and alias.cjs for this one, so that
 		// walk takes host code's record of shared.js for a CommonJS one
 		// (isCommonJsPlainPathRecord) and keeps it.
-		// Predicted at the member head: passes: esm-own-user.ts's walk keeps host code's CommonJS record of shared.js's plain path (keptCommonJsPlainPaths), as the object that the record holds is one that the hook served for shared.js too, so host code's later require and import() get that record and evaluate nothing.
-		// Predicted at 2d2c3e339550: fails at the check that host code's reaches evaluate nothing: its first require evaluates shared.js again, as alias-user.ts's load dropped its CommonJS evaluations when it ended.
-		// Predicted at d23523483a7a: passes; no loader code changes the plain path's require.cache entry, so each of host code's reaches gets its first record.
+		// Upstream reference: 2d2c3e339550. Requiring an alias with the same
+		// module.exports must not cause another evaluation of the original file.
 		it("keeps host code's CommonJS record of the file's plain path, and evaluates nothing for host code, after host code required another CommonJS file whose module.exports is the file's, when a later reload: false load's walk first counts the file as the extension's own", async () => {
 			const { noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(
@@ -9241,8 +9122,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// default export, in I119, or takes away the one it had, in
 		// I119-removed, and host code requires the file's plain path while the
 		// load's record of the file waits. The hook serves that path as a
-		// re-export of the key of the load in flight that tags the file
-		// (serveOwnModulePlainPath), whose record waits, so the require must
+		// re-export of the key of the load in flight that tags the file,
+		// whose record waits, so the require must
 		// end as a native require of a module that waits does: the control
 		// requires the same file after the same edit while host code's native
 		// import of it waits, in a directory that no load includes
@@ -9250,25 +9131,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// imports the plain path, which must link, evaluate nothing, and get
 		// the load's record of version 1 with that record's own default export
 		// or none. Both fixtures run before the one check.
-		// Predicted at the member head: passes. The hook recorded whether
-		// version 1 has a default export when it served the load's key
-		// (servedDefaultExports). require.cache lists no record of that key
-		// while it waits, so serveReexport writes the plain path's re-export
-		// from version 1. The re-export links, and host code's require gets the
-		// refusal of a module that waits, as the control does, and evaluates
-		// nothing. Bun 1.4.4 keeps the plain path's re-export after that
-		// refusal and does not call the hook for the path again. So host code's
-		// import() once the load settled gets that re-export of the load's
-		// record of version 1, with its own default export or none, and
-		// evaluates nothing.
-		// Predicted at 2d2c3e339550: fails at its one check: host code's
-		// import() once the load settled evaluates the edited file again by
-		// its plain path, a record of its own, as no loader code there
-		// re-exports a load's record.
-		// Predicted at d23523483a7a: fails at its one check: host code's
-		// require while the load holds evaluates the edited file by its plain
-		// path, a record of its own, and returns it, where the control gets
-		// the refusal.
+		// Upstream reference: 2d2c3e339550. Compare the pending require with
+		// native, then check that the later import retains version 1's exports.
 		it("gives host code's require of the plain path the outcome that native require gives a module that waits, and its import() once the load settled the load's record with that record's own default export or none, evaluating nothing, after an edit adds or removes the file's default export", async () => {
 			const recordObject = "the load's lib/e.ts object";
 			/** What host code's reaches of lib/e.ts's plain path got, and what they must get, by fixture. */
@@ -9343,24 +9207,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// own default export or none, and the load's import() once it settled
 		// must get the same record and evaluate nothing. All four fixtures run
 		// before the one check.
-		// Predicted at the member head: passes, in both forms and both
-		// directions: serveOwnModulePlainPath re-exports the load's key, of
-		// which require.cache lists no record and the hook has served none, so
-		// serveReexport writes the re-export from the walk's copy of version 1
-		// queued for that key (pendingGraphSources), the copy that the hook
-		// then serves for that key. The require links, evaluates version 1
-		// once, under the load's key, and gets that copy's own default export
-		// or none; the load's import() once it settled gets the same record
-		// and evaluates nothing.
-		// Predicted at 2d2c3e339550: fails at its one check: the hook that
-		// serves the plain path is asynchronous there, and Bun refuses a
-		// require of what such a hook serves.
-		// Predicted at d23523483a7a: fails at its one check, in the tagged
-		// fixtures: host code's require evaluates the edited file by its plain
-		// path, a record apart from the load's, and the load's import() once it
-		// settled evaluates the edited file again under its tag. The
-		// reload: false fixtures pass: the load's key is the plain path there,
-		// and the hook serves it from the walk's copy.
+		// Upstream reference: 2d2c3e339550. Both load modes must use the walk's
+		// queued version 1 for the first host require and the later owned import,
+		// even though the file on disk has a different default-export shape.
 		it("gives host code's require of the plain path, the first reach of the file, the load's record of the walk's copy with that copy's own default export or none, in a tagged and a reload: false load, after an edit adds or removes the file's default export", async () => {
 			const recordObject = "the load's lib/e.ts object";
 			/** What host code's require of lib/e.ts's plain path and the load's later import() of the file got, and what they must get, by fixture. */
@@ -9567,10 +9416,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			},
 		];
 
-		// Predicted at a corrected candidate: all four rows pass.
-		// Predicted at 4ac0c7342291: A's first factory-created require gets B's object.
-		// Predicted at 2d2c3e339550: Bun refuses A's require of the asynchronously served target.
-		// Predicted at d23523483a7a: all four rows pass through A's retained plain-path record.
+		// Upstream reference: 2d2c3e339550. Each factory-created require must
+		// retain its owning load's target before and after the tagged load settles.
 		for (const row of rows) {
 			it(`keeps the untagged load's object through ${row.label} while a tagged load waits and after it settles (${row.id})`, async () => {
 				const outsideId = `${row.id}.outside`;
@@ -9712,9 +9559,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			return { ...mod, reached: await callImport(mod, "allReaches") };
 		}
 
-		// Predicted at a corrected candidate: I126 and L27 pass for every spelling.
-		// Predicted at 4ac0c7342291: the second load's absolute and file URL reaches keep the first load's object.
-		// Predicted at 2d2c3e339550 and d23523483a7a: the first load evaluates plain and tagged records.
+		// Upstream reference: 2d2c3e339550. All import spellings must share one
+		// object within each load, and a later load must get a separate object.
 		it("gives two successive loads separate objects with one evaluation per load through every import spelling (I126)", async () => {
 			const entry = await writeEntry("I126");
 			const first = await counting("I126", () => loadAndReach(entry));
@@ -9747,10 +9593,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a package dependency whose plain path no earlier reach has loaded", () => {
-		// Predicted at a corrected candidate: I127 passes with one independent plain-path evaluation.
-		// Predicted at 4ac0c7342291: the first host require borrows T's tagged record and evaluates nothing.
-		// Predicted at 2d2c3e339550: Bun refuses the first host require of the asynchronously served target.
-		// Predicted at d23523483a7a: I127 passes with a separate plain-path record.
+		// Upstream reference: 2d2c3e339550. The first host require must make a
+		// separate plain-path record, not borrow either contextual record.
 		it("keeps the first unowned plain-path record separate from a waiting tagged package load and from an own-file load (I127)", async () => {
 			const fixtureId = "I127";
 			const dir = await fs.realpath(
@@ -9849,11 +9693,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// ensureExtensionGraphHook prepares definitions in discovery order.
 		// prepareGraphCommonJsModule's real canvas-shim.cjs text await follows
 		// factory.cjs's definition write and precedes B's graph/own/plain joins.
-		// Source prediction at d1d042a09fdd: A's wrapper require keeps A's b.ts,
-		// but the premature definition's stored import("node:module") embeds
-		// B's scope. Its factory falls back to b.ts's plain path and borrows T.
-		// At 4ac0c7342291 the untagged dynamic factory is native and borrows T
-		// too. Both predictions fail the factory-object assertion, not setup.
 		it("keeps a lazy CommonJS module's wrapper require and dynamically acquired factory on the published owning graph while another walk is still preparing it (I128)", async () => {
 			const fixtureId = "I128";
 			const factoryId = `${fixtureId}.factory`;
@@ -10031,24 +9870,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// The ES-module package-dependency exception gives an ES target its own plain record.
 		// A CommonJS target follows R1's selection rule instead: the earliest-started
 		// kept load's record, with no new evaluation.
-		// Source prediction at d1d042a09fdd and 4ac0c7342291: b.ts is never
-		// walked or tagged, so a later load keeps its plain native record and
-		// an edited reload keeps v1 instead of evaluating v2.
-		// The exact first failing assertion remains unobserved.
-		// Predicted at a corrected candidate: I129-I131 and L28-L30 pass.
 		// I138 (b.ts) and I139 (b.cjs) require their target from a CommonJS entry,
 		// and I142 (b.ts) through Bun's require in an ES entry, only by a literal file URL.
-		// UNEXECUTED source prediction at 152d79abf14f: discovery resolves the require
-		// of an absolute path but not the require of a file URL, so it adds no edge,
-		// and the owned require falls through to Bun's native require, which accepts
-		// the URL. Each first load evaluates the target's plain record once, so
-		// I138, I139 and I142 are expected to fail first at the second load's
-		// expectReachesOneModule ("expected one evaluation of <target> in the load",
-		// with no evaluation), and L31, L32 and L33 at the reload's expectReachesEdited
-		// ("expected one evaluation of the edited <target> in the second load").
-		// Predicted at a corrected candidate: I138, I139, I142 and L31-L33 pass.
-		// Their computed controls, I140 and I141 below, are predicted to pass at both.
-		// The CommonJS branch runs only after discovery assertions pass; first failures at 40630a50 stay as predicted.
 		for (const row of rows) {
 			describe(row.label, () => {
 				const commonJsTarget = row.kind === "fileUrlRequireCjs";
@@ -10199,8 +10022,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// The negative controls of I138 (b.ts) and I139 (b.cjs): index.cjs reads its
 		// target's path from target.json and builds the file URL at run time, so no
 		// require names the target by a literal specifier and the walk adds no edge.
-		// UNEXECUTED source prediction: I140 and I141 pass at 152d79abf14f and at a
-		// corrected candidate, so the literal rows above tell a discovery edge from none.
 		const controls = [
 			{ id: "I140", file: "b.ts", subject: "", fileUnderTest: esmFileUnderTest },
 			{ id: "I141", file: "b.cjs", subject: " of a CommonJS file", fileUnderTest: commonJsFileUnderTest },
@@ -10269,11 +10090,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// dynamic import() adds no module declaration, arguments[1] reads the wrapper
 		// require without a global require call, and Reflect.set avoids an exports member.
 		// Its computed target adds no b.ts edge to B's graph.
-		// UNEXECUTED source prediction at 299dd1b0: the first expected failure is
-		// "A's CommonJS wrapper must keep A's already-held b.ts object after B's ESM walk".
-		// evaluateGraphCommonJs reads B's latest graph but A's surviving definition.
-		// The wrapper therefore falls through to b.ts's plain path and borrows held
-		// T's object, while the stored dynamic node:module factory retains A's scope.
 		it("keeps a lazy CommonJS module's wrapper require and stored dynamic factory on A's graph after B classes their origin as ESM while T tags the target (I132)", async () => {
 			const fixtureId = "I132";
 			const ownerId = `${fixtureId}.owner`;
@@ -10424,10 +10240,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// Native Bun 1.4.5 supports these static and literal dynamic text forms.
 		// Its attributed re-export fails natively with
 		// "SyntaxError: export default cannot be used with export *", so it is not a success case.
-		// UNEXECUTED source prediction: graph discovery ignores text mode and
-		// the source hook serves executable JS. The static load is expected to
-		// fail on the missing default export. The dynamic load is expected to
-		// return no default, failing its exact-source assertion.
 		// Native syntax or fixture setup errors are not intended regressions.
 		const forms = {
 			static: ['import raw from "./asset.js" with { type: "text" };', "export { raw };"],
@@ -10460,10 +10272,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		}
 
-		// UNEXECUTED source prediction: the first mixed load gives raw the code
-		// default, so expectMixed's exact-source assertion is the first expected
-		// failure. The later data-only load tests an already-installed source hook;
-		// the edited reload must refresh code and raw bytes without merging them.
+		// A later data-only load tests an already-installed source hook.
+		// The edited reload must refresh code and raw bytes without merging them.
 		it("keeps one code token across relative, absolute, file URL and owned require reaches while text stays raw through a later data-only load and an edited reload (I134)", async () => {
 			const fixtureId = "I134";
 			const [original, edited] = ["v1", "v2"].map(version =>
@@ -10558,9 +10368,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 			);
 		});
 
-		// UNEXECUTED source prediction: the source hook ignores file mode and
-		// returns the code default instead of a filename. The exact-filename
-		// assertion is the intended first failure, not a parse or setup error.
 		it("returns the resolved absolute filename for a JS file-mode import alongside its code import without another evaluation (I135)", async () => {
 			const fixtureId = "I135";
 			const source = [esmFileUnderTest(fixtureId), 'export default "code-default";', ""].join("\n");
@@ -10589,10 +10396,6 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// Native text mode returns raw source; empty runtime import() attributes
 		// keep normal code mode. Compare option and attribute access traces to
 		// native import() rather than pinning their order.
-		// UNEXECUTED source prediction: A's import() keeps its identifier options,
-		// so its getter reads match native ones, but the source hook ignores text
-		// mode and serves code. The intended first failure is A's exact-source
-		// assertion. The code and invalid-attribute outcomes remain unobserved.
 		it("dispatches runtime import() options with native getter reads: text stays raw and empty attributes keep the owner's code token while a tagged load waits (I136)", async () => {
 			const fixtureId = "I136";
 			const taggedId = `${fixtureId}.tagged`;
@@ -10737,11 +10540,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 
 		// Static and literal dynamic json modes name their mode in the source; the
 		// runtime form's mode is known only when import() reads its options object.
-		// UNEXECUTED source prediction: graph discovery ignores the json type, or
-		// for the runtime form cannot know it, so Babel parses data.js as code.
-		// Each load is expected to reject before its answer assertion. That
-		// rejection is the decoder bug, not a bad fixture:
-		// the unhooked native counterpart first proves the bytes are valid JSON.
+		// The unhooked native counterpart first proves the bytes are valid JSON.
 		const jsonForms = {
 			static: ['import data from "./data.js" with { type: "json" };'],
 			// A static import cannot exercise import()'s literal options argument.

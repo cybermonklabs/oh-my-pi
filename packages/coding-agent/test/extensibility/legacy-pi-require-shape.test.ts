@@ -1040,6 +1040,8 @@ describe("c-require-shape: the require of a graph CommonJS file against native B
 			if (!native || !loader || baseSetup.length > 0) {
 				throw new Error(`failed setup: the ${id} receipts: ${baseSetup.join("; ")}`);
 			}
+			const baseline = compareCell(run.cell, run.native, run.loader, ACTUAL);
+			expect(baseline.setup, `failed setup: unplanted ${id}: ${baseline.setup.join("; ")}`).toEqual([]);
 			const { TZ: _dropped, ...kept } = childEnvironment(run.cell);
 			const refused = await runChild(
 				run.cell,

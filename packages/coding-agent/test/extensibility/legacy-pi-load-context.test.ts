@@ -1639,7 +1639,11 @@ describe("H2 cache records", () => {
 	/** Whether a native child's logged facts have the shape that {@link compareCacheRecords} reads. */
 	function isImportRecordFacts(value: unknown): value is ImportRecordFacts {
 		const isView = (view: unknown) =>
-			view === null || (isRecord(view) && typeof view.tag === "string" && typeof view.holdsReturned === "boolean");
+			view === null ||
+			(isRecord(view) &&
+				typeof view.tag === "string" &&
+				typeof view.holdsReturned === "boolean" &&
+				typeof view.holdsDefault === "boolean");
 		return (
 			isRecord(value) &&
 			isRecord(value.cache) &&
@@ -1880,7 +1884,12 @@ describe("v18 host selection", () => {
 				const pending = outcome(() => load(path.join(root, "a.ts"), n === 11 ? "default" : "memo"));
 				const tla = n === 11 ? gate(id, "A") : undefined;
 				try {
-					await Promise.race([g.entered, pending]);
+					await Promise.race([
+						g.entered,
+						pending.then(() => {
+							throw new Error(`${id}: failed setup: the load settled before entering its preparation gate`);
+						}),
+					]);
 					const x = await load(path.join(root, "x.ts"), "memo");
 					let xc: Mod | undefined;
 					if (n === 8 || n >= 9) xc = valueOf(await call(x, "c"), kind);
@@ -1889,7 +1898,12 @@ describe("v18 host selection", () => {
 					g.release();
 					if (n === 11) {
 						assert(tla);
-						await Promise.race([tla.entered.promise, pending]);
+						await Promise.race([
+							tla.entered.promise,
+							pending.then(() => {
+								throw new Error(`${id}: failed setup: the load settled before entering its TLA barrier`);
+							}),
+						]);
 						const a = record(tla.pending);
 						const ac = valueOf(await call(a, "c"), kind);
 						expect(
@@ -1898,7 +1912,8 @@ describe("v18 host selection", () => {
 						).toBe(ac.obj);
 						expect(ac.obj).not.toBe(xc?.obj);
 						tla.release.resolve();
-						await pending;
+						const result = await pending;
+						expect(result.ok, `${id}: the released load settles successfully`).toBe(true);
 					} else {
 						const result = await pending;
 						if (n === 10) {
@@ -4632,11 +4647,11 @@ describe("H2 CommonJS namespaces", () => {
 			].join("\n"),
 		};
 	}
-	/** The value that the loader's namespace lists for each getter that R1's sixth difference keeps. */
+	/** The values that the loader's namespace lists for retained non-enumerable getters. */
 	const keptGetterValues = { hidden: "number:4", hiddenBoom: "undefined:undefined" };
 	/**
-	 * One namespace fact with the names that R1's sixth difference keeps, which native leaves out, set aside
-	 * from its `names` and `named`. Every other fact stays as logged.
+	 * One namespace fact with the loader's retained non-enumerable getter names, which native leaves out,
+	 * set aside from its `names` and `named`. Every other fact stays as logged.
 	 */
 	function setAside(facts: unknown, kept: readonly string[]): unknown {
 		assert(isRecord(facts), "setup: a namespace fact is a record");
@@ -4667,8 +4682,8 @@ describe("H2 CommonJS namespaces", () => {
 				const root = await writePackage(unmarkedFiles(id, body));
 				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
 				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
-				// R1's sixth difference keeps `hidden`, a getter that is not enumerable, which native leaves out: the
-				// comparison sets it aside, and the loader lists it in each namespace with its getter's value.
+				// The loader keeps `hidden`, a non-enumerable getter that native leaves out: the comparison sets
+				// it aside, and the loader lists it in each namespace with its getter's value.
 				const keepsHidden = shape !== "walkable";
 				const loaderFacts = loggedFacts(id, "namespace");
 				expect(
@@ -4730,7 +4745,7 @@ describe("H2 CommonJS namespaces", () => {
 	// CJS-GETTER. A CommonJS file whose `module.exports` has an own getter that is not enumerable, `hidden`,
 	// beside the CJS-NOMARKER neighbours and `hiddenBoom`, a getter that is not enumerable and throws. Natively,
 	// with no marker, a static named import of `hidden` fails with a SyntaxError that names it, and each
-	// namespace leaves out both getters. R1's sixth difference keeps both as named exports: `hidden` with the
+	// namespace leaves out both getters. The loader keeps both as named exports: `hidden` with the
 	// value it returns and `hiddenBoom` with `undefined`, with no import throwing; every other name and value
 	// follows native. With an `__esModule` marker added, both getters follow native in both copies. Three files
 	// with one body, one for each way in: a static named import, a static namespace import and a dynamic import().
@@ -4849,7 +4864,7 @@ describe("H2 CommonJS namespaces", () => {
 // an ES file and from a CommonJS file. At run time Bun 1.4.5 does not prefer the `module` field of a package
 // root with no exports map: where `module` resolves, it takes `main` if that resolves, else `index` when the
 // manifest names no `main`, else `module`; where `module` does not resolve, it takes `main`, then `index`.
-// R1's seventh difference: where such a package has both `module` and `main`, a static import or a literal
+// In the loader, where such a package has both `module` and `main`, a static import or a literal
 // import() of its root in a graph file loads `module`, or `main` where the
 // `module` file does not exist. Every other reach follows native: a computed import(), require,
 // require.resolve, createRequire and import.meta.resolve, a subpath import, and a package with an exports map.
@@ -4902,9 +4917,9 @@ describe("H2 package module field", () => {
 			files: ["main.cjs", "module.mjs", "sub.cjs"],
 		},
 	};
-	/** The base package's reaches that R1's seventh difference points at its `module` target. */
+	/** The base package's static and literal import reaches that load its `module` target. */
 	const moduleReaches: readonly string[] = ["static", "esLiteral", "cjsLiteral"];
-	/** One copy's reaches with those of R1's seventh difference set aside. */
+	/** One copy's reaches with the static and literal imports of the `module` target set aside. */
 	function withoutModuleReaches(facts: Mod): Mod {
 		return Object.fromEntries(Object.entries(facts).filter(([reach]) => !moduleReaches.includes(reach)));
 	}
@@ -5007,10 +5022,10 @@ describe("H2 package module field", () => {
 			});
 
 	// The computed import() alone. These packages have no static or literal reach, and none has both a `module`
-	// and a `main` that resolve, so R1's seventh difference does not apply: each target is the one Bun gives at
-	// run time. Where `module` resolves, Bun takes `main` if it resolves, else `index` when the manifest names
-	// no `main`, else `module`. The CommonJS file sits in `sub/` beside its own copy of the package, whose
-	// markers name that copy, so its computed import() shows which directory it resolves from.
+	// and a `main` that resolve: each computed import loads the target Bun gives at run time. Where `module`
+	// resolves, Bun takes `main` if it resolves, else `index` when the manifest names no `main`, else `module`.
+	// The CommonJS file sits in `sub/` beside its own copy of the package, whose markers name that copy,
+	// so its computed import() shows which directory it resolves from.
 	interface ComputedFieldCell extends ModuleFieldCell {
 		/** The file that native's computed import() loads, which the setup guard requires. */
 		readonly target: string;
@@ -5685,4 +5700,139 @@ describe("H2 package module field", () => {
 						`${id}: preservation of the getter's own sentinel and every options and attributes read are native's`,
 					).toEqual(nativeFacts);
 				});
+});
+
+// C-STAR-EXPORT. Only the entry's imported require names the subject. Each shape has a native
+// twin in a fresh no-hook child; the loader must keep the payload, evaluation count and entry key.
+describe("string-named require exports", () => {
+	interface StarExportCell {
+		readonly exportName: string;
+		readonly imports: string;
+		readonly setup?: string;
+		readonly call: string;
+	}
+	const cells: Readonly<Record<string, StarExportCell>> = {
+		"named-namespace-as-control": {
+			exportName: "named",
+			imports: 'import * as ns from "./provider.ts";',
+			call: '(ns.named as Fn)("./subject.cjs")',
+		},
+		"star-namespace-direct-control": {
+			exportName: '"*"',
+			imports: 'import * as ns from "./provider.ts";',
+			call: 'ns["*"]("./subject.cjs")',
+		},
+		"star-namespace-as": {
+			exportName: '"*"',
+			imports: 'import * as ns from "./provider.ts";',
+			call: '(ns["*"] as Fn)("./subject.cjs")',
+		},
+		"star-namespace-satisfies": {
+			exportName: '"*"',
+			imports: 'import * as ns from "./provider.ts";',
+			call: '(ns["*"] satisfies Fn)("./subject.cjs")',
+		},
+		"star-const-alias": {
+			exportName: '"*"',
+			imports: 'import * as ns from "./provider.ts";',
+			setup: 'const fromStar = ns["*"];',
+			call: 'fromStar("./subject.cjs")',
+		},
+		"star-string-name-import": {
+			exportName: '"*"',
+			imports: 'import { "*" as fromStar } from "./provider.ts";',
+			call: 'fromStar("./subject.cjs")',
+		},
+	};
+	const payload = { marker: "star-export-subject", answer: 42, nested: { values: [2, 3, 5] } };
+	function starExportFiles(name: string, cell: StarExportCell): Record<string, string> {
+		return {
+			"package.json": pkg(name),
+			"provider.ts": [
+				'import { createRequire } from "node:module";',
+				"const r = createRequire(import.meta.url);",
+				`export { r as ${cell.exportName} };`,
+				"",
+			].join("\n"),
+			"subject.cjs": [
+				"const evaluatedAs = import.meta.url;",
+				`${ref(name)}.events.push({ file: "subject", phase: "complete", key: evaluatedAs });`,
+				`module.exports = { payload: ${JSON.stringify(payload)}, evaluatedAs };`,
+				"",
+			].join("\n"),
+			"entry.ts": [
+				cell.imports,
+				"type Fn = (specifier: string) => unknown;",
+				cell.setup ?? "",
+				"export const key = import.meta.url;",
+				`export const result = ${cell.call};`,
+				`${ref(name)}.events.push({ file: "entry", phase: "complete", facts: { key, result } });`,
+				"",
+			].join("\n"),
+		};
+	}
+	for (const [shape, cell] of Object.entries(cells))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`C-STAR-EXPORT.${shape}/${family} an imported require returns native's payload once under the entry's key`, async () => {
+				const id = `C-STAR-EXPORT.${shape}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(starExportFiles(nativeId, cell));
+				const native = await nativeChildImport(nativeRoot, "entry.ts", nativeId);
+				const root = await writePackage(starExportFiles(id, cell));
+				const loader = await outcome(() =>
+					load(path.join(root, "entry.ts"), family === "mtime" ? "default" : "memo"),
+				);
+				const nativeFacts = loggedFacts(nativeId, "entry");
+				const nativeEvaluations = events(nativeId, "subject").map(entry => entry.key);
+				const loaderEvaluations = events(id, "subject").map(entry => entry.key);
+				const loaderEntry = isRecord(loader.value) ? loader.value : undefined;
+				console.info(
+					JSON.stringify({
+						case: id,
+						bun: Bun.version,
+						native: { ...native, entries: nativeFacts, evaluations: nativeEvaluations },
+						loader: {
+							...failureCategory(loader),
+							key: loaderEntry?.key,
+							result: loaderEntry?.result,
+							evaluations: loaderEvaluations,
+						},
+					}),
+				);
+				expect(native.ok, `${id}: failed setup: native must import the entry`).toBe(true);
+				expect(nativeFacts, `${id}: failed setup: native must log one entry result`).toHaveLength(1);
+				const nativeEntry = record(nativeFacts[0]);
+				const nativeResult = record(nativeEntry.result);
+				const nativeEvaluatedAs = nativeResult.evaluatedAs;
+				assert(typeof nativeEvaluatedAs === "string", `${id}: failed setup: native returns a string subject URL`);
+				expect(nativeEntry.key, `${id}: failed setup: native uses the entry's plain URL`).toBe(
+					url.pathToFileURL(path.join(nativeRoot, "entry.ts")).href,
+				);
+				expect(nativeResult.payload, `${id}: failed setup: native must return the subject's payload`).toEqual(
+					payload,
+				);
+				expect(nativeEvaluatedAs, `${id}: failed setup: native uses the subject's plain URL`).toBe(
+					url.pathToFileURL(path.join(nativeRoot, "subject.cjs")).href,
+				);
+				expect(nativeEvaluations, `${id}: failed setup: native must evaluate the subject exactly once`).toEqual([
+					nativeEvaluatedAs,
+				]);
+				expect(loader.ok, `${id}: the loader imports the entry`).toBe(true);
+				const mod = record(loader.value);
+				const result = record(mod.result);
+				const loaderEvaluatedAs = result.evaluatedAs;
+				assert(typeof loaderEvaluatedAs === "string", `${id}: the loader returns a string subject key`);
+				expect(result.payload, `${id}: the imported require returns native's payload`).toEqual(
+					nativeResult.payload,
+				);
+				expect(loaderEvaluations, `${id}: the subject evaluates exactly once at its returned URL`).toEqual([
+					loaderEvaluatedAs,
+				]);
+				expect(String(mod.key), `${id}: the entry has the load's numeric key family`).toMatch(familyKey);
+				expect(String(result.evaluatedAs), `${id}: the subject has the entry's key family`).toMatch(familyKey);
+				expect(rank(String(result.evaluatedAs)), `${id}: the subject has the entry's numeric rank`).toBe(
+					rank(String(mod.key)),
+				);
+			});
 });

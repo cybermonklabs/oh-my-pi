@@ -28,14 +28,14 @@
  * `../fixtures/legacy-pi-native-kind/kind-open-ledger.json` records the original-source kind
  * facts that put each kind-open candidate in the table or keep it at parity.
  * One parity cell, `NK-HINT-PATH/module-main/js/typeless/E`, imports a package root whose manifest has
- * `module` and `main` and no exports map. Its comparison with native sets aside only the target that R1's
- * seventh difference loads, the `module` file where native loads `main`, and asserts that target apart.
+ * `module` and `main` and no exports map. Its comparison with native sets aside only the loader's
+ * `module` target, where native loads `main`, and asserts that target apart.
  *
  * Children: one per side for each group of `childGroupKey`, so E and R cells of one family
  * and configuration share a child and every entry cell has a child of its own.
  */
 import { Database } from "bun:sqlite";
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -537,7 +537,7 @@ function preparationDifferences(cell: NativeCell, loader: SideResult, record: Js
 }
 
 /**
- * A view of the module-main import cell with only the target of R1's seventh difference set aside:
+ * A view of the module-main import cell with only the loader's `module` target set aside:
  * `target` among the selected files, and its namespace, which `route.mjs` re-exports as `value`.
  */
 function withoutModuleTarget(view: JsonObject, target: string): JsonObject {
@@ -571,7 +571,7 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 	found.push(...keyFamilyDifferences(cell, loader, "loader"));
 	if (cell.id === MODULE_MAIN_IMPORT) {
 		// These are loaded cache records, not the fixture manifest or a resolver prediction. Native loads
-		// dual's `main` target; under R1's seventh difference the loader loads its `module` target.
+		// dual's `main` target; the loader loads its `module` target.
 		for (const [label, result, target] of [
 			["native", native, "main.cjs"],
 			["loader", loader, "esm.js"],
@@ -604,7 +604,7 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 	if (!exception) {
 		const loaderView = comparable(loader.record, [rootReplacement(loader)], keyUse());
 		if (cell.id === MODULE_MAIN_IMPORT) {
-			// Only the target that R1's seventh difference loads is set aside; it is asserted above.
+			// Only the different resolution targets are set aside; they are asserted above.
 			const expected = withoutModuleTarget(nativeView, "main.cjs");
 			differences(expected, withoutModuleTarget(loaderView, "esm.js"), "native -> loader", found);
 		} else {
@@ -1033,11 +1033,16 @@ async function emptyFailureFile(dir: string): Promise<string> {
 /** Appends failures to `<FAILURES_DIR>/failures.jsonl`. */
 async function writeFailures(entries: readonly JsonObject[]): Promise<void> {
 	const dir = FAILURES_DIR;
-	if (!dir || entries.length === 0) return;
+	if (!dir) return;
 	failureFile ??= emptyFailureFile(dir);
 	const file = await failureFile;
+	if (entries.length === 0) return;
 	await fs.appendFile(file, entries.map(entry => `${JSON.stringify(entry)}\n`).join(""));
 }
+
+beforeAll(async () => {
+	await writeFailures([]);
+});
 
 /** Asserts a cell's verdict; `context` follows its differences in the failure message. */
 async function assertVerdict(cell: NativeCell, result: Verdict, context = ""): Promise<void> {
@@ -1133,7 +1138,7 @@ function conformingRecord(
 		if (source[name] !== undefined) record[name] = source[name];
 	}
 	if (cell.id === MODULE_MAIN_IMPORT) {
-		// A conforming loader loads the `module` target of R1's seventh difference, whose namespace `route.mjs` re-exports.
+		// A conforming loader loads the `module` target, whose namespace `route.mjs` re-exports.
 		const selected = Array.isArray(record.selectedFiles) ? record.selectedFiles : [];
 		record.selectedFiles = selected
 			.map(file =>
@@ -1370,14 +1375,18 @@ describe("native-kind cells against native Bun", () => {
 				const table = exceptionOf(cell.id) ?? "parity";
 				tableCounts[table] = (tableCounts[table] ?? 0) + 1;
 			}
-			expect(tableCounts).toEqual({
+			const expectedTableCounts = {
 				"kind-open": 196,
 				parity: 2093,
 				"walk-merge": 8,
 				"own-entry": 3,
 				preparation: 9,
 				"rejected-source": 79,
-			});
+			};
+			if (!Bun.deepEquals(tableCounts, expectedTableCounts)) {
+				await writeFailures([{ row: "inventory", tableCounts }]);
+			}
+			expect(tableCounts).toEqual(expectedTableCounts);
 			const run = await nativeKindRun();
 			const unexecuted: string[] = [];
 			for (const cell of CELLS) {
