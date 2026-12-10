@@ -6036,9 +6036,13 @@ function resolveFromCommonJsFile(specifier: string, importerPath: string, import
  * specifier whose target is outside the graph resolves from that file's own
  * directory, as Bun's `import()` there resolves it, and imports that file by
  * its plain URL ({@link resolveFromCommonJsFile}).
- * A TypeBox specifier imports the host's TypeBox surface by the specifier that
+ * A TypeBox specifier, and a legacy `@(scope)/pi-*` specifier whose canonical
+ * target is outside the graph, import the host's surface by the specifier that
  * a static import's rewrite gives it ({@link rewriteLegacyExtensionSource}):
- * Bun's resolve hook does not see this `import()`.
+ * the target's file URL, or its bundled virtual specifier as it is, which no
+ * load tags or keys, so that both reaches get one module. Bun's resolve hook
+ * does not see this `import()`. A legacy specifier with no host surface goes
+ * to native import as written.
  * Native import validates the copied options and supplies unsupported errors.
  */
 function importComputed(
@@ -6062,10 +6066,11 @@ function importComputed(
 			return nativeImport(toImportSpecifier(TYPEBOX_SHIM_PATH), options);
 		}
 		let resolved: string | null = null;
+		let canonicalTarget: string | null = null;
 		try {
 			const remapped = remapLegacyPiSpecifier(text);
 			if (remapped) {
-				resolved = resolveCanonicalPiSpecifier(remapped);
+				resolved = canonicalTarget = resolveCanonicalPiSpecifier(remapped);
 			} else {
 				resolved = resolveGraphImport(text, importerPath, "native");
 				resolved ??= nativeAssetTarget(text, importerPath, resolved);
@@ -6077,6 +6082,11 @@ function importComputed(
 		let code = text;
 		if (physical !== null && owner.graph.modules.has(physical)) {
 			code = loadRecordKey(owner, physical);
+		} else if (canonicalTarget !== null) {
+			// The static rewrite keys no host target outside the graph: it imports
+			// the target's file URL, or its bundled virtual specifier as it is, and
+			// the options go to native import once, as written.
+			return nativeImport(toImportSpecifier(canonicalTarget), options);
 		} else if (
 			owner.graph.commonJs.has(importerPath) &&
 			!isHostServedSpecifier(text) &&
