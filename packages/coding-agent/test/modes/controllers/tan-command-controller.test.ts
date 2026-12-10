@@ -612,6 +612,7 @@ describe("TanCommandController", () => {
 			task: "park me",
 			tools: ["read", "bash"],
 			mountedTools: [],
+			spawns: "*",
 		});
 		// Parked (not unregistered) before dispose; the hub reads its transcript from the session file.
 		expect(setStatus).toHaveBeenCalledWith(tan.harness.agentId, "parked");

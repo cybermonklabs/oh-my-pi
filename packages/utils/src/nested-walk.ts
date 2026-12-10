@@ -78,6 +78,76 @@ export class ContainerPath {
 }
 
 /**
+ * Pairs a comparison holds on its path before {@link ContainerPairPath} looks
+ * them up in maps: a common value nests a few levels, where scanning the path
+ * costs less than hashing each pair into a map and out again.
+ */
+const PAIR_SCAN_LENGTH = 64;
+
+/**
+ * The pairs of containers a comparison on an explicit stack is inside. A pair
+ * met again inside itself is a cycle, which the comparison would walk until
+ * memory ran out; {@link enter} answers it as `Bun.deepEquals` does instead:
+ * the pair is equal when its left container is already on the path with its
+ * right one, and unequal when either container is there with another, so two
+ * cycles of different shapes differ. A container is on the path at most once,
+ * so a pair is found by its containers: by a scan while the path holds at
+ * most {@link PAIR_SCAN_LENGTH} pairs, and in maps once it held more.
+ */
+export class ContainerPairPath {
+	readonly #lefts: object[] = [];
+	readonly #rights: object[] = [];
+	/** Once the path held more than {@link PAIR_SCAN_LENGTH} pairs: each pair's right container by its left one. */
+	#rightOf: Map<object, object> | undefined;
+	/** With {@link #rightOf}: the right containers on the path. */
+	#openRights: Set<object> | undefined;
+
+	/**
+	 * Go down into the pair `left`, `right`: `undefined` when neither container
+	 * is on the path (the walk compares the pair, then calls {@link leave}),
+	 * else whether the pair met again is equal, which the walk answers without
+	 * going down.
+	 */
+	enter(left: object, right: object): boolean | undefined {
+		const rightOf = this.#rightOf;
+		if (rightOf !== undefined) {
+			const paired = rightOf.get(left);
+			if (paired !== undefined) return paired === right;
+			if (this.#openRights!.has(right)) return false;
+			rightOf.set(left, right);
+			this.#openRights!.add(right);
+			return undefined;
+		}
+		const lefts = this.#lefts;
+		const rights = this.#rights;
+		for (let index = 0; index < lefts.length; index++) {
+			if (lefts[index] === left) return rights[index] === right;
+			if (rights[index] === right) return false;
+		}
+		lefts.push(left);
+		rights.push(right);
+		if (lefts.length > PAIR_SCAN_LENGTH) {
+			this.#rightOf = new Map(lefts.map((open, index) => [open, rights[index]!]));
+			this.#openRights = new Set(rights);
+			lefts.length = 0;
+			rights.length = 0;
+		}
+		return undefined;
+	}
+
+	/** Come back up out of the pair `left`, `right`, the one the latest {@link enter} that went down went into. */
+	leave(left: object, right: object): void {
+		if (this.#rightOf !== undefined) {
+			this.#rightOf.delete(left);
+			this.#openRights!.delete(right);
+			return;
+		}
+		this.#lefts.pop();
+		this.#rights.pop();
+	}
+}
+
+/**
  * Whether `value` nests objects or arrays past `levels` levels, read by a walk
  * that keeps its own stack and stops at the first node past them, so a cycle
  * answers true. It imports nothing, so a browser bundle can use it too.
@@ -104,4 +174,18 @@ export function nestsDeeperThan(value: unknown, levels: number): boolean {
 		}
 	}
 	return false;
+}
+
+/**
+ * Whether `error` is the `RangeError` the engine throws when a recursion
+ * (`JSON.stringify`'s, `structuredClone`'s, `Bun.deepEquals`') runs out of
+ * stack: its message is `Maximum call stack size exceeded` (JavaScriptCore
+ * ends it with a period). A `RangeError` that the value's own code throws (a
+ * `toJSON`, a getter) is not one, so a walk that falls back on this error does
+ * not run that code again. Code of the value's own that runs out of stack
+ * itself (a getter that recurses without end) throws the same error and cannot
+ * be told from it: a walk that falls back runs that code again.
+ */
+export function isStackOverflow(error: unknown): error is RangeError {
+	return error instanceof RangeError && error.message.startsWith("Maximum call stack size exceeded");
 }

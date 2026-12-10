@@ -1,6 +1,7 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { assertModelCallAllowed } from "../model-call-guard";
@@ -18,6 +19,7 @@ import type {
 	StreamOptions,
 	Tool,
 	ToolChoice,
+	SimpleStreamOptions,
 } from "../types";
 import {
 	createOpenAIResponsesHistoryPayload,
@@ -45,6 +47,7 @@ import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { waitForRetry } from "../utils/retry-wait";
 import { findStrictToolSchemaViolation } from "../utils/schema";
+import { stripSchemaPatterns } from "../utils/schema/wire";
 import {
 	isForcedToolChoice,
 	mapToOpenAIResponsesToolChoice,
@@ -53,6 +56,7 @@ import {
 import { compactGrammarDefinition } from "./grammar";
 import {
 	type OpenAIEffortControlState,
+	createOpenAIEffortControlState,
 	planStableOpenAIEffort,
 	resolveOpenAIEffortControlState,
 	sendsConfigurationUpdates,
@@ -69,6 +73,7 @@ import {
 import { markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { OpenAIResponsesRequestRejection } from "./openai-request-error";
+import type { OpenAIResponsesPrefix } from "./openai-responses-prefix";
 import type {
 	Tool as OpenAITool,
 	ReasoningEffort,
@@ -95,6 +100,7 @@ import {
 	normalizeOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	getOpenRouterResponsesSessionId,
+	isAppendOnlyModel,
 	isCompiledGrammarTooLargeStrictError,
 	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
@@ -139,6 +145,7 @@ import { reportProviderFallback } from "./provider-fallbacks";
 
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
+	openAIResponsesPrefix?: SimpleStreamOptions["openAIResponsesPrefix"];
 	/**
 	 * Prefer WebSocket response.create on the standard /responses endpoint.
 	 * Disabled unless this option or model.preferWebsockets is true; either
@@ -636,7 +643,7 @@ type OpenAIResponsesSamplingParams = ResponseCreateParamsStreaming & {
 	session_id?: string;
 	stream_options?: { include_obfuscation?: boolean };
 	provider?: OpenAICompat["openRouterRouting"];
-	reasoning?: { effort?: string } | { enabled: false };
+	reasoning?: OpenAIResponsesPrefix["reasoning"];
 	cache_control?: OpenRouterAnthropicCacheControl;
 	caching?: "auto";
 	cache_anchor_items?: number;
@@ -841,6 +848,8 @@ const streamOpenAIResponsesOnce = (
 					resetOpenAIResponsesChainState(chainState);
 				}
 			}
+			const prefixStore = isAppendOnlyModel(model) ? options?.openAIResponsesPrefix : undefined;
+			const heldPrefix = prefixStore?.previous;
 			const requestReasoningEffortFallbacks = new Map<string, OpenAIReasoningEffortFallback>();
 			const attemptedReasoningEffortFallbacks = new Set<string>();
 			let pendingReasoningEffortFallback: { key: string; fallback: OpenAIReasoningEffortFallback } | undefined;
@@ -852,6 +861,7 @@ const streamOpenAIResponsesOnce = (
 					resolvedBaseUrl,
 					typeof requestParams.model === "string" ? requestParams.model : model.id,
 				);
+				if (heldPrefix) return fallbackKey;
 				const requestReasoningEffortFallback = requestReasoningEffortFallbacks.has(fallbackKey)
 					? requestReasoningEffortFallbacks.get(fallbackKey)
 					: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
@@ -860,11 +870,24 @@ const streamOpenAIResponsesOnce = (
 				}
 				return fallbackKey;
 			};
-			const applyPayloadReplacement = async (requestParams: OpenAIResponsesSamplingParams) => {
-				const replacementPayload = await options?.onPayload?.(requestParams, model);
+			const applyPayloadReplacement = async (
+				requestParams: OpenAIResponsesSamplingParams,
+				held?: OpenAIResponsesPrefix,
+			) => {
+				const hookPayload =
+					held && options?.onPayload
+						? {
+								...requestParams,
+								tools: structuredClone(requestParams.tools),
+								reasoning: structuredClone(requestParams.reasoning),
+								text: structuredClone(requestParams.text),
+							}
+						: requestParams;
+				const replacementPayload = await options?.onPayload?.(hookPayload, model);
 				const payload =
-					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
+					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : hookPayload;
 				applyReasoningEffortFallbackForRequest(payload);
+				if (held) applyResponsesPrefixFields(payload, held);
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -889,11 +912,16 @@ const streamOpenAIResponsesOnce = (
 						? buildOpenAIResponsesChainedParams(params, trailingScaffoldingItems, chainState)
 						: { params };
 				sentPreviousResponseId = chained.previousResponseId;
-				return { builtParams, chained: { ...chained, params: await applyPayloadReplacement(chained.params) } };
+				const held = heldPrefix ? builtParams.appendOnlyPrefix : undefined;
+				return {
+					builtParams,
+					chained: { ...chained, params: await applyPayloadReplacement(chained.params, held) },
+				};
 			};
 			let { builtParams, chained } = await prepareRequest();
 			let activeParams = builtParams.params;
 			let activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
+			let activePrefix = builtParams.appendOnlyPrefix;
 			if (webSocketLease) {
 				const connection = webSocketLease.session.connection;
 				const freshHandshake = !connection.isOpen();
@@ -945,6 +973,7 @@ const streamOpenAIResponsesOnce = (
 					({ builtParams, chained } = await prepareRequest());
 					activeParams = builtParams.params;
 					activeTrailingScaffoldingItems = builtParams.trailingScaffoldingItems;
+					activePrefix = builtParams.appendOnlyPrefix;
 				}
 			}
 			const activeRawRequestDump: RawHttpRequestDump = {
@@ -1103,6 +1132,7 @@ const streamOpenAIResponsesOnce = (
 				activeRawRequestDump.body = chained.params;
 				activeParams = retry.builtParams.params;
 				activeTrailingScaffoldingItems = retry.builtParams.trailingScaffoldingItems;
+				activePrefix = retry.builtParams.appendOnlyPrefix;
 				activeStrictToolsApplied = retry.builtParams.strictToolsApplied;
 				logger.debug("OpenAI responses replayed encrypted reasoning refused; retrying without it", {
 					provider: model.provider,
@@ -1119,6 +1149,15 @@ const streamOpenAIResponsesOnce = (
 							openaiStream = await openResponsesStream(chained.params);
 							if (useWebSocket) {
 								openaiStream = await primeResponsesWebSocketStream(timeResponsesStream(openaiStream));
+							}
+							if (activePrefix) {
+								const { tools, reasoning, text } = chained.params;
+								const effort = activePrefix.effort;
+								if (!heldPrefix && effort) {
+									const wireEffort = reasoning && "effort" in reasoning ? reasoning.effort : undefined;
+									if (typeof wireEffort === "string") effort.baseEffort = effort.currentEffort = wireEffort;
+								}
+								prefixStore?.record({ ...activePrefix, tools, reasoning, textFormat: text?.format });
 							}
 							if (pendingReasoningEffortFallback) {
 								// Explicit-disable fallbacks (none -> lowest allowed) are
@@ -1142,7 +1181,7 @@ const streamOpenAIResponsesOnce = (
 						} catch (error) {
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
-								activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
+								!heldPrefix && activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
 									? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, activeRequestParams, {
 											explicitDisable:
 												options?.forceReasoningOff === true || options?.disableReasoning === true,
@@ -1169,22 +1208,38 @@ const streamOpenAIResponsesOnce = (
 							const canRetryWithoutStrictTools =
 								strictRetryAvailable &&
 								!requestSignal.aborted &&
-								(compiledGrammarTooLarge ||
+								(!heldPrefix ||
+									capturedErrorResponse?.status === 400 ||
+									(error instanceof OpenAIResponsesRequestRejection &&
+										(error.status === undefined || error.status === 400))) &&
+								((!heldPrefix && compiledGrammarTooLarge) ||
 									shouldRetryWithoutStrictTools(error, capturedErrorResponse, {
 										model,
-										strictToolsApplied: activeStrictToolsApplied,
-										tools: context.tools,
+										strictToolsApplied: heldPrefix
+											? hasRejectedKeptStrictTool(error, chained.params.tools)
+											: activeStrictToolsApplied,
+										tools: heldPrefix ? chained.params.tools : context.tools,
 									}));
 							if (canRetryWithoutStrictTools) {
 								strictRetryAvailable = false;
 								forceDisableStrictTools = true;
-								disableStrictToolsForScope(providerSessionState, strictToolsScope);
-								reportProviderFallback(options?.providerSessionState);
-								const fallback = await prepareRequest(true);
-								chained = fallback.chained;
+								if (activePrefix) {
+									// Do not rebuild schemas or rerun payload hooks. Only remove strict.
+									const tools = chained.params.tools?.map(withoutResponsesToolStrict);
+									chained = { ...chained, params: { ...chained.params, tools } };
+									activeParams = { ...activeParams, tools };
+									activePrefix = { ...activePrefix, tools };
+									activeStrictToolsApplied = false;
+									if (heldPrefix) prefixStore?.record({ ...heldPrefix, tools });
+								} else {
+									disableStrictToolsForScope(providerSessionState, strictToolsScope);
+									reportProviderFallback(options?.providerSessionState);
+									const fallback = await prepareRequest(true);
+									chained = fallback.chained;
+									activeParams = fallback.builtParams.params;
+									activeTrailingScaffoldingItems = fallback.builtParams.trailingScaffoldingItems;
+								}
 								activeRawRequestDump.body = chained.params;
-								activeParams = fallback.builtParams.params;
-								activeTrailingScaffoldingItems = fallback.builtParams.trailingScaffoldingItems;
 								continue;
 							}
 							if (!chainState || !sentPreviousResponseId || requestSignal.aborted) {
@@ -1227,11 +1282,13 @@ const streamOpenAIResponsesOnce = (
 							// retry must be chainable next turn, and the consecutive stale-failure
 							// breaker only trips when each retry stores and the next turn re-chains.
 							currentParams.store = !zdrRejection;
-							const retryParams = await applyPayloadReplacement(currentParams);
+							const held = heldPrefix ? currentBuilt.appendOnlyPrefix : undefined;
+							const retryParams = await applyPayloadReplacement(currentParams, held);
 							chained = { params: retryParams };
 							activeRawRequestDump.body = retryParams;
 							activeParams = currentParams;
 							activeTrailingScaffoldingItems = currentBuilt.trailingScaffoldingItems;
+							activePrefix = currentBuilt.appendOnlyPrefix;
 							activeStrictToolsApplied = currentBuilt.strictToolsApplied;
 						}
 					}
@@ -1723,6 +1780,7 @@ export function buildParams(
 	trailingScaffoldingItems: number;
 	strictToolsApplied: boolean;
 	toolNamesByWire: ReadonlyMap<string, string> | undefined;
+	appendOnlyPrefix?: OpenAIResponsesPrefix;
 } {
 	const policy = resolveOpenAICompatPolicy(model, {
 		endpoint: "responses",
@@ -1734,6 +1792,9 @@ export function buildParams(
 		filterReasoningHistory: options?.filterReasoningHistory,
 		omitReasoningEffort: options?.omitReasoningEffort,
 	});
+	const appendOnly = isAppendOnlyModel(model);
+	const prefixStore = appendOnly ? options?.openAIResponsesPrefix : undefined;
+	const previousPrefix = prefixStore?.previous;
 	const strictResponsesPairing = policy.tools.strictResponsesPairing;
 	const shouldReplayNativeHistory = providerSessionState?.nativeHistoryReplayWarmed ?? true;
 	// Filtering native reasoning must not be undone by reconstruction when the
@@ -1742,11 +1803,22 @@ export function buildParams(
 	const canReconstructReasoningReplay =
 		!policy.reasoning.filterReasoningHistory || policy.reasoning.allowsSyntheticReasoningContentForToolCalls;
 	const toolNaming = responsesToolNaming(model);
+	const needsDeveloperRole = policy.messages.systemRole === "developer";
+	const namedFunctionTools: Tool[] | undefined = toolNaming ? [] : undefined;
 	const messages = buildResponsesInput({
 		model,
 		context,
 		strictResponsesPairing,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
+		developerPromptChanges: appendOnly,
+		convertAdditionalTools: additionalTools => {
+			const emittedTools = namedFunctionTools ? [] : undefined;
+			const tools = convertResponsesAdditionalTools(additionalTools, model, emittedTools);
+			if (emittedTools) {
+				namedFunctionTools?.push(...emittedTools.filter((_, index) => tools[index]?.type === "function"));
+			}
+			return tools;
+		},
 		nativeHistory: {
 			replay: shouldReplayNativeHistory,
 			filterReasoning: policy.reasoning.filterReasoningHistory,
@@ -1770,11 +1842,12 @@ export function buildParams(
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
 	let systemInstructions: string | undefined;
 	if (systemPrompts.length > 0) {
-		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
+		if (needsDeveloperRole || model.compat.uncachedInstructions) {
 			// Reasoning models on known OpenAI-compatible endpoints require the
 			// `developer` role, and models that never prompt-cache top-level
 			// `instructions` (GPT-6.2) need it on every host, proxies included.
-			// Send all system prompts inline in `input`.
+			// Prepend after building the transcript. A native history snapshot can
+			// replace previously built items, but must not replace these instructions.
 			messages.unshift(
 				...systemPrompts.map(systemPrompt => ({ role: "developer" as const, content: systemPrompt })),
 			);
@@ -1835,22 +1908,22 @@ export function buildParams(
 	// TODO: openai responses has no top-level `frequency_penalty` field as of the current SDK;
 	// `StreamOptions.frequencyPenalty` is intentionally dropped for this provider.
 
+	let declaredToolNames: string[] = [];
 	let strictToolsApplied = false;
-	let wireToolNames: ReadonlyMap<string, string> | undefined;
-	if (context.tools) {
-		const disableStrictTools =
-			disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
+	if (context.tools || previousPrefix) {
 		const emittedTools: Tool[] = [];
-		const tools = convertTools(context.tools, !disableStrictTools, model, undefined, emittedTools);
-		params.tools = tools;
-		strictToolsApplied = tools.some(t => (t as { strict?: boolean }).strict === true);
-		if (toolNaming) {
-			// Built from what was declared, so returned calls map back to their tool
-			// and a quarantined tool cannot cause a false wire-name collision.
-			wireToolNames = toolNamesByWire(
-				emittedTools.filter((_, index) => tools[index]?.type === "function"),
-				name => encodeResponsesToolName(name, toolNaming),
-			);
+		if (previousPrefix) {
+			params.tools = previousPrefix.tools;
+			declaredToolNames = previousPrefix.toolNames;
+			emittedTools.push(...(context.tools ?? []));
+		} else if (context.tools) {
+			const disableStrictTools =
+				disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
+			const tools = convertTools(context.tools, !disableStrictTools, model, undefined, emittedTools);
+			params.tools = tools;
+			strictToolsApplied = tools.some(tool => tool.type === "function" && tool.strict === true);
+			declaredToolNames = emittedTools.map(tool => tool.name);
+			namedFunctionTools?.push(...emittedTools.filter((_, index) => tools[index]?.type === "function"));
 		}
 		if (options?.toolChoice) {
 			// Map tool_choice against the tools that survived quarantine, not the
@@ -1858,7 +1931,7 @@ export function buildParams(
 			// every tool was dropped — would otherwise send a tool_choice with no
 			// matching tool, which the provider rejects just like the bad schema did (#2652).
 			const toolChoice = mapOpenAIResponsesToolChoiceForTools(options.toolChoice, emittedTools, model);
-			if (toolChoice !== undefined && params.tools.length > 0) {
+			if (toolChoice !== undefined && (params.tools?.length || (previousPrefix && emittedTools.length))) {
 				if (
 					typeof toolChoice === "object" &&
 					toolChoice.type === "function" &&
@@ -1866,13 +1939,33 @@ export function buildParams(
 				) {
 					// String-only hosts cannot receive the named object. Restrict the
 					// catalogue first so "required" still forces the requested tool.
-					params.tools = params.tools.filter(tool => tool.type === "function" && tool.name === toolChoice.name);
+					if (!previousPrefix) {
+						const selectedNames: string[] = [];
+						params.tools = params.tools?.filter((tool, index) => {
+							if (tool.type !== "function" || tool.name !== toolChoice.name) return false;
+							const name = emittedTools[index]?.name;
+							if (name !== undefined) selectedNames.push(name);
+							return true;
+						});
+						declaredToolNames = selectedNames;
+					}
 					params.tool_choice = "required";
 				} else {
 					params.tool_choice = toolChoice;
 				}
 			}
 		}
+	}
+	// Include function names from both declaration sites, but never from quarantined tools.
+	const wireToolNames =
+		toolNaming && namedFunctionTools && (context.tools || namedFunctionTools.length > 0 || previousPrefix)
+			? toolNamesByWire(namedFunctionTools, name => encodeResponsesToolName(name, toolNaming))
+			: undefined;
+	if (wireToolNames && previousPrefix) {
+		previousPrefix.tools?.forEach((tool, index) => {
+			const name = previousPrefix.toolNames[index];
+			if (tool.type === "function" && name !== undefined) wireToolNames.set(tool.name, name);
+		});
 	}
 
 	if (shouldDropAutoToolChoiceForReasoning(model, model.compat, params.tool_choice, options)) {
@@ -1891,7 +1984,7 @@ export function buildParams(
 	});
 	applyResponsesCompatPolicy(params, reasoningPolicy, {
 		reasoningSummary: resolveReasoningSummaryOption(model, options),
-		forceReasoningOff: options?.forceReasoningOff,
+		forceReasoningOff: options?.forceReasoningOff && !prefixStore,
 		mapEffort: effort => mapResponsesEffort(model, effort as NonNullable<OpenAIResponsesOptions["reasoning"]>),
 	});
 	// Catalog pro aliases (`gpt-5.6-*-pro`): merge AFTER the compat policy so the
@@ -1901,7 +1994,7 @@ export function buildParams(
 	if (model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	if (!prefixStore) applyResponsesStableEffort(model, params, messages, options, providerSessionState);
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);
@@ -1910,10 +2003,38 @@ export function buildParams(
 	}
 
 	applyOpenAIExtraBody(params, options?.extraBody);
+	let appendOnlyPrefix: OpenAIResponsesPrefix | undefined;
+	if (prefixStore) {
+		const requested = params.reasoning && "effort" in params.reasoning ? params.reasoning.effort : undefined;
+		let effort: string | undefined = requested ?? undefined;
+		if (options?.disableReasoning || options?.forceReasoningOff || requested === "none") {
+			const lowest = getSupportedEfforts(model)[0];
+			effort = lowest === undefined ? undefined : mapResponsesEffort(model, lowest);
+			params.reasoning = effort !== undefined && isResponsesStableEffort(effort) ? { effort } : undefined;
+		}
+		const state = previousPrefix?.effort
+			? structuredClone(previousPrefix.effort)
+			: createOpenAIEffortControlState<string>(getOpenAIResponsesRoutingSessionId(options) ?? "");
+		const nextEffort = effort ?? state.currentEffort;
+		if (sendsConfigurationUpdates(model) && typeof nextEffort === "string" && nextEffort !== "none") {
+			planStableOpenAIEffort(state, messages, nextEffort, minimizedResponsesEffort(model, options), true);
+		}
+		if (previousPrefix) {
+			applyResponsesPrefixFields(params, previousPrefix, disableStrictToolsOverride);
+		}
+		appendOnlyPrefix = {
+			tools: params.tools,
+			toolNames: declaredToolNames,
+			reasoning: params.reasoning,
+			textFormat: params.text?.format,
+			effort: state,
+		};
+		strictToolsApplied = params.tools?.some(tool => tool.type === "function" && tool.strict === true) ?? false;
+	}
 	applyOpenAIResponsesPromptCachePolicy(params, model, options);
 
 	let trailingScaffoldingItems = 0;
-	if (options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
+	if (!prefixStore && options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
 		const effort = options.reasoning ?? "medium";
 		const juice = getJuiceValue(effort);
 		messages.push({
@@ -1923,7 +2044,56 @@ export function buildParams(
 		trailingScaffoldingItems = 1;
 	}
 
-	return { params, trailingScaffoldingItems, strictToolsApplied, toolNamesByWire: wireToolNames };
+	return { params, trailingScaffoldingItems, strictToolsApplied, toolNamesByWire: wireToolNames, appendOnlyPrefix };
+}
+
+function applyResponsesPrefixFields(
+	params: OpenAIResponsesSamplingParams,
+	prefix: OpenAIResponsesPrefix,
+	disableStrictTools = false,
+): void {
+	params.tools = disableStrictTools ? prefix.tools?.map(withoutResponsesToolStrict) : prefix.tools;
+	params.reasoning = prefix.reasoning;
+	if (params.text?.format !== prefix.textFormat) {
+		params.text = { ...params.text, format: prefix.textFormat };
+	}
+}
+
+function hasRejectedKeptStrictTool(error: unknown, tools: OpenAITool[] | undefined): boolean {
+	if (!tools?.length) return false;
+	const message =
+		error instanceof OpenAIHttpError
+			? OpenAIHttpError.parseEnvelope(error.captured.bodyJson, error.captured.bodyText).detail
+			: error instanceof OpenAIResponsesRequestRejection
+				? error.message
+				: undefined;
+	const name = message?.match(
+		/\b(?:invalid schema for function|invalid tool parameters schema for(?: function)?)\s+(['"`])([^'"`\r\n]+)\1/i,
+	)?.[2];
+	return (
+		name !== undefined && tools.some(tool => tool.type === "function" && tool.strict === true && tool.name === name)
+	);
+}
+
+function withoutResponsesToolStrict(tool: OpenAITool): OpenAITool {
+	if (tool.type !== "function") return tool;
+	const { strict: _strict, ...declaration } = tool;
+	return declaration as OpenAITool;
+}
+
+/** Convert added tool definitions for main requests and remote compaction alike. */
+export function convertResponsesAdditionalTools(
+	tools: Tool[],
+	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
+	emittedTools?: Tool[],
+): OpenAITool[] {
+	return convertTools(tools, false, model, undefined, emittedTools).map(tool => {
+		if (tool.type !== "function") return tool;
+		// The gateway only sanitizes schemas in the top-level tools field.
+		const { strict: _strict, ...declaration } = tool;
+		if (declaration.parameters) declaration.parameters = stripSchemaPatterns(declaration.parameters);
+		return declaration as OpenAITool;
+	});
 }
 
 /**

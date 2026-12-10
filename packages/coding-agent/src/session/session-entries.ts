@@ -443,6 +443,17 @@ export interface CredentialPinEntry extends SessionEntryBase {
 }
 
 /**
+ * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
+ * base: where the live texts of the base's instruction sections are ({@link PersistedSessionInit.livePromptBuild}).
+ */
+export interface LivePromptBuild {
+	/** Digest of the base prompt the build stands beside, as a `system-prompt-digest` record gives it. */
+	promptDigest: string;
+	/** The build's blocks. */
+	build: string[];
+}
+
+/**
  * What a subagent session was spawned with: the `session_init` payload `SessionManager.appendSessionInit`
  * records and a cold revive rebuilds the subagent from.
  */
@@ -513,6 +524,14 @@ export interface PersistedSessionInit {
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
 	parentToolCallId?: string;
+	/**
+	 * Written as the session parks or ends while its base prompt keeps other bytes in place of its live build (a kept
+	 * restored transcript prompt, one a release kept as the base, or a `/tan` clone's copy of its parent's): that build
+	 * and the base's digest. A cold revive gets it beside the prompt it sends, so while its base has that digest the
+	 * instruction-section notices tell the live texts that build gives, not the stored prompt's. Absent otherwise; a
+	 * build that predates the field ignores it.
+	 */
+	livePromptBuild?: LivePromptBuild;
 }
 
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */
