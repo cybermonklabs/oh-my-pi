@@ -219,7 +219,7 @@ export function formatModelStringWithRouting(model: Model<Api>): string {
 	return upstream ? `${selector}@${upstream}` : selector;
 }
 
-/** Restore a credential-available canonical identity without interpreting an ID suffix as thinking. */
+/** Restore a canonical model identity without interpreting any part of its id as a thinking selector. */
 export function resolveExactModelIdentity(
 	identity: string,
 	modelRegistry: ModelLookupRegistry,
@@ -228,8 +228,10 @@ export function resolveExactModelIdentity(
 	const literal = models.find(model => formatModelStringWithRouting(model) === identity);
 	if (literal) return literal;
 	const routing = splitUpstreamRouting(identity);
-	if (!routing) return undefined;
-	const base = models.find(model => formatModelString(model) === routing.base);
+	if (!routing) return findOpenRouterRouteVariant(identity, models);
+	const base =
+		models.find(model => formatModelString(model) === routing.base) ??
+		findOpenRouterRouteVariant(routing.base, models);
 	if (!base || !supportsUpstreamRouting(base)) return undefined;
 	const routed = applyUpstreamRouting(base, routing.upstream);
 	return formatModelStringWithRouting(routed) === identity ? routed : undefined;
