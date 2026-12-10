@@ -8,7 +8,7 @@ import { complete, summarizeMemories } from "@oh-my-pi/pi-mnemopi/core/local-llm
 import { Mnemopi, type MnemopiOptions } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { type MnemopiLlmCompleteOptions, withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { CHUNKED_MEMORIES, summaryPart } from "./chunked-memories";
+import { CHUNKED_MEMORIES, summaryPart, summaryReply } from "./chunked-memories";
 
 registerMockApi();
 
@@ -604,12 +604,6 @@ describe("a refusal of the instance's beforeDispatch ends the request", () => {
 		});
 	});
 });
-
-/** The completion a summary prompt gets: its chunk's summary, or the final one. */
-function summaryReply(prompt: string): string {
-	const part = summaryPart(prompt);
-	return part === "reduction" ? "final summary" : `summary of ${part}`;
-}
 
 /** The prompt of a pi-ai model call. */
 function promptOf(context: Context): string {

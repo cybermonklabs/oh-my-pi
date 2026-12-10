@@ -140,6 +140,11 @@ export function retainsDispatchHold(fetchImpl: FetchImpl | undefined): boolean {
 	return ((fetchImpl as TransportFetch | undefined)?.[TRANSPORT_FETCH]?.holds.length ?? 0) > 0;
 }
 
+/** Wrap a transport's retained holds in the request's refusal fence, leaving other fetches unchanged. */
+export function wrapRetainedFetch<F extends FetchImpl | undefined>(fence: DispatchRefusalFence, fetchImpl: F): F {
+	return retainsDispatchHold(fetchImpl) && fetchImpl ? (fence.wrap(fetchImpl) as F) : fetchImpl;
+}
+
 /**
  * One request's fence against its dispatch holds' refusals ({@link fenceDispatchRefusal}), told to `onRefusal`: the
  * request's own `hold` and any `fetchImpl` already carries ({@link retainsDispatchHold}). With neither there is no
@@ -155,16 +160,19 @@ export function fenceRequestHolds<F extends FetchImpl | undefined>(
 	const retained = retainsDispatchHold(fetchImpl);
 	if (!hold && !retained) return { fence: undefined, fetch: fetchImpl };
 	const fence = fenceDispatchRefusal(signal, onRefusal);
-	return { fence, fetch: retained && fetchImpl ? (fence.wrap(fetchImpl) as F) : fetchImpl };
+	return { fence, fetch: wrapRetainedFetch(fence, fetchImpl) };
 }
 
 /** The method `input` goes out with. */
-function requestMethod(input: string | URL | Request, init: RequestInit | undefined): string {
+export function requestMethod(input: string | URL | Request, init: RequestInit | undefined): string {
 	return init?.method ?? (input instanceof Request ? input.method : "GET");
 }
 
 /** The signal that cancels `input`. */
-function requestSignal(input: string | URL | Request, init: RequestInit | undefined): AbortSignal | null | undefined {
+export function requestSignal(
+	input: string | URL | Request,
+	init: RequestInit | undefined,
+): AbortSignal | null | undefined {
 	return init?.signal ?? (input instanceof Request ? input.signal : undefined);
 }
 

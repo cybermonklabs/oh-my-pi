@@ -18,6 +18,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as autoPrewalk from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -50,6 +51,8 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { flush } from "./helpers/fake-clock";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { outcomeOf } from "./helpers/rejection";
+import { nextTurn } from "./helpers/refusing-session-stores";
+import { userTexts as userTextsIn } from "./helpers/user-texts";
 
 registerMockApi();
 
@@ -587,37 +590,6 @@ describe("advisor memory context", () => {
 		expect(advisorPrompt).not.toContain(targets);
 	});
 
-	// Failure mode: a memory clear that started while the failed switch ran is undone for the advisors, which get the
-	// cleared memory back.
-	it("gives the advisors no cleared memory back when a memory clear ran beside a switch that fails", async () => {
-		tempDir = TempDir.createSync("@pi-advisor-memory-switch-");
-		const own = "Own session summary marker.";
-		const targets = "Target session summary marker.";
-		await Bun.write(summaryFile(), `${own}\n`);
-		vi.spyOn(localBackend, "start").mockImplementation(() => {});
-		const advised = await createAdvisedSession("local");
-		session = advised;
-		await advised.advisorCostRestore;
-		await Bun.write(summaryFile(), `${targets}\n`);
-		const targetFile = await targetSessionFile();
-		let targetPrompt = "";
-		let clearing: Promise<void> | undefined;
-		vi.spyOn(SessionAdvisors.prototype, "restoreCost").mockImplementationOnce(() => {
-			targetPrompt = advised.agent.state.systemPrompt.join("\n");
-			// `/memory clear` starts while the switch still runs.
-			clearing = localBackend.clear(tempDir.path(), tempDir.path(), advised);
-			throw new Error("forced switch failure");
-		});
-		await expect(advised.switchSession(targetFile)).rejects.toThrow("forced switch failure");
-		await clearing;
-		// Precondition: the switch failed after the target's rebuild, which read the changed files.
-		expect(targetPrompt).toContain(targets);
-
-		const advisorPrompt = rebuiltAdvisorPrompt(advised);
-		expect(advisorPrompt).not.toContain(own);
-		expect(advisorPrompt).not.toContain(targets);
-	});
-
 	// Failure mode: memory cleared while a failed switch ran returns in the main prompt, an advisor, a side or primary
 	// request, a rebuild of the memory view, or a reopen of the session.
 	it.each(["local", "sharpshooter"] as const)(
@@ -1125,21 +1097,6 @@ describe("advisor memory context", () => {
 		expect(advised.agent.hasQueuedMessages()).toBe(false);
 	});
 
-	/** The text of each user message in `messages`, in order. */
-	function userTextsIn(messages: readonly AgentMessage[]): string[] {
-		const texts: string[] = [];
-		for (const message of messages) {
-			if (message.role !== "user") continue;
-			const { content } = message;
-			texts.push(
-				typeof content === "string"
-					? content
-					: content.map(part => (part.type === "text" ? part.text : "")).join(""),
-			);
-		}
-		return texts;
-	}
-
 	/** How many user messages of the transcript carry `text`: a queued input delivered once is there once. */
 	function deliveries(advised: AgentSession, text: string): number {
 		return userTextsIn(advised.messages).filter(each => each.includes(text)).length;
@@ -1442,9 +1399,7 @@ describe("advisor memory context", () => {
 			if (waiting === "quiet") {
 				// Drain ready promise jobs without a timer or a provider event. End the silent fixture only afterwards
 				// as a rescue, so a missing abort race fails the assertion rather than hanging this whole test file.
-				const checkpoint = Promise.withResolvers<void>();
-				setImmediate(() => checkpoint.resolve());
-				await checkpoint.promise;
+				await nextTurn();
 				settledWithoutProviderEvent = terminal !== undefined;
 				quietResponse?.stream.end(quietResponse.message);
 			}
@@ -1517,8 +1472,7 @@ describe("advisor memory context", () => {
 
 		it("keeps a real memory repair cancelled before its failure a cancellation", async () => {
 			const result = await refusalDuringCompletion(ending, waiting, "memory", "cancellation first");
-			// The anchor may finish already-committed tool dispatch after cancellation. C' concerns refusal
-			// precedence: this cancellation must not be recorded, projected, or announced as a later refusal.
+			// A cancellation must not be recorded, projected, or announced as a later refusal.
 			expect(result.memoryRefusals).toEqual([]);
 			expect(result.dispatchRefusals).toEqual([]);
 			expect(result.coreAbortReason).toBe("cancelled before memory refusal");
@@ -1589,7 +1543,7 @@ describe("advisor memory context", () => {
 			["SDK dispatch undefined", "undefined", "cancelled before dispatch refusal"],
 		] as const)("keeps a %s cancelled before its refusal a cancellation", async (_name, producer, reason) => {
 			const result = await refusalDuringCompletion(ending, "approval", producer, "cancellation first");
-			// C' concerns refusal precedence only: this cancellation is not recorded, projected or announced as a refusal.
+			// A cancellation is not recorded, projected or announced as a refusal.
 			expect(result.memoryRefusals).toEqual([]);
 			expect(result.dispatchRefusals).toEqual([]);
 			expect(result.coreAbortReason).toBe(reason);
@@ -1839,10 +1793,11 @@ describe("advisor memory context", () => {
 		expect({
 			started: automatic.length > 0,
 			carried: automatic.some(request => request.includes(text)),
-			ownInput:
-				route !== "an agent's unrelated notice starts it" || automatic.some(r => r.includes(UNRELATED_NOTICE)),
 			queued: queuedOf(advised, queue),
-		}).toEqual({ started: true, carried: false, ownInput: true, queued: [text] });
+		}).toEqual({ started: true, carried: false, queued: [text] });
+		if (route === "an agent's unrelated notice starts it") {
+			expect(automatic.some(request => request.includes(UNRELATED_NOTICE))).toBe(true);
+		}
 
 		await advised.prompt("Explicit request after the automatic run.");
 		await advised.waitForIdle();
@@ -1851,6 +1806,171 @@ describe("advisor memory context", () => {
 			queued: [],
 		});
 	});
+
+	it.each(
+		(
+			[
+				["steer", "ordinary", "a peer's IRC message wakes it"],
+				["steer", "ordinary", "an idle background delivery starts it"],
+				["followUp", "ordinary", "a peer's IRC message wakes it"],
+				["followUp", "ordinary", "an idle background delivery starts it"],
+				["steer", "prewalk", "a peer's IRC message wakes it"],
+				["steer", "prewalk", "an idle background delivery starts it"],
+				["followUp", "prewalk", "a peer's IRC message wakes it"],
+				["followUp", "prewalk", "an idle background delivery starts it"],
+			] as const
+		).flatMap(row =>
+			(["pre-model memory admission", "staged refresh"] as const).map(boundary => [...row, boundary] as const),
+		),
+	)(
+		"withholds the exact tagged %s batch with %s preparation when %s after %s refuses",
+		async (kind, preparationKind, route, boundary) => {
+			const prewalk = preparationKind === "prewalk";
+			tempDir = TempDir.createSync("@pi-memory-staged-refresh-cohort-");
+			const repair = controlledRepair();
+			const opened = Promise.withResolvers<void>();
+			const finishFirst = Promise.withResolvers<void>();
+			const refreshedRefusal = Promise.withResolvers<unknown>();
+			let first = true;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					if (!first) return undefined;
+					first = false;
+					opened.resolve();
+					await finishFirst.promise;
+					return undefined;
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			if (prewalk) {
+				vi.spyOn(autoPrewalk, "classifyAutoPrewalk").mockResolvedValue({
+					route: "prewalk",
+					probabilities: { prewalk: 0.9, primary: 0.07, direct: 0.03 },
+					confidence: 0.9,
+					arm: true,
+				});
+			}
+			await Bun.write(summaryFile(), "MEMORY-BEFORE-STAGED-REFRESH");
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+				"prewalk.auto": prewalk ? "on" : "off",
+				"prewalk.enabled": false,
+				modelRoles: { smol: `${model.provider}/${model.id}` },
+			});
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			advised.agent.setSteeringMode("all");
+			advised.agent.setFollowUpMode("all");
+			const queue = kind === "steer" ? "steering" : "followUp";
+			const texts = ["STAGED-REFRESH-COHORT-FIRST", "STAGED-REFRESH-COHORT-SECOND"];
+			const prepare = advised.agent.prepareQueuedMessages;
+			if (!prepare) throw new Error("Expected real queued preparation");
+			let invalidated = false;
+			let cohort: readonly AgentMessage[] = [];
+			advised.agent.prepareQueuedMessages = async (messages, signal, preparedQueue) => {
+				const preparation = await prepare(messages, signal, preparedQueue);
+				if (invalidated || preparedQueue !== queue) return preparation;
+				invalidated = true;
+				cohort = [...messages];
+				expect(preparation?.inputContext?.initial.isCurrent()).toBe(true);
+				// Invalidate the successful preparation. The two rows arm the failed repair on opposite sides
+				// of the existing memory-admission hook, so only the later row reaches the staged callback.
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				await Bun.write(summaryFile(), "MEMORY-INVALIDATING-STAGED-REFRESH");
+				await advised.refreshBaseSystemPrompt();
+				expect(preparation?.inputContext?.initial.isCurrent()).toBe(false);
+				if (boundary === "pre-model memory admission") {
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.mode = "park";
+					return preparation;
+				}
+				const inputContext = preparation?.inputContext;
+				if (!inputContext) throw new Error("Expected the real tagged input context");
+				return {
+					...preparation,
+					inputContext: {
+						...inputContext,
+						prepare: async (...args) => {
+							try {
+								return await inputContext.prepare(...args);
+							} catch (error) {
+								refreshedRefusal.resolve(error);
+								throw error;
+							}
+						},
+					},
+				};
+			};
+			let armRefresh = boundary === "staged refresh";
+			const removeLastHook = advised.agent.addBeforeModelCallHook(async (_signal, context) => {
+				if (!armRefresh || !invalidated || !context.messages.some(message => cohort.includes(message))) return;
+				armRefresh = false;
+				// The session's earlier prepareMemoryRequest hook has succeeded. The loop composes staged
+				// input immediately after these hooks, so the real refresh now owns the failed repair.
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.mode = "park";
+			});
+			const running = outcomeOf(advised.prompt("Running task before tagged input."));
+			try {
+				await opened.promise;
+				for (const [index, text] of texts.entries()) {
+					await advised.prompt(text, { tag: `refresh-${index}`, streamingBehavior: kind });
+				}
+				finishFirst.resolve();
+				await repair.parked.promise;
+				repair.late.resolve();
+				await running;
+				await advised.waitForIdle();
+				if (boundary === "staged refresh") {
+					expect(await refreshedRefusal.promise).toMatchObject({ name: "MemoryPublicationError" });
+				}
+				const pendingBeforeWake =
+					queue === "steering" ? advised.agent.peekSteeringQueue() : advised.agent.peekFollowUpQueue();
+				const beforeWake = {
+					queued: [...queuedOf(advised, queue)],
+					eligible: advised.agent.hasDeliverableQueuedMessages(),
+					sameCohort:
+						cohort.length === 2 && cohort.every((message, index) => pendingBeforeWake[index] === message),
+				};
+				const requestsBeforeWake = requests.length;
+				await automaticRoutes[route](advised);
+				await advised.waitForIdle();
+				const pendingAfterWake =
+					queue === "steering" ? advised.agent.peekSteeringQueue() : advised.agent.peekFollowUpQueue();
+				expect({
+					beforeWake,
+					queued: queuedOf(advised, queue),
+					eligible: advised.agent.hasDeliverableQueuedMessages(),
+					sameCohort: cohort.every((message, index) => pendingAfterWake[index] === message),
+					automaticDelivery: requests
+						.slice(requestsBeforeWake)
+						.some(request => texts.some(text => request.includes(text))),
+					delivered: texts.map(text => deliveries(advised, text)),
+				}).toEqual({
+					beforeWake: { queued: texts, eligible: false, sameCohort: true },
+					queued: texts,
+					eligible: false,
+					sameCohort: true,
+					automaticDelivery: false,
+					delivered: [0, 0],
+				});
+
+				await advised.prompt("Explicit request releases the refreshed cohort.");
+				await advised.waitForIdle();
+				expect({
+					queued: queuedOf(advised, queue),
+					delivered: texts.map(text => deliveries(advised, text)),
+				}).toEqual({
+					queued: [],
+					delivered: [1, 1],
+				});
+			} finally {
+				finishFirst.resolve();
+				repair.late.resolve();
+				removeLastHook();
+				await running;
+			}
+		},
+	);
 
 	/** Text of the background result {@link automaticRoutes}' idle delivery sends. */
 	const BACKGROUND_RESULT = "Background result after the refusal.";
@@ -2303,6 +2423,75 @@ describe("advisor memory context", () => {
 			})),
 		}).toEqual({ repairs: 1, ends: [{ aborted: !refusalFirst, refused: refusalFirst }] });
 	});
+
+	for (const order of ["refusal first", "cancellation first"] as const) {
+		it.each([
+			["Error", new Error("memory admission refused the compaction")],
+			["string", "memory admission refused the compaction"],
+			["undefined", undefined],
+		] as const)(`preserves an automatic compaction's %s refusal text with ${order}`, async (_kind, refusal) => {
+			tempDir = TempDir.createSync("@pi-memory-auto-refusal-projection-");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let thresholdTurn = false;
+			let refusingCompaction = false;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					if (!thresholdTurn) return undefined;
+					thresholdTurn = false;
+					refusingCompaction = true;
+					return { content: ["Answer past the compaction threshold."], usage: { input: 25_000 } };
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.methodOrder": ["soft", "handoff"],
+				"compaction.thresholdTokens": 20_000,
+				"compaction.keepRecentTokens": 1,
+				"compaction.autoContinue": false,
+				"compaction.handoffSaveToDisk": false,
+				"retry.enabled": false,
+			});
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			const prepare = SessionMemory.prototype.prepareMemoryRequest;
+			vi.spyOn(SessionMemory.prototype, "prepareMemoryRequest").mockImplementation(
+				async function (this: SessionMemory, signal, onRefusal) {
+					if (!refusingCompaction) return prepare.call(this, signal, onRefusal);
+					entered.resolve();
+					await release.promise;
+					if (!signal?.aborted) onRefusal?.(refusal);
+					if (order === "refusal first") advised.abortCompaction();
+					throw new Error("cleanup after the compaction admission failed");
+				},
+			);
+			const ends: Array<{ aborted: boolean; errorMessage?: string }> = [];
+			advised.subscribe(event => {
+				if (event.type === "auto_compaction_end") {
+					ends.push({ aborted: event.aborted, errorMessage: event.errorMessage });
+				}
+			});
+			await advised.prompt("First turn.");
+			thresholdTurn = true;
+			const running = outcomeOf(advised.prompt("Second turn crosses the threshold."));
+			await entered.promise;
+			if (order === "cancellation first") advised.abortCompaction();
+			release.resolve();
+			await running;
+			await advised.waitForIdle();
+
+			const refusalText =
+				refusal instanceof Error ? refusal.message : refusal === undefined ? "compaction failed" : String(refusal);
+			expect(ends).toEqual([
+				order === "refusal first"
+					? { aborted: false, errorMessage: `Auto-compaction failed: ${refusalText}` }
+					: { aborted: true, errorMessage: undefined },
+			]);
+			expect(requests).toHaveLength(2);
+		});
+	}
 
 	// Failure mode: the retry of a transient provider error, or the tool loop's next model call, goes out past the barrier
 	// after a clear during the first call; or the refusal is itself retried in a loop.
@@ -2822,23 +3011,13 @@ describe("advisor memory context", () => {
 	// Turn recovery records what a failed request did to its credential (a transient failure can hold the key back for a
 	// while), so each of these tests runs on credentials of its own, and that record reaches no later test.
 	describe("a turn whose model call a hold refuses", () => {
-		let sharedAuthStorage: AuthStorage;
-		let sharedModelRegistry: ModelRegistry;
-		beforeEach(() => {
-			sharedAuthStorage = authStorage;
-			sharedModelRegistry = modelRegistry;
-			authStorage = createInMemoryAuthStorage();
-			authStorage.keys.setRuntime("anthropic", "test-key");
-			modelRegistry = new ModelRegistry(authStorage);
-		});
+		beforeEach(useOwnCredentials);
 		afterEach(async () => {
 			try {
 				await session?.dispose();
 			} finally {
 				session = undefined;
-				authStorage.close();
-				authStorage = sharedAuthStorage;
-				modelRegistry = sharedModelRegistry;
+				// useOwnCredentials restores the shared credentials after the test's cleanup hooks.
 			}
 		});
 
@@ -3284,8 +3463,11 @@ describe("advisor memory context", () => {
 			let started = Promise.withResolvers<void>();
 			const start = backend.start;
 			vi.spyOn(backend, "start").mockImplementation(async options => {
-				await start.call(backend, options);
-				started.resolve();
+				try {
+					await start.call(backend, options);
+				} finally {
+					started.resolve();
+				}
 			});
 			const overrides = {
 				"mnemopi.dbPath": tempDir.join("mnemopi.db"),
@@ -3545,6 +3727,10 @@ describe("advisor memory context", () => {
 			const bundled = getBundledModel("openai-codex", "gpt-5.6-sol");
 			if (!bundled) throw new Error("Expected bundled openai-codex/gpt-5.6-sol");
 			const codex: Model = { ...bundled, preferWebsockets: transport === "websocket" };
+			const keys = authStorage.keys;
+			onTestFinished(() => {
+				keys.removeRuntime("openai-codex");
+			});
 			authStorage.keys.setRuntime("openai-codex", codexToken());
 			const sse: string[] = [];
 			vi.spyOn(globalThis, "fetch").mockImplementation(

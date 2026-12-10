@@ -936,7 +936,7 @@ export class VibeSessionRegistry {
 		if (record.turn) {
 			const live = registered?.session;
 			if (live?.isStreaming) {
-				await live.steer(message, undefined, { attribution: "agent" });
+				await live.steer(message, undefined, { attribution: "agent", origin: "inside" });
 				record.lastActivityAt = Date.now();
 				return { id: record.id, mode: "steered" };
 			}

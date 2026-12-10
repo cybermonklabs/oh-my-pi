@@ -1166,7 +1166,8 @@ export class CollabHost {
 					details,
 					attribution: "user",
 				},
-				{ streamingBehavior: "steer", queueChipText: text },
+				// A writable peer is a person acting through the room: input from outside the session.
+				{ streamingBehavior: "steer", queueChipText: text, origin: "outside" },
 			)
 			.then(dispatched => {
 				if (dispatched === false) return this.#notifyPromptDropped(fromPeer);

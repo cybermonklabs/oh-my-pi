@@ -232,6 +232,12 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	readonly #planned = new Map<number, string>();
 	readonly #runs = new Map<number, SpawnRun>();
 	readonly #controller = new AbortController();
+	/**
+	 * The launches' lifetime: the session's own controller, which closing aborts, joined with the owning request's
+	 * private operation lifetime ({@link SpeculativeOperationSink.signal}). A request that stopped owning its work,
+	 * cancelled or refused, starts no launch, and keeps none that finishes starting after it stopped.
+	 */
+	readonly #lifetime: AbortSignal;
 	#queue: Promise<void> = Promise.resolve();
 	/** Launching stopped for good: authorization, preflight, or start refused an item. */
 	#halted = false;
@@ -239,6 +245,8 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 
 	constructor(options: TaskLaunchSessionOptions) {
 		this.#options = options;
+		const owner = options.sink.signal;
+		this.#lifetime = owner ? AbortSignal.any([this.#controller.signal, owner]) : this.#controller.signal;
 	}
 
 	update(toolCall: AgentToolCall, partialJson?: string): void {
@@ -306,7 +314,12 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 	 * dispatching call and abort the rest. Closes the session.
 	 */
 	async adopt(spawns: readonly TaskParams[]): Promise<Map<number, SpawnRun>> {
+		// An empty adoption map authorizes ordinary replacement launches. A stopped
+		// request must reject instead; ordinary reconciliation misses still fall back.
+		const ownerSignal = this.#options.sink.signal;
+		ownerSignal?.throwIfAborted();
 		await this.#queue;
+		ownerSignal?.throwIfAborted();
 		const adopted = new Map<number, SpawnRun>();
 		if (this.#closed) return adopted;
 		this.#close();
@@ -357,17 +370,18 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		spawn: TaskParams,
 		index: number,
 	): Promise<void> {
-		if (this.#closed || this.#halted) return;
+		if (this.#lifetime.aborted || this.#halted) return;
 		const { sink, tool, launcher } = this.#options;
 		const authorization = (await sink.authorizeLaunch?.({ tool, toolCall, args })) ?? { allowed: false };
-		if (this.#closed) return;
+		// Authorization awaited: the session may have closed, or its request stopped owning it, meanwhile.
+		if (this.#lifetime.aborted) return;
 		if (!authorization.allowed) {
 			this.#halted = true;
 			return;
 		}
 		let run: SpawnRun | undefined;
 		try {
-			run = await launcher.start(toolCall.id, spawn, index, this.#controller.signal);
+			run = await launcher.start(toolCall.id, spawn, index, this.#lifetime);
 		} catch {
 			run = undefined;
 		}
@@ -375,7 +389,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 			this.#halted = true;
 			return;
 		}
-		if (this.#closed) {
+		if (this.#lifetime.aborted) {
 			this.#options.launcher.discard(run, "speculative task launch closed while starting");
 			return;
 		}

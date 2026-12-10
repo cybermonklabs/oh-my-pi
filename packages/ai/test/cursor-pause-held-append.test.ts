@@ -15,6 +15,7 @@ import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/pro
 import { stream } from "../src/stream";
 import type { AssistantMessage, FetchImpl, Model } from "../src/types";
 import type { AssistantMessageEventStream } from "../src/utils/event-stream";
+import { settle } from "./helpers/settle";
 
 /**
  * Round 3 of the PR #17399 review (R3-4): over Cursor's HTTP/1 transport each
@@ -30,17 +31,7 @@ import type { AssistantMessageEventStream } from "../src/utils/event-stream";
  * chains between them run.
  */
 
-const realSetImmediate = globalThis.setImmediate;
 const BUDGET_MS = 1_000;
-
-/** Lets every pending async chain run to its next timer or I/O wait. */
-async function settle(): Promise<void> {
-	for (let round = 0; round < 25; round++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		realSetImmediate(resolve);
-		await promise;
-	}
-}
 
 /**
  * Lets the async chains run, without moving the fake clock, until `ready`

@@ -571,6 +571,11 @@ describe("beforeDispatch", () => {
 
 			// An aborted turn: not a rejection with the refusal, nor an error turn that reads as the string refusal.
 			expect(outcome).toEqual({ stopReason: "aborted", errorMessage: expect.not.stringContaining("service") });
+			if ("errorMessage" in outcome) {
+				expect(outcome.errorMessage).not.toContain(
+					kind === "a string" ? "service unavailable" : "Memory changed while the send was held",
+				);
+			}
 			expect({ asked, sends }).toEqual({ asked: 2, sends: 0 });
 		},
 	);

@@ -553,7 +553,10 @@ export interface AgentSessionConfig {
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). Anything else, unset included, came from inside the session:
  * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
- * route's cooldown or the cyber-policy hold: each ends at its deadline.
+ * route's cooldown or the cyber-policy hold: each ends at its deadline. Input from outside releases a
+ * steer or follow-up a refusal withheld; input from inside does not, and neither does synthetic,
+ * custom or extension input with no origin. An ordinary unflagged prompt, steer, follow-up or continue still does,
+ * whatever its delivery mode.
  */
 export type InputOrigin = "outside" | "inside";
 
@@ -571,7 +574,7 @@ export interface QueuedInputAdmission {
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
-	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
+	/** Where this prompt came from; see {@link InputOrigin}, including its unflagged-input release rule. */
 	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
@@ -681,7 +684,7 @@ export interface DroppedPrompt {
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
-	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
+	/** Where this follow-up came from; see {@link InputOrigin}, including its unflagged-input release rule. */
 	origin?: InputOrigin;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
@@ -695,7 +698,7 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
-	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
+	/** Where this steer came from; see {@link InputOrigin}, including its unflagged-input release rule. */
 	origin?: InputOrigin;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;

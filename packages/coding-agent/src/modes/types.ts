@@ -105,9 +105,11 @@ export type SubmittedUserInput = {
 	/** Set by `submitInteractiveInput` for a custom-message submission: the session took it (started a turn or queued it into one). */
 	dispatched?: boolean;
 	/**
-	 * `"outside"` for input a person typed or the CLI passed; unset for loop iterations, goal continuations
-	 * and other submissions the mode makes. The session's prompt carries it, and it changes no behaviour: no
-	 * input ends the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * `"outside"` for input a person typed or the CLI passed; `"inside"` for a loop's resubmission, unset for
+	 * goal continuations and other submissions the mode makes. The session's prompt carries it: only input from
+	 * outside, or an ordinary prompt with no origin, releases a steer or follow-up a refusal withheld. It changes
+	 * no attribution, user-turn accounting or cooldown: no input ends the session's cyber-policy hold, which
+	 * ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 */
 	origin?: InputOrigin;
 	cancelled: boolean;

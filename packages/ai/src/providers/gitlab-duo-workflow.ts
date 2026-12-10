@@ -2096,7 +2096,9 @@ export function runGitLabDuoWorkflowSocket(
 		settled = true;
 		stopIdleTimer();
 		options.signal?.removeEventListener("abort", abort);
-		if (error) reject(error);
+		const refused = state.dispatchRefusals?.refusal;
+		if (refused) reject(refused.error);
+		else if (error !== undefined) reject(error);
 		else resolve(result);
 	};
 	const close = (): void => {

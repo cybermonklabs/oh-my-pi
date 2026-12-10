@@ -6,3 +6,9 @@ export function summaryPart(prompt: string): string {
 	if (prompt.includes("[chunked")) return "reduction";
 	return /\b(alpha|beta|gamma):/.exec(prompt)?.[1] ?? "unknown";
 }
+
+/** The completion a summary prompt gets: its chunk's summary, or the final one. */
+export function summaryReply(prompt: string): string {
+	const part = summaryPart(prompt);
+	return part === "reduction" ? "final summary" : `summary of ${part}`;
+}

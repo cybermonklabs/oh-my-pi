@@ -3450,8 +3450,8 @@ export class Agent {
 			// `credentialUnavailable`, so the turn stays resumable if the retries run
 			// out. Other thrown errors stay classified by text and are not marked.
 			const credentialUnavailable =
-				!stoppedForAbort && err instanceof AIError.CredentialUnavailableError ? true : undefined;
-			const errorId = credentialUnavailable ? AIError.classify(err) : undefined;
+				!stoppedForAbort && failure instanceof AIError.CredentialUnavailableError ? true : undefined;
+			const errorId = credentialUnavailable ? AIError.classify(failure) : undefined;
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;

@@ -1052,6 +1052,21 @@ type HiddenStopContinuationEnd = Pick<DeferredAgentEnd, "event" | "messages" | "
 /** The agent's view of a run's refusal ({@link Agent.runRefusal}), and the controller its signal aborts on. */
 type AgentRunRefusalState = { readonly view: AgentRunRefusal; readonly controller: AbortController };
 
+/** Queue custody captured before an attempt awaits. Explicit release invalidates every older cohort. */
+interface QueuedMessageCohort {
+	readonly releaseEpoch: number;
+	holdEpoch: number;
+	readonly steering?: readonly AgentMessage[];
+	readonly followUp?: readonly AgentMessage[];
+	withheld?: true;
+}
+
+/** A refresh keeps queue custody, but records a refusal into the run that requested that refresh. */
+interface AgentStartPreparationOwner {
+	readonly cohort?: QueuedMessageCohort;
+	readonly onMemoryRefusal?: (error: unknown) => void;
+}
+
 type AgentRunStopState = {
 	deferredEnd?: DeferredAgentEnd;
 	droppedContinuation?: StopContinuation;
@@ -1347,6 +1362,15 @@ type CustomPromptOptions = Pick<
 	| "inputAdmission"
 	| "origin"
 > & { queueChipText?: string; queueOnly?: boolean };
+
+/**
+ * Whether input releases the cohort a refusal withheld. Input from outside the session does, and input from inside it
+ * does not. With no origin, an ordinary prompt, steer, follow-up or continue releases it, whatever its delivery mode,
+ * while synthetic, custom and extension input is automatic and releases nothing.
+ */
+function releasesWithheldInput(origin: InputOrigin | undefined, automaticWithoutOrigin: boolean): boolean {
+	return origin === undefined ? !automaticWithoutOrigin : origin === "outside";
+}
 
 interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
 	readonly tag: string;
@@ -2113,7 +2137,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#usagePreflightAbortControllers = new Set<AbortController>();
 	/** In-flight vision descriptions that gate prompt admission; abort() cancels them. */
 	#imageDescriptionAbortControllers = new Set<AbortController>();
-	#queuedMessageDrainBlocked = false;
+	#queuedMessageReleaseEpoch = 0;
+	#queuedMessageHoldEpoch = 0;
+	#queuedMessageDrainHold: QueuedMessageCohort | undefined;
 	/**
 	 * The system prompt override the latest {@link #prepareAgentStart} committed (undefined when it committed none), for
 	 * the run in progress: a batch of agent messages continues that run while the agent still sends what it committed.
@@ -2142,27 +2168,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Next-run steers: they wait on the steering queue until a run's steering poll takes them, and no queued-message
 	 * drain, settle drain or continuation starts a turn for them alone. They are the steers queued with
 	 * `SteerOptions.holdUntilNextRun`, and the steering a refusal reached ({@link #onSteeringRefused},
-	 * {@link #withholdRefusedBatch}) once explicit input released it ({@link #withheldQueuedMessages}).
+	 * {@link #withholdRefusedBatch}) once explicit input released it ({@link #queuedMessageCohorts}).
 	 */
 	#nextRunSteers = new WeakSet<AgentMessage>();
 	/**
-	 * Queued input a refusal reached, which no run may take yet: the refusal ended the request that would have delivered
-	 * it. Steering a request's dispatch hold refused at its live submission, and the batch (steering or follow-ups) whose
-	 * queued preparation memory refused. It stays queued, shown and withdrawable, but the agent withholds it from every
-	 * run ({@link Agent.withholdsQueuedMessage}): a retry, a resume or continuation, a peer's or a background job's wake,
+	 * Queue custody retained through preparation, staging and refresh, before any input is recorded. A refused cohort
+	 * stays queued, shown and withdrawable, but the agent withholds it from every run
+	 * ({@link Agent.withholdsQueuedMessage}): a retry, a resume or continuation, a peer's or a background job's wake,
 	 * a drain. The next explicit input submitted for a turn releases it ({@link #releaseWithheldQueuedMessages}); a
 	 * released steer is a next-run steer from then on, and goes with that input's run.
 	 */
-	#withheldQueuedMessages = new WeakSet<AgentMessage>();
-	readonly #withholdsQueuedMessage = (message: AgentMessage): boolean => this.#withheldQueuedMessages.has(message);
+	#queuedMessageCohorts = new WeakMap<AgentMessage, QueuedMessageCohort>();
+	readonly #withholdsQueuedMessage = (message: AgentMessage): boolean =>
+		this.#queuedMessageCohorts.get(message)?.withheld === true;
 	/**
 	 * The agent's {@link Agent.onSteeringRefused}: the steering the refusal reached is withheld, and a next-run steer
-	 * ({@link #withheldQueuedMessages}, {@link #nextRunSteers}). Marked as the provider settles its submission, before
+	 * ({@link #queuedMessageCohorts}, {@link #nextRunSteers}). Marked as the provider settles its submission, before
 	 * the run's end requeues a claimed message and before any settle or queue notification, so no run, drain or
 	 * continuation, scheduled before or after, takes it.
 	 */
 	readonly #onSteeringRefused = (messages: readonly AgentMessage[]): void => {
-		this.#withholdRefusedBatch(messages, "steering");
+		this.#withholdRefusedBatch(this.#captureQueuedMessageCohort({ messages, queue: "steering" }));
 	};
 	/** The run's refusal, for the agent ({@link Agent.runRefusal}): the record of the run live now and its signal. */
 	readonly #runRefusal = (): AgentRunRefusal | undefined => {
@@ -3035,18 +3061,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Park only a *blocked* follow-up (one a user interrupt is intentionally holding); an
 		// already-resumable follow-up can ride the wake turn normally without reordering. Only steering
-		// a run can take counts: withheld steering ({@link #withheldQueuedMessages}) changes nothing here.
+		// a run can take counts: withheld steering ({@link #queuedMessageCohorts}) changes nothing here.
 		const parkedFollowUps =
 			this.agent.peekNextQueuedBatch("steering").length === 0 &&
 			this.agent.peekNextFollowUpBatch().length > 0 &&
 			!this.#canAutoContinueForFollowUp()
 				? [...this.agent.peekFollowUpQueue()]
 				: [];
-		const parkedQueueDrainBlocked = parkedFollowUps.length > 0 && this.#queuedMessageDrainBlocked;
+		const parkedQueueDrainHold = parkedFollowUps.length > 0 ? this.#queuedMessageDrainHold : undefined;
 		if (parkedFollowUps.length > 0) {
 			this.#holdQueuedMessages(parkedFollowUps, "followUp");
 			this.agent.replaceQueues([...this.agent.peekSteeringQueue()], []);
-			if (parkedQueueDrainBlocked) this.#queuedMessageDrainBlocked = false;
+			if (parkedQueueDrainHold) this.#queuedMessageDrainHold = undefined;
 		}
 		// The wake observer is attached only once prompt ownership is won below: a
 		// deferred wake runs no turn, so observing it would capture the next
@@ -3227,7 +3253,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// that committed during the wait above dropped that session's queues on purpose. A
 			// switch that rolls back restores the generation, so wait that out before deciding.
 			if (parkedFollowUps.length > 0) {
-				const generationChanged = await this.#sessionGenerationChanged(sessionGeneration);
+				const generationChanged =
+					this.#sessionGeneration !== sessionGeneration &&
+					(await this.#sessionGenerationChanged(sessionGeneration));
 				const restored = this.#releaseHeldQueuedMessages(parkedFollowUps);
 				if (generationChanged) {
 					this.#discardInputReservations(restored);
@@ -3236,7 +3264,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						[...this.agent.peekSteeringQueue()],
 						[...restored, ...this.agent.peekFollowUpQueue()],
 					);
-					this.#queuedMessageDrainBlocked ||= parkedQueueDrainBlocked;
+					if (parkedQueueDrainHold) this.#settleQueuedMessageHold(parkedQueueDrainHold, true);
 				}
 			}
 			// Release the in-flight bracket BEFORE settling owned async work.
@@ -3949,6 +3977,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async (signal, queue) => {
 			// Taken before anything awaits: a denial that ends this dequeue inside a run is that run's.
 			const recordRunDenial = this.#runRecorder("usagePreflightDenial");
+			const cohort = this.#captureQueuedMessageCohort({
+				messages: this.agent.peekNextQueuedBatch(queue),
+				queue,
+			});
 			// A withdrawn batch's model undo comes first: the check reads the model the next request goes to.
 			await this.#drainPendingWithdrawnBatchRestore();
 			if (
@@ -3962,8 +3994,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			const onDenial = (denial: unknown): void => {
 				// Capture and withhold before run/call observers can mutate the queue or submit explicit input.
-				const batch = this.agent.peekNextQueuedBatch(queue);
-				this.#withholdRefusedBatch(batch, queue);
+				this.#withholdRefusedBatch(cohort);
 				recordRunDenial(denial);
 			};
 			const preflight = await this.#runQueuedUsageAwarePreflight(
@@ -3993,8 +4024,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.agent.addBeforeModelCallHook(signal => this.sessionManager.waitForAppendAdmission(signal)));
 		// The memory admission for each model call, taken by that call's request (`capturePublishedMemoryRequest`). The
 		// run's record is taken before the preparation awaits: a refusal it makes ends this run's request.
-		const detachMemoryAdmission = this.agent.addBeforeModelCallHook(async signal => {
-			const ready = await this.#memory.prepareMemoryRequest(signal, this.#runRecorder("dispatchRefusals"));
+		const detachMemoryAdmission = this.agent.addBeforeModelCallHook(async (signal, context) => {
+			const recordRunRefusal = this.#runRecorder("dispatchRefusals");
+			let cohorts: Set<QueuedMessageCohort> | undefined;
+			let recorded: Set<AgentMessage> | undefined;
+			for (const message of context.messages) {
+				const cohort = this.#queuedMessageCohorts.get(message);
+				if (cohort && !(recorded ??= new Set(this.agent.state.messages)).has(message))
+					(cohorts ??= new Set()).add(cohort);
+			}
+			const ready = await this.#memory.prepareMemoryRequest(signal, error => {
+				if (cohorts) {
+					for (const cohort of cohorts) this.#withholdRefusedBatch(cohort);
+				}
+				recordRunRefusal(error);
+			});
 			// A disposal that detached this hook meanwhile leaves no admission behind for a later run to take.
 			if (!this.#isDisposed) this.#primaryMemoryRequestReady = ready;
 		});
@@ -4190,7 +4234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							"direct",
 							"wake",
 							undefined,
-							memoryRefusals.refuse,
+							{ onMemoryRefusal: memoryRefusals.refuse },
 						);
 					} catch (error) {
 						if (memoryRefusals.refusal === undefined && !(error instanceof AgentStartPolicyChangedError)) {
@@ -7721,7 +7765,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// it, whatever its turn's text reads: the refusal ends the run's request. It is no provider failure to
 			// recover from (no credential, cooldown, retry, fallback model or compaction remedy reads it), and a stop
 			// hook hears of the stop but sends nothing again. This route ends the stop hooks' continuation only: the
-			// steering the refusal reached stays queued but withheld from every run ({@link #withheldQueuedMessages}) until
+			// steering the refusal reached stays queued but withheld from every run ({@link #queuedMessageCohorts}) until
 			// explicit input, and other input queued meanwhile waits for the next request, as after any ended turn.
 			// The record decides, whatever the run's last turn reads like: an error, an answer, or an abort that came
 			// after the refusal (a refused run's call projects the refusal itself, see {@link Agent.runRefusal}).
@@ -8347,7 +8391,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 									"direct",
 									"wake",
 									undefined,
-									onMemoryRefusal,
+									{ onMemoryRefusal },
 								),
 							);
 							if (this.#isDisposed) {
@@ -8393,13 +8437,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (checkedModel === this.model) return;
 		}
 		const generation = this.#promptGeneration;
+		const cohort = this.#captureQueuedMessageCohort();
 		let allowed: boolean;
 		try {
-			allowed = await this.#runUsageAwarePreflight(signal, undefined, false, onUsageDenial);
+			allowed = await this.#runUsageAwarePreflight(signal, undefined, false, error => {
+				this.#settleQueuedMessageHold(cohort, true);
+				onUsageDenial(error);
+			});
 		} catch (error) {
 			// A refusal holds the queue, as the check before dispatch does: the idle drain starts none of it.
 			if (!signal?.aborted && this.#promptGeneration === generation) {
-				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+				this.#settleQueuedMessageHold(cohort, true);
 			}
 			throw error;
 		}
@@ -10124,7 +10172,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#modelDiscoveryAbortController.abort();
-		this.#queuedMessageDrainBlocked = false;
+		this.#releaseWithheldQueuedMessages();
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#detachUsageBeforeQueueDequeue?.();
 		this.#detachUsageBeforeQueueDequeue = undefined;
@@ -10833,36 +10881,102 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: undefined;
 	}
 
+	#captureQueuedMessageCohort(batch?: {
+		messages: readonly AgentMessage[];
+		queue: QueuedMessageQueue;
+	}): QueuedMessageCohort {
+		return {
+			releaseEpoch: this.#queuedMessageReleaseEpoch,
+			holdEpoch: this.#queuedMessageHoldEpoch,
+			steering: batch
+				? batch.queue === "steering"
+					? batch.messages
+					: undefined
+				: this.agent.peekSteeringQueue().slice(),
+			followUp: batch
+				? batch.queue === "followUp"
+					? batch.messages
+					: undefined
+				: this.agent.peekFollowUpQueue().slice(),
+		};
+	}
+
+	get #queuedMessageDrainBlocked(): boolean {
+		const hold = this.#queuedMessageDrainHold;
+		if (!hold) return false;
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		return (
+			hold.steering?.some(message => steering.includes(message) || this.#heldQueuedMessages.has(message)) === true ||
+			hold.followUp?.some(message => followUp.includes(message) || this.#heldQueuedMessages.has(message)) === true
+		);
+	}
+
+	/** A late result changes only its captured hold, never a newer hold or an explicitly released cohort. */
+	#settleQueuedMessageHold(cohort: QueuedMessageCohort, blocked: boolean): void {
+		if (
+			cohort.releaseEpoch !== this.#queuedMessageReleaseEpoch ||
+			cohort.holdEpoch !== this.#queuedMessageHoldEpoch
+		) {
+			return;
+		}
+		if (!blocked) {
+			this.#allowQueuedMessageDrainRetry();
+		} else if (
+			this.#queuedMessageDrainHold !== cohort &&
+			((cohort.steering?.length ?? 0) > 0 || (cohort.followUp?.length ?? 0) > 0)
+		) {
+			cohort.holdEpoch = ++this.#queuedMessageHoldEpoch;
+			this.#queuedMessageDrainHold = cohort;
+		}
+	}
+
 	#allowQueuedMessageDrainRetry(): void {
-		this.#queuedMessageDrainBlocked = false;
+		if (!this.#queuedMessageDrainHold) return;
+		this.#queuedMessageDrainHold = undefined;
+		this.#queuedMessageHoldEpoch++;
 	}
 
 	/**
 	 * Explicit input submitted for a turn (a prompt that starts a run, a queued steer or follow-up of the host's or the
-	 * user's, a resume, a custom request a user makes): the input a refusal withheld ({@link #withheldQueuedMessages})
-	 * goes with it, in queue order, a steer as a next-run steer.
+	 * user's, a resume, a custom request a user makes): the input a refusal withheld ({@link #queuedMessageCohorts})
+	 * goes with it, in queue order, a steer as a next-run steer. Discarding a transcript also invalidates its holds.
 	 */
 	#releaseWithheldQueuedMessages(): void {
-		this.#withheldQueuedMessages = new WeakSet();
+		this.#queuedMessageReleaseEpoch++;
+		this.#queuedMessageHoldEpoch++;
+		this.#queuedMessageDrainHold = undefined;
+		this.#queuedMessageCohorts = new WeakMap();
 	}
 
 	/**
-	 * Withdraws the automatic-delivery eligibility of `messages`, the batch a refusal reached in `queue`, as the refusal
+	 * Withdraws the automatic-delivery eligibility of the captured batch as the refusal
 	 * is accepted, before the batch goes back to its queue and before any queue or settle notification: no run, drain or
-	 * continuation, scheduled before or after, takes it until explicit input releases it. Only this batch is marked:
+	 * continuation, scheduled before or after, takes it until explicit input releases it. Record-only error cleanup
+	 * must not emit this undelivered input either; Agent retains its delivery custody for restoration. Only this batch is marked:
 	 * input queued afterwards keeps its own eligibility. A refused steer is also a next-run steer, which starts no turn
 	 * of its own once released.
 	 */
-	#withholdRefusedBatch(messages: readonly AgentMessage[], queue: QueuedMessageQueue): void {
-		for (const message of messages) {
-			if (queue === "steering") this.#nextRunSteers.add(message);
-			this.#withheldQueuedMessages.add(message);
+	#withholdRefusedBatch(cohort: QueuedMessageCohort): void {
+		if (cohort.releaseEpoch !== this.#queuedMessageReleaseEpoch) return;
+		cohort.withheld = true;
+		this.#settleQueuedMessageHold(cohort, true);
+		if (cohort.steering) {
+			for (const message of cohort.steering) {
+				this.#nextRunSteers.add(message);
+				this.#queuedMessageCohorts.set(message, cohort);
+			}
+			this.agent.suppressCurrentRunMessages(cohort.steering);
+		}
+		if (cohort.followUp) {
+			for (const message of cohort.followUp) this.#queuedMessageCohorts.set(message, cohort);
+			this.agent.suppressCurrentRunMessages(cohort.followUp);
 		}
 	}
 
 	#reconcileQueuedMessageDrain(): void {
-		if (!this.agent.hasQueuedMessages()) {
-			this.#queuedMessageDrainBlocked = false;
+		if (!this.#queuedMessageDrainBlocked) {
+			this.#allowQueuedMessageDrainRetry();
 		}
 	}
 
@@ -10884,6 +10998,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onDenial?: (denial: unknown) => void,
 	): Promise<boolean | "no-queued-input"> {
 		const generation = this.#promptGeneration;
+		const cohort = this.#captureQueuedMessageCohort();
 		let queue: QueuedUsagePreflight | undefined;
 		if (hasInput) {
 			const controller = new AbortController();
@@ -10905,7 +11020,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// is accepted. A withdrawal, cancellation or supersession after that does not take the denial back, and one before
 		// it leaves nothing recorded and reaches no successor.
 		const denial = recordDispatchRefusal(signal, error => {
-			this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+			this.#settleQueuedMessageHold(cohort, true);
 			onDenial?.(error);
 		});
 		const acceptDenial = (error: unknown): void => {
@@ -10926,7 +11041,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (holdOnly) return true;
 			this.#usagePreflightReadyForNextModelCall = allowed;
 			this.#usagePreflightReadyModel = allowed ? this.model : undefined;
-			this.#queuedMessageDrainBlocked = !allowed && this.agent.hasQueuedMessages();
+			this.#settleQueuedMessageHold(cohort, !allowed);
 			return allowed;
 		} catch (error) {
 			// The accepted denial first: it ended this check's call then.
@@ -10938,7 +11053,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (holdOnly) {
 					if (error instanceof ModelCooldownError) return true;
 				} else {
-					this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+					this.#settleQueuedMessageHold(cohort, true);
 				}
 			}
 			throw error;
@@ -12849,6 +12964,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (idleSteer) {
 			await this.steer(text, options?.images, {
 				attribution: options?.attribution,
+				origin: options?.origin,
 				holdUntilNextRun: true,
 				queueId: idleSteer.queueId,
 				onTaken: idleSteer.onTaken,
@@ -12888,8 +13004,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   requested model; the `fail-closed` usage reserve policy's refusal among them). The input stays in the session
 	 *   for the next turn.
 	 */
-	async resume(_options?: { origin?: InputOrigin }): Promise<void> {
-		if (!this.isStreaming) return this.#resumeIdle();
+	async resume(options?: { origin?: InputOrigin }): Promise<void> {
+		if (!this.isStreaming) return this.#resumeIdle(options?.origin);
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
 		// until the continuation is live, so a host driving this session to a result
 		// (the subagent executor) never mistakes the gap for the end of the run.
@@ -12900,10 +13016,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		try {
 			const queued = this.hasInterruptibleInput;
+			if (queued && releasesWithheldInput(options?.origin, false)) this.#releaseWithheldQueuedMessages();
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
-			await this.#resumeIdle(() => void this.#waitForPromptDispatchLive().then(release), release);
+			await this.#resumeIdle(options?.origin, () => void this.#waitForPromptDispatchLive().then(release), release);
 		} finally {
 			release();
 		}
@@ -12914,7 +13031,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * prompt claims the session; `onScheduled` once the bare resume scheduled its
 	 * continuation. Both then wait for the continuation's end and report its route stop.
 	 */
-	async #resumeIdle(onAdmitted?: () => void, onScheduled?: () => void): Promise<void> {
+	async #resumeIdle(
+		origin: InputOrigin | undefined,
+		onAdmitted?: () => void,
+		onScheduled?: () => void,
+	): Promise<void> {
 		// The resume's runs start after this point.
 		const firstRun = this.#runCount + 1;
 		const prompt = this.#recovery.prepareResume();
@@ -12933,6 +13054,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.prompt(manualContinuePrompt, {
 				synthetic: true,
 				userInitiated: true,
+				origin: origin ?? "outside",
 				expandPromptTemplates: false,
 				onPromptAdmitted: onAdmitted,
 			});
@@ -12940,9 +13062,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#noteUserTurn();
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
-			// A bare resume is an explicit request, as a prompt is: the input a refusal withheld goes with its run.
+			// A person's continue releases withheld input; an inside continuation only retries its own work.
 			this.#allowQueuedMessageDrainRetry();
-			this.#releaseWithheldQueuedMessages();
+			if (releasesWithheldInput(origin, false)) this.#releaseWithheldQueuedMessages();
 			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
@@ -13009,7 +13131,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// count.
 		const claimEpoch = this.#inFlightEpoch;
 		this.#clientPromptInFlightCount++;
-		const followUps = this.#createPromptFollowUps(options?.followUps);
+		const followUps = this.#createPromptFollowUps(
+			options?.followUps,
+			releasesWithheldInput(options?.origin, options?.synthetic === true),
+		);
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Idle compaction rewrites history without owning a prompt. Manual `/compact`
@@ -13060,6 +13185,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it. No input ends a
 		// cooldown (the cyber_policy hold included): the hold ends at its deadline.
 		const onPromptQueuedAdmitted = this.#onQueuedPromptAdmitted(followUps, options?.onPromptAdmitted);
+		// Only explicit input releases what a refusal withheld: an ordinary prompt, or one from outside the session. A
+		// synthetic prompt with no origin (a reminder, a notice) and one from inside the session are automatic.
+		const releasesWithheld = releasesWithheldInput(options?.origin, options?.synthetic === true);
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
@@ -13169,6 +13297,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nextRun: heldSteer !== undefined,
 				queueId: heldSteer?.queueId,
 				onTaken: heldSteer?.onTaken,
+				automatic: !releasesWithheld,
 			});
 			if (admission?.withdrawn) return false;
 			// A held steer starts no turn, so it claims nothing.
@@ -13271,6 +13400,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				automatic: !releasesWithheld,
 			});
 			if (admission?.withdrawn) return false;
 			outcome.sessionClaimed = queued;
@@ -13331,7 +13461,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let dispatchResult: boolean | CostCapRefusal;
 		try {
 			this.#pendingRunSetups.delete(outcome);
-			this.#releaseWithheldQueuedMessages();
+			if (releasesWithheld) this.#releaseWithheldQueuedMessages();
 			dispatchResult = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
@@ -13407,7 +13537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
-		const followUps = this.#createPromptFollowUps(options?.followUps);
+		const followUps = this.#createPromptFollowUps(options?.followUps, releasesWithheldInput(options?.origin, true));
 		try {
 			this.#rejectQueuedExtensionCommands(options?.followUps);
 			// Same barrier/claim protocol as prompt(): skill invocations, collab peer
@@ -13500,6 +13630,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				origin: options?.origin,
 			});
 			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -13573,6 +13704,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				origin: options?.origin,
 			});
 			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -13588,9 +13720,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
 		const openingImageNotice = this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 		this.#pendingRunSetups.delete(outcome);
-		// A custom prompt a user makes is an explicit request: the input a refusal withheld goes with its run. One an
-		// extension makes on its own is not, and leaves that input withheld.
-		if (customMessage.attribution === "user") this.#releaseWithheldQueuedMessages();
+		// A custom prompt from outside the session (a person's skill command) is an explicit request: the input a
+		// refusal withheld goes with its run. One with no origin is the session's or an extension's own, whatever its
+		// attribution, and leaves that input withheld.
+		if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -13639,10 +13772,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Taken as the batch is dequeued, before anything awaits: memory's refusal of a batch a live run dequeued ends
 		// that run's request. A batch dequeued before its run starts refuses no run. Either way the refused batch loses
 		// its automatic delivery as the refusal is accepted, before it goes back to its queue.
-		const recordRunRefusal = this.#runRecorder("dispatchRefusals");
-		const onMemoryRefusal = (error: unknown): void => {
-			this.#withholdRefusedBatch(messages, queue);
-			recordRunRefusal(error);
+		const cohort = this.#captureQueuedMessageCohort({ messages, queue });
+		for (const message of messages) this.#queuedMessageCohorts.set(message, cohort);
+		const owner: AgentStartPreparationOwner = {
+			cohort,
+			onMemoryRefusal: this.#runRecorder("dispatchRefusals"),
 		};
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
@@ -13668,7 +13802,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"queued",
 						"wake",
 						undefined,
-						onMemoryRefusal,
+						owner,
 					),
 				"",
 				signal,
@@ -13706,7 +13840,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Steering amends the running task; only a follow-up starts a new one worth routing.
 		const startPreparation = () =>
 			queue === "followUp" && userMessages.some(message => this.#isAutoPrewalkTask(message))
-				? this.#prepareQueuedAutoPrewalkTask(first, promptText, preparationImages, signal, staging, onMemoryRefusal)
+				? this.#prepareQueuedAutoPrewalkTask(first, promptText, preparationImages, signal, staging, owner)
 				: this.#prepareAgentStart(
 						first,
 						promptText,
@@ -13716,7 +13850,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						"queued",
 						"prompt",
 						staging,
-						onMemoryRefusal,
+						owner,
 					);
 		return this.#prepareAndCommitQueuedBatch(
 			startPreparation,
@@ -13907,7 +14041,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images: ImageContent[] | undefined,
 		signal: AbortSignal,
 		staging: { owners: readonly AgentMessage[] } | undefined,
-		onMemoryRefusal: (error: unknown) => void,
+		owner: AgentStartPreparationOwner,
 	): Promise<QueuedMessagePreparation> {
 		const generation = this.#promptGeneration;
 		const start = staging && this.#prewalk.captureAutoTask();
@@ -13927,7 +14061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			"queued",
 			"prompt",
 			staging,
-			onMemoryRefusal,
+			owner,
 		);
 		const decision = await autoPrewalk;
 		const inputContext = preparation.inputContext;
@@ -13937,7 +14071,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				inputContext: {
 					...inputContext,
 					prepare: (recallBase, runSignal, forProvider) => {
-						const prepared = inputContext.prepare(recallBase, runSignal);
+						const prepared = inputContext.prepare(recallBase, runSignal, forProvider);
 						if (!forProvider) return prepared;
 						const attachDecision = (preview: PreparedInputContext | undefined) => {
 							if (!preview || runSignal?.aborted || !inputContext.isOwned()) return undefined;
@@ -14127,8 +14261,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `reason: "wake"` prepares a run that a message starts, not a prompt, or that `agent.continue()` starts with no
 	 * governing preparation ({@link #continueAgent}): it builds no memory recall, gives the handlers an empty `prompt`
 	 * on the base system prompt, and applies their system prompt without their messages.
-	 * Memory's refusal of a preparation that still owns its turn is recorded with `onMemoryRefusal`, its caller's
-	 * record (a live run's, for a preparation that run makes), before it is thrown.
+	 * Memory's refusal is recorded with the preparation's owner before it is thrown. A queued owner retains its
+	 * cohort through staging and refresh, independently of the run whose request the refusal ends.
 	 */
 	async #prepareAgentStart(
 		message: AgentMessage,
@@ -14150,7 +14284,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 			};
 		},
-		onMemoryRefusal?: (error: unknown) => void,
+		owner?: AgentStartPreparationOwner,
 	): Promise<QueuedMessagePreparation> {
 		const sessionGeneration = this.#sessionGeneration;
 		const alreadyDisposing = this.#isDisposed && origin === "direct";
@@ -14189,8 +14323,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// a refused queued delivery blocks the settle drain, before anything awaits, so an explicit request after the
 		// refusal is not undone by this preparation's unwinding.
 		const memoryRefusals = recordDispatchRefusal(signal, error => {
-			if (origin === "queued") this.#queuedMessageDrainBlocked = true;
-			onMemoryRefusal?.(error);
+			if (owner?.cohort) this.#withholdRefusedBatch(owner.cohort);
+			owner?.onMemoryRefusal?.(error);
 		});
 		const acceptMemoryRefusal = (error: unknown): void => {
 			if (isCurrent()) memoryRefusals.refuse(error);
@@ -14328,7 +14462,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 								origin,
 								reason,
 								{ owners: staging.owners, recallBase, cache },
-								this.#runRecorder("dispatchRefusals"),
+								{ cohort: owner?.cohort, onMemoryRefusal: this.#runRecorder("dispatchRefusals") },
 							).then(next => {
 								if (!isOwned() || runSignal?.aborted || !next.commit()) return undefined;
 								const candidate = next.inputContext?.initial;
@@ -14351,10 +14485,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 			};
 		}
-		if (origin === "queued") {
+		if (owner?.cohort) {
 			// Block the queued settle drain before Agent converts this error into an
 			// assistant message and resolves the running turn.
-			this.#queuedMessageDrainBlocked = true;
+			this.#settleQueuedMessageHold(owner.cohort, true);
 		}
 		throw new AgentStartPolicyChangedError();
 	}
@@ -14972,6 +15106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			nextRun: options?.holdUntilNextRun,
 			queueId: options?.queueId,
 			onTaken: options?.onTaken,
+			automatic: !releasesWithheldInput(options?.origin, false),
 		});
 	}
 
@@ -14998,6 +15133,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
+				automatic: !releasesWithheldInput(options?.origin, false),
 			});
 			return;
 		}
@@ -15014,7 +15150,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
 		this.#allowQueuedMessageDrainRetry();
-		this.#releaseWithheldQueuedMessages();
+		// Synthetic input releases what a refusal withheld only when it comes from outside the session (a person's
+		// plan approval or kickoff); a reminder or notice with no origin is automatic.
+		if (releasesWithheldInput(options.origin, true)) this.#releaseWithheldQueuedMessages();
 		if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
 		const directive: AgentMessage = {
 			role: "developer",
@@ -15207,6 +15345,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			/**
+			 * Input the session or an extension makes on its own (see {@link releasesWithheldInput}): it is queued as
+			 * usual but releases no input a refusal withheld.
+			 */
+			automatic?: boolean;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -15303,6 +15446,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
 			this.#queuedMessageRawText.set(userMessage, rawText);
 			records.push(userMessage);
+			if (!options?.automatic) this.#releaseWithheldQueuedMessages();
 			options?.inputAdmission?.finish(true);
 			this.#irc.queueAside(records);
 			options?.onPromptAdmitted?.();
@@ -15325,6 +15469,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			tagField,
 			options?.inputAdmission,
 			inputEffects ? { ...inputEffects, resumeAtInterrupt } : undefined,
+			options?.automatic,
 		);
 		if (!queued) return false;
 		if (options?.nextRun) {
@@ -15360,9 +15505,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tagField?: { tag: string },
 		inputAdmission?: QueuedInputAdmission,
 		inputEffects?: TaggedInputEffects,
+		/** Automatic input ({@link releasesWithheldInput}) releases no input a refusal withheld. */
+		automatic = false,
 	): AgentMessage[] | undefined {
 		this.#allowQueuedMessageDrainRetry();
-		this.#releaseWithheldQueuedMessages();
+		if (!automatic) this.#releaseWithheldQueuedMessages();
 		// Explicit user input lifts the route-stop latch so an idle steer or follow-up starts a run and lets
 		// the router choose again.
 		this.#routeStopped = false;
@@ -15408,19 +15555,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Queue text follow-ups without yielding, as {@link followUp} queues them without images. */
-	#queueFollowUpTexts(texts: readonly string[]): void {
+	#queueFollowUpTexts(texts: readonly string[], releasesWithheld: boolean): void {
 		this.#advisors.autoResumeSuppressed = false;
+		if (releasesWithheld) this.#releaseWithheldQueuedMessages();
 		for (const text of texts) {
 			const expandedText = expandPromptTemplate(text, [...this.#promptTemplates]);
-			this.#pushQueuedUserMessage("followUp", [], [{ type: "text", text: expandedText }], "user", Date.now(), text);
+			this.#pushQueuedUserMessage(
+				"followUp",
+				[],
+				[{ type: "text", text: expandedText }],
+				"user",
+				Date.now(),
+				text,
+				undefined,
+				undefined,
+				undefined,
+				true,
+			);
 		}
 		this.#scheduleIdleQueueDrain();
 	}
 
 	/** The {@link PromptOptions.followUps} batch for one prompt, or undefined without follow-ups. */
-	#createPromptFollowUps(texts: readonly string[] | undefined): PromptFollowUps | undefined {
+	#createPromptFollowUps(
+		texts: readonly string[] | undefined,
+		releasesWithheld: boolean,
+	): PromptFollowUps | undefined {
 		if (!texts?.length) return undefined;
-		return new PromptFollowUps(texts, released => this.#queueFollowUpTexts(released));
+		return new PromptFollowUps(texts, released => this.#queueFollowUpTexts(released, releasesWithheld));
 	}
 
 	/** The follow-up queue cannot hold extension commands: refuse the batch before any of it is sent. */
@@ -15608,6 +15770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		this.#queuedMessageDrainScheduled = true;
+		const cohort = this.#captureQueuedMessageCohort();
 		// The checks above are read again as the drain starts, after each wait for another run or continuation, and
 		// before its run claims the agent: a refusal in between (the drain block a refused queued delivery sets, steering
 		// a refused request reached) leaves the drain no turn to start.
@@ -15627,7 +15790,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			onError: () => {
 				this.#queuedMessageDrainScheduled = false;
-				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+				this.#settleQueuedMessageHold(cohort, true);
 			},
 		});
 	}
@@ -15674,7 +15837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#advisors.autoResumeSuppressed) {
 			return this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch());
 		}
-		// A follow-up a refusal withheld ({@link #withheldQueuedMessages}) is no input of an automatic run.
+		// A follow-up a refusal withheld ({@link #queuedMessageCohorts}) is no input of an automatic run.
 		if (this.agent.peekNextFollowUpBatch().length === 0) return false;
 		// Follow-up-only resume has no steer to inject, so Agent.continue() continues from the
 		// existing context tail — which must itself be a valid provider tail. An injected
@@ -15703,7 +15866,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether the steering queue holds a message other than a next-run steer or input a refusal withheld. */
 	#hasDrainableSteer(): boolean {
 		for (const message of this.agent.peekSteeringQueue()) {
-			if (!this.#nextRunSteers.has(message) && !this.#withheldQueuedMessages.has(message)) return true;
+			if (!this.#nextRunSteers.has(message) && !this.#withholdsQueuedMessage(message)) return true;
 		}
 		return false;
 	}
@@ -15877,7 +16040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
 		outcome: PromptDispatchOutcome,
-		options?: { acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
+		options?: { acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean; origin?: InputOrigin },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
 		// The send that started this may go unawaited (an extension's `sendMessage`), so hold waitForIdle() as an IRC
@@ -15960,6 +16123,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// its own if that run ends before taking it.
 			if (this.#sessionGeneration === sessionGeneration && this.agent.state.isStreaming) {
 				runStartedMeanwhile = true;
+				if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
 				if (!options?.callerKeepsMessage) {
 					this.#turnRequestingAsides.set(message, this.#userInterruptCount);
 					this.#irc.queueAside([message]);
@@ -15981,6 +16145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			// `agent.prompt` claims the agent with no await before it, so the next run to start is this turn's.
 			const firstRun = this.#runCount + 1;
+			if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
 			dispatched();
 			// No dispatch-live wake here: an agent-initiated turn has no
@@ -16053,6 +16218,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			inputAdmission?: QueuedInputAdmission;
 			inputEffects?: TaggedInputEffects;
+			/** Where this message came from; see {@link InputOrigin}. Only input from outside releases withheld input. */
+			origin?: InputOrigin;
 		},
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -16107,6 +16274,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#providerBoundary.discardImageDescriptionFiles(descriptionNotice);
 				return false;
 			}
+			if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
 			options?.inputAdmission?.finish(true);
 			// Non-interrupting: rides the same step-boundary aside poll as
 			// sendCustomMessage's streaming aside branch — not an agent-core queue
@@ -16125,8 +16293,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 		this.#allowQueuedMessageDrainRetry();
-		// A custom request a user queues is explicit input; an automatic custom delivery releases nothing.
-		if (appMessage.attribution === "user") this.#releaseWithheldQueuedMessages();
+		// A custom request queued from outside the session is explicit input; one with no origin, whatever its
+		// attribution, is an automatic custom delivery and releases nothing.
+		if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
 		const group = [...prependMessages, ...(descriptionNotice ? [descriptionNotice] : []), normalizedAppMessage];
 		if (!this.#publishQueuedInputGroup(deliverAs, group, options?.inputAdmission)) return false;
 		onPromptQueued?.(group);
@@ -16205,6 +16374,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
+					origin?: InputOrigin;
 			  }
 			| undefined,
 		userInterruptCount: number,
@@ -16233,6 +16403,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 					queueChipText?: string;
 					acceptTerminalEmptyStop?: boolean;
+					origin?: InputOrigin;
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -16320,6 +16491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// registration in the constructor) picks this up without interrupting the current tool
 				// batch. Not an agent-core queue entry, so no drain-retry latch and no idle-queue drain
 				// scheduling here.
+				if (releasesWithheldInput(options.origin, true)) this.#releaseWithheldQueuedMessages();
 				if (options.triggerTurn) this.#turnRequestingAsides.set(normalizedAppMessage, userInterruptCount);
 				this.#irc.queueAside([normalizedAppMessage]);
 				// The generation await above can span the run's settle, leaving no loop to drain the
@@ -16328,8 +16500,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			this.#allowQueuedMessageDrainRetry();
-			// A custom message a user queues is explicit input; an automatic custom delivery releases nothing.
-			if (normalizedAppMessage.attribution === "user") this.#releaseWithheldQueuedMessages();
+			// A custom message queued from outside the session is explicit input; one with no origin, whatever its
+			// attribution, is an automatic custom delivery and releases nothing.
+			if (releasesWithheldInput(options?.origin, true)) this.#releaseWithheldQueuedMessages();
 
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(normalizedAppMessage);
@@ -16348,6 +16521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+					origin: options.origin,
 				});
 				return outcome.sessionClaimed;
 			}
@@ -16424,6 +16598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// AgentBusyError; no await sits between this check and #beginInFlight below.
 			if (this.isStreaming) {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
+				if (releasesWithheldInput(options.origin, true)) this.#releaseWithheldQueuedMessages();
 				// Keep the turn request, as the streaming branch does, in case that turn ends
 				// before its aside poll and the settle drain has to decide.
 				if (options.triggerTurn) this.#turnRequestingAsides.set(normalizedAppMessage, userInterruptCount);
@@ -16438,6 +16613,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
+					origin: options.origin,
 					callerKeepsMessage: true,
 				});
 				// An interrupt during the usage-aware preflight (quota-health lookup, fallback
@@ -16472,7 +16648,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
+				origin: options.origin,
+			});
 			return outcome.sessionClaimed;
 		}
 
@@ -16536,10 +16714,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (images.length === 0) images = undefined;
 		}
 
+		// An extension's message with no origin is its own input, not a person's: it releases nothing a refusal
+		// withheld. With the origin "outside" it relays a person's turn and does.
+		const queueOptions = {
+			attribution: options?.attribution,
+			automatic: !releasesWithheldInput(options?.origin, true),
+		};
 		let deliveredAsAside = false;
 		if (options?.deliverAs === "aside") {
 			if (this.isStreaming) {
-				if (!(await this.#queueUserMessage(text, images, "aside", { attribution: options.attribution }))) {
+				if (!(await this.#queueUserMessage(text, images, "aside", queueOptions))) {
 					throw new PromptDroppedError();
 				}
 				return;
@@ -16548,12 +16732,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// deliverAs) — there is no live run to inject an aside into.
 			deliveredAsAside = true;
 		} else if (options?.deliverAs === "followUp") {
-			if (!(await this.#queueUserMessage(text, images, "followUp", { attribution: options.attribution }))) {
+			if (!(await this.#queueUserMessage(text, images, "followUp", queueOptions))) {
 				throw new PromptDroppedError();
 			}
 			return;
 		} else if (options?.deliverAs === "steer") {
-			if (!(await this.#queueUserMessage(text, images, "steer", { attribution: options.attribution }))) {
+			if (!(await this.#queueUserMessage(text, images, "steer", queueOptions))) {
 				throw new PromptDroppedError();
 			}
 			return;
@@ -16568,6 +16752,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// tool-batch-aborting steer.
 		await this.prompt(text, {
 			attribution: options?.attribution,
+			// The same origin rule as the queues above: no origin is the extension's own input.
+			origin: options?.origin ?? "inside",
 			expandPromptTemplates: false,
 			images,
 			streamingBehavior: deliveredAsAside ? "aside" : "steer",
@@ -17084,7 +17270,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// agent's in-flight steering watchers wake.
 		this.agent.moveFollowUpsToSteering(this.#withoutQueuedUserMessage(followUp, index, false), promoted);
 		// A promotion moves input between queues and requests nothing: a refused follow-up keeps its hold
-		// ({@link #withheldQueuedMessages} follows the message), and only explicit input releases it.
+		// ({@link #queuedMessageCohorts} follows the message), and only explicit input releases it.
 		this.#allowQueuedMessageDrainRetry();
 		this.#scheduleIdleQueueDrain();
 		return true;
@@ -18433,7 +18619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// gets a preparation of its own.
 			this.#preparedRun = undefined;
 			this.#scheduledHiddenNextTurnGeneration = undefined;
-			this.#queuedMessageDrainBlocked = false;
+			this.#releaseWithheldQueuedMessages();
 			this.#usagePreflightReadyForNextModelCall = false;
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
@@ -20499,7 +20685,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// clear puts back while the switch runs.
 		const previousNextTurnQueue = { clear: this.#nextTurnQueueClear, messages: [...this.#pendingNextTurnMessages] };
 		const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
-		const previousQueuedMessageDrainBlocked = this.#queuedMessageDrainBlocked;
+		const previousQueuedMessageDrainHold = this.#queuedMessageDrainHold;
+		const previousQueuedMessageCohorts = this.#queuedMessageCohorts;
 		const previousUsagePreflightReadyForNextModelCall = this.#usagePreflightReadyForNextModelCall;
 		const previousUsagePreflightReadyModel = this.#usagePreflightReadyModel;
 		// The serving route, the requested model and the routing inputs of this transcript go back together on a rollback.
@@ -20548,7 +20735,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// As in newSession: nothing prepared for the outgoing transcript carries over, and a rollback restores no run.
 		this.#preparedRun = undefined;
 		this.#scheduledHiddenNextTurnGeneration = undefined;
-		this.#queuedMessageDrainBlocked = false;
+		this.#releaseWithheldQueuedMessages();
+		const queueReleaseEpoch = this.#queuedMessageReleaseEpoch;
+		const queueHoldEpoch = this.#queuedMessageHoldEpoch;
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#usagePreflightReadyModel = undefined;
 
@@ -20885,7 +21074,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pendingNextTurnMessages = previousNextTurnQueue.messages;
 			this.#nextTurnQueueClear = previousNextTurnQueue.clear;
 			this.#scheduledHiddenNextTurnGeneration = previousScheduledHiddenNextTurnGeneration;
-			this.#queuedMessageDrainBlocked = previousQueuedMessageDrainBlocked;
+			if (this.#queuedMessageReleaseEpoch === queueReleaseEpoch && this.#queuedMessageHoldEpoch === queueHoldEpoch) {
+				this.#queuedMessageCohorts = previousQueuedMessageCohorts;
+				if (previousQueuedMessageDrainHold) {
+					this.#settleQueuedMessageHold(
+						{
+							...previousQueuedMessageDrainHold,
+							releaseEpoch: queueReleaseEpoch,
+							holdEpoch: queueHoldEpoch,
+						},
+						true,
+					);
+				}
+			}
 			this.#usagePreflightReadyForNextModelCall = previousUsagePreflightReadyForNextModelCall;
 			this.#usagePreflightReadyModel = previousUsagePreflightReadyModel;
 			this.#inheritedProviderPromptCacheKey = previousInheritedProviderPromptCacheKey;
@@ -21118,7 +21319,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Clear pending messages (bound to old session state)
 		this.#clearPendingNextTurnMessages();
 		this.#scheduledHiddenNextTurnGeneration = undefined;
-		this.#queuedMessageDrainBlocked = false;
+		this.#releaseWithheldQueuedMessages();
 		this.#usagePreflightReadyForNextModelCall = false;
 
 		const bashTransition = this.#bash.beginSessionTransition();
@@ -21268,7 +21469,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		this.#releaseQueuedInputReservations();
 		this.agent.replaceQueues([], []);
-		this.#queuedMessageDrainBlocked = false;
+		this.#releaseWithheldQueuedMessages();
 		this.#usagePreflightReadyForNextModelCall = false;
 		await this.#bash.flushPending();
 		await this.sessionManager.flush();

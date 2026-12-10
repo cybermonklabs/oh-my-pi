@@ -78,8 +78,15 @@ type SpeculativeToolCandidate = {
 type CoordinatorEnvironment = {
 	context: AgentContext;
 	loopConfig: AgentLoopConfig;
+	/**
+	 * The owning request's private operation lifetime: aborted once the request stops owning its work, by its
+	 * cancellation or by its run's refusal. Nothing is assessed, authorized, started, committed or released for the
+	 * request after it aborts; discard and close stay allowed.
+	 */
 	signal?: AbortSignal;
 };
+
+const OWNER_STOPPED = "speculation owner stopped owning its work";
 
 const coordinatorByMessage = new WeakMap<AssistantMessage, SpeculativeOperationCoordinator>();
 const DEFAULT_MAX_IN_FLIGHT = 2;
@@ -239,6 +246,7 @@ export class SpeculativeOperationCoordinator {
 	#closed = false;
 	#admissionsFinalized = false;
 	#running = 0;
+	readonly #signal: AbortSignal | undefined;
 	/** Observer of existing speculative execution draining; no separate work ledger. */
 	onIdle?: () => void;
 
@@ -249,7 +257,9 @@ export class SpeculativeOperationCoordinator {
 	constructor(
 		readonly config: SpeculativeToolExecutionConfig,
 		readonly environment?: CoordinatorEnvironment,
-	) {}
+	) {
+		this.#signal = environment?.signal;
+	}
 
 	get maxInFlight(): number {
 		const configured = this.config.maxInFlight;
@@ -262,9 +272,28 @@ export class SpeculativeOperationCoordinator {
 		return this.#candidates.size;
 	}
 
+	/** The owning request's private operation lifetime ({@link SpeculativeOperationSink.signal}). */
+	get signal(): AbortSignal | undefined {
+		return this.#signal;
+	}
+
+	#ownerStopped(): boolean {
+		return this.#signal?.aborted === true;
+	}
+
+	/**
+	 * Discards `candidate`, and with it its dependents, because its owner stopped owning the work. The claim yields
+	 * no result: the caller's own start check, under the same owner, decides what happens to the call.
+	 */
+	async #discardForStoppedOwner(candidate: SpeculativeToolCandidate): Promise<undefined> {
+		candidate.claimed = false;
+		await this.#discardCandidate(candidate, "aborted", OWNER_STOPPED);
+		return undefined;
+	}
+
 	register(_contentIndex: number): void {}
 	registerStreamSession(toolCallId: string, session: ToolSpeculationStreamSession): boolean {
-		if (this.#closed || this.#streamSessions.has(toolCallId)) return false;
+		if (this.#closed || this.#ownerStopped() || this.#streamSessions.has(toolCallId)) return false;
 		this.#streamSessions.set(toolCallId, new TrackedStreamSession(session));
 		return true;
 	}
@@ -530,13 +559,17 @@ export class SpeculativeOperationCoordinator {
 
 	async authorizeLaunch(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization> {
 		if (this.#closed) return { allowed: false, reason: "speculation coordinator is closed" };
+		if (this.#ownerStopped()) return { allowed: false, reason: OWNER_STOPPED };
 		const authorize = this.config.host?.authorizeLaunch;
 		if (!authorize) return { allowed: false, reason: "host does not authorize speculative launches" };
+		let authorization: SpeculativeAuthorization;
 		try {
-			return await authorize.call(this.config.host, context);
+			authorization = await authorize.call(this.config.host, context);
 		} catch {
 			return { allowed: false, reason: "host launch authorization failed" };
 		}
+		// The host answered after an await: an owner that stopped meanwhile authorizes no launch.
+		return this.#ownerStopped() ? { allowed: false, reason: OWNER_STOPPED } : authorization;
 	}
 
 	async discardChildren(parentToolCallId: string, reason: string): Promise<void> {
@@ -555,8 +588,10 @@ export class SpeculativeOperationCoordinator {
 	): Promise<SpeculativeRawOutcome | undefined> {
 		if (candidate.claimed || candidate.state === "discarded") return undefined;
 		candidate.dispatchReachedAt = Date.now();
+		if (this.#ownerStopped()) return this.#discardForStoppedOwner(candidate);
 
 		const fingerprintMatches = await candidateMatchesFingerprint(candidate, toolCall, args);
+		if (this.#ownerStopped()) return this.#discardForStoppedOwner(candidate);
 		if (candidate.tool !== tool || !fingerprintMatches) {
 			await this.#discardCandidate(candidate, "fingerprint_mismatch", "final speculation fingerprint changed");
 			return undefined;
@@ -575,6 +610,7 @@ export class SpeculativeOperationCoordinator {
 			await this.#discardCandidate(candidate, "discarded", "speculative execution returned an error");
 			return undefined;
 		}
+		if (this.#ownerStopped()) return this.#discardForStoppedOwner(candidate);
 		const context: SpeculativeCommitContext = { ...this.#createContext(candidate), physicalOutcome };
 		try {
 			if (this.config.host?.validate && !(await this.config.host.validate(context))) {
@@ -582,11 +618,17 @@ export class SpeculativeOperationCoordinator {
 				await this.#discardCandidate(candidate, "discarded", "host validation vetoed speculative result");
 				return undefined;
 			}
-			const commitDefault = async (): Promise<AgentToolResult<unknown>> =>
-				candidate.policy.commit ? candidate.policy.commit(context, physicalOutcome) : physicalOutcome.result;
+			// Host validation and commit await: each resumption consults the owner before the next commit effect, and
+			// the policy commit, the operation's own effect, runs only for an owner that still owns the work.
+			if (this.#ownerStopped()) return await this.#discardForStoppedOwner(candidate);
+			const commitDefault = async (): Promise<AgentToolResult<unknown>> => {
+				this.#signal?.throwIfAborted();
+				return candidate.policy.commit ? candidate.policy.commit(context, physicalOutcome) : physicalOutcome.result;
+			};
 			const decision = this.config.host?.commit
 				? await this.config.host.commit(context, commitDefault)
 				: { kind: "committed" as const, result: await commitDefault() };
+			if (this.#ownerStopped()) return await this.#discardForStoppedOwner(candidate);
 			if (decision.kind === "fallback") {
 				candidate.claimed = false;
 				await this.#discardCandidate(candidate, "discarded", decision.reason);
@@ -605,6 +647,8 @@ export class SpeculativeOperationCoordinator {
 				isError: decision.result.isError === true || physicalOutcome.isError,
 			};
 		} catch (error) {
+			// A commit the owner's stop interrupted is a discard, not a conflict: its dependents are discarded with it.
+			if (this.#ownerStopped()) return this.#discardForStoppedOwner(candidate);
 			const reason = error instanceof Error ? error.message : String(error);
 			candidate.claimed = false;
 			this.#report(candidate, "commit_conflict", reason);
@@ -700,6 +744,10 @@ export class SpeculativeOperationCoordinator {
 			this.ineligible(toolCall, "speculation coordinator is closed", source, parentToolCallId);
 			return undefined;
 		}
+		if (this.#ownerStopped()) {
+			this.ineligible(toolCall, OWNER_STOPPED, source, parentToolCallId);
+			return undefined;
+		}
 		if (this.#candidates.has(definition.candidateId)) {
 			this.ineligible(toolCall, "duplicate speculation candidate ID", source, parentToolCallId);
 			return undefined;
@@ -739,6 +787,10 @@ export class SpeculativeOperationCoordinator {
 			assessment = await policy.assess({ toolCall, args: executionArgs });
 		} catch {
 			this.ineligible(toolCall, "speculation assessment failed", source, parentToolCallId);
+			return undefined;
+		}
+		if (this.#ownerStopped()) {
+			this.ineligible(toolCall, OWNER_STOPPED, source, parentToolCallId);
 			return undefined;
 		}
 		if (!assessment.eligible) {
@@ -810,6 +862,10 @@ export class SpeculativeOperationCoordinator {
 				return undefined;
 			}
 		}
+		if (this.#ownerStopped()) {
+			this.ineligible(toolCall, OWNER_STOPPED, source, parentToolCallId);
+			return undefined;
+		}
 		if (!authorization.allowed) {
 			this.ineligible(toolCall, authorization.reason, source, parentToolCallId);
 			return undefined;
@@ -859,7 +915,9 @@ export class SpeculativeOperationCoordinator {
 	}
 
 	#drain(): void {
-		if (this.#closed) return;
+		// Released work starts only for an owner that still owns it: admission finalization, a commit and a finished
+		// candidate all release through here.
+		if (this.#closed || this.#ownerStopped()) return;
 		for (const candidate of this.#candidates.values()) {
 			if (this.#running >= this.maxInFlight) return;
 			if (candidate.state !== "queued") continue;
@@ -903,9 +961,8 @@ export class SpeculativeOperationCoordinator {
 			0,
 		);
 		this.#running++;
-		const environmentSignal = this.environment?.signal;
-		const signal = environmentSignal
-			? AbortSignal.any([environmentSignal, candidate.controller.signal])
+		const signal = this.#signal
+			? AbortSignal.any([this.#signal, candidate.controller.signal])
 			: candidate.controller.signal;
 		const executionContext: ToolSpeculationExecutionContext = {
 			toolCall: candidate.toolCall,
@@ -924,6 +981,11 @@ export class SpeculativeOperationCoordinator {
 						await this.#discardCandidate(candidate, "discarded", "host declined speculative evidence capture");
 						return;
 					}
+				}
+				// Evidence capture awaited: an owner that stopped meanwhile starts no policy execution.
+				if (this.#ownerStopped()) {
+					await this.#discardCandidate(candidate, "aborted", OWNER_STOPPED);
+					return;
 				}
 				const outcome = await candidate.policy.execute(executionContext, signal);
 				if (candidate.state === "discarded") return;

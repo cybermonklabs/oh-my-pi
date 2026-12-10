@@ -314,3 +314,122 @@ it.each([
 	},
 	SETTLE_TIMEOUT_MS,
 );
+
+const heldCursorRefusals = [
+	["retry-shaped Error", new Error("503 Service Unavailable")],
+	["wire-model-shaped Error", new Error("Connect error not_found: model not found")],
+	["string", "503 Service Unavailable"],
+	["undefined", undefined],
+] as const;
+
+it.each(
+	heldCursorRefusals.flatMap(([kind, refusal]) =>
+		["no cancellation", "refusal first", "cancellation first"].map(order => ({ kind, refusal, order })),
+	),
+)("ends a direct HTTP/1 Cursor held send with $kind and $order", async ({ refusal, order }) => {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const controller = new AbortController();
+	const told: unknown[] = [];
+	const wireRequests: string[] = [];
+	let parked = true;
+	let retryWaits = 0;
+	const response = streamCursor(
+		buildModel({
+			...makeModel("https://cursor-http1.invalid"),
+			id: "gpt-5.6-sol",
+			requestModelId: "gpt-5.6-sol-none",
+		}),
+		context,
+		{
+			apiKey: "not-a-secret",
+			transport: "http1",
+			signal: controller.signal,
+			providerRetryWait: async () => {
+				retryWaits++;
+			},
+			beforeDispatch: () => {
+				if (!parked) return;
+				entered.resolve();
+				return release.promise;
+			},
+			onDispatchRefusal: error => {
+				told.push(error);
+				if (order === "refusal first") controller.abort(new Error("later external cancellation"));
+			},
+			fetch: async (input, init) => {
+				const path = new URL(String(input)).pathname;
+				wireRequests.push(path);
+				if (path === "/agent.v1.AgentService/RunSSE") {
+					fromBinary(
+						BidiRequestIdSchema,
+						readConnectMessage(new Uint8Array(await new Response(init?.body).arrayBuffer())),
+					);
+					return new Response(Buffer.concat([textDeltaFrame("replayed refused turn"), turnEndedFrame()]), {
+						headers: { "content-type": "application/connect+proto" },
+					});
+				}
+				const append = fromBinary(
+					BidiAppendRequestSchema,
+					new Uint8Array(await new Response(init?.body).arrayBuffer()),
+				);
+				fromBinary(AgentClientMessageSchema, append.dataBinary);
+				return new Response(null, { headers: { "content-type": "application/proto" } });
+			},
+		},
+	);
+	const drained = drain(response);
+	await entered.promise;
+	if (order === "cancellation first") controller.abort(new Error("earlier external cancellation"));
+	parked = false;
+	release.reject(refusal);
+	const { result, terminalEvents } = await drained;
+
+	expect({ wireRequests, retryWaits, told }).toEqual({
+		wireRequests: [],
+		retryWaits: 0,
+		told: order === "cancellation first" ? [] : [refusal],
+	});
+	expect(terminalEvents).toEqual(["error"]);
+	expect(result.stopReason).toBe(order === "cancellation first" ? "aborted" : "error");
+});
+
+it("retries a genuine HTTP/1 RunSSE failure and decodes the successful turn (control)", async () => {
+	let runs = 0;
+	let retries = 0;
+	const told: unknown[] = [];
+	const appended: string[] = [];
+	const { result, terminalEvents } = await drain(
+		streamCursor(makeModel("https://cursor-http1-control.invalid"), context, {
+			apiKey: "not-a-secret",
+			transport: "http1",
+			beforeDispatch: () => {},
+			onDispatchRefusal: error => told.push(error),
+			providerRetryWait: async () => {
+				retries++;
+			},
+			fetch: async (input, init) => {
+				if (new URL(String(input)).pathname === "/agent.v1.AgentService/RunSSE") {
+					fromBinary(
+						BidiRequestIdSchema,
+						readConnectMessage(new Uint8Array(await new Response(init?.body).arrayBuffer())),
+					);
+					if (++runs === 1) return new Response(null, { status: 503 });
+					return new Response(Buffer.concat([textDeltaFrame("recovered ordinary failure"), turnEndedFrame()]), {
+						headers: { "content-type": "application/connect+proto" },
+					});
+				}
+				const append = fromBinary(
+					BidiAppendRequestSchema,
+					new Uint8Array(await new Response(init?.body).arrayBuffer()),
+				);
+				appended.push(fromBinary(AgentClientMessageSchema, append.dataBinary).message.case ?? "");
+				return new Response(null, { headers: { "content-type": "application/proto" } });
+			},
+		}),
+	);
+	expect({ runs, retries, told }).toEqual({ runs: 2, retries: 1, told: [] });
+	expect(appended).toContain("runRequest");
+	expect(terminalEvents).toEqual(["done"]);
+	expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "recovered ordinary failure" }));
+});

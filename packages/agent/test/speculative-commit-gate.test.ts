@@ -1,9 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
-import type { AgentContext, AgentLoopConfig, AgentTool } from "@oh-my-pi/pi-agent-core/types";
+import type {
+	AgentContext,
+	AgentLoopConfig,
+	AgentMessage,
+	AgentTool,
+	SpeculativeChildHandle,
+	ToolSpeculationAssessment,
+} from "@oh-my-pi/pi-agent-core/types";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createAssistantMessage, createUserMessage, refusalOwner, refusalResponse } from "./helpers";
 
 const schema = type({ path: "string" });
 
@@ -184,5 +193,237 @@ describe("speculative commit gate", () => {
 		expect(grandchildOutcome?.kind).toBe("result");
 		expect(speculativeExecutions).toEqual(["/tmp/parent.txt", childArgs.path, "/tmp/grandchild.txt"]);
 		await coordinator.close("test complete");
+	});
+});
+
+describe("speculation uses the captured refusal authority", () => {
+	for (const path of ["terminal event", "trailing result"] as const) {
+		it.each([
+			["Error", new Error("approval's preparation refused")],
+			["string", "approval's preparation refused"],
+			["undefined", undefined],
+		] as const)(
+			`does not release speculative work after %s while approval waits on the ${path}`,
+			async (_label, refusal) => {
+				const { tool, speculativeExecutions, ordinaryExecutions } = setup();
+				const { owner, refuse } = refusalOwner();
+				const approving = Promise.withResolvers<void>();
+				const approve = Promise.withResolvers<void>();
+				const message = createAssistantMessage(
+					[{ type: "toolCall", id: "approval-parent", name: tool.name, arguments: { path: "/tmp/approved" } }],
+					"toolUse",
+				);
+				const call = message.content[0];
+				if (call?.type !== "toolCall") throw new Error("missing parent call");
+				const response = refusalResponse(message, path);
+				const running = agentLoop(
+					[createUserMessage("read after approval")],
+					{ systemPrompt: [""], messages: [], tools: [tool] },
+					{
+						model: createMockModel({ responses: [] }).model,
+						convertToLlm: messages => messages as Message[],
+						runRefusal: () => owner,
+						beforeToolCall: async () => {
+							approving.resolve();
+							await approve.promise;
+						},
+						speculativeToolExecution: {
+							enabled: true,
+							host: { authorize: () => ({ allowed: true, deferBeforeToolCall: true }) },
+						},
+					},
+					undefined,
+					() => response,
+				)
+					.result()
+					.then(
+						messages => ({ kind: "result" as const, messages }),
+						error => ({ kind: "refusal" as const, error }),
+					);
+				try {
+					await approving.promise;
+					refuse(refusal);
+					approve.resolve();
+					const outcome = await running;
+					expect(speculativeExecutions).toEqual([]);
+					expect(ordinaryExecutions).toEqual([]);
+					expect(outcome).toEqual({ kind: "refusal", error: refusal });
+					if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+				} finally {
+					approve.resolve();
+					await running;
+				}
+			},
+		);
+	}
+
+	for (const boundary of [
+		"assessment",
+		"authorization",
+		"evidence capture",
+		"host validation",
+		"host commit",
+		"dependency release",
+	] as const) {
+		it(`starts no new execution or commit after refusal during ${boundary}`, async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { owner, refuse } = refusalOwner();
+			const effectsAfterRefusal: string[] = [];
+			const executions: string[] = [];
+			const commits: string[] = [];
+			const gate = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const tool: AgentTool<typeof schema> = {
+				name: "read",
+				label: "Read",
+				description: "Records speculative execution and commit effects",
+				parameters: schema,
+				speculation: {
+					finalized: {
+						async assess({ args }): Promise<ToolSpeculationAssessment> {
+							if (boundary === "assessment" && args.path === "/tmp/parent") await gate();
+							return { eligible: true, effect: { kind: "pure" } };
+						},
+						async execute({ toolCall }) {
+							executions.push(toolCall.id);
+							if (owner.refusal) effectsAfterRefusal.push(`execute ${toolCall.id}`);
+							return {
+								kind: "result",
+								result: { content: [{ type: "text", text: `snapshot ${toolCall.id}` }] },
+								isError: false,
+							};
+						},
+						async commit({ toolCall }, outcome) {
+							commits.push(toolCall.id);
+							if (owner.refusal) effectsAfterRefusal.push(`policy commit ${toolCall.id}`);
+							return outcome.result;
+						},
+					},
+				},
+				async execute() {
+					throw new Error("the coordinator fixture must not use ordinary execution");
+				},
+			};
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+			const loopConfig: AgentLoopConfig = {
+				model: createMockModel({ responses: [] }).model,
+				convertToLlm: messages => messages as Message[],
+				runRefusal: () => owner,
+			};
+			const coordinator = new SpeculativeOperationCoordinator(
+				{
+					enabled: true,
+					host: {
+						async authorize({ candidateId }) {
+							if (owner.refusal) effectsAfterRefusal.push(`authorize ${candidateId}`);
+							if (boundary === "authorization" && candidateId === "parent") await gate();
+							return { allowed: true };
+						},
+						async captureEvidence({ candidateId }) {
+							if (boundary === "evidence capture" && candidateId === "parent") await gate();
+							return true;
+						},
+						async validate({ candidateId }) {
+							if (boundary === "host validation" && candidateId === "parent") await gate();
+							return true;
+						},
+						async commit({ candidateId, physicalOutcome }, commitDefault) {
+							if (owner.refusal) effectsAfterRefusal.push(`host commit ${candidateId}`);
+							if (
+								(boundary === "host commit" || boundary === "dependency release") &&
+								candidateId === "parent"
+							) {
+								await gate();
+							}
+							return {
+								kind: "committed",
+								result: boundary === "dependency release" ? physicalOutcome.result : await commitDefault(),
+							};
+						},
+					},
+				},
+				{ context, loopConfig, signal: owner.refusalSignal },
+			);
+			let parent: SpeculativeChildHandle | undefined;
+			let child: SpeculativeChildHandle | undefined;
+			let commit: Promise<unknown> | undefined;
+			const admission = coordinator.admit({
+				candidateId: "parent",
+				parentToolCallId: "outer",
+				dependencies: [],
+				toolCall: { type: "toolCall", id: "parent", name: tool.name, arguments: { path: "/tmp/parent" } },
+				tool,
+				source: "eval_shadow",
+			});
+			try {
+				if (boundary === "host validation" || boundary === "host commit" || boundary === "dependency release") {
+					parent = await admission;
+					await parent?.outcome;
+					child = await coordinator.admit({
+						candidateId: "child",
+						parentToolCallId: "outer",
+						dependencies: ["parent"],
+						toolCall: { type: "toolCall", id: "child", name: tool.name, arguments: { path: "/tmp/child" } },
+						tool,
+						source: "eval_shadow",
+					});
+					commit = parent?.commit({ path: "/tmp/parent" }).catch(error => ({ error }));
+				}
+				await entered.promise;
+				refuse(new Error(`refused during ${boundary}`));
+				release.resolve();
+				parent ??= await admission;
+				await commit;
+				await parent?.outcome.catch(() => undefined);
+				await coordinator.close("request refused");
+				await child?.outcome.catch(() => undefined);
+				expect(effectsAfterRefusal).toEqual([]);
+				if (boundary === "assessment" || boundary === "authorization" || boundary === "evidence capture") {
+					expect(executions).toEqual([]);
+				} else {
+					expect(executions).toEqual(["parent"]);
+				}
+				expect(commits).toEqual([]);
+			} finally {
+				release.resolve();
+				await admission;
+				await commit;
+				await coordinator.close("test complete");
+			}
+		});
+	}
+
+	it("uses ordinary execution after a genuine host-commit fallback", async () => {
+		const { tool, speculativeExecutions, ordinaryExecutions } = setup();
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "fallback", name: tool.name, arguments: { path: "/tmp/fallback" } }] },
+				{ content: ["done"] },
+			],
+		});
+		const result: AgentMessage[] = await agentLoop(
+			[createUserMessage("read")],
+			context,
+			{
+				model: mock.model,
+				convertToLlm: messages => messages as Message[],
+				speculativeToolExecution: {
+					enabled: true,
+					host: {
+						authorize: () => ({ allowed: true }),
+						commit: async () => ({ kind: "fallback", reason: "genuine host conflict" }),
+					},
+				},
+			},
+			undefined,
+			mock.stream,
+		).result();
+		expect(speculativeExecutions).toEqual(["/tmp/fallback"]);
+		expect(ordinaryExecutions).toEqual(["/tmp/fallback"]);
+		expect(result.find(message => message.role === "toolResult")).toMatchObject({ isError: false });
 	});
 });

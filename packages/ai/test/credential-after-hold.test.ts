@@ -15,6 +15,7 @@ import {
 	WORKOS_TOKEN,
 } from "./helpers/factory-droid";
 import { afterMicrotasks, nextTurn, PROBE_MAX_DEPTH, ProbedGate } from "./helpers/probed-gate";
+import { settle } from "./helpers/settle";
 
 /**
  * Round 3 of the PR #17399 review (R3-5) found a request authorized before its
@@ -33,17 +34,6 @@ const PAUSE_MS = 10 * 60_000;
 /** Well inside the reuse window: a pause this short re-resolves nothing. */
 const SHORT_PAUSE_MS = 5_000;
 const SOURCE_ID = "credential-after-hold-test";
-
-const realSetImmediate = globalThis.setImmediate;
-
-/** Lets every pending async chain run to its next I/O wait. */
-async function settle(): Promise<void> {
-	for (let round = 0; round < 25; round++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		realSetImmediate(resolve);
-		await promise;
-	}
-}
 
 /** Lets the async chains run until `ready` holds; a cold provider module load takes real time. */
 async function settleUntil(ready: () => boolean): Promise<void> {

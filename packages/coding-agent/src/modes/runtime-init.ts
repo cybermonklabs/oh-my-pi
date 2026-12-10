@@ -265,7 +265,7 @@ export function createExtensionAgentActions(
 			const resolvedId = resolveCurrent(id, getScopeSessionFile?.() ?? null);
 			if (!inScope(resolvedId)) throw new Error(`Agent "${id}" is not visible to this session.`);
 			const liveSession = await AgentLifecycleManager.global().ensureLive(resolvedId, coldRevive);
-			await liveSession.prompt(text, { streamingBehavior: agentOptions?.deliverAs ?? "steer" });
+			await liveSession.prompt(text, { streamingBehavior: agentOptions?.deliverAs ?? "steer", origin: "inside" });
 		},
 	};
 }

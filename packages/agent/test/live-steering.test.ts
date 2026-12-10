@@ -1,7 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
+import { agentLoop, agentLoopContinue } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type {
 	AgentContext,
 	AgentEvent,
@@ -11,13 +11,21 @@ import type {
 	AgentToolContext,
 	StreamFn,
 } from "@oh-my-pi/pi-agent-core/types";
-import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, LiveSteering, Message } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { AssistantMessageEventStream, type EventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { createAssistantMessage, createUserMessage } from "./helpers";
+import { BasicTracerProvider } from "@opentelemetry/sdk-trace-base";
+import {
+	createAssistantMessage,
+	createHarmonyMitigationModel,
+	createUserMessage,
+	refusalOwner,
+	refusalResponse,
+} from "./helpers";
 
 /** Marks user text so tests can see the provider received the converted view. */
 function convertToLlm(messages: AgentMessage[]): Message[] {
@@ -636,4 +644,662 @@ describe("agent live steering a dispatch hold refused", () => {
 			calls: 1,
 		});
 	});
+});
+
+function observeRefusalRun(run: EventStream<AgentEvent, AgentMessage[]>, onEvent?: (event: AgentEvent) => void) {
+	const events: AgentEvent[] = [];
+	const drained = (async () => {
+		try {
+			for await (const event of run) {
+				events.push(event);
+				onEvent?.(event);
+			}
+		} catch {
+			// result() below captures the original rejection, including undefined.
+		}
+	})();
+	const outcome = run.result().then(
+		messages => ({ kind: "result" as const, messages }),
+		error => ({ kind: "refusal" as const, error }),
+	);
+	return { events, settled: outcome.then(async result => (await drained, result)) };
+}
+
+const refusalValues = [
+	["Error", new Error("preparation held for review")],
+	["string", "preparation held for review"],
+	["undefined", undefined],
+] as const;
+
+describe("opening failures after an accepted run refusal", () => {
+	it.each(refusalValues)(
+		"does not mark an Agent's accepted %s refusal as missing credentials",
+		async (_kind, refusal) => {
+			const { owner, refuse } = refusalOwner();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const mock = createMockModel({ responses: [{ content: ["later explicit request"] }] });
+			const agent = new Agent({
+				initialState: { model: mock.model, systemPrompt: [""], tools: [] },
+				streamFn: mock.stream,
+			});
+			agent.runRefusal = () => owner;
+			agent.setRouteHook(async () => {
+				entered.resolve();
+				await release.promise;
+				throw new AIError.CredentialUnavailableError("key command temporarily unavailable");
+			});
+			const running = agent.prompt("request refused while its route waits");
+			await entered.promise;
+			refuse(refusal);
+			release.resolve();
+			await running;
+			const failed = agent.state.messages.at(-1);
+			if (failed?.role !== "assistant") throw new Error("Expected the Agent's terminal assistant message");
+
+			expect({
+				text: failed.errorMessage,
+				credentialRecovery: failed.credentialUnavailable === true,
+				errorId: failed.errorId,
+				providerCalls: mock.calls.length,
+			}).toEqual({
+				text: refusal instanceof Error ? refusal.message : String(refusal),
+				credentialRecovery: false,
+				errorId: undefined,
+				providerCalls: 0,
+			});
+
+			agent.runRefusal = undefined;
+			agent.setRouteHook(undefined);
+			await agent.prompt("new explicit request");
+			expect(mock.calls).toHaveLength(1);
+			expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		},
+	);
+
+	it("keeps genuine missing credentials recoverable for an Agent (control)", async () => {
+		const mock = createMockModel({ responses: [{ content: ["credentials recovered"] }] });
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: [""], tools: [] },
+			streamFn: mock.stream,
+		});
+		agent.setRouteHook(async () => {
+			throw new AIError.CredentialUnavailableError("key command temporarily unavailable");
+		});
+		await agent.prompt("request awaiting credentials");
+		const failed = agent.state.messages.at(-1);
+		if (failed?.role !== "assistant") throw new Error("Expected a credential failure from the Agent");
+		expect(failed.credentialUnavailable).toBe(true);
+		expect(failed.errorId).toBeDefined();
+		expect(mock.calls).toHaveLength(0);
+		agent.setRouteHook(undefined);
+		await agent.prompt("explicit request after credentials recover");
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	for (const route of ["opening steering", "stopped route"] as const) {
+		for (const order of ["refusal first", "cancellation first"] as const) {
+			const values = order === "cancellation first" ? refusalValues.slice(0, 1) : refusalValues;
+			it.each(values)(`restores %s after ${route}'s record-only cleanup with ${order}`, async (_kind, refusal) => {
+				const controller = new AbortController();
+				const { owner, refuse } = refusalOwner(controller.signal);
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const raw = new Error("queued preparation failed before record-only cleanup");
+				const mock = createMockModel({ responses: [{ content: ["must not be sent"] }] });
+				const config: AgentLoopConfig = {
+					model: mock.model,
+					convertToLlm,
+					runRefusal: () => owner,
+					chooseRoute:
+						route === "stopped route"
+							? async () => ({ blocked: { code: "no_route", reason: "no route available" } })
+							: undefined,
+					getSteeringMessages: async () => {
+						entered.resolve();
+						await release.promise;
+						throw raw;
+					},
+					isUndeliveredQueuedMessage: () => false,
+					prepareInputMessages: () => {
+						// This callback is record-only cleanup, after the dequeue error was caught.
+						refuse(refusal);
+						if (order === "refusal first") controller.abort(new Error("cancellation after refusal"));
+						return null;
+					},
+				};
+				const observed = observeRefusalRun(
+					agentLoop(
+						[createUserMessage("opening request")],
+						{ systemPrompt: [""], messages: [], tools: [] },
+						config,
+						controller.signal,
+						mock.stream,
+					),
+				);
+				await entered.promise;
+				if (order === "cancellation first") controller.abort(new Error("cancellation before refusal"));
+				release.resolve();
+				const outcome = await observed.settled;
+
+				if (order === "refusal first") {
+					expect(outcome).toEqual({ kind: "refusal", error: refusal });
+				} else {
+					expect(outcome.kind).toBe("result");
+					expect(owner.refusal).toBeUndefined();
+				}
+				expect(mock.calls).toHaveLength(0);
+			});
+		}
+	}
+});
+
+describe("refusal accepted during call finalization", () => {
+	for (const path of ["terminal event", "trailing result"] as const) {
+		for (const finalizer of ["telemetry", "cursor results"] as const) {
+			for (const stopReason of ["error", "aborted", "stop", "toolUse"] as const) {
+				for (const order of ["refusal first", "refusal then cancellation", "cancellation first"] as const) {
+					const values = order === "cancellation first" ? refusalValues.slice(0, 1) : refusalValues;
+					it.each(values)(
+						`keeps %s at ${path} / ${finalizer} / ${stopReason} / ${order}`,
+						async (_label, refusal) => {
+							const external = new AbortController();
+							const { owner, refuse } = refusalOwner(external.signal);
+							const finalizing = Promise.withResolvers<void>();
+							const releaseFinalizer = Promise.withResolvers<void>();
+							const preparation = Promise.withResolvers<AgentMessage[]>();
+							const preparing = Promise.withResolvers<void>();
+							const preparationSettled = Promise.withResolvers<void>();
+							const toolStarts: string[] = [];
+							const tool: AgentTool = {
+								name: "record",
+								label: "Record",
+								description: "Records an observable tool effect",
+								parameters: type({}),
+								async execute(id) {
+									toolStarts.push(id);
+									return { content: [{ type: "text", text: "effect completed" }] };
+								},
+							};
+							const message = {
+								...createAssistantMessage(
+									stopReason === "toolUse"
+										? [{ type: "toolCall", id: "final-call", name: tool.name, arguments: {} }]
+										: [{ type: "text", text: "provider result" }],
+									stopReason,
+								),
+								...(stopReason === "error" ? { errorMessage: "genuine provider error" } : {}),
+							};
+							let providerOpened = false;
+							let preparationTaken = false;
+							let turnsAfterRefusal = 0;
+							let yieldsAfterRefusal = 0;
+							let calls = 0;
+							let assistantEndsAfterRefusal = 0;
+							let runContext: AgentContext | undefined;
+							const tracerProvider = new BasicTracerProvider();
+							const streamFn: StreamFn = async (_model, _context, options) => {
+								calls++;
+								providerOpened = true;
+								if (!options?.liveSteering || !options.signal) throw new Error("missing live steering");
+								void options.liveSteering.claim(options.signal).finally(preparationSettled.resolve);
+								if (finalizer === "cursor results") {
+									void options.cursorOnToolResult?.({
+										role: "toolResult",
+										toolCallId: "server-call",
+										toolName: "server-tool",
+										content: [{ type: "text", text: "server result" }],
+										isError: false,
+										timestamp: Date.now(),
+									});
+								}
+								return refusalResponse(message, path);
+							};
+							const config: AgentLoopConfig = {
+								model: createMockModel({ responses: [] }).model,
+								convertToLlm,
+								runRefusal: () => owner,
+								syncContextBeforeModelCall: context => {
+									runContext = context;
+									if (finalizer !== "cursor results") return;
+									context.messages = new Proxy(context.messages, {
+										set(messages, key, value: unknown) {
+											const stored = Reflect.set(messages, key, value);
+											// The finalized assistant replaces the streamed partial immediately
+											// before the loop joins the outstanding server-result transform.
+											if (
+												value !== message &&
+												typeof value === "object" &&
+												value !== null &&
+												"role" in value &&
+												value.role === "assistant"
+											) {
+												finalizing.resolve();
+											}
+											return stored;
+										},
+									});
+								},
+								getSteeringMessages: async () => {
+									if (!providerOpened || preparationTaken) return [];
+									preparationTaken = true;
+									preparing.resolve();
+									try {
+										return await preparation.promise;
+									} catch (error) {
+										refuse(error);
+										throw error;
+									}
+								},
+								waitForSteeringMessages: async () => {},
+								cursorOnToolResult: async () => {
+									await releaseFinalizer.promise;
+								},
+								telemetry: {
+									tracer: tracerProvider.getTracer("refusal-finalization"),
+									onChatUsage: async () => {
+										if (finalizer !== "telemetry") return;
+										finalizing.resolve();
+										await releaseFinalizer.promise;
+									},
+								},
+								onTurnEnd: () => {
+									if (owner.refusal) turnsAfterRefusal++;
+								},
+								onBeforeYield: () => {
+									if (owner.refusal) yieldsAfterRefusal++;
+								},
+							};
+							const observed = observeRefusalRun(
+								agentLoop(
+									[createUserMessage("start")],
+									{ systemPrompt: [""], messages: [], tools: [tool] },
+									config,
+									external.signal,
+									streamFn,
+								),
+								event => {
+									if (owner.refusal && event.type === "message_end" && event.message.role === "assistant") {
+										assistantEndsAfterRefusal++;
+									}
+								},
+							);
+							try {
+								await preparing.promise;
+								await finalizing.promise;
+								if (order === "cancellation first") external.abort("external cancellation");
+								preparation.reject(refusal);
+								await preparationSettled.promise;
+								if (order === "refusal then cancellation") external.abort("later cancellation");
+								releaseFinalizer.resolve();
+								const outcome = await observed.settled;
+								if (order === "cancellation first") {
+									expect(owner.refusal).toBeUndefined();
+									expect(outcome.kind).toBe("result");
+									expect(toolStarts).toEqual([]);
+								} else {
+									if (finalizer === "cursor results") {
+										expect(assistantEndsAfterRefusal).toBe(0);
+										expect(
+											runContext?.messages.some(
+												message => message.role === "toolResult" && message.toolCallId === "server-call",
+											),
+										).toBe(true);
+									}
+									expect(outcome).toEqual({ kind: "refusal", error: refusal });
+									if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+									expect({ turnsAfterRefusal, yieldsAfterRefusal, toolStarts }).toEqual({
+										turnsAfterRefusal: 0,
+										yieldsAfterRefusal: 0,
+										toolStarts: [],
+									});
+									expect(observed.events.some(event => event.type === "agent_end")).toBe(false);
+								}
+								if (order !== "cancellation first") expect(calls).toBe(1);
+							} finally {
+								preparation.resolve([]);
+								releaseFinalizer.resolve();
+								await observed.settled;
+								await tracerProvider.shutdown();
+							}
+						},
+					);
+				}
+			}
+		}
+	}
+
+	it.each(refusalValues)("ignores late %s during cancellation's aborted-stream finalizer", async (_label, refusal) => {
+		const abortProvider = new AbortController();
+		const { owner, refuse } = refusalOwner(abortProvider.signal);
+		const finalizing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const opened = Promise.withResolvers<void>();
+		const tracerProvider = new BasicTracerProvider();
+		const observed = observeRefusalRun(
+			agentLoop(
+				[createUserMessage("start")],
+				{ systemPrompt: [""], messages: [], tools: [] },
+				{
+					model: createMockModel({ responses: [] }).model,
+					convertToLlm,
+					runRefusal: () => owner,
+					telemetry: {
+						tracer: tracerProvider.getTracer("refusal-aborted-finalization"),
+						onChatUsage: async () => {
+							finalizing.resolve();
+							await release.promise;
+						},
+					},
+				},
+				abortProvider.signal,
+				() => {
+					opened.resolve();
+					return new AssistantMessageEventStream();
+				},
+			),
+		);
+		try {
+			await opened.promise;
+			abortProvider.abort("provider stream cancelled");
+			await finalizing.promise;
+			refuse(refusal);
+			release.resolve();
+			const outcome = await observed.settled;
+			expect(owner.refusal).toBeUndefined();
+			expect(outcome.kind).toBe("result");
+			if (outcome.kind === "result") {
+				expect(outcome.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			}
+		} finally {
+			release.resolve();
+			await observed.settled;
+			await tracerProvider.shutdown();
+		}
+	});
+
+	for (const hook of ["turn end", "before yield", "pre-model stop", "replay turn end"] as const) {
+		it.each(refusalValues)(`keeps %s accepted during the ${hook} run exit`, async (_label, refusal) => {
+			const { owner, refuse } = refusalOwner();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const gate = async () => {
+				entered.resolve();
+				await release.promise;
+			};
+			const mock = createMockModel({
+				provider: hook === "pre-model stop" ? "openai-codex" : "mock",
+				responses: [
+					{ content: [hook === "pre-model stop" ? "Some prose. analysis to=functions.edit code" : "done"] },
+				],
+			});
+			let gateCalls = 0;
+			const tool: AgentTool = {
+				name: "completed",
+				label: "Completed",
+				description: "Completes a replayed call",
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: "completed result" }] };
+				},
+			};
+			const config: AgentLoopConfig = {
+				model: hook === "pre-model stop" ? createHarmonyMitigationModel() : mock.model,
+				convertToLlm,
+				runRefusal: () => owner,
+				endsRunAfterTurn: () => hook !== "before yield",
+				onTurnEnd: hook !== "before yield" ? gate : undefined,
+				onBeforeYield: hook === "before yield" ? gate : undefined,
+				beforeModelCall:
+					hook === "pre-model stop"
+						? () => (++gateCalls > 1 ? { stop: true, reason: "budget" } : undefined)
+						: undefined,
+			};
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [tool] };
+			if (hook === "replay turn end") {
+				context.messages.push(
+					createUserMessage("start"),
+					createAssistantMessage(
+						[{ type: "toolCall", id: "replayed", name: tool.name, arguments: {} }],
+						"toolUse",
+					),
+				);
+			}
+			const observed = observeRefusalRun(
+				hook === "replay turn end"
+					? agentLoopContinue(context, config, undefined, mock.stream)
+					: agentLoop([createUserMessage("start")], context, config, undefined, mock.stream),
+			);
+			try {
+				await entered.promise;
+				refuse(refusal);
+				release.resolve();
+				expect(await observed.settled).toEqual({ kind: "refusal", error: refusal });
+				expect(observed.events.some(event => event.type === "agent_end")).toBe(false);
+			} finally {
+				release.resolve();
+				await observed.settled;
+			}
+		});
+	}
+
+	it("does not attach an old live preparation's late refusal to the next explicit request", async () => {
+		const first = refusalOwner();
+		const next = refusalOwner();
+		let current = first;
+		const latePreparation = Promise.withResolvers<AgentMessage[]>();
+		const preparationSettled = Promise.withResolvers<void>();
+		const nextOpened = Promise.withResolvers<AbortSignal>();
+		const finishNext = Promise.withResolvers<void>();
+		const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["next"] }] });
+		let providerOpened = false;
+		let preparationTaken = false;
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm,
+			runRefusal: () => current.owner,
+			waitForSteeringMessages: async () => {},
+			getSteeringMessages: async () => {
+				if (!providerOpened || preparationTaken) return [];
+				preparationTaken = true;
+				const captured = current;
+				try {
+					return await latePreparation.promise;
+				} catch (error) {
+					captured.refuse(error);
+					throw error;
+				}
+			},
+		};
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		await agentLoop(
+			[createUserMessage("first request")],
+			context,
+			config,
+			undefined,
+			(model, llmContext, options) => {
+				providerOpened = true;
+				if (!options?.liveSteering || !options.signal) throw new Error("missing live steering");
+				void options.liveSteering.claim(options.signal).finally(preparationSettled.resolve);
+				return mock.stream(model, llmContext, options);
+			},
+		).result();
+		current = next;
+		const running = agentLoop(
+			[createUserMessage("later explicit request")],
+			context,
+			config,
+			undefined,
+			async (model, llmContext, options) => {
+				if (!options?.signal) throw new Error("missing successor lifetime");
+				nextOpened.resolve(options.signal);
+				await finishNext.promise;
+				return mock.stream(model, llmContext, options);
+			},
+		).result();
+		try {
+			const signal = await nextOpened.promise;
+			latePreparation.reject(new Error("old preparation refused"));
+			await preparationSettled.promise;
+			expect(next.owner.refusal).toBeUndefined();
+			expect(signal.aborted).toBe(false);
+			finishNext.resolve();
+			expect((await running).at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			expect(mock.calls).toHaveLength(2);
+		} finally {
+			latePreparation.resolve([]);
+			finishNext.resolve();
+			await running;
+		}
+	});
+});
+
+describe("refusal at the ordinary tool start boundary", () => {
+	for (const replay of [false, true]) {
+		for (const boundary of ["pause", "context callback"] as const) {
+			it.each(refusalValues)(
+				`pairs unstarted ${replay ? "replayed" : "streamed"} tools after refusal at ${boundary} with %s`,
+				async (_label, refusal) => {
+					const { owner, refuse } = refusalOwner();
+					const parked = Promise.withResolvers<void>();
+					const starts: string[] = [];
+					const tool: AgentTool = {
+						name: "effect",
+						label: "Effect",
+						description: "Records an effect which refusal must prevent",
+						parameters: type({}),
+						concurrency: "exclusive",
+						async execute(id) {
+							starts.push(id);
+							return { content: [{ type: "text", text: `completed ${id}` }] };
+						},
+					};
+					const calls = ["first", "second"].map(id => ({
+						type: "toolCall" as const,
+						id,
+						name: tool.name,
+						arguments: {},
+					}));
+					const message = createAssistantMessage(calls, "toolUse");
+					const mock = createMockModel({ responses: [{ content: ["done"] }] });
+					let contextCalls = 0;
+					const config: AgentLoopConfig = {
+						model: mock.model,
+						convertToLlm,
+						runRefusal: () => owner,
+						onPauseChange: paused => {
+							if (paused) parked.resolve();
+						},
+						beforeToolCall: () => {
+							if (boundary === "pause") agentPauseGate.pause();
+						},
+						getToolContext: () => {
+							contextCalls++;
+							if (boundary === "context callback") refuse(refusal);
+							return {} as AgentToolContext;
+						},
+					};
+					const context: AgentContext = {
+						systemPrompt: [""],
+						messages: replay ? [createUserMessage("start"), message] : [],
+						tools: [tool],
+					};
+					const observed = observeRefusalRun(
+						replay
+							? agentLoopContinue(context, config, undefined, mock.stream)
+							: agentLoop([createUserMessage("start")], context, config, undefined, () =>
+									refusalResponse(message, "terminal event"),
+								),
+					);
+					try {
+						if (boundary === "pause") {
+							await parked.promise;
+							refuse(refusal);
+							agentPauseGate.resume();
+						}
+						const outcome = await observed.settled;
+						expect(starts).toEqual([]);
+						expect(outcome).toEqual({ kind: "refusal", error: refusal });
+						if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+						const results = observed.events.flatMap(event =>
+							event.type === "message_end" && event.message.role === "toolResult" ? [event.message] : [],
+						);
+						expect(results.map(result => [result.toolCallId, result.isError])).toEqual([
+							["first", true],
+							["second", true],
+						]);
+						if (boundary === "context callback") expect(contextCalls).toBe(1);
+					} finally {
+						agentPauseGate.resume();
+						await observed.settled;
+					}
+				},
+			);
+		}
+	}
+
+	it.each(refusalValues)(
+		"preserves a tool that started first and prevents the next exclusive start with %s",
+		async (_label, refusal) => {
+			const { owner, refuse } = refusalOwner();
+			const started = Promise.withResolvers<void>();
+			const complete = Promise.withResolvers<void>();
+			const starts: string[] = [];
+			const tool: AgentTool = {
+				name: "effect",
+				label: "Effect",
+				description: "Records completed effects across refusal",
+				parameters: type({}),
+				concurrency: "exclusive",
+				async execute(id) {
+					starts.push(id);
+					started.resolve();
+					await complete.promise;
+					return { content: [{ type: "text", text: `completed ${id}` }] };
+				},
+			};
+			const mock = createMockModel({
+				responses: [
+					{
+						content: ["first", "second"].map(id => ({
+							type: "toolCall" as const,
+							id,
+							name: tool.name,
+							arguments: {},
+						})),
+					},
+					{ content: ["done"] },
+				],
+			});
+			const observed = observeRefusalRun(
+				agentLoop(
+					[createUserMessage("start")],
+					{ systemPrompt: [""], messages: [], tools: [tool] },
+					{ model: mock.model, convertToLlm, runRefusal: () => owner },
+					undefined,
+					mock.stream,
+				),
+			);
+			try {
+				await started.promise;
+				refuse(refusal);
+				complete.resolve();
+				const outcome = await observed.settled;
+				expect(starts).toEqual(["first"]);
+				expect(outcome).toEqual({ kind: "refusal", error: refusal });
+				if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+				const results = observed.events.flatMap(event =>
+					event.type === "message_end" && event.message.role === "toolResult" ? [event.message] : [],
+				);
+				expect(results.map(result => [result.toolCallId, result.isError])).toEqual([
+					["first", false],
+					["second", true],
+				]);
+				expect(results[0]?.content).toEqual([{ type: "text", text: "completed first" }]);
+			} finally {
+				complete.resolve();
+				await observed.settled;
+			}
+		},
+	);
 });

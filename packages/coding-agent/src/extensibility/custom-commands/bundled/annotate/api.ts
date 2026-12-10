@@ -10,6 +10,7 @@ import type {
 	ExtensionContext,
 } from "../../../../extensibility/extensions/types";
 import type { SendUserMessageOptions } from "../../../../session/agent-session";
+import type { InputOrigin } from "../../../../session/agent-session-types";
 import { splitTextLines } from "@oh-my-pi/pi-tui/overlays/annotation-overlay";
 import type {
 	CodeReviewAnnotation,
@@ -155,13 +156,17 @@ function deliver(
 	text: string | undefined,
 	review: boolean,
 	requested: AnnotationDelivery = "auto",
+	origin?: InputOrigin,
 ): AnnotationResult["delivered"] {
 	if (text === undefined || requested === "none") return "none";
 	const tuiEditor = ctx.mode === "tui" && ctx.hasUI && ctx.ui.supportsEditor === true;
 	const channel = requested === "auto" ? (review || !tuiEditor ? "send" : "paste") : requested;
 	if (channel === "send") {
 		// Queue behind a running turn instead of steering into it.
-		sendUserMessage(text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
+		sendUserMessage(
+			text,
+			ctx.isIdle() ? (origin ? { origin } : undefined) : { deliverAs: "followUp", ...(origin && { origin }) },
+		);
 		return "send";
 	}
 	if (!ctx.hasUI || ctx.ui.supportsEditor !== true) {
@@ -228,7 +233,7 @@ export function createAnnotationsAPI(
 				return {
 					kind: "text",
 					text,
-					delivered: deliver(ctx, sendUserMessage, text, false, request.deliver),
+					delivered: deliver(ctx, sendUserMessage, text, false, request.deliver, "outside"),
 					review: false,
 					annotations: result.annotations,
 					...(result.editedText === undefined ? {} : { editedText: result.editedText }),
@@ -244,7 +249,7 @@ export function createAnnotationsAPI(
 			return {
 				kind: "diff",
 				text,
-				delivered: deliver(ctx, sendUserMessage, text, review, request.deliver),
+				delivered: deliver(ctx, sendUserMessage, text, review, request.deliver, "outside"),
 				review,
 				annotations: result.annotations,
 			};

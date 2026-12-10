@@ -3,7 +3,7 @@ import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
-import { recordDispatchRefusal, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { recordDispatchRefusal, tellListener, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
@@ -583,7 +583,7 @@ async function resolveMnemopiProviderOptions(
 			} catch (error) {
 				// The memory or its session went away while the call was held, or the hold refused the call: a
 				// refusal all the same, which the operation that asked hears of (`opts.onDispatchRefusal`).
-				recordDispatchRefusal(undefined, opts?.onDispatchRefusal).refuse(error);
+				tellListener(opts?.onDispatchRefusal, error);
 				return null;
 			}
 			const signal =

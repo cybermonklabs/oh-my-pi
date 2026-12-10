@@ -17,6 +17,11 @@ import {
 	type SpeculativeOperationSink,
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core/types";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -26,10 +31,13 @@ import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
+import { SpawnRun } from "@oh-my-pi/pi-coding-agent/task/spawn-run";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
+import { createAssistantMessage, createUserMessage, refusalOwner } from "../../../agent/test/helpers";
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -170,14 +178,13 @@ describe("task speculative launch", () => {
 			const id = options.id ?? "?";
 			const events = spawn(id);
 			startedIds.add(id);
-			options.signal?.addEventListener(
-				"abort",
-				() => {
-					events.aborted.resolve();
-					events.release.resolve();
-				},
-				{ once: true },
-			);
+			const abort = () => {
+				events.aborted.resolve();
+				events.release.resolve();
+			};
+			// A discarded launch can reach this fake executor with cancellation already set.
+			if (options.signal?.aborted) abort();
+			else options.signal?.addEventListener("abort", abort, { once: true });
 			events.started.resolve();
 			await events.release.promise;
 			return makeResult(id);
@@ -538,6 +545,203 @@ describe("task speculative launch", () => {
 		// launcher that reaches the executor synchronously.
 		expect(result.isError).toBe(true);
 	});
+
+	const launchRefusalValues = [
+		["Error", new Error("preparation refused during streamed launch")],
+		["string", "preparation refused during streamed launch"],
+		["undefined", undefined],
+	] as const;
+
+	async function startOwnedTaskStream(
+		boundary: "first authorization" | "second authorization" | "started first" | "late open",
+	) {
+		const discardedRuns: Promise<unknown>[] = [];
+		const discard = SpawnRun.prototype.discard;
+		vi.spyOn(SpawnRun.prototype, "discard").mockImplementation(function (
+			this: SpawnRun,
+			reason: string,
+			abortReason?: unknown,
+		) {
+			discardedRuns.push(this.result);
+			discard.call(this, reason, abortReason);
+		});
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		managers.push(manager);
+		const tool = await TaskTool.create(createSession(manager));
+		const { owner, refuse } = refusalOwner();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const updated = Promise.withResolvers<void>();
+		let session: TaskLaunchSession | undefined;
+		const streamPolicy = tool.speculation.stream;
+		if (!streamPolicy) throw new Error("missing task stream policy");
+		const open = streamPolicy.open.bind(streamPolicy);
+		vi.spyOn(streamPolicy, "open").mockImplementation(async context => {
+			const opened = await open(context);
+			if (!opened) throw new Error("missing task launch session");
+			session = opened as TaskLaunchSession;
+			const update = session.update.bind(session);
+			// The stream protocol permits an asynchronous update. Join the real queue
+			// so refusal is accepted while authorization owns the next launch, not
+			// after iterator cancellation has already disposed the session.
+			vi.spyOn(session, "update").mockImplementation((call, partialJson) => {
+				update(call, partialJson);
+				return session!.drained();
+			});
+			if (boundary === "late open") {
+				entered.resolve();
+				await release.promise;
+			}
+			return session;
+		});
+		const allocate = vi.spyOn(AgentOutputManager.prototype, "allocate");
+		let authorizations = 0;
+		const callbacksAfterRefusal: string[] = [];
+		const streamFn: StreamFn = () => {
+			const call: AgentToolCall = { ...toolCall, arguments: args };
+			setStreamingPartialJson(call, boundary === "started first" ? alphaClosed : json);
+			const message = createAssistantMessage([call], "toolUse");
+			const response = new AssistantMessageEventStream();
+			response.push({ type: "start", partial: message });
+			response.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+			response.push({ type: "toolcall_delta", contentIndex: 0, delta: json, partial: message });
+			// Keep the provider open: the refusal, not a synthetic terminal event,
+			// ends the request after the launch boundary has resumed.
+			return response;
+		};
+		const running = agentLoop(
+			[createUserMessage("start streamed tasks")],
+			{ systemPrompt: [""], messages: [], tools: [tool as unknown as AgentTool] },
+			{
+				model: createMockModel({ responses: [] }).model,
+				convertToLlm: messages => messages.filter(message => message.role === "user"),
+				runRefusal: () => owner,
+				onAssistantMessageEvent: (_message, event) => {
+					if (owner.refusal) callbacksAfterRefusal.push(event.type);
+					if (event.type === "toolcall_delta") updated.resolve();
+				},
+				speculativeToolExecution: {
+					enabled: true,
+					host: {
+						authorize: () => ({ allowed: true }),
+						authorizeLaunch: async () => {
+							const index = authorizations++;
+							if (
+								(boundary === "first authorization" && index === 0) ||
+								(boundary === "second authorization" && index === 1)
+							) {
+								entered.resolve();
+								await release.promise;
+							}
+							return { allowed: true };
+						},
+					},
+				},
+			},
+			undefined,
+			streamFn,
+		)
+			.result()
+			.then(
+				messages => ({ kind: "result" as const, messages }),
+				error => ({ kind: "refusal" as const, error }),
+			);
+		return {
+			running,
+			entered: entered.promise,
+			updated: updated.promise,
+			release: release.resolve,
+			refuse,
+			allocate,
+			callbacksAfterRefusal,
+			session: () => session,
+			settled: async () => {
+				await running;
+				await session?.drained();
+				// Discard stops the launch synchronously; join its body before the
+				// next table row reuses Alpha/Beta's executor-observation gates.
+				await Promise.allSettled(discardedRuns);
+			},
+		};
+	}
+
+	it.each(
+		(["first authorization", "second authorization"] as const).flatMap(boundary =>
+			launchRefusalValues.map(([label, refusal]) => [boundary, label, refusal] as const),
+		),
+	)("does not launch a task after refusal while its %s waits with %s", async (boundary, _label, refusal) => {
+		const run = await startOwnedTaskStream(boundary);
+		try {
+			await run.entered;
+			if (boundary === "second authorization") await spawn("Alpha").started.promise;
+			run.refuse(refusal);
+			run.release();
+			const outcome = await run.running;
+			await run.session()?.drained();
+			expect(run.allocate.mock.calls.map(([name]) => name)).toEqual(
+				boundary === "first authorization" ? [] : ["Alpha"],
+			);
+			expect(outcome).toEqual({ kind: "refusal", error: refusal });
+			if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+			if (boundary === "second authorization") {
+				await spawn("Alpha").aborted.promise;
+				expect([...startedIds]).toEqual(["Alpha"]);
+			} else {
+				expect([...startedIds]).toEqual([]);
+			}
+		} finally {
+			run.release();
+			run.refuse(new Error("test cleanup"));
+			await run.settled();
+		}
+	});
+
+	it.each(launchRefusalValues)(
+		"disposes a task that started before refusal without claiming it never launched with %s",
+		async (_label, refusal) => {
+			const run = await startOwnedTaskStream("started first");
+			try {
+				await run.updated;
+				await spawn("Alpha").started.promise;
+				run.refuse(refusal);
+				const outcome = await run.running;
+				await spawn("Alpha").aborted.promise;
+				expect(run.allocate.mock.calls.map(([name]) => name)).toEqual(["Alpha"]);
+				expect([...startedIds]).toEqual(["Alpha"]);
+				expect(outcome).toEqual({ kind: "refusal", error: refusal });
+				if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+			} finally {
+				run.release();
+				run.refuse(new Error("test cleanup"));
+				await run.settled();
+			}
+		},
+	);
+
+	it.each(launchRefusalValues)(
+		"discards a stream session whose open finishes after refusal without publishing its tool update with %s",
+		async (_label, refusal) => {
+			const run = await startOwnedTaskStream("late open");
+			try {
+				await run.entered;
+				const session = run.session();
+				if (!session) throw new Error("open did not produce a task session");
+				const discard = vi.spyOn(session, "discard");
+				run.refuse(refusal);
+				run.release();
+				const outcome = await run.running;
+				expect(run.callbacksAfterRefusal).toEqual([]);
+				expect(discard).toHaveBeenCalledTimes(1);
+				expect(run.allocate).not.toHaveBeenCalled();
+				expect(outcome).toEqual({ kind: "refusal", error: refusal });
+				if (outcome.kind === "refusal") expect(outcome.error).toBe(refusal);
+			} finally {
+				run.release();
+				run.refuse(new Error("test cleanup"));
+				await run.settled();
+			}
+		},
+	);
 });
 
 describe("speculative launch authorization", () => {

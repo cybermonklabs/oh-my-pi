@@ -132,29 +132,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 	// Failure mode: a compaction whose hold refuses its V2 send is taken for a V2 failure and falls back to V1 (and
 	// from there to a local summary), asking the hold again and sending the refused compaction another way.
 	test("compact() ends on a hold's refusal of its V2 send, with no V1 or local fallback", async () => {
-		const preparation: CompactionPreparation = {
-			firstKeptEntryId: "kept",
-			messagesToSummarize: [{ role: "user", content: "long history", timestamp: 1 }],
-			turnPrefixMessages: [],
-			recentMessages: [{ role: "user", content: "recent turn", timestamp: 2 }],
-			isSplitTurn: false,
-			tokensBefore: 100_000,
-			fileOps: createFileOps(),
-			settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteStreamingV2Enabled: true },
-		};
-		const model = buildModel({
-			id: "gpt-5",
-			name: "GPT-5",
-			api: "openai-responses",
-			provider: "openai",
-			baseUrl: "https://api.openai.com/v1",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400_000,
-			maxTokens: 128_000,
-			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
-		}) as Model<"openai-responses">;
+		const { preparation, model } = refusalCompaction("V2");
 		const refusal = new RangeError("Memory changed before this request could be sent.");
 		const hold = vi.fn(() => {
 			throw refusal;

@@ -62,6 +62,7 @@ function asArgs(value: unknown): Readonly<Record<string, unknown>> | undefined {
 
 export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 	readonly #options: EvalShadowCellOptions;
+	readonly #ownerSignal: AbortSignal | undefined;
 	readonly #decoder = new EvalArgsStreamDecoder();
 	readonly #claims = new ShadowClaimStore<ClaimedChild>();
 	readonly contextIndependent = true;
@@ -90,6 +91,7 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 
 	constructor(options: EvalShadowCellOptions) {
 		this.#options = options;
+		this.#ownerSignal = options.coordinator.signal;
 	}
 
 	async update(_toolCall: AgentToolCall, partialJson?: string): Promise<void> {
@@ -251,6 +253,14 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 		remainingTimeoutMs: number,
 		signal?: AbortSignal,
 	): Promise<AgentToolResult<unknown> | undefined> {
+		// Undefined is permission to run ordinary fallback, not the outcome of a stopped owner.
+		// Both language bridges share this claim boundary and the captured request lifetime.
+		this.#ownerSignal?.throwIfAborted();
+		const claimSignal = this.#ownerSignal
+			? signal
+				? AbortSignal.any([this.#ownerSignal, signal])
+				: this.#ownerSignal
+			: signal;
 		const normalized = asArgs(args);
 		if (!normalized || signal?.aborted) return undefined;
 		const outcome = await this.#claims.claimRuntimeAsync(
@@ -261,10 +271,12 @@ export class EvalShadowCellSession implements ToolSpeculationStreamSession {
 				occurrence: identity.occurrence,
 			},
 			remainingTimeoutMs,
-			signal,
+			claimSignal,
 		);
+		this.#ownerSignal?.throwIfAborted();
 		if (!outcome || signal?.aborted) return undefined;
 		const committed = await outcome.value.handle.commit(outcome.value.args);
+		this.#ownerSignal?.throwIfAborted();
 		if (committed) this.#noteCommittedResult(outcome.value.operationId, outcome.value.name, normalized, committed);
 		return committed;
 	}

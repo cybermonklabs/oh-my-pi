@@ -41,6 +41,7 @@ import type {
 	Tool,
 	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
+import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
@@ -1606,6 +1607,103 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		}
 
 		const startRequest = () => buildGitLabDuoWorkflowStartRequest("workflow-1", model, context);
+
+		const socketRefusalValues = [
+			["Error", new Error("held before the workflow frame")],
+			["empty string", ""],
+			["undefined", undefined],
+		] as const;
+
+		for (const frame of ["start", "resume"] as const) {
+			it.each(socketRefusalValues)(
+				`rejects a ${frame} frame's %s refusal instead of resolving closed`,
+				async (_kind, refusal) => {
+					const held = Promise.withResolvers<void>();
+					const answer = Promise.withResolvers<void>();
+					const { socket, sent } = socketDouble();
+					const state = socketState();
+					state.dispatchRefusals = recordDispatchRefusal(undefined);
+					const outcome = runGitLabDuoWorkflowSocket(
+						socket,
+						startRequest(),
+						state,
+						{
+							beforeDispatch: () => {
+								held.resolve();
+								return answer.promise;
+							},
+						},
+						frame === "resume" ? actionResponse : undefined,
+					).then(
+						value => ({ kind: "resolved" as const, value }),
+						error => ({ kind: "rejected" as const, error }),
+					);
+					if (frame === "start") socket.onopen?.(new Event("open"));
+					await held.promise;
+					answer.reject(refusal);
+
+					expect(await outcome).toEqual({ kind: "rejected", error: refusal });
+					expect(sent).toEqual([]);
+					expect(state.dispatchRefusals.refusal).toEqual({ error: refusal });
+				},
+			);
+		}
+
+		for (const order of ["refusal first", "cancellation first"] as const) {
+			it.each(socketRefusalValues)(
+				`keeps a complete provider's %s frame outcome with ${order}`,
+				async (_kind, refusal) => {
+					const controller = new AbortController();
+					const held = Promise.withResolvers<void>();
+					const answer = Promise.withResolvers<void>();
+					const told: unknown[] = [];
+					let frameReady = false;
+					let frames = 0;
+					let sockets = 0;
+					let creates = 0;
+					const response = streamGitLabDuoWorkflow(model, context, {
+						apiKey: "not-a-secret",
+						rootNamespaceId: "gid://gitlab/Group/1",
+						fetch: jitterZoneFetch(() => creates++),
+						signal: controller.signal,
+						webSocketFactory: () => {
+							sockets++;
+							frameReady = true;
+							const { socket } = socketDouble(() => frames++);
+							queueMicrotask(() => socket.onopen?.(new Event("open")));
+							return socket;
+						},
+						beforeDispatch: () => {
+							if (!frameReady) return;
+							held.resolve();
+							return answer.promise;
+						},
+						onDispatchRefusal: error => {
+							told.push(error);
+							if (order === "refusal first") controller.abort(new Error("later cancellation"));
+						},
+					});
+					await held.promise;
+					if (order === "cancellation first") controller.abort(new Error("earlier cancellation"));
+					answer.reject(refusal);
+					const result = await response.result();
+					await drainMicrotasks();
+
+					expect({ frames, sockets, creates, told }).toEqual({
+						frames: 0,
+						sockets: 1,
+						creates: 1,
+						told: order === "refusal first" ? [refusal] : [],
+					});
+					expect(result.stopReason).toBe("error");
+					expect(result.errorMessage).toBe(
+						order === "refusal first"
+							? gitLabDuoWorkflowErrorText(refusal)
+							: "GitLab Duo Workflow request aborted",
+					);
+				},
+			);
+		}
 
 		it.each([
 			["socket", "a string"],

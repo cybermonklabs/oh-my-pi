@@ -6,6 +6,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { __resetVertexTokenCache } from "../src/providers/google-auth";
 import { stream } from "../src/stream";
 import type { Api, DispatchHold, FetchImpl, OptionsForApi } from "../src/types";
+import { settle } from "./helpers/settle";
 
 /**
  * Round 3 of the PR #17399 review (R3-5) found Bedrock signing a request
@@ -35,17 +36,6 @@ const ENV_KEYS = [
 	"GOOGLE_CLOUD_LOCATION",
 	"VERTEX_LOCATION",
 ] as const;
-
-const realSetImmediate = globalThis.setImmediate;
-
-/** Lets every pending async chain run to its next I/O wait. */
-async function settle(): Promise<void> {
-	for (let round = 0; round < 25; round++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		realSetImmediate(resolve);
-		await promise;
-	}
-}
 
 /**
  * Lets the async chains run until `ready` holds. A cold provider module load

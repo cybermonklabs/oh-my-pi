@@ -5,6 +5,7 @@ import { stream } from "../src/stream";
 import type { Api, Context, DispatchHold, FetchImpl, Model, OptionsForApi } from "../src/types";
 import { fetchAuthorizedAtWire, transportFetch, type WireAuthorization } from "../src/utils/transport-fetch";
 import { withEnv } from "./helpers";
+import { settle } from "./helpers/settle";
 
 /**
  * Round 3 of the PR #17399 review (R3-5): Bedrock signed each request with
@@ -72,17 +73,6 @@ const mantleModel = buildModel({
 });
 
 const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
-
-const realSetImmediate = globalThis.setImmediate;
-
-/** Lets every pending async chain run to its next I/O wait. */
-async function settle(): Promise<void> {
-	for (let round = 0; round < 25; round++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		realSetImmediate(resolve);
-		await promise;
-	}
-}
 
 /** `/pause` engaged after the first `passes` holds: every later hold parks until `release`. */
 function pauseAfter(passes: number) {

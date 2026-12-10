@@ -1,6 +1,7 @@
 import type { Api, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { requestMethod } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 /**
  * `fetchImpl` behind an instance's dispatch hold: every attempt waits on it,
@@ -27,7 +28,7 @@ export function fetchBehindHold(
 ): FetchImpl {
 	if (!hold) return fetchImpl;
 	return (input, init) => {
-		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		const method = requestMethod(input, init);
 		return dispatchWhenOpen(
 			hold,
 			init?.signal,

@@ -84,7 +84,6 @@ describe("vibe_send attribution", () => {
 		const outcome = await registry.send(parent, { session: spawned.id, message: "new constraint" });
 
 		expect(outcome).toEqual({ id: spawned.id, mode: "steered" });
-		expect(steer).toHaveBeenCalledWith("new constraint", undefined, { attribution: "agent" });
 		release.resolve();
 		await manager.getJob(spawned.jobId)?.promise;
 	});

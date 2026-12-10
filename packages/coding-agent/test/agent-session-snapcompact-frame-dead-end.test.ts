@@ -17,7 +17,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { failNextMemoryRepair } from "./helpers/memory-repair";
+import { failMemoryRepairs } from "./helpers/memory-repair";
+import { outcomeOf } from "./helpers/rejection";
 
 /**
  * Regression test for the snapcompact frame dead-end.
@@ -573,14 +574,11 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		await session.waitForIdle();
 		// Memory refuses the follow-up's queued preparation: the published memory is stale and its repair fails.
 		invalidateMemoryPublication(session);
-		failNextMemoryRepair({ once: false });
+		failMemoryRepairs({ once: false });
 		const prepare = session.agent.prepareQueuedMessages;
 		if (!prepare) throw new Error("Expected the session's queued-message preparation");
-		const refused = await Promise.resolve(
-			prepare([...session.agent.peekFollowUpQueue()], new AbortController().signal, "followUp"),
-		).then(
-			() => undefined,
-			(error: unknown) => error,
+		const refused = await outcomeOf(
+			Promise.resolve(prepare([...session.agent.peekFollowUpQueue()], new AbortController().signal, "followUp")),
 		);
 		expect(refused).toMatchObject({ name: "MemoryPublicationError" });
 		continueSpy.mockClear();

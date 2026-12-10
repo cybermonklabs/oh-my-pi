@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
-import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { formatModelStringWithRouting, resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -22,6 +21,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { isWsl, logger, setTerminalHeadless } from "@oh-my-pi/pi-utils";
+import { provider } from "./helpers/completion-provider";
 import { mockWindowsConsoleTitle, type WindowsConsoleTitleMock } from "./terminal-title-test-utils";
 
 function getModelOrThrow(id: string): Model<Api> {
@@ -636,20 +636,6 @@ describe("title generator", () => {
 				},
 			});
 		const registry = () => createRegistry(primary, [primary, fallback]);
-
-		/**
-		 * `completeSimple` as a provider runs it: the request's hold at its send, told to the request's record of its
-		 * refusals, then `answer`'s reply for the model. `sent` names each model a request reached.
-		 */
-		function provider(answer: (model: Model<Api>) => ai.AssistantMessage): string[] {
-			const sent: string[] = [];
-			vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
-				await holdBeforeDispatch(options?.beforeDispatch, options?.signal, options?.onDispatchRefusal);
-				sent.push(model.id);
-				return answer(model);
-			});
-			return sent;
-		}
 
 		const titled = {
 			stopReason: "stop",

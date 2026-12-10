@@ -2,6 +2,7 @@ import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { assertModelCallAllowed } from "@oh-my-pi/pi-ai/model-call-guard";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { requestMethod, requestSignal } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 /**
  * The fetch for a provider request whose client takes a `fetch` but no
@@ -27,8 +28,8 @@ import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
  */
 export function pauseHeldFetch(fetchImpl: FetchImpl, model: Model<Api>): FetchImpl {
 	return (input, init) => {
-		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		const signal = requestSignal(input, init);
+		const method = requestMethod(input, init);
 		return dispatchWhenOpen(agentPauseGate.dispatchHold(signal ?? undefined), signal, () => {
 			if (method === "POST") assertModelCallAllowed(model);
 			return fetchImpl(input, init);

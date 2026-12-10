@@ -202,7 +202,7 @@ export function tellRefusal(
  * Tells `listener` of `error`, a refusal the caller has already recorded. A listener that throws is logged, never
  * rethrown: its failure neither replaces the refusal nor keeps it from another owner.
  */
-function tellListener(listener: ((error: unknown) => void) | undefined, error: unknown): void {
+export function tellListener(listener: ((error: unknown) => void) | undefined, error: unknown): void {
 	if (!listener) return;
 	try {
 		listener(error);

@@ -3,6 +3,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { completeSimple, type DispatchHold, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
 	CallableLlmBackend,
@@ -21,7 +22,7 @@ import {
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { CHUNKED_MEMORIES, summaryPart } from "./chunked-memories";
+import { CHUNKED_MEMORIES, summaryPart, summaryReply } from "./chunked-memories";
 
 const OLD_ENV = { ...process.env };
 
@@ -94,14 +95,14 @@ function completionStream(text: string): Response {
  * hands it. `host.sent` names each part of the summary that went out, and `host.dispatched` counts the requests `hold`
  * was told went out. The hold refuses once, at its first ask after one part went out, and admits every other ask.
  */
-function hostOnHeldTransport() {
+function hostOnHeldTransport(refuse: () => Promise<never> = () => Promise.reject("HTTP 503 Service Unavailable")) {
 	const host = { sent: [] as string[], dispatched: 0 };
 	let refused = false;
 	const hold: DispatchHold = Object.assign(
 		() => {
 			if (refused || host.sent.length !== 1) return;
 			refused = true;
-			return Promise.reject("HTTP 503 Service Unavailable");
+			return refuse();
 		},
 		{
 			onDispatch: () => {
@@ -114,7 +115,7 @@ function hostOnHeldTransport() {
 		async (_input, init) => {
 			const part = summaryPart(String(init?.body));
 			host.sent.push(part);
-			return completionStream(part === "reduction" ? "final summary" : `summary of ${part}`);
+			return completionStream(summaryReply(String(init?.body)));
 		},
 		hold,
 	);
@@ -141,6 +142,12 @@ function hostOnHeldTransport() {
 	};
 	return { host, hold, completion };
 }
+
+const completionRefusals = [
+	["Error", new Error("HTTP 503 Service Unavailable")],
+	["string", "HTTP 503 Service Unavailable"],
+	["undefined", undefined],
+] as const;
 
 describe("local LLM TypeScript port", () => {
 	it("reports remote availability and calls OpenAI-compatible HTTP", async () => {
@@ -303,7 +310,7 @@ describe("local LLM TypeScript port", () => {
 				}
 				const part = summaryPart(prompt);
 				sent.push(part);
-				return part === "reduction" ? "final summary" : `summary of ${part}`;
+				return summaryReply(prompt);
 			}),
 		);
 		let refused = false;
@@ -334,7 +341,7 @@ describe("local LLM TypeScript port", () => {
 				const part = summaryPart(prompt);
 				sent.push(part);
 				if (part === "alpha") return null;
-				return part === "reduction" ? "final summary" : `summary of ${part}`;
+				return summaryReply(prompt);
 			}),
 		);
 
@@ -371,6 +378,150 @@ describe("local LLM TypeScript port", () => {
 				sent: ["alpha", "beta", "gamma", "reduction"],
 				dispatched: 4,
 			});
+		},
+	);
+
+	for (const route of ["configured function", "host backend"] as const) {
+		it.each(completionRefusals)(
+			`does not reissue complete() through the ${route} after its transport refuses with %s`,
+			async (_kind, refusal) => {
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<never>();
+				const { host, hold, completion } = hostOnHeldTransport(() => {
+					entered.resolve();
+					return release.promise;
+				});
+				if (route === "host backend") {
+					enableChunkingHostBackend();
+					setHostLlmBackend(new CallableLlmBackend("host", completion));
+				}
+				const scope =
+					route === "host backend"
+						? { beforeDispatch: hold }
+						: { llm: { complete: completion }, beforeDispatch: hold };
+				await withMnemopiRuntimeOptions(scope, () => complete("alpha: first explicit request"));
+				const refused = recordDispatchRefusal(undefined);
+				// This consumer retries an ordinary miss, but not a completion whose send was refused.
+				const run = withMnemopiRuntimeOptions(scope, async () => {
+					const text = await complete("beta: held request", 0.3, { onDispatchRefusal: refused.refuse });
+					return text === null && refused.refusal === undefined ? complete("gamma: automatic fallback") : text;
+				});
+				await entered.promise;
+				release.reject(refusal);
+
+				expect({ text: await run, ...host }).toEqual({ text: null, sent: ["alpha"], dispatched: 1 });
+				expect(refused.refusal).toEqual({ error: refusal });
+				expect(await withMnemopiRuntimeOptions(scope, () => complete("gamma: later explicit request"))).toBe(
+					"summary of gamma",
+				);
+				expect(host.sent).toEqual(["alpha", "gamma"]);
+			},
+		);
+	}
+
+	for (const route of ["configured model", "remote endpoint"] as const) {
+		it.each(completionRefusals)(
+			`does not reissue complete() through the ${route} after its hold refuses with %s`,
+			async (_kind, refusal) => {
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const mock = createMockModel({
+					handler: { content: ["<think>private reasoning</think>Recovered summary."] },
+				});
+				let held = true;
+				let sends = 0;
+				const hold: DispatchHold = () => {
+					if (!held) return;
+					entered.resolve();
+					return release.promise;
+				};
+				const fetchMock: FetchImpl = async (_input, init) => {
+					const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+					expect(body.messages[0]?.content).toContain("request");
+					sends++;
+					return new Response(
+						JSON.stringify({
+							choices: [{ message: { content: "<think>private reasoning</think>Recovered summary." } }],
+						}),
+						{ headers: { "content-type": "application/json" } },
+					);
+				};
+				const scope = {
+					beforeDispatch: hold,
+					llm: route === "configured model" ? { model: mock } : { baseUrl: "https://mnemopi.invalid/v1" },
+				};
+				const refused = recordDispatchRefusal(undefined);
+				const run = withMnemopiRuntimeOptions(scope, async () => {
+					const text = await complete("held request", 0.3, {
+						fetch: fetchMock,
+						onDispatchRefusal: refused.refuse,
+					});
+					return text === null && refused.refusal === undefined
+						? complete("automatic fallback request", 0.3, { fetch: fetchMock })
+						: text;
+				});
+				await entered.promise;
+				held = false;
+				release.reject(refusal);
+
+				expect({ text: await run, sends, modelCalls: mock.calls.length }).toEqual({
+					text: null,
+					sends: 0,
+					modelCalls: 0,
+				});
+				expect(refused.refusal).toEqual({ error: refusal });
+				expect(
+					await withMnemopiRuntimeOptions(scope, () =>
+						complete("later explicit request", 0.3, { fetch: fetchMock }),
+					),
+				).toBe("Recovered summary.");
+			},
+		);
+	}
+
+	it.each(["configured function", "host backend", "configured model", "remote endpoint"] as const)(
+		"lets a complete() consumer retry an ordinary miss from the %s (control)",
+		async route => {
+			let attempts = 0;
+			const missedThenAnswered = () => (++attempts === 1 ? null : "<think>discard this</think>Recovered summary.");
+			const mock = createMockModel({
+				responses: [
+					{ stopReason: "error", errorMessage: "400 Bad Request: invalid input" },
+					{ content: ["<think>discard this</think>Recovered summary."] },
+				],
+			});
+			if (route === "host backend") {
+				enableChunkingHostBackend();
+				setHostLlmBackend(new CallableLlmBackend("host", missedThenAnswered));
+			}
+			const llm =
+				route === "configured function"
+					? { complete: missedThenAnswered }
+					: route === "configured model"
+						? { model: mock }
+						: route === "remote endpoint"
+							? { baseUrl: "https://mnemopi-control.invalid/v1" }
+							: undefined;
+			const fetchMock: FetchImpl = async () =>
+				++attempts === 1
+					? new Response(null, { status: 400 })
+					: new Response(
+							JSON.stringify({
+								choices: [{ message: { content: "<think>discard this</think>Recovered summary." } }],
+							}),
+						);
+			const refused = recordDispatchRefusal(undefined);
+			const text = await withMnemopiRuntimeOptions({ llm }, async () => {
+				const first = await complete("first request", 0.3, { fetch: fetchMock, onDispatchRefusal: refused.refuse });
+				return first === null && refused.refusal === undefined
+					? complete("fallback request", 0.3, { fetch: fetchMock })
+					: first;
+			});
+			expect({ text, refusal: refused.refusal }).toEqual({
+				text: route === "host backend" ? "<think>discard this</think>Recovered summary." : "Recovered summary.",
+				refusal: undefined,
+			});
+			expect(route === "configured model" ? mock.calls.length : attempts).toBe(2);
 		},
 	);
 });

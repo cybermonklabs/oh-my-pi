@@ -109,6 +109,7 @@ import type {
 	AgentMessage,
 	AgentPreModelCallResult,
 	AgentRouteStop,
+	AgentRunRefusal,
 	AgentTool,
 	AgentToolArgStream,
 	AgentToolCall,
@@ -849,6 +850,7 @@ async function emitTurnEnd(
 	message: AgentMessage,
 	toolResults: ToolResultMessage[],
 	config: AgentLoopConfig,
+	owner: AgentRunRefusal | undefined,
 	signal?: AbortSignal,
 	context?: Omit<AgentTurnEndContext, "message" | "toolResults">,
 	runHookOnAbortedMessage = false,
@@ -865,6 +867,9 @@ async function emitTurnEnd(
 		willContinue: false,
 		...context,
 	});
+	// The awaited hook can resume after the run's refusal was accepted: the run then ends with that refusal here, and
+	// neither continues nor ends as an ordinary run.
+	throwIfRunRefused(owner);
 }
 
 function createGateStopMessage(model: Model, reason: string | undefined): AssistantMessage {
@@ -1210,13 +1215,21 @@ function isDeadlineExceeded(deadline: number | undefined): boolean {
 	return deadline !== undefined && Date.now() >= deadline;
 }
 
+/**
+ * Ends the run (owner-aware completion): the run's last awaited work can resume after its refusal was accepted, so
+ * the refusal is read once more here and ends the run with that value instead of an ordinary end.
+ */
 function endAgentStream(
 	stream: EventStream<AgentEvent, AgentMessage[]>,
 	newMessages: AgentMessage[],
 	telemetry: AgentTelemetry | undefined,
 	stepCount: number,
+	owner: AgentRunRefusal | undefined,
+	stop?: AgentRouteStop,
 ): void {
-	stream.push(buildAgentEndEvent(newMessages, telemetry, stepCount));
+	throwIfRunRefused(owner);
+	const end = buildAgentEndEvent(newMessages, telemetry, stepCount);
+	stream.push(stop ? { ...end, stop } : end);
 	stream.end(newMessages);
 }
 function emitInputMessages(stream: EventStream<AgentEvent, AgentMessage[]>, messages: readonly AgentMessage[]): void {
@@ -1430,8 +1443,8 @@ function logRecordOnlyFailure(error: unknown): void {
 	logger.debug("Could not record prepared input", { error: String(error) });
 }
 
-function throwIfRunRefused(config: AgentLoopConfig): void {
-	const refused = config.runRefusal?.()?.refusal;
+function throwIfRunRefused(owner: AgentRunRefusal | undefined): void {
+	const refused = owner?.refusal;
 	if (refused) throw refused.error;
 }
 
@@ -1447,6 +1460,9 @@ async function runLoopBody(
 	initialMessages: AgentMessage[],
 	streamFn?: StreamFn,
 ): Promise<void> {
+	// Capture the routed run's record before its first dequeue, preparation or
+	// tool batch, not the mutable config or a later run's live getter result.
+	let owner = config.chooseRoute ? undefined : config.runRefusal?.();
 	const answerUnexecuted = (
 		toolCall: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
 		reason: "aborted" | "error" | "skipped" | "length",
@@ -1649,7 +1665,8 @@ async function runLoopBody(
 		batch?: StagedTurnInput,
 		companions?: readonly AgentMessage[],
 	): Promise<boolean> => {
-		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
+		// A run whose refusal was accepted before the abort ends with the refusal, never as this cancellation.
+		if (!signal?.aborted || !config.isUndeliveredQueuedMessage || owner?.refusal) return false;
 		const undelivered = new WeakSet(messages.filter(isQueueOwnedInput));
 		const generated = new WeakSet(messages.slice(inputCount));
 		dropMessages(currentContext.messages, undelivered);
@@ -1672,19 +1689,19 @@ async function runLoopBody(
 			await emitRecordOnly(recorded, replacements, batch, companions);
 			const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 			newMessages.push(aborted);
-			await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
+			await emitTurnEnd(stream, currentContext, aborted, [], config, owner, signal, { willContinue: false });
 		} else if (inputCount < messages.length) {
 			dropMessages(currentContext.messages, generated);
 			dropMessages(newMessages, generated);
 		}
-		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 		return true;
 	};
 	try {
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
 			await emitRecordOnly(messagesToEmit);
-			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+			endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 			return;
 		}
 		// The run's route, chosen before the run dequeues, records or emits anything (so the history the host rebuilds
@@ -1704,6 +1721,9 @@ async function runLoopBody(
 				}
 				route = await config.chooseRoute(signal);
 			}
+			// A route wait can open another preparation state on retry. Only the
+			// final route's owner governs the work this run is about to start.
+			owner = config.runRefusal?.();
 			if ("blocked" in route) {
 				routeStop = route.blocked;
 			} else if ("history" in route && route.history) {
@@ -1726,7 +1746,8 @@ async function runLoopBody(
 				if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
 				stream.push({ type: "turn_start" });
 				await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
-				throw error;
+				const refused = owner?.refusal;
+				throw refused ? refused.error : error;
 			}
 		}
 		let harmonyRetryAttempt = 0;
@@ -1773,18 +1794,22 @@ async function runLoopBody(
 				telemetry,
 				invokeAgentSpan,
 				[],
+				undefined,
+				owner,
 			);
 			for (const result of executionResult.toolResults) {
 				currentContext.messages.push(result);
 				newMessages.push(result);
 			}
+			// A call the run's refusal stopped before it started was answered unexecuted; the run ends with the refusal.
+			throwIfRunRefused(owner);
 			const resumeContextMessage = injectExecutionAdditionalContext(
 				currentContext,
 				newMessages,
 				stream,
 				executionResult.additionalContext,
 			);
-			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, signal, {
+			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, owner, signal, {
 				willContinue: routeStop === undefined && !isDeadlineExceeded(config.deadline),
 				...(resumeContextMessage ? { additionalMessages: [resumeContextMessage] } : {}),
 			});
@@ -1793,7 +1818,7 @@ async function runLoopBody(
 			// yield) — same stop-before-next-model-call rule as the main loop — and the
 			// host may end the run at this turn (`endsRunAfterTurn`).
 			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON || config.endsRunAfterTurn?.()) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 				return;
 			}
 		}
@@ -1817,16 +1842,16 @@ async function runLoopBody(
 					}
 				}
 			} catch (error) {
-				if (!signal?.aborted) {
+				if (!signal?.aborted || owner?.refusal) {
 					await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
-					throw error;
+					const refused = owner?.refusal;
+					throw refused ? refused.error : error;
 				}
 			}
 			newMessages.push(...queued);
 			await emitRecordOnly([...messagesToEmit, ...queued]);
 			preserveSoftRequirementState = !signal?.aborted;
-			stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: routeStop });
-			stream.end(newMessages);
+			endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner, routeStop);
 			return;
 		}
 
@@ -1840,7 +1865,7 @@ async function runLoopBody(
 			while (hasMoreToolCalls || pendingMessages.length > 0 || messagesToEmit.length > 0) {
 				if (isDeadlineExceeded(config.deadline)) {
 					await emitRecordOnly(messagesToEmit);
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 				// Park at the turn boundary while the process-wide pause gate is
@@ -1944,6 +1969,27 @@ async function runLoopBody(
 						staged,
 						stagedMessages,
 					);
+				};
+				const failBeforeModel = async (error: unknown): Promise<void> => {
+					// Read before any await: a later cancellation does not replace an already accepted refusal.
+					const refused = owner?.refusal;
+					if (
+						!refused &&
+						signal?.aborted &&
+						(await endAbortedBeforeModel(
+							turnMessages,
+							turnOpen,
+							inputCount,
+							replacements,
+							staged,
+							stagedMessages,
+						))
+					) {
+						return;
+					}
+					openTurn();
+					await recordTurnInputs().catch(logRecordOnlyFailure);
+					throw refused ? refused.error : error;
 				};
 				try {
 					if (config.syncContextBeforeModelCall) {
@@ -2088,26 +2134,8 @@ async function runLoopBody(
 					}
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 				} catch (error) {
-					// A refusal the host recorded for the run ended its request: it is what the run ends with, whatever this
-					// preparation then threw, and an abort that came after it does not make the run a cancelled one.
-					const refused = config.runRefusal?.()?.refusal;
-					if (
-						!refused &&
-						signal?.aborted &&
-						(await endAbortedBeforeModel(
-							turnMessages,
-							turnOpen,
-							inputCount,
-							replacements,
-							staged,
-							stagedMessages,
-						))
-					) {
-						return;
-					}
-					openTurn();
-					await recordTurnInputs().catch(logRecordOnlyFailure);
-					throw refused ? refused.error : error;
+					await failBeforeModel(error);
+					return;
 				}
 				// Preparation awaits, so a pause can engage after the boundary park.
 				// Hold the call here, before the turn opens and records its input; a
@@ -2115,7 +2143,7 @@ async function runLoopBody(
 				if (!gateResult?.stop && agentPauseGate.paused) await waitForProcessPause(config, signal);
 				// The run's request ended on a refusal its host recorded (a queued preparation's, a dequeue's) while this
 				// call was prepared: no model call starts, aborted since or not.
-				const refusedBeforeModel = config.runRefusal?.()?.refusal;
+				const refusedBeforeModel = owner?.refusal;
 				if (refusedBeforeModel) {
 					openTurn();
 					await recordTurnInputs().catch(logRecordOnlyFailure);
@@ -2164,6 +2192,7 @@ async function runLoopBody(
 							stopMessage,
 							[],
 							config,
+							owner,
 							signal,
 							{ willContinue: false },
 							true,
@@ -2171,7 +2200,7 @@ async function runLoopBody(
 						turnOpen = false;
 					}
 					preserveSoftRequirementState = !signal?.aborted;
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 
@@ -2307,6 +2336,7 @@ async function runLoopBody(
 						},
 						toolFreeTurn,
 						toolFreeContinuation,
+						owner,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -2324,27 +2354,12 @@ async function runLoopBody(
 						throw new Error("Input context changed again before the model request could start");
 					}
 					if (!inputsEmitted) {
-						const refused = config.runRefusal?.()?.refusal;
-						if (
-							!refused &&
-							signal?.aborted &&
-							(await endAbortedBeforeModel(
-								turnMessages,
-								turnOpen,
-								inputCount,
-								replacements,
-								staged,
-								stagedMessages,
-							))
-						)
-							return;
-						openTurn();
-						await recordTurnInputs().catch(logRecordOnlyFailure);
-						throw refused ? refused.error : err;
+						await failBeforeModel(err);
+						return;
 					}
 					// A refusal the host recorded while the call streamed ended the run's request: no Harmony recovery or
 					// retry sends it again, and the run ends with the refusal itself.
-					throwIfRunRefused(config);
+					throwIfRunRefused(owner);
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
 					if (err.recovered) {
 						if (harmonyTruncateResumeCount >= 2) {
@@ -2447,11 +2462,12 @@ async function runLoopBody(
 							),
 						);
 					}
-					await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, { willContinue: false });
+					await emitTurnEnd(stream, currentContext, message, toolResults, config, owner, signal, {
+						willContinue: false,
+					});
 					turnOpen = false;
 
-					stream.push(buildAgentEndEvent(newMessages, telemetry, stepCounter.count));
-					stream.end(newMessages);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 
@@ -2533,7 +2549,7 @@ async function runLoopBody(
 					// The run's refusal can land after the response committed its tool calls and before they are
 					// dispatched (while a call's approval hook awaits, say): none of them runs. Each is answered
 					// unexecuted, so the transcript keeps its tool-use pairing, and the run ends with the refusal.
-					const refusedBeforeDispatch = config.runRefusal?.()?.refusal;
+					const refusedBeforeDispatch = owner?.refusal;
 					if (refusedBeforeDispatch) {
 						SpeculativeOperationCoordinator.discardForMessage(message, "request refused before dispatch");
 						for (const toolCall of toolCalls) {
@@ -2551,6 +2567,7 @@ async function runLoopBody(
 						invokeAgentSpan,
 						[...liveAccepted, ...liveDeferred],
 						preparedProviderCall.liveSteering?.accepted,
+						owner,
 					);
 					toolResults.push(...executionResult.toolResults);
 
@@ -2558,6 +2575,9 @@ async function runLoopBody(
 						currentContext.messages.push(result);
 						newMessages.push(result);
 					}
+					// A call the run's refusal stopped before it started was answered unexecuted; the run ends with the
+					// refusal, and no context of the batch is injected for a continuation.
+					throwIfRunRefused(owner);
 					const injectedContext = injectExecutionAdditionalContext(
 						currentContext,
 						newMessages,
@@ -2648,14 +2668,14 @@ async function runLoopBody(
 				}
 
 				modelCallOwed = hasMoreToolCalls;
-				await emitTurnEnd(stream, currentContext, message, toolResults, config, signal, {
+				await emitTurnEnd(stream, currentContext, message, toolResults, config, owner, signal, {
 					additionalMessages,
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
 				});
 				turnOpen = false;
 
 				if (isDeadlineExceeded(config.deadline) || config.endsRunAfterTurn?.()) {
-					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+					endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 					return;
 				}
 				// On external abort (user interrupt), leave the steering queue intact: the
@@ -2702,15 +2722,17 @@ async function runLoopBody(
 			}
 
 			if (isDeadlineExceeded(config.deadline)) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 				return;
 			}
 
 			// Agent would stop here. Drain non-interrupting asides + follow-up messages.
 			await config.onBeforeYield?.();
+			// The awaited hook can resume after the run's refusal: nothing more is dequeued for a refused run.
+			throwIfRunRefused(owner);
 
 			if (isDeadlineExceeded(config.deadline)) {
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 				return;
 			}
 			// Skip queue drains when externally aborted (same stranding hazard as above).
@@ -2730,7 +2752,7 @@ async function runLoopBody(
 			break;
 		}
 
-		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+		endAgentStream(stream, newMessages, telemetry, stepCounter.count, owner);
 	} finally {
 		discardAsides(pendingMessages, new Error("Aside message was not committed before the agent loop ended"));
 		if (!preserveSoftRequirementState) {
@@ -2999,6 +3021,7 @@ async function streamAssistantResponse(
 	 * anyway: it goes out with a hard `tool_choice: none`, which the adapter keeps.
 	 */
 	hardNoneToolChoice = false,
+	owner?: AgentRunRefusal,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const {
@@ -3028,7 +3051,7 @@ async function streamAssistantResponse(
 	// The run's refusal stops this call's provider work and its abort race at once, never by cancellation: the call
 	// runs on one composite of its request signal and the run's refusal signal. The loop's own cancellation handling
 	// keeps reading `requestSignal`, and the run's record stays the authority on what the call ends with.
-	const refusalSignal = config.runRefusal?.()?.refusalSignal;
+	const refusalSignal = owner?.refusalSignal;
 	const callSignal = refusalSignal
 		? requestSignal
 			? AbortSignal.any([requestSignal, refusalSignal])
@@ -3162,6 +3185,8 @@ async function streamAssistantResponse(
 		if (additionalContext !== undefined) context.messages.push(createAdditionalContextMessage(additionalContext));
 	};
 
+	// Set once the chat span ended with the call's message, so a refusal read after that does not end it again.
+	let chatFinished = false;
 	const finishChat = async (message: AssistantMessage): Promise<void> => {
 		await finishChatSpan(telemetry, chatSpan, message, {
 			stepNumber: chatStepNumber,
@@ -3170,6 +3195,7 @@ async function streamAssistantResponse(
 			responseHeaders: capturedHeaders,
 			baseUrl: model.baseUrl,
 		});
+		chatFinished = true;
 	};
 
 	// The loop polls the gate before this call, but the credential, the
@@ -3270,11 +3296,14 @@ async function streamAssistantResponse(
 				allowStreamToolWork && config.speculativeToolExecution?.enabled === true
 					? config.speculativeToolExecution
 					: undefined;
+			// The coordinator works under the call's refusal-combined signal, the request's private operation lifetime:
+			// once the run's refusal is accepted (or the request is cancelled), it assesses, authorizes, starts,
+			// commits and releases nothing more, and the stream sessions it hands that lifetime start nothing either.
 			const speculationCoordinator = speculationConfig
 				? new SpeculativeOperationCoordinator(speculationConfig, {
 						context,
 						loopConfig: config,
-						signal: requestSignal,
+						signal: callSignal,
 					})
 				: undefined;
 			const speculationPlansFromStream =
@@ -3291,13 +3320,43 @@ async function streamAssistantResponse(
 					// Provider cancellation failures cannot change how the call ended.
 				}
 			};
+			// Owner-aware completion: an awaited step of the call (a stream session's open, the pre-dispatch hook, the
+			// server-result join, the telemetry finalizer) can resume after the run's refusal was accepted. The call
+			// reads the refusal again before its next projection or effect and ends with that value; the speculative
+			// work it has not settled is discarded on the way out.
+			const throwIfCallRefused = (message?: AssistantMessage, emitMessage = false): void => {
+				const refused = owner?.refusal;
+				if (!refused) return;
+				closeResponse();
+				if (!message) throw refused.error;
+				// Approval and finalization can outlast the refusal. Calls already finalized before that wait
+				// still need their transcript pairing, even though completion must throw instead of returning them.
+				for (const block of message.content) {
+					if (block.type !== "toolCall" || (block as CursorExecResolvedCarrier)[kCursorExecResolved] === true) {
+						continue;
+					}
+					if (emitMessage) {
+						if (!context.messages.includes(message)) {
+							if (addedPartial) context.messages[context.messages.length - 1] = message;
+							else context.messages.push(message);
+						}
+						if (!addedPartial) stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
+						stream.push({ type: "message_end", message: snapshotAssistantMessage(message) });
+						emitMessage = false;
+					}
+					const result = createAbortedToolResult(block, stream, "aborted");
+					context.messages.push(result);
+					recordSkippedTool(telemetry, { toolCallId: block.id, toolName: block.name, status: "aborted" });
+				}
+				throw refused.error;
+			};
 			const finishAbortedStream = async (): Promise<AssistantMessage> => {
 				closeResponse();
 				await speculationCoordinator?.discardAll("run aborted", "aborted");
 				speculationSettled = true;
 				// A refusal the host recorded before this abort ended the run's request: the call ends with the refusal,
 				// not as a cancellation.
-				throwIfRunRefused(config);
+				throwIfRunRefused(owner);
 				const aborted = emitAbortedAssistantMessage(
 					partialMessage,
 					addedPartial,
@@ -3308,6 +3367,7 @@ async function streamAssistantResponse(
 					requestSignal,
 				);
 				await finishChat(aborted);
+				throwIfCallRefused();
 				return aborted;
 			};
 
@@ -3348,16 +3408,12 @@ async function streamAssistantResponse(
 					// The run's request ended on a refusal its host recorded while this call streamed: none of the call's
 					// later events is interpreted (no result, tool work or recovery comes of them), and the run ends with
 					// the refusal itself.
-					const refusedInCall = config.runRefusal?.()?.refusal;
-					if (refusedInCall) {
-						closeResponse();
-						throw refusedInCall.error;
-					}
+					throwIfCallRefused();
 					if (event.type === "done" || event.type === "error") {
 						const result = await response.result();
 						// The result was awaited: a refusal the run recorded meanwhile ends the call before any of it is
 						// projected (Harmony recovery, the transform, tool-dispatch eligibility or the pre-dispatch hook).
-						throwIfRunRefused(config);
+						throwIfRunRefused(owner);
 						let finalMessage = recoverTransientErrorToolTurn(
 							retainCompletedToolCalls(result, completedToolCallIds),
 							context.tools ?? [],
@@ -3396,7 +3452,7 @@ async function streamAssistantResponse(
 						if (config.transformAssistantMessage) {
 							await config.transformAssistantMessage(finalMessage, requestSignal);
 							// Likewise after the awaited transform: no dispatch eligibility is computed for a refused run.
-							throwIfRunRefused(config);
+							throwIfRunRefused(owner);
 						}
 						// A pre-dispatch hook may request approval or change external state, so
 						// do not run it until the outer loop has established this tool turn can
@@ -3411,6 +3467,7 @@ async function streamAssistantResponse(
 						const preparedDispatch = finalToolCallsCanDispatch
 							? await prepareToolCallDispatch(finalMessage, context, config, requestSignal)
 							: undefined;
+						throwIfCallRefused(finalMessage, true);
 						if (preparedDispatch?.size) {
 							preparedDispatchByMessage.set(finalMessage, preparedDispatch);
 						}
@@ -3439,11 +3496,13 @@ async function streamAssistantResponse(
 							context.messages.push(finalMessage);
 						}
 						await appendCursorToolResults();
+						throwIfCallRefused(finalMessage);
 						if (!addedPartial) {
 							stream.push({ type: "message_start", message: snapshotAssistantMessage(finalMessage) });
 						}
 						stream.push({ type: "message_end", message: snapshotAssistantMessage(finalMessage) });
 						await finishChat(finalMessage);
+						throwIfCallRefused(finalMessage);
 						speculationSettled = true;
 						providerStreamSettled = true;
 						return finalMessage;
@@ -3597,6 +3656,9 @@ async function streamAssistantResponse(
 										);
 									}
 								}
+								// The stream session's awaited open, update or finalize can resume after the run's refusal:
+								// nothing of the event reaches the host or the transcript then.
+								throwIfCallRefused();
 								partialMessage = event.partial;
 								context.messages[context.messages.length - 1] = partialMessage;
 								config.onAssistantMessageEvent?.(partialMessage, event);
@@ -3640,7 +3702,7 @@ async function streamAssistantResponse(
 								speculationConfig &&
 								speculationPlansFromStream
 							) {
-								speculationCoordinator.admitFinalized(context, event.toolCall, config, requestSignal);
+								speculationCoordinator.admitFinalized(context, event.toolCall, config, callSignal);
 							}
 							break;
 					}
@@ -3656,10 +3718,10 @@ async function streamAssistantResponse(
 
 			try {
 				// As for each event above: a refusal recorded while the call streamed ends it before its result is read.
-				throwIfRunRefused(config);
+				throwIfRunRefused(owner);
 				const result = await response.result();
 				// As on the terminal-event path: a refusal recorded while the result was awaited ends the call here.
-				throwIfRunRefused(config);
+				throwIfRunRefused(owner);
 				let trailing = recoverTransientErrorToolTurn(
 					retainCompletedToolCalls(result, completedToolCallIds),
 					context.tools ?? [],
@@ -3683,7 +3745,7 @@ async function streamAssistantResponse(
 				}
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
-					throwIfRunRefused(config);
+					throwIfRunRefused(owner);
 				}
 				trailing = snapshotAssistantMessage(trailing);
 				const finalToolCallsCanDispatch =
@@ -3695,6 +3757,7 @@ async function streamAssistantResponse(
 				const preparedDispatch = finalToolCallsCanDispatch
 					? await prepareToolCallDispatch(trailing, context, config, requestSignal)
 					: undefined;
+				throwIfCallRefused(trailing, true);
 				if (preparedDispatch?.size) {
 					preparedDispatchByMessage.set(trailing, preparedDispatch);
 				}
@@ -3721,11 +3784,15 @@ async function streamAssistantResponse(
 					context.messages[context.messages.length - 1] = trailing;
 				} else {
 					context.messages.push(trailing);
-					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
 				}
 				await appendCursorToolResults();
+				throwIfCallRefused(trailing);
+				if (!addedPartial) {
+					stream.push({ type: "message_start", message: snapshotAssistantMessage(trailing) });
+				}
 				stream.push({ type: "message_end", message: snapshotAssistantMessage(trailing) });
 				await finishChat(trailing);
+				throwIfCallRefused(trailing);
 				speculationSettled = true;
 				providerStreamSettled = true;
 				return trailing;
@@ -3737,11 +3804,13 @@ async function streamAssistantResponse(
 			}
 		});
 	} catch (err) {
-		failChatSpan(telemetry, chatSpan, {
-			errorObject: err,
-			responseHeaders: capturedHeaders,
-			baseUrl: model.baseUrl,
-		});
+		if (!chatFinished) {
+			failChatSpan(telemetry, chatSpan, {
+				errorObject: err,
+				responseHeaders: capturedHeaders,
+				baseUrl: model.baseUrl,
+			});
+		}
 		throw err;
 	}
 }
@@ -4352,6 +4421,7 @@ async function executeToolCalls(
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
 	acceptedSteering?: readonly AgentMessage[],
+	owner?: AgentRunRefusal,
 ): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string }> {
 	const tools = currentContext.tools;
 	const {
@@ -4473,6 +4543,16 @@ async function executeToolCalls(
 	const isToolAborted = (record: (typeof records)[number]): boolean =>
 		signal?.aborted === true ||
 		(record.signal.aborted && !(record.handlesToolInterrupt && record.signal.reason === TOOL_INTERRUPT_ABORT_REASON));
+	// The start predicate: a call starts only while the run is not cancelled and its owner holds no refusal. A call
+	// already running keeps its completed result; one the refusal stops before its start is answered unexecuted, as
+	// a call refused before dispatch is.
+	const runRefused = (): boolean => owner?.refusal !== undefined;
+	const mayStart = (record: (typeof records)[number]): boolean => !isToolAborted(record) && !runRefused();
+	const notStartedResult = (record: (typeof records)[number]): AgentToolResult<unknown> => {
+		if (isToolAborted(record)) return createToolSignalAbortedResult(signal?.aborted ? signal : record.signal);
+		const { content, details } = createSyntheticToolResultMessage(record.toolCall, "aborted");
+		return { content, details };
+	};
 
 	const checkAsideInterrupts = async (): Promise<void> => {
 		// Asides only fire once: an interrupt already recorded on interruptState
@@ -4624,9 +4704,14 @@ async function executeToolCalls(
 		// Park before starting this tool while the process-wide pause gate is
 		// engaged. Tools already executing are unaffected (pausing never aborts);
 		// a batch interrupted mid-pause unwinds via the signal checks below.
-		while (agentPauseGate.paused && !record.signal.aborted) {
-			refreshPauseState();
-			await agentPauseGate.waitUntilResumed(record.signal);
+		if (agentPauseGate.paused) {
+			// The run's refusal ends the park as its cancellation does.
+			const refusalSignal = owner?.refusalSignal;
+			const parkSignal = refusalSignal ? AbortSignal.any([record.signal, refusalSignal]) : record.signal;
+			while (agentPauseGate.paused && !parkSignal.aborted && !runRefused()) {
+				refreshPauseState();
+				await agentPauseGate.waitUntilResumed(parkSignal);
+			}
 		}
 		config.onPauseChange?.(false);
 
@@ -4646,14 +4731,14 @@ async function executeToolCalls(
 			return;
 		}
 		const effectiveArgs = record.args;
-		if (isToolAborted(record)) {
+		if (!mayStart(record)) {
 			record.skipped = true;
 			recordSkippedTool(telemetry, {
 				toolCallId: toolCall.id,
 				toolName: toolCall.name,
 				status: "aborted",
 			});
-			emitToolResult(record, createToolSignalAbortedResult(signal?.aborted ? signal : record.signal), true);
+			emitToolResult(record, notStartedResult(record), true);
 			return;
 		}
 		record.started = true;
@@ -4682,8 +4767,8 @@ async function executeToolCalls(
 		let completedToolExecution = false;
 		let executionStarted = false;
 		const abortBeforeToolExecution = (): boolean => {
-			if (!isToolAborted(record)) return false;
-			result = createToolSignalAbortedResult(signal?.aborted ? signal : record.signal);
+			if (mayStart(record)) return false;
+			result = notStartedResult(record);
 			isError = true;
 			return true;
 		};
@@ -4825,7 +4910,8 @@ async function executeToolCalls(
 				isError = true;
 			}
 
-			if (afterToolCall && (!record.signal.aborted || completedToolExecution)) {
+			// A call that never completed has no result for the hook once the run is cancelled or refused.
+			if (afterToolCall && (completedToolExecution || (!record.signal.aborted && !runRefused()))) {
 				try {
 					const after = await afterToolCall(
 						{

@@ -12,6 +12,7 @@ import type {
 	OptionsForApi,
 } from "../src/types";
 import { armPreResponseTimeout, preResponseGuard } from "../src/utils/idle-iterator";
+import { settle as settlePending } from "./helpers/settle";
 
 /**
  * The first-event budget is one budget from the wire to the first stream
@@ -36,18 +37,10 @@ import { armPreResponseTimeout, preResponseGuard } from "../src/utils/idle-itera
  * completion, so the remainder never undercuts the budget.
  */
 
-const realSetImmediate = globalThis.setImmediate;
 const BUDGET_MS = 1_000;
 const HEADERS_AT_MS = 600;
 
-/** Lets every pending async chain run to its next timer or I/O wait. */
-async function settle(): Promise<void> {
-	for (let round = 0; round < 30; round++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		realSetImmediate(resolve);
-		await promise;
-	}
-}
+const settle = () => settlePending(30);
 
 interface Pause {
 	hold: () => Promise<void> | undefined;

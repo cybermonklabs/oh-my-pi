@@ -23,6 +23,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { refusalOwner } from "../../agent/test/helpers";
 
 const temporaryDirectories: string[] = [];
 const pythonIt = process.env.PI_PYTHON_INTEGRATION === "1" ? it : it.skip;
@@ -1046,4 +1047,142 @@ pythonIt("claims a Python read started before the outer eval call finishes strea
 
 	expect(startedBeforeProviderDone).toBe(true);
 	expect(executions).toBe(1);
+});
+
+describe("eval speculative claim fallback ownership", () => {
+	it.each([
+		{ name: "Error refusal", kind: "refusal", value: new Error("memory preparation refused") },
+		{ name: "string refusal", kind: "refusal", value: "memory preparation refused" },
+		{ name: "undefined refusal", kind: "refusal", value: undefined },
+		{ name: "external cancellation", kind: "cancellation", value: undefined },
+		{ name: "genuine validation veto", kind: "veto", value: undefined },
+	] as const)("starts ordinary fallback only for a live owner: $name", async ({ kind, value }) => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "speculative-eval-owner-"));
+		temporaryDirectories.push(directory);
+		await fs.writeFile(path.join(directory, "note.txt"), "consumer fallback content");
+		const settings = Settings.isolated({
+			"eval.autoBackground.enabled": false,
+			"images.autoResize": false,
+			"tools.speculativeExecution.enabled": true,
+		});
+		const session: ToolSession = {
+			cwd: directory,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getEvalSessionId: () => "speculative-eval-owner",
+			getToolForEvalBridge: name => (name === "read" ? eraseToolSchema(read) : undefined),
+			getAdvertisedEvalToolNames: () => ["read"],
+			settings,
+		};
+		const read = new ReadTool(session);
+		const evalTool = new EvalTool(session);
+		const warm = await evalTool.execute("warm-owner", { language: "js", code: "globalThis.shadowWarm = true" });
+		expect(warm.isError).not.toBe(true);
+		const external = new AbortController();
+		const { owner, refuse } = refusalOwner(external.signal);
+		const validating = Promise.withResolvers<void>();
+		const releaseValidation = Promise.withResolvers<void>();
+		const speculativeReady = Promise.withResolvers<void>();
+		const candidateSettled = Promise.withResolvers<void>();
+		const effectsAfterStop: string[] = [];
+		let stopped = false;
+		let ordinaryReads = 0;
+		const executeOrdinary = read.execute.bind(read);
+		vi.spyOn(read, "execute").mockImplementation(async (...args) => {
+			ordinaryReads++;
+			if (stopped) effectsAfterStop.push("ordinary read");
+			return executeOrdinary(...args);
+		});
+		const policy = read.speculation.finalized;
+		const executeSpeculative = policy.execute;
+		vi.spyOn(policy, "execute").mockImplementation(async (context, signal) => {
+			const outcome = await executeSpeculative(context, signal);
+			speculativeReady.resolve();
+			return outcome;
+		});
+		const host = new CodingAgentSpeculativeExecutionHost(settings, session, { hasHandlers: () => false });
+		const validate = host.validate.bind(host);
+		vi.spyOn(host, "validate").mockImplementation(async context => {
+			validating.resolve();
+			await releaseValidation.promise;
+			return kind === "veto" ? false : validate(context);
+		});
+		const commit = host.commit.bind(host);
+		vi.spyOn(host, "commit").mockImplementation(async (context, commitDefault) => {
+			if (stopped) effectsAfterStop.push("host commit");
+			return commit(context, commitDefault);
+		});
+		const args = { language: "js", code: 'await tool.read({ path: "note.txt" })' };
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		let turn = 0;
+		const streamFn = (_model: unknown, context: Context) => {
+			if (turn++ > 0) return mock.stream(mock.model, context);
+			const response = new AssistantMessageEventStream();
+			void (async () => {
+				const partialCall = { type: "toolCall" as const, id: "eval-owner", name: "eval", arguments: {} };
+				setStreamingPartialJson(partialCall, JSON.stringify(args));
+				const partial = assistant([partialCall], "toolUse");
+				response.push({ type: "start", partial });
+				response.push({ type: "toolcall_start", contentIndex: 0, partial });
+				response.push({ type: "toolcall_delta", contentIndex: 0, delta: JSON.stringify(args), partial });
+				await speculativeReady.promise;
+				const toolCall = { ...partialCall, arguments: args };
+				const final = assistant([toolCall], "toolUse");
+				response.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: final });
+				response.push({ type: "done", reason: "toolUse", message: final });
+			})();
+			return response;
+		};
+		const running = agentLoop(
+			[{ role: "user", content: "Read the note", timestamp: Date.now() }],
+			{ systemPrompt: [""], messages: [], tools: [evalTool] },
+			{
+				model: mock.model,
+				convertToLlm: identityConverter,
+				runRefusal: () => owner,
+				speculativeToolExecution: {
+					enabled: true,
+					host,
+					onTelemetry: event => {
+						if (event.parentToolCallId === "eval-owner" && event.outcome !== "ineligible") {
+							candidateSettled.resolve();
+						}
+					},
+				},
+			},
+			external.signal,
+			streamFn,
+		)
+			.result()
+			.then(
+				messages => ({ kind: "result" as const, messages }),
+				error => ({ kind: "refusal" as const, error }),
+			);
+		try {
+			await validating.promise;
+			stopped = kind !== "veto";
+			if (kind === "refusal") refuse(value);
+			if (kind === "cancellation") external.abort(new Error("external cancellation"));
+			releaseValidation.resolve();
+			const outcome = await running;
+			await candidateSettled.promise;
+			expect(effectsAfterStop).toEqual([]);
+			expect(ordinaryReads).toBe(kind === "veto" ? 1 : 0);
+			if (kind === "refusal") {
+				expect(outcome).toEqual({ kind: "refusal", error: value });
+				if (outcome.kind === "refusal") expect(outcome.error).toBe(value);
+			} else {
+				expect(outcome.kind).toBe("result");
+				if (kind === "veto" && outcome.kind === "result") {
+					expect(outcome.messages.find(message => message.role === "toolResult")).toMatchObject({
+						isError: false,
+					});
+				}
+			}
+		} finally {
+			releaseValidation.resolve();
+			await running;
+		}
+	});
 });

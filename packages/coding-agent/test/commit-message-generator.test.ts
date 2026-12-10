@@ -1,22 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import * as ai from "@oh-my-pi/pi-ai";
-import type { Api, AssistantMessage, DispatchHold, Model } from "@oh-my-pi/pi-ai";
-import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { AssistantMessage, DispatchHold } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { generateCommitMessage } from "@oh-my-pi/pi-coding-agent/utils/commit-message-generator";
+import { provider } from "./helpers/completion-provider";
+import { bundled } from "./helpers/model-route-rows";
 
 const DIFF = "diff --git a/x b/x\n+change\n";
 
-function bundled(id: string): Model<Api> {
-	const model = getBundledModel("anthropic", id);
-	if (!model) throw new Error(`Expected model ${id}`);
-	return model;
-}
-
-const primary = bundled("claude-sonnet-4-5");
-const fallback = bundled("claude-haiku-4-5");
+const primary = bundled("anthropic", "claude-sonnet-4-5");
+const fallback = bundled("anthropic", "claude-haiku-4-5");
 
 /** Two smol candidates, the configured one first. */
 function candidates() {
@@ -32,22 +25,6 @@ function candidates() {
 
 function reply(text: string): AssistantMessage {
 	return { stopReason: "stop", content: [{ type: "text", text }] } as AssistantMessage;
-}
-
-/**
- * `completeSimple` as a provider runs it: the request's hold at its send, told to the request's record of its
- * refusals, then `answer`'s reply for the model. `sent` names each model a request reached.
- */
-function provider(answer: (model: Model<Api>) => AssistantMessage | Error): string[] {
-	const sent: string[] = [];
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
-		await holdBeforeDispatch(options?.beforeDispatch, options?.signal, options?.onDispatchRefusal);
-		sent.push(model.id);
-		const answered = answer(model);
-		if (answered instanceof Error) throw answered;
-		return answered;
-	});
-	return sent;
 }
 
 afterEach(() => {

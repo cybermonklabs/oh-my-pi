@@ -14,6 +14,7 @@ import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/pro
 import type { DevinCompat } from "@oh-my-pi/pi-catalog/types";
 import { stream } from "../src/stream";
 import type { DispatchHold, FetchImpl, Model } from "../src/types";
+import { settle } from "./helpers/settle";
 
 /**
  * Round 3 of the PR #17399 review (R3-5) found Bedrock signing a request
@@ -34,17 +35,6 @@ const TOKEN_LIFETIME_S = 120;
 const CHAT_PATH = "/exa.api_server_pb.ApiServerService/GetChatMessage";
 const ASSIGN_PATH = "/exa.api_server_pb.ApiServerService/AssignModel";
 const AUTH_PATH = "/exa.auth_pb.AuthService/GetUserJwt";
-
-const realSetImmediate = globalThis.setImmediate;
-
-/** Lets every pending async chain run to its next I/O wait. */
-async function settle(): Promise<void> {
-	for (let round = 0; round < 25; round++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		realSetImmediate(resolve);
-		await promise;
-	}
-}
 
 /** Lets the async chains run until `ready` holds; a cold module load takes real time. */
 async function settleUntil(ready: () => boolean): Promise<void> {

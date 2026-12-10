@@ -12,6 +12,7 @@ import type { Api, AssistantMessage, Context, FetchImpl, ModelSpec, OptionsForAp
 import { AssistantMessageEventStream } from "../src/utils/event-stream";
 import { armPreResponseTimeout, preResponseGuard } from "../src/utils/idle-iterator";
 import { transportFetch } from "../src/utils/transport-fetch";
+import { settle } from "./helpers/settle";
 
 /**
  * Finding 3 of the PR #17399 round-2 review: `/pause` parks a request on its
@@ -31,17 +32,7 @@ import { transportFetch } from "../src/utils/transport-fetch";
  * chains between them run.
  */
 
-const realSetImmediate = globalThis.setImmediate;
 const BUDGET_MS = 1_000;
-
-/** Lets every pending async chain run to its next timer or I/O wait. */
-async function settle(): Promise<void> {
-	for (let round = 0; round < 25; round++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		realSetImmediate(resolve);
-		await promise;
-	}
-}
 
 /** `/pause` engaged after the first `passes` holds: every later hold parks until `release`. */
 function pauseAfter(passes: number) {

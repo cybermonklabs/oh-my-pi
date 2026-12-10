@@ -1701,7 +1701,7 @@ export class InputController {
 				await target.resume();
 			} else {
 				// A person's input to the focused subagent crossed the session's boundary, so it carries
-				// `origin: "outside"`; that changes no behaviour (no input ends the cyber-policy hold).
+				// `origin: "outside"` and releases what a refusal withheld there; no input ends the cyber-policy hold.
 				await this.ctx.withLocalSubmission(
 					text,
 					() => target.prompt(text, { streamingBehavior, images, origin: "outside" }),

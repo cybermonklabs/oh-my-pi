@@ -228,7 +228,7 @@ import {
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
-import { dispatchWhenOpen, recordDispatchRefusal, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, fenceDispatchRefusal, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
@@ -1344,7 +1344,7 @@ function streamCursorWithWireMode(
 		let sawProgressOrSideEffect = false;
 		// The request's record of its dispatch hold's refusals: a refusal is the caller's answer, whatever value it is
 		// (a string reading like a failed HTTP/2 negotiation included), so no fallback below sends the turn again.
-		const refusals = recordDispatchRefusal(options?.signal, options?.onDispatchRefusal);
+		const refusals = fenceDispatchRefusal(options?.signal, options?.onDispatchRefusal);
 		// Reachable from the catch: a stream that dies mid-turn must still close
 		// and pair the blocks it left open, and `state` itself is scoped to the
 		// try below.
@@ -1626,8 +1626,8 @@ function streamCursorWithWireMode(
 					baseUrl,
 					headers: requestHeaders,
 					requestId,
-					signal: options?.signal,
-					fetch: transportFetch(model, options?.fetch, options?.beforeDispatch),
+					signal: refusals.signal,
+					fetch: transportFetch(model, options?.fetch, options?.beforeDispatch, refusals.wrap),
 					heldWork: stream,
 				});
 			}
@@ -2120,7 +2120,7 @@ function streamCursorWithWireMode(
 			stream.end();
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
-			let error = caughtError;
+			let error = refusals.outcome(caughtError);
 			// A dispatch hold's refusal of the send, as the request's record has it, is the caller's answer: no transport
 			// or wire-model fallback below sends the turn again, and neither does the checkpoint retry.
 			const refused = refusals.refusal !== undefined;
@@ -2334,7 +2334,10 @@ function streamCursorWithWireMode(
 				endCurrentThinkingBlock(output, stream, blocksToClose);
 				flushOpenToolCalls(output, stream, blocksToClose);
 			}
-			const result = await AIError.finalize(error, { api: model.api, signal: options?.signal });
+			const result = await AIError.finalize(error, {
+				api: model.api,
+				signal: refused ? undefined : options?.signal,
+			});
 			// #8345/#15830: a server-side per-conversation rejection (a bare
 			// resource_exhausted, or PROVIDER_ERROR after a mid-turn cut) with zero
 			// tokens means the conversation is poisoned, not the account. Rotate

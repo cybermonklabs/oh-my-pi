@@ -34,7 +34,7 @@ import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { flush } from "@oh-my-pi/pi-utils/logger";
 import { activateTodoTool, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { failNextMemoryRepair } from "./helpers/memory-repair";
+import { failMemoryRepairs } from "./helpers/memory-repair";
 
 type Answer = "observe" | "continue" | "block";
 type Family = "openai-responses" | "anthropic-messages";
@@ -612,7 +612,7 @@ function forgetTool(live: { session?: AgentSession }): AgentTool {
 		parameters: type({}),
 		async execute() {
 			if (live.session) invalidateMemoryPublication(live.session);
-			failNextMemoryRepair({ once: true });
+			failMemoryRepairs({ once: true });
 			return { content: [{ type: "text", text: "Memory cleared." }], details: {} };
 		},
 	};
@@ -1882,7 +1882,7 @@ it.each(["continue", "block"] as const)(
 		const running = f.session.prompt("Answer this request.");
 		await reached(opened.promise, "the reply's live steering");
 		invalidateMemoryPublication(f.session);
-		failNextMemoryRepair({ once: true });
+		failMemoryRepairs({ once: true });
 		await f.session.steer(LIVE_STEER);
 		await running;
 		await idle(f);

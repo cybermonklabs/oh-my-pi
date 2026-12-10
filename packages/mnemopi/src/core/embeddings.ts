@@ -4,7 +4,8 @@ import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
-import { fenceDispatchRefusal, holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { fenceRequestHolds } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	$env,
@@ -445,7 +446,7 @@ async function embedApiBatch(
 	// The batch is one request above all its attempts, each key's and each retry's: a hold's refusal of any of them, at
 	// the wait before its deadline or at its send, is recorded there whatever value it is, and trips the request's
 	// signal, so neither fetchWithRetry nor withAuth sends the batch again. The caller's cancellation stays its own.
-	const fence = hold ? fenceDispatchRefusal(signal) : undefined;
+	const fence = fenceRequestHolds(signal, hold, undefined).fence;
 	const requestSignal = fence?.signal ?? signal;
 	const fetchImpl = fetchBehindHold(fetch, hold, model, fence?.refuse);
 	try {

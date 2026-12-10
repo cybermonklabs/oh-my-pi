@@ -1,5 +1,8 @@
-import type { AssistantMessage, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, Model, Usage, UserMessage } from "@oh-my-pi/pi-ai";
+import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AgentRunRefusal } from "../src/types";
 
 /** Creates a Codex model whose provider policy enables Harmony leak mitigation. */
 export function createHarmonyMitigationModel(): Model<"openai-codex-responses"> {
@@ -89,4 +92,43 @@ function createUsage(): Usage {
 		totalTokens: 0,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
+}
+
+/** The host records the decision before stopping the request's private work. */
+export function refusalOwner(signal?: AbortSignal) {
+	const lifetime = new AbortController();
+	const record = recordDispatchRefusal(signal, error => lifetime.abort(error));
+	const owner: AgentRunRefusal = {
+		get refusal() {
+			return record.refusal;
+		},
+		refusalSignal: lifetime.signal,
+	};
+	return { owner, refuse: record.refuse };
+}
+
+/** Both provider completion routes use the same result and completed tool-call events. */
+export function refusalResponse(
+	message: AssistantMessage,
+	path: "terminal event" | "trailing result",
+): AssistantMessageEventStream {
+	const events: AssistantMessageEvent[] = [{ type: "start", partial: message }];
+	for (const [contentIndex, block] of message.content.entries()) {
+		if (block.type === "toolCall") {
+			events.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: message });
+		}
+	}
+	if (path === "terminal event") {
+		events.push(
+			message.stopReason === "error" || message.stopReason === "aborted"
+				? { type: "error", reason: message.stopReason, error: message }
+				: { type: "done", reason: message.stopReason, message },
+		);
+	}
+	return {
+		result: async () => message,
+		async *[Symbol.asyncIterator]() {
+			yield* events;
+		},
+	} as AssistantMessageEventStream;
 }

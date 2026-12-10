@@ -1166,6 +1166,12 @@ export interface ToolSpeculationStreamSession {
 
 export interface SpeculativeOperationSink {
 	readonly maxInFlight: number;
+	/**
+	 * The owning request's private operation lifetime: aborted once the request stops owning its work, by its
+	 * cancellation or by its run's refusal. Work a stream session starts for the sink (a launch) checks it after each
+	 * await and starts nothing once it aborts. Absent when no request owns the sink.
+	 */
+	readonly signal?: AbortSignal;
 	admit(definition: SpeculativeChildDefinition): Promise<SpeculativeChildHandle | undefined>;
 	/** Host-gated permission for effectful stream work; see {@link SpeculativeExecutionHost.authorizeLaunch}. */
 	authorizeLaunch?(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization>;

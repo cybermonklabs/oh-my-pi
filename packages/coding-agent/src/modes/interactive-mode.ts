@@ -3511,7 +3511,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#deferLoopAutoSubmit(() => this.#submitLoopPromptWhenReady(prompt));
 			return;
 		}
-		this.onInputCallback(this.startPendingSubmission({ text: prompt }));
+		// The loop, not a person, resubmits the prompt: input from inside the session, which releases nothing a
+		// refusal withheld. The person's own submission of the loop prompt keeps its `"outside"`.
+		this.onInputCallback(this.startPendingSubmission({ text: prompt, origin: "inside" }));
 	}
 
 	/** One loop iteration; while it runs, idle maintenance treats the loop's next turn as scheduled. */
@@ -6960,11 +6962,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			reviewOwner: object;
 			/**
 			 * The pick's origin: `"outside"` for a person's pick in the review, and for an extension's only
-			 * when it passes `origin: "outside"`. The compaction and the prompt the pick starts carry it, and it
-			 * changes no behaviour: no input ends the session's cyber-policy hold, which ends only at its
-			 * deadline (`retry.cyberPolicyCooldownMs`).
+			 * when it passes `origin: "outside"`; `"inside"` for an extension's own pick. The compaction and the
+			 * prompt the pick starts carry it; only the prompt reads it, to decide whether it releases a steer
+			 * or follow-up a refusal withheld. No input ends the session's cyber-policy hold, which ends only at
+			 * its deadline (`retry.cyberPolicyCooldownMs`).
 			 */
-			origin: InputOrigin | undefined;
+			origin: InputOrigin;
 		},
 	): Promise<boolean> {
 		const previousPresentation = this.#planModePreviousToolPresentation ?? {
@@ -8086,8 +8089,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#pendingPlanReview === pending) this.#pendingPlanReview = undefined;
 		const remote = pending.remote;
 		// A person's pick in the review is input from outside the session; an extension's pick is so only when
-		// the extension says it relays a person's (`ctx.resolvePlanReview(..., { origin: "outside" })`).
-		const pickOrigin: InputOrigin | undefined = remote ? remote.origin : "outside";
+		// the extension says it relays a person's (`ctx.resolvePlanReview(..., { origin: "outside" })`), and is
+		// otherwise the extension's own input from inside it, which releases nothing a refusal withheld.
+		const pickOrigin: InputOrigin = remote ? (remote.origin ?? "inside") : "outside";
 		const closePlanReview = (): void => {
 			this.#hidePlanReview(pending);
 			this.ui.requestRender();

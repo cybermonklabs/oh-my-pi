@@ -179,7 +179,7 @@ async function submitUserInput(
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
 			trackLiveQueue(session, route);
-			await session.prompt(result.prompt, route);
+			await session.prompt(result.prompt, { ...route, origin: route.origin ?? "inside" });
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.
@@ -188,7 +188,9 @@ async function submitUserInput(
 	}
 
 	trackLiveQueue(session, route);
-	const submitted = await session.prompt(text, route);
+	// Input an extension sends with no origin is its own, not a person's: the session releases nothing a refusal
+	// withheld for it. A bridge that forwards a person's text passes `origin: "outside"`.
+	const submitted = await session.prompt(text, { ...route, origin: route.origin ?? "inside" });
 	// The outer admission converts a withdrawn prompt separately from locally handled commands.
 	return { handled: submitted ? "prompt" : "command" };
 }

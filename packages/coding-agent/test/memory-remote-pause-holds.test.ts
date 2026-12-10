@@ -20,6 +20,7 @@ import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { complete, summarizeMemories } from "@oh-my-pi/pi-mnemopi/core/local-llm";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { CHUNKED_MEMORIES } from "../../mnemopi/test/chunked-memories";
 
 registerMockApi();
 
@@ -392,9 +393,6 @@ describe("Mnemopi managed completion under a hold that refuses", () => {
 // and the reduction, which the hold then admitted.
 describe("Mnemopi summary through the managed completion under a hold that refuses", () => {
 	const realCompleteSimple = ai.completeSimple;
-	/** Three memories too long to share a chunk: the summary asks for each alone, then for the reduction of the three. */
-	const CHUNKED = ["alpha", "beta", "gamma"].map(tag => `${tag}: ${"a remembered detail ".repeat(120)}`);
-
 	/** The part of the summary a model call asks for: a memory's tag, or "reduction". */
 	function partOf(context: Context): string {
 		const prompt = context.messages
@@ -431,7 +429,7 @@ describe("Mnemopi summary through the managed completion under a hold that refus
 			};
 			const run = () =>
 				withMnemopiRuntimeOptions({ ...state.memory.runtimeOptions, beforeDispatch: hold }, () =>
-					summarizeMemories(CHUNKED),
+					summarizeMemories(CHUNKED_MEMORIES),
 				);
 			const sent = () => wire.calls.map(call => partOf(call.context));
 

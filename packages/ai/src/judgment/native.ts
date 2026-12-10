@@ -40,7 +40,7 @@ import {
 	recordDispatchRefusal,
 } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
-import { fenceRequestHolds, retainsDispatchHold } from "../utils/transport-fetch";
+import { fenceRequestHolds, wrapRetainedFetch } from "../utils/transport-fetch";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
 import {
@@ -473,7 +473,7 @@ export class NativeJudge implements Judge {
 		const sends: JudgmentSends = {
 			signal,
 			refusals: fence,
-			fetch: retainsDispatchHold(this.#fetch) ? fence.wrap(this.#fetch) : this.#fetch,
+			fetch: wrapRetainedFetch(fence, this.#fetch),
 		};
 		const imageAssets = options?.imageAssets;
 		const results: JudgmentResult[] = [];

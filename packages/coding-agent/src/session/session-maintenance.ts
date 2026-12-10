@@ -1702,6 +1702,7 @@ export class SessionMaintenance {
 						selectedMethodIndex + 1,
 						compactionAbortController,
 						markCommitted,
+						memoryRefusals,
 					),
 				);
 			}
@@ -6701,7 +6702,8 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 			const failure = memoryRefusals.outcome(error);
-			const errorMessage = failure instanceof Error ? failure.message : "compaction failed";
+			const errorMessage =
+				failure instanceof Error ? failure.message : failure === undefined ? "compaction failed" : String(failure);
 			const contextErrorMessage =
 				reason === "overflow"
 					? `Context overflow recovery failed: ${errorMessage}`

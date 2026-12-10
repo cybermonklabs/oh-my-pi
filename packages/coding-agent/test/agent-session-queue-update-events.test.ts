@@ -7,7 +7,7 @@
  * these tests prove the externally observable coalescing contract that signal
  * produces, not the internal wiring.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,14 +18,49 @@ import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/
 import { CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
+import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
+import { COLLAB_PROTO, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import * as collabRegistry from "@oh-my-pi/pi-coding-agent/collab/registry";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
+import {
+	type AnnotationContext,
+	createAnnotationsAPI,
+} from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/api";
+import * as annotationFullscreen from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/fullscreen";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { createExtensionAgentActions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import {
+	type BuiltinSlashCommandRuntime,
+	executeBuiltinSlashCommand,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import * as subagentBuild from "@oh-my-pi/pi-coding-agent/task/subagent-session-options";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
+import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { setKeybindings } from "@oh-my-pi/pi-tui";
+import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { userTexts } from "./helpers/user-texts";
 
 interface QueueSnapshot {
 	steering: readonly string[];
@@ -50,6 +85,7 @@ describe("AgentSession queue_update events", () => {
 	afterEach(async () => {
 		await session?.dispose();
 		authStorage.close();
+		vi.restoreAllMocks();
 		removeSyncWithRetries(tempDir);
 	});
 
@@ -57,7 +93,7 @@ describe("AgentSession queue_update events", () => {
 		responses: MockResponse[],
 		followUpMode: "all" | "one-at-a-time" = "one-at-a-time",
 		streamFn: StreamFn = createMockModel({ responses }).stream,
-		options: { tools?: AgentTool[] } = {},
+		options: { tools?: AgentTool[]; settings?: Record<string, unknown> } = {},
 	) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const tools = options.tools ?? [];
@@ -71,7 +107,7 @@ describe("AgentSession queue_update events", () => {
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, ...options.settings }),
 			modelRegistry,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 		});
@@ -404,21 +440,6 @@ describe("AgentSession queue_update events", () => {
 	});
 
 	describe("live steering a dispatch hold refused", () => {
-		/** The user text of each user message, in order. */
-		function userTexts(messages: readonly AgentMessage[]): string[] {
-			const texts: string[] = [];
-			for (const message of messages) {
-				if (message.role !== "user") continue;
-				const { content } = message;
-				texts.push(
-					typeof content === "string"
-						? content
-						: content.map(part => (part.type === "text" ? part.text : "")).join(""),
-				);
-			}
-			return texts;
-		}
-
 		const occurrences = (texts: readonly string[], text: string) => texts.filter(each => each.includes(text)).length;
 
 		function assistantMessage(content: AssistantMessage["content"]): AssistantMessage {
@@ -827,16 +848,730 @@ describe("AgentSession queue_update events", () => {
 			});
 		});
 
-		// A custom prompt the user submits is an explicit request: the withheld steer goes with its run, once. One an
-		// agent submits is not (control): the steer stays withheld. Failure mode: the custom prompt starts its run
-		// without releasing the withheld steer, which waits for yet another request.
+		for (const tail of ["unanswered prompt", "answered prompt", "summary only"] as const) {
+			const origins =
+				tail === "unanswered prompt"
+					? ([
+							["outside", "outside"],
+							["inside", "inside"],
+						] as const)
+					: ([
+							["ordinary", undefined],
+							["outside", "outside"],
+							["inside", "inside"],
+						] as const);
+			it.each(origins)(
+				`uses a resume's %s origin with ${tail} to release retained input`,
+				async (_label, origin) => {
+					const { target, calls } = await refuseSteer();
+					if (tail === "answered prompt") {
+						target.agent.appendMessage(assistantMessage([{ type: "text", text: "The task was answered." }]));
+					} else if (tail === "summary only") {
+						target.agent.replaceMessages([
+							{
+								role: "compactionSummary",
+								summary: "The user's unfinished task.",
+								tokensBefore: 100,
+								timestamp: 1,
+							},
+						]);
+					}
+					const before = target.messages.length;
+					await target.resume({ origin });
+					await target.waitForIdle();
+					const released = origin !== "inside";
+					expect({
+						ran: calls.length > 1,
+						carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+						...steerState(target),
+					}).toEqual({
+						ran: true,
+						carried: released,
+						queued: released ? [] : ["use tabs"],
+						recorded: released ? 1 : 0,
+					});
+					if (tail !== "unanswered prompt") {
+						const directive = target.messages.slice(before).find(message => message.role === "developer");
+						expect(directive).toMatchObject({ role: "developer", userInitiated: true });
+					}
+					await target.prompt("Explicit request after resume.");
+					await target.waitForIdle();
+					await target.prompt("Another request must not deliver the retained input twice.");
+					await target.waitForIdle();
+					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+				},
+			);
+		}
+
 		it.each([
-			["a user's custom prompt takes it", "user", 1],
-			["an agent's custom prompt leaves it withheld (control)", "agent", 0],
-		] as const)("%s", async (_name, attribution, carried) => {
+			["ordinary", undefined],
+			["outside", "outside"],
+			["inside", "inside"],
+		] as const)("uses a new steer's %s origin without changing its attribution", async (_label, origin) => {
+			const { target, calls } = await refuseSteer();
+			await target.steer("new automatic or explicit steer", undefined, { origin, attribution: "agent" });
+			await target.waitForIdle();
+			const released = origin !== "inside";
+			expect({
+				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+				...steerState(target),
+			}).toEqual({
+				carried: released,
+				queued: released ? [] : ["use tabs"],
+				recorded: released ? 1 : 0,
+			});
+			expect(recordedInput(target, "new automatic or explicit steer")).toEqual([
+				{ role: "user", attribution: "agent", userInitiated: undefined },
+			]);
+			await target.prompt("Explicit request after steering.");
+			await target.waitForIdle();
+			await target.prompt("Another explicit request after steering.");
+			await target.waitForIdle();
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		it("delivers a vibe parent's streaming steer without releasing the worker's refused cohort", async () => {
+			const wakeStreams = Promise.withResolvers<void>();
+			const releaseWake = Promise.withResolvers<void>();
+			const { target, calls } = await refuseSteer([
+				async () => {
+					wakeStreams.resolve();
+					await releaseWake.promise;
+					return { content: ["worker answered the automatic wake"] };
+				},
+			]);
+			const waking = target.deliverIrcMessage({
+				id: "vibe-worker-wake",
+				from: "peer",
+				to: MAIN_AGENT_ID,
+				body: "automatic worker wake",
+				ts: Date.now(),
+			});
+			await wakeStreams.promise;
+			const ownerId = "vibe-origin-parent";
+			const workerId = "vibe-origin-worker";
+			const manager = new AsyncJobManager({});
+			const jobId = manager.register(
+				"task",
+				"active real worker turn",
+				async () => {
+					await waking;
+					return "worker turn ended";
+				},
+				{ ownerId },
+			);
+			const registry = VibeSessionRegistry.global();
+			registry.registerRecordForTests({ id: workerId, ownerId, jobId });
+			const ref = AgentRegistry.global().register({
+				id: workerId,
+				displayName: workerId,
+				kind: "sub",
+				parentId: ownerId,
+				session: target,
+				status: "running",
+			});
+			const parent = {
+				getAgentId: () => ownerId,
+				getSessionId: () => "test-parent-session",
+				getSessionFile: () => null,
+				asyncJobManager: manager,
+			} as unknown as ToolSession;
+			try {
+				expect(await registry.send(parent, { session: workerId, message: "constraint from parent agent" })).toEqual(
+					{
+						id: workerId,
+						mode: "steered",
+					},
+				);
+				releaseWake.resolve();
+				await waking;
+				await target.waitForIdle();
+				expect({
+					parentInput: recordedInput(target, "constraint from parent agent"),
+					parentSent: occurrences(calls.slice(1).flat(), "constraint from parent agent") > 0,
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({
+					parentInput: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+					parentSent: true,
+					carried: false,
+					queued: ["use tabs"],
+					recorded: 0,
+				});
+				await target.prompt("A person's explicit request after the parent agent's steer.", { origin: "outside" });
+				await target.waitForIdle();
+				await target.prompt("Another explicit request must not redeliver that cohort.");
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			} finally {
+				releaseWake.resolve();
+				await waking;
+				await manager.getJob(jobId)?.promise;
+				await manager.dispose();
+				AgentRegistry.global().unregister(workerId, ref);
+				VibeSessionRegistry.resetGlobalForTests();
+			}
+		});
+
+		for (const deliverAs of [undefined, "nextTurn", "aside"] as const) {
+			it.each([
+				["outside", "outside", "agent"],
+				["inside", "inside", "user"],
+				["unflagged", undefined, "user"],
+			] as const)(
+				`uses idle ${deliverAs ?? "ordinary"} custom delivery's %s origin, not its attribution`,
+				async (_label, origin, attribution) => {
+					const { target, calls } = await refuseSteer();
+					await target.sendCustomMessage(
+						{ ...customPayload("idle origin-controlled request"), attribution },
+						{ triggerTurn: true, deliverAs, origin },
+					);
+					await target.waitForIdle();
+					const released = origin === "outside";
+					expect({
+						ran: calls.length > 1,
+						custom: customOccurrences(target),
+						carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+						...steerState(target),
+					}).toEqual({
+						ran: true,
+						custom: ["idle origin-controlled request"],
+						carried: released,
+						queued: released ? [] : ["use tabs"],
+						recorded: released ? 1 : 0,
+					});
+					expect(
+						target.messages.find(
+							message => message.role === "custom" && message.content === "idle origin-controlled request",
+						),
+					).toMatchObject({ role: "custom", attribution });
+					await target.prompt("Explicit request after custom delivery.");
+					await target.waitForIdle();
+					await target.prompt("Another explicit request after custom delivery.");
+					await target.waitForIdle();
+					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+					expect(customOccurrences(target)).toEqual(["idle origin-controlled request"]);
+				},
+			);
+		}
+
+		it.each([
+			["outside", "outside"],
+			["inside", "inside"],
+			["ordinary", undefined],
+		] as const)("uses a streaming continue's %s origin before delivering queued input", async (_label, origin) => {
+			const opened = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { target, calls } = await refuseSteer([
+				async (_context, options) => {
+					options?.signal?.addEventListener("abort", () => release.resolve(), { once: true });
+					opened.resolve();
+					await release.promise;
+					return { content: ["interrupted automatic wake"] };
+				},
+			]);
+			const waking = target.deliverIrcMessage({
+				id: "continue-origin-wake",
+				from: "peer",
+				to: MAIN_AGENT_ID,
+				body: "automatic wake",
+				ts: Date.now(),
+			});
+			try {
+				await opened.promise;
+				await target.followUp("queued automatic input", undefined, { origin: "inside" });
+				await target.resume({ origin });
+				await waking;
+				await target.waitForIdle();
+				const released = origin !== "inside";
+				expect({
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({ carried: released, queued: released ? [] : ["use tabs"], recorded: released ? 1 : 0 });
+				await target.prompt("Outside input after interrupt and send.", { origin: "outside" });
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			} finally {
+				release.resolve();
+				await waking;
+			}
+		});
+
+		it("keeps a refused cohort withheld when an inside prompt becomes a held idle steer", async () => {
+			const { target, calls } = await refuseSteer();
+			await target.prompt("held automatic steer", {
+				origin: "inside",
+				attribution: "agent",
+				streamingBehavior: "steer",
+				idleSteer: {},
+			});
+			await target.deliverIrcMessage({
+				id: "idle-steer-origin-wake",
+				from: "peer",
+				to: MAIN_AGENT_ID,
+				body: "automatic wake",
+				ts: Date.now(),
+			});
+			await target.waitForIdle();
+			expect({
+				delivered: recordedInput(target, "held automatic steer"),
+				carried: occurrences(calls.slice(1).flat(), "use tabs"),
+				...steerState(target),
+			}).toEqual({
+				delivered: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+				carried: 0,
+				queued: ["use tabs"],
+				recorded: 0,
+			});
+			await target.prompt("Outside input after idle steering.", { origin: "outside" });
+			await target.waitForIdle();
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		for (const via of ["prompt", "custom prompt", "custom message", "extension user message"] as const) {
+			it.each([
+				["outside", "outside"],
+				["inside", "inside"],
+				["unflagged", undefined],
+			] as const)(
+				`uses a streaming ${via} aside's %s origin to release only explicit input`,
+				async (_label, origin) => {
+					const opened = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const { target, calls } = await refuseSteer([
+						async () => {
+							opened.resolve();
+							await release.promise;
+							return { content: ["automatic wake answered"] };
+						},
+					]);
+					const waking = target.deliverIrcMessage({
+						id: "aside-origin-wake",
+						from: "peer",
+						to: MAIN_AGENT_ID,
+						body: "automatic wake",
+						ts: Date.now(),
+					});
+					try {
+						await opened.promise;
+						const text = "origin-controlled streaming aside";
+						if (via === "prompt") {
+							await target.prompt(text, { origin, synthetic: true, streamingBehavior: "aside" });
+						} else if (via === "custom prompt") {
+							await target.promptCustomMessage(customPayload(text), { origin, streamingBehavior: "aside" });
+						} else if (via === "custom message") {
+							await target.sendCustomMessage(customPayload(text), { origin, deliverAs: "aside" });
+						} else {
+							await target.sendUserMessage(text, { origin, deliverAs: "aside", attribution: "agent" });
+						}
+						release.resolve();
+						await waking;
+						await target.waitForIdle();
+						const delivered = via.startsWith("custom")
+							? customOccurrences(target).filter(message => message === text).length
+							: recordedInput(target, text).length;
+						const released = origin === "outside";
+						expect({
+							delivered,
+							carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+							...steerState(target),
+						}).toEqual({
+							delivered: 1,
+							carried: released,
+							queued: released ? [] : ["use tabs"],
+							recorded: released ? 1 : 0,
+						});
+						await target.prompt("Outside input after streaming aside.", { origin: "outside" });
+						await target.waitForIdle();
+						await target.prompt("A later request must not redeliver the cohort.");
+						await target.waitForIdle();
+						expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+					} finally {
+						release.resolve();
+						await waking;
+					}
+				},
+			);
+		}
+
+		// An ordinary unflagged prompt is a person's request whatever its delivery. Failure mode: its streaming aside
+		// skips the release decision, so the input a refusal withheld waits for yet another request.
+		it("releases a refused cohort once for an ordinary unflagged streaming prompt aside", async () => {
+			const opened = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { target, calls } = await refuseSteer([
+				async () => {
+					opened.resolve();
+					await release.promise;
+					return { content: ["automatic wake answered"] };
+				},
+			]);
+			const waking = target.deliverIrcMessage({
+				id: "ordinary-aside-wake",
+				from: "peer",
+				to: MAIN_AGENT_ID,
+				body: "automatic wake",
+				ts: Date.now(),
+			});
+			try {
+				await opened.promise;
+				const text = "ordinary streaming aside";
+				await target.prompt(text, { streamingBehavior: "aside" });
+				release.resolve();
+				await waking;
+				await target.waitForIdle();
+				expect({
+					delivered: recordedInput(target, text).length,
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({ delivered: 1, carried: true, queued: [], recorded: 1 });
+				await target.prompt("A later request must not redeliver the cohort.");
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			} finally {
+				release.resolve();
+				await waking;
+			}
+		});
+
+		it.each([
+			["inside", "inside"],
+			["ordinary", undefined],
+		] as const)("uses the leading prompt's %s origin for its follow-up batch", async (_label, origin) => {
+			const { target, calls } = await refuseSteer();
+			await target.prompt("leading batch input", { origin, followUps: ["batch follow-up input"] });
+			await target.waitForIdle();
+			const released = origin !== "inside";
+			expect({
+				leading: recordedInput(target, "leading batch input"),
+				followUp: recordedInput(target, "batch follow-up input"),
+				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+				...steerState(target),
+			}).toEqual({
+				leading: [{ role: "user", attribution: "user", userInitiated: undefined }],
+				followUp: [{ role: "user", attribution: "user", userInitiated: undefined }],
+				carried: released,
+				queued: released ? [] : ["use tabs"],
+				recorded: released ? 1 : 0,
+			});
+			await target.prompt("Outside input after follow-up batch.", { origin: "outside" });
+			await target.waitForIdle();
+			await target.prompt("Another explicit input after follow-up batch.");
+			await target.waitForIdle();
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		it("delivers an extension agents.prompt without releasing the named agent's refused cohort", async () => {
+			const { target, calls } = await refuseSteer();
+			const id = "extension-origin-worker";
+			const registry = AgentRegistry.global();
+			const ref = registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: target,
+				status: "idle",
+			});
+			try {
+				await createExtensionAgentActions().agentsPrompt(id, "extension automatic assignment");
+				await target.waitForIdle();
+				expect({
+					delivered: recordedInput(target, "extension automatic assignment"),
+					carried: occurrences(calls.slice(1).flat(), "use tabs"),
+					...steerState(target),
+				}).toEqual({
+					delivered: [{ role: "user", attribution: "user", userInitiated: undefined }],
+					carried: 0,
+					queued: ["use tabs"],
+					recorded: 0,
+				});
+				await target.prompt("Outside input after extension assignment.", { origin: "outside" });
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			} finally {
+				registry.unregister(id, ref);
+			}
+		});
+
+		it.each(["open", "submit"] as const)(
+			"releases a refused cohort for annotation %s only when it relays the person's overlay",
+			async method => {
+				const { target, calls } = await refuseSteer();
+				vi.spyOn(annotationFullscreen, "showTextReviewOverlay").mockResolvedValue({
+					action: "paste",
+					annotations: [{ scope: "text", note: "operator feedback" }],
+				});
+				const pending: Promise<void>[] = [];
+				const ctx = {
+					mode: "tui",
+					hasUI: true,
+					cwd: tempDir,
+					sessionManager: target.sessionManager,
+					isIdle: () => !target.isStreaming,
+					ui: { supportsEditor: true },
+				} as unknown as AnnotationContext;
+				const annotations = createAnnotationsAPI(
+					() => ctx,
+					(text, options) => {
+						pending.push(target.sendUserMessage(text, options));
+					},
+				);
+				const source = { kind: "text" as const, text: "review this source" };
+				const result =
+					method === "open"
+						? await annotations.open({ source, deliver: "send" })
+						: await annotations.submit({ source, notes: [{ note: "operator feedback" }], deliver: "send" });
+				await Promise.all(pending);
+				await target.waitForIdle();
+				const released = method === "open";
+				expect({
+					delivered: result?.text === undefined ? [] : recordedInput(target, result.text),
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({
+					delivered: [{ role: "user", attribution: "user", userInitiated: undefined }],
+					carried: released,
+					queued: released ? [] : ["use tabs"],
+					recorded: released ? 1 : 0,
+				});
+				await target.prompt("Outside input after annotation delivery.", { origin: "outside" });
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			},
+		);
+
+		it("delivers an executor follow-up assignment without releasing the child's refused cohort", async () => {
+			const { target, calls } = await refuseSteer();
+			const id = "executor-origin-worker";
+			const registry = AgentRegistry.global();
+			const ref = registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: MAIN_AGENT_ID,
+				session: target,
+				status: "idle",
+			});
+			try {
+				const result = await runSubagentFollowUpTurn({
+					id,
+					agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+					message: "parent executor assignment",
+					structured: false,
+					storeMaskCwd: tempDir,
+				});
+				await target.waitForIdle();
+				expect({
+					exitCode: result.exitCode,
+					delivered: recordedInput(target, "parent executor assignment"),
+					carried: occurrences(calls.slice(1).flat(), "use tabs"),
+					...steerState(target),
+				}).toEqual({
+					exitCode: 0,
+					delivered: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+					carried: 0,
+					queued: ["use tabs"],
+					recorded: 0,
+				});
+				await target.prompt("Outside input after executor assignment.", { origin: "outside" });
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			} finally {
+				await AgentLifecycleManager.global().release(id, ref);
+				registry.unregister(id, ref);
+			}
+		});
+
+		it("delivers an executor's initial assignment without releasing input refused during startup", async () => {
+			const build = subagentBuild.buildSubagentSession;
+			const calls: string[][] = [];
+			let child: AgentSession | undefined;
+			vi.spyOn(subagentBuild, "buildSubagentSession").mockImplementation(async options => {
+				const target = await build(options);
+				child = session = target;
+				const opened = Promise.withResolvers<void>();
+				const later = createMockModel({ handler: { content: ["completed assignment"] } });
+				target.agent.streamFn = async (model, context, streamOptions) => {
+					calls.push(userTexts(context.messages));
+					if (calls.length > 1) return later.stream(model, context, streamOptions);
+					const live = streamOptions?.liveSteering;
+					if (!live) throw new Error("Expected live steering for startup refusal");
+					const response = new AssistantMessageEventStream();
+					const partial = assistantMessage([]);
+					const pump = new CodexSteerPump(
+						live,
+						{
+							steer: async () => {
+								throw new Error("Refused startup input must never send");
+							},
+						},
+						messages => messages.map(message => ({ role: "user", content: message.content })),
+						{
+							hold: refusingOnce(2, new Error("startup input held for review")),
+							signal: streamOptions?.signal,
+							onDispatchRefusal: error => {
+								target.primaryRunRefusalRecorder()(error);
+								response.push({
+									type: "error",
+									reason: "error",
+									error: {
+										...partial,
+										stopReason: "error",
+										errorMessage: String(error),
+									},
+								});
+							},
+						},
+					);
+					response.push({ type: "start", partial });
+					pump.start("startup-response");
+					opened.resolve();
+					void response.result().finally(() => pump.finish());
+					return response;
+				};
+				const startup = target.prompt("startup extension request", { origin: "inside" });
+				await opened.promise;
+				await target.steer("use tabs");
+				await startup;
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: ["use tabs"], recorded: 0 });
+				return target;
+			});
+			const id = "executor-initial-origin-worker";
+			try {
+				const result = await runSubprocess({
+					cwd: tempDir,
+					id,
+					index: 0,
+					task: "parent initial executor assignment",
+					structured: false,
+					agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled", tools: [] },
+					modelOverride: "anthropic/claude-sonnet-4-5",
+					authStorage,
+					modelRegistry,
+					settings: Settings.isolated({
+						"task.agentIdleTtlMs": 0,
+						"async.enabled": false,
+						"compaction.enabled": false,
+						"retry.enabled": false,
+						"todo.enabled": false,
+						"todo.reminders": false,
+						"advisor.enabled": false,
+						"providers.openaiLiveSteering": true,
+					}),
+					enableLsp: false,
+					enableMCP: false,
+					enableIrc: false,
+				});
+				if (!child) throw new Error("Executor did not create its session");
+				expect({
+					exitCode: result.exitCode,
+					delivered: recordedInput(child, "parent initial executor assignment"),
+					carried: occurrences(calls.slice(1).flat(), "use tabs"),
+					...steerState(child),
+				}).toEqual({
+					exitCode: 0,
+					delivered: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+					carried: 0,
+					queued: ["use tabs"],
+					recorded: 0,
+				});
+				await child.prompt("Outside input after initial assignment.", { origin: "outside" });
+				await child.waitForIdle();
+				expect(steerState(child)).toEqual({ queued: [], recorded: 1 });
+			} finally {
+				await AgentLifecycleManager.global().release(id);
+			}
+		});
+
+		it("delivers vibe idle and queued assignments without releasing the worker's refused cohort", async () => {
+			const assignment = {
+				content: [{ type: "toolCall" as const, name: "yield", arguments: { data: "assignment done" } }],
+			};
+			const { target, calls } = await refuseSteer([assignment, assignment]);
+			target.agent.setTools([new YieldTool({ cwd: tempDir, settings: target.settings } as ToolSession)]);
+			const ownerId = "vibe-idle-origin-parent";
+			const id = "vibe-idle-origin-worker";
+			const registry = AgentRegistry.global();
+			const ref = registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId: ownerId,
+				session: target,
+				status: "idle",
+			});
+			const manager = new AsyncJobManager({});
+			const vibe = VibeSessionRegistry.global();
+			vibe.registerRecordForTests({ id, ownerId, state: "idle" });
+			const parent = {
+				cwd: tempDir,
+				settings: target.settings,
+				asyncJobManager: manager,
+				getAgentId: () => ownerId,
+				getSessionId: () => "test-parent-session",
+				getSessionFile: () => null,
+			} as ToolSession;
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const setItems = target.setWorkPoolYieldItems.bind(target);
+			let installs = 0;
+			vi.spyOn(target, "setWorkPoolYieldItems").mockImplementation(async items => {
+				if (++installs === 1) {
+					entered.resolve();
+					await release.promise;
+				}
+				return setItems(items);
+			});
+			try {
+				const first = await vibe.send(parent, { session: id, message: "idle vibe assignment" });
+				if (first.mode !== "turn") throw new Error("Expected an idle worker's new turn");
+				await entered.promise;
+				expect(await vibe.send(parent, { session: id, message: "queued vibe assignment" })).toEqual({
+					id,
+					mode: "queued",
+				});
+				release.resolve();
+				await manager.getJob(first.jobId)?.promise;
+				const next = await vibe.wait(parent, { sessions: [id] });
+				await target.waitForIdle();
+				expect({
+					settled: next.settled.map(turn => turn.status),
+					idle: recordedInput(target, "idle vibe assignment"),
+					queuedAssignment: recordedInput(target, "queued vibe assignment"),
+					carried: occurrences(calls.slice(1).flat(), "use tabs"),
+					...steerState(target),
+				}).toEqual({
+					settled: ["completed"],
+					idle: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+					queuedAssignment: [{ role: "user", attribution: "agent", userInitiated: undefined }],
+					carried: 0,
+					queued: ["use tabs"],
+					recorded: 0,
+				});
+				await target.prompt("Outside input after queued vibe assignments.", { origin: "outside" });
+				await target.waitForIdle();
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			} finally {
+				release.resolve();
+				await manager.dispose();
+				await AgentLifecycleManager.global().release(id, ref);
+				registry.unregister(id, ref);
+				VibeSessionRegistry.resetGlobalForTests();
+			}
+		});
+
+		// A custom prompt a person submits (origin "outside") is an explicit request: the withheld steer goes with its
+		// run, once. One an agent submits is not (control): the steer stays withheld. Failure mode: the custom prompt
+		// starts its run without releasing the withheld steer, which waits for yet another request.
+		it.each([
+			["a user's custom prompt takes it", "user", { origin: "outside" }, 1],
+			["an agent's custom prompt leaves it withheld (control)", "agent", undefined, 0],
+		] as const)("%s", async (_name, attribution, origin, carried) => {
 			const { target, calls } = await refuseSteer();
 
-			await target.promptCustomMessage({ ...customPayload("custom request"), attribution });
+			await target.promptCustomMessage({ ...customPayload("custom request"), attribution }, origin);
 			await target.waitForIdle();
 			expect({
 				calls: calls.length,
@@ -850,17 +1585,17 @@ describe("AgentSession queue_update events", () => {
 			});
 		});
 
-		// A custom steer the user queues while a run the session started on its own streams (a peer's IRC wake) is
-		// explicit input: the withheld steer goes with it at that run's next steering poll, once. An agent's custom steer
-		// is not (control). Failure mode: the custom queue paths queue the steer without releasing the withheld one,
-		// which waits for yet another request.
+		// A custom steer a person queues (origin "outside") while a run the session started on its own streams (a peer's
+		// IRC wake) is explicit input: the withheld steer goes with it at that run's next steering poll, once. An agent's
+		// custom steer is not (control). Failure mode: the custom queue paths queue the steer without releasing the
+		// withheld one, which waits for yet another request.
 		it.each([
-			["a user's custom message", "user", "send", 1],
-			["a user's queued custom prompt", "user", "prompt", 1],
-			["an agent's custom message (control)", "agent", "send", 0],
+			["a user's custom message", "user", "send", { origin: "outside" }, 1],
+			["a user's queued custom prompt", "user", "prompt", { origin: "outside" }, 1],
+			["an agent's custom message (control)", "agent", "send", {}, 0],
 		] as const)(
 			"lets %s queued during an automatic run take the withheld steer",
-			async (_name, attribution, via, carried) => {
+			async (_name, attribution, via, origin, carried) => {
 				const wakeStreams = Promise.withResolvers<void>();
 				const releaseWake = Promise.withResolvers<void>();
 				const { target, calls } = await refuseSteer([
@@ -880,8 +1615,8 @@ describe("AgentSession queue_update events", () => {
 				});
 				await wakeStreams.promise;
 				const payload = { ...customPayload("custom steer"), attribution };
-				if (via === "send") await target.sendCustomMessage(payload, { deliverAs: "steer" });
-				else await target.promptCustomMessage(payload, { streamingBehavior: "steer" });
+				if (via === "send") await target.sendCustomMessage(payload, { deliverAs: "steer", ...origin });
+				else await target.promptCustomMessage(payload, { streamingBehavior: "steer", ...origin });
 				releaseWake.resolve();
 				await waking;
 				await target.waitForIdle();
@@ -898,5 +1633,848 @@ describe("AgentSession queue_update events", () => {
 				});
 			},
 		);
+
+		/** Every user or developer message of the transcript that carries `text`, with the fields turn accounting reads. */
+		function recordedInput(target: AgentSession, text: string) {
+			return target.messages.flatMap(message => {
+				if (message.role !== "user" && message.role !== "developer") return [];
+				const content =
+					typeof message.content === "string"
+						? message.content
+						: message.content.map(part => (part.type === "text" ? part.text : "")).join("");
+				if (!content.includes(text)) return [];
+				return [
+					{
+						role: message.role,
+						attribution: message.attribution,
+						userInitiated: "userInitiated" in message ? message.userInitiated : undefined,
+					},
+				];
+			});
+		}
+
+		/** Runs `submit` idle, or while a peer's IRC wake streams a run the session started on its own. */
+		async function submitAfterRefusal(
+			when: "idle" | "streaming",
+			submit: (target: AgentSession) => Promise<unknown>,
+		) {
+			const wakeStreams = Promise.withResolvers<void>();
+			const releaseWake = Promise.withResolvers<void>();
+			const refused = await refuseSteer(
+				when === "streaming"
+					? [
+							async () => {
+								wakeStreams.resolve();
+								await releaseWake.promise;
+								return { content: ["answered the wake"] };
+							},
+						]
+					: [],
+			);
+			if (when === "idle") {
+				await submit(refused.target);
+			} else {
+				const waking = refused.target.deliverIrcMessage({
+					id: "m1",
+					from: "peer",
+					to: MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await wakeStreams.promise;
+				await submit(refused.target);
+				releaseWake.resolve();
+				await waking;
+			}
+			await refused.target.waitForIdle();
+			return refused;
+		}
+
+		const REMINDER = "AUTOMATIC-SYNTHETIC-REMINDER";
+		const ACTION = "DELIBERATE-SYNTHETIC-ACTION";
+		const CUSTOM_REMINDER = "USER-ATTRIBUTED-CUSTOM-INPUT";
+		const EXTENSION_INPUT = "EXTENSION-USER-MESSAGE";
+		/** Explicit input releases the withheld cohort without changing its attribution. */
+		const EXPLICIT = { origin: "outside" } as const;
+
+		// Unflagged synthetic input is input the session makes on its own: a commit agent's or a task's reminder, a
+		// notice. It goes out, but it releases nothing a refusal withheld, on the prompt or the follow-up route, idle or
+		// while an automatic run streams; the next explicit request delivers the withheld steer once. Failure mode: the
+		// synthetic routes release withheld input as explicit input does, and the reminder's run carries the steer.
+		it.each([
+			[
+				"an idle commit reminder prompt",
+				"idle",
+				(target: AgentSession) =>
+					target.prompt(REMINDER, { attribution: "agent", expandPromptTemplates: false, synthetic: true }),
+			],
+			[
+				"an idle task reminder prompt",
+				"idle",
+				(target: AgentSession) =>
+					target.prompt(REMINDER, {
+						attribution: "agent",
+						synthetic: true,
+						runCommands: false,
+						throwOnDrop: true,
+					}),
+			],
+			[
+				"an idle synthetic follow-up",
+				"idle",
+				(target: AgentSession) => target.followUp(REMINDER, undefined, { synthetic: true }),
+			],
+			[
+				"a synthetic follow-up during an automatic run",
+				"streaming",
+				(target: AgentSession) => target.followUp(REMINDER, undefined, { synthetic: true }),
+			],
+			[
+				"a synthetic prompt queued during an automatic run",
+				"streaming",
+				(target: AgentSession) => target.prompt(REMINDER, { synthetic: true, streamingBehavior: "followUp" }),
+			],
+		] as const)("keeps a withheld steer out of %s", async (_name, when, submit) => {
+			const { target, calls } = await submitAfterRefusal(when, submit);
+			expect({
+				reminder: recordedInput(target, REMINDER).length,
+				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+				...steerState(target),
+			}).toEqual({ reminder: 1, carried: false, queued: ["use tabs"], recorded: 0 });
+
+			await target.prompt("next");
+			await target.waitForIdle();
+			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		// A person's custom input carries the origin "outside" (the CLI's, RPC's and ACP's skill commands pass it). Custom
+		// input with no origin is the session's or an extension's own, even when it is attributed to the user: it goes
+		// out, but it releases nothing a refusal withheld, idle or queued during an automatic run, and the next explicit
+		// request delivers the withheld steer once. Failure mode: user attribution alone releases the cohort.
+		it.each([
+			[
+				"idle custom prompt",
+				"idle",
+				(target: AgentSession) => target.promptCustomMessage(customPayload(CUSTOM_REMINDER)),
+			],
+			[
+				"custom message queued during an automatic run",
+				"streaming",
+				(target: AgentSession) => target.sendCustomMessage(customPayload(CUSTOM_REMINDER), { deliverAs: "steer" }),
+			],
+			[
+				"custom prompt queued during an automatic run",
+				"streaming",
+				(target: AgentSession) =>
+					target.promptCustomMessage(customPayload(CUSTOM_REMINDER), { streamingBehavior: "steer" }),
+			],
+		] as const)(
+			"keeps a withheld steer out of a user-attributed %s without an origin",
+			async (_name, when, submit) => {
+				const { target, calls } = await submitAfterRefusal(when, submit);
+				expect({
+					custom: customOccurrences(target),
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({ custom: [CUSTOM_REMINDER], carried: false, queued: ["use tabs"], recorded: 0 });
+
+				await target.prompt("next");
+				await target.waitForIdle();
+				expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			},
+		);
+
+		// An extension's `sendUserMessage` or `sendUserInput` with no origin is the extension's own input: it goes out as
+		// the user's message, idle or queued during an automatic run, but releases nothing a refusal withheld until an
+		// explicit request does, once. With the origin "outside" (an extension relaying a person's turn) it releases the
+		// steer once (control). Failure mode: the extension's input releases the cohort as a person's typed prompt does,
+		// or the relayed person's input no longer does.
+		it.each([
+			[
+				"user message sent idle",
+				"idle",
+				undefined,
+				(session: AgentSession) => session.sendUserMessage(EXTENSION_INPUT),
+			],
+			[
+				"user message sent queued as a steer during an automatic run",
+				"streaming",
+				undefined,
+				(session: AgentSession) => session.sendUserMessage(EXTENSION_INPUT),
+			],
+			[
+				"user message sent queued as a follow-up during an automatic run",
+				"streaming",
+				undefined,
+				(session: AgentSession) => session.sendUserMessage(EXTENSION_INPUT, { deliverAs: "followUp" }),
+			],
+			[
+				"user message sent idle from outside the session",
+				"idle",
+				"outside",
+				(session: AgentSession) => session.sendUserMessage(EXTENSION_INPUT, { origin: "outside" }),
+			],
+			[
+				"user message sent queued as a follow-up from outside the session",
+				"streaming",
+				"outside",
+				(session: AgentSession) =>
+					session.sendUserMessage(EXTENSION_INPUT, { deliverAs: "followUp", origin: "outside" }),
+			],
+			[
+				"user input sent idle",
+				"idle",
+				undefined,
+				(session: AgentSession) => sendSessionUserInput(session, EXTENSION_INPUT),
+			],
+			[
+				"user input sent queued as a steer during an automatic run",
+				"streaming",
+				undefined,
+				(session: AgentSession) => sendSessionUserInput(session, EXTENSION_INPUT),
+			],
+			[
+				"user input sent idle from outside the session",
+				"idle",
+				"outside",
+				(session: AgentSession) => sendSessionUserInput(session, EXTENSION_INPUT, { origin: "outside" }),
+			],
+		] as const)("delivers an extension's %s", async (_name, when, origin, send) => {
+			const { target, calls } = await submitAfterRefusal(when, send);
+			const released = origin === "outside";
+			expect({
+				input: recordedInput(target, EXTENSION_INPUT),
+				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+				...steerState(target),
+			}).toEqual({
+				input: [{ role: "user", attribution: "user", userInitiated: undefined }],
+				carried: released,
+				queued: released ? [] : ["use tabs"],
+				recorded: released ? 1 : 0,
+			});
+
+			await target.prompt("next");
+			await target.waitForIdle();
+			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		// Controls: a deliberate action submitted as synthetic input (plan approval, the guided-goal and ratchet
+		// kickoffs) carries the explicit release origin and still releases the withheld steer, once, idle or queued
+		// behind a streaming run. The origin changes neither the message's attribution nor turn accounting.
+		it.each([
+			[
+				"an idle synthetic prompt",
+				"idle",
+				(target: AgentSession) => target.prompt(ACTION, { synthetic: true, ...EXPLICIT }),
+			],
+			[
+				"a synthetic follow-up queued behind a streaming run",
+				"streaming",
+				(target: AgentSession) => target.followUp(ACTION, undefined, { synthetic: true, ...EXPLICIT }),
+			],
+		] as const)("releases a withheld steer once for a deliberate action's %s", async (_name, when, submit) => {
+			const { target, calls } = await submitAfterRefusal(when, submit);
+			expect({
+				action: recordedInput(target, ACTION),
+				carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+				...steerState(target),
+			}).toEqual({
+				action: [{ role: "developer", attribution: "agent", userInitiated: undefined }],
+				carried: true,
+				queued: [],
+				recorded: 1,
+			});
+		});
+
+		// The same control through the real `/ratchet` TUI caller: it submits its kickoff as synthetic input with the
+		// origin a person's command carries, idle as a prompt and behind a streaming run as a follow-up. The kickoff
+		// releases the withheld steer once and stays the agent's developer message.
+		it.each(["idle", "streaming"] as const)(
+			"releases a withheld steer once for a %s /ratchet kickoff",
+			async when => {
+				const { target, calls } = await submitAfterRefusal(when, async session => {
+					const ratchet: EvalPreludeDefinition = {
+						name: "ratchet",
+						documentation: "",
+						javascript: "",
+						python: "",
+						exports: [],
+						invoke: async () => ({ content: [] }),
+					};
+					vi.spyOn(session, "getEnabledToolNames").mockReturnValue(["eval", "task", "ask"]);
+					vi.spyOn(session, "getEvalPreludes").mockReturnValue([ratchet]);
+					const runtime = {
+						ctx: { session, showWarning: () => {}, editor: { setText: () => {} } },
+					} as unknown as BuiltinSlashCommandRuntime;
+					expect(await executeBuiltinSlashCommand("/ratchet the inbox router", runtime)).toBe(true);
+				});
+				const kickoff = target.messages.filter(
+					message => message.role === "developer" && JSON.stringify(message.content).includes("inbox router"),
+				);
+				expect({
+					kickoff: kickoff.map(message => ({
+						attribution: message.attribution,
+						userInitiated: "userInitiated" in message ? message.userInitiated : undefined,
+					})),
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({
+					kickoff: [{ attribution: "agent", userInitiated: undefined }],
+					carried: true,
+					queued: [],
+					recorded: 1,
+				});
+			},
+		);
+
+		const PEER_PROMPT = "COLLAB-PEER-PROMPT";
+
+		/**
+		 * A writable peer of a real collab room around `target` sends `text` as its prompt; resolves once the session
+		 * took it. The relay is in memory, and the room keeps hosting without its local discovery entry.
+		 */
+		async function sendCollabPeerPrompt(target: AgentSession, text: string): Promise<void> {
+			installInMemoryRelay();
+			const publish = vi
+				.spyOn(collabRegistry, "publishCollabHost")
+				.mockRejectedValue(new Error("no collab discovery in this test"));
+			const submit = target.promptCustomMessage.bind(target);
+			const taken = Promise.withResolvers<void>();
+			const prompting = vi.spyOn(target, "promptCustomMessage").mockImplementation(async (...args) => {
+				try {
+					return await submit(...args);
+				} finally {
+					taken.resolve();
+				}
+			});
+			const host = new CollabHost(
+				createInteractiveModeContext({
+					session: target,
+					sessionManager: target.sessionManager,
+					statusLine: {
+						setCollabStatus: () => {},
+						getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+					},
+				}),
+			);
+			let guest: CollabSocket | undefined;
+			try {
+				await host.start("ws://localhost:8788", "https://collab.example");
+				const link = parseCollabLink(host.link);
+				if ("error" in link || !link.writeToken) throw new Error("writable collab link missing");
+				const writeToken = Buffer.from(link.writeToken).toString("base64url");
+				const peer = new CollabSocket({ wsUrl: link.wsUrl, role: "guest", key: await importRoomKey(link.key) });
+				guest = peer;
+				const welcomed = Promise.withResolvers<void>();
+				peer.onFrame = frame => {
+					if (frame.t === "welcome") welcomed.resolve();
+				};
+				peer.onOpen = () => peer.send({ t: "hello", proto: COLLAB_PROTO, name: "writer", writeToken });
+				peer.connect();
+				await welcomed.promise;
+				peer.send({ t: "prompt", text });
+				await taken.promise;
+			} finally {
+				guest?.close();
+				await host.stop("test done");
+				prompting.mockRestore();
+				publish.mockRestore();
+				uninstallInMemoryRelay();
+			}
+		}
+
+		/** The collab peers' prompts in the session file, with what turn accounting and the transcript read. */
+		function collabPrompts(target: AgentSession) {
+			return target.sessionManager
+				.getBranch()
+				.flatMap(entry =>
+					entry.type === "custom_message" && entry.customType === "collab-prompt"
+						? [{ content: entry.content, attribution: entry.attribution, details: entry.details }]
+						: [],
+				);
+		}
+
+		// A writable collab peer is a person acting through the room, so its prompt is input from outside the session:
+		// idle, or queued as a steer while a run the session started on its own streams, it goes out once, as the peer's
+		// own user-attributed prompt, and releases the steer a refusal withheld, once. Failure mode: the peer's prompt
+		// carries no origin and leaves the withheld steer queued, or loses its attribution or its queue chip.
+		it.each(["idle", "streaming"] as const)(
+			"releases a withheld steer once for a %s collab peer prompt",
+			async when => {
+				let queuedDuringRun: readonly string[] | undefined;
+				const { target, calls } = await submitAfterRefusal(when, async session => {
+					await sendCollabPeerPrompt(session, PEER_PROMPT);
+					if (when === "streaming") queuedDuringRun = session.getQueuedMessages().steering;
+				});
+				expect({
+					prompts: collabPrompts(target),
+					queuedDuringRun,
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({
+					prompts: [{ content: PEER_PROMPT, attribution: "user", details: { from: "writer" } }],
+					queuedDuringRun: when === "streaming" ? ["use tabs", PEER_PROMPT] : undefined,
+					carried: true,
+					queued: [],
+					recorded: 1,
+				});
+			},
+		);
+
+		describe("interactive mode input", () => {
+			const FEEDBACK = "PLAN-REFINEMENT-FEEDBACK";
+			const LOOP_PROMPT = "LOOP-PROMPT";
+			let settingsDir: string;
+
+			beforeAll(async () => {
+				settingsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-queue-interactive-"));
+				initTheme();
+				resetSettingsForTest();
+				await Settings.init({ inMemory: true, cwd: settingsDir });
+			});
+
+			afterAll(() => {
+				resetSettingsForTest();
+				setKeybindings(KeybindingsManager.inMemory());
+				removeSyncWithRetries(settingsDir);
+			});
+
+			describe("plan review picks", () => {
+				// A plan review pick starts the next run: a refinement as a prompt, an approval as the plan-approved synthetic
+				// prompt. A person's pick in the review, or an extension's pick that says it relays a person's
+				// (`origin: "outside"`), is explicit input and releases the steer a refusal withheld, once. An extension's own
+				// pick, with no origin, is input from inside the session: its run goes out, but the steer stays withheld until
+				// an explicit request takes it, once. Failure mode: an extension's refinement releases the withheld steer as a
+				// person's prompt does, or a person's pick no longer does.
+				it.each([
+					["an extension's refinement", "refine", undefined],
+					["an extension's approval", "keep", undefined],
+					["an extension's refinement from outside the session", "refine", "outside"],
+					["an extension's approval from outside the session", "keep", "outside"],
+					["a local person's refinement", "local", "outside"],
+				] as const)("delivers %s", async (_name, pick, origin) => {
+					const { target, calls } = await refuseSteer();
+					const mode = new InteractiveMode(target, "test");
+					try {
+						const planFilePath = "local://PLAN.md";
+						await Bun.write(
+							resolveLocalUrlToPath(planFilePath, {
+								getArtifactsDir: () => target.sessionManager.getArtifactsDir(),
+								getSessionId: () => target.sessionManager.getSessionId(),
+							}),
+							"# Plan\n\nDo the thing.",
+						);
+						mode.planModeEnabled = true;
+						mode.planModePlanFilePath = planFilePath;
+						if (pick === "local") {
+							vi.spyOn(mode, "showPlanReview").mockImplementation(async (_plan, _title, _options, dialog) => {
+								dialog?.onFeedbackChange?.(FEEDBACK);
+								return "Refine plan";
+							});
+						} else {
+							// The extension answers the review as `plan_review_requested` reaches it.
+							Object.defineProperty(target, "extensionRunner", {
+								configurable: true,
+								get: () => ({
+									emit: (event: { type: string; reviewId?: string }) => {
+										if (event.type === "plan_review_requested" && event.reviewId) {
+											mode.resolvePlanReview(event.reviewId, pick, { feedback: FEEDBACK, origin });
+										}
+										return Promise.resolve();
+									},
+								}),
+							});
+						}
+						const callsBefore = calls.length;
+						await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN" });
+						await target.waitForIdle();
+						const released = origin === "outside";
+						expect({
+							ran: calls.length > callsBefore,
+							refinement: recordedInput(target, FEEDBACK).length,
+							carried: occurrences(calls.slice(callsBefore).flat(), "use tabs") > 0,
+							...steerState(target),
+						}).toEqual({
+							ran: true,
+							refinement: pick === "keep" ? 0 : 1,
+							carried: released,
+							queued: released ? [] : ["use tabs"],
+							recorded: released ? 1 : 0,
+						});
+
+						await target.prompt("next");
+						await target.waitForIdle();
+						expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+						expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+					} finally {
+						mode.stop();
+					}
+				});
+			});
+
+			// `/loop` repeats the prompt a person typed. The person's own submission of it is input from outside the
+			// session and releases the steer a refusal withheld, once (control). The loop's automatic resubmission after a
+			// turn is input from inside the session: its run goes out, but the steer stays withheld until an explicit
+			// request takes it, once. Failure mode: the loop's resubmission releases the withheld steer as the person's
+			// typed prompt does.
+			it.each([
+				["the loop's automatic resubmission", "loop"],
+				["the person's typed loop prompt", "typed"],
+			] as const)("delivers %s through the interactive dispatch", async (_name, producer) => {
+				const { target, calls } = await refuseSteer();
+				const mode = new InteractiveMode(target, "test");
+				const resubmitted = Promise.withResolvers<SubmittedUserInput>();
+				mode.onInputCallback = input => resubmitted.resolve(input);
+				try {
+					await mode.handleLoopCommand("");
+					mode.setLoopPrompt(LOOP_PROMPT);
+					let input: SubmittedUserInput;
+					if (producer === "loop") {
+						// The loop's own timer resubmits the prompt after its brief Esc window.
+						mode.armLoopAutoSubmit();
+						input = await resubmitted.promise;
+					} else {
+						// The input controller's Enter: the shape it hands the interactive dispatch.
+						input = mode.startPendingSubmission(
+							{ text: LOOP_PROMPT, streamingBehavior: "steer", origin: "outside" },
+							{ clearEditor: false },
+						);
+					}
+					mode.disableLoopMode();
+					const callsBefore = calls.length;
+					await submitInteractiveInput(mode, target, input);
+					await target.waitForIdle();
+					const released = producer === "typed";
+					expect({
+						ran: calls.length > callsBefore,
+						prompt: recordedInput(target, LOOP_PROMPT).length,
+						carried: occurrences(calls.slice(callsBefore).flat(), "use tabs") > 0,
+						...steerState(target),
+					}).toEqual({
+						ran: true,
+						prompt: 1,
+						carried: released,
+						queued: released ? [] : ["use tabs"],
+						recorded: released ? 1 : 0,
+					});
+
+					await target.prompt("next");
+					await target.waitForIdle();
+					expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+					expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+				} finally {
+					mode.stop();
+				}
+			});
+		});
+	});
+
+	describe("queue hold release ownership", () => {
+		const failures = [
+			{ label: "Error", value: new Error("old queue attempt failed") },
+			{ label: "string", value: "old queue attempt failed" },
+			{ label: "undefined", value: undefined },
+		];
+		const orders = ["before", "after"] as const;
+		const rows = failures.flatMap(failure => orders.map(order => ({ ...failure, order })));
+
+		/** Deliveries, not provider history replays: a retained input must enter the transcript exactly once. */
+		function deliveredTexts(target: AgentSession): string[] {
+			return userTexts(target.messages);
+		}
+
+		it.each(rows)(
+			"does not let an idle pre-run drain's late $label refusal undo explicit release $order settlement",
+			async ({ value, order }) => {
+				const target = createSession(
+					[{ content: ["seed"] }, { content: ["drained"] }, { content: ["checked"] }],
+					"all",
+					undefined,
+					{ settings: { "retry.usageAwareFallback": true } },
+				);
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockResolvedValue(false);
+				await target.prompt("seed");
+				const entered = Promise.withResolvers<void>();
+				const settle = Promise.withResolvers<void>();
+				let attempts = 0;
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
+					async (_signal, _confirmer, onDenial) => {
+						if (++attempts !== 1) return false;
+						onDenial?.(value);
+						entered.resolve();
+						await settle.promise;
+						throw value;
+					},
+				);
+				await target.followUp("old cohort");
+				try {
+					await entered.promise;
+					// The idle scheduler's usage check has refused before Agent opens a run; its onError is still pending.
+					expect(target.agent.state.isStreaming).toBe(false);
+					if (order === "before") await target.followUp("explicit release");
+					settle.resolve();
+					await target.waitForIdle();
+					if (order === "after") {
+						expect({ attempts, queued: target.getQueuedMessages().followUp }).toEqual({
+							attempts: 1,
+							queued: ["old cohort"],
+						});
+						await target.followUp("explicit release");
+						await target.waitForIdle();
+					}
+					const delivered = deliveredTexts(target);
+					expect({
+						queued: target.getQueuedMessages().followUp,
+						old: delivered.filter(text => text === "old cohort").length,
+						explicit: delivered.filter(text => text === "explicit release").length,
+					}).toEqual({ queued: [], old: 1, explicit: 1 });
+					await target.prompt("check transcript");
+					expect(deliveredTexts(target).filter(text => text === "old cohort")).toHaveLength(1);
+				} finally {
+					settle.resolve();
+				}
+			},
+		);
+
+		it.each(rows)(
+			"does not let queued usage preflight's late $label error undo explicit release $order settlement",
+			async ({ value, order }) => {
+				const opened = Promise.withResolvers<void>();
+				const answer = Promise.withResolvers<void>();
+				const entered = Promise.withResolvers<void>();
+				const settle = Promise.withResolvers<void>();
+				let armed = false;
+				let failures = 0;
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(async () => {
+					if (!armed) return false;
+					armed = false;
+					failures++;
+					entered.resolve();
+					await settle.promise;
+					throw value;
+				});
+				let first = true;
+				const mock = createMockModel({
+					handler: async () => {
+						if (first) {
+							first = false;
+							opened.resolve();
+							await answer.promise;
+						}
+						return { content: ["answered"] };
+					},
+				});
+				const target = createSession([], "all", mock.stream, { settings: { "retry.usageAwareFallback": true } });
+				const running = target.prompt("running task");
+				try {
+					await opened.promise;
+					await target.followUp("old cohort");
+					armed = true;
+					answer.resolve();
+					await entered.promise;
+					if (order === "before") await target.followUp("explicit release");
+					settle.resolve();
+					await running;
+					await target.waitForIdle();
+					if (order === "after") {
+						// An ordinary error still holds its own cohort rather than spinning the idle drain.
+						expect({ failures, queued: target.getQueuedMessages().followUp }).toEqual({
+							failures: 1,
+							queued: ["old cohort"],
+						});
+						await target.followUp("explicit release");
+						await target.waitForIdle();
+					}
+					const delivered = deliveredTexts(target);
+					expect({
+						queued: target.getQueuedMessages().followUp,
+						old: delivered.filter(text => text === "old cohort").length,
+						explicit: delivered.filter(text => text === "explicit release").length,
+					}).toEqual({ queued: [], old: 1, explicit: 1 });
+				} finally {
+					answer.resolve();
+					settle.resolve();
+					await running;
+				}
+			},
+		);
+
+		it.each(failures)(
+			"does not let an older successful usage preflight clear a newer $label error hold",
+			async ({ value }) => {
+				const target = createSession(
+					[{ content: ["seed"] }, { content: ["drained"] }, { content: ["answered"] }],
+					"all",
+					undefined,
+					{ settings: { "retry.usageAwareFallback": true } },
+				);
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockResolvedValue(false);
+				await target.prompt("seed");
+				const entered = Promise.withResolvers<void>();
+				const allowOld = Promise.withResolvers<void>();
+				let checks = 0;
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(async () => {
+					if (++checks === 1) {
+						entered.resolve();
+						await allowOld.promise;
+					} else if (checks === 2) {
+						throw value;
+					}
+					return false;
+				});
+				await target.followUp("old cohort");
+				try {
+					await entered.promise;
+					await target.followUp("explicit release");
+					// The scheduled check has not claimed Agent yet. This independent run's before-model error
+					// installs a newer ordinary-error hold, which the older healthy answer must not clear.
+					await target.agent.prompt("independent request");
+					allowOld.resolve();
+					await target.waitForIdle();
+					expect({
+						queued: target.getQueuedMessages().followUp,
+						delivered: deliveredTexts(target).filter(
+							text => text === "old cohort" || text === "explicit release",
+						),
+					}).toEqual({ queued: ["old cohort", "explicit release"], delivered: [] });
+
+					await target.followUp("release newer hold");
+					await target.waitForIdle();
+					const delivered = deliveredTexts(target);
+					expect({
+						queued: target.getQueuedMessages().followUp,
+						old: delivered.filter(text => text === "old cohort").length,
+						explicit: delivered.filter(text => text === "explicit release").length,
+					}).toEqual({ queued: [], old: 1, explicit: 1 });
+				} finally {
+					allowOld.resolve();
+				}
+			},
+		);
+
+		it.each(rows)(
+			"does not let before-model usage preflight's late $label error undo explicit release $order settlement",
+			async ({ value, order }) => {
+				const probe = gatedProbe();
+				const entered = Promise.withResolvers<void>();
+				const settle = Promise.withResolvers<void>();
+				let armed = false;
+				let failures = 0;
+				vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(async () => {
+					if (!armed) return false;
+					armed = false;
+					failures++;
+					entered.resolve();
+					await settle.promise;
+					throw value;
+				});
+				const target = createSession(
+					[
+						{ content: [{ type: "toolCall", id: "probe", name: "probe", arguments: {} }], stopReason: "toolUse" },
+						{ content: ["drained"] },
+						{ content: ["answered"] },
+					],
+					"all",
+					undefined,
+					{ tools: [probe.tool], settings: { "retry.usageAwareFallback": true } },
+				);
+				const running = target.prompt("running task");
+				try {
+					await probe.firstRunStarted;
+					await target.followUp("old cohort");
+					armed = true;
+					probe.releaseFirstRun();
+					// Follow-ups wait while the tool loop asks for its next model response; this is step 4,
+					// not the before-dequeue check exercised by the preceding regression.
+					await entered.promise;
+					if (order === "before") await target.followUp("explicit release");
+					settle.resolve();
+					await running;
+					await target.waitForIdle();
+					if (order === "after") {
+						expect({ failures, queued: target.getQueuedMessages().followUp }).toEqual({
+							failures: 1,
+							queued: ["old cohort"],
+						});
+						await target.followUp("explicit release");
+						await target.waitForIdle();
+					}
+					const delivered = deliveredTexts(target);
+					expect({
+						queued: target.getQueuedMessages().followUp,
+						old: delivered.filter(text => text === "old cohort").length,
+						explicit: delivered.filter(text => text === "explicit release").length,
+					}).toEqual({ queued: [], old: 1, explicit: 1 });
+				} finally {
+					probe.releaseFirstRun();
+					settle.resolve();
+					await running;
+				}
+			},
+		);
+
+		it.each(orders)("does not restore a parked IRC queue hold after explicit release %s restoration", async order => {
+			const opened = Promise.withResolvers<void>();
+			const finishWake = Promise.withResolvers<void>();
+			let calls = 0;
+			const mock = createMockModel({
+				handler: async () => {
+					if (++calls === 2) {
+						opened.resolve();
+						await finishWake.promise;
+					}
+					return { content: ["answered"] };
+				},
+			});
+			const target = createSession([], "all", mock.stream);
+			await target.prompt("seed");
+			const prepare = target.agent.prepareQueuedMessages;
+			if (!prepare) throw new Error("Expected queued preparation");
+			let attempts = 0;
+			target.agent.prepareQueuedMessages = async (...args) => {
+				if (++attempts === 1) throw new Error("ordinary preparation failure");
+				return prepare(...args);
+			};
+			await target.followUp("parked old cohort");
+			await target.waitForIdle();
+			expect({ attempts, queued: target.getQueuedMessages().followUp }).toEqual({
+				attempts: 1,
+				queued: ["parked old cohort"],
+			});
+			target.suppressAutoResumeUntilPrompt();
+			const waking = target.deliverIrcMessage({
+				id: "epoch-wake",
+				from: "peer",
+				to: MAIN_AGENT_ID,
+				body: "unrelated wake",
+				ts: Date.now(),
+			});
+			try {
+				await opened.promise;
+				expect(target.heldQueuedMessages).toHaveLength(1);
+				if (order === "before") await target.followUp("explicit release");
+				finishWake.resolve();
+				await waking;
+				await target.waitForIdle();
+				if (order === "after") {
+					expect(target.getQueuedMessages().followUp).toEqual(["parked old cohort"]);
+					await target.followUp("explicit release");
+					await target.waitForIdle();
+				}
+				const delivered = deliveredTexts(target);
+				expect({
+					queued: target.getQueuedMessages().followUp,
+					held: target.heldQueuedMessages.size,
+					old: delivered.filter(text => text === "parked old cohort").length,
+					explicit: delivered.filter(text => text === "explicit release").length,
+				}).toEqual({ queued: [], held: 0, old: 1, explicit: 1 });
+			} finally {
+				finishWake.resolve();
+				await waking;
+			}
+		});
 	});
 });

@@ -533,15 +533,18 @@ export async function complete(
 	options: CompleteOptions = {},
 ): Promise<string | null> {
 	if (configuredLlmWillHandleCall()) {
-		const raw = await callConfiguredCompletion(prompt, temperature, { maxTokens: llmMaxTokens() });
+		const raw = await callConfiguredCompletion(prompt, temperature, {
+			maxTokens: llmMaxTokens(),
+			onDispatchRefusal: options.onDispatchRefusal,
+		});
 		return raw === null ? null : cleanOutput(raw) || null;
 	}
-	const [attempted, hostText] = await tryHostLlm(prompt, llmMaxTokens(), temperature);
+	const [attempted, hostText] = await tryHostLlm(prompt, llmMaxTokens(), temperature, options.onDispatchRefusal);
 	if (attempted) {
 		return hostText;
 	}
 	if (llmEnabled() && llmBaseUrl() !== "" && !envFlag("MNEMOPI_FORCE_LOCAL", false)) {
-		const remote = await callRemoteLlm(prompt, temperature, options);
+		const remote = await callRemoteLlm(prompt, temperature, options, options.onDispatchRefusal);
 		return remote === null ? null : cleanOutput(remote) || null;
 	}
 	return callLocalLlm(prompt);

@@ -894,9 +894,10 @@ export interface ExtensionContext {
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
 	 * Pass `input.origin: "outside"` only when the answer relays a person's pick; an extension's own answer
-	 * leaves it unset. The approval or refinement the answer starts carries it, and it changes no behaviour:
-	 * no input of either origin ends the session's `cyber_policy` hold, which ends only at its deadline
-	 * (`retry.cyberPolicyCooldownMs`).
+	 * leaves it unset and counts as made inside the session. The approval or refinement the answer starts
+	 * carries it, and only one from outside releases a steer or follow-up a refusal withheld. It changes no
+	 * attribution, user-turn accounting or cooldown: no input of either origin ends the session's
+	 * `cyber_policy` hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 * False when that review is not open, the choice is disabled or missing its feedback,
 	 * `input.role` names no selectable tier or accompanies a non-approval choice, or the
 	 * mode has no plan review.
@@ -2275,9 +2276,11 @@ export interface ExtensionAPI {
 	 * only a user interrupt after the send folds it.
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
-	 * harness on their behalf). Unset, the message counts as made inside the session. It changes no
-	 * behaviour: no message of either origin ends the session's cyber-policy hold, which ends only at its
-	 * deadline (`retry.cyberPolicyCooldownMs`). An omp without the option ignores it.
+	 * harness on their behalf). Unset, the message counts as made inside the session. Only a message from
+	 * outside releases a steer or follow-up a refusal withheld; the message's attribution, user-turn
+	 * accounting and cooldowns do not depend on it: no message of either origin ends the session's
+	 * cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`). An omp without the
+	 * option ignores it.
 	 *
 	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
 	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every
@@ -2568,9 +2571,10 @@ export interface SendUserInputOptions {
 	tag?: string;
 	/**
 	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
-	 * the extension's own input leaves it unset. The prompt, skill or command the text submits carries it.
-	 * It changes no behaviour: no input of either origin ends the session's cyber-policy hold, which ends
-	 * only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 * the extension's own input leaves it unset and counts as made inside the session. The prompt, skill or
+	 * command the text submits carries it, and only input from outside releases a steer or follow-up a
+	 * refusal withheld. It changes no attribution, user-turn accounting or cooldown: no input of either
+	 * origin ends the session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 */
 	origin?: InputOrigin;
 }

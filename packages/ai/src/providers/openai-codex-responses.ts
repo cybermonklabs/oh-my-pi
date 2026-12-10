@@ -67,7 +67,6 @@ import {
 	type DispatchRefusalFence,
 	type DispatchRefusalRecord,
 	dispatchWhenOpen,
-	fenceDispatchRefusal,
 	recordDispatchRefusal,
 } from "../utils/dispatch-hold";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
@@ -86,8 +85,8 @@ import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import {
 	fetchAuthorizedAtWire,
+	fenceRequestHolds,
 	heldFetch,
-	retainsDispatchHold,
 	transportFetch,
 	type WireAuthorization,
 } from "../utils/transport-fetch";
@@ -1572,8 +1571,8 @@ function toCodexRequestBody(body: OpenAICodexCompactionBody): RequestBody {
  *
  * This entry bypasses `stream`, whose transport fetch holds every HTTP attempt, so the caller's `beforeDispatch`
  * gates each SSE send here as it gates each WebSocket connect and frame: the first send, every retry and every
- * resend. The request is fenced ({@link fenceDispatchRefusal}) whenever a hold can refuse one of its sends: the call's
- * `beforeDispatch`, or one a transport fetch it was given already carries (`retainsDispatchHold`). A hold's refusal of
+ * resend. The request is fenced ({@link fenceRequestHolds}) whenever a hold can refuse one of its sends: the call's
+ * `beforeDispatch`, or one a transport fetch it was given already carries. A hold's refusal of
  * any send ends the request unsent, so neither the SSE retry loop nor a transport fallback sends it again, and the
  * stream fails with the refusal itself. The fetch keeps the transport it is ({@link heldFetch}): a transport fetch
  * takes the call's hold as one of its holds and the fence as its outermost wrapper, and keeps its stamp, so the
@@ -1585,10 +1584,9 @@ export async function openCodexCompactionEventStream(
 	body: OpenAICodexCompactionBody,
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
-	let fence: DispatchRefusalFence | undefined;
 	const hold = options.beforeDispatch;
-	if (hold || retainsDispatchHold(options.fetch)) {
-		fence = fenceDispatchRefusal(options.signal, options.onDispatchRefusal);
+	const fence = fenceRequestHolds(options.signal, hold, options.fetch, options.onDispatchRefusal).fence;
+	if (fence) {
 		options = {
 			...options,
 			signal: fence.signal,
