@@ -2646,13 +2646,14 @@ exports[`notice-kinds tool-roster-notice / gpt-6.1-sol 1`] = `
 exports[`notice-kinds tool-command-mount-notice / claude-opus-5-5 1`] = `
 [
   {
-    "bytes": 42394,
+    "bytes": 29547,
     "messages": [
       "user",
       "user",
+      "user",
     ],
-    "sha256": "169870776162deb563ac7594469023755b7512e1b2a3730964fdd5b9718c8eea",
-    "systemBlocks": 5,
+    "sha256": "8e71bef2a17d9e7ea59f9dc3d5b3ed7e6e2cde1ff835fb17b3921ad5958f13ef",
+    "systemBlocks": 1,
     "tools": [
       "read",
       "bash",
@@ -2667,20 +2668,20 @@ exports[`notice-kinds tool-command-mount-notice / claude-opus-5-5 1`] = `
       "write",
       "ast_edit",
       "debug",
-      "lookup_record",
       "goal",
     ],
   },
   {
-    "bytes": 42550,
+    "bytes": 29703,
     "messages": [
+      "user",
       "user",
       "user",
       "assistant",
       "user",
     ],
-    "sha256": "e4eadacbe97608a4c5bb28dca7ec64187836b0f3d18542848f494072f768e6f8",
-    "systemBlocks": 5,
+    "sha256": "2fc0da8edd2ec3da437890b45377406cedf648c3b2146c4113c0d156e6367411",
+    "systemBlocks": 1,
     "tools": [
       "read",
       "bash",
@@ -2695,7 +2696,6 @@ exports[`notice-kinds tool-command-mount-notice / claude-opus-5-5 1`] = `
       "write",
       "ast_edit",
       "debug",
-      "lookup_record",
       "goal",
     ],
   },
@@ -2705,12 +2705,13 @@ exports[`notice-kinds tool-command-mount-notice / claude-opus-5-5 1`] = `
 exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
 [
   {
-    "bytes": 43333,
+    "bytes": 30008,
     "input": [
       "user",
       "user",
+      "user",
     ],
-    "sha256": "a5b57f7901ed6de17295e4552f64ce339785cf6bcde9e814f16f841f68d0406d",
+    "sha256": "14bfcdd89e107edf3d49bd53eebff95878108a40ac7b182a19105eb8a74252bd",
     "tools": [
       "read",
       "bash",
@@ -2725,18 +2726,18 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
       "write",
       "ast_edit",
       "debug",
-      "lookup_record",
     ],
   },
   {
-    "bytes": 43519,
+    "bytes": 30194,
     "input": [
+      "user",
       "user",
       "user",
       "message/assistant",
       "user",
     ],
-    "sha256": "9b4676e8196f97174294f4ebb1ab1dcfa857fa934c5c114be8866181fe439b47",
+    "sha256": "bff13e20bf7f5222de618209e80fc5bc5cdd0e5d1bf07de344eb2ac7ac113322",
     "tools": [
       "read",
       "bash",
@@ -2751,7 +2752,6 @@ exports[`notice-kinds tool-command-mount-notice / gpt-6.1-sol 1`] = `
       "write",
       "ast_edit",
       "debug",
-      "lookup_record",
     ],
   },
 ]

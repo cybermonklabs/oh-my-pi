@@ -12,10 +12,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -30,15 +32,42 @@ import {
 	answer,
 	gatewayModelsYml,
 	instructionSectionNotices,
+	type MessagesRequest,
 	mockGatewayFetch,
 	withoutCacheControl,
 } from "../helpers/anthropic-gateway";
 import { localSession } from "../helpers/local-session";
 import { restoreEnvValue } from "../helpers/settings-test-state";
+import { editSessionRecords } from "./revive-harness";
 
 const MINUTE_MS = 60_000;
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const ROLE = "You review the parser changes of this repository.";
+
+const START_TOOL = "fixture_lookup";
+const startTool: sdk.ExtensionFactory = pi => {
+	pi.registerTool({
+		name: START_TOOL,
+		label: "Fixture lookup",
+		description: "Looks up a fixture row.",
+		parameters: type({}),
+		defaultInactive: true,
+		async execute() {
+			return { content: [{ type: "text", text: "found" }] };
+		},
+	});
+	pi.on("session_start", () => pi.setActiveTools([...pi.getActiveTools(), START_TOOL]));
+};
+
+function storedEval(request: MessagesRequest | undefined) {
+	const declaration = request?.tools?.find(tool => tool.name === "eval");
+	if (!declaration) throw new Error("Expected an eval declaration");
+	return declaration;
+}
+
+function evalToolInventory(request: MessagesRequest | undefined): string | undefined {
+	return storedEval(request).description?.match(/^Session tool names: .+$/m)?.[0];
+}
 
 /** The overlay sessions start under: one-hour cache entries, background jobs on, and subagents that stay until parked. */
 const INITIAL = [
@@ -50,13 +79,12 @@ const INITIAL = [
 	"retry:\n  enabled: false",
 	"todo:\n  enabled: false",
 	"advisor:\n  enabled: false",
-	"task:\n  enableLsp: false\n  agentIdleTtlMs: 0",
 	"",
 ].join("\n");
 
-/** {@link INITIAL} with `personality` as given. */
-function withPersonality(personality: string): string {
-	return `${INITIAL}personality: ${personality}\n`;
+/** {@link INITIAL} with the personality and recursion cap held fixed across all processes. */
+function withPersonality(personality: string, maxRecursionDepth: number): string {
+	return `${INITIAL}task:\n  enableLsp: false\n  agentIdleTtlMs: 0\n  maxRecursionDepth: ${maxRecursionDepth}\npersonality: ${personality}\n`;
 }
 
 /** The real clock, read before the test moves it. */
@@ -82,7 +110,6 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		await Bun.write(path.join(root, "models.yml"), gatewayModelsYml());
-		await Bun.write(path.join(root, "overlay.yml"), withPersonality("default"));
 	});
 
 	afterEach(async () => {
@@ -103,10 +130,18 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 	 * held change is due; then `/tan`, the clone parking when done, and the clone's cold revive a minute later. Gives
 	 * the requests and the clone's parked `session_init`.
 	 */
-	async function parkAndRevive(released: boolean) {
+	async function parkAndRevive(
+		released: boolean,
+		{
+			withStartTool = false,
+			omitSpawns = false,
+			maxRecursionDepth = 1,
+		}: { withStartTool?: boolean; omitSpawns?: boolean; maxRecursionDepth?: number } = {},
+	) {
 		const cwd = path.join(root, "home", "work");
 		const agentDir = path.join(root, "home", ".omp", "agent");
 		const overlay = path.join(root, "overlay.yml");
+		await Bun.write(overlay, withPersonality("default", maxRecursionDepth));
 		let requested = Promise.withResolvers<void>();
 		const gateway = mockGatewayFetch(turn => {
 			requested.resolve();
@@ -140,6 +175,7 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 				settings,
 				sessionManager,
 				disableExtensionDiscovery: true,
+				extensions: withStartTool ? [startTool] : undefined,
 				skills: [],
 				contextFiles: [{ path: path.join(cwd, "AGENTS.md"), content: agentsMd }],
 				appendSystemPrompt: ROLE,
@@ -148,9 +184,14 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 				enableMCP: false,
 				enableLsp: false,
 				skipPythonPreflight: true,
-				toolNames: ["read"],
+				toolNames: withStartTool ? ["read", "eval"] : ["read"],
 			});
 			try {
+				if (withStartTool) {
+					expect(session.getEnabledToolNames()).not.toContain(START_TOOL);
+					await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+					expect(session.getEnabledToolNames()).toContain(START_TOOL);
+				}
 				await steps(session, settings);
 				const file = sessionManager.getSessionFile();
 				if (!file) throw new Error("Expected a persisted session");
@@ -165,11 +206,15 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		setClock(0);
 		const sessionFile = await runProcess("Build with make.", undefined, async (session, settings) => {
 			await session.prompt("first");
-			await reloadOverlay({ session, settings, overlay }, withPersonality("pragmatic"), RELOAD_CALLS);
+			await reloadOverlay(
+				{ session, settings, overlay },
+				withPersonality("pragmatic", maxRecursionDepth),
+				RELOAD_CALLS,
+			);
 			setClock(MINUTE_MS);
 			await session.prompt("after the change");
 		});
-		await Bun.write(overlay, withPersonality("default"));
+		await Bun.write(overlay, withPersonality("default", maxRecursionDepth));
 		// The parent starts at minute 2 and restores the stored prompt for the held setting. After its first prompt,
 		// `/tan`, run as its background job runs it: the clone parks when done.
 		setClock(2 * MINUTE_MS);
@@ -177,7 +222,10 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		let cloneId: string | undefined;
 		let parentRequests = 0;
 		let withheld: string[] | undefined;
+		let preparedExtensions: AgentSession["preparedExtensions"];
+		let cloneRestoresParent = false;
 		await runProcess("Build with bazel.", sessionFile, async (parent, settings) => {
+			preparedExtensions = parent.preparedExtensions;
 			setClock(promptedAt * MINUTE_MS);
 			await parent.prompt("after the resume");
 			parentRequests = gateway.requests.length;
@@ -185,6 +233,7 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 			const realCreate = sdk.createAgentSession;
 			const create = vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
 				cloneId = options?.agentId;
+				cloneRestoresParent = options?.tanParent === parent;
 				return realCreate(options);
 			});
 			const manager = parent.asyncJobManager;
@@ -233,9 +282,19 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		const owner = {
 			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+			preparedExtensions,
 		} as unknown as AgentSession;
 		const ref = AgentRegistry.global().get(cloneId);
 		if (!ref?.sessionFile) throw new Error(`${cloneId} is not registered with its session file`);
+		if (omitSpawns) {
+			// Emulate a transcript written before /tan recorded its spawn policy.
+			const edited = await editSessionRecords(ref.sessionFile, record => {
+				if (record.type !== "session_init" || !Object.hasOwn(record, "spawns")) return false;
+				delete record.spawns;
+				return true;
+			});
+			expect(edited).toBeGreaterThan(0);
+		}
 		const parked = (await SessionManager.peekSessionInit(ref.sessionFile))?.init;
 		const reviver = await createPersistedSubagentReviverFactory({
 			session: owner,
@@ -260,8 +319,82 @@ describe("a cold revive of a /tan clone of a session on the stored prompt kept f
 		if (!parentRequest || !cloneRequest || !woken) {
 			throw new Error("Expected the parent's, the clone's and the revive's requests");
 		}
-		return { cwd, stored, withheld, parentRequest, cloneRequest, woken, parked };
+		return {
+			cwd,
+			stored,
+			withheld,
+			parentRequest,
+			cloneRequest,
+			woken,
+			parked,
+			cloneRestoresParent,
+			opening: gateway.requests[0],
+		};
 	}
+
+	it("declares the stored eval tools in the /tan controller's first request while the parent holds its base", async () => {
+		const { opening, stored, parentRequest, cloneRequest, cloneRestoresParent } = await parkAndRevive(false, {
+			withStartTool: true,
+		});
+		expect(cloneRestoresParent).toBe(true);
+		expect(evalToolInventory(opening)?.slice("Session tool names: ".length, -1).split(", ")).toContain(START_TOOL);
+		expect(withoutCacheControl(parentRequest.system)).toBe(stored);
+		expect(withoutCacheControl(cloneRequest.system)).toBe(stored);
+		expect(withoutCacheControl(storedEval(parentRequest))).toBe(withoutCacheControl(storedEval(opening)));
+		expect(withoutCacheControl(storedEval(cloneRequest))).toBe(withoutCacheControl(storedEval(opening)));
+	}, 60_000);
+
+	it("declares the parked eval tools in the first cold-revive request", async () => {
+		const { opening, stored, cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			maxRecursionDepth: 2,
+		});
+		expect(parked?.spawns).toBe("*");
+		expect(parked?.tools).toContain(START_TOOL);
+		const inventory = evalToolInventory(opening);
+		expect(inventory?.slice("Session tool names: ".length, -1).split(", ")).toContain(START_TOOL);
+		expect(withoutCacheControl(woken.system)).toBe(stored);
+		expect(storedEval(woken).description).toContain("Subagents have separate kernels.");
+		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));
+		expect(evalToolInventory(woken)).toBe(inventory);
+		expect(storedEval(woken).input_schema).toEqual(storedEval(cloneRequest).input_schema);
+		expect(instructionSectionNotices(woken)).toEqual(instructionSectionNotices(cloneRequest));
+	}, 60_000);
+
+	it("a cold-revived clone's eval description and first request's tools equal the parked clone's", async () => {
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			maxRecursionDepth: 2,
+		});
+		const cloneEval = storedEval(cloneRequest).description;
+		expect(cloneEval).toContain("Subagents have separate kernels.");
+		expect(storedEval(woken).description).toBe(cloneEval);
+		expect(withoutCacheControl(woken.tools)).toBe(withoutCacheControl(cloneRequest.tools));
+		expect(parked?.spawns).toBe("*");
+	}, 60_000);
+
+	it("does not advertise spawning on a cold revive of a clone whose record has no spawns field", async () => {
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			omitSpawns: true,
+			maxRecursionDepth: 2,
+		});
+		expect(parked?.spawns).toBeUndefined();
+		expect(storedEval(cloneRequest).description).toContain("Subagents have separate kernels.");
+		expect(storedEval(woken).description).not.toContain("Subagents have separate kernels.");
+		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));
+	}, 60_000);
+
+	it("does not advertise spawning at the cold-revived depth limit even with a persisted wildcard policy", async () => {
+		const { cloneRequest, woken, parked } = await parkAndRevive(false, {
+			withStartTool: true,
+			maxRecursionDepth: 1,
+		});
+		expect(parked?.spawns).toBe("*");
+		expect(storedEval(cloneRequest).description).toContain("Subagents have separate kernels.");
+		expect(storedEval(woken).description).not.toContain("Subagents have separate kernels.");
+		expect(evalToolInventory(woken)).toBe(evalToolInventory(cloneRequest));
+	}, 60_000);
 
 	for (const released of [false, true]) {
 		const when = released ? "after the parent's set-back release" : "while the parent's set-back prompt is kept";
