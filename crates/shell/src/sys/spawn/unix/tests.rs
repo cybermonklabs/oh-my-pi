@@ -501,6 +501,140 @@ fn exec_and_setup_errors_fail_the_spawn_and_leave_no_child() {
 	);
 }
 
+/// The calling thread's mask as the kernel holds it, the libcs' own signals
+/// included: bit `n - 1` for signal `n`; `None` where the read failed (its
+/// errno is set). A null new set only reads. `/proc`'s `SigBlk` line says
+/// the same, but a sandbox such as gVisor does not write it.
+#[cfg(target_os = "linux")]
+fn read_mask() -> Option<u64> {
+	let mut mask = 0u64;
+	// SAFETY: a null new set only reads the mask, into the kernel's
+	// 64-signal set.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_BLOCK,
+			std::ptr::null::<u64>(),
+			&raw mut mask,
+			size_of::<u64>(),
+		)
+	};
+	(rc == 0).then_some(mask)
+}
+
+/// [`read_mask`], which does not fail here.
+#[cfg(target_os = "linux")]
+fn thread_mask() -> u64 {
+	match read_mask() {
+		Some(mask) => mask,
+		None => panic!("the mask read failed: {}", io::Error::last_os_error()),
+	}
+}
+
+/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+#[cfg(target_os = "linux")]
+const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+/// Change the calling thread's mask by `how` with `set` through the system
+/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
+/// leaves them out).
+#[cfg(target_os = "linux")]
+fn change_mask(how: libc::c_int, set: u64) {
+	// SAFETY: the kernel's 64-signal set, valid for the call; no old set
+	// wanted.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			how,
+			&raw const set,
+			std::ptr::null_mut::<u64>(),
+			size_of::<u64>(),
+		)
+	};
+	assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+}
+
+/// Failure mode: a spawn puts its thread's mask back through glibc's
+/// `pthread_sigmask`, which leaves glibc's own signals 32 and 33 out of a
+/// set it sets: a spawning thread that blocks them through the raw call has
+/// them unblocked after the spawn. Each route: a spawn without
+/// redirections, the bare `fork` of a spawn with redirections, and a
+/// foreground job on each, whose terminal the spawning thread hands over
+/// with `SIGTTOU` blocked.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_spawn_keeps_the_spawning_threads_block_on_signals_32_and_33() {
+	use std::os::fd::AsRawFd as _;
+
+	let (held, changed) = thread::spawn(|| {
+		change_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+		let held = thread_mask();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		// Any descriptor serves as the job's terminal: the handover
+		// (`tcsetpgrp`) then fails, harmlessly, between the mask's block and
+		// its restore.
+		let null = std::fs::File::open("/dev/null").unwrap();
+		let terminal = Some(OsHandle(null.as_raw_fd() as u64));
+		let job = PgroupSpec::Job { join: None, terminal };
+		let redirs = ChildRedirs {
+			list:      vec![ChildRedir::Close { fd: 9 }],
+			exec_diag: BString::from("test: /bin/sh: "),
+		};
+		let env = EnvView::default();
+		let a = sh(":");
+		let s = spawner(Sessions::Share, Duration::from_millis(100));
+		let mut changed = Vec::new();
+		for (route, pgroup, redirs) in [
+			("no redirections", NEW, None),
+			("no redirections, foreground job", job, None),
+			("fork with redirections", NEW, Some(redirs.clone())),
+			("fork with redirections, foreground job", job, Some(redirs)),
+		] {
+			let mut sp = spec(&a, &env, pgroup);
+			sp.redirs = redirs;
+			assert_eq!(wait(&mut s.spawn(sp).unwrap()), ExitStatus::Exited(0), "{route}");
+			let mask = thread_mask();
+			if mask != held {
+				changed.push(format!("{route}: {mask:#x}"));
+				change_mask(libc::SIG_SETMASK, held);
+			}
+		}
+		(held, changed)
+	})
+	.join()
+	.unwrap();
+	assert!(changed.is_empty(), "the spawning thread's mask {held:#x} became {changed:?}");
+}
+
+/// Failure mode: a terminal handover outside a spawn
+/// (`crate::sys::tty::set_foreground`, which blocks `SIGTTOU` around its
+/// `tcsetpgrp`) puts the thread's mask back through glibc's
+/// `pthread_sigmask`, which leaves glibc's own signals 32 and 33 out of a
+/// set it sets: a thread that blocks them through the raw call has them
+/// unblocked after the handover.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_handover_keeps_the_threads_block_on_signals_32_and_33() {
+	use std::os::fd::AsRawFd as _;
+
+	let (held, after) = thread::spawn(|| {
+		change_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+		let held = thread_mask();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		// Any descriptor serves as the terminal: the handover (`tcsetpgrp`)
+		// then fails, harmlessly, between the mask's block and its restore.
+		let null = std::fs::File::open("/dev/null").unwrap();
+		// SAFETY: getpgrp only reads this process's group.
+		let pgid = unsafe { libc::getpgrp() };
+		let handed = crate::sys::tty::set_foreground(null.as_raw_fd(), pgid);
+		assert!(handed.is_err(), "/dev/null took a foreground group");
+		(held, thread_mask())
+	})
+	.join()
+	.unwrap();
+	assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
+}
+
 /// A fresh path in the temp directory for test `what`.
 fn temp_path(what: &str) -> std::path::PathBuf {
 	std::env::temp_dir().join(format!("obash-{what}-{}", std::process::id()))
@@ -2336,6 +2470,21 @@ fn extra_fds_are_passed_to_the_child() {
 	assert_eq!(pumped.captured(), b"pumped\n", "fd 5 pumped both ways over a socket pair");
 	assert_eq!(std::fs::read(&path).unwrap(), b"direct\ngot back\n", "fd 7 passed through");
 	std::fs::remove_file(&path).unwrap();
+}
+
+/// Failure mode: a stream the spec closes (`>&-`) is still open in the
+/// program, which then writes into the null device instead of failing.
+#[test]
+fn a_closed_stream_is_closed_in_the_child() {
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let err = MemFile::default();
+	let a = sh("if [ -e /dev/fd/1 ]; then echo open >&2; else echo closed >&2; fi");
+	let mut sp = spec(&a, &env, NEW);
+	sp.stdio = [StdioSpec::Null, StdioSpec::Closed, err.boxed()];
+	let mut p = s.spawn(sp).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	assert_eq!(err.captured(), b"closed\n");
 }
 
 /// bash hands one kernel pipe to every process that inherits a procsub fd.
