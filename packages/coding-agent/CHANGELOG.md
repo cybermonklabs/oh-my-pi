@@ -22,6 +22,21 @@
 
 ### Fixed
 
+- Fixed tabs missing or staying listed after the browser relay extension reconnects: tab changes sent before its hello are kept and applied after it, apart from those its tab list already shows
+- Fixed lost page and frame debugger events and detaches during a browser relay extension reconnect
+- Fixed a browser relay attach cut off by a lost extension connection hiding the tab as refused, or failing with a bare "Cannot attach to tab"; the error now says the connection was lost, and the next hello attaches the tab again
+- Fixed a closed tab or an older URL, title or selection coming back in the browser relay's tab list after a late report or answer about it
+- Fixed the browser relay accepting messages from an extension connection it closed for sending too many events before its hello
+- Fixed browser relay commands, attaches, releases and tab closes going out for a browser run, connection or tab that had ended or changed
+- Fixed a retried browser relay tab close using the tab's newest URL, and a failed or queued close closing a newer tab under the same id
+- Fixed an outdated browser relay attach answer attaching, offering or returning a tab that had been replaced, removed, hidden or discarded
+- Fixed browser relay clients connected while the extension reconnected missing tabs and sessions, or getting them twice
+- Fixed an outdated browser relay extension self-update completion reloading the extension or blocking a later update
+- Fixed a browser relay debugger attachment released while a client that joined the attached tab was still deciding to use it, or kept after a reconnect
+- Fixed a browser relay attach that could not reach the extension, or that Chrome did not answer in time, hiding the tab as refused
+- Fixed a browser relay attach cut off by a Chrome detach or a cancelled debugging bar reporting a later, unrelated refusal as its cause
+- Fixed a tab opened through the browser relay for a client that left during its attach staying open, and an open without automatic attach returning a tab that had become hidden, discarded or refused
+- Fixed the browser relay putting a tab back in the omp group after the user dragged it out while it was being grouped
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.
