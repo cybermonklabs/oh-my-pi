@@ -66,6 +66,47 @@ describe("Agent — inactive tool definitions", () => {
 		expect(contexts[0]?.inactiveTools?.map(tool => tool.name)).toEqual(["goal"]);
 	});
 
+	it("remembers the standby definition an accepted queued request sent, after standby drops it", async () => {
+		const tools = declared(["read", "goal"], ["read"], ["goal"]);
+		const { agent, contexts } = recordingAgent([okTool("read")], [okReply({ messageIndex: 3, tools })], {
+			initialState: {
+				messages: [{ role: "user", content: "earlier", timestamp: 1 }, okReply({ messageIndex: 1, tools })],
+			},
+		});
+		agent.setStandbyTools([okTool("goal", "goal as the queued request sent it")]);
+		// A staged queued input defers recording its request's definitions until the input is accepted.
+		let accepted = 0;
+		const preview = {
+			systemPrompt: ["system"],
+			baseSystemPrompt: ["system"],
+			claimsRecall: false,
+			messages: [],
+			isCurrent: () => true,
+			commit: () => {
+				accepted++;
+				return true;
+			},
+		};
+		agent.prepareQueuedMessages = owners => ({
+			commit: () => [],
+			inputContext: { owners, initial: preview, isOwned: () => true, prepare: () => preview },
+		});
+		agent.followUp({ role: "user", content: "queued", timestamp: 2 });
+
+		await agent.continue();
+		agent.setStandbyTools([]);
+		await agent.prompt("next");
+
+		const sent = contexts[0]?.inactiveTools;
+		expect(accepted).toBe(1);
+		expect(sent?.map(tool => tool.name)).toEqual(["goal"]);
+		expect(sent?.[0]?.description).toBe("goal as the queued request sent it");
+		expect(contexts[1]?.tools?.map(tool => tool.name)).toEqual(["read"]);
+		// Only the accepted request's record supplies it: the standby roster no longer holds it.
+		expect(contexts[1]?.inactiveTools).toEqual(sent);
+		expect(JSON.stringify(contexts[1]?.inactiveTools)).toBe(JSON.stringify(sent));
+	});
+
 	it("supplies a standby tool before the first declaration, then sends it once active as it was declared", async () => {
 		const tools = declared(["read", "goal"], ["read"], ["goal"]);
 		const { agent, contexts } = recordingAgent(
