@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, TempDir } from "@oh-my-pi/pi-utils";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 // State construction uses the same preloaded, synchronous facade as memory-tools.test.ts.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -128,6 +129,7 @@ function registerMnemopiState(entries: () => unknown[]): MnemopiSessionState {
 				resolver: () => async () => undefined,
 			} as never,
 			sessionManager: {
+				...sessionReducerReader(entries),
 				getEntries: entries,
 				getBranch: entries,
 				appendCustomEntry: () => {},

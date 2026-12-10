@@ -26,6 +26,7 @@ import type {
 	SessionStorageReadTitle,
 } from "./indexed-session-storage";
 import type { SessionTitleSlotEntry } from "./session-entries";
+import { assertStoredSessionRange } from "./session-entry-ranges";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
 	overlayTitleSlotContent,
@@ -713,6 +714,8 @@ export interface SessionStorage {
 	 * cannot read from an offset.
 	 */
 	readTextFrom?(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }>;
+	/** Read only `[start, start + bytes)` as stored bytes, with no backend overfetch or title overlay. */
+	readBytesRange?(path: string, start: number, bytes: number): Promise<Uint8Array>;
 	/**
 	 * The file's bytes from byte `fromByte` (default 0) to its end, as chunks in
 	 * order, so a reader never holds the whole transcript. Iterating a missing
@@ -2202,6 +2205,23 @@ export class FileSessionStorage implements SessionStorage {
 		const { start, end } = byteWindow(offset, maxBytes, size, "empty");
 		if (start >= end) return { text: "", size };
 		return { text: utf8DecoderKeepingBom.decode(await Bun.file(path).slice(start, end).bytes()), size };
+	}
+
+	async readBytesRange(path: string, start: number, bytes: number): Promise<Uint8Array> {
+		assertStoredSessionRange(start, bytes);
+		const file = await fsp.open(path, "r");
+		try {
+			const buffer = new Uint8Array(bytes);
+			let read = 0;
+			while (read < bytes) {
+				const part = await file.read(buffer, read, bytes - read, start + read);
+				if (part.bytesRead === 0) break;
+				read += part.bytesRead;
+			}
+			return read === bytes ? buffer : buffer.subarray(0, read);
+		} finally {
+			await file.close();
+		}
 	}
 
 	/** The file's bytes from `fromByte` to its end, as the stream of the file (see {@link SessionStorage.readChunks}). */

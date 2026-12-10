@@ -15,6 +15,7 @@ import {
 	peekFile,
 	runNested,
 	tryParseJson,
+	visitJsonlValueRanges,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { stripBom } from "../edit/normalize";
@@ -68,6 +69,7 @@ import {
 } from "./session-title-slot";
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
+import { rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
 
 const LF = new Uint8Array([0x0a]);
 
@@ -260,9 +262,30 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 	const { body, slot: storedSlot } = splitTitleSlot(content);
 	const slot = title ? slottedTitle(title) : storedSlot;
 	let malformedRecords = 0;
+	let rangedThrough = 0;
+	let byteAt = Buffer.byteLength(content, "utf8") - Buffer.byteLength(body, "utf8");
+	let previousLine: { start: number; end: number; range: StoredSessionLine } | undefined;
 	const entries = parseJsonlLenient<RawFileEntry>(body, {
 		onMalformedRecord: () => {
 			malformedRecords++;
+		},
+		onRecord: (entry, start, end) => {
+			if (typeof entry !== "object" || entry === null) return;
+			const lineStart = body.lastIndexOf("\n", start - 1) + 1;
+			const newline = body.indexOf("\n", end);
+			const lineEnd = newline === -1 ? body.length : newline + 1;
+			if (lineStart < rangedThrough) {
+				if (previousLine?.start === lineStart && previousLine.end === lineEnd) {
+					rememberStoredSessionLine(entry as FileEntry, previousLine.range);
+				}
+				return;
+			}
+			byteAt += Buffer.byteLength(body.slice(rangedThrough, lineStart), "utf8");
+			const range = { start: byteAt, bytes: Buffer.byteLength(body.slice(lineStart, lineEnd), "utf8") };
+			rememberStoredSessionLine(entry as FileEntry, range);
+			previousLine = { start: lineStart, end: lineEnd, range };
+			rangedThrough = lineEnd;
+			byteAt += range.bytes;
 		},
 	}) as FileEntry[];
 	applyTitleSlot(entries[0], slot);
@@ -389,6 +412,7 @@ export const SESSION_TAIL_WINDOW_GROWTH = 4;
 export function canReadSessionTail(storage: SessionStorage, filePath: string, size: number): boolean {
 	return (
 		storage.readChunks !== undefined &&
+		storage.readBytesRange !== undefined &&
 		!isArchivedSessionPath(filePath) &&
 		size >= 2 * SESSION_TAIL_FIRST_WINDOW_BYTES
 	);
@@ -527,7 +551,7 @@ export async function visitSessionSuffix(
 	let size = start;
 	let malformedRecords = 0;
 	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
-	const take = (line: Uint8Array, offset: number): void => {
+	const take = (line: Uint8Array, offset: number, terminated = true): void => {
 		if (!hasPayload(line, 0, line.length)) return;
 		if (startsWithByteOrderMark(line)) {
 			malformedRecords++;
@@ -538,6 +562,7 @@ export async function visitSessionSuffix(
 			malformedRecords++;
 			return;
 		}
+		rememberStoredSessionLine(entry, { start: offset, bytes: line.byteLength + (terminated ? 1 : 0) });
 		visit(entry, offset);
 	};
 	try {
@@ -559,7 +584,7 @@ export async function visitSessionSuffix(
 		throw err;
 	}
 	const rest = lines.flush();
-	if (rest && !skipping) take(rest, position);
+	if (rest && !skipping) take(rest, position, false);
 	return { size, malformedRecords, from: start, sha256: hasher.digest("hex") };
 }
 
@@ -749,6 +774,8 @@ class TranscriptRecordParser {
 	readonly #decoder = new TextDecoder();
 	#sawFirstLine = false;
 	#sawFirstEntry = false;
+	#bytesReceived = 0;
+	#bytesConsumed = 0;
 
 	constructor(
 		maxRecords: number,
@@ -761,6 +788,7 @@ class TranscriptRecordParser {
 	}
 
 	append(chunk: Uint8Array): void {
+		this.#bytesReceived += chunk.byteLength;
 		this.#sink.append(chunk);
 	}
 
@@ -795,6 +823,7 @@ class TranscriptRecordParser {
 		if (!slot) return;
 		this.titleSlot ??= titleUpdateFromSlot(slot);
 		this.#sink.consume(newline + 1);
+		this.#bytesConsumed += newline + 1;
 	}
 
 	/**
@@ -857,6 +886,15 @@ class TranscriptRecordParser {
 				}
 				const partial = input.length < buffer.length;
 				const { values, error, read, done } = Bun.JSONL.parseChunk(input);
+				visitJsonlValueRanges(input, values, 0, (value, start, end) => {
+					if (typeof value !== "object" || value === null) return;
+					const lineStart = start === 0 ? 0 : input.lastIndexOf(0x0a, start - 1) + 1;
+					const newline = input.indexOf(0x0a, end);
+					const lineEnd = newline === -1 ? input.length : newline + 1;
+					const from = this.#bytesConsumed + consumed + lineStart;
+					const to = Math.min(this.#bytesReceived, this.#bytesConsumed + consumed + lineEnd);
+					rememberStoredSessionLine(value as FileEntry, { start: from, bytes: to - from });
+				});
 				for (const value of values) {
 					if (this.recordsSeen >= this.#maxRecords) {
 						this.stopped = true;
@@ -914,6 +952,7 @@ class TranscriptRecordParser {
 			}
 		} finally {
 			this.#sink.consume(consumed);
+			this.#bytesConsumed += consumed;
 		}
 	}
 
@@ -1062,7 +1101,7 @@ export async function visitEntriesFromFileStream(
 export function visitEntriesFromChunksSync(
 	chunks: Iterable<Uint8Array>,
 	visit: (entry: FileEntry) => void | boolean,
-	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk" | "onStoredChunk"> & {
+	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk" | "onStoredChunk" | "markedRecords"> & {
 		title?: SessionTitleUpdate;
 	} = {},
 ): SessionTitleUpdate | undefined {

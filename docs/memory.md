@@ -31,6 +31,16 @@ A running session follows a `memory.backend` switch by starting the selected bac
 - Cite the memory artifact path when memory changes the plan, and pair it with current-repo evidence before acting.
 - Prefer repo state and user instruction when they conflict with memory; treat conflicting memory as stale.
 
+### Memory after a partial resume
+
+Hindsight and Mnemopi read the older turns a recall or retain needs through the compaction record's memory reader. These reads do not insert older entries into the running session while a turn appends messages.
+
+An unavailable older body is reported. A recall that cannot read its older transcript does not write a recall entry or consume the first-turn recall slot, and the current turn continues. A retain that cannot read its older transcript leaves its position unchanged, so a later successful retain includes the unsent turns. This read-failure behavior does not change how Hindsight handles a write that its server refuses.
+
+If a record's stored ranges, entry ids or body digests disagree with the transcript, the operation reports the defect and reads the complete transcript into a temporary snapshot. It does not permanently refuse memory or splice that snapshot into the running session.
+
+Hindsight's default `full-session` mode needs every message for its first retain after a partial resume. It reads the full transcript into its own operation, then validates and extends its existing transcript cache on later retains. This first full-session read is not a bounded window read.
+
 ### Reading memory artifacts
 
 The agent can read memory files directly using `memory://` URLs with the `read` tool:

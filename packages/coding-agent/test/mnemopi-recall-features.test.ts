@@ -16,6 +16,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -45,7 +46,7 @@ function startSession(overrides: Record<string, unknown>): { state: MnemopiSessi
 				getApiKeyForProvider: async () => undefined,
 				resolver: () => async () => undefined,
 			} as never,
-			sessionManager: { getEntries: () => [], getCwd: () => dir.path() } as never,
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => dir.path() } as never,
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
 			subscribe: () => () => {},

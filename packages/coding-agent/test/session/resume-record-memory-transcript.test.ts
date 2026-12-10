@@ -360,6 +360,7 @@ describe("a resume record with Hindsight on", () => {
 		const built = await hindsightSession("long");
 		await built.stop();
 		const full = await reopen(built.dir, sessionFileOf(built.session));
+		await full.loadHistory();
 		try {
 			const all = full.getEntries();
 			const lastTurnScope = scopeOf(all, "bank-a");
@@ -483,6 +484,7 @@ describe("a resume record with Mnemopi on", () => {
 		const built = await mnemopiSession("long");
 		await built.stop();
 		const full = await reopen(built.dir, sessionFileOf(built.session));
+		await full.loadHistory();
 		try {
 			const history = extractMessages(full);
 			const latest = "the next prompt";
@@ -690,7 +692,7 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 		const now = Date.now();
 		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
 		expect(full.retained).toEqual({ entryId: a1, start: false });
-		// Version 3 refuses the record: a resume from it gets the typed error, never an answer from its state, and the
+		// Version 4 refuses the record: a resume from it gets the typed error, never an answer from its state, and the
 		// session manager, which holds every entry, answers from all of them.
 		expect(readResumeRecord(s.getEntry(second) as CompactionEntry, s.getSessionId())).toBeUndefined();
 		expect(() => resumedRead(s, second, query, entriesReader(s.getEntries()))).toThrow(SessionHistoryNotLoadedError);

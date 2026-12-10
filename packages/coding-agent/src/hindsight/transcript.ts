@@ -105,6 +105,18 @@ export function countUserTurns(sessionManager: ReadonlySessionManagerLike): numb
 	return count;
 }
 
+/** Sum message estimate versions for retention-cache validation without materializing cold bodies. */
+export function retainedMessageVersions(entries: readonly SessionEntry[], from: number, through: number): number {
+	let versions = 0;
+	for (let index = from; index <= through; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "message") continue;
+		const role = entry.message.role;
+		if (role === "user" || role === "assistant") versions += messageEstimateVersion(entry.message);
+	}
+	return versions;
+}
+
 /**
  * Whether `entry` is a user message that counts as a user turn: its text holds a letter or a
  * digit. The verdict is kept per message and estimate version ({@link userTurnVerdicts}).

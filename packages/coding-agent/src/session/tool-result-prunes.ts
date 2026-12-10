@@ -69,7 +69,7 @@ function isToolResultPruneRecord(value: unknown): value is ToolResultPruneRecord
 	);
 }
 
-function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
+export function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
 	return (
 		typeof value === "object" &&
 		value !== null &&

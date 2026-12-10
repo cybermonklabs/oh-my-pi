@@ -9,28 +9,41 @@
  * {@link SessionEntryReader}. A read that needs an entry the bound dropped, or a body the caller cannot read, throws
  * {@link SessionHistoryNotLoadedError}.
  */
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, stableStringifyJson, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../config/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgMnemopiRecallContextTurns } from "../mnemopi/settings";
-import type { SessionEntry } from "../session/session-entries";
+import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mnemopi/settings";
+import type { ResumeRecord, SessionEntry } from "../session/session-entries";
+import type { SessionManager } from "../session/session-manager";
+import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "../session/messages";
+import { coalesceStoredSessionLines, storedSessionLine, rememberStoredSessionLine, type StoredSessionLine } from "../session/session-entry-ranges";
 import {
+	decodeReducerState,
+	encodeReducerState,
 	pastReducerBound,
 	positionOf,
 	type SessionEntryReader,
+	type SessionReducerWindowCache,
 	type SessionReducer,
+	type SessionReducerWindowPlan,
 } from "../session/session-reducers";
+import { entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { toolResultPruneTargets } from "../session/tool-result-prunes";
 import {
 	type AppendDocumentState,
 	appendClaimOf,
+	appendDocumentEntities,
 	appendMarkerOf,
 	appendRequestText,
 	findAppendState,
 	HINDSIGHT_APPEND_ENTRY_TYPE,
 	HINDSIGHT_APPEND_PENDING_ENTRY_TYPE,
 	nextAppendWindow,
+	type UnfinishedAppend,
+	unfinishedAppendOf,
 } from "./append-entry";
 import { type HindsightMessage, sliceLastTurnsByUserBoundary } from "./content";
+import type { RetainEntity } from "./client";
 import {
 	codesMatch,
 	findUnfinishedRecord,
@@ -48,10 +61,13 @@ import {
 	type RetainWindowOptions,
 	retainedPosition,
 	retainScopes,
+	type UnfinishedRetain,
+	unfinishedRetainOf,
 } from "./retain-entry";
 import {
 	cfgHindsightRecallContextTurns,
 	cfgHindsightRetainEveryNTurns,
+	cfgHindsightRetainMode,
 	cfgHindsightRetainOverlapTurns,
 } from "./settings";
 import {
@@ -70,6 +86,9 @@ export interface MemoryTranscriptSettings {
 	overlapTurns: number;
 	/** The turns a recall query reads: the larger of the backends' recall context turns. */
 	recallTurns: number;
+	mnemopiEnabled: boolean;
+	mnemopiEveryNTurns: number;
+	appendEnabled: boolean;
 }
 
 /** {@link MemoryTranscriptSettings} by this thread's settings; with settings nobody loaded, the defaults. */
@@ -79,6 +98,9 @@ export function memoryTranscriptSettings(): MemoryTranscriptSettings {
 			everyNTurns: cfgHindsightRetainEveryNTurns.default,
 			overlapTurns: cfgHindsightRetainOverlapTurns.default,
 			recallTurns: Math.max(cfgMnemopiRecallContextTurns.default, cfgHindsightRecallContextTurns.default),
+			mnemopiEnabled: false,
+			mnemopiEveryNTurns: cfgMnemopiRetainEveryNTurns.default,
+			appendEnabled: false,
 		};
 	}
 	const settings = Settings.instance;
@@ -86,6 +108,9 @@ export function memoryTranscriptSettings(): MemoryTranscriptSettings {
 	return {
 		everyNTurns: cfgHindsightRetainEveryNTurns.get(settings),
 		overlapTurns: cfgHindsightRetainOverlapTurns.get(settings),
+		mnemopiEnabled: backend === "mnemopi",
+		mnemopiEveryNTurns: cfgMnemopiRetainEveryNTurns.get(settings),
+		appendEnabled: backend === "hindsight" && cfgHindsightRetainMode.get(settings) === "append",
 		recallTurns:
 			backend === "mnemopi"
 				? cfgMnemopiRecallContextTurns.get(settings)
@@ -100,6 +125,31 @@ const HINDSIGHT_TYPES: ReadonlySet<string> = new Set([
 	HINDSIGHT_APPEND_PENDING_ENTRY_TYPE,
 ]);
 
+export const MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE = "mnemopi_retain_cursor";
+/** The native size cases retain several MiB; 16 MiB leaves room for their pending requests without unbounded reads. */
+export const MEMORY_TRANSCRIPT_RANGE_LIMIT = 16 * 1024 * 1024;
+/** Coalesce adjacent named lines only, not unrelated history between them. */
+export const MEMORY_TRANSCRIPT_RANGE_GAP = 0;
+
+export interface MemoryTranscriptItem {
+	order: number;
+	line?: StoredSessionLine;
+	/** Hash of the effective memory body, not its serialized line or presentation-only metadata. */
+	digest?: string;
+}
+
+interface MemoryMutation {
+	id: string;
+	customType: string;
+	targets: string[];
+}
+
+interface MemoryClaim {
+	id: string;
+	scope: string;
+	documentId: string;
+}
+
 /** State of {@link memoryTranscriptReducer}. */
 export interface MemoryTranscriptState {
 	/**
@@ -107,6 +157,9 @@ export interface MemoryTranscriptState {
 	 * {@link frames} entries are a stored state's, each without its body ({@link frameOf}).
 	 */
 	journal: SessionEntry[];
+	/** File-order ordinals parallel to journal, retained across composed records. */
+	orders: number[];
+	nextOrder: number;
 	/** How many entries from the journal's start a record stored without their bodies; 0 for a fold from `init()`. */
 	frames: number;
 	/**
@@ -120,6 +173,13 @@ export interface MemoryTranscriptState {
 	documentTimeBefore?: number;
 	/** Whether the bound dropped an append claim: a document's whole text is then not here. */
 	claimsTrimmed: boolean;
+	items: Record<string, MemoryTranscriptItem>;
+	mutations: MemoryMutation[];
+	toolResults: Record<string, string>;
+	toolResultsComplete: boolean;
+	claims: MemoryClaim[];
+	/** Persisted cursors are metadata only; runtime reads still restore the authoritative bank cursor. */
+	mnemopiCursors: Record<string, number>;
 }
 
 /** The `customType` of a message a stored state keeps without its body ({@link frameOf}). */
@@ -132,14 +192,32 @@ interface MessageFrameData {
 	kept?: true;
 	/** A tool result's call: the append mode reads a call's result by it. */
 	toolCallId?: string;
+	/** Tool call ids, never their arguments, allow the body plan to be captured before I/O. */
+	toolCalls?: string[];
 }
 
 /** What a read names: a Hindsight scope and the windows, document and recall turns it asks for. */
 export interface MemoryTranscriptQuery {
 	readonly scope?: string;
+	readonly afterUserTurn?: number;
+	readonly gate?: { readonly lastUserTurn: number; readonly everyNTurns: number; readonly forced?: boolean };
 	readonly retain?: RetainWindowOptions;
 	readonly append?: { readonly everyNTurns: number; readonly options: AppendExtractOptions };
 	readonly documentId?: string;
+	readonly documentRequest?: {
+		readonly replace: boolean;
+		readonly parts: readonly string[];
+		readonly entities: readonly RetainEntity[];
+		readonly before?: string;
+	};
+	/** Read only position/ownership metadata, not an unfinished request's body. */
+	readonly metadataOnly?: boolean;
+	readonly hasEntry?: string;
+	readonly completing?: { readonly pendingEntryId: string; readonly lastEntryId: string };
+	/** Loaded entries only, for validating the existing full-session retention cache; never a full-transcript answer. */
+	readonly residentTail?: boolean;
+	readonly resolveAppendResults?: boolean;
+	readonly resolveDocuments?: boolean;
 	/** Ask for the document's whole text, as a replace sends it ({@link appendRequestText}). */
 	readonly documentText?: boolean;
 	readonly recallTurns?: number;
@@ -158,6 +236,8 @@ export interface MemoryTranscriptAnswer {
 	retained?: { entryId: string | undefined; start: boolean };
 	/** `findUnfinishedRecord` of the scope. */
 	unfinished?: UnfinishedTranscriptRecord;
+	unfinishedRetain?: UnfinishedRetain;
+	unfinishedAppend?: UnfinishedAppend;
 	/** `newestPendingRecord` of the scope. */
 	newestPending?: string;
 	/** `nextRetainWindow` of the scope. */
@@ -168,8 +248,12 @@ export interface MemoryTranscriptAnswer {
 	appendState?: AppendDocumentState;
 	/** `appendRequestText` of a replace of the document with no parts of its own. */
 	documentText?: string;
+	documentEntities?: RetainEntity[];
+	hasEntry?: boolean;
+	mayComplete?: boolean;
 	/** The messages of the newest `recallTurns` user turns (`sliceLastTurnsByUserBoundary` of `extractMessages`). */
 	recallMessages?: HindsightMessage[];
+	residentTail?: SessionEntry[];
 }
 
 function isHindsightRecord(entry: SessionEntry): boolean {
@@ -199,20 +283,88 @@ function frameOf(entry: SessionEntry): SessionEntry {
 		const data: MessageFrameData = { role: message.role };
 		if (messageEntryAt([entry], 0)) data.kept = true;
 		if (message.role === "toolResult") data.toolCallId = message.toolCallId;
+		if (message.role === "assistant") {
+			const calls = message.content.filter(block => block.type === "toolCall").map(block => block.id);
+			if (calls.length > 0) data.toolCalls = calls;
+		}
 		const { id, parentId, timestamp } = entry;
 		return { type: "custom", customType: MESSAGE_FRAME_TYPE, id, parentId, timestamp, data };
 	}
-	if (entry.type !== "custom" || !isRecord(entry.data) || !isCodes(entry.data.scopeCodes)) return entry;
+	if (entry.type !== "custom") return entry;
+	const pending = entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE || entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE;
+	if (!isRecord(entry.data) || !isCodes(entry.data.scopeCodes)) return pending ? positionOf(entry) : entry;
 	const record = pendingRecordOf(entry, fromCodes(entry.data.scopeCodes));
 	if (record?.kind === "retain") return { ...entry, data: { ...record.data, transcriptParts: [] } };
 	if (record?.kind === "append") return { ...entry, data: { ...record.data, parts: [], metadata: {}, entities: [] } };
-	return entry;
+	return pending ? positionOf(entry) : entry;
 }
 
 /** Whether `entry` is a user message that counts as a user turn ({@link isUserTurn}), whole or as a frame. */
 function countsAsUserTurn(entry: SessionEntry): boolean {
 	const frame = messageFrameOf(entry);
 	return frame ? frame.role === "user" && frame.kept === true : isUserTurn(entry);
+}
+
+/** Canonical effective body: retain completion/error metadata, excluding usage completion and non-memory media. */
+export function memoryTranscriptBodyDigest(entry: SessionEntry): string {
+	let body: unknown;
+	if (entry.type === "message") {
+		const message = entry.message;
+		if (message.role === "user") {
+			body = { ...message, content: typeof message.content === "string" ? message.content : message.content.filter(block => block.type === "text") };
+		} else if (message.role === "assistant") {
+			const { usage: _usage, content, ...metadata } = sanitizeRehydratedOpenAIResponsesAssistantMessage(message);
+			body = { ...metadata, content: content.filter(block => block.type === "text" || block.type === "toolCall") };
+		} else if (message.role === "toolResult") {
+			body = { ...message, content: message.content.filter(block => block.type === "text") };
+		}
+	} else if (entry.type === "custom") {
+		body = entry.data;
+	}
+	const payload = { type: entry.type, ...(entry.type === "custom" && { customType: entry.customType }), timestamp: entry.timestamp, body };
+	let serialized: string;
+	try {
+		serialized = stableStringifyJson(payload);
+	} catch (error) {
+		if (!(error instanceof RangeError)) throw error;
+		const deep = stringifyDeepJson(payload);
+		if (deep === undefined) throw new TypeError("A memory body is not JSON-serializable");
+		serialized = deep;
+	}
+	return new Bun.CryptoHasher("sha256").update(serialized).digest("hex");
+}
+
+/** Keep body-free provenance for the bounded journal and for the claims/results its reads can name. */
+function boundTranscriptItems(source: MemoryTranscriptState, bounded: MemoryTranscriptState): MemoryTranscriptState {
+	const bodyIds = new Set<string>();
+	for (const entry of bounded.journal) {
+		if (messageFrameOf(entry) || (entry.type === "custom" && (entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE || entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE))) bodyIds.add(entry.id);
+	}
+	if (!memoryTranscriptSettings().appendEnabled) {
+		bounded.toolResults = Object.create(null);
+		bounded.toolResultsComplete = false;
+	}
+	for (const id of Object.values(bounded.toolResults)) bodyIds.add(id);
+	for (const claim of bounded.claims) bodyIds.add(claim.id);
+	bounded.mutations = source.mutations.filter(mutation => mutation.targets.some(id => bodyIds.has(id)));
+	const ids = new Set([...bodyIds, ...bounded.mutations.map(mutation => mutation.id)]);
+	const byId = new Map(source.journal.map((entry, index) => [entry.id, { entry, index }]));
+	const items: Record<string, MemoryTranscriptItem> = Object.create(null);
+	for (const id of ids) {
+		const held = byId.get(id);
+		const prior = source.items[id];
+		const line = held ? storedSessionLine(held.entry) ?? prior?.line : prior?.line;
+		const digest = bodyIds.has(id)
+			? held && held.index >= source.frames ? memoryTranscriptBodyDigest(held.entry) : prior?.digest
+			: undefined;
+		items[id] = {
+			order: held ? source.orders[held.index]! : prior!.order,
+			...(line && { line }),
+			...(digest && { digest }),
+		};
+	}
+	bounded.items = items;
+	return bounded;
 }
 
 /** Whether `journal[index]` is a user message the Hindsight readers keep (`messageEntryAt`), whole or as a frame. */
@@ -270,6 +422,18 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 		nthFromEnd(journal, settings.everyNTurns, userTurn),
 		nthFromEnd(journal, settings.recallTurns, userMessage),
 	);
+	if (settings.mnemopiEnabled) {
+		const cursors = Object.values(state.mnemopiCursors);
+		if (cursors.length === 0) {
+			start = 0;
+		} else {
+			let totalUserTurns = state.userTurnsBefore;
+			for (const entry of journal) if (countsAsUserTurn(entry)) totalUserTurns++;
+			const minCursor = Math.min(...cursors);
+			const unretained = Math.max(0, totalUserTurns - minCursor);
+			start = Math.min(start, nthFromEnd(journal, Math.max(settings.mnemopiEveryNTurns, unretained), userTurn));
+		}
+	}
 	const picks = new Set<number>();
 	for (const scope of retainScopes(journal).keys()) {
 		const position = retainedPosition(journal, scope);
@@ -309,19 +473,22 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 			if (marker !== -1) picks.add(marker);
 		}
 	}
-	if (start === 0) return { ...state, journal: journal.map(frameOf), frames: journal.length };
+	if (start === 0) return boundTranscriptItems(state, { ...state, journal: journal.map(frameOf), frames: journal.length });
 	let userTurnsBefore = state.userTurnsBefore;
 	let documentTimeBefore = state.documentTimeBefore;
 	let claimsTrimmed = state.claimsTrimmed;
 	const kept: SessionEntry[] = [];
+	const keptOrders: number[] = [];
 	journal.forEach((entry, index) => {
 		if (index >= start || (picks.has(index) && isHindsightRecord(entry))) {
 			kept.push(frameOf(entry));
+			keptOrders.push(state.orders[index]!);
 			return;
 		}
 		if (countsAsUserTurn(entry)) userTurnsBefore++;
 		if (picks.has(index)) {
 			kept.push(positionOf(entry));
+			keptOrders.push(state.orders[index]!);
 			return;
 		}
 		const time = nextDocumentTime([entry], Number.NEGATIVE_INFINITY);
@@ -329,14 +496,16 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 		if (entry.type === "custom" && entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE) claimsTrimmed = true;
 	});
 	const picked = kept.length - (journal.length - start);
-	return {
+	return boundTranscriptItems(state, {
+		...state,
 		journal: kept,
+		orders: keptOrders,
 		frames: kept.length,
 		bound: picked,
 		userTurnsBefore,
 		...(documentTimeBefore !== undefined && { documentTimeBefore }),
 		claimsTrimmed,
-	};
+	});
 }
 
 /** Index of the newest pending record of `scope` whose last entry `journal` holds, as `newestPendingRecord` finds it. */
@@ -416,7 +585,7 @@ function checkMemoryTranscriptBound(state: MemoryTranscriptState, bound: number,
 			}
 		} else if (position.index < bound - 1) fail("an append position from before the cut");
 	}
-	if (query.documentId !== undefined && state.claimsTrimmed) {
+	if (query.documentId !== undefined && state.claimsTrimmed && !query.resolveDocuments) {
 		if (query.documentText) fail("a replace of the whole append document");
 		const appendState = findAppendState(journal, scope, query.documentId);
 		if (!appendState.written) fail("whether the bank kept an append claim from before the cut");
@@ -468,6 +637,7 @@ function readBodies(
 	journal: readonly SessionEntry[],
 	indexes: readonly number[],
 	history: SessionEntryReader | undefined,
+	items: Readonly<Record<string, MemoryTranscriptItem>>,
 ): readonly SessionEntry[] {
 	if (indexes.length === 0) return journal;
 	if (!history) throw pastReducerBound(memoryTranscriptReducer, "an entry from before the cut, and no reader of them");
@@ -482,27 +652,23 @@ function readBodies(
 			(message
 				? entry.type === "message" && entry.message.role === message.role
 				: entry.type === "custom" && frame.type === "custom" && entry.customType === frame.customType);
-		if (!same) throw pastReducerBound(memoryTranscriptReducer, "an entry from before the cut the reader lacks");
+		if (!entry || !same) throw pastReducerBound(memoryTranscriptReducer, "an entry from before the cut the reader lacks");
+		if (items[frame.id]?.digest !== memoryTranscriptBodyDigest(entry)) {
+			throw pastReducerBound(memoryTranscriptReducer, "a stored body whose effective digest disagrees with the record");
+		}
 		whole[index] = entry;
 	});
 	return whole;
 }
 
-/**
- * The journal `query`'s readers run over: `state`'s, with the entries they read whole that a record stored without
- * their bodies read by id through `history`. Those are the Hindsight messages the recall query and the retain window
- * read back to, the messages and tool results of the append window (and, as a first append reads results from the
- * session's start, the newest result of a call in its window that has none in it), the scope's unfinished pending
- * record, and the claims of the document whose whole text it asks for; no other entry is read. Throws where such a
- * call has no result in a state whose bound dropped entries, as its result may be one of them.
- */
-function readableJournal(
-	state: MemoryTranscriptState,
-	query: MemoryTranscriptQuery,
-	history: SessionEntryReader | undefined,
-): readonly SessionEntry[] {
+interface TranscriptBodyPlan {
+	readonly needed: Set<number>;
+	readonly firstAppendFrom: number | undefined;
+}
+
+/** The body positions a query reads, decided only from its captured state, before any storage I/O. */
+function transcriptBodyPlan(state: MemoryTranscriptState, query: MemoryTranscriptQuery): TranscriptBodyPlan {
 	const { journal, frames } = state;
-	if (frames === 0) return journal;
 	const needed = new Set<number>();
 	let keptFrom = frames;
 	let appendFrom = frames;
@@ -530,7 +696,7 @@ function readableJournal(
 			}
 		}
 		const unfinished = findUnfinishedRecord(journal, scope);
-		if (unfinished && unfinished.index < frames) needed.add(unfinished.index);
+		if (unfinished && unfinished.index < frames && !query.metadataOnly) needed.add(unfinished.index);
 		const { documentId } = query;
 		if (documentId !== undefined && query.documentText) {
 			for (let index = 0; index < frames; index++) {
@@ -543,9 +709,103 @@ function readableJournal(
 		const frame = messageFrameOf(journal[index]!);
 		if (frame && (index >= appendFrom || (index >= keptFrom && frame.kept))) needed.add(index);
 	}
-	const whole = readBodies(journal, [...needed], history);
-	if (firstAppendFrom === undefined) return whole;
-	return readBodies(whole, firstAppendResults(whole, firstAppendFrom, state.bound !== undefined), history);
+	return { needed, firstAppendFrom };
+}
+
+/** Ancillary bodies are selected from ids/flags captured in the record, never discovered by a storage scan. */
+function extraBodyIds(state: MemoryTranscriptState, query: MemoryTranscriptQuery, firstAppendFrom: number | undefined): Set<string> {
+	const ids = new Set<string>();
+	if (query.resolveAppendResults && firstAppendFrom !== undefined) {
+		if (!state.toolResultsComplete) throw pastReducerBound(memoryTranscriptReducer, "an append whose result index is incomplete");
+		for (let index = firstAppendFrom; index < state.journal.length; index++) {
+			const entry = state.journal[index]!;
+			const frame = messageFrameOf(entry);
+			const calls = frame?.toolCalls ?? (entry.type === "message" && entry.message.role === "assistant" ? entry.message.content.filter(block => block.type === "toolCall").map(block => block.id) : []);
+			for (const call of calls) {
+				const id = state.toolResults[call];
+				if (typeof id === "string") ids.add(id);
+			}
+		}
+	}
+	if (query.resolveDocuments && query.documentId !== undefined && query.documentText) {
+		for (const claim of state.claims) {
+			if (claim.scope === query.scope && claim.documentId === query.documentId) ids.add(claim.id);
+		}
+	}
+	return ids;
+}
+
+/** Resolve cursor windows and cadence against this operation's captured fold, not a later append. */
+function resolveMemoryTranscriptQuery(state: MemoryTranscriptState, query: MemoryTranscriptQuery): MemoryTranscriptQuery {
+	if (query.afterUserTurn === undefined && query.gate === undefined) return query;
+	let turns = state.userTurnsBefore;
+	for (const entry of state.journal) if (countsAsUserTurn(entry)) turns++;
+	if (query.gate && !query.gate.forced && turns - query.gate.lastUserTurn < query.gate.everyNTurns) {
+		return { recallTurns: 0, metadataOnly: true };
+	}
+	return query.afterUserTurn === undefined ? query : {
+		...query,
+		recallTurns: query.afterUserTurn <= 0 ? Number.POSITIVE_INFINITY : Math.max(0, turns - query.afterUserTurn),
+	};
+}
+
+/** Capture the complete id/range plan, patches included, before the memory operation starts I/O. */
+export function memoryTranscriptWindow(state: MemoryTranscriptState, query: MemoryTranscriptQuery): SessionReducerWindowPlan {
+	query = resolveMemoryTranscriptQuery(state, query);
+	if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
+	const { needed, firstAppendFrom } = transcriptBodyPlan(state, query);
+	const ids = new Set([...needed].map(index => state.journal[index]!.id));
+	for (const id of extraBodyIds(state, query, firstAppendFrom)) ids.add(id);
+	for (const mutation of state.mutations) if (mutation.targets.some(id => ids.has(id))) ids.add(mutation.id);
+	const mutations = new Map(state.mutations.map(mutation => [mutation.id, mutation]));
+	return {
+		entries: [...ids].map(id => {
+			const mutation = mutations.get(id);
+			return { id, line: state.items[id]?.line, ...(mutation && { customType: mutation.customType, targets: mutation.targets }) };
+		}),
+		coalesceGap: MEMORY_TRANSCRIPT_RANGE_GAP,
+		byteLimit: MEMORY_TRANSCRIPT_RANGE_LIMIT,
+	};
+}
+
+/** The member's synchronous refusal is unchanged; the release adapter explicitly resolves ancillary bodies. */
+function readableJournal(
+	state: MemoryTranscriptState,
+	query: MemoryTranscriptQuery,
+	history: SessionEntryReader | undefined,
+): readonly SessionEntry[] {
+	if (state.frames === 0) return state.journal;
+	const { needed, firstAppendFrom } = transcriptBodyPlan(state, query);
+	const extra = extraBodyIds(state, query, firstAppendFrom);
+	const byId = new Map(state.journal.map((entry, index) => [entry.id, index]));
+	const outside: string[] = [];
+	for (const id of extra) {
+		const at = byId.get(id);
+		if (at === undefined) outside.push(id);
+		else if (at < state.frames) needed.add(at);
+	}
+	let whole = readBodies(state.journal, [...needed], history, state.items);
+	if (outside.length > 0) {
+		if (!history) throw pastReducerBound(memoryTranscriptReducer, "an ancillary body with no reader");
+		const fetched = history(outside);
+		const additions = outside.map((id, at) => {
+			const entry = fetched[at];
+			if (!entry || entry.id !== id || state.items[id]?.digest !== memoryTranscriptBodyDigest(entry)) {
+				throw pastReducerBound(memoryTranscriptReducer, "an ancillary body whose id or digest disagrees");
+			}
+			return entry;
+		}).sort((a, b) => state.items[a.id]!.order - state.items[b.id]!.order);
+		const merged: SessionEntry[] = [];
+		let added = 0;
+		whole.forEach((entry, index) => {
+			while (added < additions.length && state.items[additions[added]!.id]!.order < state.orders[index]!) merged.push(additions[added++]!);
+			merged.push(entry);
+		});
+		merged.push(...additions.slice(added));
+		whole = merged;
+	}
+	if (firstAppendFrom === undefined || query.resolveAppendResults) return whole;
+	return readBodies(whole, firstAppendResults(whole, firstAppendFrom, state.bound !== undefined), history, state.items);
 }
 
 /**
@@ -589,19 +849,39 @@ export const memoryTranscriptReducer: SessionReducer<
 	MemoryTranscriptQuery
 > = {
 	id: "core.memory-transcript",
-	version: 3,
+	version: 4,
 	scope: "file",
 	retains:
 		"by id and without their bodies, the messages and Hindsight records from each scope's retain position entry " +
 		"and from where the next retain, append and recall windows can start, by the memory settings; before that " +
 		"each scope's position marker and newer markers, newest pending record and append documents' newest claim " +
 		"and marker",
-	init: () => ({ journal: [], frames: 0, userTurnsBefore: 0, claimsTrimmed: false }),
+	init: () => ({ journal: [], orders: [], nextOrder: 0, frames: 0, userTurnsBefore: 0, claimsTrimmed: false, items: Object.create(null), mutations: [], toolResults: Object.create(null), toolResultsComplete: true, claims: [], mnemopiCursors: Object.create(null) }),
 	step(state, entry) {
-		state.journal.push(entry.type === "message" || isHindsightRecord(entry) ? entry : positionOf(entry));
+		const kept = entry.type === "message" || isHindsightRecord(entry) ? entry : positionOf(entry);
+		const line = storedSessionLine(entry);
+		if (line && kept !== entry) rememberStoredSessionLine(kept, line);
+		state.journal.push(kept);
+		state.orders.push(state.nextOrder++);
+		if (entry.type === "custom") {
+			const targets = (isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ?? toolResultPruneTargets(entry);
+			if (targets.length > 0) state.mutations.push({ id: entry.id, customType: entry.customType, targets });
+		}
+		if (entry.type === "message" && entry.message.role === "toolResult") {
+			Object.defineProperty(state.toolResults, entry.message.toolCallId, { value: entry.id, enumerable: true, writable: true, configurable: true });
+		}
+		if (entry.type === "custom" && entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE && isRecord(entry.data) && isCodes(entry.data.scopeCodes)) {
+			const scope = fromCodes(entry.data.scopeCodes);
+			const claim = appendClaimOf(entry, scope);
+			if (claim) state.claims.push({ id: entry.id, scope, documentId: fromCodes(claim.documentCodes) });
+		}
+		if (entry.type === "custom" && entry.customType === MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE && isRecord(entry.data) && typeof entry.data.scope === "string" && Number.isSafeInteger(entry.data.userTurns)) {
+			Object.defineProperty(state.mnemopiCursors, entry.data.scope, { value: entry.data.userTurns, enumerable: true, writable: true, configurable: true });
+		}
 	},
 	bound: boundMemoryTranscript,
 	read(state, now, query, history) {
+		query = resolveMemoryTranscriptQuery(state, query);
 		if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 		const journal = readableJournal(state, query, history);
 		let userTurns = state.userTurnsBefore;
@@ -617,6 +897,8 @@ export const memoryTranscriptReducer: SessionReducer<
 				query.recallTurns,
 			);
 		}
+		if (query.hasEntry !== undefined) answer.hasEntry = journal.some(entry => entry.id === query.hasEntry);
+		if (query.residentTail) answer.residentTail = state.journal.slice(state.frames);
 		const { scope } = query;
 		if (scope === undefined) return answer;
 		const position = retainedPosition(journal, scope);
@@ -628,8 +910,17 @@ export const memoryTranscriptReducer: SessionReducer<
 		if (unfinished) {
 			const { index, lastIndex, ...record } = unfinished;
 			answer.unfinished = { ...record, entryId: journal[index]!.id, lastEntryId: journal[lastIndex]!.id };
+			if (!query.metadataOnly) {
+				if (unfinished.kind === "retain") answer.unfinishedRetain = unfinishedRetainOf(journal, unfinished);
+				else answer.unfinishedAppend = unfinishedAppendOf(journal, unfinished);
+			}
 		}
 		answer.newestPending = newestPendingRecord(journal, scope);
+		if (query.completing) {
+			const { pendingEntryId, lastEntryId } = query.completing;
+			const last = journal.findIndex(entry => entry.id === lastEntryId);
+			answer.mayComplete = answer.newestPending === pendingEntryId && last !== -1 && last >= position.index;
+		}
 		if (query.retain) answer.retainWindow = nextRetainWindow(journal, scope, query.retain);
 		if (query.append) {
 			answer.appendWindow = nextAppendWindow(journal, scope, query.append.everyNTurns, query.append.options).map(
@@ -638,7 +929,13 @@ export const memoryTranscriptReducer: SessionReducer<
 		}
 		if (query.documentId !== undefined) {
 			answer.appendState = findAppendState(journal, scope, query.documentId);
-			if (query.documentText) answer.documentText = appendRequestText(journal, scope, query.documentId, true, []);
+			if (query.documentText) {
+				const request = query.documentRequest;
+				const before = request?.before === undefined ? journal.length : journal.findIndex(entry => entry.id === request.before);
+				if (before === -1) throw pastReducerBound(memoryTranscriptReducer, "an append claim the reader lacks");
+				answer.documentText = appendRequestText(journal, scope, query.documentId, request?.replace ?? true, request?.parts ?? [], before);
+				answer.documentEntities = appendDocumentEntities(journal, scope, query.documentId, request?.entities ?? [], before);
+			}
 		}
 		return answer;
 	},
@@ -654,5 +951,91 @@ export const memoryTranscriptReducer: SessionReducer<
 		state.journal.slice(0, state.frames).every(entry => entry.type !== "message") &&
 		Number.isSafeInteger(state.userTurnsBefore) &&
 		typeof state.claimsTrimmed === "boolean" &&
+		Array.isArray(state.orders) &&
+		state.orders.length === state.journal.length &&
+		state.orders.every((order, index, orders) => Number.isSafeInteger(order) && order >= 0 && (index === 0 || order > orders[index - 1])) &&
+		Number.isSafeInteger(state.nextOrder) &&
+		isRecord(state.items) &&
+		Object.values(state.items).every(item =>
+			isRecord(item) && Number.isSafeInteger(item.order) &&
+			(item.digest === undefined || (typeof item.digest === "string" && /^[0-9a-f]{64}$/.test(item.digest))) &&
+			(item.line === undefined || (isRecord(item.line) && typeof item.line.start === "number" && Number.isSafeInteger(item.line.start) && item.line.start >= 0 && typeof item.line.bytes === "number" && Number.isSafeInteger(item.line.bytes) && item.line.bytes > 0 && Number.isSafeInteger(item.line.start + item.line.bytes))),
+		) &&
+		Array.isArray(state.mutations) &&
+		state.mutations.every(mutation => isRecord(mutation) && typeof mutation.id === "string" && typeof mutation.customType === "string" && Array.isArray(mutation.targets) && mutation.targets.every(id => typeof id === "string")) &&
+		isRecord(state.toolResults) &&
+		Object.values(state.toolResults).every(id => typeof id === "string") &&
+		typeof state.toolResultsComplete === "boolean" &&
+		Array.isArray(state.claims) &&
+		state.claims.every(claim => isRecord(claim) && typeof claim.id === "string" && typeof claim.scope === "string" && typeof claim.documentId === "string") &&
+		isRecord(state.mnemopiCursors) &&
+		Object.values(state.mnemopiCursors).every(Number.isSafeInteger) &&
 		(state.bound === undefined || Number.isSafeInteger(state.bound)),
 };
+
+/** Fill physical provenance from the writer's observed lines, and reapply admission after adding range metadata. */
+export function sealMemoryTranscriptRanges(
+	record: ResumeRecord,
+	lineOf: (id: string) => StoredSessionLine | undefined,
+	complete: boolean,
+): ResumeRecord | undefined {
+	if (!Object.hasOwn(record.reducers.states, memoryTranscriptReducer.id)) return record;
+	const decoded = decodeReducerState(record.reducers, memoryTranscriptReducer.id);
+	if (!memoryTranscriptReducer.validate(decoded)) return record;
+	const cut = lineOf(record.cutEntryId);
+	if (!cut) return undefined;
+	const items: Record<string, MemoryTranscriptItem> = Object.create(null);
+	let changed = false;
+	for (const [id, item] of Object.entries(decoded.items)) {
+		const line = lineOf(id) ?? (complete ? undefined : item.line);
+		if (!line || line.bytes <= 0 || line.start < 0 || line.start + line.bytes > cut.start) {
+			logger.warn("Compaction written without its resume record: a named memory line has no stored provenance", {
+				entryId: id,
+				cutEntryId: record.cutEntryId,
+			});
+			return undefined;
+		}
+		items[id] = { ...item, line };
+		if (line.start !== item.line?.start || line.bytes !== item.line?.bytes) changed = true;
+	}
+	const plan = coalesceStoredSessionLines(Object.values(items).map(item => item.line!), MEMORY_TRANSCRIPT_RANGE_GAP);
+	if (plan.bytes > MEMORY_TRANSCRIPT_RANGE_LIMIT) {
+		logger.warn("Compaction written without its resume record: memory ranges exceed the physical read limit", {
+			bytes: plan.bytes,
+			limit: MEMORY_TRANSCRIPT_RANGE_LIMIT,
+			cutEntryId: record.cutEntryId,
+		});
+		return undefined;
+	}
+	if (!changed) return record;
+	decoded.items = items;
+	return {
+		...record,
+		reducers: {
+			...record.reducers,
+			states: { ...record.reducers.states, [memoryTranscriptReducer.id]: encodeReducerState(decoded) },
+		},
+	};
+}
+
+/** A partial file open may use only records whose memory items have genuine writer/loader ranges. */
+export function hasStoredMemoryTranscriptRanges(record: ResumeRecord): boolean {
+	try {
+		const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id);
+		return memoryTranscriptReducer.validate(state) && Object.values(state.items).every(item =>
+			item.line !== undefined && Number.isSafeInteger(item.line.start) && item.line.start >= 0 &&
+			Number.isSafeInteger(item.line.bytes) && item.line.bytes > 0 && Number.isSafeInteger(item.line.start + item.line.bytes),
+		);
+	} catch {
+		return false;
+	}
+}
+
+/** A memory operation's synchronous reducer answer, with only its captured older bodies read asynchronously. */
+export function readMemoryTranscript(
+	session: SessionManager,
+	query: MemoryTranscriptQuery,
+	cache?: SessionReducerWindowCache,
+): Promise<MemoryTranscriptAnswer> {
+	return session.readReducerWindow(memoryTranscriptReducer, { ...query, resolveAppendResults: true, resolveDocuments: true }, memoryTranscriptWindow, undefined, cache);
+}

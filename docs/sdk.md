@@ -146,6 +146,14 @@ const listed = await SessionManager.list(process.cwd());
 const opened = listed[0] ? await SessionManager.open(listed[0].path) : null;
 ```
 
+### Custom storage and partial memory reads
+
+A custom `SessionStorage` needs both `readChunks` and `readBytesRange(path, start, bytes)` before a resume record can admit a partial open. An `IndexedSessionStorage` backend supplies the latter through optional `readRange(path, start, bytes): Promise<Uint8Array | null>`. A backend can return `null` for a missing path; indexed storage converts it to the usual missing-file error. The memory reader also checks short stored-range reads.
+
+The range method reads only `[start, start + bytes)` of the **stored** UTF-8 bytes, with no title overlay. Its backend fetch must be physically clamped to that range: reading a larger part and slicing the result in JavaScript does not meet the contract. File, SQLite, PostgreSQL and Redis storage provide this capability. Existing custom backends without it still work, but open the complete transcript instead of admitting a partial session whose later memory reads would fail. Adding the capability enables the partial path, subject to the other record-admission checks.
+
+Built-in memory readers await their record-named bodies in an operation-local snapshot, not `withHistory()`. Concurrent appends remain in the running session. A storage failure is reported without advancing a retain cursor or persisting a refused recall. A record/transcript disagreement reports a defect and uses one full read for that operation; it does not permanently refuse memory or load the older entries into the manager. See [memory after a partial resume](./memory.md#memory-after-a-partial-resume).
+
 ## Model and auth wiring
 
 `createAgentSession()` uses `ModelRegistry` + `AuthStorage` for model selection and API key resolution.

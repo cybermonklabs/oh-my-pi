@@ -11,6 +11,7 @@ import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-utils/entry-patches";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import { validatedResumeRecord } from "./resume-record-validation";
 import type { ResumeRecord, SessionEntry } from "./session-entries";
+import type { StoredSessionLine } from "./session-entry-ranges";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import { loadSessionReducers } from "./session-reducer-loaders";
 
@@ -32,6 +33,32 @@ export function positionOf(entry: SessionEntry): SessionEntry {
  * hold. A stored state that keeps an entry by its id alone reads the entry's body through it when a read needs it.
  */
 export type SessionEntryReader = (ids: readonly string[]) => readonly (SessionEntry | undefined)[];
+
+/** A memory operation's immutable id/range plan, captured before its first asynchronous read. */
+export interface SessionReducerWindowPlan {
+	readonly entries: readonly { readonly id: string; readonly line?: StoredSessionLine; readonly customType?: string; readonly targets?: readonly string[] }[];
+	readonly coalesceGap: number;
+	readonly byteLimit: number;
+}
+
+/** Bodies live only for one memory operation; a held retry must not retain this cache. */
+export class SessionReducerWindowCache {
+	readonly entries = new Map<string, SessionEntry>();
+	fullPrefix: SessionEntry[] | undefined;
+	#source: object | undefined;
+	#revision = -1;
+	#digest = "";
+
+	prepare(source: object, revision: number, digest: string): void {
+		if (source !== this.#source || revision !== this.#revision || digest !== this.#digest) {
+			this.entries.clear();
+			this.fullPrefix = undefined;
+			this.#source = source;
+			this.#revision = revision;
+			this.#digest = digest;
+		}
+	}
+}
 
 /**
  * A deterministic fold of a session's entries. `step` reads neither the clock nor settings; settings a reducer
@@ -183,7 +210,7 @@ export function sessionReducersDigest(): string {
 	return new Bun.CryptoHasher("sha256").update(canonical(sessionReducerIdentities())).digest("hex");
 }
 
-function encodeState(state: unknown): string {
+export function encodeReducerState(state: unknown): string {
 	return Buffer.from(
 		Bun.zstdCompressSync(Buffer.from(stringifyDeepJson(state) ?? "null"), { level: BLOCK_ZSTD_LEVEL }),
 	).toString("base64");
@@ -257,7 +284,7 @@ export function foldSessionReducers(
 			if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
 		}
 		if (reducer.bound) state = reducer.bound(state, builtAt);
-		states[id] = encodeState(state);
+		states[id] = encodeReducerState(state);
 	}
 	return { digest, states };
 }
@@ -363,10 +390,20 @@ export function readSessionReducer<State, Answer, Query>(
 	sessionId: string,
 	history?: SessionEntryReader,
 ): Answer {
+	return reducer.read(captureSessionReducer(reducer, entries, path, now, sessionId), now, query, history);
+}
+
+/** An operation-local fold from a record and its captured tail, before any asynchronous body read starts. */
+export function captureSessionReducer<State, Answer, Query>(
+	reducer: SessionReducer<State, Answer, Query>,
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	now: number,
+	sessionId: string,
+): State {
 	const base = reducerResumeBase(entries, path, now, sessionId);
 	if (!base || !servesReducer(base, reducer)) throw pastReducerBound(reducer, "no usable resume record");
-	const state = foldSessionReducer(reducer, entries, path, base);
-	return reducer.read(state, now, query, history);
+	return foldSessionReducer(reducer, entries, path, base);
 }
 
 /** `reducer`'s answer folded from `init()` over every one of `entries`: a full read, which no bound limits. */

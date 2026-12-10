@@ -5,14 +5,20 @@
  * `anthropic-messages` provider; only its HTTP client is replaced, so no
  * request leaves the process.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import {
 	type MemoryTranscriptState,
 	memoryTranscriptReducer,
+	memoryTranscriptBodyDigest,
+	readMemoryTranscript,
 } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import type { RawFileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { decodeReducerState, fullReadSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { answer, FRESH_TEXT, useKeptTurnSessions } from "./helpers/kept-turn-session";
 
 /** The records the session file of `sessionManager` stores, each as its line holds it. */
@@ -34,6 +40,11 @@ describe("a completed reply before a compaction's cut", () => {
 		// falls on the later prompt and the earlier reply lies before it.
 		sessions.answers = [{ stream: answer("An earlier answer. ".repeat(1_500)) }, { stream: answer(FRESH_TEXT) }];
 		const sessionManager = sessions.createSessionManager();
+		// Unrelated, non-carried bytes make this a real admitted partial open without changing the provider prompt.
+		registerCarryRule("test.completed-reply-record.padding", "none");
+		for (let index = 0; index < 4; index++) {
+			sessionManager.appendCustomEntry("test.completed-reply-record.padding", { payload: "x".repeat(400_000) });
+		}
 		const session = await sessions.startSession(sessionManager, {
 			settings: { "compaction.keepRecentTokens": 2_000 },
 			compactionSummary: "The earlier question was answered.",
@@ -54,12 +65,55 @@ describe("a completed reply before a compaction's cut", () => {
 		if (compaction?.type !== "compaction" || !compaction.resume) {
 			throw new Error("Expected the compaction to store its resume record");
 		}
-		const { journal } = decodeReducerState(
-			compaction.resume.reducers,
-			memoryTranscriptReducer.id,
-		) as MemoryTranscriptState;
-		const folded = journal.flatMap(entry => (entry.type === "message" ? [entry] : []));
-		expect(folded.find(entry => entry.message.role === "assistant")?.message).toMatchObject({ stopReason: "stop" });
-		expect(folded).toEqual(folded.map(entry => storedMessages.get(entry.id)!));
+		const state = decodeReducerState(compaction.resume.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
+		const storedEarlier = [...storedMessages.values()].find(entry => entry.message.role === "assistant");
+		if (!storedEarlier || typeof storedEarlier.id !== "string" || storedEarlier.message.role !== "assistant") {
+			throw new Error("Expected the independently persisted earlier assistant reply");
+		}
+		const earlierId = storedEarlier.id;
+		const earlier = storedEarlier as SessionEntry;
+		expect(storedEarlier.message).toMatchObject({ stopReason: "stop" });
+		expect(state.items[earlierId]?.digest).toBe(memoryTranscriptBodyDigest(earlier));
+		// This is the original wrong live-only value: the canonical contract must not erase the control.
+		const transient = { ...earlier, message: { ...storedEarlier.message, errorId: 0 } } as SessionEntry;
+		expect(memoryTranscriptBodyDigest(transient)).not.toBe(memoryTranscriptBodyDigest(earlier));
+		const stored = await storedRecords(sessionManager);
+		const earlierAt = stored.findIndex(entry => entry.id === earlierId);
+		const cutAt = stored.findIndex(entry => entry.id === compaction.resume!.cutEntryId);
+		expect(earlierAt).toBeGreaterThanOrEqual(0);
+		expect(cutAt).toBeGreaterThanOrEqual(0);
+		expect(earlierAt).toBeLessThan(cutAt);
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a stored transcript");
+		await session.dispose();
+
+		const partialStorage = new FileSessionStorage();
+		const partial = await SessionManager.open(file, undefined, partialStorage, { suppressBreadcrumb: true });
+		const full = await SessionManager.open(file, undefined, new FileSessionStorage(), { suppressBreadcrumb: true });
+		await full.loadHistory();
+		expect(partial.isHistoryLoaded()).toBe(false);
+		const warn = vi.spyOn(logger, "warn");
+		const chunks = vi.spyOn(partialStorage, "readChunks");
+		const ranges = vi.spyOn(partialStorage, "readBytesRange");
+		try {
+			const query = { recallTurns: 2 };
+			const expected = fullReadSessionReducer(memoryTranscriptReducer, full.getEntries(), full.getBranch(), Date.now(), query);
+			const answer = await readMemoryTranscript(partial, query);
+			expect(answer.recallMessages).toEqual(expected.recallMessages);
+			expect(answer.recallMessages).toContainEqual(expect.objectContaining({
+				role: "assistant",
+				content: expect.stringContaining("An earlier answer."),
+			}));
+			expect(ranges.mock.calls.length).toBeGreaterThan(0);
+			expect(chunks).not.toHaveBeenCalled();
+			expect(warn.mock.calls.filter(([, detail]) => isRecord(detail) && detail.reducer === memoryTranscriptReducer.id)).toEqual([]);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		} finally {
+			warn.mockRestore();
+			chunks.mockRestore();
+			ranges.mockRestore();
+			await partial.close();
+			await full.close();
+		}
 	});
 });

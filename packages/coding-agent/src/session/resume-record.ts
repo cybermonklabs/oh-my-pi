@@ -10,6 +10,9 @@
  */
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
+import { toolResultPruneTargets } from "./tool-result-prunes";
+import { storedSessionLine, rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
 import { CarryRuleError, carryKindOf, carryOf, carryRulesDigest, type EntryCarry } from "./cold-entry-policy";
 import "./core-reducers";
 import {
@@ -47,6 +50,8 @@ export interface ResumeRecordSource {
 	 * copied again from that entry, with the patches made to it since.
 	 */
 	readonly held?: (id: string) => SessionEntry | undefined;
+	/** Physical provenance from the writer/loader, never a size reconstructed from the logical entry. */
+	readonly line?: (id: string) => StoredSessionLine | undefined;
 	/** The compaction's time (Unix ms): the record's build time; an entry is carried only while it is in force then. */
 	readonly now?: number;
 }
@@ -129,6 +134,21 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	// A previous record without an id set leaves the ids before its cut unknown: this one holds none either.
 	const ids = base === undefined || base.record.ids !== undefined ? new IdSetWriter(base?.record.ids) : undefined;
 	const from = base?.cut.fileIndex ?? 0;
+	let afterCut: Set<string> | undefined;
+	for (let index = from; index < cut.fileIndex; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom") continue;
+		const targets = (isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ?? toolResultPruneTargets(entry);
+		if (targets.length === 0) continue;
+		const afterCutIds = afterCut ??= new Set([source.compaction.id, ...entries.slice(cut.fileIndex).map(candidate => candidate.id)]);
+		if (targets.some(id => afterCutIds.has(id))) {
+			logger.warn("Compaction written without its resume record: a pre-cut mutation targets an entry at or after the cut", {
+				entryId: entry.id,
+				compactionId: source.compaction.id,
+			});
+			return undefined;
+		}
+	}
 	const onPath = new Set(path.slice(0, cut.pathIndex).map(entry => entry.id));
 
 	// The candidates in file order: the previous record's copies, then every entry from its cut to this one.
@@ -142,6 +162,8 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		const entry = entries[index]!;
 		ids?.add(entry.id);
 		const copied = copy(withoutRecord(entry));
+		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
+		if (line) rememberStoredSessionLine(copied, line);
 		candidates.push({ entry, onPath: onPath.has(entry.id), stored: false, copied });
 		folded.push(copied);
 	}
@@ -166,7 +188,7 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	};
 }
 
-function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined {
+export function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined {
 	const idSet = record.ids;
 	const bytes = jsonBytes(record);
 	if (bytes <= RESUME_RECORD_MAX_BYTES) return record;

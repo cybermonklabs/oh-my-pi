@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { storedSessionLine } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
@@ -496,5 +498,52 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		expect(stream.entries).toEqual([]);
 		expect(stream.titleSlot).toBeUndefined();
 		expect(stream.malformedRecords).toBe(0);
+	});
+
+	it("records exact stored UTF-8 line byte ranges across title slot, CRLF, whitespace, multibyte/astral text and chunk splits", async () => {
+		const slot = serializeTitleSlot({ title: "Range test", source: "user", updatedAt: ISO });
+		const headerLine = `${JSON.stringify(HEADER)}\r\n`;
+		const line1 = `  ${JSON.stringify(msg("m1", "s1", "café 🚀 line one"))}  \r\n`;
+		const line2 = `${JSON.stringify(msg("m2", "m1", "日本語 𝄞 line two"))}\n`;
+		const line3 = `${JSON.stringify(msg("m3", "m2", "unterminated tail 🎉"))}`;
+		const content = `${slot}${headerLine}${line1}${line2}${line3}`;
+		const raw = Buffer.from(content, "utf8");
+		const file = await writeTemp(content);
+
+		const expectedLines: Record<string, string> = { m1: line1, m2: line2, m3: line3 };
+		const assertRanges = (entries: FileEntry[]) => {
+			for (const entry of entries) {
+				if (entry.type === "session") continue;
+				const range = storedSessionLine(entry);
+				expect(range).toBeDefined();
+				const sliced = raw.subarray(range!.start, range!.start + range!.bytes).toString("utf8");
+				expect(JSON.parse(sliced.trim())).toEqual(entry);
+				expect(sliced).toBe(expectedLines[entry.id]);
+			}
+		};
+
+		const parsed = sessionLoader.parseSessionContent(content);
+		assertRanges(parsed.entries);
+
+		// Split chunks inside multibyte characters and across CRLF boundaries.
+		const chunked: Uint8Array[] = [];
+		for (let offset = 0; offset < raw.byteLength; offset += 11) {
+			chunked.push(raw.subarray(offset, Math.min(offset + 11, raw.byteLength)));
+		}
+		const streamed: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(file, entry => void streamed.push(entry), {
+			chunks: (async function* () {
+				for (const chunk of chunked) yield chunk;
+			})(),
+		});
+		expect(streamed).toEqual(parsed.entries);
+		assertRanges(streamed);
+
+		const suffix: FileEntry[] = [];
+		await sessionLoader.visitSessionSuffix(file, new FileSessionStorage(), Buffer.byteLength(slot + headerLine, "utf8"), entry => {
+			suffix.push(entry);
+		});
+		expect(suffix.map(e => (e.type === "session" ? e.id : e.id))).toEqual(["m1", "m2", "m3"]);
+		assertRanges(suffix);
 	});
 });

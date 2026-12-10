@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type FileLockHandle, getBlobsDir, isEnoent, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { ConcatSink, type FileLockHandle, getBlobsDir, isEnoent, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
@@ -458,6 +458,8 @@ interface DialectQueries {
 	 * or the titled one as the row's title time picks.
 	 */
 	readFrom: Statement;
+	/** Exact byte ranges, projected in the database before they are returned; no title or size columns. */
+	readRange: Statement;
 	/**
 	 * The session's size and title columns, the byte length of the row's own
 	 * content and its bytes from `@offset` on, at most `@take` of them, and the
@@ -1599,6 +1601,7 @@ type PgOperation =
 	| "readSlices"
 	| "readHeads"
 	| "readFrom"
+	| "readRange"
 	| "readChunks"
 	| "writeFull"
 	| "writeFullStream"
@@ -2281,6 +2284,7 @@ function buildQueries(
 	}[adapter];
 	const emptyBytes = { postgres: "''::bytea", mysql: "cast('' AS binary)", sqlite: "x''" }[adapter];
 	const greatest = adapter === "sqlite" ? "max" : "greatest";
+	const least = adapter === "sqlite" ? "min" : "least";
 	// PostgreSQL's substr takes integer positions; offsets within one value always fit.
 	const position = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS integer)` : expr);
 	// PostgreSQL types a bare parameter from its first use; offsets past 2^31 need bigint.
@@ -2675,6 +2679,21 @@ function buildQueries(
 				`AND start_offset + ${contentByteLength} > ${windowBound("offset", bigint)} AND start_offset >= (` +
 				`SELECT coalesce(max(start_offset), -1) FROM ${parts} WHERE path = @path ` +
 				`AND start_offset <= ${windowBound("offset", bigint)})`,
+		),
+		// Return only overlapping bytes, not a whole first or last part. The outer projection returns no offset,
+		// title or size payload, so the physical data returned equals the requested range's bytes.
+		readRange: sql(
+			`SELECT bytes FROM (` +
+				`SELECT 0 AS range_start, CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
+				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ELSE ${emptyBytes} END AS bytes ` +
+				`FROM ${table} WHERE path = @path ` +
+				`UNION ALL SELECT start_offset AS range_start, ` +
+				`substr(${contentBytes}, ${position(`${greatest}(${bigint("@offset")}, start_offset) - start_offset + 1`)}, ` +
+				`${position(`${least}(${bigint("@end")}, start_offset + ${contentByteLength}) - ${greatest}(${bigint("@offset")}, start_offset)`)}) AS bytes ` +
+				`FROM ${parts} WHERE path = @path AND start_offset < ${bigint("@end")} ` +
+				`AND start_offset + ${contentByteLength} > ${bigint("@offset")} AND start_offset >= (` +
+				`SELECT coalesce(max(p.start_offset), -1) FROM ${parts} AS p WHERE p.path = @path AND p.start_offset <= ${bigint("@offset")})` +
+				`) AS range_bytes ORDER BY range_start`,
 		),
 		// Only the row's own bytes from `@offset` on (`@row_from` is the 1-based
 		// `@offset + 1`, clamped as in readFrom), so a read from inside the content
@@ -6051,6 +6070,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		return heads;
+	}
+
+	async readRange(path: string, offset: number, bytes: number): Promise<Uint8Array | null> {
+		const rows = (await this.#exclusive(() =>
+			this.#readOne("readRange", this.#q.readRange, { path, ...readFromBounds(offset, bytes) }),
+		)) as Array<{ bytes: Uint8Array | null }>;
+		if (rows.length === 0) return null;
+		const sink = new ConcatSink();
+		for (const row of rows) if (row.bytes?.byteLength) sink.append(row.bytes);
+		return sink.flush() ?? new Uint8Array(0);
 	}
 
 	async readFrom(

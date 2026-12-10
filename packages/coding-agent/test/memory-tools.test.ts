@@ -37,6 +37,7 @@ import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain"
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -114,7 +115,7 @@ function registerState(client: HindsightApi, settings?: Settings, opts: Register
 		config: makeConfig(opts.config),
 		session: {
 			sessionId: TEST_SESSION_ID,
-			sessionManager: { getEntries: () => [] } as never,
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [] } as never,
 			emitNotice: () => {},
 			getHindsightSessionState: () => registeredState,
 			...opts.sessionOverrides,
@@ -200,6 +201,7 @@ function registerMnemopiState(
 				resolver: () => async () => undefined,
 			} as never,
 			sessionManager: {
+				...sessionReducerReader(options.entries ?? (() => [])),
 				getEntries: options.entries ?? (() => []),
 				getBranch: options.entries ?? (() => []),
 				appendCustomEntry: () => "",
@@ -1207,7 +1209,7 @@ describe("Mnemopi backend lifecycle", () => {
 			sessionId: TEST_SESSION_ID,
 			settings,
 			modelRegistry,
-			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => "/tmp" },
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
 			subscribe: () => () => {},
@@ -1581,7 +1583,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const childSession = {
 			sessionId: "child-session-id",
 			settings,
-			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => "/tmp" },
 			emitNotice: () => {},
 		} as never;
 		await mnemopiBackend.start({
@@ -1617,7 +1619,7 @@ describe("Mnemopi backend lifecycle", () => {
 		const childSession = {
 			sessionId: "child-session-id",
 			settings,
-			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getCwd: () => "/tmp" },
 			emitNotice: () => {},
 			modelRegistry: {} as never,
 			getMnemopiSessionState: () => getMnemopiSessionState(childSession),
@@ -1961,7 +1963,7 @@ describe("recall.execute", () => {
 		const recallSpy = vi.spyOn(HindsightApi.prototype, "recall").mockRejectedValue(new Error("HTTP 503"));
 		registerState(client, settings, {
 			sessionOverrides: {
-				sessionManager: { getEntries: () => [], getBranch: () => [] },
+				sessionManager: { ...sessionReducerReader(() => []), getEntries: () => [], getBranch: () => [] },
 			},
 		});
 		const state = registeredState!;

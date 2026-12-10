@@ -15,17 +15,17 @@ export function tryParseJson<T = unknown>(content: string): T | null {
 
 /**
  * Index just past the JSON object or array that opens at `text[start]`, or -1
- * when it does not close within `text`. String literals are skipped, honoring
- * escapes, so brackets inside values do not count. Malformed input yields some
- * end that a parser then rejects.
+ * when it does not close within `text`. String inputs use UTF-16 offsets; byte
+ * inputs use byte offsets. String literals are skipped, honoring escapes, so
+ * brackets inside values do not count. Malformed input yields some end that a parser then rejects.
  */
-export function jsonContainerEnd(text: string, start: number): number {
+export function jsonContainerEnd(text: string | Uint8Array, start: number): number {
 	let depth = 0;
 	for (let index = start; index < text.length; index++) {
-		const code = text.charCodeAt(index);
+		const code = typeof text === "string" ? text.charCodeAt(index) : text[index];
 		if (code === 0x22) {
 			for (index++; index < text.length; index++) {
-				const inner = text.charCodeAt(index);
+				const inner = typeof text === "string" ? text.charCodeAt(index) : text[index];
 				if (inner === 0x5c) index++;
 				else if (inner === 0x22) break;
 			}
@@ -36,6 +36,46 @@ export function jsonContainerEnd(text: string, start: number): number {
 		}
 	}
 	return -1;
+}
+
+/**
+ * Locate values that JSONL already parsed, without decoding byte input or serializing the values again. Offsets use
+ * the input's units (UTF-16 for strings, bytes for Uint8Array). Recovery remains the parser's responsibility.
+ */
+export function visitJsonlValueRanges<T>(
+	input: string | Uint8Array,
+	values: readonly T[],
+	start: number,
+	visit: (value: T, start: number, end: number) => void,
+): void {
+	let at = start;
+	for (const value of values) {
+		while (at < input.length) {
+			const code = typeof input === "string" ? input.charCodeAt(at) : input[at];
+			if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0xfeff) at++;
+			else if (typeof input !== "string" && code === 0xef && input[at + 1] === 0xbb && input[at + 2] === 0xbf) at += 3;
+			else break;
+		}
+		const from = at;
+		if (value !== null && typeof value === "object") {
+			at = jsonContainerEnd(input, at);
+		} else if (typeof value === "string") {
+			for (at++; at < input.length; at++) {
+				const code = typeof input === "string" ? input.charCodeAt(at) : input[at];
+				if (code === 0x5c) at++;
+				else if (code === 0x22) { at++; break; }
+			}
+		} else if (typeof value === "number") {
+			while (at < input.length) {
+				const code = typeof input === "string" ? input.charCodeAt(at) : input[at]!;
+				if (!((code >= 0x30 && code <= 0x39) || code === 0x2d || code === 0x2b || code === 0x2e || code === 0x65 || code === 0x45)) break;
+				at++;
+			}
+		} else {
+			at += value === false ? 5 : 4;
+		}
+		visit(value, from, at);
+	}
 }
 
 /**

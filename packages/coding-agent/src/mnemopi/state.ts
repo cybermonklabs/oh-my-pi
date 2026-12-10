@@ -21,7 +21,8 @@ import {
 	stripRetentionProtocolMarkers,
 	truncateRecallQuery,
 } from "../hindsight/content";
-import { countUserTurns, extractMessages } from "../hindsight/transcript";
+import { type MemoryTranscriptAnswer, memoryTranscriptReducer, MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE, readMemoryTranscript } from "../hindsight/memory-transcript";
+import { SessionHistoryNotLoadedError } from "../session/session-history-error";
 import {
 	findPersistedRecall,
 	type MemoryRecallChangesDetails,
@@ -212,8 +213,6 @@ export interface MnemopiScopedMemoryHit {
 	};
 }
 
-type MnemopiRetentionMessage = { role: string; content: string };
-
 interface MnemopiRetentionCursorRow {
 	content: string;
 	sourceId: string | null;
@@ -245,20 +244,6 @@ function deriveRetainedTurnCursor(rows: readonly MnemopiRetentionCursorRow[], se
 		cursor = Math.max(cursor, countRetainedUserTurns(row.content));
 	}
 	return cursor;
-}
-
-function sliceUnretainedMessages(
-	messages: MnemopiRetentionMessage[],
-	lastRetainedTurn: number,
-): MnemopiRetentionMessage[] {
-	if (lastRetainedTurn <= 0) return messages;
-	let userTurns = 0;
-	for (let index = 0; index < messages.length; index++) {
-		if (messages[index].role !== "user") continue;
-		userTurns++;
-		if (userTurns > lastRetainedTurn) return messages.slice(index);
-	}
-	return [];
 }
 
 /** Mnemopi state tagged on `session`; any session handle may be scanned (only local sessions carry the tag). */
@@ -364,6 +349,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	lastRecallSnippet?: string;
 	unsubscribe?: () => void;
 	#retentionCursorLoaded = false;
+	/** Serializes transcript reads and writes so two background turn ends never retain the same cursor. */
+	#retainRun: Promise<void> | undefined;
 	#recallGeneration = 0;
 	/** Aborted as the memories this state owns close, so what they still hold for `/pause` fails instead of sending on resume. */
 	readonly #closing = new AbortController();
@@ -843,9 +830,18 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				commit: () => this.#commitRecall(generation, persisted.text, undefined),
 			};
 		}
+		let history: MemoryTranscriptAnswer;
+		try {
+			history = await readMemoryTranscript(this.session.sessionManager, {
+				recallTurns: this.config.recallContextTurns,
+			});
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+			this.#logLifecycleFailure("prompt recall", this.#local().recall.map(target => target.bank), error);
+			return undefined;
+		}
 		const truncated = withLoopPhase("mnemopi.recall", () => {
-			const history = extractMessages(this.session.sessionManager);
-			const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
+			const queryMessages = [...history.recallMessages!, { role: "user" as const, content: latestPrompt }];
 			const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
 			return truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
 		});
@@ -888,37 +884,63 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		return await this.recallForContext(truncated, signal);
 	}
 
-	async maybeRetainOnAgentEnd(_messages: AgentMessage[]): Promise<void> {
-		if (!this.config.autoRetain || this.aliasOf) return;
-		const userTurns = withLoopPhase("mnemopi.retain", () => {
-			this.#restoreRetainedTurnCursor();
-			// Cheap gate first: most agent_end events are not retain turns, so skip text extraction.
-			return countUserTurns(this.session.sessionManager);
-		});
-		if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
-		const messages = withLoopPhase("mnemopi.retain", () => {
-			const flat = extractMessages(this.session.sessionManager);
-			return sliceUnretainedMessages(flat, this.lastRetainedTurn);
-		});
-		await this.retainMessages(messages, `${this.sessionId}-${Date.now()}`, {
-			retainedThroughUserTurn: userTurns,
-		});
-		this.lastRetainedTurn = userTurns;
+	maybeRetainOnAgentEnd(_messages: AgentMessage[]): Promise<void> {
+		if (!this.config.autoRetain || this.aliasOf) return Promise.resolve();
+		return this.#requestRetention(false);
 	}
 
-	async forceRetainCurrentSession(options: { extract?: boolean } = {}): Promise<void> {
-		if (this.aliasOf) return;
-		const flat = withLoopPhase("mnemopi.retain", () => extractMessages(this.session.sessionManager));
-		const userTurns = withLoopPhase("mnemopi.retain", () => {
+	forceRetainCurrentSession(options: { extract?: boolean } = {}): Promise<void> {
+		if (this.aliasOf) return Promise.resolve();
+		return this.#requestRetention(true, options);
+	}
+
+	async #requestRetention(forced: boolean, options: { extract?: boolean } = {}): Promise<void> {
+		const sessionId = this.sessionId;
+		const manager = this.session.sessionManager;
+		const retain = () => this.sessionId === sessionId && this.session.sessionManager === manager
+			? this.#retainCurrentSession(forced, options)
+			: Promise.resolve();
+		// A failed earlier operation is reported to its caller; it must not prevent a later turn from retaining.
+		const run = this.#retainRun ? this.#retainRun.then(retain, retain) : retain();
+		this.#retainRun = run;
+		try {
+			await run;
+		} finally {
+			if (this.#retainRun === run) this.#retainRun = undefined;
+		}
+	}
+
+	async #retainCurrentSession(forced: boolean, options: { extract?: boolean }): Promise<void> {
+		const sessionId = this.sessionId;
+		const manager = this.session.sessionManager;
+		const due = withLoopPhase("mnemopi.retain", () => {
 			this.#restoreRetainedTurnCursor();
-			return flat.filter(message => message.role === "user").length;
+			try {
+				const turns = manager.readReducer(memoryTranscriptReducer, {}).userTurns;
+				return forced || turns - this.lastRetainedTurn >= this.config.retainEveryNTurns;
+			} catch (error) {
+				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+				return true;
+			}
 		});
-		const messages = withLoopPhase("mnemopi.retain", () => sliceUnretainedMessages(flat, this.lastRetainedTurn));
-		await this.retainMessages(messages, this.sessionId, {
+		if (!due) return;
+		const read = await readMemoryTranscript(manager, {
+			afterUserTurn: this.lastRetainedTurn,
+			gate: { lastUserTurn: this.lastRetainedTurn, everyNTurns: this.config.retainEveryNTurns, forced },
+		});
+		if (this.sessionId !== sessionId || this.session.sessionManager !== manager || read.recallMessages!.length === 0) return;
+		await this.retainMessages(read.recallMessages!, forced ? sessionId : `${sessionId}-${Date.now()}`, {
 			...options,
-			retainedThroughUserTurn: userTurns,
+			retainedThroughUserTurn: read.userTurns,
 		});
-		this.lastRetainedTurn = Math.max(this.lastRetainedTurn, userTurns);
+		if (this.sessionId === sessionId && this.session.sessionManager === manager) {
+			this.lastRetainedTurn = Math.max(this.lastRetainedTurn, read.userTurns);
+			const bank = this.#local().retain.bank;
+			manager.appendCustomEntry(MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE, {
+				scope: JSON.stringify(["mnemopi", resolveBankDbPath(this.config, bank), bank]),
+				userTurns: read.userTurns,
+			});
+		}
 	}
 
 	async retainMessages(
@@ -1014,7 +1036,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		let context = persisted?.text;
 		let record: PersistedRecall | undefined;
 		if (persisted === undefined) {
-			const messages = withLoopPhase("mnemopi.recall", () => extractMessages(this.session.sessionManager));
+			const read = await readMemoryTranscript(this.session.sessionManager, {
+				recallTurns: Math.max(1, this.config.recallContextTurns),
+			});
+			const messages = read.recallMessages!;
 			const lastUser = messages.findLast(message => message.role === "user");
 			if (!lastUser) return;
 			const truncated = withLoopPhase("mnemopi.recall", () => {

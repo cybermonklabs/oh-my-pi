@@ -10,6 +10,7 @@ import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config
 import type { HindsightMessage } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { sessionReducerReader } from "./helpers/session-reducer-reader";
 
 const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig => ({
 	hindsightApiUrl: "http://localhost:8888",
@@ -280,6 +281,7 @@ describe("Hindsight incremental full-session retention cache", () => {
 				],
 			},
 		} as object as AgentSession;
+		Object.assign(session.sessionManager, sessionReducerReader(session.sessionManager.getEntries));
 		const banksSet = new Set<string>();
 
 		const state = new HindsightSessionState({

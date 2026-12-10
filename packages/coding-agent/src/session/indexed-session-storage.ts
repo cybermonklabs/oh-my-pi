@@ -18,6 +18,7 @@ import {
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
+import { assertStoredSessionRange } from "./session-entry-ranges";
 import { eexist, enoent, SessionIndexScopeError } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
@@ -207,6 +208,8 @@ export interface SessionStorageBackend {
 		maxBytes: number | undefined,
 		titled: SessionStorageStoredWindow,
 	): Promise<SessionStorageWindowRead | null>;
+	/** Exact stored UTF-8 line ranges: the backing store fetches no byte outside `[start, start + bytes)`. */
+	readRange?(path: string, start: number, bytes: number): Promise<Uint8Array | null>;
 	/**
 	 * A {@link SessionStorageChunksStart} with the session's title metadata,
 	 * then the stored bytes from byte `fromByte` to the end, as chunks in
@@ -861,6 +864,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * past it even from a backend that ignores it ({@link SessionStorage.readChunks}).
 	 */
 	readonly readChunks?: SessionStorage["readChunks"];
+	readonly readBytesRange?: SessionStorage["readBytesRange"];
 	/**
 	 * {@link SessionStorage.refreshAndFindPathsById}. Set only when the backend reads a scope and the id table in
 	 * one read ({@link SessionStorageBackend.loadIndexAndFindPathsById}).
@@ -977,6 +981,15 @@ export class IndexedSessionStorage implements SessionStorage {
 				(path, fromByte) => this.#readChunks(path, fromByte),
 				(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),
 			);
+		}
+		if (backend.readRange) {
+			this.readBytesRange = async (path, start, bytes) => {
+				assertStoredSessionRange(start, bytes);
+				await this.#prepareChunkRead(path);
+				const read = await backend.readRange!(path, start, bytes);
+				if (read === null) throw enoent(path);
+				return read;
+			};
 		}
 		// A scoped read never becomes a whole one on a backend whose scopes read ranges (see #loadIndex).
 		if (backend.scopeReads === "range") {

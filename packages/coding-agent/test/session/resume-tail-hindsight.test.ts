@@ -1,14 +1,14 @@
 /**
  * A Hindsight retain after a resume that read the session from its newest compaction on sends what it sends after a
- * full resume, in `last-turn` mode and in `append` mode. Each retain reads the session's entries (the turns it counts,
- * the messages after its last marker's position), so it reads the older entries first, whether that position lies
- * before the cut or after it.
+ * full resume, in `last-turn` mode and in `append` mode. Each retain reads only its named window entries through the
+ * operation-local range reader without loading or splicing history, and the open's own reads match memory-off.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { appendConfig, cleanUp, FakeBank, Process, startClock, stopClock, tempDir } from "../hindsight-retain-harness";
+import { MemoryReadCounter, MemoryWindowFileStorage, type ReadCounts } from "../helpers/memory-window-store";
 import { assistant, FullReadStorage, KiB, pathSince, user } from "./resume-tail-fixture";
 
 /** Requests and replies of about 3.9 KB each, `label` and their number in their text, until the file holds `bytes` more. */
@@ -79,18 +79,47 @@ async function retainAfterResume(
 	storage: SessionStorage,
 	expected: "partial" | "full",
 	config: Partial<HindsightConfig>,
-): Promise<{ transcript: string; loadHistoryCalls: number }> {
+	counter?: MemoryReadCounter,
+): Promise<{
+	transcript: string;
+	loadHistoryCalls: number;
+	historyLoaded: boolean;
+	openReads?: ReadCounts;
+	retainReads?: ReadCounts;
+}> {
 	await Bun.write(session.file, session.bytes);
 	const before = { ...SessionManager.transcriptLoads };
+	counter?.start();
 	const manager = await SessionManager.open(session.file, `${session.dir}/sessions`, storage);
+	const openReads = counter?.stop();
 	expect(pathSince(before)).toBe(expected);
 	const loadHistory = vi.spyOn(manager, "loadHistory");
 	const bank = new FakeBank();
 	const omp = new Process(manager, bank, config);
+	counter?.start();
 	await omp.endTurn();
+	const retainReads = counter?.stop();
 	const loadHistoryCalls = loadHistory.mock.calls.length;
+	const historyLoaded = manager.isHistoryLoaded();
 	await omp.exit();
-	return { transcript: bank.requests.map(request => request.transcript).join("\n---\n"), loadHistoryCalls };
+	return {
+		transcript: bank.requests.map(request => request.transcript).join("\n---\n"),
+		loadHistoryCalls,
+		historyLoaded,
+		openReads,
+		retainReads,
+	};
+}
+
+async function openMemoryOffReads(session: { file: string; dir: string; bytes: Uint8Array }): Promise<ReadCounts> {
+	await Bun.write(session.file, session.bytes);
+	const counter = new MemoryReadCounter();
+	const storage = new MemoryWindowFileStorage(counter);
+	counter.start();
+	const manager = await SessionManager.open(session.file, `${session.dir}/sessions`, storage);
+	const reads = counter.stop();
+	await manager.close();
+	return reads;
 }
 
 for (const [mode, config] of [
@@ -103,11 +132,13 @@ for (const [mode, config] of [
 			await cleanUp();
 		});
 
-		it("reads the older entries first when its position lies before the cut, and sends what a full resume sends", async () => {
+		it("reads only its named older entries without splicing when its position lies before the cut, and sends what a full resume sends", async () => {
 			startClock();
 			const session = await writeSession(true, config);
+			const memoryOffOpen = await openMemoryOffReads(session);
 			startClock();
-			const partial = await retainAfterResume(session, new FileSessionStorage(), "partial", config);
+			const counter = new MemoryReadCounter();
+			const partial = await retainAfterResume(session, new MemoryWindowFileStorage(counter), "partial", config, counter);
 			startClock();
 			const full = await retainAfterResume(session, new FullReadStorage(), "full", config);
 			expect(full.transcript).toContain("question not yet retained");
@@ -115,17 +146,27 @@ for (const [mode, config] of [
 			expect(full.transcript).toContain("recent 0 ");
 			expect(full.transcript).not.toContain("older 0 ");
 			expect(partial.transcript).toBe(full.transcript);
-			expect(partial.loadHistoryCalls).toBeGreaterThan(0);
+			expect(partial.loadHistoryCalls).toBe(0);
+			expect(partial.historyLoaded).toBe(false);
+			expect(partial.openReads).toEqual(memoryOffOpen);
+			expect(partial.retainReads!.calls).toBeGreaterThan(0);
+			expect(partial.retainReads!.bytes).toBeGreaterThan(0);
+			expect(partial.retainReads!.bytes).toBeLessThan(session.bytes.byteLength);
 		}, 120_000);
 
-		it("reads the older entries first when its position lies after the cut too, and sends what a full resume sends", async () => {
+		it("splices no history when its position lies after the cut too, and sends what a full resume sends", async () => {
 			startClock();
 			const session = await writeSession(false, config);
+			const memoryOffOpen = await openMemoryOffReads(session);
 			startClock();
-			const partial = await retainAfterResume(session, new FileSessionStorage(), "partial", config);
+			const counter = new MemoryReadCounter();
+			const partial = await retainAfterResume(session, new MemoryWindowFileStorage(counter), "partial", config, counter);
 			startClock();
 			const full = await retainAfterResume(session, new FullReadStorage(), "full", config);
-			expect(partial.loadHistoryCalls).toBeGreaterThan(0);
+			expect(partial.loadHistoryCalls).toBe(0);
+			expect(partial.historyLoaded).toBe(false);
+			expect(partial.openReads).toEqual(memoryOffOpen);
+			expect(partial.retainReads!.bytes).toBeLessThan(session.bytes.byteLength);
 			expect(full.transcript).toContain("question not yet retained");
 			expect(partial.transcript).toBe(full.transcript);
 		}, 120_000);

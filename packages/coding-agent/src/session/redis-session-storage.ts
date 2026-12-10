@@ -2013,6 +2013,12 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		return { bytes, size: Number(result[0]), title: decodeTitleMeta(result[2]) };
 	}
 
+	/** Exact line boundaries are UTF-8 boundaries, so GETRANGE's string reply preserves every stored byte. */
+	async readRange(path: string, start: number, bytes: number): Promise<Uint8Array> {
+		if (bytes === 0) return new Uint8Array(0);
+		return Buffer.from(await this.#client.getrange(this.#fileKey(path), start, start + bytes - 1), "utf8");
+	}
+
 	/**
 	 * The read's start record, with the title metadata, the size and the mtime its first window read,
 	 * then the stored bytes from `fromByte`, a window of at most

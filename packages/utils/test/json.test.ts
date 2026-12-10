@@ -1,11 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import * as vm from "node:vm";
 import {
+	jsonContainerEnd,
 	jsonDeepEquals,
 	stableStringifyJson,
 	stringifyDeepJson,
 	stringifyJson,
 	stringifyJsonIteratively,
+	visitJsonlValueRanges,
 } from "@oh-my-pi/pi-utils/json";
 import { nestsDeeperThan } from "@oh-my-pi/pi-utils/nested-walk";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
@@ -618,5 +620,24 @@ describe("jsonDeepEquals", () => {
 		]);
 		expect(jsonDeepEquals(ring(50_000), ring(50_000))).toBe(true);
 		expect(jsonDeepEquals(ring(50_000), ring(25_000))).toBe(false);
+	});
+});
+
+describe("jsonContainerEnd and visitJsonlValueRanges", () => {
+	it("keeps UTF-16 offsets for strings and returns UTF-8 byte offsets for Uint8Array with multibyte and astral text", () => {
+		const text = '{"a":"café 🚀 \\"}\\"","b":[1,2]}\r\n  {"c":"日本語"}  \n';
+		const bytes = new TextEncoder().encode(text);
+		const strEnd = jsonContainerEnd(text, 0);
+		const byteEnd = jsonContainerEnd(bytes, 0);
+		expect(text.slice(0, strEnd)).toBe('{"a":"café 🚀 \\"}\\"","b":[1,2]}');
+		expect(new TextDecoder().decode(bytes.subarray(0, byteEnd))).toBe('{"a":"café 🚀 \\"}\\"","b":[1,2]}');
+		expect(byteEnd).toBeGreaterThan(strEnd);
+
+		const { values } = Bun.JSONL.parseChunk(bytes);
+		const byteSpans: string[] = [];
+		visitJsonlValueRanges(bytes, values, 0, (_value, start, end) => {
+			byteSpans.push(new TextDecoder().decode(bytes.subarray(start, end)));
+		});
+		expect(byteSpans).toEqual(['{"a":"café 🚀 \\"}\\"","b":[1,2]}', '{"c":"日本語"}']);
 	});
 });
