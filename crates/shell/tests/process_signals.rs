@@ -2173,11 +2173,14 @@ fn bash_keeps_a_job_a_function_substitution_or_lastpipe_marked_reported() {
 /// (`wait PID` takes its status, which a second `wait` no longer finds); a
 /// job spec names no finished job there; `jobs` lists none. A job that ends
 /// while the trap runs, waited for by the trap or not, runs the trap no
-/// more. A `TRAPCHLD` function alike. Checked-in goldens measured with zsh
-/// 5.9 (compared live only with a zsh 5.9, `zsh_oracle::version_is_5_9`);
-/// pids masked; a row whose shell is still running after [`EVENT_LIMIT`]
-/// fails. The job of [`KILLER`]'s form ends once the shell blocks, in
-/// `wait`; the one waiting for `FLAG` once the trap made it.
+/// more. A `TRAPCHLD` function alike. A function the trap calls before its
+/// `wait` leaves the job the trap's own; two jobs that ended while a
+/// foreground command ran owe a run each, and each run's job is its own in
+/// turn. Checked-in goldens measured with zsh 5.9 (compared live only with a
+/// zsh 5.9, `zsh_oracle::version_is_5_9`); pids masked; a row whose shell is
+/// still running after [`EVENT_LIMIT`] fails. The job of [`KILLER`]'s form
+/// ends once the shell blocks, in `wait`; the one waiting for `FLAG` once
+/// the trap or the foreground command made it.
 #[test]
 fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	const X3: &str = "/bin/sh -c 'exit 3'";
@@ -2189,6 +2192,13 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 	let flag = dir.path().join("flag");
 	let flag = flag.display();
 	let f5 = format!("/bin/sh -c 'while [ ! -e {flag} ]; do sleep 0.01; done; exit 5'");
+	// Ends 0.1 s after the shell reaped the program its operand names.
+	let after =
+		"/bin/sh -c 'while kill -0 \"$0\" 2>/dev/null; do sleep 0.01; done; sleep 0.1; exit 4'";
+	// Makes the flag, then waits until the shell reaped the program its
+	// operand names.
+	let release =
+		format!("/bin/sh -c ': > {flag}; while kill -0 \"$0\" 2>/dev/null; do sleep 0.01; done'");
 	let two = "trap 'print chld; wait $a; print a=$?; wait $b; print b=$?' CHLD";
 	let mut rows: Vec<(String, String)> = vec![
 		(
@@ -2228,6 +2238,13 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 			 $! 2>/dev/null; do :; done; print mid; wait $p; print st=$?"
 				.to_owned(),
 			format!("chld\n{gone}in=127\nmid\nst=3\n"),
+		),
+		(
+			format!(
+				"f() {{ :; }}; trap 'print chld; f; wait $!; print in=$?' CHLD; {k} & wait $!; print \
+				 st=$?\nprint next"
+			),
+			format!("chld\n{gone}in=127\nst=137\nnext\n"),
 		),
 	];
 	rows.extend([
@@ -2306,6 +2323,13 @@ fn zsh_runs_its_chld_trap_with_its_own_job_out_of_the_table() {
 				 b=$!; wait $b; print st=$?"
 			),
 			"chld\nd=5\nst=3\n".to_owned(),
+		),
+		(
+			format!(
+				"f() {{ :; }}; trap 'print chld; f; wait $own; print own=$?; own=$b' CHLD; {f5} & \
+				 own=$!; {after} $own & b=$!; {release} $b; print fg=$?\nprint next"
+			),
+			format!("chld\n{gone}own=127\nchld\n{gone}own=127\nfg=0\nnext\n"),
 		),
 	]);
 	// `pid N is not a child`: the pid masked.

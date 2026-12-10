@@ -24,10 +24,12 @@ const FAULTS: [libc::c_int; 6] =
 	[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS];
 
 /// Spawn `f` on a thread `builder` describes, with every signal but
-/// [`FAULTS`] blocked there.
+/// [`FAULTS`] blocked there, whatever the calling thread blocks.
 ///
-/// The mask is set in the calling thread around the spawn, which the new
-/// thread inherits, so no signal reaches it before it runs.
+/// The calling thread takes that mask around the spawn, which the new
+/// thread inherits, so no signal reaches it before it runs; the calling
+/// thread's own mask is back once the spawn returns, whether it failed or
+/// not.
 ///
 /// # Errors
 ///
@@ -50,7 +52,9 @@ where
 			for sig in FAULTS {
 				libc::sigdelset(&raw mut blocked, sig);
 			}
-			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
+			// The whole mask, not added to the caller's: a fault signal the
+			// calling thread blocks is clear in the new thread too.
+			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const blocked, &raw mut old);
 		}
 		let spawned = builder.spawn(f);
 		// SAFETY: restores the mask saved above.
@@ -67,26 +71,62 @@ where
 mod tests {
 	use super::*;
 
-	/// A helper thread blocks the shell's signals and none a fault raises.
+	/// The calling thread's signal mask.
+	fn thread_mask() -> libc::sigset_t {
+		// SAFETY: plain data, filled by pthread_sigmask.
+		let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+		// SAFETY: a null new set only reads the thread's mask.
+		unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask) };
+		mask
+	}
+
+	/// Whether `mask` holds `sig`.
+	fn holds(mask: libc::sigset_t, sig: libc::c_int) -> bool {
+		// SAFETY: `mask` is an initialized set.
+		unsafe { libc::sigismember(&raw const mask, sig) == 1 }
+	}
+
+	/// A helper thread blocks the shell's signals and none a fault raises,
+	/// also when the calling thread blocks the fault signals; the calling
+	/// thread's mask is the same after the spawn.
 	#[test]
 	fn a_helper_thread_blocks_the_shells_signals_but_not_the_fault_signals() {
-		let mask = spawn_helper(thread::Builder::new(), || {
-			// SAFETY: plain data, filled by pthread_sigmask.
-			let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
-			// SAFETY: a null new set only reads the thread's mask.
-			unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask) };
-			mask
-		})
-		.expect("spawn a helper thread")
-		.join()
-		.expect("the helper thread returns");
-		// SAFETY: `mask` was filled by pthread_sigmask.
-		let blocked = |sig| unsafe { libc::sigismember(&raw const mask, sig) } == 1;
+		// SAFETY: plain data, filled by sigemptyset.
+		let mut faults: libc::sigset_t = unsafe { std::mem::zeroed() };
+		// SAFETY: as above, filled by pthread_sigmask.
+		let mut entry: libc::sigset_t = unsafe { std::mem::zeroed() };
+		// SAFETY: both sets are valid for the calls, and each signal number
+		// is a valid one.
+		unsafe {
+			libc::sigemptyset(&raw mut faults);
+			for sig in FAULTS {
+				libc::sigaddset(&raw mut faults, sig);
+			}
+			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const faults, &raw mut entry);
+		}
+		let before = thread_mask();
+		let spawned = spawn_helper(thread::Builder::new(), thread_mask);
+		let after = thread_mask();
+		// SAFETY: restores the mask saved above.
+		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const entry, std::ptr::null_mut()) };
+		let mask = spawned
+			.expect("spawn a helper thread")
+			.join()
+			.expect("the helper thread returns");
+		for sig in FAULTS {
+			assert!(holds(before, sig), "the calling thread does not block fault signal {sig}");
+		}
 		for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGWINCH, libc::SIGCHLD] {
-			assert!(blocked(sig), "signal {sig} is not blocked");
+			assert!(holds(mask, sig), "signal {sig} is not blocked");
 		}
 		for sig in FAULTS {
-			assert!(!blocked(sig), "fault signal {sig} is blocked");
+			assert!(!holds(mask, sig), "fault signal {sig} is blocked");
 		}
+		// 1 to 64: every signal Linux numbers; past the platform's last one
+		// both masks answer alike (not held).
+		let changed: Vec<libc::c_int> = (1..=64)
+			.filter(|&sig| holds(before, sig) != holds(after, sig))
+			.collect();
+		assert!(changed.is_empty(), "the spawn changed the calling thread's mask for {changed:?}");
 	}
 }
