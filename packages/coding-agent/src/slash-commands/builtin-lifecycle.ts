@@ -48,7 +48,9 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 		const before = runtime.session.getContextUsage?.()?.tokens;
 		try {
 			const { mode, instructions } = parsed;
-			// The host marks a person's or client's command; automatic compactions leave origin unset.
+			// The runtime's origin: `"outside"` when a client or a person typed it over RPC, ACP or print, or
+			// an extension relays a person's command; unset for the session's or an extension's own command.
+			// The TUI's `/compact` and `/handoff` run `handleCompactTui` below, which passes the origin itself.
 			await runtime.session.compact(instructions, {
 				...(mode ? { mode } : {}),
 				...(runtime.signal ? { signal: runtime.signal } : {}),

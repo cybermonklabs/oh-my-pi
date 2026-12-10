@@ -553,8 +553,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			),
 		).rejects.toThrow(ModelCooldownError);
 		await live.waitForIdle();
-		// A Send carries no input origin here (`SendUserInputOptions` has none); no origin ends the hold anyway.
-		await sendSessionUserInput(live, "A person's Send");
+		await sendSessionUserInput(live, "A person's Send", OUTSIDE);
 		await live.waitForIdle();
 		await submitInteractiveInput(mode, live, {
 			text: "Try this",

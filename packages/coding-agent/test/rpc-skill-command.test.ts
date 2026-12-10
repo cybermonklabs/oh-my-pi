@@ -162,9 +162,11 @@ describe("dispatchRpcSkillPrompt", () => {
 		// provider calls) would hang; the answer only waits for admission.
 		const dispatchGate = Promise.withResolvers<void>();
 		let calls = 0;
+		let origin: string | undefined;
 		const result = await dispatch(
 			skillSession(async (_message, options) => {
 				calls += 1;
+				origin = options?.origin;
 				options?.onPromptAdmitted?.();
 				await dispatchGate.promise;
 				return true;
@@ -173,6 +175,8 @@ describe("dispatchRpcSkillPrompt", () => {
 		expect(result).toEqual({ agentInvoked: true });
 		dispatchGate.resolve();
 		await settleUntil(() => calls === 1);
+		// An RPC client's `/skill:` command is input from outside the session.
+		expect(origin).toBe("outside");
 	});
 
 	test("does not answer before admission, unlike the pre-fix immediate ack", async () => {
