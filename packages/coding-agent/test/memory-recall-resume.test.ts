@@ -63,7 +63,7 @@ function tempDir(): TempDir {
 /** What a process's session runs on, for tests of automatic recall's relevance filter. */
 interface ProcessOptions {
 	/** The judge-role chain the relevance filter asks. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Pick<ChainJudge, "withCandidate" | "primaryModel">;
 	/** Resolves the judge role, which decides whether `auto` filters. */
 	modelRegistry?: ModelRegistry;
 	/** The session's model. */
@@ -99,6 +99,9 @@ function startProcess(
 		getHindsightSessionState: () => undefined,
 		subscribe: () => () => {},
 		refreshBaseSystemPrompt: async () => {},
+		// `/memory clear` rehydrates through the backend, which binds `/pause` holds to the session's disposal.
+		isDisposed: false,
+		addDisposer: () => {},
 	};
 	const state = new MnemopiSessionState({
 		sessionId: session.sessionId,
@@ -643,35 +646,43 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		},
 	};
 
-	it("spends the first turn's recall on a failed relevance check, injecting and persisting nothing", async () => {
+	it("retries a failed relevance check without injecting or persisting its unfiltered results", async () => {
 		const dir = await foreignStore();
 		let calls = 0;
+		let failing = true;
+		const allowed = memoryRelevanceJudge();
 		const counted: Judge = {
-			label: "unavailable",
+			label: "recovering",
 			judge: (request, options) => {
 				calls++;
-				return unavailable.judge(request, options);
+				return failing ? unavailable.judge(request, options) : allowed.judge(request, options);
 			},
 		};
 		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: judgeChain(counted) });
 		const preparation = await live.beforeAgentStartPrompt(PROMPT);
-		expect(preparation?.context).toBeUndefined();
-		expect(preparation?.commit()).toBe(true);
-		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(preparation).toBeUndefined();
+		expect(live.hasRecalledForFirstTurn).toBe(false);
 		expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
 		expect(recallEntryCount(live.session.sessionManager)).toBe(0);
 		const failedCalls = calls;
-
-		// Neither the same turn's background recall nor a later turn asks the judge again.
-		await live.maybeRecallOnAgentStart();
-		expect(await live.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
-		expect(calls).toBe(failedCalls);
-		expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
+		expect(failedCalls).toBeGreaterThan(0);
 		expect(await explicitRecall(live)).toContain(FOREIGN_FACT);
 
-		// Nothing was persisted, so a resume recalls afresh.
+		// A failed attempt wrote no recall for a resumed process to reuse.
 		const sessionFile = await writeTranscript(live.session.sessionManager);
 		expect((await firstTurn(await resume(dir, sessionFile))).block).toContain(FOREIGN_FACT);
+
+		failing = false;
+		const recovered = await live.beforeAgentStartPrompt(PROMPT);
+		expect(recovered?.context).toContain(FOREIGN_FACT);
+		expect(live.hasRecalledForFirstTurn).toBe(false);
+		expect(recovered?.commit()).toBe(true);
+		expect(live.hasRecalledForFirstTurn).toBe(true);
+		expect(recallEntryCount(live.session.sessionManager)).toBe(1);
+		expect(calls).toBeGreaterThan(failedCalls);
+		const successfulCalls = calls;
+		expect(await live.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+		expect(calls).toBe(successfulCalls);
 	});
 
 	it("judges only what the injection budget leaves visible, as it would be shown", async () => {
@@ -746,6 +757,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		result?.commit();
 		expect(recallEntryCount(live.session.sessionManager)).toBe(0);
 		expect(live.lastRecallSnippet).toBeUndefined();
+		expect(live.hasRecalledForFirstTurn).toBe(false);
 	});
 
 	it("asks an on-device judge one memory at a time", async () => {
@@ -844,6 +856,53 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 				{ automaticRecallJudge: local, modelRegistry: judgeRegistry() },
 			);
 			expect((await firstTurn(live)).block).toBeUndefined();
+			expect(local.requests).toEqual([]);
+			expect(live.hasRecalledForFirstTurn).toBe(true);
+			expect(live.session.emitNotice).not.toHaveBeenCalled();
+		});
+
+		it("keeps first-turn recall retryable when a native primary is skipped before its callback", async () => {
+			const { dir } = await mixedStore();
+			const native = memoryRelevanceJudge(preview =>
+				preview.includes("cooking class") ? "irrelevant" : "relevant",
+			);
+			const local = memoryRelevanceJudge(() => "relevant", "local");
+			let skipped = true;
+			let fallbackCalls = 0;
+			const chain: Pick<ChainJudge, "withCandidate" | "primaryModel"> = {
+				primaryModel: native.primaryModel,
+				withCandidate: (run, options) => {
+					// A skipped candidate never reaches run; the first callback is the local fallback.
+					if (skipped) {
+						fallbackCalls++;
+						return local.withCandidate(run, options);
+					}
+					return native.withCandidate(run, options);
+				},
+			};
+			const live = startProcess(
+				dir,
+				newSession(dir),
+				{ "mnemopi.recallRelevance": "auto", modelRoles: { judge: NATIVE_JUDGE } },
+				{ automaticRecallJudge: chain, modelRegistry: judgeRegistry() },
+			);
+
+			expect(await live.beforeAgentStartPrompt(PROMPT)).toBeUndefined();
+			expect(fallbackCalls).toBe(1);
+			expect(native.requests).toEqual([]);
+			expect(local.requests).toEqual([]);
+			expect(live.hasRecalledForFirstTurn).toBe(false);
+			expect(recallEntryCount(live.session.sessionManager)).toBe(0);
+			expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
+
+			skipped = false;
+			const recovered = await live.beforeAgentStartPrompt(PROMPT);
+			expect(recovered?.context).toContain("ops wiki");
+			expect(recovered?.context).not.toContain("cooking class");
+			expect(recovered?.commit()).toBe(true);
+			expect(live.hasRecalledForFirstTurn).toBe(true);
+			expect(recallEntryCount(live.session.sessionManager)).toBe(1);
+			expect(native.requests).toEqual([2]);
 			expect(local.requests).toEqual([]);
 		});
 	});

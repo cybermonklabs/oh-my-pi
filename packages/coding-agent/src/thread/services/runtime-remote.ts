@@ -1,7 +1,7 @@
 /**
  * Wire protocols and worker-side implementations of the per-root runtime
- * objects a subagent run receives by reference: the tree's {@link CostGate},
- * {@link EventBus}es, {@link ArtifactManager}, and main's {@link AgentStorage}.
+ * objects a subagent run receives by reference: the tree's {@link CostGate} and
+ * cyber-policy closure, {@link EventBus}es, {@link ArtifactManager}, and main's {@link AgentStorage}.
  * The main-side halves live in `./runtime`.
  */
 import type { AssistantMessageEventStream, ServiceTier, StoredAuthCredential } from "@oh-my-pi/pi-ai";
@@ -9,6 +9,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { type ArtifactManagerApi, writeArtifact } from "../../session/artifacts";
 import type { AgentStorageApi, ModelPerfSample, ModelPerfStats } from "../../session/agent-storage";
 import { admitThroughGate, type CostCapRefusal, type CostGateApi, meterThroughGate } from "../../session/cost-gate";
+import { type CyberPolicyClosureApi, closedByCyberPolicy } from "../../session/cyber-policy-closure";
 import { EventBus } from "../../utils/event-bus";
 import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
 import { localUnsubscribe, type WireCallback, type WireUnsubscribe } from "./support";
@@ -21,6 +22,8 @@ export const EVENT_BUS_KIND = "event-bus";
 export const ARTIFACT_MANAGER_KIND = "artifact-manager";
 /** Remote-object kind of an open agent.db handle. */
 export const AGENT_STORAGE_KIND = "agent-storage";
+/** Remote-object kind of a session tree's cyber-policy closure. */
+export const CYBER_POLICY_CLOSURE_KIND = "cyber-policy-closure";
 
 /** Protocol of kind {@link COST_GATE_KIND}. */
 export type CostGateProtocol = {
@@ -33,6 +36,20 @@ export type CostGateProtocol = {
 	 * returns `false` (its worker gate was collected) or the worker exits.
 	 */
 	watchCap: RpcMethod<[listener: (capped: boolean) => boolean | Promise<boolean>], boolean>;
+};
+
+/** Whether main's closure holds, and when its cooldown ends (epoch ms; `null` while no hold stands). */
+export type CyberPolicyHoldState = { readonly active: boolean; readonly endsAt: number | null };
+
+/** Protocol of kind {@link CYBER_POLICY_CLOSURE_KIND}. */
+export type CyberPolicyClosureProtocol = {
+	record: RpcMethod<[], void>;
+	/**
+	 * Subscribe `listener` to changes of the closure's hold; returns the hold now.
+	 * Main drops the subscription once the listener returns `false` (its worker closure was
+	 * collected) or the worker exits.
+	 */
+	watch: RpcMethod<[listener: (hold: CyberPolicyHoldState) => boolean | Promise<boolean>], CyberPolicyHoldState>;
 };
 
 /** Protocol of kind {@link EVENT_BUS_KIND}. */
@@ -133,6 +150,75 @@ export class RemoteCostGate extends remoteClass<CostGateProtocol>()({ spent: "ge
 
 	meter(stream: AssistantMessageEventStream): AssistantMessageEventStream {
 		return meterThroughGate(this, stream);
+	}
+}
+
+/**
+ * Worker-side {@link CyberPolicyClosureApi}: whether the closure holds lives on main's closure and
+ * is mirrored here by one watch, made on first use, so checking a model call costs no blocking call.
+ * A refusal recorded here holds the mirror at once and tells main, which tells every other holder.
+ */
+export class RemoteCyberPolicyClosure implements CyberPolicyClosureApi {
+	readonly #remote: RemoteObject<CyberPolicyClosureProtocol>;
+	/** Main's hold, kept current by the watch; `undefined` before it. */
+	#hold: CyberPolicyHoldState | undefined;
+	readonly #listeners = new Set<() => void>();
+
+	constructor(remote: RemoteObject<CyberPolicyClosureProtocol>) {
+		this.#remote = remote;
+	}
+
+	get active(): boolean {
+		return (this.#hold ?? this.#watch()).active;
+	}
+
+	get endsAt(): number | undefined {
+		return (this.#hold ?? this.#watch()).endsAt ?? undefined;
+	}
+
+	#watch(): CyberPolicyHoldState {
+		// Weak: main holds the listener until the worker exits; a collected closure ends the watch.
+		const closure = new WeakRef(this);
+		this.#hold = this.#remote.callSync("watch", hold => {
+			const target = closure.deref();
+			if (!target) return false;
+			target.#adopt(hold);
+			return true;
+		});
+		return this.#hold;
+	}
+
+	#adopt(hold: CyberPolicyHoldState): void {
+		const before = this.#hold;
+		this.#hold = hold;
+		if (before?.active === hold.active && before?.endsAt === hold.endsAt) return;
+		for (const listener of Array.from(this.#listeners)) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Cyber-policy closure listener failed", { error: String(error) });
+			}
+		}
+	}
+
+	isClosed(model: Parameters<CyberPolicyClosureApi["isClosed"]>[0]): boolean {
+		return this.active && model !== undefined && closedByCyberPolicy(model);
+	}
+
+	record(): void {
+		if (this.#hold === undefined) this.#watch();
+		this.#remote.notify("record");
+		// Held at once; main's answer brings the cooldown's end.
+		if (!this.#hold?.active) this.#adopt({ active: true, endsAt: null });
+	}
+
+	/** Listeners run after the mirror has adopted a change of main's hold: its start, a later end, or its end. */
+	onChange(onChange: () => void): () => void {
+		if (this.#hold === undefined) this.#watch();
+		this.#listeners.add(onChange);
+		return () => {
+			this.#listeners.delete(onChange);
+		};
 	}
 }
 

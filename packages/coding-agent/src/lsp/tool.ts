@@ -23,6 +23,7 @@ import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "../tools/tool-t
 import {
 	applyWorkspaceEditWithLsp,
 	clearInitializationFailure,
+	collectServerEdits,
 	describeActiveProgress,
 	ensureWorkspaceFolders,
 	getActiveClients,
@@ -112,6 +113,7 @@ import {
 	formatMatchingDocumentSymbols,
 	formatSymbolInformation,
 	formatWorkspaceEdit,
+	LspOutcomeError,
 	mergeCodeActions,
 	parseSymbolSpec,
 	resolveDiagnosticTargets,
@@ -388,17 +390,35 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 	readonly summary = "Query LSP (language server) for diagnostics, hover info, and references";
 	readonly parameters = lspSchema;
 	readonly strict = true;
+	#description:
+		| {
+				defaultTimeoutSec: number;
+				defaultWaitSec: number;
+				maxTimeoutSec: number;
+				value: string;
+		  }
+		| undefined;
 
 	constructor(private readonly session: ToolSession) {}
 
 	get description(): string {
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
 		const defaults = resolveLspTimeouts(undefined, cfgLspRequestTimeout.get(this.session.settings), maxTimeout);
-		return prompt.render(lspDescription, {
-			defaultTimeoutSec: defaults.call,
-			defaultWaitSec: defaults.wait,
-			maxTimeoutSec: clampTimeout("lsp", TOOL_TIMEOUTS.lsp.max, maxTimeout),
-		});
+		const defaultTimeoutSec = defaults.call;
+		const defaultWaitSec = defaults.wait;
+		const maxTimeoutSec = clampTimeout("lsp", TOOL_TIMEOUTS.lsp.max, maxTimeout);
+		const cached = this.#description;
+		if (
+			cached &&
+			Object.is(cached.defaultTimeoutSec, defaultTimeoutSec) &&
+			Object.is(cached.defaultWaitSec, defaultWaitSec) &&
+			Object.is(cached.maxTimeoutSec, maxTimeoutSec)
+		) {
+			return cached.value;
+		}
+		const value = prompt.render(lspDescription, { defaultTimeoutSec, defaultWaitSec, maxTimeoutSec });
+		this.#description = { defaultTimeoutSec, defaultWaitSec, maxTimeoutSec, value };
+		return value;
 	}
 
 	static createIf(session: ToolSession): LspTool | null {
@@ -433,18 +453,23 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		/**
 		 * Rethrow an abort; return for any other error. A caller cancel stays a
 		 * ToolAbortError, while the call's own deadline becomes a ToolError naming the
-		 * budget and server instead of an opaque "Operation aborted".
+		 * budget and server instead of an opaque "Operation aborted". Either keeps an
+		 * {@link LspOutcomeError}'s detail: changes made that stay, or edits the server
+		 * may still apply. Then the deadline error asks for the files to be read before
+		 * any retry, which could apply the change twice, instead of suggesting one.
 		 */
 		const rethrowAbort = (err: unknown, serverName?: string): void => {
 			if (!(err instanceof ToolAbortError) && !signal?.aborted) return;
+			const detail = err instanceof LspOutcomeError ? ` ${err.detail}` : "";
 			if (timeoutSignal.aborted && !callerSignal?.aborted) {
 				if (err instanceof ToolError) throw err;
 				const server = serverName ? ` on ${serverName}` : "";
-				throw new ToolError(
-					`LSP ${action} timed out after ${timeoutSec}s${server}. The server may still be indexing; try again or pass timeout=<larger>.`,
-				);
+				const next = detail
+					? " Read the files it names, or that the server may still change, before any retry: a retry can apply the change twice."
+					: " The server may still be indexing; try again or pass timeout=<larger>.";
+				throw new ToolError(`LSP ${action} timed out after ${timeoutSec}s${server}.${detail}${next}`);
 			}
-			throw new ToolAbortError();
+			throw detail ? new ToolAbortError(`${ToolAbortError.MESSAGE}.${detail}`) : new ToolAbortError();
 		};
 
 		const sourcePolicy = cfgOperatorLspSources.get(this.session.settings);
@@ -1856,17 +1881,20 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								answer = edit;
 								return applyWorkspaceEditWithLsp(edit, this.session.cwd, signal);
 							},
-							executeCommand: async commandItem => {
-								await sendRequest(
-									client,
-									"workspace/executeCommand",
-									{
-										command: commandItem.command,
-										arguments: commandItem.arguments ?? [],
-									},
-									signal,
+							executeCommand: async (commandItem, serverEdits) => {
+								await collectServerEdits(client, serverEdits, () =>
+									sendRequest(
+										client,
+										"workspace/executeCommand",
+										{
+											command: commandItem.command,
+											arguments: commandItem.arguments ?? [],
+										},
+										signal,
+									),
 								);
 							},
+							signal,
 						});
 
 						if (!appliedAction) {
@@ -1882,6 +1910,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						if (appliedAction.executedCommands.length > 0) {
 							summaryLines.push("  Executed command(s):");
 							summaryLines.push(...appliedAction.executedCommands.map(commandName => `    ${commandName}`));
+						}
+						if (appliedAction.abortedCommands?.length) {
+							summaryLines.push(
+								"  Command(s) not waited for, because the call was cancelled or timed out (edits the server applied for them by then are listed above; it may still apply more):",
+							);
+							summaryLines.push(...appliedAction.abortedCommands.map(commandName => `    ${commandName}`));
 						}
 
 						output = `Applied "${appliedAction.title}":\n${summaryLines.join("\n")}`;

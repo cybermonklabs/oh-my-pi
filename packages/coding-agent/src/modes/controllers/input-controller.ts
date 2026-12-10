@@ -609,7 +609,7 @@ export class InputController {
 		try {
 			const forwarded = await this.ctx.withLocalSubmission(
 				text,
-				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, richText }),
+				() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images, richText, origin: "outside" }),
 				{ imageCount: images?.length ?? 0, richText },
 			);
 			onForwarded(forwarded);
@@ -1588,12 +1588,12 @@ export class InputController {
 			if (isContinueShortcut(this.ctx.settings, text, this.ctx.isGuidedGoalInterviewActive())) {
 				if (this.ctx.onInputCallback) {
 					this.#clearDraft();
-					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true });
+					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true, origin: "outside" });
 				} else if (this.ctx.session.isStreaming) {
 					// The input loop is parked on the running turn's prompt; resume here.
 					this.#clearDraft();
 					try {
-						await this.ctx.session.resume();
+						await this.ctx.session.resume({ origin: "outside" });
 					} catch (error) {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}
@@ -1811,7 +1811,7 @@ export class InputController {
 			if (this.#isLocalExtensionCommand(text)) {
 				this.#clearDraft(text, richText);
 				try {
-					await this.ctx.session.prompt(text, { images: inputImages, richText });
+					await this.ctx.session.prompt(text, { images: inputImages, richText, origin: "outside" });
 				} catch (error) {
 					this.#restoreFailedSubmission(richText ?? text, inputImages, inputImageLinks, error);
 				}
@@ -1858,7 +1858,7 @@ export class InputController {
 				// streaming-branch Enter (above) and keeps the message from throwing
 				// AgentBusyError on that race.
 				const submission = this.ctx.startPendingSubmission(
-					{ text, richText, images, imageLinks: inputImageLinks, streamingBehavior: "steer" },
+					{ text, richText, images, imageLinks: inputImageLinks, streamingBehavior: "steer", origin: "outside" },
 					{ clearEditor: false },
 				);
 				this.ctx.onInputCallback(submission);
@@ -2108,7 +2108,8 @@ export class InputController {
 			} else {
 				await this.ctx.withLocalSubmission(
 					text,
-					() => target.prompt(text, { streamingBehavior, images, richText }),
+					// Input to a child still cannot end its root-owned closure.
+					() => target.prompt(text, { streamingBehavior, images, richText, origin: "outside" }),
 					{
 						imageCount: images?.length ?? 0,
 						richText,
@@ -2320,7 +2321,14 @@ export class InputController {
 	handleDequeue(): void {
 		const popped = this.#popLastQueuedMessage();
 		if (!popped) {
-			this.ctx.showStatus("No queued messages to restore");
+			// Chips still listed (beyond live-steered ones) are tagged extension input, which the
+			// dequeue steps over so its tag is never lost.
+			const { steering, followUp, liveSteered } = this.ctx.viewSession.getQueuedMessages();
+			this.ctx.showStatus(
+				steering.length + followUp.length > liveSteered
+					? "Queued extension input keeps its tag and cannot be edited"
+					: "No queued messages to restore",
+			);
 			return;
 		}
 		// Drop only the popped message's local-submission signature; the messages
@@ -2423,6 +2431,7 @@ export class InputController {
 				richText,
 				optimistic: true,
 				propagateErrors: true,
+				origin: "outside",
 			});
 			if (!dispatched) restoreDraft();
 			return dispatched;
@@ -2553,6 +2562,7 @@ export class InputController {
 							imageLinks,
 							streamingBehavior: "followUp",
 							followUps,
+							origin: "outside",
 						}),
 					);
 				} else {
@@ -2565,6 +2575,7 @@ export class InputController {
 									richText: first!.richText,
 									streamingBehavior: "followUp",
 									followUps,
+									origin: "outside",
 								}),
 							{ imageCount: first!.images?.length ?? 0, richText: first!.richText },
 						);
@@ -2581,7 +2592,7 @@ export class InputController {
 				const item = messages[queuedCount]!;
 				await this.ctx.withLocalSubmission(
 					item.text,
-					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText }),
+					() => this.ctx.session.followUp(item.text, item.images, { richText: item.richText, origin: "outside" }),
 					{
 						imageCount: item.images?.length ?? 0,
 						richText: item.richText,
@@ -2759,7 +2770,12 @@ export class InputController {
 				await this.ctx.withLocalSubmission(
 					text,
 					() => {
-						const pending = this.ctx.session.prompt(text, { streamingBehavior: "followUp", images, richText });
+						const pending = this.ctx.session.prompt(text, {
+							streamingBehavior: "followUp",
+							images,
+							richText,
+							origin: "outside",
+						});
 						admitted();
 						return pending;
 					},
@@ -2778,7 +2794,7 @@ export class InputController {
 			await this.ctx.withLocalSubmission(
 				text,
 				() => {
-					const pending = this.ctx.session.prompt(text, { images, richText });
+					const pending = this.ctx.session.prompt(text, { images, richText, origin: "outside" });
 					admitted();
 					return pending;
 				},
@@ -2814,6 +2830,8 @@ export class InputController {
 		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
 		if (options?.abort) {
 			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: allQueued.length > 0 });
+			// Abort synchronously withdrew tagged input still shown as queue chips.
+			this.ctx.updatePendingMessagesDisplay();
 		}
 		return restored;
 	}

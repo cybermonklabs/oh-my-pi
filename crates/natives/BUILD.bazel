@@ -134,26 +134,21 @@ rust_binary(
     target_compatible_with = ["@platforms//os:macos"],
 )
 
-# The Linux addon's only export: the N-API entry point. Linked in place of
-# rustc's version script, which lists every #[no_mangle] function in the crate
-# graph (wasmtime's C API for tree-sitter, src/bundled_libc.rs). Generated
-# rather than checked in: next to the generated :syntax_set, rules_rust moves
-# source compile_data, so a source file's $(execpath) misses the action input.
+# The zig-linked Linux addon's only export: the N-API entry point. Linked in
+# place of rustc's version script, which lists every #[no_mangle] function in
+# the crate graph (wasmtime's C API for tree-sitter, src/bundled_libc.rs).
+# Generated rather than checked in: next to the generated :syntax_set,
+# rules_rust moves source compile_data, so a source file's $(execpath) misses
+# the action input.
 write_file(
     name = "exports_map",
     out = "exports.map",
     content = ["{ global: napi_register_module_v1; local: *; };"],
 )
 
-# The NAPI cdylib. build.rs is intentionally not wired in: napi_build::setup()
-# link args are hardcoded below, and the OAuth relay executable and the
-# `:syntax_set` genrule output are separate targets embedded as compile data.
-# TypeScript typedef regeneration stays a cargo-side dev flow
-# (`bun --cwd packages/natives run build:bindings`); index.js/index.d.ts are
-# committed, so artifact builds never need the napi CLI.
-rust_shared_library(
-    name = "pi_natives",
-    lint_config = "//bazel/lints:workspace_lints",
+# Share sources and embedded inputs, but choose the shell dependency per target.
+# rust_test(crate = ...) unions dependencies; it cannot replace the plain shell.
+_NATIVES_SOURCES = dict(
     srcs = glob(["src/**/*.rs"]),
     aliases = aliases(),
     compile_data = [
@@ -176,11 +171,12 @@ rust_shared_library(
         ],
         "//conditions:default": [":oauth_callback_relay"],
     }),
-    crate_features = [],
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True),
+    # napi derives class identity from the Cargo package name/version, also in tests.
+    version = "17.1.5",
     rustc_env = select({
         "@platforms//os:macos": {
+            "CARGO_PKG_NAME": "pi_natives",
             "OMP_APPLEFM_BRIDGE": "$(execpath :applefm_bridge)",
             "OMP_OAUTH_DARWIN_HELPER": "$(execpath :oauth_callback_darwin_helper)",
             "OMP_SYNTAX_SET": "$(execpath :syntax_set)",
@@ -189,11 +185,46 @@ rust_shared_library(
             "OMP_INPUT_RELEASE_HELPER": "$(execpath :input_release_helper)",
         },
         "//conditions:default": {
+            "CARGO_PKG_NAME": "pi_natives",
             "OMP_OAUTH_RELAY_BINARY": "$(execpath :oauth_callback_relay)",
             "OMP_SYNTAX_SET": "$(execpath :syntax_set)",
         },
     }),
     rustc_env_files = _DARWIN_RUSTC_ENV_FILES,
+)
+
+_NATIVES_WORKSPACE_DEPS = [
+    "//crates/ast",
+    "//crates/builtins",
+    "//crates/diff",
+    "//crates/edit",
+    "//crates/xfs",
+    "//crates/iso",
+    "//crates/predict",
+    "//crates/vcs",
+    "//crates/vfs",
+    "//crates/voice",
+    "//crates/web",
+    "//crates/vendor/napi",
+]
+
+# The NAPI cdylib. build.rs is intentionally not wired in: napi_build::setup()
+# link args are hardcoded below, and the OAuth relay executable and the
+# `:syntax_set` genrule output are separate targets embedded as compile data.
+# TypeScript typedef regeneration stays a cargo-side dev flow
+# (`bun --cwd packages/natives run build:bindings`); index.js/index.d.ts are
+# committed, so artifact builds never need the napi CLI.
+rust_shared_library(
+    name = "pi_natives",
+    lint_config = "//bazel/lints:workspace_lints",
+    srcs = _NATIVES_SOURCES["srcs"],
+    aliases = _NATIVES_SOURCES["aliases"],
+    compile_data = _NATIVES_SOURCES["compile_data"],
+    crate_features = [],
+    edition = _NATIVES_SOURCES["edition"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env = _NATIVES_SOURCES["rustc_env"],
+    rustc_env_files = _NATIVES_SOURCES["rustc_env_files"],
     rustc_flags = select({
         "@platforms//cpu:x86_64": _X64_RUSTC_FLAGS,
         "//conditions:default": [],
@@ -206,19 +237,26 @@ rust_shared_library(
         # -adhoc_codesign: linkers sign arm64 ad hoc by default but not
         # x86_64; every shipped darwin addon carries a signature.
         # -install_name: otherwise the addon's id is its sandbox output path.
-        # --version-script (linux): export only the N-API entry point. zig cc
-        # keeps the last version script it is given, so :exports_map replaces
-        # the one rustc writes; every other symbol (src/bundled_libc.rs, the
-        # wasm C API) becomes local and binds within the addon.
         "@platforms//os:macos": [
             "-Clink-arg=-Wl,-undefined,dynamic_lookup",
             "-Clink-arg=-Wl,-adhoc_codesign",
             "-Clink-arg=-Wl,-install_name,@rpath/libpi_natives.dylib",
         ],
-        "@platforms//os:linux": [
-            "-Clink-arg=-Wl,-z,nodelete",
-            "-Clink-arg=-Wl,--version-script=$(execpath :exports_map)",
-        ],
+        "@platforms//os:linux": ["-Clink-arg=-Wl,-z,nodelete"],
+        "//conditions:default": [],
+    }) + select({
+        # --version-script: export only the N-API entry point. zig cc keeps the
+        # last version script it is given, so :exports_map replaces the one
+        # rustc writes; every other symbol (src/bundled_libc.rs, the wasm C
+        # API) becomes local and binds within the addon. MODULE.bazel registers
+        # only libc-aware zig toolchains, so only platforms that pin one of
+        # these libcs (//bazel/platforms:linux-*) link with zig. Other Linux
+        # builds use the host cc toolchain, whose linker merges both scripts:
+        # GNU ld rejects a second anonymous script, and gold's
+        # --no-undefined-version check reports the entry point both name as
+        # undefined. Those links keep rustc's script alone, as cargo does.
+        "@zig_sdk//libc:gnu.2.17": ["-Clink-arg=-Wl,--version-script=$(execpath :exports_map)"],
+        "@zig_sdk//libc:musl": ["-Clink-arg=-Wl,--version-script=$(execpath :exports_map)"],
         "//conditions:default": [],
     }) + select({
         # musl defaults to +crt-static, under which rustc silently emits no
@@ -235,22 +273,8 @@ rust_shared_library(
         "//bazel/triples:aarch64-pc-windows-msvc": ["-Ctarget-feature=+crt-static"],
         "//conditions:default": [],
     }),
-    version = "17.1.5",
-    deps = all_crate_deps(normal = True) + [
-        "//crates/ast",
-        "//crates/builtins",
-        "//crates/diff",
-        "//crates/edit",
-        "//crates/xfs",
-        "//crates/iso",
-        "//crates/predict",
-        "//crates/shell",
-        "//crates/vcs",
-        "//crates/vfs",
-        "//crates/voice",
-        "//crates/web",
-        "//crates/vendor/napi",
-    ],
+    version = _NATIVES_SOURCES["version"],
+    deps = all_crate_deps(normal = True) + _NATIVES_WORKSPACE_DEPS + ["//crates/shell"],
 )
 
 rust_test(
@@ -266,13 +290,20 @@ rust_test(
 
 rust_test(
     name = "pi_natives_test",
-    crate = ":pi_natives",
-    edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + [
-        # dev-dependency on every platform (desktop_x11's pure keysym helpers
-        # compile under cfg(test) everywhere), but cargo-bazel folds it into
-        # the linux-only normal dep entry; restore it for the test build.
-        "@crates//:xkeysym",
-    ],
+    timeout = "long",
+    srcs = _NATIVES_SOURCES["srcs"],
+    aliases = _NATIVES_SOURCES["aliases"],
+    compile_data = _NATIVES_SOURCES["compile_data"],
+    crate_name = "pi_natives",
+    edition = _NATIVES_SOURCES["edition"],
+    proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
+    rustc_env = _NATIVES_SOURCES["rustc_env"],
+    rustc_env_files = _NATIVES_SOURCES["rustc_env_files"],
+    version = _NATIVES_SOURCES["version"],
+    deps = all_crate_deps(normal = True, normal_dev = True) + _NATIVES_WORKSPACE_DEPS + select({
+        "@platforms//os:linux": ["//crates/shell:shell_test_support"],
+        # xkeysym is a dev-dependency everywhere, but cargo-bazel folds it into
+        # the Linux normal deps. Add it only where the merged deps omit it.
+        "//conditions:default": ["//crates/shell", "@crates//:xkeysym"],
+    }),
 )

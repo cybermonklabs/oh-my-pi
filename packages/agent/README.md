@@ -345,6 +345,8 @@ const agent = new Agent({
 });
 ```
 
+Proxy streams use the standard assistant-event stream contract, including terminal errors and `result()`. Thinking durations and other final block metadata remain the server's values; the proxy does not measure client delivery time as model thinking. Dispatch holds still run before the proxy request is sent.
+
 ## Low-Level API
 
 For direct control without the Agent class:

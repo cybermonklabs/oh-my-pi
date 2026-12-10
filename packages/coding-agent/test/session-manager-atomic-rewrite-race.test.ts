@@ -5,6 +5,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageFullRead,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
@@ -15,11 +16,17 @@ import {
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
+	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import {
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	toToolResultPruneData,
+} from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
@@ -158,6 +165,30 @@ function branchTexts(entries: readonly SessionEntry[]): string[] {
 		return content.flatMap(part => (part.type === "text" ? [part.text] : []));
 	});
 }
+
+/** Parks atomic publishes until released and fails the next synchronous full rewrite, as a full disk would. */
+class FailingFencedRewriteStorage extends MemorySessionStorage {
+	readonly rewriteStarted = Promise.withResolvers<void>();
+	readonly allowRewrite = Promise.withResolvers<void>();
+	failNextSyncRewrite = false;
+
+	override async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		this.rewriteStarted.resolve();
+		await this.allowRewrite.promise;
+		await super.writeTextAtomic(path, content, options);
+	}
+
+	override writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		if (this.failNextSyncRewrite) {
+			this.failNextSyncRewrite = false;
+			throw new Error("ENOSPC: synthetic synchronous rewrite failure");
+		}
+		super.writeTextSync(path, content, options);
+	}
+}
+
+const userTurnsOf = (entries: readonly SessionEntry[]) =>
+	entries.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []));
 
 describe("SessionManager atomic rewrite fencing", () => {
 	it("keeps post-compaction appends on the current JSONL path", async () => {
@@ -316,13 +347,39 @@ describe("SessionManager atomic rewrite fencing", () => {
 		expect(storage.guardRejections).toBeGreaterThanOrEqual(1);
 		expect(storage.detachedLines).toEqual([]);
 	});
+
+	it("restores an append whose fenced synchronous rewrite failed before a later append extends the file", async () => {
+		const storage = new FailingFencedRewriteStorage();
+		const sessionManager = SessionManager.create("/cwd", "/sessions", storage);
+		sessionManager.appendMessage(assistant("seed response"));
+		sessionManager.appendMessage(userTurn("before rewrite"));
+		await sessionManager.flush();
+
+		// A maintenance rewrite holds the fence, so the next append is persisted
+		// only by a synchronous full rewrite, and that rewrite fails.
+		const rewritePublished = sessionManager.rewriteEntries();
+		await storage.rewriteStarted.promise;
+		storage.failNextSyncRewrite = true;
+		sessionManager.appendMessage(userTurn("fenced append"));
+		// Its successor is parented to the fenced append, so it must not land
+		// on the file until the fenced append is there too.
+		sessionManager.appendMessage(userTurn("after failed rewrite"));
+		storage.allowRewrite.resolve();
+		await rewritePublished;
+
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected session file");
+		const reloaded = await SessionManager.open(sessionFile, "/sessions", storage, {
+			initialCwd: "/cwd",
+			suppressBreadcrumb: true,
+		});
+		expect(userTurnsOf(reloaded.getEntries())).toEqual(["before rewrite", "fenced append", "after failed rewrite"]);
+		expect(userTurnsOf(reloaded.getBranch())).toEqual(["before rewrite", "fenced append", "after failed rewrite"]);
+		await sessionManager.close();
+	});
 });
 
 describe("SessionManager cross-process rewrite freshness", () => {
-	const userTurnsOf = (entries: readonly SessionEntry[]) =>
-		entries.flatMap(entry =>
-			entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
-		);
 	const before = "our turn before the conflict";
 	const ourTurnsAfter = Array.from({ length: 5 }, (_, turn) => `our turn ${turn} after the conflict`);
 
@@ -377,7 +434,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const storage = new FileSessionStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
 		// A writer without the ownership lease appends to the same file.
-		const theirs = await openFile(file, tempDir.path());
+		const theirs = await openFile(file, tempDir.path(), new UnleasedSessionStorage());
 		theirs.appendMessage(userTurn("durable second-writer turn"));
 		await theirs.close();
 		const { notices, errors } = watch(ours);
@@ -397,6 +454,53 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		await reopened.close();
 	});
 
+	// Another writer of the file (an older omp, a second process) appends the record of its own
+	// prune pass. If this regresses, the live session keeps a tool result in full that a reload of
+	// the same file shows pruned: it sends the stale result to the model, and `/dump anon` exports it.
+	it("blanks a tool result that another writer's prune record names, as a reload of the file does", async () => {
+		using tempDir = TempDir.createSync("@omp-session-rewrite-prune-");
+		const creator = SessionManager.create(tempDir.path(), tempDir.path(), new FileSessionStorage());
+		await creator.ensureOnDisk();
+		const contested = fileOf(creator);
+		creator.appendMessage(userTurn("list the files"));
+		const resultId = creator.appendMessage({
+			role: "toolResult",
+			toolCallId: "call_ls",
+			toolName: "bash",
+			content: [{ type: "text", text: "a.ts\nb.ts\nc.ts" }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		await creator.close();
+
+		const ours = await openFile(contested, tempDir.path());
+		const theirs = await openFile(contested, tempDir.path());
+		const notice = "[pruned: superseded listing]";
+		theirs.appendCustomEntry(
+			TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+			toToolResultPruneData([{ entryId: resultId, notice, prunedAt: 5 }]),
+		);
+		await theirs.close();
+		const resultOf = (manager: SessionManager) => {
+			const entry = manager.getEntry(resultId);
+			return entry?.type === "message" && entry.message.role === "toolResult"
+				? { content: entry.message.content, prunedAt: entry.message.prunedAt }
+				: undefined;
+		};
+
+		// The rewrite meets the record past what this manager wrote and keeps it.
+		await ours.rewriteEntries();
+		const live = resultOf(ours);
+		await ours.close();
+		const reloaded = await openFile(contested, tempDir.path());
+		try {
+			const pruned = { content: [{ type: "text" as const, text: notice }], prunedAt: 5 };
+			expect({ live, reloaded: resultOf(reloaded) }).toEqual({ live: pruned, reloaded: pruned });
+		} finally {
+			await reloaded.close();
+		}
+	});
+
 	/** Runs `race` just before each atomic publish to `raced`. */
 	class RacedStorage extends FileSessionStorage {
 		race: (() => void) | undefined;
@@ -413,7 +517,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const { file } = await createSession(tempDir.path());
 		const storage = new RacedStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
-		const theirs = await openFile(file, tempDir.path());
+		const theirs = await openFile(file, tempDir.path(), new UnleasedSessionStorage());
 		const racingTurns: string[] = [];
 		storage.raced = file;
 		storage.race = () => {
@@ -731,12 +835,14 @@ class CommitThenThrowIndexedBackend implements SessionStorageBackend {
 	async loadIndex(): Promise<[]> {
 		return [];
 	}
-	async readFull(): Promise<string | null> {
+
+	async readFull(): Promise<SessionStorageFullRead | null> {
 		if (this.#atomicWriteFailed) await this.newerWriteFinished.promise;
-		return this.content;
+		return this.content === null ? null : { text: this.content, title: undefined };
 	}
-	async readSlices(): Promise<[string, string]> {
-		return [this.content ?? "", this.content ?? ""];
+
+	async readSlices(): Promise<[string, string, undefined]> {
+		return [this.content ?? "", this.content ?? "", undefined];
 	}
 	async writeFull(_path: string, content: string): Promise<void> {
 		this.#writeCount++;

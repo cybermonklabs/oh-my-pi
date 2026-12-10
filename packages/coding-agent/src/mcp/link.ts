@@ -15,15 +15,20 @@ import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_CACHE_ONLY,
+	MCP_CREDENTIALS_METHOD,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
 	type McpAttachment,
 	type McpEra,
 	type McpHostAccess,
+	type McpResolveResult,
+	type McpRemoteSpec,
 	type McpServerSpec,
 	type McpUpstreamStatus,
 	mcpIdentity,
+	OmpMeta,
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
 import { MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPErrorCode, subscriptionIdOf, withRequestMeta } from "./protocol";
@@ -32,6 +37,7 @@ import {
 	type JsonRpcError,
 	MCPNotificationMethods,
 	type MCPRequestOptions,
+	type MCPToolDefinition,
 	type MCPRoot,
 	type MCPTransport,
 } from "./types";
@@ -62,6 +68,8 @@ export interface HostLinkOptions {
 	timeout?: number;
 	/** Where the units live; the process-wide host by default. */
 	access?: McpHostAccess;
+	/** Discovery and lists must not start or revalidate the upstream. */
+	cacheOnly?: boolean;
 }
 
 /** What a new attachment means for the link's owner. */
@@ -72,6 +80,8 @@ export interface HostLinkReattach {
 	 * one applies. False when the same unit was attached again.
 	 */
 	identityChanged: boolean;
+	/** The first attachment replaced tool-only availability with real discovery. */
+	seeded?: boolean;
 }
 
 interface PendingRequest {
@@ -80,6 +90,10 @@ interface PendingRequest {
 	onProgress?: MCPRequestOptions["onProgress"];
 	/** The host acknowledged this `subscriptions/listen`: it is a stream now and has no deadline. */
 	acknowledged?: () => void;
+	/** The attachment the request was written to: the only one that may ask credentials to resume it. */
+	attached: Attached;
+	/** Set by whoever waits for credentials to resume the request; called once it settled. */
+	ended?: () => void;
 }
 
 /** One attachment and the lines waiting for its tunnel to drain. */
@@ -89,6 +103,27 @@ interface Attached {
 	/** Unwritten lines in order; `id` names the request a line carries, so it can still be withdrawn. */
 	backlog: { line: string; id?: number }[];
 	draining: boolean;
+	/** Requests written to this attachment that have not settled. */
+	requests: number;
+	/**
+	 * The spec with the fresh credentials one of this attachment's requests
+	 * obtained to resume its stream, once the link moved its later work to
+	 * them. The attachment then only finishes the requests it carries and
+	 * closes after the last.
+	 */
+	refreshed?: McpRemoteSpec;
+}
+
+/** Who waits for a credential refresh of {@link HostLink}, whichever of them started it. */
+interface RefreshWaiters {
+	/** Ids of accepted requests whose resumption the server refused; created by the first of them. */
+	resumed?: Set<number>;
+	/**
+	 * A request the server refused outright joined. As in ordinary recovery,
+	 * the refresh then belongs to the link: it retargets even if that request
+	 * gave up meanwhile.
+	 */
+	reissue: boolean;
 }
 
 function isRequestId(value: unknown): value is string | number {
@@ -109,6 +144,8 @@ function abortReason(signal: AbortSignal): Error {
 
 /** {@link MCPTransport} over a tunnel to the MCP host unit of one server. */
 export class HostLink implements MCPTransport {
+	/** Remains dormant until a request other than a cache-only catalog read or list subscription. */
+	cacheOnly: boolean;
 	readonly #name: string;
 	readonly #instance: string;
 	readonly #roots: () => MCPRoot[];
@@ -129,8 +166,8 @@ export class HostLink implements MCPTransport {
 	#generation = 0;
 	/** Settles (never rejects) when the newest attachment being taken is decided; requests wait on it. */
 	#retaking: Promise<void> | undefined;
-	/** The credential refresh under way and the generation whose credentials were refused. */
-	#authRefresh: { generation: number; outcome: Promise<boolean> } | undefined;
+	/** The credential refresh under way, the generation whose credentials were refused, and who waits for it. */
+	#authRefresh: { generation: number; outcome: Promise<boolean>; waiters: RefreshWaiters } | undefined;
 	/** The era re-probe under way and the generation whose modern attachment was rejected. */
 	#eraRecovery: { generation: number; outcome: Promise<void> } | undefined;
 	/**
@@ -143,7 +180,16 @@ export class HostLink implements MCPTransport {
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
+	/** Credential resolution shared by requests making the dormant link live. */
+	#activating: Promise<void> | undefined;
+	#catalogSeed: MCPToolDefinition[] | undefined;
+	/** First-use calls wait for real discovery; the discovery requests themselves must not wait on it. */
+	#activationCatalog: Promise<void> | undefined;
 
+	/** Resolve live credentials before the first request that ends the link's dormancy is sent. */
+	onActivate?: () => void | Promise<void>;
+	/** Import an old catalog only after the host has no matching stored answer. */
+	onCatalogMiss?: () => MCPToolDefinition[] | undefined;
 	/** The link lost its attachment and could not take a new one. */
 	onClose?: () => void;
 	onError?: (error: Error) => void;
@@ -160,7 +206,10 @@ export class HostLink implements MCPTransport {
 	onReattach?: (change: HostLinkReattach) => void | Promise<void>;
 	/**
 	 * Called on a 401/403 from a remote server, at the era probe of an attach
-	 * or on a request; headers back retarget the link and retry once.
+	 * or on a request; headers back retarget the link and retry once. Also
+	 * called when the server refuses to resume the stream of a request it
+	 * accepted: the host resumes it with the headers back, and the link moves
+	 * its later requests to them while those in flight finish where they are.
 	 */
 	onAuthError?: () => Promise<Record<string, string> | null>;
 
@@ -172,6 +221,34 @@ export class HostLink implements MCPTransport {
 		this.#idleMs = options.idleMs;
 		this.#timeout = options.timeout;
 		this.#injectedAccess = options.access;
+		this.cacheOnly = options.cacheOnly ?? false;
+	}
+
+	/** Tool-only availability, without an attachment, era, capabilities or instructions. */
+	get catalogSeed(): MCPToolDefinition[] | undefined {
+		return this.#catalogSeed;
+	}
+
+	/** Import verified legacy tools into the host store without claiming a protocol attachment. */
+	async importCatalog(signal?: AbortSignal): Promise<MCPToolDefinition[] | undefined> {
+		signal?.throwIfAborted();
+		if (!this.cacheOnly) return undefined;
+		const seed = this.onCatalogMiss?.();
+		if (seed === undefined) return undefined;
+		const generation = this.#generation;
+		const access = this.#access ?? this.#injectedAccess ?? (await mcpHostAccess());
+		const result = await access.resolve({ ...this.#spec, cacheOnly: true, catalogSeed: seed }, signal);
+		this.#assertCurrent(generation);
+		signal?.throwIfAborted();
+		if (result.seed === undefined) return undefined;
+		const attached = this.#attached;
+		this.#attached = undefined;
+		this.#everAttached = false;
+		this.#catalogSeed = result.seed;
+		this.#failPending(this.#closedError("MCP catalog replaced by tool-only availability"));
+		attached?.host.tunnel.close();
+		attached?.host.release();
+		return result.seed;
 	}
 
 	get connected(): boolean {
@@ -216,7 +293,22 @@ export class HostLink implements MCPTransport {
 		params?: Record<string, unknown>,
 		options?: MCPRequestOptions,
 	): Promise<T> {
+		if (options?.signal?.aborted) throw abortReason(options.signal);
 		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
+		const meta = params?._meta;
+		if (this.cacheOnly && method !== LISTEN_METHOD && !(isRecord(meta) && meta[OmpMeta.cache] === MCP_CACHE_ONLY)) {
+			this.cacheOnly = false;
+			const activating = Promise.resolve()
+				.then(() => this.onActivate?.())
+				.catch(error => {
+					this.cacheOnly = true;
+					throw error;
+				})
+				.finally(() => {
+					if (this.#activating === activating) this.#activating = undefined;
+				});
+			this.#activating = activating;
+		}
 		const ran = { generation: this.#generation };
 		try {
 			return await this.#exchange<T>(method, params, options, deadline, ran);
@@ -324,8 +416,26 @@ export class HostLink implements MCPTransport {
 		});
 	}
 
-	#failPending(error: MCPTransportError): void {
-		for (const [, pending] of this.#pending) pending.reject(error);
+	/** Fail the requests in flight on `attached`, or on every attachment. */
+	#failPending(error: MCPTransportError, attached?: Attached): void {
+		for (const [, pending] of this.#pending) {
+			if (!attached || pending.attached === attached) pending.reject(error);
+		}
+	}
+
+	/**
+	 * Whether requests can still be written to `attached`: it is the current
+	 * attachment, or a retired one that still carries requests.
+	 */
+	#isOpen(attached: Attached): boolean {
+		return attached === this.#attached || (attached.refreshed !== undefined && attached.requests > 0);
+	}
+
+	/** Close `attached` once it is retired and its last request settled. */
+	#closeIfDone(attached: Attached): void {
+		if (!attached.refreshed || attached.requests > 0) return;
+		attached.host.tunnel.close();
+		attached.host.release();
 	}
 
 	/** @throws when `generation` was superseded: the caller's work is for an attachment nobody wants any more. */
@@ -346,7 +456,8 @@ export class HostLink implements MCPTransport {
 		this.#spec = spec;
 		const previous = this.#attached;
 		this.#attached = undefined;
-		this.#failPending(this.#closedError("MCP server connection was replaced"));
+		// Requests of an attachment retired by a resume refresh finish on their own unit.
+		if (previous) this.#failPending(this.#closedError("MCP server connection was replaced"), previous);
 		previous?.host.tunnel.close();
 		previous?.host.release();
 		await this.#retake(generation, undefined, signal, replaced, recovery, era);
@@ -371,8 +482,17 @@ export class HostLink implements MCPTransport {
 			this.#access = access;
 			this.#offReconnect = access.onReconnect(() => this.#hostReplaced());
 		}
-		const era = resolvedEra ?? (await this.#resolveEra(access, generation, signal, mayRefresh));
+		const resolved: McpResolveResult =
+			resolvedEra === undefined
+				? await this.#resolveEra(access, generation, signal, mayRefresh)
+				: { era: resolvedEra };
 		this.#assertCurrent(generation);
+		if (resolved.seed !== undefined) {
+			if (!this.cacheOnly) throw new Error("MCP host returned a tool-only catalog for a live connection");
+			this.#catalogSeed = resolved.seed;
+			return;
+		}
+		const era = resolved.era;
 		const spec = this.#spec;
 		const host = await access.attach(
 			{ spec, era, name: this.#name, instance: this.#instance, idleMs: this.#idleMs },
@@ -383,7 +503,7 @@ export class HostLink implements MCPTransport {
 			host.release();
 			this.#assertCurrent(generation);
 		}
-		const attached: Attached = { host, era, backlog: [], draining: false };
+		const attached: Attached = { host, era, backlog: [], draining: false, requests: 0 };
 		const decoder = new JsonLineDecoder();
 		this.#attached = attached;
 		this.#everAttached = true;
@@ -401,16 +521,16 @@ export class HostLink implements MCPTransport {
 		generation: number,
 		signal: AbortSignal | undefined,
 		mayRefresh: boolean,
-	): Promise<McpEra> {
+	): Promise<McpResolveResult> {
 		const spec = this.#spec;
 		try {
-			return (await access.resolve(spec, signal)).era;
+			return await access.resolve(this.cacheOnly ? { ...spec, cacheOnly: true } : spec, signal);
 		} catch (error) {
 			if (!mayRefresh || !isUnauthorized(error)) throw error;
 			const refreshed = await this.#refreshedSpec(generation, spec);
 			if (!refreshed) throw error;
 			this.#spec = refreshed;
-			return (await access.resolve(refreshed, signal)).era;
+			return access.resolve(refreshed, signal);
 		}
 	}
 
@@ -420,7 +540,7 @@ export class HostLink implements MCPTransport {
 	 * was pointed elsewhere while the owner resolved them: credentials obtained
 	 * for one server are never applied to another.
 	 */
-	async #refreshedSpec(generation: number, spec: McpServerSpec): Promise<McpServerSpec | undefined> {
+	async #refreshedSpec(generation: number, spec: McpServerSpec): Promise<McpRemoteSpec | undefined> {
 		const refresh = this.onAuthError;
 		if (!refresh || spec.transport === "stdio") return undefined;
 		const headers = await refresh();
@@ -461,12 +581,33 @@ export class HostLink implements MCPTransport {
 			this.#retaking = undefined;
 			// Compared after the attach: its era probe may have refreshed the credentials too.
 			const identityChanged = mcpIdentity(this.#spec) !== mcpIdentity(replaced);
+			const seeded = this.#catalogSeed !== undefined;
 			let reloaded: Promise<void> = Promise.resolve();
 			try {
-				reloaded = Promise.resolve(this.onReattach?.({ identityChanged }));
+				reloaded = Promise.resolve(
+					this.onReattach?.(seeded ? { identityChanged, seeded: true } : { identityChanged }),
+				);
 			} catch (error) {
 				logger.debug("MCP re-attach handler failed", { path: `mcp:${this.#name}`, error });
+				reloaded = Promise.reject(error);
 			}
+			if (seeded || this.#activationCatalog) {
+				this.#activationCatalog = reloaded;
+				void reloaded.then(
+					() => {
+						if (this.#activationCatalog !== reloaded) return;
+						this.#activationCatalog = undefined;
+						this.#catalogSeed = undefined;
+					},
+					() => {
+						if (this.#activationCatalog !== reloaded) return;
+						this.#activationCatalog = undefined;
+						this.cacheOnly = true;
+					},
+				);
+			}
+			// An ordinary re-attach does not await the owner's reload.
+			void reloaded.catch(() => {});
 			if (!recovery) return;
 			this.#recovering = generation;
 			const recovered = (): void => {
@@ -479,10 +620,17 @@ export class HostLink implements MCPTransport {
 	}
 
 	#lost(attached: Attached, reason: string | null): void {
-		if (this.#attached !== attached) return;
+		const current = this.#attached === attached;
+		// A replaced attachment carries nothing any more; a retired one, only what it still finishes.
+		if (!current && !attached.refreshed) return;
+		const error = this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost");
+		if (!current) {
+			this.#failPending(error, attached);
+			return;
+		}
 		const generation = ++this.#generation;
 		this.#attached = undefined;
-		this.#failPending(this.#closedError(reason ? `MCP host connection lost: ${reason}` : "MCP host connection lost"));
+		this.#failPending(error, attached);
 		void this.#retake(generation, attached, undefined, this.#spec, false).catch(() => {});
 	}
 
@@ -543,6 +691,10 @@ export class HostLink implements MCPTransport {
 			const id = message.id;
 			if (typeof message.method === "string") {
 				if (isRequestId(id)) {
+					if (message.method === MCP_CREDENTIALS_METHOD) {
+						void this.#answerCredentials(attached, id, message.params);
+						return;
+					}
 					// 2026-07-28 has no server-to-client requests; asks arrive as `input_required` results.
 					this.#writeLine(
 						attached,
@@ -554,7 +706,7 @@ export class HostLink implements MCPTransport {
 					);
 					return;
 				}
-				this.#notified(message.method, message.params);
+				this.#notified(attached, message.method, message.params);
 				return;
 			}
 			if (!isRequestId(id)) return;
@@ -581,7 +733,9 @@ export class HostLink implements MCPTransport {
 		return decodeHostError(rpc) ?? createMCPJsonRpcError(this.#kind, rpc);
 	}
 
-	#notified(method: string, params: unknown): void {
+	#notified(attached: Attached, method: string, params: unknown): void {
+		// A retired attachment only finishes its requests; its unit's status and notifications are not the link's.
+		if (attached !== this.#attached && method !== MCPNotificationMethods.PROGRESS) return;
 		if (method === MCP_STATUS_METHOD) {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
@@ -610,25 +764,120 @@ export class HostLink implements MCPTransport {
 
 	/**
 	 * Refresh the credentials the attachment of `generation` was refused with
-	 * and retarget to them: one recovery for every request refused on the same
-	 * credentials. False when nothing was refreshed.
+	 * and move the link to them: one recovery for every request refused on the
+	 * same credentials. False when nothing was refreshed.
+	 *
+	 * `resumed` is the id of an accepted request whose stream the server
+	 * refused to resume. How the link moves is decided when the credentials
+	 * arrive, not by which request asked first: while one of those requests
+	 * still waits, the link adopts them without failing anything in flight;
+	 * otherwise a refresh any refused request joined retargets as always. Only
+	 * a refresh that resumed requests alone asked for is dropped once all of
+	 * them settled: its credentials came too late.
 	 */
-	#refreshAuth(generation: number): Promise<boolean> {
+	#refreshAuth(generation: number, resumed?: number): Promise<boolean> {
 		// These credentials were minted by a recovery that is still under way; minting again would not end.
 		if (generation !== this.#generation || generation === this.#recovering) return Promise.resolve(false);
 		const running = this.#authRefresh;
-		if (running?.generation === generation) return running.outcome;
+		if (running?.generation === generation) {
+			if (resumed === undefined) running.waiters.reissue = true;
+			else (running.waiters.resumed ??= new Set()).add(resumed);
+			return running.outcome;
+		}
 		const spec = this.#spec;
+		const waiters: RefreshWaiters =
+			resumed === undefined ? { reissue: true } : { resumed: new Set([resumed]), reissue: false };
 		const outcome = (async () => {
 			const refreshed = await this.#refreshedSpec(generation, spec);
 			if (!refreshed) return false;
+			let resuming = false;
+			if (waiters.resumed) {
+				for (const id of waiters.resumed) resuming ||= this.#pending.has(id);
+			}
+			if (resuming) {
+				this.#adopt(refreshed);
+				return true;
+			}
+			if (!waiters.reissue) return false;
 			await this.#retarget(refreshed, undefined, true);
 			return true;
 		})().finally(() => {
 			if (this.#authRefresh?.outcome === outcome) this.#authRefresh = undefined;
 		});
-		this.#authRefresh = { generation, outcome };
+		this.#authRefresh = { generation, outcome, waiters };
 		return outcome;
+	}
+
+	/**
+	 * Move the link's later work to `spec`, credentials refreshed to resume a
+	 * request, without the retarget that fails what is in flight: requests
+	 * already written finish on the retired attachment, which closes after the
+	 * last of them. Its subscriptions end, as on any re-attach.
+	 */
+	#adopt(spec: McpRemoteSpec): void {
+		const replaced = this.#spec;
+		const previous = this.#attached;
+		const generation = ++this.#generation;
+		this.#spec = spec;
+		this.#attached = undefined;
+		if (previous) {
+			const listens: (string | number)[] = [];
+			for (const [id, pending] of this.#pending) {
+				if (pending.attached === previous && pending.acknowledged) listens.push(id);
+			}
+			const reason = "MCP server connection was replaced";
+			const ended = this.#closedError(reason);
+			for (const id of listens) this.#pending.get(id)?.reject(ended);
+			previous.refreshed = spec;
+			this.#closeIfDone(previous);
+			if (previous.requests > 0) {
+				for (const requestId of listens) {
+					this.#writeLine(
+						previous,
+						encodeJsonLine({ jsonrpc: "2.0", method: CANCELLED_METHOD, params: { requestId, reason } }),
+					);
+				}
+			}
+		}
+		void this.#retake(generation, undefined, undefined, replaced, true).catch(() => {});
+	}
+
+	/**
+	 * Answer the host's {@link MCP_CREDENTIALS_METHOD} about a request of
+	 * `attached`: `{ headers }` to resume its stream with, else `{}`.
+	 */
+	async #answerCredentials(attached: Attached, id: string | number, params: unknown): Promise<void> {
+		const requestId = isRecord(params) ? params.requestId : undefined;
+		const pending = typeof requestId === "number" ? this.#pending.get(requestId) : undefined;
+		let headers: Record<string, string> | undefined;
+		if (typeof requestId === "number" && pending?.attached === attached) {
+			try {
+				headers = await this.#resumeCredentials(requestId, pending);
+			} catch {
+				logger.debug("MCP credential refresh for a resume failed", { path: `mcp:${this.#name}` });
+			}
+		}
+		if (this.#isOpen(attached)) {
+			this.#writeLine(attached, encodeJsonLine({ jsonrpc: "2.0", id, result: headers ? { headers } : {} }));
+		}
+	}
+
+	/**
+	 * Headers to resume `pending`, the accepted request `id`, with: those its
+	 * attachment obtained already, else one refresh of the refused credentials
+	 * shared with every request refused on them. None when the request settles
+	 * first: credentials that come later are not sent for it, and adopted only
+	 * when another request still waits for them.
+	 */
+	async #resumeCredentials(id: number, pending: PendingRequest): Promise<Record<string, string> | undefined> {
+		const attached = pending.attached;
+		if (!attached.refreshed) {
+			if (attached !== this.#attached) return undefined;
+			const ended = Promise.withResolvers<boolean>();
+			pending.ended = () => ended.resolve(false);
+			if (!(await Promise.race([this.#refreshAuth(this.#generation, id), ended.promise]))) return undefined;
+		}
+		return this.#pending.get(id) === pending ? attached.refreshed?.headers : undefined;
 	}
 
 	/**
@@ -699,8 +948,17 @@ export class HostLink implements MCPTransport {
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
+		if (this.#activating) await this.#awaitShared(this.#activating, signal, deadline.timeoutMs, startedAt);
 		// A newer attachment may start being taken while this one is awaited.
 		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		if (
+			this.#activationCatalog &&
+			method !== "server/discover" &&
+			method !== "tools/list" &&
+			method !== LISTEN_METHOD
+		) {
+			await this.#awaitShared(this.#activationCatalog, signal, deadline.timeoutMs, startedAt);
+		}
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);
@@ -742,13 +1000,17 @@ export class HostLink implements MCPTransport {
 			timer = undefined;
 			signal?.removeEventListener("abort", onAbort);
 			this.#pending.delete(id);
+			pending.ended?.();
+			attached.requests--;
+			this.#closeIfDone(attached);
 			if (error) reject(error);
 			else resolve(value as T);
 			return true;
 		};
 
 		const sendCancellation = (reason: string): void => {
-			if (!sent || this.#attached !== attached) return;
+			// A retired attachment that carries nothing else is closed, which cancels everything on it.
+			if (!sent || !this.#isOpen(attached)) return;
 			// Still waiting for the tunnel: withdraw it, so the host never runs what its caller gave up on.
 			const queued = attached.backlog.findIndex(entry => entry.id === id);
 			if (queued !== -1) {
@@ -778,7 +1040,8 @@ export class HostLink implements MCPTransport {
 			}, delay);
 		};
 
-		this.#pending.set(id, {
+		const pending: PendingRequest = {
+			attached,
 			onProgress: progressSink
 				? progress => {
 						if (timer) armTimer();
@@ -799,7 +1062,9 @@ export class HostLink implements MCPTransport {
 			reject: error => {
 				settle(error);
 			},
-		});
+		};
+		this.#pending.set(id, pending);
+		attached.requests++;
 		if (isMCPTimeoutEnabled(deadline.timeoutMs)) armTimer();
 		signal?.addEventListener("abort", onAbort, { once: true });
 

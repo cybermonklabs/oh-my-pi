@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { revisionAtLeast } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
@@ -122,7 +123,7 @@ export async function fetchGeminiModels(
 
 		let payload: unknown;
 		try {
-			payload = await response.json();
+			payload = await readJsonInSlices(response);
 		} catch {
 			return null;
 		}

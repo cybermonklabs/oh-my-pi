@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import {
 	createSurface,
 	For,
@@ -23,6 +23,7 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
+import { logger } from "@oh-my-pi/pi-utils";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
 
 interface Harness {
@@ -49,6 +50,7 @@ interface Harness {
 
 const harnesses: Harness[] = [];
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const h of harnesses.splice(0)) {
 		// No test leaves the terminal with a frame it refused.
 		expect(h.tern.errors).toEqual([]);
@@ -1514,5 +1516,80 @@ describe("native events", () => {
 			["text", "main/0", "replace", "A"],
 			["text", "main/1", "replace", "B"],
 		]);
+	});
+});
+
+describe("accepting a dismissal frame", () => {
+	it("waits through credit blocking and the dismissal's acknowledgement", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const shown = signal(true);
+		const body = signal("one");
+		const h = await mount(
+			() => ({ main: <text text={body} />, layer: <Show when={shown}>{() => <text text="Paused" />}</Show> }),
+			{ credits: 1, autoAck: false },
+		);
+		h.tern.ackAll();
+		h.settle();
+		body.set("two");
+		h.settle();
+		const before = h.frames();
+		shown.set(false);
+		let accepted = false;
+		const wait = h.backend.accepted().then(() => {
+			accepted = true;
+		});
+		await Promise.resolve();
+		expect(h.frames()).toBe(before);
+		expect(accepted).toBe(false);
+		h.tern.ackAll();
+		h.settle();
+		expect(h.frames()).toBeGreaterThan(before);
+		await Promise.resolve();
+		expect(accepted).toBe(false);
+		h.tern.ackAll();
+		h.settle();
+		await wait;
+		expect(accepted).toBe(true);
+		h.clock.advance(5_000);
+		expect(warn).not.toHaveBeenCalledWith(
+			expect.stringContaining("terminal did not take a frame"),
+			expect.anything(),
+		);
+	});
+
+	it("ends a dismissal wait after the stall span when no ack arrives", async () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const shown = signal(true);
+		const h = await mount(() => ({ layer: <Show when={shown}>{() => <text text="Paused" />}</Show> }), {
+			credits: 1,
+			autoAck: false,
+		});
+		shown.set(false);
+		const wait = h.backend.accepted();
+		h.clock.advance(5_000);
+		h.settle();
+		await wait;
+		expect(warn).toHaveBeenCalledWith("TSP: terminal did not take a frame within the stall span; continuing", {
+			sf: "s:t",
+			s: h.tern.frames.at(-1)!.s,
+			acked: 0,
+		});
+	});
+
+	it("does not wait for frames sent after the dismissal", async () => {
+		const body = signal("Paused");
+		const h = await mount(() => ({ main: <text text={body} /> }), { credits: 4, autoAck: false });
+		h.tern.ackAll();
+		h.settle();
+		body.set("dismissed");
+		const wait = h.backend.accepted();
+		h.settle();
+		const dismissal = h.tern.frames.at(-1)!;
+		body.set("later");
+		h.settle();
+		expect(h.tern.frames.at(-1)!.s).toBeGreaterThan(dismissal.s);
+		h.fire({ ev: "ack", sf: dismissal.sf, s: dismissal.s });
+		await wait;
+		expect(h.backend.unacknowledged).toBeGreaterThan(0);
 	});
 });

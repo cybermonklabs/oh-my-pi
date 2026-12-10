@@ -12,6 +12,7 @@
  * their session identity colour (`agent-identity.ts`).
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspAgentProps, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
@@ -190,7 +191,7 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 					max: progress.retryState.maxAttempts,
 					age: Math.max(0, nowMs - progress.retryState.startedAtMs),
 					delay: progress.retryState.delayMs,
-					error: sanitizeText(progress.retryState.errorMessage),
+					error: sanitizeText(httpErrorReason(progress.retryState.errorMessage)),
 				}
 			: null;
 	const failure = progress.retryFailure;
@@ -226,7 +227,7 @@ function progressAgent(progress: AgentProgress, state: DescribeState, depth: num
 			{progress.resolvedModelRoute ? <NoteText message={progress.resolvedModelRoute} token="dim" /> : undefined}
 			{!running && failure
 				? errorLine(
-						`auto-retry gave up after ${failure.attempt} ${pluralize("attempt", failure.attempt)}: ${sanitizeText(failure.errorMessage)}`,
+						`auto-retry gave up after ${failure.attempt} ${pluralize("attempt", failure.attempt)}: ${sanitizeText(httpErrorReason(failure.errorMessage))}`,
 					)
 				: undefined}
 			{nestedAgents(progress, state, depth)}
@@ -285,9 +286,11 @@ function resultAgent(result: SingleResult, state: DescribeState, depth: number):
 			{result.resolvedModelRoute ? <NoteText message={result.resolvedModelRoute} token="dim" /> : undefined}
 			{aborted && result.abortReason ? errorLine(sanitizeText(result.abortReason)) : undefined}
 			{outcome.missingYield ? errorLine(outcome.missingYield, "warning") : undefined}
-			{result.error ? errorLine(sanitizeText(result.error)) : undefined}
+			{result.error && (!result.retryFailure || state.expanded) ? errorLine(sanitizeText(result.error)) : undefined}
 			{result.retryFailure
-				? errorLine(`auto-retry gave up: ${sanitizeText(result.retryFailure.errorMessage)}`)
+				? errorLine(
+						`auto-retry gave up after ${result.retryFailure.attempt} ${pluralize("attempt", result.retryFailure.attempt)}: ${sanitizeText(httpErrorReason(result.retryFailure.errorMessage))}`,
+					)
 				: undefined}
 			{structured !== undefined ? (
 				<json value={structured} open={1} />

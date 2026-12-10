@@ -17,12 +17,13 @@ import {
 	isEexist,
 	isEnoent,
 	isPidAlive,
+	isRecord,
 	logger,
 	postmortem,
 	toError,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
-import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
+import { daemonEnvFromParent, resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -111,6 +112,43 @@ interface PendingRequest {
 	reject: (error: Error) => void;
 	timer: NodeJS.Timeout;
 	removeAbort?: () => void;
+}
+
+/** Validate the optional kernel identity carried by a unit snapshot. */
+function validateUnitProcessStart(unit: unknown): void {
+	if (!isRecord(unit)) return;
+	const mark = unit.processStart;
+	if (mark !== undefined && (typeof mark !== "string" || mark.length === 0)) {
+		throw new Error("unit.processStart must be a non-empty string");
+	}
+}
+
+/** Validate process identity and launch timing without interpreting module-owned payloads. */
+function validateDaemonResultProcessFields(op: DaemonOp["op"], result: unknown): void {
+	if (!isRecord(result)) return;
+	const age = result.launchedMsAgo;
+	if (op === "open" && age !== undefined && (typeof age !== "number" || !Number.isFinite(age))) {
+		throw new Error("result.launchedMsAgo must be a finite number");
+	}
+	switch (op) {
+		case "list":
+			if (Array.isArray(result.units)) {
+				for (const unit of result.units) validateUnitProcessStart(unit);
+			}
+			return;
+		case "open":
+		case "describe":
+		case "stop":
+		case "detach":
+		case "restart":
+		case "mode":
+		case "logs":
+		case "wait":
+		case "send":
+		case "attach":
+		case "register":
+			validateUnitProcessStart(result.unit);
+	}
 }
 
 /**
@@ -211,7 +249,12 @@ function dial(): Promise<IpcConnection> {
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const cwd = spawn.cwd ?? daemonDir();
-	const env = workerEnvFromParent();
+	// These identify the endpoint the client already selected, even when a
+	// project dotenv supplied the directory inputs removed from the base env.
+	const env = daemonEnvFromParent({
+		[DAEMON_DIR_ENV]: path.resolve(daemonDir()),
+		[DAEMON_TCP_ENV]: process.env[DAEMON_TCP_ENV] ?? "",
+	});
 	if (process.platform === "win32") {
 		const [application, ...args] = spawn.cmd;
 		spawnBreakaway({ application, args, env, cwd });
@@ -603,6 +646,12 @@ class DaemonConnection implements DaemonClient {
 					settle(new DaemonRejectedError(response.error));
 					return;
 				}
+				try {
+					validateDaemonResultProcessFields("attach", response.result);
+				} catch (error) {
+					settle(toError(error));
+					return;
+				}
 				const opened = new Tunnel((response.result as DaemonResult<"attach">).unit, conn);
 				tunnel = opened;
 				// Synchronously, inside the line callback: every later byte belongs to the unit.
@@ -731,7 +780,8 @@ class DaemonConnection implements DaemonClient {
 	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
-		const deadline = Date.now() + START_TIMEOUT_MS;
+		// Monotonic clock: a wall-clock step neither holds the wait past START_TIMEOUT_MS nor ends it early.
+		const deadline = performance.now() + START_TIMEOUT_MS;
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
@@ -742,14 +792,17 @@ class DaemonConnection implements DaemonClient {
 				lastError = toError(error);
 				// Starting a daemon cannot make a denied endpoint accessible.
 				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
-				if (mode === "start" && (launchCheckedAt === undefined || Date.now() - launchCheckedAt >= RESPAWN_MS)) {
+				if (
+					mode === "start" &&
+					(launchCheckedAt === undefined || performance.now() - launchCheckedAt >= RESPAWN_MS)
+				) {
 					// A recent failed start (ours or any other caller's) holds back the next one.
 					const failure = await readStartFailure();
 					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
-					launchCheckedAt = Date.now();
+					launchCheckedAt = performance.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
 					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
 				}
@@ -764,7 +817,7 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			if (performance.now() >= deadline) throw unreachableError(lastError);
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
@@ -1005,12 +1058,30 @@ class DaemonConnection implements DaemonClient {
 			return;
 		}
 		if ("ev" in message) {
+			try {
+				switch (message.ev) {
+					case "unit":
+					case "completed":
+					case "notify":
+						validateUnitProcessStart(message.unit);
+				}
+			} catch (error) {
+				logger.warn("Ignoring invalid daemon event", { error: toError(error).message });
+				return;
+			}
 			this.#onEvent(message);
 			return;
 		}
 		const pending = this.#pending.get(message.id);
 		if (!pending) {
 			if (!this.#abandonedOpens.delete(message.id)) return;
+			if (message.ok) {
+				try {
+					validateDaemonResultProcessFields("open", message.result);
+				} catch (error) {
+					logger.warn("Invalid abandoned daemon open result", { error: toError(error).message });
+				}
+			}
 			// The caller gave up, but the daemon granted the lease: give it back or it lives as long as this connection.
 			const lease = message.ok ? (message.result as OpenResult).lease : undefined;
 			if (lease !== undefined) {
@@ -1024,8 +1095,14 @@ class DaemonConnection implements DaemonClient {
 		this.#updateRef();
 		clearTimeout(pending.timer);
 		pending.removeAbort?.();
-		if (message.ok) pending.resolve(message.result);
-		else pending.reject(new DaemonRejectedError(message.error));
+		if (message.ok) {
+			try {
+				validateDaemonResultProcessFields(pending.op, message.result);
+				pending.resolve(message.result);
+			} catch (error) {
+				pending.reject(toError(error));
+			}
+		} else pending.reject(new DaemonRejectedError(message.error));
 	}
 
 	#onEvent(event: DaemonEvent): void {
@@ -1296,20 +1373,22 @@ const SMOKE_DAEMON_EXIT_MS = 10_000;
  * Point every daemon use of this process at a fresh private runtime dir (and
  * off any `OMP_DAEMON_TCP`), for the distribution smoke test. The returned
  * cleanup closes the shared client, shuts that daemon down, restores the
- * environment, and removes the dir.
+ * environment, and removes the private root with its runtime dir and sidecar.
  */
 export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-daemon-smoke-"));
+	const runtimeDir = path.join(root, "daemon");
+	await fs.mkdir(runtimeDir);
 	const previousDir = process.env[DAEMON_DIR_ENV];
 	const previousTcp = process.env[DAEMON_TCP_ENV];
 	await closeDaemonClient();
-	process.env[DAEMON_DIR_ENV] = root;
+	process.env[DAEMON_DIR_ENV] = runtimeDir;
 	delete process.env[DAEMON_TCP_ENV];
 	return async () => {
 		await closeDaemonClient();
 		// The probe follows the env: once something else repointed it, the daemon
 		// it would reach is not this one, and shutting that down is never ours to do.
-		if (process.env[DAEMON_DIR_ENV] === root) {
+		if (process.env[DAEMON_DIR_ENV] === runtimeDir) {
 			const probe = await probeDaemon();
 			if (probe) {
 				const { pid } = probe.welcome.daemon;
@@ -1322,8 +1401,8 @@ export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> 
 				}
 				// The daemon acknowledges before it exits; on Windows its open files
 				// keep the dir busy until it is gone.
-				const deadline = Date.now() + SMOKE_DAEMON_EXIT_MS;
-				while (isPidAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
+				const deadline = performance.now() + SMOKE_DAEMON_EXIT_MS;
+				while (isPidAlive(pid) && performance.now() < deadline) await Bun.sleep(25);
 			}
 			if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
 			else process.env[DAEMON_DIR_ENV] = previousDir;

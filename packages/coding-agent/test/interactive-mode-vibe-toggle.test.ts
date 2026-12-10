@@ -270,9 +270,9 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const suspend = vi.spyOn(registry, "suspendScope");
 		const terminate = vi.spyOn(registry, "killAll");
 		const rehydrate = registry.rehydrate.bind(registry);
-		let rehydrateModel: string | undefined;
+		let rehydrateModel: string[] | undefined;
 		vi.spyOn(registry, "rehydrate").mockImplementation(async parent => {
-			rehydrateModel = parent.getActiveModelString?.();
+			rehydrateModel = parent.getRequestedModelPatterns?.();
 			return rehydrate(parent);
 		});
 
@@ -299,8 +299,8 @@ describe("InteractiveMode vibe mode toggle", () => {
 		expect(suspend).toHaveBeenCalledTimes(1);
 		expect(terminate).not.toHaveBeenCalled();
 		expect(vibeEntryCount(h.session.sessionManager)).toBe(1);
-		// Workers resolve against the reopened session's active model, not the settings default.
-		expect(rehydrateModel).toBe(`${h.model.provider}/${h.model.id}`);
+		// Workers resolve against the reopened session's requested model, not the settings default.
+		expect(rehydrateModel).toEqual([`${h.model.provider}/${h.model.id}`]);
 	});
 
 	// A source in vibe takes the teardown path that keeps the reduced live set, so re-entry must take

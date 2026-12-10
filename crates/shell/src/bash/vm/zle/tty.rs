@@ -32,6 +32,8 @@ pub struct Tty {
 	home:        Home,
 	/// Display bytes not written yet (zsh's buffered `shout`).
 	pub out:     Vec<u8>,
+	/// The last chunk handed to the terminal's writer thread.
+	mark:        Option<crate::bash::Mark>,
 	/// zsh `eofchar`: the terminal's EOF character while editing.
 	pub eofchar: Option<u8>,
 	/// zsh `zsetterm` is in effect (the terminal is in ZLE's modes).
@@ -54,6 +56,7 @@ impl Clone for Tty {
 			file:    self.file.clone(),
 			home:    self.home.clone(),
 			out:     Vec::new(),
+			mark:    None,
 			eofchar: self.eofchar,
 			raw:     self.raw,
 			fetch:   self.fetch,
@@ -103,6 +106,7 @@ impl Tty {
 			file,
 			home,
 			out: Vec::new(),
+			mark: None,
 			eofchar: None,
 			raw: false,
 			fetch: false,
@@ -205,21 +209,53 @@ impl Tty {
 		Some((usize::from(info.cols), usize::from(info.rows)))
 	}
 
+	/// Display bytes are not out yet: queued, or taken by the terminal's
+	/// writer thread and not settled ([`Self::flush`]).
+	pub const fn pending(&self) -> bool {
+		!self.out.is_empty() || self.mark.is_some()
+	}
+
 	/// Queue display bytes.
 	pub fn put(&mut self, bytes: &[u8]) {
 		self.out.extend_from_slice(bytes);
 	}
 
-	/// Write what is queued; the wait key while the terminal will not
-	/// take more. A write error drops the bytes (zsh ignores them too).
+	/// Write and settle queued display bytes before the editor proceeds.
+	/// A write error drops the bytes, as zsh does.
 	pub fn flush(&mut self, k: &Kernel) -> Option<WaitKey> {
 		let mut tcx = Context::from_waker(&k.waker);
 		let mut off = 0;
-		while off < self.out.len() {
-			match self.file.poll_write(&mut tcx, &self.out[off..]) {
-				Poll::Ready(Ok(n)) if n > 0 => off += n,
+		loop {
+			if let Some(mark) = &self.mark {
+				let Poll::Ready(settled) = self
+					.file
+					.poll_settle_marked(&mut tcx, std::slice::from_ref(mark))
+				else {
+					self.out.drain(..off);
+					return Some(WaitKey::Write { fd: FD });
+				};
+				self.mark = None;
+				if settled.is_err() {
+					self.out.clear();
+					return None;
+				}
+			}
+			if off == self.out.len() {
+				self.out.clear();
+				return self
+					.file
+					.poll_settle(&mut tcx)
+					.is_pending()
+					.then_some(WaitKey::Write { fd: FD });
+			}
+			match self.file.poll_write_marked(&mut tcx, &self.out[off..]) {
+				Poll::Ready(Ok((n, mark))) if n > 0 => {
+					off += n;
+					self.mark = mark;
+				},
 				Poll::Ready(_) => {
-					off = self.out.len();
+					self.out.clear();
+					return None;
 				},
 				Poll::Pending => {
 					self.out.drain(..off);
@@ -227,8 +263,6 @@ impl Tty {
 				},
 			}
 		}
-		self.out.clear();
-		None
 	}
 
 	/// One byte typed, if one is there (`Ok(None)`: nothing yet, the

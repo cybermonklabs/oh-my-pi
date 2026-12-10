@@ -3,13 +3,25 @@
  * fork/resume rebuilt a divergent prefix and cold-missed the prompt cache. A from-disk rebuild must match live state.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AdvisorOutputQuarantinedError, AdvisorRuntime } from "@oh-my-pi/pi-coding-agent/advisor/runtime";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { loadSessionMessagesReadOnly } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	FileSessionStorage,
+	type SessionStorageWriteOptions,
+	type SessionStorageWriter,
+	type WriteTextAtomicOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
+import type { SessionBridgeClient } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
+import { SessionPublisher } from "@oh-my-pi/pi-coding-agent/thread/session-publisher";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -41,10 +53,62 @@ const grepCall = (id: string, pattern: string) =>
 const pruned = (message: AgentMessage) =>
 	({ ...message, content: [{ type: "text", text: USELESS_NOTICE }], prunedAt: Date.now() }) as AgentMessage;
 
-function resultText(messages: AgentMessage[]): string | undefined {
-	const message = messages.find(candidate => candidate.role === "toolResult" && candidate.toolCallId === BIG_CALL_ID);
+function resultText(messages: readonly AgentMessage[], toolCallId = BIG_CALL_ID): string | undefined {
+	const message = messages.find(candidate => candidate.role === "toolResult" && candidate.toolCallId === toolCallId);
 	const block = message?.role === "toolResult" ? message.content.find(part => part.type === "text") : undefined;
 	return block?.type === "text" ? block.text : undefined;
+}
+
+/**
+ * File storage that counts the bytes the session layer hands it — whole-body
+ * publishes plus appended lines — and can fail one append, the way a full or
+ * read-only disk refuses a write.
+ */
+class InstrumentedFileSessionStorage extends FileSessionStorage {
+	bytesWritten = 0;
+	/** The next appended line containing this text throws instead of landing. */
+	failNextAppendContaining: string | undefined;
+
+	override writeTextSync(filePath: string, content: string, options?: SessionStorageWriteOptions): void {
+		this.bytesWritten += Buffer.byteLength(content, "utf8");
+		super.writeTextSync(filePath, content, options);
+	}
+
+	override writeTextAtomic(filePath: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
+		this.bytesWritten += Buffer.byteLength(content, "utf8");
+		return super.writeTextAtomic(filePath, content, options);
+	}
+
+	override openWriter(
+		filePath: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+	): SessionStorageWriter {
+		const writer = super.openWriter(filePath, options);
+		const admit = (line: string): void => {
+			const marker = this.failNextAppendContaining;
+			if (marker !== undefined && line.includes(marker)) {
+				this.failNextAppendContaining = undefined;
+				throw new Error("injected append failure");
+			}
+			this.bytesWritten += Buffer.byteLength(line, "utf8");
+		};
+		return {
+			append: line => {
+				admit(line);
+				return writer.append(line);
+			},
+			appendSync: line => {
+				admit(line);
+				if (!writer.appendSync) throw new Error("file writer lost appendSync");
+				writer.appendSync(line);
+			},
+			flush: () => writer.flush(),
+			flushSync: () => writer.flushSync?.(),
+			isOpen: () => writer.isOpen(),
+			close: () => writer.close(),
+			getError: () => writer.getError(),
+		};
+	}
 }
 
 afterEach(async () => {
@@ -54,7 +118,8 @@ afterEach(async () => {
 
 /** Session whose only prune candidate is a big useless result inside the cache-warm window. */
 function setup() {
-	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
+	const storage = new InstrumentedFileSessionStorage();
+	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path(), storage);
 	[
 		user(FIRST_PROMPT),
 		grepCall(BIG_CALL_ID, "TODO"),
@@ -74,7 +139,7 @@ function setup() {
 		},
 	});
 	session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-	return { session, sessionManager, advisorModel };
+	return { session, sessionManager, storage, advisorModel };
 }
 
 /** Commits a turn outside the agent loop (no advisor review); its agent end runs the prune pass. */
@@ -101,36 +166,145 @@ function runtimeOver(snapshotMessages: () => AgentMessage[], prompt = async (_in
 }
 
 describe("AgentSession per-turn prune persistence", () => {
-	it("persists the pruned rewrite so a from-disk rebuild matches the live context", async () => {
+	async function rebuiltResultText(
+		sessionManager: SessionManager,
+		toolCallId = BIG_CALL_ID,
+	): Promise<string | undefined> {
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		const reloaded = await SessionManager.open(sessionFile, harnessDir().path());
+		return resultText(reloaded.buildSessionContext().messages, toolCallId);
+	}
+
+	async function wholeFileReaderTexts(
+		sessionManager: SessionManager,
+		toolCallId = BIG_CALL_ID,
+	): Promise<Record<string, string | undefined>> {
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		const root = harnessDir().path();
+		const forked = await SessionManager.forkFrom(sessionFile, root, path.join(root, "fork"), undefined, {
+			copyArtifacts: false,
+			suppressBreadcrumb: true,
+		});
+		const parentFile = path.join(root, "export", "parent.jsonl");
+		fs.mkdirSync(path.join(root, "export", "parent"), { recursive: true });
+		fs.copyFileSync(sessionFile, path.join(root, "export", "parent", "Helper.jsonl"));
+		const subSession = (await collectSubSessions(parentFile)).Helper;
+		if (!subSession) throw new Error("Expected the copied session as an exported subagent transcript");
+		const exported = subSession.entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		return {
+			resume: await rebuiltResultText(sessionManager, toolCallId),
+			fork: resultText(forked.buildSessionContext().messages, toolCallId),
+			readOnly: resultText(await loadSessionMessagesReadOnly(sessionFile), toolCallId),
+			htmlSubSession: resultText(exported, toolCallId),
+		};
+	}
+
+	it("persists the prune so every whole-file reader rebuilds the live context", async () => {
 		const { session, sessionManager } = setup();
 		await commitTurn(session);
 		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
 
 		await sessionManager.flush();
-		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
-		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+		expect(await wholeFileReaderTexts(sessionManager)).toEqual({
+			resume: USELESS_NOTICE,
+			fork: USELESS_NOTICE,
+			readOnly: USELESS_NOTICE,
+			htmlSubSession: USELESS_NOTICE,
+		});
 	});
 
-	it("settles the run and restores the result when persisting the prune fails", async () => {
-		const { session, sessionManager } = setup();
-		const rewrite = vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("rewrite failed"));
+	it("replaces already-published worker transcript entries when a turn prunes them in place", async () => {
+		const { session } = setup();
+		const notify = vi.fn();
+		const publisher = new SessionPublisher(session, { remote: { notify } } as unknown as SessionBridgeClient);
+		try {
+			publisher.watch(true);
+			expect(notify).toHaveBeenCalledWith(
+				"view",
+				session.instanceKey,
+				expect.anything(),
+				expect.objectContaining({ entries: expect.any(Array) }),
+				expect.anything(),
+			);
+			expect(resultText(session.buildTranscriptSessionContext().messages)).toBe(BIG_TEXT);
+			notify.mockClear();
+
+			await commitTurn(session);
+			publisher.flush();
+
+			expect(notify).toHaveBeenCalledWith(
+				"entries",
+				session.instanceKey,
+				expect.objectContaining({
+					kind: "replace",
+					entries: expect.arrayContaining([
+						expect.objectContaining({
+							type: "message",
+							message: expect.objectContaining({
+								role: "toolResult",
+								toolCallId: BIG_CALL_ID,
+								content: [{ type: "text", text: USELESS_NOTICE }],
+							}),
+						}),
+					]),
+				}),
+			);
+		} finally {
+			publisher.close();
+		}
+	});
+
+	it("persists a prune in bytes that do not grow with the transcript", async () => {
+		const { session, sessionManager, storage } = setup();
+		const lateCallId = "call-late-useless";
+		for (let i = 0; i < 4; i++) {
+			sessionManager.appendMessage(user(`history line ${i}\n`.repeat(50_000)));
+			sessionManager.appendMessage(say(`Noted part ${i}.`));
+		}
+		sessionManager.appendMessage(grepCall(lateCallId, "FIXME"));
+		sessionManager.appendMessage(toolResult(lateCallId, "grep", "late match\n".repeat(20000), true));
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		await sessionManager.flush();
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		expect(fs.statSync(sessionFile).size).toBeGreaterThan(2 * 1024 * 1024);
+
+		storage.bytesWritten = 0;
+		await commitTurn(session);
+		await sessionManager.flush();
+
+		expect(resultText(session.agent.state.messages, lateCallId)).toBe(USELESS_NOTICE);
+		expect(storage.bytesWritten).toBeLessThan(fs.statSync(sessionFile).size);
+		expect(await rebuiltResultText(sessionManager, lateCallId)).toBe(USELESS_NOTICE);
+	});
+
+	it("settles the run and lands the prune durably after its write fails", async () => {
+		const { session, sessionManager, storage } = setup();
+		storage.failNextAppendContaining = "tool_result_prune";
+		const persistenceErrors: string[] = [];
+		const unsubscribePersistence = sessionManager.onPersistenceError(error => persistenceErrors.push(error.message));
 		const settles: string[] = [];
-		const notices: string[] = [];
 		session.subscribeRunState(state => settles.push(state));
 		session.subscribe(event => {
 			if (event.type === "agent_end" || event.type === "agent_pause") settles.push(event.type);
-			if (event.type === "notice") notices.push(event.message);
 		});
-		await commitTurn(session);
+		try {
+			await commitTurn(session);
 
-		// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
-		expect(rewrite).toHaveBeenCalledTimes(1);
-		expect(settles).toEqual(["running", "idle", "agent_end"]);
-		expect(notices.some(message => message.includes("rewrite failed"))).toBe(true);
-		// The blanked result was restored: live context matches durable history.
-		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
-		const entry = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
-		expect(entry).toMatchObject({ message: { content: [{ type: "text", text: BIG_TEXT }], prunedAt: undefined } });
+			// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
+			expect(settles).toEqual(["running", "idle", "agent_end"]);
+			expect(persistenceErrors).toEqual(["injected append failure"]);
+			expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
+
+			// The next entry recovers the store, and the file then rebuilds to the live (pruned) context.
+			sessionManager.appendCustomEntry("prune-persistence-probe");
+			await sessionManager.flush();
+			expect(await rebuiltResultText(sessionManager)).toBe(USELESS_NOTICE);
+		} finally {
+			unsubscribePersistence();
+		}
 	});
 
 	/** Advisor enabled; `reviewedTurn` runs a real primary turn (advisor delta + prune pass). */

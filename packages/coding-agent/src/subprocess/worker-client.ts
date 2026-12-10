@@ -16,7 +16,8 @@ import {
 	WhichCachePolicy,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
-import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
+import { NATIVES_DIR_HANDOFF_ENV_KEY, nativesDirHandoff, nativesDirHandoffDir } from "@oh-my-pi/pi-natives/natives-dir";
+import { filterChildShellEnv, setLaunchNativesDir, stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 
@@ -128,6 +129,17 @@ export function resolveExecutablePath(): string {
 }
 
 /**
+ * Bun's own `.env` loading, off for subprocess workers and the shared daemon a
+ * non-compiled omp starts (a compiled binary is built with it off). Such a child gets its
+ * environment from its parent (the values Bun loaded at the parent's start included, for a
+ * worker) and applies omp's own `.env` files itself (`@oh-my-pi/pi-utils/env`) after it resolves
+ * the natives directory; Bun's would apply the `.env` of whatever directory the child starts in
+ * before any omp code runs, so the child would start with values its parent never gave it, and
+ * refuse its parent's natives-directory handoff.
+ */
+const NO_BUN_ENV_FILE = "--no-env-file";
+
+/**
  * Resolve the command that re-enters this CLI's entrypoint: the compiled
  * binary itself, or the runtime plus the declared worker-host entry. Used by
  * the TUI `/restart` relaunch; workers go through {@link resolveWorkerSpawnCmd},
@@ -219,31 +231,67 @@ export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?:
 	if (isCompiledBinary()) return { cmd: [executable, workerArg], cwd };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
-		return { cmd: [executable, hostEntry, workerArg], cwd };
+		return { cmd: [executable, NO_BUN_ENV_FILE, hostEntry, workerArg], cwd };
 	}
 	const packageRoot = path.resolve(import.meta.dir, "..", "..");
-	return { cmd: [executable, "src/cli.ts", workerArg], cwd: packageRoot };
+	return { cmd: [executable, NO_BUN_ENV_FILE, "src/cli.ts", workerArg], cwd: packageRoot };
 }
 
 /**
- * Snapshot the parent environment for the child. `process.env` carries
- * `undefined` slots that `Bun.spawn` rejects, so filter them out; an optional
- * `overlay` (e.g. the tiny-model device/dtype vars) wins over inherited keys.
+ * Hand this process's natives directory, or `dir`, to `env`, the whole environment of a child
+ * that is omp and that this process starts itself. The handoff names this process as the
+ * child's parent and records the child's values of the directory rule's inputs, so a program
+ * the child starts, with the same environment or its own, does not take it.
  */
-export function workerEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
+function withNativesDirHandoff(env: Record<string, string>, dir?: string): Record<string, string> {
+	env[NATIVES_DIR_HANDOFF_ENV_KEY] = nativesDirHandoff(env, { parent: process.pid, dir });
+	return env;
+}
+
+/**
+ * Complete environment for an ordinary child. Keep the launch PI_NATIVES_DIR,
+ * allow explicit overrides, and never pass omp's private directory handoff.
+ * Inherited Git repository-location overrides are removed; explicit ones win.
+ */
+export function commandEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
 	const base = $env as Record<string, string | undefined>;
 	const merged: Record<string, string> = {};
 	for (const key in base) {
 		const value = base[key];
 		if (typeof value === "string") merged[key] = value;
 	}
-	// Inherited repo-location overrides must not reach a worker or the PTY
-	// daemons it hosts (issue #11082); an explicit overlay still wins below.
 	stripGitRepoLocationEnv(merged);
+	setLaunchNativesDir(merged);
 	if (overlay) {
 		for (const key in overlay) merged[key] = overlay[key];
 	}
+	delete merged[NATIVES_DIR_HANDOFF_ENV_KEY];
 	return merged;
+}
+
+/** An omp subprocess additionally inherits this process's frozen natives directory. */
+export function workerEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
+	return withNativesDirHandoff(commandEnvFromParent(overlay));
+}
+
+/**
+ * The shared omp daemon starts with a command's environment, not the spawning
+ * project's dotenv values, and inherits the caller's resolved natives directory.
+ * Every program it later starts receives its requesting client's complete env.
+ */
+export function daemonEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
+	return withNativesDirHandoff(Object.assign(filterChildShellEnv($env), overlay));
+}
+
+/**
+ * Reissue an omp child's handoff with its actual spawning daemon as parent.
+ * Unlike the old broker, the unified daemon never merges its own environment:
+ * specEnv is the complete environment supplied by the requesting client.
+ * An ordinary child has no handoff and keeps that environment unchanged.
+ */
+export function managedChildEnv(specEnv: Record<string, string>): Record<string, string> {
+	const dir = nativesDirHandoffDir(specEnv[NATIVES_DIR_HANDOFF_ENV_KEY]);
+	return dir ? withNativesDirHandoff({ ...specEnv }, dir) : specEnv;
 }
 
 /**
@@ -270,9 +318,8 @@ export function nativeLibraryPathOverlay(
 
 /**
  * Env for an ONNX inference worker: the parent env plus the native library
- * path. Only these workers get it — the daemon spawns user PTY sessions
- * and eval kernels through {@link workerEnvFromParent}, and rewriting the
- * loader search path of arbitrary user commands risks a `GLIBCXX` mismatch.
+ * path. Ordinary commands and services use command environments instead, so
+ * this never rewrites their loader search path and risks a GLIBCXX mismatch.
  */
 export function inferenceWorkerEnv(overlay?: Record<string, string>): Record<string, string> {
 	return workerEnvFromParent({ ...nativeLibraryPathOverlay($env, process.platform), ...overlay });

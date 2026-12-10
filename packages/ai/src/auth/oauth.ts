@@ -116,15 +116,16 @@ export class OAuthAccounts implements OAuthApi {
 		// Stamp the interactive-login instant: providers with an absolute grant
 		// lifetime (Anthropic) need it to surface re-login deadlines, and token
 		// refreshes only ever merge over this credential without clearing it.
+		const storedAs = def.storeCredentialsAs ?? provider;
 		const newCredential: OAuthCredential = {
 			type: "oauth",
 			...result,
 			authorizedAt: Date.now(),
+			...(storedAs !== provider ? { loginProvider: provider } : {}),
 		};
 		// Use pool.upsertOAuth to upsert the new credential.
 		// Any legacy api_key rows from older versions will be cleaned up so they do not
 		// shadow the new OAuth row, while preserving other active OAuth credentials.
-		const storedAs = def.storeCredentialsAs ?? provider;
 		const credentialId = await this.#deps.pool.upsertOAuth(storedAs, newCredential);
 		// Re-login is the recovery path once the account's entitlement changed:
 		// verdicts against the old authorization must not outlive it.
@@ -137,6 +138,26 @@ export class OAuthAccounts implements OAuthApi {
 			orgId: newCredential.orgId,
 			orgName: newCredential.orgName,
 		};
+	}
+
+	/** Revoke an active login when supported, then remove it or retire its failure-disabled tombstone. */
+	async signOut(
+		provider: string,
+		credentialId: number,
+		options: OAuthSignOutOptions = {},
+	): Promise<OAuthSignOutResult> {
+		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
+		const signOut = getProviderDefinition(provider)?.signOut;
+		let signOutError: string | undefined;
+		if (signOut && credential?.type === "oauth") {
+			try {
+				await signOut(credential, { signal: options.signal });
+			} catch (error) {
+				signOutError = error instanceof Error ? error.message : String(error);
+			}
+		}
+		const removed = await this.#deps.pool.removeById(provider, credentialId);
+		return signOutError === undefined ? { removed } : { removed, signOutError };
 	}
 
 	/**
@@ -156,26 +177,6 @@ export class OAuthAccounts implements OAuthApi {
 	 * Rejects with {@link AIError.OAuthRefreshUnavailableError} (transient,
 	 * retryable) when a retryable refresh failure left no usable credential.
 	 */
-	async signOut(
-		provider: string,
-		credentialId: number,
-		options: OAuthSignOutOptions = {},
-	): Promise<OAuthSignOutResult> {
-		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
-		if (!credential) return { removed: false };
-		const signOut = getProviderDefinition(provider)?.signOut;
-		let signOutError: string | undefined;
-		if (signOut && credential.type === "oauth") {
-			try {
-				await signOut(credential, { signal: options.signal });
-			} catch (error) {
-				signOutError = error instanceof Error ? error.message : String(error);
-			}
-		}
-		const removed = await this.#deps.pool.removeById(provider, credentialId);
-		return signOutError === undefined ? { removed } : { removed, signOutError };
-	}
-
 	async access(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<OAuthAccess | undefined> {
 		// Runtime / config overrides intentionally short-circuit OAuth: when the
 		// user has pinned an API key, they expect the OAuth identity to be

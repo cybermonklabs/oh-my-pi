@@ -10,7 +10,9 @@
  * worker is running: launches follow it instead of starting another. A finished attempt
  * at a version holds off the next for {@link RETRY_AFTER_MS}; a failed one falls back to
  * the startup notice. Running sessions keep their files: binary installs rename the
- * running `omp.exe` aside and natives load from per-version copies under `~/.omp/natives/`.
+ * running `omp.exe` aside. On Windows, native packages stage each install's addon
+ * under `<natives directory>/<version>-<leaf digest prefix>/`, leaving the package
+ * copy free for bun or npm to replace during an update.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";

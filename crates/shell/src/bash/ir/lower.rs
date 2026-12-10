@@ -125,6 +125,12 @@ fn lower_command(
 		let idx = l.str(&w.bash_msg);
 		l.emit(Opcode::Warn, idx, w.line, w.line);
 	}
+	if mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		zsh_tails(cc.list(), &mut l.unit.tails);
+		l.unit.tails.sort_unstable();
+	} else {
+		bash_tails(cc.list(), &mut l.unit.tails);
+	}
 	l.list(cc.list())?;
 	l.emit(Opcode::End, 0, 0, 0);
 	match replay_id {
@@ -133,6 +139,98 @@ fn lower_command(
 		_ => l.unit.seal_from(l.source_hash),
 	}
 	Ok(l.unit)
+}
+
+/// bash's command that it runs with `exec` and no fork when this complete
+/// command ends the `-c` string (`evalstring.c` `should_suppress_fork`,
+/// `can_optimize_connection`): the simple command with no redirection that
+/// ends the list, a pipeline of its own (no `!`, `time` or second stage)
+/// that ends its and-or list, not run in the background; after an earlier
+/// item only when `;` or a newline ends that one and the command is its
+/// and-or list alone (`connection(earlier, this, ';')`). bash forks a
+/// compound command's last command, but for a `( … )`'s: the same rule picks
+/// the command that may run in the subshell's process (`evalstring.c`
+/// `optimize_subshell_command`, `optimize_connection_fork`), there with no
+/// trap that counts when it runs. Node ids into `out`.
+fn bash_tails(list: st::List<'_>, out: &mut Vec<u32>) {
+	let items = list.items();
+	let Some(item) = items.last() else {
+		return;
+	};
+	let ao = item.and_or();
+	let background = |sep| matches!(sep, syn::Sep::Amp | syn::Sep::Disown);
+	if background(item.sep())
+		|| (items.len() > 1
+			&& items
+				.get(items.len() - 2)
+				.is_some_and(|earlier| background(earlier.sep()) || ao.rest().len() != 0))
+	{
+		return;
+	}
+	let p = ao.rest().last().map_or_else(|| ao.first(), |(_, p)| p);
+	if p.bang() || p.time().is_some() {
+		return;
+	}
+	if let Some(cmd) = p.stages().one()
+		&& let st::CommandKind::Simple(_) = cmd.kind()
+		&& cmd.redirs().is_empty()
+	{
+		out.push(cmd.id().0);
+	}
+}
+
+/// zsh's `last1` (`execlist`, `execpline`, `execcmd`): what of `list` zsh
+/// runs in place of itself when `list` is the last it runs. The last list
+/// item, unless it runs in the background; of its and-or list, the last
+/// pipeline, when that has one stage and no `!` or `time`; that command if
+/// it is simple, else on into the body of a `{ }`, the always-list of a `try`
+/// (`exectry`; not its try-list), the body of a `( … )` (whose node goes in
+/// too: zsh runs it without a fork), of every branch of an `if` (not a
+/// condition), of each `case` arm that ends with `;;` (`;&` and `;|` run on)
+/// and of a `for` over words (`execfor`: on its last word only, which the
+/// run decides, [`crate::bash::vm`]'s `no_fork`; not `for ((…))`). Node ids
+/// into `out`.
+fn zsh_tails(list: st::List<'_>, out: &mut Vec<u32>) {
+	let Some(item) = list.items().into_iter().next_back() else {
+		return;
+	};
+	if matches!(item.sep(), syn::Sep::Amp | syn::Sep::Disown) {
+		return;
+	}
+	let ao = item.and_or();
+	let p = ao.rest().last().map_or_else(|| ao.first(), |(_, p)| p);
+	if p.bang() || p.time().is_some() {
+		return;
+	}
+	let Some(cmd) = p.stages().one() else {
+		return;
+	};
+	match cmd.kind() {
+		st::CommandKind::Simple(_) => out.push(cmd.id().0),
+		st::CommandKind::Brace(body) => zsh_tails(body, out),
+		st::CommandKind::Subshell(body) => {
+			out.push(cmd.id().0);
+			zsh_tails(body, out);
+		},
+		st::CommandKind::If(i) => {
+			for arm in i.arms() {
+				zsh_tails(arm.body, out);
+			}
+			if let Some(body) = i.else_body() {
+				zsh_tails(body, out);
+			}
+		},
+		st::CommandKind::Case(c) => {
+			for arm in c.arms() {
+				if arm.term() == syn::CaseTerm::Break {
+					zsh_tails(arm.body(), out);
+				}
+			}
+		},
+		st::CommandKind::Try(t) => zsh_tails(t.always(), out),
+		st::CommandKind::For(f) => zsh_tails(f.body(), out),
+		_ => {},
+	}
 }
 
 /// Lower a word parsed at run time (`parse_text`: here-document bodies,
@@ -419,6 +517,39 @@ fn take_body(unit: Unit, root: u32) -> Option<Unit> {
 	None
 }
 
+/// The `time` of a `( … )`, which bash runs in the subshell's fork: the
+/// fork is made before any `time_command` (`execute_cmd.c`:683, :807), and
+/// `execute_in_subshell` makes the subshell's own redirections, then gives
+/// `CMD_TIME_PIPELINE` and `CMD_TIME_POSIX` to the command inside it
+/// (`execute_cmd.c`:1781). So the times are taken and reported in the fork:
+/// after its redirections (`time ( … ) 2> e` reports into `e`, and one that
+/// fails leaves no report), with the fork's `TIMEFORMAT`, before its EXIT
+/// trap. bash mode only; zsh times the job.
+#[derive(Clone, Copy)]
+struct ForkTime {
+	/// `time -p`.
+	posix: bool,
+	/// The timed pipeline's node (the `TimeStart` and `TimeEnd` ops').
+	node:  u32,
+}
+
+/// The and-or list a `( … )`'s body is when it is one `( … )` alone
+/// (`( ( … ) 2> e )`, `( ! ( … ) )`): `execute_in_subshell` gives the
+/// outer `( … )`'s `time` to that command, which forks again, so the time
+/// moves on into the inner fork.
+fn lone_subshell(body: st::List<'_>) -> Option<st::AndOr<'_>> {
+	let item = body.items().one()?;
+	if matches!(item.sep(), syn::Sep::Amp | syn::Sep::Disown) {
+		return None;
+	}
+	let ao = item.and_or();
+	if ao.rest().len() > 0 {
+		return None;
+	}
+	let stage = ao.first().stages().one()?;
+	matches!(stage.kind(), st::CommandKind::Subshell(_)).then_some(ao)
+}
+
 struct Lower {
 	unit:          Unit,
 	source_hash:   blake3::Hasher,
@@ -432,6 +563,11 @@ struct Lower {
 	lines:         Lines,
 	/// Depth of condition contexts.
 	cond:          u32,
+	/// The next pipeline lowered is a background job's whole command
+	/// whose `!` does not invert the job's status (bash clears
+	/// `CMD_INVERT_RETURN` in an asynchronous child; zsh does not invert an
+	/// untimed one): it is lowered without its `Not`.
+	async_bang:    bool,
 	features:      syn::Features,
 	/// Lowering run-time parsed text (`lower_text`) outside any command
 	/// substitution body: its words are [`WordKind::Text`] (no tilde
@@ -504,6 +640,7 @@ impl Lower {
 			base,
 			lines: Lines::default(),
 			cond: 0,
+			async_bang: false,
 			features,
 			text: false,
 		}
@@ -579,6 +716,17 @@ impl Lower {
 					self.unit.ops[at as usize].flags |= Op::DISOWN;
 				}
 				let entry = self.here();
+				// bash and zsh do not apply a background job's `!` to the job's
+				// status (bash's asynchronous child clears `CMD_INVERT_RETURN`,
+				// `execute_cmd.c:1597`); zsh 5.9 inverts a timed one.
+				let first = ao.first();
+				self.async_bang =
+					ao.rest().len() == 0 && first.bang() && !(zsh && first.time().is_some());
+				// The shell still takes that `!` when `extdebug` skips the job
+				// before it forks: the `Spawn` says the job had one.
+				if self.async_bang {
+					self.unit.ops[at as usize].flags |= Op::NEGATED;
+				}
 				self.and_or(ao)?;
 				self.emit(Opcode::SubExit, 0, 0, ao_id);
 				let end = self.here();
@@ -621,18 +769,37 @@ impl Lower {
 	}
 
 	fn pipeline(&mut self, p: st::Pipeline<'_>) -> R {
+		self.pipeline_in(p, None)
+	}
+
+	/// `outer`: the `time` of the `( … )` whose whole body this pipeline is
+	/// ([`lone_subshell`]), which bash passes on to this pipeline's own `( … )`.
+	fn pipeline_in(&mut self, p: st::Pipeline<'_>, outer: Option<ForkTime>) -> R {
+		let async_bang = std::mem::take(&mut self.async_bang);
 		let pid = p.id().0;
 		self.node(p.id(), NodeKind::Pipeline, p.span());
-		let time = p.time();
-		if time.is_some() {
-			self.emit(Opcode::TimeStart, 0, 0, pid);
+		let own = p.time().map(|t| ForkTime { posix: t.posix, node: pid });
+		// bash sets an outer `time`'s flags on a command that already has
+		// its own: one report, in `time -p`'s format if either asks for it.
+		let time = match (outer, own) {
+			(Some(o), Some(t)) => Some(ForkTime { posix: o.posix || t.posix, ..o }),
+			(o, t) => o.or(t),
+		};
+		let stages = p.stages();
+		let lone = stages.one();
+		let fork = time.filter(|_| {
+			self.unit.mode.dialect() != crate::bash::ids::Dialect::Zsh
+				&& lone.is_some_and(|s| matches!(s.kind(), st::CommandKind::Subshell(_)))
+		});
+		let here = time.filter(|_| fork.is_none());
+		if let Some(t) = here {
+			self.emit(Opcode::TimeStart, 0, 0, t.node);
 		}
 		if p.bang() {
 			self.cond += 1;
 		}
-		let stages = p.stages();
-		if let Some(stage) = stages.one() {
-			self.command(stage)?;
+		if let Some(stage) = lone {
+			self.command_in(stage, fork)?;
 		} else {
 			let spawn = self.unit.spawns.len() as u32;
 			self.unit.spawns.push(SpawnIr {
@@ -654,10 +821,15 @@ impl Lower {
 		}
 		if p.bang() {
 			self.cond -= 1;
-			self.emit(Opcode::Not, 0, 0, pid);
+			// A background job's own `!` pipeline still runs as a condition
+			// (errexit stays off in it, bash's `CMD_IGNORE_RETURN`), but its
+			// status is not inverted ([`Self::async_bang`]).
+			if !async_bang {
+				self.emit(Opcode::Not, 0, 0, pid);
+			}
 		}
-		if let Some(t) = time {
-			self.emit(Opcode::TimeEnd, 0, u32::from(t.posix), pid);
+		if let Some(t) = here {
+			self.emit(Opcode::TimeEnd, 0, u32::from(t.posix), t.node);
 		}
 		Ok(())
 	}
@@ -670,6 +842,12 @@ impl Lower {
 	}
 
 	fn command(&mut self, cmd: st::Command<'_>) -> R {
+		self.command_in(cmd, None)
+	}
+
+	/// `time`: the `time` bash moves into the fork of the `( … )` that
+	/// `cmd` is ([`ForkTime`]).
+	fn command_in(&mut self, cmd: st::Command<'_>, time: Option<ForkTime>) -> R {
 		let id = cmd.id().0;
 		let redirs = cmd.redirs();
 		if let st::CommandKind::Simple(s) = cmd.kind() {
@@ -689,7 +867,7 @@ impl Lower {
 			let r = self.redir_list(redirs)?;
 			Some(self.emit(Opcode::Redir, r, 0, id))
 		};
-		self.compound(cmd)?;
+		self.compound(cmd, time)?;
 		if let Some(at) = redir {
 			self.emit(Opcode::PopRedir, 0, 0, id);
 			let after = self.here();
@@ -698,7 +876,7 @@ impl Lower {
 		Ok(())
 	}
 
-	fn compound(&mut self, cmd: st::Command<'_>) -> R {
+	fn compound(&mut self, cmd: st::Command<'_>, time: Option<ForkTime>) -> R {
 		let id = cmd.id().0;
 		let (cid, cspan) = (cmd.id(), cmd.span());
 		match cmd.kind() {
@@ -711,6 +889,17 @@ impl Lower {
 			},
 			st::CommandKind::Subshell(body) => {
 				self.node(cid, NodeKind::Subshell, cspan);
+				// bash may run the simple command that ends the list with
+				// `exec` in the subshell's process ([`Unit::tails`]).
+				if self.unit.mode.dialect() == crate::bash::ids::Dialect::Bash {
+					let mut tail = Vec::new();
+					bash_tails(body, &mut tail);
+					for node in tail {
+						if let Err(at) = self.unit.tails.binary_search(&node) {
+							self.unit.tails.insert(at, node);
+						}
+					}
+				}
 				self.emit(Opcode::Enter, 0, 0, id);
 				let spawn = self.unit.spawns.len() as u32;
 				self.unit.spawns.push(SpawnIr {
@@ -720,7 +909,7 @@ impl Lower {
 				});
 				self.emit(Opcode::Spawn, spawn, 0, id);
 				let entry = self.here();
-				self.list(body)?;
+				self.subshell_body(body, time)?;
 				self.emit(Opcode::SubExit, 0, 0, id);
 				let end = self.here();
 				let s = &mut self.unit.spawns[spawn as usize];
@@ -1008,6 +1197,23 @@ impl Lower {
 		Ok(())
 	}
 
+	/// A `( … )`'s body, run in its fork. The `( … )`'s `time` ([`ForkTime`])
+	/// times the body there, or passes on to a body that is one `( … )`
+	/// alone ([`lone_subshell`]), as `list` would lower it.
+	fn subshell_body(&mut self, body: st::List<'_>, time: Option<ForkTime>) -> R {
+		let Some(t) = time else {
+			return self.list(body);
+		};
+		if let Some(ao) = lone_subshell(body) {
+			self.node(ao.id(), NodeKind::AndOr, ao.span());
+			return self.pipeline_in(ao.first(), Some(t));
+		}
+		self.emit(Opcode::TimeStart, 0, 0, t.node);
+		self.list(body)?;
+		self.emit(Opcode::TimeEnd, 0, u32::from(t.posix), t.node);
+		Ok(())
+	}
+
 	/// Compile a function body (a compound command) defined by the command
 	/// with node `root`: a unit sharing this unit's source and node ids.
 	fn func_body(&mut self, root: u32, cmd: st::Command<'_>) -> Result<Unit, &'static str> {
@@ -1036,6 +1242,7 @@ impl Lower {
 			base:          self.base,
 			lines:         self.lines.clone(),
 			cond:          0,
+			async_bang:    false,
 			features:      self.features,
 			text:          false,
 		};
@@ -1415,30 +1622,11 @@ impl Lower {
 		}
 	}
 
-	/// `$(< file)`: flag the body's lone `Exec` ([`Op::CAT`]) when it has
-	/// no words, no assignments and one `<` on fd 0.
+	/// `$(< file)`: flag the body's lone `Exec` ([`Op::CAT`],
+	/// [`Unit::cat_exec`]).
 	fn mark_cat(&mut self, entry: u32) {
-		let ops = &self.unit.ops;
-		let (Some(op), Some(next)) = (ops.get(entry as usize), ops.get(entry as usize + 1)) else {
-			return;
-		};
-		if op.code != Opcode::Exec || next.code != Opcode::SubExit {
-			return;
-		}
-		let cmd = &self.unit.cmds[op.a as usize];
-		let lone_input = cmd
-			.redirs
-			.and_then(|l| self.unit.redirs.get(l as usize))
-			.is_some_and(
-				|rs| matches!(rs.as_slice(), [r] if r.op == RedirKind::In && r.fd == RedirFdIr::Default),
-			);
-		let empty = self
-			.unit
-			.lists
-			.get(cmd.words as usize)
-			.is_none_or(Vec::is_empty);
-		if lone_input && empty && cmd.assigns.is_empty() {
-			self.unit.ops[entry as usize].flags |= Op::CAT;
+		if let Some(pc) = self.unit.cat_exec(entry) {
+			self.unit.ops[pc as usize].flags |= Op::CAT;
 		}
 	}
 

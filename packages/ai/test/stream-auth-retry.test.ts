@@ -318,13 +318,8 @@ describe("streamSimple resolver auth retry", () => {
 
 	const CYBER =
 		"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
-	it.each([
-		["usage failures", errorMessage("You have hit your ChatGPT usage limit (pro plan). Try again later.", 429)],
-		[
-			"Codex cyber-policy denials",
-			errorMessage(CYBER, undefined, classify(new Error(CYBER), "openai-codex-responses")),
-		],
-	])("rotates through every distinct sibling on replay-safe %s", async (_, failure) => {
+	it("rotates through every distinct sibling on replay-safe usage failures", async () => {
+		const failure = errorMessage("You have hit your ChatGPT usage limit (pro plan). Try again later.", 429);
 		const pool = ["credential-A", "credential-B", "credential-C", "credential-D"];
 		const attempts = provider(key => (key === "credential-D" ? "ok" : failure));
 		let sibling = 0;
@@ -333,6 +328,25 @@ describe("streamSimple resolver auth retry", () => {
 		expect(keysOf(attempts)).toEqual(pool);
 		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false, true, true, true]);
 		expect(eventTypes).toEqual(OK_EVENTS);
+	});
+
+	// A cyber-policy refusal flags the request's content, not the credential that sent it: each copy sent
+	// again adds a refusal to the organization's record, so no sibling credential may receive it.
+	it.each([
+		["an in-stream Codex error event", undefined],
+		["an HTTP 400 body", 400],
+		["an HTTP 403 body", 403],
+	] as const)("sends a cyber-policy refusal from %s once and rotates to no sibling", async (_name, errorStatus) => {
+		const failure = errorMessage(CYBER, errorStatus, classify(new Error(CYBER), "openai-codex-responses"));
+		const pool = ["credential-A", "credential-B", "credential-C", "credential-D"];
+		const attempts = provider(key => (key === "credential-D" ? "ok" : failure));
+		let sibling = 0;
+		const { result, contexts, eventTypes } = await run(ctx => (ctx.error === undefined ? pool[0] : pool[++sibling]));
+		expect(result?.stopReason).toBe("error");
+		expect(result?.errorMessage).toContain("code=cyber_policy");
+		expect(keysOf(attempts)).toEqual(["credential-A"]);
+		expect(contexts.map(ctx => ctx.lastChance)).toEqual([false]);
+		expect(eventTypes).toEqual(["start", "error"]);
 	});
 
 	it.each([true, false])("hands rotation the failed turn's model scope (scoped: %p)", async scoped => {

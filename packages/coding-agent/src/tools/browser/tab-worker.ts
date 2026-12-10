@@ -1993,6 +1993,14 @@ const PAGE_DIALOG_LOOK_INTERVAL_MS = 500;
 /** How long a run's end waits on its last look for in-page dialogs. */
 const FINAL_PAGE_DIALOG_LOOK_MS = 300;
 
+/** Test hook: awaited in an inline run just before its runtime is built. */
+let beforeRunRuntimeForTest: ((core: WorkerCore) => Promise<void>) | undefined;
+
+/** Test-only: stop an inline core between starting a run and building its runtime. */
+export function setBeforeRunRuntimeForTest(hook: ((core: WorkerCore) => Promise<void>) | undefined): void {
+	beforeRunRuntimeForTest = hook;
+}
+
 export class WorkerCore {
 	#transport: Transport;
 	#browser?: Browser;
@@ -2653,12 +2661,16 @@ export class WorkerCore {
 		let failure: { error: unknown } | undefined;
 		let recoverTab = false;
 		let runPage: RunPageScope | undefined;
+		// Code still running past cancellation or timeout must release this realm.
+		let runStarted = false;
+		let runSettled = false;
 		try {
 			throwIfAborted(signal);
 			await untilAborted(signal, () => this.#emulation?.reapply() ?? Promise.resolve());
 			runPage = createRunPageScope(this.#requirePage(), () => this.#requireNetwork().restoreInterception());
 			const browser = this.#requireBrowser();
 			const tabApi = this.#createTabApi(msg.name, msg.timeoutMs, signal, msg.session, output, screenshots, active);
+			if (beforeRunRuntimeForTest) await beforeRunRuntimeForTest(this);
 			const runtime = this.#ensureRuntime(msg.session);
 			runtime.setCwd(msg.session.cwd);
 			const onFloatingRejection = (reason: unknown): void => this.#recordFloatingRejection(active, reason);
@@ -2736,15 +2748,18 @@ export class WorkerCore {
 				returnValue = await withBrowserPromiseCombinatorTracking(
 					active.rejectionOwner,
 					onFloatingRejection,
-					async () =>
-						await Promise.race([
-							runtime.run(msg.code, `browser-run-${msg.id}.js`, hooks, {
-								runId: msg.id,
-								cwd: msg.session.cwd,
-							}),
-							cancelRejection,
-							floatingFailure.promise,
-						]),
+					async () => {
+						const running = runtime.run(msg.code, `browser-run-${msg.id}.js`, hooks, {
+							runId: msg.id,
+							cwd: msg.session.cwd,
+						});
+						runStarted = true;
+						const settled = (): void => {
+							runSettled = true;
+						};
+						running.then(settled, settled);
+						return await Promise.race([running, cancelRejection, floatingFailure.promise]);
+					},
 				);
 				completed = true;
 			} finally {
@@ -2753,6 +2768,11 @@ export class WorkerCore {
 		} catch (error) {
 			failure = { error };
 		} finally {
+			// An inline worker shares the process's realm; abandon pending code before another run starts.
+			if (runStarted && !runSettled) {
+				this.#runtime?.dispose();
+				this.#runtime = null;
+			}
 			runAc.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Browser run ended")));
 			await Bun.sleep(0);
 			// Detach first: the stop below fails the cancelled requests, and run handlers that see
@@ -2906,6 +2926,8 @@ export class WorkerCore {
 	}
 
 	#ensureRuntime(session: SessionSnapshot): JsRuntime {
+		// A stopped core could never dispose a runtime built after its stop.
+		if (this.#stopped) throw new ToolAbortError("Tab worker stopped");
 		if (this.#runtime) return this.#runtime;
 		this.#runtime = new JsRuntime({
 			initialCwd: session.cwd,
@@ -4598,6 +4620,9 @@ export class WorkerCore {
 		this.#stopped = true;
 		this.#unsub();
 		this.#uninstallRejectionGuard();
+		// Inline cores share the process's global table; the runtime must end with its tab.
+		this.#runtime?.dispose();
+		this.#runtime = null;
 		return true;
 	}
 

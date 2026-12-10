@@ -3,19 +3,19 @@ import { callerAbortReason } from "./abort";
 import type { AbortSourceTracker } from "../utils/abort";
 import {
 	type CapturedHttpErrorResponse,
+	formatProviderErrorText,
 	type RawHttpRequestDump,
-	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
-import { stripRetryAfterHint } from "../utils/retry-after";
-import { addFlag, classify, classifyMessage, Flag, status } from "./flags";
-import { formatMessage } from "./format";
+import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { addFlag, classify, classifyMessage, Flag, isCyberPolicyRefusal, status } from "./flags";
+import { formatDisplayMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
 
 /** Context a provider catch block hands to {@link finalize}. */
 export interface FinalizeOptions {
 	/** Wire API, for api-specific text classification (e.g. stale-responses items). */
 	api?: Api;
-	/** Provider id; forwarded to the message formatter for copilot rewrites. */
+	/** Provider id; forwarded to the display formatter for copilot rewrites. */
 	provider?: string;
 	/** Requested model id; paired with provider for model-entitlement classification. */
 	model?: string;
@@ -23,13 +23,13 @@ export interface FinalizeOptions {
 	signal?: AbortSignal;
 	/** Abort tracker, preferred over `signal`: distinguishes caller vs. local aborts. */
 	abortTracker?: AbortSourceTracker;
-	/** Raw request, dumped into the message for 400-class failures. */
+	/** Raw request, dumped and named in the display text for 400-class failures. */
 	rawRequestDump?: RawHttpRequestDump;
 	/** Captured non-2xx response body, used for status fallback and message detail. */
 	capturedErrorResponse?: CapturedHttpErrorResponse;
 }
 
-/** The full bundle a provider assigns onto its `AssistantMessage` error fields. */
+/** The full bundle a provider assigns onto its `AssistantMessage` error fields with {@link applyFinalizeResult}. */
 export interface FinalizeResult {
 	/** Structured flag id from {@link classify}. */
 	id: number;
@@ -38,23 +38,29 @@ export interface FinalizeResult {
 	/** `"aborted"` when the caller cancelled, otherwise `"error"`. */
 	stopReason: "aborted" | "error";
 	/**
-	 * User-facing message: a local abort reason, else the caller's abort reason, else from {@link formatMessage}.
-	 * Never blank: an error that formats to nothing is described by {@link describeBlankError}.
+	 * The failure's own text, which decisions read: a local abort reason, else
+	 * the caller's abort reason, else the provider's error text. Stored as
+	 * `errorMessage`. Blank failures are described by {@link describeBlankError}.
 	 */
 	message: string;
 	/** The error is a usage limit for the requested model alone ({@link isModelScopedLimit}). */
 	modelScoped: boolean;
+	/** `message` as omp shows it, when that differs. Display only. */
+	displayMessage?: string;
+	/** Delay the error response's headers asked for, in ms. */
+	retryAfterMs?: number;
 }
 
 /**
- * Build the complete error bundle for a provider catch block, replacing the
- * `stopReason` / `errorStatus` / `errorId` / `errorMessage` boilerplate.
+ * Build the complete error bundle for a provider catch block; store it with
+ * {@link applyFinalizeResult}.
  *
  * `stopReason` comes from the abort tracker (caller intent dominates) or, when
  * no tracker is supplied, the raw `signal.aborted`. The message is, in order, a
  * local abort reason (e.g. a first-event timeout), the reason the caller passed
- * to `abort()` (e.g. "Interrupted by user"), or the formatted error. Message
- * formatting is wrapped so a formatter throw can never skip the caller's `stream.end()`.
+ * to `abort()` (e.g. "Interrupted by user"), or the provider's error text.
+ * Message formatting is wrapped so a formatter throw can never skip the
+ * caller's `stream.end()`.
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
 	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
@@ -62,25 +68,41 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
 	let message: string;
+	let displayMessage: string | undefined;
 	try {
 		const localReason = opts.abortTracker?.getLocalAbortReason();
 		const callerReason = opts.abortTracker
 			? opts.abortTracker.getCallerAbortReason()
 			: callerAbortReason(opts.signal);
-		message = localReason?.message ?? callerReason ?? (await formatMessage(error, opts));
+		const abortMessage = localReason?.message ?? callerReason ?? undefined;
+		if (abortMessage !== undefined) {
+			message = abortMessage;
+		} else {
+			message = formatProviderErrorText(error, opts.capturedErrorResponse);
+			const shown = await formatDisplayMessage(error, opts);
+			if (shown !== message) displayMessage = shown;
+		}
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
 	}
-	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.
-	const withoutDump = stripRawHttpRequestDiagnostics(message);
-	const cause = stripRetryAfterHint(withoutDump);
+	const retryAfterMs = getRetryAfterMsFromHeaders(opts.capturedErrorResponse?.headers ?? getHeadersFromError(error));
 	let blankUsageLimit = false;
-	if (!cause.trim()) {
-		// A blank 429/402 body is a usage limit on status alone, unless it says when to retry: that is a
-		// throttle, which stays transient like a worded 429.
-		blankUsageLimit = cause === withoutDump && isUsageLimitOutcome(currentStatus, cause);
+	if (!message.trim()) {
+		// A blank 429/402 without header timing is a usage limit; a timed response is a throttle.
+		blankUsageLimit = retryAfterMs === undefined && isUsageLimitOutcome(currentStatus, message);
 		const description = describeBlankError(error, opts.provider, currentStatus, blankUsageLimit);
-		message = `${description}${message.slice(cause.length)}`;
+		if (displayMessage !== undefined) displayMessage = `${description}${displayMessage.slice(message.length)}`;
+		message = description;
+	}
+	// The stream driver and the session's recovery read the refusal from this text alone, and a
+	// provider's own wording (Codex, Azure) can leave the `cyber_policy` code out of it.
+	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) {
+		message = `${message} (code=cyber_policy)`;
+	}
+	// The stream driver and the session's recovery read the refusal from this text alone, and a
+	// provider's own wording (Codex, Azure) can leave the `cyber_policy` code out of it.
+	if (!isCyberPolicyRefusal(message) && isCyberPolicyRefusal(error)) {
+		message = `${message} (code=cyber_policy)`;
 	}
 
 	// A captured status is transport context for the original error. Put it at
@@ -96,6 +118,7 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		errorId: classify(classificationError, opts.api),
 		errorMessage: message,
 		errorStatus: currentStatus,
+		errorRetryAfterMs: retryAfterMs,
 	});
 
 	return {
@@ -104,6 +127,8 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 		stopReason: aborted ? "aborted" : "error",
 		message,
 		modelScoped: isModelScopedLimit(error),
+		...(displayMessage === undefined ? {} : { displayMessage }),
+		...(retryAfterMs === undefined ? {} : { retryAfterMs }),
 	};
 }
 

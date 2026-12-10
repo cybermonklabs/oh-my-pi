@@ -409,7 +409,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				if (message.stopReason === "aborted") {
 					return wire.errorResponse(499, "request_aborted", errorMessage);
 				}
-				const classified = classifyGatewayError(message.errorClassificationMessage ?? errorMessage);
+				const classified = classifyGatewayError(errorMessage);
 				return wire.errorResponse(classified.status, classified.type, errorMessage);
 			}
 			return json(

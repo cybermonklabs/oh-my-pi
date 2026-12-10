@@ -136,7 +136,13 @@ it("settles on the steered yield even when message preparation outlasts the earl
 			return normalizeImages(images, options);
 		});
 
-		const result = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "continue", artifactsDir });
+		const result = await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: AGENT,
+			message: "continue",
+			artifactsDir,
+			storeMaskCwd: path.join(root, "home", "work"),
+		});
 		unsubscribe();
 
 		const ref = AgentRegistry.global().get(AGENT_ID);

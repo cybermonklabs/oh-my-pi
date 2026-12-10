@@ -4,6 +4,7 @@
  * parent receives the answer as the subagent's job.
  */
 import { expect, it, setSystemTime, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-ai";
@@ -14,8 +15,10 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { persistedSpawnSpec, spawnSpecFromSpawn } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10";
 
@@ -44,6 +47,7 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * `user-prompt` first has the operator prompt it and get a `yield` in that pause.
  * The job is an eval cell, which holds the run; `backgroundKind: "bash"` starts a bash
  * job, which passes to the parent (`task.pendingJobs: handoff`) instead.
+ * `settings` go over the restoring process's settings.
  */
 async function restoreInterruptedChild(
 	options: {
@@ -51,13 +55,22 @@ async function restoreInterruptedChild(
 		yields?: boolean;
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
+		settings?: Readonly<Record<string, unknown>>;
+		wakeLimit?: number;
+		directory?: "launch" | "no-opt-in" | "independent";
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
 	const paused = Promise.withResolvers<void>();
 	const cwd = workspace.join("home", "work");
-	const notes = path.join(cwd, "notes.txt");
-	await Bun.write(notes, "the answer is 42\n");
+	const launchCwd = workspace.join("home", "launch");
+	const childCwd = options.directory === "independent" ? workspace.join("home", "child") : cwd;
+	await fs.mkdir(cwd, { recursive: true });
+	await Bun.write(
+		path.join(childCwd, "notes.txt"),
+		options.directory === "independent" ? "the independent child directory\n" : "the answer is 42\n",
+	);
+	if (options.directory) await Bun.write(path.join(launchCwd, "notes.txt"), "the launch directory\n");
 
 	// The process that spawned the subagent recorded its activation before the crash.
 	setSystemTime(new Date("2026-10-09T00:00:00Z"));
@@ -67,23 +80,61 @@ async function restoreInterruptedChild(
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
-	const child = await SessionManager.open(
-		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
-		undefined,
-		undefined,
-		{
-			initialCwd: cwd,
-			parentSession: mainFile,
-			suppressBreadcrumb: true,
-		},
-	);
+	const childFile = path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`);
+	const child = await SessionManager.open(childFile, undefined, undefined, {
+		initialCwd: childCwd,
+		parentSession: mainFile,
+		suppressBreadcrumb: true,
+	});
+	const childId = child.getSessionId();
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
 		tools: options.yields ? ["read", "yield"] : ["read"],
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
+		...(options.wakeLimit === undefined
+			? {}
+			: {
+					spawnSpec: persistedSpawnSpec(
+						spawnSpecFromSpawn({
+							options: { cwd, toolNames: ["read"], requireYieldTool: false, enableLsp: false, enableMCP: false },
+							prompt: {
+								id: AGENT_ID,
+								agentSystemPrompt: "test",
+								context: "",
+								planReference: "",
+								planReferencePath: "",
+								worktree: "",
+								cwd,
+								structured: false,
+								outputSchema: undefined,
+								outputSchemaOverridesAgent: false,
+								ircEnabled: false,
+							},
+							wake: {
+								id: AGENT_ID,
+								agent: { name: "task", description: "restored task", systemPrompt: "test", source: "bundled" },
+								index: 7,
+								description: "saved wake",
+								parentToolCallId: "call_spawn",
+								maxRuntimeMs: options.wakeLimit,
+								storeMaskCwd: cwd,
+							},
+							model: `mock/${SPAWN_MODEL}`,
+							prewalk: undefined,
+							perCallModel: false,
+							exclusiveRetryFallbackRole: undefined,
+							keepTodo: false,
+							settings: { layers: { global: {}, overrides: {}, derived: true }, rootThresholds: undefined },
+							mountedToolNames: [],
+							customTools: [],
+							liveInputs: [],
+						}),
+					),
+				}),
 	});
+	child.appendMessage({ role: "user", content: "Keep this earlier project note.", timestamp: Date.now() });
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
 		child.appendModelChange(`mock/${HANDOFF_MODEL}`, "prewalk");
@@ -93,7 +144,7 @@ async function restoreInterruptedChild(
 	const servingModel = options.transcript === "handoff" ? HANDOFF_MODEL : SPAWN_MODEL;
 	child.appendMessage({
 		role: "assistant",
-		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: notes } }],
+		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "notes.txt" } }],
 		api: "mock",
 		provider: "mock",
 		model: servingModel,
@@ -113,12 +164,14 @@ async function restoreInterruptedChild(
 	await main.ensureOnDisk();
 	await main.close();
 	const active = await SessionManager.open(mainFile);
+	if (options.directory) active.setCwdWithoutRelocation(launchCwd);
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
+	let historySeen = false;
 	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
 		Object.assign(
 			createMockModel({
@@ -152,6 +205,11 @@ async function restoreInterruptedChild(
 					}
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					readResults[id]!.push(JSON.stringify(last.content));
+					historySeen = context.messages.some(
+						message =>
+							message.role === "user" &&
+							JSON.stringify(message.content).includes("Keep this earlier project note."),
+					);
 					readEfforts[id]!.push(streamOptions?.reasoning);
 					const answer = `restored: 42 (${id})`;
 					if (options.yields) {
@@ -165,10 +223,13 @@ async function restoreInterruptedChild(
 	);
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...catalogAvailable(kind)]);
+	const catalogAll = modelRegistry.getAll.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [...mocks, ...catalogAll()]);
 	const settings = quietWorkerSettings({
 		"todo.enabled": false,
 		modelRoles: { default: `mock/${SPAWN_MODEL}` },
 		defaultThinkingLevel: Effort.Medium,
+		...options.settings,
 	});
 	const session = {
 		sessionManager: active,
@@ -178,8 +239,16 @@ async function restoreInterruptedChild(
 		preparedExtensions: undefined,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
+	const context = {
+		session,
+		authStorage,
+		modelRegistry,
+		settings,
+		enableLsp: false,
+		resumeInCwd: options.directory === "launch" || options.directory === "independent",
+	};
 	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
+		createPersistedSubagentReviverFactory(context),
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
@@ -205,10 +274,15 @@ async function restoreInterruptedChild(
 			if (options.backgroundKind !== "bash") background.resolve(BACKGROUND_RESULT);
 		}
 		const text = await delivered.promise;
+		const revivedSession = AgentRegistry.global().get(AGENT_ID)?.session;
+		const revivedManager =
+			revivedSession && isLocalAgentSession(revivedSession) ? revivedSession.sessionManager : undefined;
+		expect(revivedManager?.getSessionFile()).toBe(childFile);
+		expect(revivedManager?.getSessionId()).toBe(childId);
 		background.resolve(BACKGROUND_RESULT);
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
-		return { delivered: text, deliveredIds, readResults, readEfforts };
+		return { delivered: text, deliveredIds, readResults, readEfforts, historySeen };
 	} finally {
 		await active.close();
 		authStorage.close();
@@ -222,6 +296,21 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 }, 20_000);
+
+it.each([
+	{ directory: "launch", expected: "the launch directory" },
+	{ directory: "no-opt-in", expected: "the answer is 42" },
+	{ directory: "independent", expected: "the independent child directory" },
+] as const)(
+	"replays a child's relative read in the $directory case",
+	async ({ directory, expected }) => {
+		const { readResults, historySeen } = await restoreInterruptedChild({ directory });
+		expect(readResults[SPAWN_MODEL]).toHaveLength(1);
+		expect(readResults[SPAWN_MODEL]![0]).toContain(expected);
+		expect(historySeen).toBe(true);
+	},
+	20_000,
+);
 
 it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {
 	const { delivered, readResults, readEfforts } = await restoreInterruptedChild({ transcript: "handoff" });
@@ -269,6 +358,47 @@ it.each(["async-result", "user-prompt"] as const)(
 
 		expect(deliveredIds).toEqual([AGENT_ID]);
 		expect(workspace.manager.getAllJobs().map(job => job.id)).not.toContain(`${AGENT_ID}-2`);
+	},
+	20_000,
+);
+it("omp --restore of a subagent whose record has no spawn spec runs its turn on the record's agent and the live wake limit", async () => {
+	const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn");
+	const { delivered } = await restoreInterruptedChild({ settings: { "task.maxRuntimeMs": 60_000 } });
+
+	expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+	expect(followUp).toHaveBeenCalledTimes(1);
+	const [turn] = followUp.mock.calls[0] ?? [];
+	// The record's own agent name and prompt, with the runtime-neutral source and no spawn's description,
+	// index or spawning tool call; the live wake limit.
+	expect(turn?.agent).toEqual({ name: AGENT_ID, description: "", systemPrompt: "test", source: "user" });
+	expect(turn?.description).toBeUndefined();
+	expect(turn?.index ?? 0).toBe(0);
+	expect(turn?.parentToolCallId).toBeUndefined();
+	expect(turn?.maxRuntimeMs).toBe(60_000);
+}, 20_000);
+
+it.each([
+	{ stored: 30_000, live: 60_000, expected: 30_000 },
+	{ stored: 60_000, live: 30_000, expected: 30_000 },
+	{ stored: 30_000, live: 0, expected: 30_000 },
+])(
+	"restores the saved wake metadata and keeps the tighter runtime limit ($stored/$live)",
+	async ({ stored, live, expected }) => {
+		const followUp = vi.spyOn(executorModule, "runSubagentFollowUpTurn");
+		const { delivered } = await restoreInterruptedChild({
+			wakeLimit: stored,
+			settings: { "task.maxRuntimeMs": live },
+		});
+		expect(delivered).toContain(`restored: 42 (${SPAWN_MODEL})`);
+		expect(followUp).toHaveBeenCalledTimes(1);
+		const [turn] = followUp.mock.calls[0] ?? [];
+		expect(turn).toMatchObject({
+			agent: { name: "task", description: "restored task", systemPrompt: "test", source: "bundled" },
+			index: 7,
+			description: "saved wake",
+			parentToolCallId: "call_spawn",
+			maxRuntimeMs: expected,
+		});
 	},
 	20_000,
 );

@@ -138,7 +138,8 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		getModels: () => ({
 			available: ctx.session.modelRegistry.getAvailable("all"),
 			all: ctx.session.modelRegistry.getAll("all"),
-			current: ctx.session.model,
+			// The picker's current model is the one the session asked for, not the route serving it.
+			current: ctx.session.requestedModel ?? ctx.session.model,
 		}),
 		refreshModels: () => ctx.session.modelRegistry.refresh("online-if-uncached"),
 		selectModel: async (model, selector) => {
@@ -247,6 +248,7 @@ export async function runProviderSetupWizard(ctx: InteractiveModeContext): Promi
 
 /** The startup splash (`startup.splash`), until a key, a click or its time-out. */
 export async function runStartupSplash(ctx: InteractiveModeContext): Promise<void> {
+	if (!cfgMotionResolved.get(ctx.settings).effects) return;
 	const clock = setupClock();
 	await presentFullscreen<void>(ctx.shell, () => {
 		const { promise, resolve } = Promise.withResolvers<void>();

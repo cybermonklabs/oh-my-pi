@@ -3,8 +3,14 @@
  * role (aliasing `smol`) with a forced `respond` call carrying the spec
  * schema, fed the job's brief and redacted output samples.
  */
-import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentTelemetryConfig,
+	agentPauseGate,
+	instrumentedCompleteSimple,
+	resolveTelemetry,
+} from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, Tool, ToolChoice, UserMessage } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { formatBytes, prompt, truncate } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -234,6 +240,7 @@ export async function completeWidgetRequest(
 			{
 				apiKey: modelRegistry.resolver(model, sessionId),
 				signal,
+				beforeDispatch: agentPauseGate.dispatchHold(signal),
 				// Widget specs and captions are formatting work; a forced tool call also rules out thinking on some providers.
 				disableReasoning: true,
 				maxTokens: request.maxTokens,
@@ -244,12 +251,12 @@ export async function completeWidgetRequest(
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response, request.prompt);
 		if (response.stopReason === "aborted" || signal.aborted) {
-			throw new Error(response.errorMessage ?? `${request.oneshotKind} request aborted`);
+			throw new Error(errorDisplayText(response) ?? `${request.oneshotKind} request aborted`);
 		}
 		if (response.stopReason !== "error") return response;
 		failure = response;
 	}
-	if (failure) throw new Error(failure.errorMessage ?? `${request.oneshotKind} request failed`);
+	if (failure) throw new Error(errorDisplayText(failure) ?? `${request.oneshotKind} request failed`);
 	return undefined;
 }
 

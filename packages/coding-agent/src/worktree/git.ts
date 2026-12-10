@@ -29,6 +29,7 @@ export const gitWorktree: WorktreeBackend = {
 			branch,
 			clonedWith: result.clonedWith ?? undefined,
 			cloneError: result.cloneError ?? undefined,
+			notes: result.notes,
 			sourceCwd,
 			baseCommit,
 			keptChanges,

@@ -28,7 +28,9 @@
 //! [`ToolCalls::poll`] on each turn, parking no longer than
 //! [`ToolCalls::next_deadline`]. A tool's subshells are ordinary runs of the
 //! engine: functions, builtins and externals run as anywhere else, and the
-//! tool only watches their `Done`.
+//! tool only watches their `Done`. Under a callout (`xargs timeout 5 f`) they
+//! are subshells of the callout's, which has none of the caller's functions
+//! ([`Script::as_program`](crate::bash::Script::as_program)).
 //!
 //! The `kill` builtin is the engine's intrinsic (`%job` operands stay on the
 //! virtual signal bus); the host's policy for OS pids is
@@ -41,22 +43,23 @@ mod time;
 mod timeout;
 mod urlmap;
 
-use std::{collections::VecDeque, sync::Arc, task::Waker, time::Duration};
 #[cfg(unix)]
-use std::{
-	io,
-	task::{Context, Poll},
-};
+use std::task::{Context, Poll};
+use std::{collections::VecDeque, io, sync::Arc, task::Waker, time::Duration};
 
 use bstr::{BStr, BString, ByteSlice};
 use parking_lot::Mutex;
+/// The environment variable with which a test fires the deadline of this
+/// session's `timeout` calls itself (see `timeout::Timeout::gate`).
+#[cfg(all(test, unix))]
+pub(crate) use timeout::GATE_VAR as TIMEOUT_GATE_VAR;
 
 #[cfg(unix)]
 use crate::bash::{ExitStatus, ProcEvent, Signal};
 use crate::{
 	bash::{
-		CallId, CallOutcome, ControlHandle, Cx, ExtProc, IoPoll, Lineage, NativeRef, ProcUsage,
-		RunId, Script, Shell, ShellApi, ToolCall, ToolRef,
+		CallId, CallOutcome, ControlHandle, Cx, ExecRefusal, ExtProc, IoPoll, Lineage, NativeRef,
+		ProcUsage, RunId, Script, Shell, ShellApi, ToolCall, ToolRef,
 	},
 	commands::CommandSlot,
 	extras::{ExtrasGate, ReportedError, Speech},
@@ -383,7 +386,7 @@ impl SpawnLog {
 		}
 		doomed.sort_unstable_by_key(|p| p.pid);
 		doomed.dedup_by_key(|p| p.pid);
-		proc::signal_each(doomed, libc::SIGKILL);
+		let _ = proc::signal_each(doomed, libc::SIGKILL);
 	}
 
 	/// Off Unix externals are not watched ([`running`]).
@@ -618,6 +621,7 @@ impl Tool {
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
+		refusal: Option<ExecRefusal>,
 	) -> bool {
 		let child = match self {
 			Self::Time(t) => return t.on_done(run, status, signal, usage),
@@ -625,9 +629,9 @@ impl Tool {
 			Self::Nohup(t) => &mut t.child,
 			Self::Git(t) => &mut t.child,
 			Self::Urlmap(t) => &mut t.child,
-			Self::Extra(t) => return t.on_done(run, status, signal),
+			Self::Extra(t) => return t.on_done(run, status, signal, refusal),
 		};
-		child.on_done(run, status)
+		child.on_done(run, status, refusal)
 	}
 
 	const fn child(&self) -> &Child {
@@ -666,12 +670,29 @@ struct Child {
 	status:   Option<i32>,
 	/// Its externals are spawned for measurement (`time`).
 	measured: bool,
+	/// A refused `exec` of this child, when its caller reports failures.
+	refusal:  Option<ExecRefusal>,
 }
 
 impl Child {
 	/// Run `argv` (`"$@"`, so functions, builtins and externals run as
 	/// anywhere) in a subshell of the caller under a fresh label;
 	/// `redirect` is appended to the command (`>&2`).
+	///
+	/// With `reports` (`timeout`, `nohup`), a name that is no function and
+	/// no builtin is a program, which the subshell `exec`s: the shell's own
+	/// `exec` finds it, as it finds any command (its hash table, `PATH`,
+	/// `PATHEXT` on Windows; a name with a separator as written), and an
+	/// `exec` it refused or that found nothing ends the subshell with
+	/// [`Child::refusal`] instead of the shell's diagnostic, so the tool
+	/// reports a command it cannot run as GNU's does ([`Child::cannot_run`]),
+	/// or hands a line too long up to a caller that retries it
+	/// ([`ToolCall::too_long_to_caller`], [`CallOutcome::TooLong`]). That
+	/// subshell stands for the program, as a callout's does
+	/// ([`Script::as_program`]): neither `set -x` nor the caller's DEBUG, ERR
+	/// or RETURN traps see its words. A builtin that hands such a refusal up
+	/// itself (`env` under `timeout` under `xargs`) runs as `"$@"` and is
+	/// heard of the same way.
 	fn start(
 		&mut self,
 		api: &mut ShellApi<'_, '_>,
@@ -680,12 +701,32 @@ impl Child {
 		argv: Vec<BString>,
 		detached: bool,
 		redirect: &str,
+		reports: bool,
 	) {
 		self.label = turn.labels.fresh(api.lineage().label);
 		if self.measured {
 			turn.log.measure(self.label);
 		}
-		let mut script = Script::command(format!("\"$@\"{redirect}").into_bytes());
+		self.status = None;
+		self.refusal = None;
+		let (mut too_long_to_host, mut refusals_to_host, mut as_program) = (false, false, false);
+		let mut source = format!("\"$@\"{redirect}").into_bytes();
+		// A function runs as `"$@"`, as anywhere.
+		if reports
+			&& let Some(name) = argv.first()
+			&& !api.has_function(name.as_bstr())
+		{
+			if extra::builtin(turn.config, name.as_bytes()).is_some() {
+				too_long_to_host = call.too_long_to_caller
+					&& extra::Program::Builtin.hands_up_too_long(name.as_bytes());
+			} else {
+				// Quoted, so no alias applies; `builtin`, so no function named
+				// `exec` runs.
+				source = format!("\\builtin exec -- \"$@\"{redirect}").into_bytes();
+				(too_long_to_host, refusals_to_host, as_program) = (true, true, true);
+			}
+		}
+		let mut script = Script::command(source);
 		script.args = Some(argv);
 		// The command's environment, per-command assignments included.
 		script.env = call
@@ -693,22 +734,33 @@ impl Child {
 			.iter()
 			.map(|(name, value)| (BString::from(name), BString::from(value)))
 			.collect();
-		self.status = None;
+		script.too_long_to_host = too_long_to_host;
+		script.refusals_to_host = refusals_to_host;
+		script.as_program = as_program;
 		let lineage = Lineage { label: self.label, detached };
 		// `nohup` (the detached tool) execs its operand: its subshell stands
 		// for the command, so `$!` of `nohup cmd &` is the program's pid.
-		self.run = Some(if detached {
+		let started = if detached {
 			api.exec_subshell_in(script, lineage)
 		} else {
 			api.run_subshell_in(script, lineage)
-		});
+		};
+		self.run = started;
+		if started.is_none() {
+			// Another vproc took the last vpid after dispatch checked it.
+			// Nothing started: report the failed fork instead of waiting for
+			// a child's Done that will never arrive.
+			api.diag(BStr::new("fork: Resource temporarily unavailable"));
+			self.status = Some(254);
+		}
 	}
 
-	fn on_done(&mut self, run: RunId, status: i32) -> bool {
+	fn on_done(&mut self, run: RunId, status: i32, refusal: Option<ExecRefusal>) -> bool {
 		if self.run != Some(run) || self.status.is_some() {
 			return false;
 		}
 		self.status = Some(status);
+		self.refusal = refusal;
 		true
 	}
 
@@ -716,27 +768,77 @@ impl Child {
 	fn pending(&self) -> Option<RunId> {
 		self.run.filter(|_| self.status.is_none())
 	}
+
+	/// The error of a line too long to hand up to a caller that retries it
+	/// ([`ToolCall::too_long_to_caller`]), once the subshell ended.
+	fn too_long(&self, call: &ToolCall) -> Option<i32> {
+		self
+			.refusal
+			.filter(|refusal| refusal.too_long && call.too_long_to_caller)
+			.map(|refusal| refusal.errno)
+	}
+
+	/// The command could not run (the shell's `exec` found nothing, or the
+	/// system refused it for any reason but a line too long handed up):
+	/// GNU's status (127 for `ENOENT`, else 126) and `strerror` text, which
+	/// `timeout` and `nohup` print as `failed to run command`.
+	fn cannot_run(&self, call: &ToolCall) -> Option<(i32, String)> {
+		let refusal = self.refusal.filter(|_| self.too_long(call).is_none())?;
+		let error = io::Error::from_raw_os_error(refusal.errno);
+		let status = if error.kind() == io::ErrorKind::NotFound {
+			127
+		} else {
+			126
+		};
+		Some((status, crate::bash::diag::strerror(&error).into_owned()))
+	}
 }
 
-/// Output a tool writes to the caller's fds, in order, without blocking.
+/// Output a tool writes to the caller's fds, in order, without blocking:
+/// each entry's fd, the bytes still to write, and the mark of the chunk a
+/// writer thread took last.
 #[derive(Default)]
-struct Out(VecDeque<(i32, Vec<u8>)>);
+struct Out(VecDeque<(i32, Vec<u8>, Option<crate::bash::Mark>)>);
 
 impl Out {
 	fn push(&mut self, fd: i32, bytes: impl Into<Vec<u8>>) {
 		let bytes = bytes.into();
 		if !bytes.is_empty() {
-			self.0.push_back((fd, bytes));
+			self.0.push_back((fd, bytes, None));
 		}
 	}
 
-	/// Write what fits; `true` once everything is written (or failed: a
-	/// closed stderr loses the message, as it would for any command).
+	/// Write what fits; `true` once everything is written and settled (or
+	/// failed: a closed stderr loses the message, as it would for any
+	/// command). The chunk a writer thread took last settles before the next
+	/// one goes, so an entry stops at its first failed chunk. An entry stays
+	/// until its fd has settled, so what runs after the tool comes after its
+	/// output.
 	fn flush(&mut self, api: &mut ShellApi<'_, '_>) -> bool {
-		while let Some((fd, bytes)) = self.0.front_mut() {
-			match api.write(*fd, bytes) {
-				IoPoll::Ready(Ok(n)) if n > 0 && n < bytes.len() => {
+		while let Some((fd, bytes, mark)) = self.0.front_mut() {
+			if let Some(taken) = mark {
+				match api.settle_marked(*fd, std::slice::from_ref(taken)) {
+					IoPoll::Ready(Ok(())) => *mark = None,
+					IoPoll::Ready(Err(_)) => {
+						self.0.pop_front();
+						continue;
+					},
+					IoPoll::WouldBlock(_) => return false,
+				}
+			}
+			if bytes.is_empty() {
+				match api.settle(*fd) {
+					IoPoll::Ready(_) => {
+						self.0.pop_front();
+					},
+					IoPoll::WouldBlock(_) => return false,
+				}
+				continue;
+			}
+			match api.write_marked(*fd, bytes) {
+				IoPoll::Ready(Ok((n, taken))) if n > 0 => {
 					bytes.drain(..n);
+					*mark = taken;
 				},
 				IoPoll::Ready(_) => {
 					self.0.pop_front();
@@ -791,17 +893,20 @@ impl ToolCalls {
 	/// to a tool (the driver ignores it then). `signal` is the actual
 	/// signal death of a command replacing the run, not an exit code;
 	/// `usage` what its externals used ([`Shell::run_usage`]).
+	/// `refusal` an `exec` the system refused, that the run hands up
+	/// ([`Shell::exec_refusal`]).
 	pub fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
+		refusal: Option<ExecRefusal>,
 	) -> bool {
 		if self
 			.active
 			.iter_mut()
-			.any(|(_, tool)| tool.on_done(run, status, signal, usage))
+			.any(|(_, tool)| tool.on_done(run, status, signal, usage, refusal))
 		{
 			return true;
 		}
@@ -895,6 +1000,163 @@ mod tests {
 		assert_eq!(labels.group(outer), [outer]);
 	}
 
+	/// A tool whose subshell finds no vpid left (another vproc took the last
+	/// one after the call's dispatch checked) fails as bash's fork does: its
+	/// message, status 254, and the script goes on. Without that status the
+	/// tool would wait for a subshell that never started (`git` and `nohup`
+	/// answer only with their child's status): the row then fails by the
+	/// count of steps the run took.
+	#[test]
+	fn a_tool_whose_subshell_finds_no_vpid_fails_as_a_fork() {
+		use crate::{
+			bash::{Budget, Step, Vpid},
+			testkit::{FakeHost, Rig, ToolFn, fault::skeleton_init},
+		};
+		const STEP_BOUND: u32 = 10_000;
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.build()
+			.expect("runtime");
+		let config = ToolConfig::from_env(&[], None, runtime.handle().clone());
+		let mut host = FakeHost::new();
+		// The engine names a host callout by its place in the host's list:
+		// `nohup` is the third, `NOHUP`. The calls go to `ToolCalls` instead.
+		let unused: ToolFn = Arc::new(|_: &mut ShellApi<'_, '_>, _: &[BString]| -> CallOutcome {
+			unreachable!("the test hands every call to ToolCalls")
+		});
+		for name in ["unused", "timeout", "nohup"] {
+			host.tool(name, Arc::clone(&unused));
+		}
+		let mut rig = Rig::new(host, skeleton_init(&[]));
+		rig.set_next_vpid(Vpid::CEILING);
+		let mut tools = ToolCalls::new(config, SpawnLog::default(), Waker::noop().clone());
+		let (shell, host, store) = rig.parts();
+		let main = shell.submit(Script::command(&b"nohup echo in; echo \"st=$?\""[..]));
+		let mut steps = 0;
+		let status = loop {
+			steps += 1;
+			assert!(
+				steps <= STEP_BOUND,
+				"{STEP_BOUND} steps and the run goes on: the tool waits for a subshell that never \
+				 started"
+			);
+			let mut cx = Cx { host: &mut *host, store: &mut *store };
+			match shell.step(&mut cx, Budget::default()) {
+				Step::Done { run, status } if run == main => break status,
+				// The only other run: the subshell that took the last vpid,
+				// none of the tool's.
+				Step::Done { .. } => {},
+				Step::Call { id, call } => {
+					// Another vproc takes the last vpid after the dispatch
+					// checked it.
+					let mut api = shell.api(&mut cx, id).expect("the call is outstanding");
+					assert!(api.run_subshell(Script::command(&b":"[..])).is_some(), "the last vpid");
+					tools.on_call(shell, &mut cx, id, call);
+				},
+				Step::Yield | Step::Blocked | Step::Idle => tools.poll(shell, &mut cx),
+				other => panic!("{other:?}"),
+			}
+		};
+		assert_eq!(status, 0);
+		assert_eq!(String::from_utf8_lossy(&host.stdout.bytes()), "st=254\n");
+		assert_eq!(
+			String::from_utf8_lossy(&host.stderr.bytes()),
+			"bash: line 1: nohup: fork: Resource temporarily unavailable\n"
+		);
+	}
+
+	/// An extra utility whose command finds no vpid left (another vproc took
+	/// the last one after the call's dispatch checked) sees its fork fail
+	/// (`WouldBlock`), reports it, and the call ends with the utility's
+	/// status; the script goes on. The utility runs on the runtime: the test
+	/// parks until the tools' waker is called and fails by the count of
+	/// parks with nothing new (a reply nobody sends would never wake it).
+	#[test]
+	fn an_extras_command_that_finds_no_vpid_sees_its_fork_fail() {
+		use std::{
+			sync::atomic::{AtomicBool, Ordering},
+			task::Wake,
+			thread::Thread,
+		};
+
+		use crate::{
+			bash::{Budget, Step, Vpid},
+			testkit::{FakeHost, Rig, ToolFn, fault::skeleton_init},
+		};
+		/// Unparks the test's thread and marks that something woke it.
+		struct Unpark(Thread, AtomicBool);
+		impl Wake for Unpark {
+			fn wake(self: Arc<Self>) {
+				self.1.store(true, Ordering::SeqCst);
+				self.0.unpark();
+			}
+		}
+		/// Parks with no wake before the run goes on is a failure; each park
+		/// is at most 10 ms, so the bound is reached in about 30 s.
+		const QUIET_PARKS: u32 = 3_000;
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(2)
+			.enable_all()
+			.build()
+			.expect("runtime");
+		let config = ToolConfig::from_env(&[], None, runtime.handle().clone());
+		let mut host = FakeHost::new();
+		// The engine names a host callout by its place in the host's list:
+		// `xargs` is the fifth, `EXTRA`. The calls go to `ToolCalls` instead.
+		let unused: ToolFn = Arc::new(|_: &mut ShellApi<'_, '_>, _: &[BString]| -> CallOutcome {
+			unreachable!("the test hands every call to ToolCalls")
+		});
+		for name in ["unused", "timeout", "nohup", "git", "xargs"] {
+			host.tool(name, Arc::clone(&unused));
+		}
+		let mut rig = Rig::new(host, skeleton_init(&[]));
+		rig.set_next_vpid(Vpid::CEILING);
+		let woke = Arc::new(Unpark(std::thread::current(), AtomicBool::new(false)));
+		let waker = Waker::from(Arc::clone(&woke));
+		let mut tools = ToolCalls::new(config, SpawnLog::default(), waker);
+		let (shell, host, store) = rig.parts();
+		let main = shell.submit(Script::command(&b"xargs echo <<< in; echo \"st=$?\""[..]));
+		let mut quiet = 0;
+		let status = loop {
+			let mut cx = Cx { host: &mut *host, store: &mut *store };
+			match shell.step(&mut cx, Budget::default()) {
+				Step::Done { run, status } if run == main => break status,
+				// The only other run: the subshell that took the last vpid.
+				Step::Done { .. } => {},
+				Step::Call { id, call } => {
+					// Another vproc takes the last vpid after the dispatch
+					// checked it.
+					let mut api = shell.api(&mut cx, id).expect("the call is outstanding");
+					assert!(api.run_subshell(Script::command(&b":"[..])).is_some(), "the last vpid");
+					tools.on_call(shell, &mut cx, id, call);
+				},
+				Step::Yield => tools.poll(shell, &mut cx),
+				Step::Blocked | Step::Idle => {
+					tools.poll(shell, &mut cx);
+					if !woke.1.swap(false, Ordering::SeqCst) {
+						quiet += 1;
+						assert!(
+							quiet <= QUIET_PARKS,
+							"{QUIET_PARKS} parks with no wake and the run goes on: the utility waits for \
+							 a command that never started"
+						);
+						std::thread::park_timeout(std::time::Duration::from_millis(10));
+					}
+				},
+				other => panic!("{other:?}"),
+			}
+		};
+		drop(runtime);
+		let (out, err) = (host.stdout.bytes(), host.stderr.bytes());
+		let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+		// pi's xargs: a command it could not run is 126. GNU findutils 4.9.0
+		// under `ulimit -u 1` says `cannot fork` and exits 1; the utility is
+		// not this change's.
+		assert_eq!(
+			(status, out.as_ref(), err.as_ref()),
+			(0, "st=126\n", "xargs: Command could not be run: Resource temporarily unavailable\n")
+		);
+	}
+
 	#[test]
 	fn tools_follow_the_session_environment() {
 		let env = |pairs: &[(&str, &str)]| -> Vec<(BString, BString)> {
@@ -957,5 +1219,31 @@ mod tests {
 			let on = |name: &str| flag_on(pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| *v));
 			assert_eq!(builtins(on), resolved, "{pairs:?}");
 		}
+	}
+
+	/// One unreadable unrelated process must not spare a readable leftover.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn leftover_sweep_uses_the_readable_part_of_a_scan() {
+		let mut child = crate::testkit::child::dies_with_this_process(
+			std::process::Command::new("sleep")
+				.arg(crate::testkit::child::LIFETIME.as_secs().to_string()),
+		)
+		.spawn()
+		.unwrap();
+		let pid = child.id();
+		let log = SpawnLog::default();
+		log.0.lock().spawns.push(Spawn {
+			label: 7,
+			pid,
+			group: None,
+			detached: false,
+			released: None,
+		});
+		let _failure =
+			crate::sys::proc::fail_reads(vec![(Some(std::process::id() as i32), libc::EIO)]);
+		log.sweep(&[7]);
+		use std::os::unix::process::ExitStatusExt as _;
+		assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
 	}
 }

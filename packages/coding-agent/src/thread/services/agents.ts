@@ -16,22 +16,37 @@
  *   launch reservations it took are released, every registry ref holding a
  *   session homed there is detached and turns `parked` (session file on disk)
  *   or `aborted`, and the mirrors close, so in-flight commands reject with an
- *   error naming the worker.
+ *   error naming the worker. The thread holds each such agent's journal until
+ *   it has stopped, so the lifecycle holds a ref with a session file as a park
+ *   in flight until then (`AgentLifecycleManager.parkUntil`), and a revive
+ *   waits for it.
  *
  * Worker side: proxies installed with `installGlobal`, the bridge handed to
  * peer handles, and a `SessionPublisher` for every session constructed here.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
-import { type AdoptOptions, type AgentReviver, AgentLifecycleManager } from "../../registry/agent-lifecycle";
-import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
+import {
+	type AdoptOptions,
+	type AgentReviver,
+	AgentLifecycleManager,
+	runReviver,
+	WarmReviveInputsMissingError,
+} from "../../registry/agent-lifecycle";
+import { AgentRegistry, type RegisterInput, type RegistryListener } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
+import { FileSessionStorage } from "../../session/session-storage";
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
 import { registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
-import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
+import {
+	holdRemoteSession,
+	isRegisteredLocalSession,
+	onLocalSessionRegistered,
+	releaseRemoteSession,
+} from "../session-directory";
 import {
 	readSessionFields,
 	SessionBridgeClient,
@@ -66,6 +81,8 @@ export interface AgentsThreadGlobals {
 function registerSessionErrors(): void {
 	registerRpcError("PromptDroppedError", message => Object.assign(new PromptDroppedError(), { message }));
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
+	// A worker's warm reviver throws it to main's lifecycle, which then revives cold.
+	registerRpcError("WarmReviveInputsMissingError", message => new WarmReviveInputsMissingError(message));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -169,7 +186,9 @@ export class MainSessionBridge {
 	/**
 	 * Record a reviver this worker handed to `lifecycle` for `id`; returns the adopt options
 	 * to pass on, whose reviver holds the worker (and its idle shutdown off) while a revive
-	 * runs there. The record is dropped when the adoption lets go of the reviver.
+	 * runs there. The record is dropped when the adoption lets go of the reviver. A worker
+	 * sends even a plain-data reviver as a function it keeps (see `RemoteAgentLifecycle.adopt`):
+	 * main holds that function's proxy, wrapped here, until the adoption drops it or the worker exits.
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
 		const revive = opts.revive;
@@ -178,7 +197,7 @@ export class MainSessionBridge {
 		const held: AgentReviver = async expected => {
 			const release = peer.retain?.();
 			try {
-				return await revive(expected);
+				return await runReviver(revive, expected);
 			} finally {
 				release?.();
 			}
@@ -230,9 +249,16 @@ export class MainSessionBridge {
 		for (const [id, launch] of this.#launches) launch.registry.releaseLaunch(id, launch.token);
 		this.#launches.clear();
 		const registry = AgentRegistry.global();
+		const mainLifecycle = AgentLifecycleManager.global();
+		const ended = this.#peer.ended;
 		for (const ref of registry.list()) {
 			const session = ref.session;
 			if (!(session instanceof RemoteAgentSession) || session.home !== this.#peer.threadId) continue;
+			// The thread holds the agent's journal until it has stopped; a revive waits for that. Held
+			// before the ref turns parked, so even a listener that revives at that change waits.
+			if (ended && ref.sessionFile && mainLifecycle instanceof AgentLifecycleManager) {
+				mainLifecycle.parkUntil(ref.id, ref, ended);
+			}
 			registry.detachSession(ref.id, ref);
 			if (ref.status !== "aborted") registry.setStatus(ref.id, ref.sessionFile ? "parked" : "aborted", ref);
 		}
@@ -255,6 +281,10 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		claimQueued: (bridge, key, ids) => bridge.session(key)?.claimQueued(ids) ?? [],
 		entries: (bridge, key, delta) => bridge.session(key)?.applyEntries(delta),
 		closed: (bridge, key) => bridge.closed(key),
+		isOpen: (_bridge, session) =>
+			isRegisteredLocalSession(session)
+				? !session.isDisposed
+				: session instanceof RemoteAgentSession && !session.closed,
 		read: (_bridge, session, fields) => readSessionFields(session, fields),
 		readMessages: (_bridge, session) => toWireData(session.messages),
 		hasQueuedIrcFrom: (_bridge, session, from) => session.hasQueuedIrcFrom(from),
@@ -264,6 +294,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 			bridge.forward(listener, forward => session.subscribeRunState(forward)),
 		prompt: (_bridge, session, text, options) => session.prompt(text, options),
 		steer: (_bridge, session, text, images, options) => session.steer(text, images, options),
+		removeQueuedMessage: (_bridge, session, target, queue) => session.removeQueuedMessage(target, queue),
 		abort: (_bridge, session, options) => session.abort(options),
 		dispose: (_bridge, session, options) => session.dispose(options),
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
@@ -274,22 +305,42 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 	};
 }
 
-function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, AgentRegistryProtocol> {
+/**
+ * A worker agent's transcript is always a file: a worker run is given no
+ * session storage (integrations.ts drops it) and any other storage stays on
+ * main (subagent-worker.ts). No storage instance crosses the RPC, so main
+ * records file storage for every ref a worker registers or reuses; a kill of
+ * that agent then writes its tombstone as file storage does, whatever main's
+ * own default is.
+ */
+const workerTranscriptStorage = new FileSessionStorage();
+
+/** The registration a worker asked for, naming the storage its transcript is in. */
+export function workerRegistration(input: RegisterInput): RegisterInput {
+	return { ...input, storage: workerTranscriptStorage };
+}
+
+/** Main's side of the worker registry proxy; exported for tests. */
+export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry, AgentRegistryProtocol> {
 	return {
-		register: (registry, input) => registry.register(input),
-		registerIfAvailable: (registry, input, expected) => registry.registerIfAvailable(input, expected),
+		register: (registry, input) => registry.register(workerRegistration(input)),
+		registerIfAvailable: (registry, input, expected) =>
+			registry.registerIfAvailable(workerRegistration(input), expected),
 		reopen: (registry, id, expected) => registry.reopen(id, expected),
 		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
 		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
 		setHistory: (registry, id, history, expectedSessionFile) => registry.setHistory(id, history, expectedSessionFile),
 		setStatus: (registry, id, status, expected) => registry.setStatus(id, status, expected),
 		markResultAccepted: (registry, id, expected, responseAt) => registry.markResultAccepted(id, expected, responseAt),
+		markRunEnded: (registry, id, expected) => registry.markRunEnded(id, expected),
+		startRun: (registry, id, expected) => registry.startRun(id, expected),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity, expected) => registry.setActivity(id, activity, expected),
 		attachSession: (registry, id, session, sessionFile, expected) =>
 			registry.attachSession(id, session, sessionFile, expected),
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
+		bindLiveName: (registry, name, targetId, sessionFile) => registry.bindLiveName(name, targetId, sessionFile),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),
@@ -311,9 +362,13 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 		reclaimDeadCorpse: (lifecycle, id, expected) => lifecycle.reclaimDeadCorpse(id, expected),
 		manages: (lifecycle, registry) => lifecycle.manages(registry),
 		isParking: (lifecycle, id, expected) => lifecycle.isParking(id, expected),
+		isReleasing: (lifecycle, id) => lifecycle.isReleasing(id),
+		whenReleased: (lifecycle, id) => lifecycle.whenReleased(id),
 		park: (lifecycle, id) => lifecycle.park(id),
-		ensureLive: (lifecycle, id) => lifecycle.ensureLive(id),
+		ensureLive: (lifecycle, id, coldRevive) => lifecycle.ensureLive(id, coldRevive),
+		ensureLiveTarget: (lifecycle, id, coldRevive) => lifecycle.ensureLiveTarget(id, coldRevive),
 		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
+		releaseUnder: (lifecycle, ancestorId, options) => lifecycle.releaseUnder(ancestorId, options),
 	};
 }
 
@@ -336,6 +391,9 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		park: (bus, msg) => bus.park(msg),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
 		recordReply: (bus, from, to) => bus.recordReply(from, to),
+		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),
+		// A hold a dead worker took must not keep its agent's marks for the rest of the session.
+		holdSentMarks: (bus, agentId) => bridge.track(bus.holdSentMarks(agentId)),
 	};
 }
 

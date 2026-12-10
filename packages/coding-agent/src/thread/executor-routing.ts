@@ -9,9 +9,9 @@
  *   on; from a worker, to main, which routes it on.
  * - {@link revivePersistedPlaced} cold-revives a parked agent where the pool places it, like
  *   a fresh spawn.
- * - A worker that dies mid-run or mid-turn turns the call into a failed `SingleResult` whose
- *   error names the worker; the agent's ref is left `parked` (revivable from its transcript)
- *   or `aborted` (no transcript).
+ * - A worker that dies mid-run or mid-turn turns the call into a failed `SingleResult`
+ *   (`workerLost`) whose error names the worker; the agent's ref is left `parked` (revivable
+ *   from its transcript) or `aborted` (no transcript).
  *
  * Kept apart from the thread service so importing it never evaluates the service list.
  */
@@ -19,8 +19,8 @@ import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import {
-	type ExecutorOptions,
 	type FollowUpTurnOptions,
+	type SubagentRunOptions,
 	type SubagentRunRequest,
 	subagentRunRequest,
 } from "../task/executor";
@@ -30,7 +30,7 @@ import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { isMainThread, type ThreadId } from "./identity";
 import type { WorkerThreadLink } from "./protocol";
 import { RemoteAgentSession } from "./remote-agent-session";
-import { bridgeIntegrationOptions } from "./services/integrations";
+import { bridgeIntegrationOptions, bridgePersistedReviveSpec } from "./services/integrations";
 import { existingSubagentWorkerPool, type SubagentWorker, type SubagentWorkerPool } from "./subagent-worker";
 
 /** This worker's link to main, once the executor thread service installed it. */
@@ -62,9 +62,10 @@ function workerGone(worker: SubagentWorker | undefined, home: ThreadId): string 
 }
 
 /**
- * The failed result of a run whose worker died. The worker's own `settled` frame never
- * came, so emit it here; a ref the worker never attached a session to is settled too
- * (refs with an attached session were already detached by the agents service).
+ * The failed result of a run whose worker died, marked `workerLost`. The worker's own
+ * `settled` frame never came, so emit it here; a ref the worker never attached a session
+ * to is settled too (refs with an attached session were already detached by the agents
+ * service).
  */
 function lostRunResult(run: LostRun, error: string, startTime: number): SingleResult {
 	const registry = AgentRegistry.global();
@@ -101,6 +102,7 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 		modelOverride: run.modelOverride,
 		modelRole: run.modelRole,
 		error,
+		workerLost: true,
 	};
 }
 
@@ -126,8 +128,8 @@ async function callOnWorker(
  */
 export async function runSubprocessPlaced(
 	pool: SubagentWorkerPool,
-	options: ExecutorOptions,
-	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
+	options: SubagentRunOptions,
+	runHere: (options: SubagentRunOptions) => Promise<SingleResult>,
 ): Promise<SingleResult> {
 	const placed = pool.place();
 	let request: SubagentRunRequest | undefined;
@@ -200,7 +202,8 @@ export async function runFollowUpTurnOnHome(
 
 /**
  * Main thread: cold-revive the agent of `spec` where `pool` places it, like a fresh spawn: in a
- * worker (returning its mirror) or through `reviveHere` on this thread.
+ * worker (returning its mirror), its live inputs bridged as a run's are, or through `reviveHere`
+ * on this thread.
  */
 export async function revivePersistedPlaced(
 	pool: SubagentWorkerPool,
@@ -211,7 +214,11 @@ export async function revivePersistedPlaced(
 	const placement = await pool.acquire();
 	try {
 		if (!placement.worker) return await reviveHere(spec, expected);
-		return await placement.worker.link.call("revivePersisted", spec, expected);
+		return await placement.worker.link.call(
+			"revivePersisted",
+			bridgePersistedReviveSpec({ ...spec, storage: undefined }),
+			expected,
+		);
 	} finally {
 		// A worker-homed revived session's open mirror retains its worker from here on.
 		placement.release();

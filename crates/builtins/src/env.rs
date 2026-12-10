@@ -8,6 +8,14 @@
 //! and the environment prints shell-quoted. The command runs through the
 //! shell's own dispatch ([`Host::run_command`]), so builtins run in-process;
 //! its environment changes live only in the worker subshell that runs it.
+//! As the command of `xargs` or `find -exec … +`
+//! ([`Host::too_long_to_caller`]), `env` hands a refusal of its command as
+//! too long up to them, printing nothing for it, so they retry the line in
+//! halves as GNU's retry a line whose `env` the system refused; its
+//! `--debug` trace and `--list-signal-handling` list, written before the
+//! command starts, come again with each attempt. With `--env0-from` it keeps
+//! the refusal: a retry would read the file again, which a pipe or FIFO
+//! cannot give twice.
 //!
 //! Signal options cannot change the host process's dispositions or mask,
 //! which every other command shares. A command starts with an empty signal
@@ -34,8 +42,11 @@ use uucore::{
 };
 
 use crate::{
-	host::{Host, ShellCommand, Utility, format_usage, os_bytes_lossy, strip_errno},
-	locale,
+	host::{
+		Host, ShellCommand, Utility, command_line_too_long, format_usage, line_bytes, os_bytes_lossy,
+		strip_errno,
+	},
+	locale::{self, gnu_quote_bytes},
 	quoting_style::quoting_style_by_name,
 };
 
@@ -151,8 +162,7 @@ impl Utility for Env {
 	}
 
 	fn run(self, host: &mut Host) -> i32 {
-		let utf8 = locale::ctype_is_utf8(host);
-		let mut run = Run { host, utf8, debug: false };
+		let mut run = Run { host, debug: false };
 		let matches = match self.parsed {
 			Parsed::Matches(matches) => Ok(matches),
 			Parsed::SplitString(argv) => run.expand_split_strings(argv),
@@ -401,9 +411,6 @@ type Exit = i32;
 /// One `env` invocation in progress.
 struct Run<'h> {
 	host:  &'h mut Host,
-	/// Whether the shell's `LC_CTYPE` is UTF-8, which decides whether
-	/// non-ASCII characters print as-is.
-	utf8:  bool,
 	debug: bool,
 }
 
@@ -512,9 +519,12 @@ impl Run<'_> {
 		let mut command_args = argv[optind..].to_vec();
 		let program = command_args[0].clone();
 		let mut command = ShellCommand::new(command_args.iter().map(|arg| os_string(arg)).collect());
-		if let Some(dir) = &newdir {
-			self.debug_quoted("change dir: ", dir);
-			let resolved = self.change_dir(dir)?;
+		// Where the command runs, for the too-long check below.
+		let mut dir = self.host.cwd().to_path_buf();
+		if let Some(newdir) = &newdir {
+			self.debug_quoted("change dir: ", newdir);
+			let resolved = self.change_dir(newdir)?;
+			dir.clone_from(&resolved);
 			command = command.current_dir(resolved);
 		}
 		if let Some(argv0) = &argv0 {
@@ -538,8 +548,30 @@ impl Run<'_> {
 		if let Ok(stdin) = self.host.stdin.file().to_fd() {
 			command = command.stdin(stdin);
 		}
+		// A caller that retries a refused line (`xargs env …`) hears of a
+		// refusal as too long: GNU's runs `env` as a program, whose own exec
+		// the system refuses, and env has done nothing visible but its
+		// `--debug` trace and `--list-signal-handling` list (written again
+		// for each attempt). Not once it read `--env0-from`: a retry would
+		// read the file again, and a pipe or FIFO has nothing left to give.
+		let hand_up = self.host.too_long_to_caller() && env0_from.is_none();
+		// Any refusal is env's to report, as coreutils' `env` reports a
+		// command it cannot run (126; 127 when nothing is found, a `#!`
+		// interpreter included), instead of the shell's diagnostic.
+		command = command.refusal_as_error();
+		// The line as the program gets it: `-a NAME` is its `argv[0]`.
+		let args = command.args();
+		let argv0 = command.presented_argv0().unwrap_or(args[0].as_os_str());
+		let line = line_bytes(std::iter::once(argv0).chain(args[1..].iter().map(OsString::as_os_str)));
 		match self.host.run_command(command) {
 			Ok(status) => Ok(status.code()),
+			Err(error)
+				if hand_up
+					&& command_line_too_long(&error, std::path::Path::new(&os_string(&program)), line, &dir)
+					&& self.host.hand_up_too_long(&error) =>
+			{
+				Err(EXIT_CANNOT_INVOKE)
+			},
 			Err(error) => {
 				let (code, text) = match error.kind() {
 					io::ErrorKind::Interrupted => return Err(EXIT_INTERRUPTED),
@@ -549,7 +581,8 @@ impl Run<'_> {
 					},
 					_ => (EXIT_CANNOT_INVOKE, strip_errno(&error)),
 				};
-				self.error(&format!("{}: {text}", quote(&program)));
+				let name = gnu_quote_bytes(locale::locale_is_utf8(self.host), &program);
+				self.error(&format!("{name}: {text}"));
 				if code == EXIT_ENOENT && program.iter().any(|byte| C_ISSPACE_CHARS.contains(byte)) {
 					self.error("use -[v]S to pass options in shebang lines");
 				}
@@ -637,7 +670,9 @@ impl Run<'_> {
 		style: QuotingStyle,
 		terminator: u8,
 	) -> Result<Exit, Exit> {
-		let encoding = if self.utf8 {
+		// Options, assignments and env0 files change only the output environment,
+		// never the host locale used to encode it.
+		let encoding = if locale::ctype_is_utf8(self.host) {
 			UEncoding::Utf8
 		} else {
 			UEncoding::Ascii
@@ -1381,6 +1416,19 @@ mod tests {
 		run_extra(&argv, "", cwd, &exported).await
 	}
 
+	/// Diagnostic quoting falls back as a whole when a non-CTYPE locale fails.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn diagnostics_stay_in_c_when_another_category_does_not_load() {
+		let dir = tempfile::tempdir().unwrap();
+		let result = env_in(
+			dir.path(),
+			&["it's"],
+			&[("LC_ALL", ""), ("LC_CTYPE", crate::locale::utf8_locale()), ("LC_TIME", "xx_YY.UTF-8")],
+		).await;
+		assert_eq!(result, (127, String::new(), "env: 'it\\'s': No such file or directory\n".to_owned()));
+	}
+
 	#[tokio::test]
 	async fn ignore_environment_runs_command_with_only_assignments() {
 		let (code, out, err) = env(&["-i", "FOO=1", "env"]).await;
@@ -1423,6 +1471,35 @@ mod tests {
 		assert_eq!((code, out.as_str()), (0, "-i -u\n"));
 	}
 
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn missing_commands_preserve_invalid_bytes_and_use_the_whole_locale() {
+		use std::{io::{Read, Seek}, os::unix::ffi::OsStringExt as _};
+		use crate::extras::{Fd, Invocation};
+
+		let utf8 = crate::locale::utf8_locale();
+		for (vars, quoted) in [
+			(vec![("LC_ALL", "C")], "'\\303\\251\\377'"),
+			(vec![("LC_ALL", utf8)], "‘é\\377’"),
+			(vec![("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")],
+				"'\\303\\251\\377'"),
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			let mut stderr = tempfile::tempfile().unwrap();
+			let argv = vec![OsString::from("env"), OsString::from_vec(b"\xc3\xa9\xff".to_vec())];
+			let mut invocation = Invocation::new(argv, dir.path().to_path_buf(), omp_vfs::Fs::native());
+			invocation.env = vars.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect();
+			invocation.stdio = [Fd::Closed, Fd::Closed, Fd::File(stderr.try_clone().unwrap())];
+			let (runner, _) = crate::host::Refusing::new(0, 0, libc::ENOENT);
+			invocation.commands = Some(Box::new(runner));
+			let code = crate::extras::run(invocation).await;
+			stderr.rewind().unwrap();
+			let mut text = String::new();
+			stderr.read_to_string(&mut text).unwrap();
+			assert_eq!((code, text), (127, format!("env: {quoted}: No such file or directory\n")));
+		}
+	}
+
 	/// Runs `env` four times through [`Host::run_command`], alternating
 	/// commands with and without environment changes.
 	#[derive(clap::Parser)]
@@ -1453,6 +1530,61 @@ mod tests {
 				}
 			}
 			0
+		}
+	}
+
+	/// As the command of a caller that retries a refused line
+	/// (`Invocation::too_long_to_caller`), `env` hands a refusal of its
+	/// command as too long up to it: the error in the slot, nothing printed,
+	/// status 126. Its own diagnostic it keeps: without the caller's ask, for
+	/// any other refusal, for an `ENAMETOOLONG` of a line no system refuses
+	/// for its length (a path's), and after reading `--env0-from`, which a
+	/// retry would read again (a FIFO gives its data once).
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_refusal_as_too_long_goes_to_a_caller_that_retries() {
+		use std::{
+			io::{Read, Seek},
+			sync::{
+				Arc,
+				atomic::{AtomicI32, Ordering},
+			},
+		};
+
+		use crate::extras::{Fd, Invocation};
+
+		let dir = tempfile::tempdir().unwrap();
+		let env0 = dir.path().join("env0");
+		std::fs::write(&env0, b"A=1\0").unwrap();
+		let env0_from = format!("--env0-from={}", env0.display());
+		let long = "a".repeat(4100);
+		let e2big = "env: 'prog': Argument list too long\n";
+		for (asked, errno, option, arg, said) in [
+			(true, libc::E2BIG, "-i", "a", ""),
+			(true, libc::ENAMETOOLONG, "-i", long.as_str(), ""),
+			(true, libc::ENAMETOOLONG, "-i", "a", "env: 'prog': File name too long\n"),
+			(false, libc::E2BIG, "-i", "a", e2big),
+			(true, libc::EACCES, "-i", "a", "env: 'prog': Permission denied\n"),
+			(true, libc::E2BIG, env0_from.as_str(), "a", e2big),
+		] {
+			let case = format!("errno {errno}, asked {asked}, {option}, {} bytes", arg.len());
+			let mut error = tempfile::tempfile().unwrap();
+			let argv = ["env", option, "prog", arg].map(OsString::from).to_vec();
+			let mut invocation = Invocation::new(argv, std::env::temp_dir(), omp_vfs::Fs::native());
+			invocation.stdio = [Fd::Closed, Fd::Closed, Fd::File(error.try_clone().unwrap())];
+			let (runner, seen) = crate::host::Refusing::new(1, 0, errno);
+			invocation.commands = Some(Box::new(runner));
+			let slot = asked.then(|| Arc::new(AtomicI32::new(0)));
+			invocation.too_long_to_caller = slot.clone();
+			let code = crate::extras::run(invocation).await;
+			let mut text = String::new();
+			error.rewind().unwrap();
+			error.read_to_string(&mut text).unwrap();
+			let handed = slot.map(|slot| slot.load(Ordering::Relaxed));
+			let handed_up = asked && said.is_empty();
+			assert_eq!((code, text.as_str()), (126, said), "{case}");
+			assert_eq!(handed, asked.then_some(if handed_up { errno } else { 0 }), "{case}");
+			assert_eq!(seen.lock().tried, [1], "{case}: env ran its command once");
 		}
 	}
 
@@ -1649,6 +1781,34 @@ mod tests {
 		let (_, out, err) = env_in(&dir, &["-i", "A=b c"], &[("QUOTING_STYLE", "sh")]).await;
 		assert_eq!(out, "A='b c'\n");
 		assert_eq!(err, "env: ignoring invalid value of environment variable QUOTING_STYLE: 'sh'\n");
+	}
+
+	/// Printing uses the invoking host's CTYPE, not locale assignments in the
+	/// environment being printed, including after -S expansion or env0 reads.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn printed_environment_keeps_the_host_ctype_after_environment_changes() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("vars"), b"LC_ALL=C\0TEXT=\xc3\xa9\0").unwrap();
+		let utf8 = crate::locale::utf8_locale();
+		let vars = [("LC_ALL", ""), ("LC_CTYPE", utf8), ("LC_TIME", "xx_YY.UTF-8")];
+		for args in [
+			&["-i", "LC_ALL=C", "TEXT=é"][..],
+			&["-S", "-i LC_ALL=C TEXT=é"],
+			&["-i", "--env0-from=vars"],
+		] {
+			let result = env_in(dir.path(), args, &vars).await;
+			assert_eq!(result, (0, "LC_ALL=C\nTEXT=é\n".to_owned(), String::new()), "{args:?}");
+		}
+		let assignment = format!("LC_ALL={utf8}");
+		let (code, out, err) =
+			env_in(dir.path(), &["-i", &assignment, "TEXT=é"], &[("LC_ALL", "C")]).await;
+		assert_eq!(code, 0);
+		assert!(err.is_empty(), "{err}");
+		assert!(!out.contains('é'), "the output's LC_ALL must not change the host's ASCII encoding: {out}");
+		assert_eq!(out.lines().next(), Some(assignment.as_str()));
+		assert!(out.contains("\\303\\251"), "the original UTF-8 bytes must remain escaped: {out}");
+		assert_eq!(out.lines().count(), 2);
 	}
 
 	/// Contract: usage errors exit 125 with nothing on stdout; a whitespace

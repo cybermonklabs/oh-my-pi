@@ -192,6 +192,11 @@ export class NativeBackend {
 	#unsubscribe: (() => void)[] = [];
 	/** Program stylesheets this surface has, as last sent: the open surface keeps them. */
 	#sheets = new Map<string, string>();
+	#acked = 0;
+	readonly #frameWaits = new Set<{
+		mark: number | undefined;
+		finish(): void;
+	}>();
 
 	constructor(options: NativeBackendOptions) {
 		this.#options = options;
@@ -299,11 +304,47 @@ export class NativeBackend {
 		this.#cancelFrame?.();
 		this.#cancelFrame = undefined;
 		if (!this.#running) return false;
-		return this.#send(false);
+		const sent = this.#send(false);
+		this.#settleFrameWaits();
+		return sent;
+	}
+
+	/** Send the current description and wait for its ack, never for frames sent after it; bounded to the stall span. */
+	accepted(): Promise<void> {
+		if (!this.#running || this.#options.active?.() === false) return Promise.resolve();
+		this.flush();
+		const { promise, resolve } = Promise.withResolvers<void>();
+		const wait = {
+			mark: undefined as number | undefined,
+			finish: () => {
+				cancel();
+				this.#frameWaits.delete(wait);
+				resolve();
+			},
+		};
+		this.#frameWaits.add(wait);
+		const cancel = this.#clock!.setTimeout(() => {
+			logger.warn("TSP: terminal did not take a frame within the stall span; continuing", {
+				sf: this.id,
+				s: this.#seq,
+				acked: this.#acked,
+			});
+			wait.finish();
+		}, STALLED_ACK_MS);
+		this.#settleFrameWaits();
+		return promise;
+	}
+
+	#settleFrameWaits(): void {
+		for (const wait of this.#frameWaits) {
+			if (wait.mark === undefined && !this.#pending && !this.#reconciler?.dirty) wait.mark = this.#seq;
+			if (!this.#running || (wait.mark !== undefined && this.#acked >= wait.mark)) wait.finish();
+		}
 	}
 
 	#halt(): void {
 		this.#running = false;
+		this.#settleFrameWaits();
 		this.#clearFrames();
 		for (const off of this.#unsubscribe.splice(0)) off();
 	}
@@ -545,6 +586,8 @@ export class NativeBackend {
 				this.#cancelStall?.();
 				this.#cancelStall = undefined;
 				this.flush();
+				this.#acked = Math.max(this.#acked, event.s);
+				this.#settleFrameWaits();
 				return;
 			}
 			case "gone":

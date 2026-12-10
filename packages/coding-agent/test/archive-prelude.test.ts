@@ -29,6 +29,9 @@ import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-path
 import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SQL } from "bun";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 let root: string;
@@ -536,5 +539,38 @@ describe("archive activity", () => {
 			const recent = await call<ArchiveTranscript>({ action: "transcript", id, since: at(36) });
 			expect(recent.text).toStartWith("Transcript · turn 12 of 12");
 		});
+	});
+});
+
+describe("archive prelude under session.storage: sql", () => {
+	it("opens a session it lists by that session's id prefix", async () => {
+		const previousStorage = defaultSessionStorage();
+		// What main.ts installs for `session.storage: sql`: the transcript lives only in the table.
+		const client = new SQL("sqlite::memory:");
+		const storage = await SqlSessionStorage.create({ client });
+		setDefaultSessionStorage(storage);
+		try {
+			const at = "2024-06-01T00:00:00.000Z";
+			const id = `sql-${crypto.randomUUID()}`;
+			const file = path.join(sessionDirForCwd(app), `${new Date(at).getTime()}_${id}.jsonl`);
+			await storage.writeText(
+				file,
+				[
+					{ type: "session", version: 3, id, timestamp: at, cwd: app },
+					user(at, "sql work"),
+					assistant(at, [{ type: "text", text: "stored reply" }]),
+				]
+					.map(record => JSON.stringify(record))
+					.join("\n") + "\n",
+			);
+
+			const listed = await call<ArchiveSession[]>({ action: "sessions" });
+			expect(listed.map(session => session.id)).toEqual([id]);
+			const detail = await call<ArchiveSessionDetail>({ action: "session", id: id.slice(0, 12) });
+			expect([detail.id, detail.file]).toEqual([id, file]);
+		} finally {
+			setDefaultSessionStorage(previousStorage);
+			await client.end();
+		}
 	});
 });

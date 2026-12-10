@@ -8,6 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import type { PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
 
 /** A session recording the order of prompt/retry/refreshMCPTools/waitForIdle calls. */
@@ -18,7 +19,7 @@ function createMockSession() {
 			order.push(name);
 		});
 	const spies = {
-		prompt: vi.fn(async (text: string) => {
+		prompt: vi.fn(async (text: string, _options?: PromptOptions) => {
 			order.push(`prompt:${text}`);
 		}),
 		retry: vi.fn(async () => {
@@ -71,5 +72,6 @@ describe("print-mode dispatched builtins", () => {
 		expect(spies.prompt).toHaveBeenCalledTimes(1);
 		expect(spies.prompt.mock.calls[0]?.[0]).toBe("/stats");
 		expect(spies.retry).not.toHaveBeenCalled();
+		expect(spies.prompt.mock.calls[0]?.[1]).toMatchObject({ origin: "outside" });
 	});
 });

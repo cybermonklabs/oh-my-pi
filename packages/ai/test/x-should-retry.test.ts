@@ -1,12 +1,17 @@
 import { expect, test } from "bun:test";
 import * as AIError from "../src/error";
+import { createMockModel } from "../src/providers/mock";
 import { OpenAIHttpError, postOpenAIStream } from "../src/utils/openai-http";
 import { mockFetch } from "./helpers/fetch-mock";
+
+/** The model the request is for: `postOpenAIStream` reads the model-call guards before each resend. */
+const MODEL = createMockModel({ handler: { content: [] } });
 
 async function post(respond: (attempt: number) => Response) {
 	let attempts = 0;
 	const outcome = await postOpenAIStream({
 		url: "http://gateway.local/v1/chat/completions",
+		model: MODEL,
 		headers: {},
 		body: {},
 		signal: new AbortController().signal,

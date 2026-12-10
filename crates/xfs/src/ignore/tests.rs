@@ -235,7 +235,7 @@ async fn walk_with(fs: &Fs, root: &str, sources: Sources) -> Vec<String> {
 			for r in listing.records() {
 				names.record(listing.name(r), r.file_type, sources.custom);
 			}
-			let frame = DirIgnores::load(s, dir, abs, names, sources, false)
+			let frame = DirIgnores::load(s, dir, abs, names, sources, false, false)
 				.await
 				.frame(parent, names, rel);
 			let mut scratch = Vec::new();
@@ -509,4 +509,40 @@ async fn custom_ignore_file_precedence_scope_and_parents() {
 		"z.rs",
 		"z.top"
 	]);
+}
+
+/// A linked worktree's listed `.git` pointer follows the walk's link policy;
+/// its external git directory is still read when the pointer is regular.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_worktree_pointer_swapped_for_a_symlink_is_refused() {
+	let (mem, vfs) = MemFs::with_files(&[
+		("mem://root/.git", "gitdir: mem://git\n"),
+		("mem://git/info/exclude", "blocked.txt\n"),
+		("mem://outside/pointer", "gitdir: mem://git\n"),
+	]);
+	let root_path = Path::new("mem://root");
+	let mut session = Fs::new(&vfs, root_path).session();
+	let dir = session.open_dir(root_path).await.unwrap();
+	let mut names = Names::default();
+	names.record(b".git", FileType::File, None);
+	let loaded = DirIgnores::load(&mut session, &dir, root_path, names, VCS, false, false).await;
+	assert_eq!(
+		loaded.files[EXCLUDE]
+			.as_ref()
+			.unwrap()
+			.matched(b"blocked.txt", false),
+		Match::Ignore,
+	);
+
+	mem.add_symlink("mem://root/.git", "mem://outside/pointer");
+	let refused = DirIgnores::load(&mut session, &dir, root_path, names, VCS, false, false).await;
+	assert!(refused.files[EXCLUDE].is_none(), "a swapped pointer loaded external rules");
+	let followed = DirIgnores::load(&mut session, &dir, root_path, names, VCS, false, true).await;
+	assert_eq!(
+		followed.files[EXCLUDE]
+			.as_ref()
+			.unwrap()
+			.matched(b"blocked.txt", false),
+		Match::Ignore,
+	);
 }

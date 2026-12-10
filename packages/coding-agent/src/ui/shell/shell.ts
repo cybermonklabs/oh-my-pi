@@ -23,6 +23,7 @@ import {
 	effect,
 	type Host,
 	type HostOptions,
+	type HistoryFlushOptions,
 	type KeyEvent,
 	type Reactive,
 	type Signal,
@@ -107,6 +108,8 @@ export class Shell {
 	readonly dock = new Dock();
 	readonly overlays: Overlays;
 	readonly surface: Surface;
+	/** Read when this shell exits, including a host adopted from prepaint. */
+	exitFlush: (() => HistoryFlushOptions) | undefined;
 	readonly #native: Signal<boolean> = signal(false);
 	readonly #hour12: Signal<boolean | undefined> = signal<boolean | undefined>(undefined);
 	readonly #size: Signal<TerminalSize> = signal<TerminalSize>({
@@ -241,6 +244,7 @@ export class Shell {
 			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
+			exitFlush: () => this.exitFlush?.() ?? {},
 			...(options.clear ? { clear: true } : {}),
 			beforeTerminalRenderer: ensureTerminalStylesLoaded,
 		});

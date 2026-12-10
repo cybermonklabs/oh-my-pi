@@ -32,7 +32,7 @@ use bstr::{BStr, BString};
 use super::{
 	Cx, Kernel, Shell,
 	exec::{self, Flow},
-	proc::{Frame, FrameKind, JobState, PendingWrite, Saved, Scratch, ScriptKind, Vproc},
+	proc::{Frame, FrameKind, JobState, PendingWrite, Saved, Saves, Scratch, ScriptKind, Vproc},
 	state,
 };
 use crate::bash::{
@@ -71,6 +71,9 @@ pub struct JobCtl {
 	root:        Option<Vpid>,
 	/// zsh `SHTTY`: the shell's terminal, where job notices go.
 	shtty:       Option<FdRef>,
+	/// The last job-notice chunk accepted by the terminal. `notice` also
+	/// runs through callers that only borrow the kernel immutably.
+	shout:       parking_lot::Mutex<super::proc::HandedOff>,
 	/// Its handle for the [`crate::bash::Terminal`] seam.
 	handle:      Option<OsHandle>,
 	/// `MONITOR` acquired the terminal (zsh `jobbing` with a terminal).
@@ -229,26 +232,64 @@ pub fn format_job(vp: &Vproc, number: u32, how: JobLine, platform: Platform) -> 
 }
 
 /// Write `bytes` where zsh writes job notices (`shout`): the shell's
-/// terminal, else its standard output.
+/// terminal, else its standard output. Keep the terminal's last accepted
+/// chunk so the shell's next output waits for it ([`shout_waits`]).
 pub fn notice(k: &Kernel, vp: &mut Vproc, bytes: &[u8]) {
 	match &k.jobctl.shtty {
-		Some(tty) => write_all(tty, bytes),
-		None => vp
-			.out
-			.push_back(PendingWrite { fd: 1, bytes: BString::from(bytes), off: 0 }),
+		Some(tty) => {
+			let handed = write_all(tty, bytes);
+			if handed.file.is_some() {
+				*k.jobctl.shout.lock() = handed;
+			}
+		},
+		None => vp.out.push_back(PendingWrite::new(1, BString::from(bytes))),
 	}
 }
 
+/// Whether the shell's next output must wait for a job notice to settle.
+/// Notice errors are ignored, as with the best-effort write in [`notice`].
+pub fn shout_waits(k: &Kernel, vp: &Vproc) -> bool {
+	if k.jobctl.root != Some(vp.vpid) {
+		return false;
+	}
+	let mut handed = k.jobctl.shout.lock();
+	let Some(file) = &handed.file else {
+		return false;
+	};
+	let mut cx = Context::from_waker(&k.waker);
+	if file
+		.poll_settle_marked(&mut cx, handed.mark.as_slice())
+		.is_pending()
+	{
+		return true;
+	}
+	*handed = super::proc::HandedOff::default();
+	false
+}
+
+/// Whether vproc `vp` is the shell itself and a job notice still needs
+/// settling ([`shout_waits`], without polling or writing to the terminal).
+pub fn shout_pending(k: &Kernel, vp: &Vproc) -> bool {
+	k.jobctl.root == Some(vp.vpid) && k.jobctl.shout.lock().file.is_some()
+}
+
 /// Write to the terminal while it takes the bytes (a terminal does not
-/// refuse a notice's few dozen).
-fn write_all(fd: &FdRef, mut bytes: &[u8]) {
+/// refuse a notice's few dozen), retaining the last accepted chunk. Writes
+/// on that object are ordered, so settling it also waits for earlier ones.
+fn write_all(fd: &FdRef, mut bytes: &[u8]) -> super::proc::HandedOff {
 	let mut cx = Context::from_waker(Waker::noop());
+	let mut handed = super::proc::HandedOff::default();
 	while !bytes.is_empty() {
-		match fd.poll_write(&mut cx, bytes) {
-			Poll::Ready(Ok(n)) if n > 0 => bytes = &bytes[n..],
-			_ => return,
+		match fd.poll_write_marked(&mut cx, bytes) {
+			Poll::Ready(Ok((n, mark))) if n > 0 => {
+				bytes = &bytes[n..];
+				handed.mark = mark;
+				handed.file.get_or_insert_with(|| fd.clone());
+			},
+			_ => break,
 		}
 	}
+	handed
 }
 
 /// zsh `init_io` for an interactive shell, called once by
@@ -444,7 +485,7 @@ fn interrupt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	exec::unwind(&mut k.root, cx.store, vp, 1);
 	exec::clear_scratch(&mut k.root, cx.store, vp);
 	let f = &mut vp.frames[0];
-	let saves: Vec<Vec<Saved>> = std::mem::take(&mut f.redirs);
+	let saves: Vec<Saves> = std::mem::take(&mut f.redirs);
 	f.loops.clear();
 	f.enters.clear();
 	f.cases.clear();
@@ -454,7 +495,7 @@ fn interrupt(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 		f.unit = None;
 	}
 	for s in saves.into_iter().rev() {
-		exec::restore(vp, s);
+		exec::restore(vp, s.fds);
 	}
 	vp.status = 130;
 	vp.blocked = None;
@@ -756,6 +797,10 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	let Some(unit) = vp.frames.get(base).and_then(|f| f.unit.clone()) else {
 		return Flow::Call;
 	};
+	// The stopped job is a child of its own.
+	if let Some(flow) = exec::fork_failed(k, vp, cx, 1, exec::line_of(vp, 0)) {
+		return flow;
+	}
 	let pc = vp.frames[base].pc;
 	let construct = !vp.frames[base].enters.is_empty()
 		|| !vp.frames[base].loops.is_empty()
@@ -816,7 +861,7 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 		let top = vp.frames.len() - 1;
 		let f = &mut vp.frames[top];
 		let mut stand_in = Frame::new(f.unit.clone(), f.pc, f.kind.clone());
-		stand_in.redirs = f.redirs.iter().map(|s| copy_saves(s)).collect();
+		stand_in.redirs = f.redirs.iter().map(|s| copy_saves(&s.fds).into()).collect();
 		stand_in.getopts.clone_from(&f.getopts);
 		let frame = std::mem::replace(f, stand_in);
 		if let Some(sc) = frame.scratch.as_deref() {
@@ -836,7 +881,7 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	let redirs = std::mem::take(&mut f.redirs);
 	f.pc = resume;
 	f.debug_pc = None;
-	let root_saves: Vec<Vec<Saved>> = redirs.iter().map(|s| copy_saves(s)).collect();
+	let root_saves: Vec<Vec<Saved>> = redirs.iter().map(|s| copy_saves(&s.fds)).collect();
 	if let Some(sc) = scratch.as_deref() {
 		undo_scratch(k, cx, vp, sc);
 		live_children(sc, &mut children);
@@ -852,13 +897,13 @@ pub fn suspend(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, sig: Signal) -> 
 	jf.redirs = redirs;
 	jf.kind = FrameKind::Job { stop_at: end };
 	job.frames.extend(moved);
-	job.trap_frames = u32::try_from(
+	job.trap_frames = u16::try_from(
 		job.frames
 			.iter()
 			.filter(|f| matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }))
 			.count(),
 	)
-	.unwrap_or(u32::MAX);
+	.unwrap_or(u16::MAX);
 	let jvpid = job.vpid;
 	for child in children {
 		match k.spawned.iter_mut().find(|p| p.vpid == child) {
@@ -1265,8 +1310,7 @@ pub fn check_before_exit(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> boo
 		(false, true) => b"There are stopped jobs.\n",
 		(false, false) => b"There are running jobs.\n",
 	};
-	vp.out
-		.push_back(PendingWrite { fd: 2, bytes: BString::from(msg), off: 0 });
+	vp.out.push_back(PendingWrite::new(2, BString::from(msg)));
 	k.jobctl.stopmsg = 2;
 	true
 }
@@ -1581,5 +1625,210 @@ impl Shell {
 			let _ = term.set_process_group(0, pgrp.orig);
 		}
 		self.k.jobctl.pgrp = None;
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+	use std::{
+		io::Read as _,
+		os::fd::AsFd as _,
+		time::{Duration, Instant},
+	};
+
+	use super::*;
+	use crate::bash::{Engine, EngineConfig, FileKind, MemStore};
+
+	/// Read the terminal until `want` bytes arrive or 10 s pass.
+	fn read_terminal(master: &mut std::fs::File, want: usize) -> String {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let mut got = Vec::new();
+		let mut buf = [0u8; 512];
+		while got.len() < want && Instant::now() < deadline {
+			match master.read(&mut buf) {
+				Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+				Ok(_) => break,
+				Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+					std::thread::sleep(Duration::from_millis(5));
+				},
+				Err(e) => panic!("reading the pty: {e}"),
+			}
+		}
+		String::from_utf8_lossy(&got).into_owned()
+	}
+
+	/// Step until a run ends, for at most 10 s.
+	fn step_until_done(
+		shell: &mut crate::bash::Shell,
+		host: &mut crate::testkit::FakeHost,
+		store: &mut MemStore,
+	) -> i32 {
+		let deadline = Instant::now() + Duration::from_secs(10);
+		loop {
+			if let crate::bash::Step::Done { status, .. } =
+				shell.step(&mut Cx { host, store }, crate::bash::Budget::default())
+			{
+				return status;
+			}
+			assert!(Instant::now() < deadline, "DEADLINE: the run did not end within 10 s");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	/// Step until the shell blocks or a run ends, for at most 1,000 steps.
+	/// A held writer stays held until the shell cannot proceed without it,
+	/// rather than for a scheduling-dependent time window.
+	fn step_until_blocked_or_done(
+		shell: &mut crate::bash::Shell,
+		host: &mut crate::testkit::FakeHost,
+		store: &mut MemStore,
+	) -> bool {
+		for _ in 0..1_000 {
+			match shell.step(&mut Cx { host, store }, crate::bash::Budget::default()) {
+				crate::bash::Step::Blocked => return false,
+				crate::bash::Step::Done { .. } => return true,
+				_ => {},
+			}
+		}
+		panic!("the shell neither blocked nor ended its run within 1,000 steps");
+	}
+
+	/// A terminal output that writes on the caller's thread. A fast-path
+	/// write made before a held editor write or notice therefore reaches the
+	/// terminal first, without a race between two released writer threads.
+	struct WrittenAtOnce(std::fs::File);
+
+	impl crate::bash::File for WrittenAtOnce {
+		fn poll_read(
+			&mut self,
+			_cx: &mut Context<'_>,
+			_buf: &mut [u8],
+		) -> Poll<std::io::Result<usize>> {
+			Poll::Ready(Ok(0))
+		}
+
+		fn poll_write(&mut self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+			Poll::Ready(std::io::Write::write(&mut self.0, buf))
+		}
+
+		fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn seek(&mut self, _pos: crate::bash::fs::SeekFrom) -> std::io::Result<u64> {
+			Err(std::io::ErrorKind::Unsupported.into())
+		}
+
+		fn kind(&self) -> FileKind {
+			FileKind::Tty
+		}
+
+		fn os_handle(&self) -> Option<crate::bash::host::OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> std::io::Result<Box<dyn crate::bash::File>> {
+			Ok(Box::new(Self(self.0.try_clone()?)))
+		}
+	}
+
+	/// A bash shell whose job-control terminal is a pty and whose fd `fd`
+	/// writes to the same pty at once; also return the pty's reading side.
+	fn shell_with_fd_on_its_terminal_written_at_once(
+		fd: i32,
+	) -> (crate::bash::Shell, crate::testkit::FakeHost, MemStore, std::fs::File) {
+		let mut host = crate::testkit::FakeHost::new();
+		let mut store = MemStore::new();
+		let engine = Engine::new(EngineConfig::default());
+		let init = crate::testkit::fault::skeleton_init(&[]);
+		let mut shell =
+			crate::bash::Shell::create(&engine, &mut Cx { host: &mut host, store: &mut store }, init)
+				.unwrap();
+		let (master, slave, _) = crate::sys::tty::open_pty(None).unwrap();
+		let slave = std::fs::File::from(slave);
+		let at_once = WrittenAtOnce(slave.try_clone().unwrap());
+		let tty = crate::sys::StdFile::new(slave);
+		shell.k.jobctl.shtty = Some(FdRef::open(Box::new(tty), FdOrigin::Host));
+		shell.k.jobctl.root = Some(shell.procs[0].vpid);
+		shell.procs[0]
+			.fds
+			.set(fd, Some(FdRef::open(Box::new(at_once), FdOrigin::Host)));
+		let master = std::fs::File::from(master);
+		crate::sys::set_nonblocking(master.as_fd()).expect("making the pty master nonblocking");
+		(shell, host, store, master)
+	}
+
+	/// A builtin on the fast path (`echo 42`) with fd 1 on the terminal,
+	/// while the line editor's end of line is still in the terminal's writer
+	/// thread (the editor flushes once at the end of a line and goes on):
+	/// the output comes after the editor's bytes, as zsh's blocking writes
+	/// order them. Written at once by the fast path, the output came first,
+	/// as in the interactive prompt test's `bash-5.3$ echo $((6 * 7))42`.
+	#[test]
+	fn a_fast_builtins_output_reaches_the_terminal_after_the_editors_bytes() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_fast_builtins_output_reaches_the_terminal_after_the_editors_bytes"
+			),
+			|| {
+				let (mut shell, mut host, mut store, mut master) =
+					shell_with_fd_on_its_terminal_written_at_once(1);
+				// No event reports the command, so `echo` takes the fast path
+				// (`plain_statement`), as at an interactive prompt.
+				shell.set_event_mask(crate::bash::EventMask::NONE);
+				let held = crate::sys::hold_writers();
+				super::super::zle::tty::Tty::attach(
+					&mut shell.k,
+					&mut Cx { host: &mut host, store: &mut store },
+					&mut shell.procs[0],
+				);
+				let tty = shell.procs[0]
+					.zle
+					.as_deref_mut()
+					.and_then(|z| z.tty.as_mut())
+					.unwrap();
+				tty.put(b"% echo 42\n");
+				assert!(tty.flush(&shell.k).is_some(), "the editor's bytes were out while held");
+				shell.submit(crate::bash::Script::command(b"echo 42".to_vec()));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				drop(held);
+				if !done {
+					let _ = step_until_done(&mut shell, &mut host, &mut store);
+				}
+				let want = "% echo 42\r\n42\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
+	}
+
+	/// A builtin on the fast path (`echo 42`) with fd 1 on the terminal,
+	/// while a job notice is still going out there: the output comes after
+	/// the notice, as zsh writes the notice with blocking writes first.
+	/// Written at once by the fast path, the output came first.
+	#[test]
+	fn a_fast_builtins_output_reaches_the_terminal_after_a_job_notice() {
+		crate::sys::in_blocking_writer_process(
+			concat!(
+				module_path!(),
+				"::a_fast_builtins_output_reaches_the_terminal_after_a_job_notice"
+			),
+			|| {
+				let (mut shell, mut host, mut store, mut master) =
+					shell_with_fd_on_its_terminal_written_at_once(1);
+				// No event reports the command, so `echo` takes the fast path.
+				shell.set_event_mask(crate::bash::EventMask::NONE);
+				let held = crate::sys::hold_writers();
+				notice(&shell.k, &mut shell.procs[0], b"[1]  + continued  sleep 100\n");
+				shell.submit(crate::bash::Script::command(b"echo 42".to_vec()));
+				let done = step_until_blocked_or_done(&mut shell, &mut host, &mut store);
+				drop(held);
+				if !done {
+					let _ = step_until_done(&mut shell, &mut host, &mut store);
+				}
+				let want = "[1]  + continued  sleep 100\r\n42\r\n";
+				assert_eq!(read_terminal(&mut master, want.len()), want);
+			},
+		);
 	}
 }

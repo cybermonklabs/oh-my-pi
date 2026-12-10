@@ -107,6 +107,19 @@ describe("decodeKey: kitty keyboard protocol and modifyOtherKeys", () => {
 		expect(decodeKey(seq, kitty)?.id).toBe(expected);
 	});
 
+	it("decodes unmodified modifyOtherKeys resume keys in legacy and Kitty modes, with or without a tilde", () => {
+		for (const context of [legacy, kitty]) {
+			for (const suffix of ["~", ""]) {
+				expect(decodeKey(`\x1b[27;1;32${suffix}`, context)?.id).toBe("space");
+				expect(decodeKey(`\x1b[27;1;13${suffix}`, context)?.id).toBe("enter");
+				expect(decodeKey(`\x1b[27;1;27${suffix}`, context)?.id).toBe("escape");
+				expect(decodeKey(`\x1b[27;5;99${suffix}`, context)?.id).toBe("ctrl+c");
+				expect(decodeKey(`\x1b[27;2;32${suffix}`, context)?.id).toBe("shift+space");
+				expect(decodeKey(`\x1b[27;0;32${suffix}`, context)).toBeNull();
+			}
+		}
+	});
+
 	it.each([
 		["\x1b[97u", "a", "press"],
 		["\x1b[97;1:2u", "a", "repeat"],

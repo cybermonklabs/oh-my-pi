@@ -12,6 +12,7 @@ import {
 	type AssistantMessage,
 	type CodexCompactionContext,
 	type Context,
+	type DispatchHold,
 	Effort,
 	type FetchImpl,
 	type Message,
@@ -30,8 +31,10 @@ import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/provi
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
 import type { OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
-import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { calculateOpenAIUsageAccounting, filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -712,10 +715,12 @@ function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined)
  * message-based check is still required upstream — see issue #986.
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
+	// The provider's text, not `errorDisplayText`: callers classify this error (auth,
+	// overflow, retry) from its message, and the display text holds local paths.
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
 	return response.errorStatus === undefined
 		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+		: new AIError.ProviderHttpError(text, response.errorStatus, { headers: AIError.errorRetryHeaders(response) });
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -828,6 +833,16 @@ export interface SummaryOptions {
 	 * content-less assistant message carrying the priced usage and duration.
 	 */
 	onRemoteUsage?: (message: AssistantMessage) => void;
+	/**
+	 * Awaited immediately before every request this compaction puts on the
+	 * wire: each summarization oneshot and the stream layer's own re-dispatches,
+	 * the provider-native request, and each attempt of a remote compaction
+	 * (Responses V1 and V2, and `remoteEndpoint`). Only the oneshots reach
+	 * {@link completeImpl}; the remote requests fetch on their own, so a host
+	 * that gates its requests (omp's `/pause`) must hold them here rather than
+	 * in a completion wrapper. See `StreamOptions.beforeDispatch`.
+	 */
+	beforeDispatch?: DispatchHold;
 	/**
 	 * Transient-failure retry for the summarization oneshots (`generateSummary`,
 	 * `generateShortSummary`, `generateTurnPrefixSummary`).
@@ -1072,7 +1087,13 @@ async function requestRemoteSummary(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
 				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				{
+					fetch: options.fetch,
+					model,
+					apiKey: key,
+					beforeDispatch: options.beforeDispatch,
+					onPayload: options.onPayload,
+				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
@@ -1107,6 +1128,7 @@ function completeSummaryPrompt(
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
+			beforeDispatch: options?.beforeDispatch,
 		},
 		{
 			telemetry: options?.telemetry,
@@ -1391,6 +1413,7 @@ async function generateShortSummary(
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
+					beforeDispatch: options?.beforeDispatch,
 				},
 				{
 					telemetry: options?.telemetry,
@@ -1557,6 +1580,29 @@ export function findReadableCompactionIndex(
 		return i;
 	}
 	return -1;
+}
+
+/**
+ * Index on `path` of the first entry the context keeps from `compaction`, which
+ * sits at `compactionIndex`: its `firstKeptEntryId`, or the entry after
+ * `providerReplayThroughEntryId` when `firstKeptEntryId` is empty; the
+ * compaction itself when neither lies before it. Entries before this index
+ * reach the context only through the compaction's summary. The search runs
+ * back from the compaction: what it keeps lies just before it, while the
+ * history it summarized can be long.
+ */
+export function compactionKeptStart(
+	path: readonly SessionEntry[],
+	compaction: CompactionEntry,
+	compactionIndex: number,
+): number {
+	const { firstKeptEntryId, providerReplayThroughEntryId } = compaction;
+	const keptId = firstKeptEntryId === "" ? providerReplayThroughEntryId : firstKeptEntryId;
+	if (!keptId) return compactionIndex;
+	for (let index = compactionIndex - 1; index >= 0; index--) {
+		if (path[index].id === keptId) return keptId === firstKeptEntryId ? index : index + 1;
+	}
+	return compactionIndex;
 }
 
 /**
@@ -1798,7 +1844,7 @@ async function buildCompactionV2TurnBody(
 		model as Model<"openai-responses">,
 		codexInstructions ? { ...context, systemPrompt: undefined } : context,
 		{ ...options, forkEffortControls: true },
-		responses.getOpenAIResponsesProviderSessionState(model as Model<"openai-responses">, providerSessionState),
+		getOpenAIResponsesProviderSessionState(model as Model<"openai-responses">, providerSessionState),
 	);
 	return {
 		...params,
@@ -1876,12 +1922,13 @@ interface RemoteCompactionV2Input {
  */
 export async function compact(
 	preparation: CompactionPreparation,
-	model: Model,
+	requestedModel: Model,
 	apiKey: ApiKey,
 	customInstructions?: string,
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<CompactionResult> {
+	const model = withOpenAIVendorBaseUrl(requestedModel);
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,
@@ -1898,6 +1945,7 @@ export async function compact(
 	} = preparation;
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+	const convert = options?.convertToLlm ?? defaultConvertToLlm;
 
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
@@ -1907,7 +1955,7 @@ export async function compact(
 		remoteSystemPrompt: options?.remoteSystemPrompt,
 		initiatorOverride: options?.initiatorOverride,
 		metadata: options?.metadata,
-		convertToLlm: options?.convertToLlm,
+		convertToLlm: messages => filterAppendOnlyMessages(convert(messages), model),
 		buildProviderContext: options?.buildProviderContext,
 		isUserAuthored: options?.isUserAuthored,
 		telemetry: options?.telemetry,
@@ -1933,6 +1981,7 @@ export async function compact(
 		onPayload: options?.onPayload,
 		completeImpl: options?.completeImpl,
 		onRemoteUsage: options?.onRemoteUsage,
+		beforeDispatch: options?.beforeDispatch,
 		// The caller's opt-out must reach every summarization oneshot, otherwise
 		// an outer retry loop multiplies with the inner one (see SummaryOptions).
 		oneshotRetry: options?.oneshotRetry,
@@ -2250,6 +2299,7 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						beforeDispatch: summaryOptions.beforeDispatch,
 					}),
 				{ signal },
 			);
@@ -2322,6 +2372,7 @@ export async function compact(
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
+						beforeDispatch: summaryOptions.beforeDispatch,
 					}),
 				{ signal },
 			);
@@ -2488,6 +2539,7 @@ export async function compact(
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
 					completeImpl: summaryOptions.completeImpl,
+					beforeDispatch: summaryOptions.beforeDispatch,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),
 				},

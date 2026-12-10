@@ -227,7 +227,8 @@ export class ModelHubState {
 	readonly #rows: () => number;
 
 	#scopedModels: ReadonlyArray<ScopedModelItem>;
-	#roles: RoleAssignments = {};
+	/** Keyed by role name with no prototype, as role assignments are built: a role with none reads `undefined`. */
+	#roles: RoleAssignments = Object.create(null);
 	readonly #searchIndex = new ModelSearchIndex();
 	#availableItems: ModelBrowserItem[] = [];
 	#recentItems: ModelBrowserItem[] = [];
@@ -510,15 +511,16 @@ export class ModelHubState {
 	fallbackChains(): Record<string, string[]> {
 		try {
 			const chains = this.source.fallbackChains;
-			if (!chains || typeof chains !== "object" || Array.isArray(chains)) return {};
-			const clean: Record<string, string[]> = {};
+			if (!chains || typeof chains !== "object" || Array.isArray(chains)) return Object.create(null);
+			// No prototype: a role named `__proto__` is a key, and a role without a chain reads `undefined`.
+			const clean: Record<string, string[]> = Object.create(null);
 			for (const key in chains) {
 				const chain: unknown = chains[key];
 				if (Array.isArray(chain)) clean[key] = chain.filter((entry): entry is string => typeof entry === "string");
 			}
 			return clean;
 		} catch {
-			return {};
+			return Object.create(null);
 		}
 	}
 

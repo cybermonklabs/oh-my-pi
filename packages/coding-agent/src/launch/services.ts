@@ -452,6 +452,9 @@ export async function startService(
 		? { hold: "persist", restart: "no", survive: "exec" }
 		: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" };
 	const ref = { kind: SERVICE_KIND, scope, key: params.name };
+	// Replacement can spend time stopping the previous generation before this
+	// launch. Count readiness from the launch, not from the open request.
+	const requestedAt = performance.now();
 	const opened = await request(
 		session,
 		{
@@ -476,6 +479,7 @@ export async function startService(
 			: "the daemon did not answer a status request either";
 		throw new ToolError(`Service start request timed out; ${state}.`);
 	});
+	const answeredAt = performance.now();
 	const launched = opened.unit;
 	track(session, launched);
 	trackUnownedLease(session, launched);
@@ -484,7 +488,15 @@ export async function startService(
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
 	if (!readyInterrupt || !readyPending(launched))
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
-	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - (Date.now() - launched.startedAt));
+	// Current replies give a monotonic launch age. For legacy replies, estimate it
+	// from the wall clock, clamped to [0, monotonic request duration]. A backward
+	// step grants the full budget; a forward step may count pre-launch stop/open
+	// time against readiness, so that fallback is not clock-step independent.
+	const sinceLaunch =
+		opened.launchedMsAgo === undefined
+			? Math.min(Math.max(0, Date.now() - launched.startedAt), performance.now() - requestedAt)
+			: opened.launchedMsAgo + (performance.now() - answeredAt);
+	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - sinceLaunch);
 	try {
 		const waited = await request(
 			session,

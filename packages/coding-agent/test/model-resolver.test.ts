@@ -636,10 +636,77 @@ describe("resolveModelOverrideWithAuthFallback", () => {
 			PARENT,
 			chainRegistry,
 		);
-		expect(chained).toMatchObject({ model: shared, thinkingLevel: Effort.High, authFallbackUsed: false });
+		expect(chained).toMatchObject({
+			model: shared,
+			thinkingLevel: Effort.High,
+			authFallbackUsed: false,
+			primaryAuthFailed: false,
+		});
 		const SHARED = "deepseek/shared-id";
 		const same = await resolveModelOverrideWithAuthFallback([SHARED], SHARED, registry({}, [shared]));
 		expect(same).toMatchObject({ model: shared, authFallbackUsed: false });
+	});
+
+	test("tries later named entries and reports unauthenticated models when parent fallback is disabled", async () => {
+		const selected = await resolveModelOverrideWithAuthFallback(
+			[TASK, "deepseek/shared-id:high"],
+			PARENT,
+			registry({ deepseek: KEY }, [task, shared, parent]),
+			undefined,
+			undefined,
+			{ allowParentFallback: false },
+		);
+		expect(selected.model?.id).toBe("shared-id");
+		expect(selected.thinkingLevel).toBe(Effort.High);
+		expect(selected.authFallbackUsed).toBe(false);
+		expect(selected.unauthenticatedModels).toBeUndefined();
+
+		const second = mk("anthropic", "claude-opus-4", { api: "anthropic-messages", reasoning: false });
+		const failed = await resolveModelOverrideWithAuthFallback(
+			[TASK, "anthropic/claude-opus-4"],
+			PARENT,
+			registry({ deepseek: KEY }, [task, second, parent]),
+			undefined,
+			undefined,
+			{ allowParentFallback: false },
+		);
+		expect(failed.model).toBeUndefined();
+		expect(failed.authFallbackUsed).toBe(false);
+		expect(failed.unauthenticatedModels).toEqual([TASK, "anthropic/claude-opus-4"]);
+	});
+
+	test("never substitutes the parent for a held list whose named model offline mode filters out", async () => {
+		// Offline mode (`allowedProvider`) keeps only the parent's provider, so the named model is filtered out. A list
+		// held to its named models (`allowParentFallback: false`, `task.namedModelFallback` off) gets no model, not the
+		// parent's.
+		const keys = { deepseek: KEY, "opencode-zen": KEY };
+		const held = await resolveModelOverrideWithAuthFallback([TASK], PARENT, registry(keys), undefined, undefined, {
+			allowedProvider: parent.provider,
+			allowParentFallback: false,
+		});
+		expect(held.model).toBeUndefined();
+		expect(held.authFallbackUsed).toBe(false);
+
+		// Without the hold, offline mode still serves the subagent on the parent's model.
+		const free = await resolveModelOverrideWithAuthFallback([TASK], PARENT, registry(keys), undefined, undefined, {
+			allowedProvider: parent.provider,
+		});
+		expect(route(free.model)).toBe(PARENT);
+		expect(free.authFallbackUsed).toBe(true);
+	});
+
+	test("tries later authenticated model list entries without a parent model", async () => {
+		const result = await resolveModelOverrideWithAuthFallback(
+			[TASK, "deepseek/shared-id:high"],
+			undefined,
+			registry({ deepseek: KEY }, [task, shared, parent]),
+		);
+		expect(result).toMatchObject({
+			model: shared,
+			thinkingLevel: Effort.High,
+			authFallbackUsed: false,
+			primaryAuthFailed: false,
+		});
 	});
 
 	test("forwards sessionId to getApiKey for the primary and the fallback model", async () => {

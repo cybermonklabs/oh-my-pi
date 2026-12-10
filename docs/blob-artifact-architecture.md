@@ -81,7 +81,11 @@ Spills are ordinary `local://` files: writable, listed, and completed like any o
 
 ### Agent output IDs (`agent://`)
 
-`AgentOutputManager` allocates IDs from the requested name, cleaned to `A-Za-z0-9_-` (a name that cleans to nothing gets a generated one), used as is the first time and suffixed (`-2`, `-3`, …) only when repeated; repeats are found without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`). The advisor transcript stem and pinned-HUD toggle sentinel are reserved, and for an ID without a parent prefix so is each fixed entry of the session folder (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
+`AgentOutputManager` cleans requested names to `A-Za-z0-9_-`; a missing name, or one that cleans to nothing, gets a generated one. With cross-instance messaging enabled, digit-only names get an `Agent` prefix to distinguish them from PIDs. Repeated names get a suffix (`-2`, `-3`, …), without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`).
+
+Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`).
+
+The advisor transcript stem is reserved. For an ID without a parent prefix, each fixed entry of the session folder is reserved (`local`, `btw-history`, `annotation-drafts`, `blobs`, `changes`, `mcp`, `url-search`, listed in `session/artifacts-dir-entries.ts`). An ID without a parent prefix also never takes a Windows device name such as `CON` or `NUL`, in any letter case (`isWindowsReservedBasename` in `@oh-my-pi/pi-utils`); such a request gets a numbered ID such as `CON-2`.
 
 ## Persistence dataflow
 

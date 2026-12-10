@@ -55,8 +55,8 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	forget: (bank, id) => bank.forget(id),
 	invalidate: (bank, id, replacementId) => bank.beam.invalidate(id, replacementId),
 	recallEnhanced: (bank, query, limit, options) => bank.recallEnhanced(query, limit, options),
-	embedQuery: async (bank, query) => {
-		const vector = await bank.embedQuery(query);
+	embedQuery: async (bank, query, signal) => {
+		const vector = await bank.embedQuery(query, signal);
 		return vector && Array.from(vector);
 	},
 	formatContext: (bank, results, format) => bank.beam.formatContext(results, format),
@@ -121,8 +121,11 @@ function start(init: MnemopiStoreInit): void {
 	);
 	link.exportClass<Mnemopi, MnemopiBankProtocol>(MNEMOPI_BANK_KIND, isBank, serveBank);
 	link.handle("ping", () => "pong");
-	link.handle("open", async options => {
+	link.handle("open", async (options, isDispatchClosed) => {
 		const { Mnemopi } = await loadMnemopi();
+		if (options.beforeDispatch && isDispatchClosed) {
+			options.beforeDispatch.isClosed = isDispatchClosed;
+		}
 		const bank = new Mnemopi(options);
 		banks.add(bank);
 		return bank;

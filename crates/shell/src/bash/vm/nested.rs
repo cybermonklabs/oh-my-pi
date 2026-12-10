@@ -63,8 +63,7 @@ pub fn in_subshell(store: &mut dyn StateStore, vp: &Vproc) -> bool {
 /// Finish the command with `bytes` written to its `fd` and `status`.
 fn reply(vp: &mut Vproc, fd: i32, bytes: Vec<u8>, status: i32) -> Option<Flow> {
 	let s = st(vp);
-	s.writes
-		.push_back(PendingWrite { fd, bytes: bytes.into(), off: 0 });
+	s.writes.push_back(PendingWrite::new(fd, bytes.into()));
 	s.status = status;
 	s.stage = Stage::Output;
 	None
@@ -312,6 +311,9 @@ fn launch(
 			notes.push(b'\n');
 		},
 	}
+	if let Some(flow) = exec::fork_failed(k, vp, cx, 1, exec::line_of(vp, 0)) {
+		return Some(flow);
+	}
 	let mut child = match fresh_shell(k, cx, vp, args, pairs, dollar0, origin) {
 		Ok(child) => child,
 		Err(err) => {
@@ -320,14 +322,10 @@ fn launch(
 		},
 	};
 	if let Some(text) = args.listing_text() {
-		child
-			.out
-			.push_back(PendingWrite { fd: 1, bytes: text.into(), off: 0 });
+		child.out.push_back(PendingWrite::new(1, text.into()));
 	}
 	if !notes.is_empty() {
-		child
-			.out
-			.push_back(PendingWrite { fd: 2, bytes: notes.into(), off: 0 });
+		child.out.push_back(PendingWrite::new(2, notes.into()));
 	}
 	let mut kind = FrameKind::script(src, crate::bash::syntax::Pos::START, ScriptKind::Run);
 	if let FrameKind::Script { stdin: s, .. } = &mut kind {

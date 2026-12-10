@@ -53,9 +53,16 @@ pub mod uname;
 pub mod user;
 pub mod utmp;
 
+#[cfg(not(unix))]
+pub(crate) use fs::BLOCKING_WRITE_CHUNK;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use fs::{CHUNKS_FAILED, hold_writers, in_blocking_writer_process, set_nonblocking};
+#[cfg(unix)]
+pub(crate) use ready::WRITE_CHUNK;
+
 #[cfg(windows)]
 pub(crate) use crate::sys::spawn::break_console_groups;
-pub(crate) use crate::sys::{fs::host_path, pump::End, relay::Relays};
+pub(crate) use crate::sys::{fs::host_path, pump::End, relay::Relays, spawn::Started};
 pub use crate::sys::{
 	fs::{StdFile, StdFs, std_stream},
 	park::Parker,
@@ -72,6 +79,36 @@ pub use crate::sys::{
 pub const PATH_MAX: usize = libc::PATH_MAX as usize;
 #[cfg(not(unix))]
 pub const PATH_MAX: usize = 4096;
+
+/// Put back `old`, the mask `pthread_sigmask` read from the calling thread.
+/// On Linux with the system call on the kernel's 64-signal set, the first
+/// word of `old`: glibc's `pthread_sigmask` leaves its internal signals 32
+/// and 33 out of a set it sets, so it would drop a block of them the thread
+/// had (one made with the system call). Async-signal-safe: a forked child
+/// calls it too.
+#[cfg(unix)]
+pub(crate) fn restore_mask(old: &libc::sigset_t) {
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	{
+		const _: () = assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
+		// SAFETY: `old` is an initialized set at least as large as the
+		// kernel's, which the kernel only reads; no old set is wanted.
+		unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigprocmask,
+				libc::SIG_SETMASK,
+				std::ptr::from_ref(old).cast::<u64>(),
+				std::ptr::null_mut::<u64>(),
+				size_of::<u64>(),
+			)
+		};
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	{
+		// SAFETY: `old` is the mask pthread_sigmask gave this thread.
+		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+	}
+}
 
 #[cfg(test)]
 mod suites;

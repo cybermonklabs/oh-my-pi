@@ -21,6 +21,7 @@ import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
+import { pauseHeldFetch } from "./pause-held-fetch";
 // Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
 // so the schema does NOT enum-restrict voice_id; this constant drives the description and
 // the voices the shell's `say` matches by name.
@@ -167,7 +168,12 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 					...(xai && params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
 					...(xai && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
 				},
-				{ apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()), fetch: ctx.fetch, signal },
+				{
+					apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()),
+					// Read the guards again after `/pause`, in the step of the model POST.
+					fetch: pauseHeldFetch(ctx.fetch ?? fetch, model),
+					signal,
+				},
 			);
 			await writeAudio(cloudPath, result.audio);
 			const voiceId = params.voice_id ?? model.voice ?? (xai ? DEFAULT_XAI_VOICE_ID : "default");

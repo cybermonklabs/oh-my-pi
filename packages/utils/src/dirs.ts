@@ -2,7 +2,9 @@
  * Centralized path helpers for omp config directories.
  *
  * Uses PI_CONFIG_DIR (default ".omp") for the config root and
- * PI_CODING_AGENT_DIR to override the agent directory.
+ * PI_CODING_AGENT_DIR to override the agent directory. OMP_CONFIG_ROOT, an
+ * absolute path, replaces the home-relative config root on every OS, and
+ * OMP_DOWNLOAD_ROOT names a separate root for version-fixed downloads.
  *
  * On Linux, if XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME environment
  * variables are set, paths are redirected to XDG-compliant locations under
@@ -14,6 +16,12 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import {
+	__resetNativesDirForTests,
+	__saveNativesDirForTests,
+	getNativesDir,
+	resolveAbsoluteDir,
+} from "@oh-my-pi/pi-natives/natives-dir";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
@@ -121,9 +129,23 @@ function readProfileFromEnvSafe(): string | undefined {
 	}
 }
 
-/** Profile-independent config root (~/.omp), shared by every omp profile. */
+/**
+ * An absolute `OMP_CONFIG_ROOT` replaces `~/<PI_CONFIG_DIR>` for every profile.
+ * `~` is expanded; relative and empty values are ignored.
+ */
+export function getConfigRootOverride(env: Record<string, string | undefined> = process.env): string | undefined {
+	return resolveAbsoluteDir(env.OMP_CONFIG_ROOT);
+}
+
+/** Profile-independent config root (~/.omp, or `OMP_CONFIG_ROOT`), shared by every omp profile. */
 export function getBaseConfigRoot(): string {
-	return path.join(os.homedir(), getConfigDirName());
+	return getConfigRootOverride() ?? path.join(os.homedir(), getConfigDirName());
+}
+
+/** Version-fixed downloads shared by config roots; relative and empty overrides are ignored. */
+function downloadSubdir(...subdir: string[]): string | undefined {
+	const root = resolveAbsoluteDir(process.env.OMP_DOWNLOAD_ROOT);
+	return root === undefined ? undefined : path.join(root, ...subdir);
 }
 
 function getProfileConfigRoot(profile: string | undefined): string {
@@ -662,11 +684,13 @@ export function __resetProfileSnapshotForTests(): void {
  * Test-only: rebuild profile + directory state from the current process env.
  * Production code keeps the module-load profile stable; tests that mutate
  * `setAgentDir`/`setProfile` need an exact restore point after they put env vars
- * back.
+ * back. The natives directory, fixed for the process at its first use, resolves
+ * again too.
  */
 export function __resetDirsFromEnvForTests(): void {
 	activeProfile = readProfileFromEnvSafe();
 	__resetProfileSnapshotForTests();
+	__resetNativesDirForTests();
 	refreshDirsFromEnv();
 }
 
@@ -689,10 +713,12 @@ export function __saveDirsForTests(): () => void {
 	const savedDirs = dirs;
 	const savedPreProfileAgentDirEnv = preProfileAgentDirEnv;
 	const savedEnv = AGENT_DIR_ENV_KEYS.map(key => [key, process.env[key]] as const);
+	const restoreNatives = __saveNativesDirForTests();
 	return () => {
 		activeProfile = savedProfile;
 		dirs = savedDirs;
 		preProfileAgentDirEnv = savedPreProfileAgentDirEnv;
+		restoreNatives();
 		for (const [key, value] of savedEnv) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
@@ -852,26 +878,6 @@ export function getRemoteDir(): string {
 	return dirs.rootSubdir(REMOTE_SUBDIR, "data");
 }
 
-/**
- * Expand a leading `~` and require an absolute result. Returns `undefined` for
- * empty/whitespace input or a path that is still relative after expansion.
- *
- * Worktree bases and the natives directory are process-global: a worktree base
- * is consumed by both creation (PR checkout, task isolation) and cleanup
- * (`omp worktree`), and every launch extracts or loads the native addon from
- * the same natives directory. A relative value would resolve against whatever
- * cwd happened to launch `omp`, so those readers could disagree — we refuse it
- * rather than silently bind it to cwd.
- */
-function resolveAbsoluteDir(value: string | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed) return undefined;
-	let p = trimmed;
-	if (p === "~") p = os.homedir();
-	else if (p.startsWith("~/") || p.startsWith("~\\")) p = os.homedir() + p.slice(1);
-	return path.isAbsolute(p) ? path.normalize(p) : undefined;
-}
-
 let worktreesDirOverride: string | undefined;
 
 /**
@@ -935,9 +941,9 @@ export function getAntigravityCliDir(): string {
 	return dirs.rootSubdir("antigravity-cli", "data");
 }
 
-/** Get the puppeteer sandbox directory (~/.omp/puppeteer). */
+/** Managed Chromium download directory (~/.omp/puppeteer; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getPuppeteerDir(): string {
-	return dirs.rootSubdir("puppeteer", "cache");
+	return downloadSubdir("puppeteer") ?? dirs.rootSubdir("puppeteer", "cache");
 }
 
 /**
@@ -962,6 +968,11 @@ export function getBrowserRelayInstallRegistryFile(): string {
 /** Get the profile root for Chromium browsers the browser tool spawns via `app.path` (~/.omp/browser-profiles). */
 export function getBrowserProfilesDir(): string {
 	return dirs.rootSubdir("browser-profiles", "state");
+}
+
+/** Saved browser storage states (~/.omp/browser-state), separate from shared downloads. */
+export function getBrowserStateDir(): string {
+	return path.join(getBaseConfigRoot(), "browser-state");
 }
 
 /** Get DOCS_RS cache directory () */
@@ -1056,14 +1067,16 @@ export function getBunStubDir(): string {
 	return dirs.rootSubdir(path.join("cache", "bun-stub"), "cache");
 }
 
-/** Get the local FastEmbed model cache directory (~/.omp/cache/fastembed). */
+/** FastEmbed model cache (~/.omp/cache/fastembed; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getFastembedCacheDir(): string {
-	return dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
+	return downloadSubdir("cache", "fastembed") ?? dirs.rootSubdir(path.join("cache", "fastembed"), "cache");
 }
 
-/** Get the on-demand fastembed runtime install root (~/.omp/cache/fastembed-runtime). */
+/** FastEmbed runtime install root (~/.omp/cache/fastembed-runtime; `OMP_DOWNLOAD_ROOT` moves it). */
 export function getFastembedRuntimeDir(): string {
-	return dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache");
+	return (
+		downloadSubdir("cache", "fastembed-runtime") ?? dirs.rootSubdir(path.join("cache", "fastembed-runtime"), "cache")
+	);
 }
 
 /**
@@ -1075,10 +1088,13 @@ export function getNativeGrammarsDir(): string {
 	return path.join(getNativesDir(), "grammars");
 }
 
-/** Get the natives directory. PI_NATIVES_DIR overrides the usual cache root; relative values are ignored. */
-export function getNativesDir(): string {
-	return resolveAbsoluteDir(process.env.PI_NATIVES_DIR) ?? dirs.rootSubdir("natives", "cache");
-}
+/**
+ * The natives directory, one answer per process: the addon loader and pi-utils
+ * share the resolver, including its profile-independent base-root policy.
+ * omp children inherit the resolved directory through a private handoff;
+ * ordinary commands retain their launch environment.
+ */
+export { getNativesDir };
 
 /** Get the stats database path (~/.omp/stats.db). */
 export function getStatsDbPath(): string {
@@ -1163,9 +1179,15 @@ export function getAgentCacheDir(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "cache", "cache");
 }
 
-/** Get the tiny title model cache directory (~/.omp/agent/cache/tiny-models; XDG default: $XDG_CACHE_HOME/omp/cache/tiny-models). */
+/**
+ * Tiny models and their version-keyed runtimes. `OMP_DOWNLOAD_ROOT` moves the default
+ * cache to `<download root>/agent/cache/tiny-models`; an explicit agent dir keeps its own.
+ */
 export function getTinyModelsCacheDir(agentDir?: string): string {
-	return path.join(getAgentCacheDir(agentDir), "tiny-models");
+	return (
+		(agentDir === undefined ? downloadSubdir("agent", "cache", "tiny-models") : undefined) ??
+		path.join(getAgentCacheDir(agentDir), "tiny-models")
+	);
 }
 
 /** Get the document conversion cache directory (~/.omp/agent/cache/document-conversions; XDG default: $XDG_CACHE_HOME/omp/cache/document-conversions). */

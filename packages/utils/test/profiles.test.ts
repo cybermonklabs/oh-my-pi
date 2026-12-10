@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import {
 	__resetProfileSnapshotForTests,
+	__saveDirsForTests,
 	getActiveProfile,
 	getAgentDbPath,
 	getAgentDir,
@@ -28,7 +29,7 @@ async function probe(root: string, source: string, overrides: Record<string, str
 		cwd: root,
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, ...overrides },
+		env: { ...process.env, OMP_CONFIG_ROOT: undefined, OMP_DOWNLOAD_ROOT: undefined, ...overrides },
 	});
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
@@ -42,21 +43,21 @@ async function probe(root: string, source: string, overrides: Record<string, str
 describe("profile directories", () => {
 	let tempRoot = "";
 	let configDir = "";
-	let originalAgentDir: string;
-	let originalProfile: string | undefined;
-	let hadAgentOverride: boolean;
+	let restoreDirs: () => void;
 	let restoreRoots: () => void;
-	let restoreProfileEnv: () => void;
+	let homedirSpy: Mock<typeof os.homedir> | undefined;
 
 	beforeEach(async () => {
-		originalAgentDir = getAgentDir();
-		originalProfile = getActiveProfile();
-		hadAgentOverride = process.env.PI_CODING_AGENT_DIR !== undefined;
-		restoreRoots = saveEnv("PI_CONFIG_DIR", ...xdgKeys);
-		restoreProfileEnv = saveEnv("OMP_PROFILE", "PI_PROFILE");
+		restoreDirs = __saveDirsForTests();
+		restoreRoots = saveEnv("PI_CONFIG_DIR", "OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT", ...xdgKeys);
 		tempRoot = path.join(os.tmpdir(), "pi-utils-profiles", Snowflake.next());
 		configDir = `.omp-profile-test-${Snowflake.next()}`;
 		await fs.mkdir(tempRoot, { recursive: true });
+		// The config root is `<home>/<configDir>`: a home of this test's own, not the one
+		// the test process runs in (whose root the preload replaced).
+		homedirSpy = spyOn(os, "homedir").mockReturnValue(path.join(tempRoot, "home"));
+		delete process.env.OMP_CONFIG_ROOT;
+		delete process.env.OMP_DOWNLOAD_ROOT;
 		process.env.PI_CONFIG_DIR = configDir;
 		for (const key of [...xdgKeys, "PI_CODING_AGENT_DIR"]) delete process.env[key];
 		// Other suites can mutate the pre-profile snapshot via setAgentDir.
@@ -64,13 +65,10 @@ describe("profile directories", () => {
 	});
 
 	afterEach(async () => {
-		setProfile(undefined);
 		restoreRoots();
-		if (originalProfile) setProfile(originalProfile);
-		else if (hadAgentOverride) setAgentDir(originalAgentDir);
-		restoreProfileEnv();
+		homedirSpy?.mockRestore();
+		restoreDirs();
 		await fs.rm(tempRoot, { recursive: true, force: true });
-		await fs.rm(path.join(os.homedir(), configDir), { recursive: true, force: true });
 	});
 
 	function setupXdg() {

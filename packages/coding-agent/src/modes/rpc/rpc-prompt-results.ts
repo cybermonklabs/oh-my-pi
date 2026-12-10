@@ -16,11 +16,11 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { toError } from "@oh-my-pi/pi-utils";
 import { type AgentSessionEvent, PromptDroppedError } from "../../session/agent-session";
 import type { CostCapRefusal } from "../../session/cost-gate";
 import { isSessionSettled, type SessionSettleState } from "../../session/session-settle";
+import { rpcBusyCode } from "./rpc-busy-code";
 import type { RpcScheduledTurnProbe } from "./rpc-session-settle";
 import type { RpcPromptError, RpcPromptResultFrame, RpcPromptStatus } from "./rpc-types";
 
@@ -186,9 +186,11 @@ export class RpcPromptResults {
 		this.#settledWithoutRun?.();
 	}
 
-	/** The prompt failed before reaching the agent. */
-	fail(ticket: RpcPromptTicket, message: string): void {
-		this.#report(ticket, false, { status: "error", error: { message, retryable: false } });
+	/** The prompt failed before reaching the agent; `code` classifies the failure when one applies. */
+	fail(ticket: RpcPromptTicket, message: string, code?: RpcPromptError["code"]): void {
+		const error: RpcPromptError = { message, retryable: false };
+		if (code) error.code = code;
+		this.#report(ticket, false, { status: "error", error });
 		this.#settledWithoutRun?.();
 	}
 
@@ -238,7 +240,21 @@ export class RpcPromptResults {
 		if (this.#open.size === 0) return;
 		if (event.type !== "agent_end" && (event.type !== "agent_pause" || !event.yielded)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		// A run its route hook ended before any request carries the stop (on its `agent_end`; a pause has none): a
+		// cooling route is a retryable outcome with its route and deadline, not a completed run.
+		const stop = event.type === "agent_end" ? event.stop : undefined;
+		const outcome = stop
+			? {
+					status: "error" as const,
+					error: {
+						message: stop.reason,
+						retryable: stop.retryable,
+						code: stop.code,
+						route: stop.route,
+						...(stop.retryAtMs !== undefined ? { retryAtMs: stop.retryAtMs } : {}),
+					},
+				}
+			: (this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages));
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
@@ -313,15 +329,23 @@ function promptError(message: AssistantMessage): RpcPromptError {
 		model: message.model,
 		errorId: message.errorId,
 		errorMessage: message.errorMessage,
-		errorClassificationMessage: message.errorClassificationMessage,
 		errorStatus: message.errorStatus,
+		errorRetryAfterMs: message.errorRetryAfterMs,
 	});
+	// `errorMessage` is the provider's own text: omp's dump path and other
+	// local display text live only in `errorDisplayMessage`, never sent here.
 	const error: RpcPromptError = {
-		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",
+		message: message.errorMessage || "Provider request failed",
 		provider: message.provider,
 		model: message.model,
 		retryable: AIError.is(errorId, AIError.Flag.Transient),
 	};
+	// A cyber-policy refusal (a gateway's 5xx or transient wording included) or a request held for one:
+	// resubmitting the same content is refused again and adds to the organization's record.
+	if (AIError.isCyberPolicyRefusal(message)) {
+		error.retryable = false;
+		error.code = "cyber_policy";
+	}
 	if (message.errorStatus !== undefined) error.httpStatus = message.errorStatus;
 	return error;
 }
@@ -422,7 +446,7 @@ export function reportPromptResult(input: {
 			if (cause instanceof PromptDroppedError) return input.results.dropped(input.ticket, cause.refusal);
 			const error = toError(cause);
 			input.onError(error);
-			input.results.fail(input.ticket, error.message);
+			input.results.fail(input.ticket, error.message, rpcBusyCode(error));
 		});
 }
 

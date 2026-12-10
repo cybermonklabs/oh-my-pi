@@ -150,6 +150,38 @@ describe("resolveLocalEditorTarget", () => {
 		await openLocalFileInEditor(ctx);
 		expect(showStatus).toHaveBeenCalledWith("/local is host-only during a collab session");
 	});
+
+	// `true` stands in for the editor: it exits at once without touching the file.
+	it.skipIf(process.platform === "win32")(
+		"hands the terminal to the editor through suspend, without an exit flush",
+		async () => {
+			using tmp = TempDir.createSync("@omp-local-editor-");
+			await Bun.write(path.join(tmp.path(), "local", "plan.md"), "# plan");
+			const env = { VISUAL: process.env.VISUAL, EDITOR: process.env.EDITOR };
+			delete process.env.VISUAL;
+			process.env.EDITOR = "true";
+			const suspend = vi.fn(async (run: () => Promise<number>) => await run());
+			const ctx = {
+				sessionManager: { getArtifactsDir: () => tmp.path(), getSessionId: () => "s" },
+				suspend,
+				showError: vi.fn(),
+				showWarning: vi.fn(),
+				showStatus: vi.fn(),
+			} as unknown as InteractiveModeContext;
+			try {
+				await openLocalFileInEditor(ctx, "plan.md");
+			} finally {
+				for (const [name, value] of Object.entries(env)) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+
+			expect(suspend).toHaveBeenCalledTimes(1);
+			expect(ctx.showWarning).not.toHaveBeenCalled();
+			expect(ctx.showStatus).toHaveBeenCalledWith("Closed local://plan.md in editor.");
+		},
+	);
 });
 
 describe("buildLocalFileArgumentCompletions", () => {

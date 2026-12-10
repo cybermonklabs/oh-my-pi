@@ -61,6 +61,7 @@ import {
 	UrlFsError,
 } from "../internal-urls/url-filesystem";
 import { PipeTextSources, TextTap } from "../job-widgets";
+import { sameItems } from "../modes/view-model/overlays/model-browser";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
 import type {
 	ClientBridgeTerminalExitStatus,
@@ -124,7 +125,7 @@ import {
 	cfgBashPatterns,
 } from "../exec/settings";
 import { cfgDisplayShellVisualization } from "../modes/settings";
-import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
+import { cfgWorktreeClone, cfgWorktreeLockReason, ovnfsCommand } from "../task/settings";
 import { sessionShellSpeech } from "../tts/shell-speech";
 import { nativeShapingOff, shapeToolText, shapingExperiment } from "../spotlight";
 import { SPOTLIGHT_FULL_OUTPUT_MAX_BYTES } from "../spotlight/types";
@@ -1144,7 +1145,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const approvalPatternsActive =
 			canToolAllowAvoidPrompt("bash", "exec", { settings: this.session.settings }) &&
 			this.#patternPolicies().session.rules.some(rule => rule.approval === "allow");
-		return prompt.render(bashDescription, {
+		const builtins = shellBuiltins(shellConfig.env);
+		const context = {
 			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
 			// The deadline an omitted `timeout` resolves to, after the `tools.maxTimeout` cap.
 			defaultTimeoutSec: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.session.settings)),
@@ -1156,11 +1158,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			hasLaunch: this.#launchEnabled,
 			hasMcpMount: this.#mcpEnabled,
 			hasPty: this.#ptyAvailable || this.#launchEnabled,
-			// The embedded shell's session env is the shell config env (see bash-executor).
-			builtins: shellBuiltins(shellConfig.env),
-		});
+		};
+		const inputs = Object.values(context);
+		const cached = this.#description;
+		if (cached && sameItems(cached.inputs, inputs) && sameItems(cached.builtins, builtins)) {
+			return cached.value;
+		}
+		const value = prompt.render(bashDescription, { ...context, builtins });
+		this.#description = { inputs, builtins, value };
+		return value;
 	}
-	/** Schema variant for the live `async.enabled`/`launch.enabled` settings, PTY availability, and `tools.maxTimeout`. */
+	#description: { inputs: readonly (boolean | number)[]; builtins: readonly string[]; value: string } | undefined;
+	/** Schema variant for async/launch settings, PTY availability and the timeout cap. */
 	get parameters(): BashToolSchema {
 		const variant = this.#schemaVariant();
 		const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
@@ -2146,7 +2155,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		if (cfgWorktreeClone.get(this.session.settings)) {
-			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd());
+			const rewritten = rewriteGitWorktreeAdd(command, resolveCliEntryCmd(), {
+				lockReason: cfgWorktreeLockReason.get(this.session.settings),
+			});
 			if (rewritten !== command) {
 				pendingNotices.push("[ran as `omp worktree add`: CoW clone without .git or untracked .env]");
 				command = rewritten;
@@ -2387,7 +2398,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw waitResult.error;
 			}
 			if (waitResult.kind === "aborted") {
-				autoBgManager.cancel(job.jobId);
+				// The command's job aborts with the call's own reason, as an eval cell's does; a shell
+				// starts no subagent that reads it.
+				autoBgManager.cancel(job.jobId, undefined, signal?.reason);
 				autoBgManager.releaseForegroundJob(job.jobId);
 				throw new ToolAbortError(job.getLatestText() || "[aborted]");
 			}

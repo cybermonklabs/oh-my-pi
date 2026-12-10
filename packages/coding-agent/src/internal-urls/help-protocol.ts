@@ -60,6 +60,8 @@ export class HelpProtocolHandler implements ProtocolHandler {
 
 	/** A tool's doc topics; a session without eval still serves the eval docs its assignments link. */
 	#topics(session: ToolSession, name: string): Readonly<Record<string, string>> {
+		const refusal = session.heldToolRefusal?.(name);
+		if (refusal !== undefined) throw new ToolError(refusal);
 		const tool = session.getToolByName?.(name);
 		const topics =
 			tool?.docTopics?.() ??

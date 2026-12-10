@@ -15,6 +15,7 @@ import {
 	openSqliteDatabaseSync,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
+import { nextSlice, runToCompletion, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
 import type { Api, Model } from "./types";
@@ -166,55 +167,10 @@ export function getModelCacheWriteStats(): ModelCacheWriteStats {
 	return { ...writeStats, recentPayloadProviders: [...recentPayloadProviders] };
 }
 
-/** Main-thread time one event-loop turn may spend in sliced model-refresh work. */
-const REFRESH_SLICE_BUDGET_MS = 8;
-/**
- * When the current turn's budget opened; undefined until a sliced loop checks
- * it. It belongs to the turn, not to one loop: sequential loops of one refresh
- * and refreshes resuming together in one turn (providers awaiting one shared
- * catalog fetch) all spend it, along with the synchronous work between them.
- */
-let sliceWindowStart: number | undefined;
-
-function closeSliceWindow(): void {
-	sliceWindowStart = undefined;
-}
-
-/** Whether the current turn's budget is spent; the first check of a turn opens it. */
-function sliceSpent(): boolean {
-	const now = performance.now();
-	if (sliceWindowStart === undefined) {
-		sliceWindowStart = now;
-		// An immediate runs only once the event loop turns: the next turn opens a fresh budget.
-		setImmediate(closeSliceWindow);
-		return false;
-	}
-	return now - sliceWindowStart >= REFRESH_SLICE_BUDGET_MS;
-}
-
-/**
- * Yields the spent turn through the immediate queue. Not a timer: `Bun.sleep(0)` sits in the timer
- * heap, which fake timers freeze, and a refresh parked there would never resume under a caller that
- * only advances time at its own deadlines.
- */
-async function yieldSlice(): Promise<void> {
-	const spentWindow = sliceWindowStart;
-	const { promise, resolve } = Promise.withResolvers<void>();
-	setImmediate(resolve);
-	await promise;
-	// The immediate normally closed it already (and another resumed loop may
-	// have opened the new turn's window); never resume into the spent one.
-	if (sliceWindowStart === spentWindow) sliceWindowStart = undefined;
-}
-
-/**
- * Visits `items` in order, yielding to the event loop (one immediate)
- * whenever the ~8 ms main-thread budget of the current turn is spent. The
- * budget is shared by every model-refresh loop running in that turn.
- */
+/** Visits models in order using the shared main-thread slice budget. */
 export async function forEachInSlices<T>(items: readonly T[], visit: (item: T, index: number) => void): Promise<void> {
 	for (let index = 0; index < items.length; index++) {
-		if (sliceSpent()) await yieldSlice();
+		while (sliceExpired()) await nextSlice();
 		visit(items[index], index);
 	}
 }
@@ -336,7 +292,11 @@ function withFreshness<TApi extends Api>(
 	return fresh === entry.fresh ? entry : { ...entry, fresh };
 }
 
+/** Own-connection writes do not advance SQLite's data_version. */
+let readRowGeneration = 0;
+
 function invalidateReadPath(resolvedPath: string): void {
+	readRowGeneration++;
 	for (const key of readRowCache.keys()) {
 		if (key.startsWith(`${resolvedPath} `)) readRowCache.delete(key);
 	}
@@ -452,6 +412,25 @@ export function retainModelCacheConnection(dbPath: string | undefined): Disposab
 			held.db = null;
 		},
 	};
+}
+
+/** A provider row's read/merge/write turn, taken when that refresh's fetches finish. */
+export interface ModelCacheRowTurn extends Disposable {
+	readonly ready: Promise<void>;
+}
+
+const lastTurnByRow = new Map<string, Promise<void>>();
+
+export function takeModelCacheRowTurn(providerId: string, dbPath?: string): ModelCacheRowTurn {
+	const key = readCacheKey(path.resolve(resolveCacheDb(dbPath).resolvedPath), providerId);
+	const earlier = lastTurnByRow.get(key) ?? Promise.resolve();
+	const { promise: released, resolve: release } = Promise.withResolvers<void>();
+	const tail = earlier.then(() => released);
+	lastTurnByRow.set(key, tail);
+	void tail.then(() => {
+		if (lastTurnByRow.get(key) === tail) lastTurnByRow.delete(key);
+	});
+	return { ready: earlier, [Symbol.dispose]: release };
 }
 
 function runModelCacheDb<T>(
@@ -1040,24 +1019,49 @@ function readCache<TApi extends Api>(
 	dbPath: string | undefined,
 	use: CacheRead,
 ): CacheEntry<TApi> | null {
+	return runToCompletion(readCacheSteps<TApi>(providerId, ttlMs, now, dbPath, use));
+}
+
+/** Reads the row and parses its payload as separate slice units. */
+export function* readModelCacheSteps<TApi extends Api>(
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	dbPath?: string,
+): Generator<void, CacheEntry<TApi> | null, undefined> {
+	return yield* readCacheSteps<TApi>(providerId, ttlMs, now, dbPath, "shared");
+}
+
+/** Sliced cache read with private copies of rows whose headers the resolver restores. */
+export function* readCacheForHeaderRestoreSteps<TApi extends Api>(
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	dbPath?: string,
+	snapshots?: ReadonlyMap<string, CacheEntry<TApi>>,
+): Generator<void, CacheEntry<TApi> | null, undefined> {
+	if (snapshots) return forReader(withFreshness(snapshots.get(providerId) ?? null, ttlMs, now), "restoreHeaders");
+	return yield* readCacheSteps<TApi>(providerId, ttlMs, now, dbPath, "restoreHeaders");
+}
+
+function* readCacheSteps<TApi extends Api>(
+	providerId: string,
+	ttlMs: number,
+	now: () => number,
+	dbPath: string | undefined,
+	use: CacheRead,
+): Generator<void, CacheEntry<TApi> | null, undefined> {
 	try {
-		// Monotonic change signal: same-shaped WAL overwrites after checkpoint
-		// can leave every size:mtime pair identical, so file metadata alone
-		// cannot invalidate. PRAGMA data_version increments on each committed
-		// write transaction visible to a new reader. It is only comparable
-		// across calls on the same connection: per-call handles always query.
+		using _connection = retainModelCacheConnection(dbPath);
 		const { resolvedPath, shared } = resolveCacheDb(dbPath);
 		const key = readCacheKey(resolvedPath, providerId);
-		return runModelCacheDb(resolvedPath, shared, db => {
+		const read = runModelCacheDb(resolvedPath, shared, db => {
 			const generation = shared || pinnedDbs.has(resolvedPath) ? dbReadGeneration(db) : null;
 			const cached = readRowCache.get(key);
 			if (generation !== null && cached?.generation === generation) {
-				// Freshness is time-relative: recompute per call from the
-				// cached row's updatedAt so a long-lived process goes stale.
-				return forReader(withFreshness(cached.entry as CacheEntry<TApi> | null, ttlMs, now), use);
+				return { cached, generation, row: undefined };
 			}
-			// Any commit (to any provider) bumps data_version. Revalidate the
-			// scalars and fetch the payload only on a hash miss, in one snapshot.
+			// Revalidate scalars and fetch bytes only on a hash miss, in one snapshot.
 			const row = db
 				.query<CacheRow, [string, string | null, string | null, string, string]>(SELECT_CACHE_ROW)
 				.get(
@@ -1067,8 +1071,28 @@ function readCache<TApi extends Api>(
 					compactModelPolicy,
 					plainModelPolicy,
 				);
-			return rememberRow<TApi>(db, key, providerId, cached, row, generation, ttlMs, now, use);
+			return { cached, generation, row };
 		});
+		const row = read.row;
+		if (row === undefined) {
+			return forReader(withFreshness(read.cached?.entry as CacheEntry<TApi> | null, ttlMs, now), use);
+		}
+		const stamp = readRowGeneration;
+		yield;
+		return runModelCacheDb(resolvedPath, shared, db =>
+			rememberRow<TApi>(
+				db,
+				key,
+				providerId,
+				read.cached,
+				row,
+				read.generation,
+				ttlMs,
+				now,
+				use,
+				stamp === readRowGeneration,
+			),
+		);
 	} catch {
 		return null;
 	}
@@ -1084,6 +1108,7 @@ function rememberRow<TApi extends Api>(
 	ttlMs: number,
 	now: () => number,
 	use: CacheRead = "shared",
+	memoize = true,
 ): CacheEntry<TApi> | null {
 	const previous = row?.models === null ? (cached?.entry as CacheEntry<TApi> | null | undefined) : undefined;
 	const entry =
@@ -1091,7 +1116,9 @@ function rememberRow<TApi extends Api>(
 			? withFreshness(withRowState(previous, row), ttlMs, now)
 			: parseCacheRow(db, providerId, row, ttlMs, now, previous?.models);
 	if (row) row.models = null; // Never pin the serialized payload in the memo.
-	readRowCache.set(key, { generation, meta: entry ? row : null, entry: entry as CacheEntry<Api> | null });
+	if (memoize) {
+		readRowCache.set(key, { generation, meta: entry ? row : null, entry: entry as CacheEntry<Api> | null });
+	}
 	return forReader(entry, use);
 }
 
@@ -1224,11 +1251,22 @@ function parseCacheRow<TApi extends Api>(
 		// Fail closed on corrupt header provenance: treating malformed
 		// markers as empty could return a model with required credentials
 		// silently absent. Current-schema rows never persist headers, so the
-		// rejected payload needs no secure scrub.
-		db.run("DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?", [
-			providerId,
-			row.materialization_policy,
-		]);
+		// rejected payload needs no secure scrub. Delete only the payload and
+		// provenance read before a possible slice pause.
+		db.run(
+			`DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?
+			AND updated_at = ? AND models_hash = ? AND header_omitted_model_ids = ?
+			AND unrestorable_header_model_ids = ? AND header_restore_version = ?`,
+			[
+				providerId,
+				row.materialization_policy,
+				row.updated_at,
+				row.models_hash,
+				row.header_omitted_model_ids,
+				row.unrestorable_header_model_ids,
+				row.header_restore_version,
+			],
+		);
 		return null;
 	}
 	const { updatedAt, authoritative } = rowState(row);
@@ -1564,6 +1602,7 @@ export function writeModelCache<TApi extends Api>(
 		const { resolvedPath, shared } = resolveCacheDb(dbPath);
 		const key = readCacheKey(resolvedPath, providerId);
 		const claim = claimWrite();
+		readRowGeneration++;
 		readRowCache.delete(key);
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		for (const model of models) builder.add(model);
@@ -1620,8 +1659,11 @@ export async function writeModelCacheAsync<TApi extends Api>(
 	try {
 		const builder = new CacheRowBuilder(staticHeaderSources, restorableHeaderFallback);
 		await forEachInSlices(models, model => builder.add(model));
+		while (sliceExpired()) await nextSlice();
 		if (signal?.aborted) return "aborted";
 		const write = builder.finish(providerId, updatedAt, authoritative, staticFingerprint);
+		while (sliceExpired()) await nextSlice();
+		if (signal?.aborted) return "aborted";
 		if (isSuperseded(key, claim)) return "superseded";
 		if (runModelCacheDb(resolvedPath, shared, db => storedRowUnchanged(db, write))) {
 			recordLandedClaim(key, claim);
@@ -1675,7 +1717,10 @@ function settleQueuedWrite(job: QueuedCacheWrite, outcome: ModelCacheWriteOutcom
 	if (index >= 0) writeQueue.splice(index, 1);
 	job.detachAbort?.();
 	if (outcome === "written" || outcome === "refreshed" || outcome === "skipped") recordLandedClaim(job.key, job.claim);
-	if (outcome === "written" || outcome === "refreshed") readRowCache.delete(job.key);
+	if (outcome === "written" || outcome === "refreshed") {
+		readRowGeneration++;
+		readRowCache.delete(job.key);
+	}
 	recordWriteOutcome(job.write, outcome);
 	job.settle(outcome);
 }
@@ -1697,11 +1742,9 @@ async function drainCacheWrites(): Promise<void> {
 	let lockWaitStart: number | undefined;
 	try {
 		while (writeQueue.length > 0) {
-			if (sliceSpent()) {
-				await yieldSlice();
-				// Aborted rows leave the queue while the writer yields.
-				if (writeQueue.length === 0) break;
-			}
+			while (sliceExpired()) await nextSlice();
+			// Aborted rows leave the queue while the writer yields.
+			if (writeQueue.length === 0) break;
 			const { resolvedPath, shared } = writeQueue[0];
 			let landed: boolean;
 			try {
@@ -1748,7 +1791,7 @@ function landQueuedWrites(db: Database, resolvedPath: string): boolean {
 			failing = undefined;
 			if (outcome !== "superseded") recordLandedClaim(job.key, job.claim, landedNow);
 			landed.push({ job, outcome });
-			if (sliceSpent()) break;
+			if (sliceExpired()) break;
 		}
 		db.run("COMMIT");
 	} catch (error) {

@@ -34,7 +34,8 @@ import {
 	buildTransformedCodexRequestBody,
 	type OpenAICodexCompactionBody,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
@@ -2046,6 +2047,107 @@ describe("requestOpenAiRemoteCompaction", () => {
 	});
 });
 
+describe("requestOpenAiRemoteCompaction headers", () => {
+	for (const [api, makeApiModel] of [
+		["OpenAI", makeOpenAiModel],
+		[
+			"Azure",
+			() =>
+				makeModel("azure-openai-responses", {
+					provider: "azure-openai",
+					baseUrl: "https://example-resource.openai.azure.com/openai/v1",
+				}),
+		],
+	] as const) {
+		test(`${api} native compaction resolves headers for each request without using stale headers`, async () => {
+			let reads = 0;
+			const model = {
+				...makeApiModel(),
+				headers: { "X-Request-Tag": "stale" },
+				resolveHeaders: async () => {
+					reads++;
+					return reads < 3 ? { "X-Request-Tag": `work:${reads}` } : undefined;
+				},
+			};
+			const tags: Array<string | null> = [];
+			const fetchMock: FetchImpl = async (_input, init) => {
+				tags.push(new Headers(init?.headers).get("X-Request-Tag"));
+				return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+			};
+
+			for (let i = 0; i < 3; i++) {
+				await requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", undefined, { fetch: fetchMock });
+			}
+
+			expect(tags).toEqual(["work:1", "work:2", null]);
+		});
+	}
+
+	test("does not send a native compaction request when header resolution fails", async () => {
+		const model = {
+			...makeOpenAiModel(),
+			resolveHeaders: async () => {
+				throw new Error("header command unavailable");
+			},
+		};
+		let sent = false;
+		const fetchMock: FetchImpl = async () => {
+			sent = true;
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+		};
+
+		await expect(
+			requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", undefined, { fetch: fetchMock }),
+		).rejects.toThrow("header command unavailable");
+		expect(sent).toBe(false);
+	});
+
+	test("cancels native compaction while its header resolver remains pending", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<Record<string, string>>();
+		const model = {
+			...makeOpenAiModel(),
+			resolveHeaders: async () => {
+				started.resolve();
+				return release.promise;
+			},
+		};
+		const controller = new AbortController();
+		let sent = false;
+		const fetchMock: FetchImpl = async () => {
+			sent = true;
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+		};
+		const pending = requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", controller.signal, {
+			fetch: fetchMock,
+		});
+		try {
+			await started.promise;
+			controller.abort();
+			await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+			expect(sent).toBe(false);
+		} finally {
+			release.resolve({ "X-Request-Tag": "too late" });
+		}
+	});
+
+	test("does not send a native compaction request on an aborted signal without a header resolver", async () => {
+		const model = makeOpenAiModel({ headers: { "X-Request-Tag": "static" } });
+		const controller = new AbortController();
+		controller.abort();
+		let sent = false;
+		const fetchMock: FetchImpl = async () => {
+			sent = true;
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+		};
+
+		await expect(
+			requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", controller.signal, { fetch: fetchMock }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(sent).toBe(false);
+	});
+});
+
 describe("requestRemoteCompaction wire formats", () => {
 	const request = { systemPrompt: "summarize", prompt: "<conversation>hello</conversation>", maxTokens: 16_384 };
 
@@ -2092,6 +2194,8 @@ describe("requestRemoteCompaction wire formats", () => {
 
 		const result = await requestRemoteCompaction("https://compaction.example.test/summarize", request, undefined, {
 			fetch,
+			// Every remote compaction is the session model's call (pi-ai's model-call checkpoint), whatever its wire format.
+			model: makeOpenAiModel(),
 			apiKey: "unused-for-generic",
 		});
 

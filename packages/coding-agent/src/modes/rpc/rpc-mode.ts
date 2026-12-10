@@ -13,13 +13,13 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
+import { $env, isRecord, logger, postmortem, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -34,14 +34,6 @@ import {
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
 import {
-	type BuiltSkillPromptMessage,
-	loadSkillPrompt,
-	parseSkillInvocation,
-	type Skill,
-	type SkillPromptInput,
-	type SkillRediscoverySource,
-} from "../../extensibility/skills";
-import {
 	choiceValue,
 	defaultFormData,
 	type HtmlFormData,
@@ -50,7 +42,10 @@ import {
 	textValue,
 } from "../../tools/html-form/data";
 import { type ChoiceField, type HtmlForm, parseHtmlForm, type TextField } from "../../tools/html-form/parse";
+import { loadSkillPrompt } from "../../extensibility/skills";
+import { type RpcSkillCommandSession, resolveRpcSkillInvocation, runRpcSkillCommand } from "./rpc-skill-invocation";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { AgentRegistry } from "../../registry/agent-registry";
 import {
 	type WordCompletionEngine,
 	type WordCompletionMethod,
@@ -58,13 +53,18 @@ import {
 	wordCompletionQuery,
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
-import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type NavigateTreeResult,
+	SessionBusyError,
+	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+} from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
 import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
-import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { IdleSteerOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
@@ -75,11 +75,17 @@ import {
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
-import { createSkillPromptMessage } from "../skill-command";
+import { SessionExclusiveStopError } from "../../session/session-manager";
+import {
+	assertSessionsOnDisk,
+	NO_SESSION_LEASE_REASON,
+	SessionStorageUnsupportedError,
+} from "../../session/session-storage-config";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "../../slash-commands/available-commands";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
+import type { SlashCommandHost } from "../../slash-commands/types";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
@@ -94,6 +100,7 @@ import { initializeExtensions } from "../runtime-init";
 import { cfgContinueShortcuts, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
+import { rpcBusyCode } from "./rpc-busy-code";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameEncoder } from "./rpc-frame";
 import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
@@ -111,7 +118,12 @@ import {
 } from "./rpc-prompt-results";
 import { RpcSessionEventForwarder } from "./rpc-session-events";
 import { RpcSessionSettleWatcher, watchedScheduledTurnProbe } from "./rpc-session-settle";
-import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
+import {
+	type RpcOwnedSubagent,
+	RpcSubagentRegistry,
+	readRpcSubagentTranscript,
+	resolveOwnedLiveSubagent,
+} from "./rpc-subagents";
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
@@ -275,56 +287,7 @@ export type RpcSessionChangeResult =
 
 export type RpcSessionChangeSession = Pick<AgentSession, "newSession" | "switchSession" | "branch" | "fork">;
 
-export type RpcSkillCommandSession = Pick<
-	AgentSession,
-	"buildUserSkillPrompt" | "renderUserSkillPrompt" | "promptCustomMessage" | "skills" | "skillsSettings"
-> &
-	SkillRediscoverySource;
 export type RpcSkillCommandResult = { agentInvoked: true };
-
-export interface RpcSkillInvocation extends SkillPromptInput {
-	skill: Skill;
-}
-
-/**
- * Fast in-memory pre-check for a skill invocation: settings gate, text shape,
- * and skill lookup. Returns null when the message is not a runnable skill
- * command. Performs no I/O — safe to run on the RPC serial queue.
- */
-export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
-	if (!session.skillsSettings?.enableSkillCommands) return null;
-	const parsed = parseSkillInvocation(text, [text]);
-	if (!parsed) return null;
-	const { name, ...input } = parsed;
-	const skill = session.skills.find(candidate => candidate.name === name);
-	return skill ? { skill, ...input } : null;
-}
-
-/**
- * Slow half of a skill invocation: builds the skill prompt message (file I/O)
- * and dispatches it through the full prompt pipeline (usage preflight,
- * compaction checks, provider calls). Resolves once the turn is scheduled.
- * Must not run on the RPC serial queue's response path — register it with
- * watchAndReportPromptResult and answer the command once it is admitted.
- */
-export async function runRpcSkillCommand(
-	session: RpcSkillCommandSession,
-	invocation: RpcSkillInvocation,
-	streamingBehavior: "steer" | "followUp" = "steer",
-	prebuilt?: BuiltSkillPromptMessage,
-	onPromptAdmitted?: () => void,
-	images?: ImageContent[],
-	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
-): Promise<boolean> {
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
-		streamingBehavior,
-		queueChipText: built.details.prompt,
-		onPromptAdmitted,
-		onPromptQueued,
-		throwOnDrop: true,
-	});
-}
 
 /**
  * Skill branch of the `prompt` command: resolves the invocation cheaply, then
@@ -364,15 +327,14 @@ export async function dispatchRpcSkillPrompt(input: {
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
 		startPrompt: onPromptAdmitted =>
-			runRpcSkillCommand(
-				input.session,
-				invocation,
-				input.streamingBehavior ?? "steer",
-				built,
+			runRpcSkillCommand(input.session, invocation, {
+				streamingBehavior: input.streamingBehavior,
+				prebuilt: built,
 				onPromptAdmitted,
-				input.images,
-				queued => input.results.queued(input.ticket, queued),
-			),
+				images: input.images,
+				onPromptQueued: queued => input.results.queued(input.ticket, queued),
+				origin: "outside",
+			}),
 		results: input.results,
 		onError: input.onError,
 		extensionUserMessageTracker: input.extensionUserMessageTracker,
@@ -388,7 +350,8 @@ export async function tryRunRpcSkillCommand(
 ): Promise<RpcSkillCommandResult | false> {
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
-	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images);
+	// An RPC client's command: input from outside the session.
+	await runRpcSkillCommand(session, invocation, { streamingBehavior, images, origin: "outside" });
 	return { agentInvoked: true };
 }
 
@@ -445,18 +408,33 @@ export function dispatchRpcControlFrame(parsed: unknown, deps: RpcInputFrameDeps
 }
 
 /**
+ * The live-session types. All four wait for startup ({@link waitsForStartup}) and all four skip the
+ * serial queue ({@link BACKGROUND_COMMANDS}), which is what keeps the ones read while startup ran in
+ * read order. Both sets spread this one, so neither can lose a live type while the other keeps it.
+ * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
+ */
+const LIVE_STARTUP_TYPES: ReadonlySet<RpcCommand["type"]> = new Set<RpcCommand["type"]>([
+	"live_start",
+	"live_connect",
+	"live_stop",
+	"live_mute",
+]);
+
+/**
  * Commands that skip the serial queue entirely; see {@link dispatchRpcInputFrame}.
- * (`prompt`, `steer_subagent`, and `handoff` also run in the background, but start through
- * the serial tail.) `btw_cancel` is synchronous and must overtake a `btw` still
- * starting or a long serial command; `abort_branch_summary` likewise overtakes
- * the `navigate_tree` whose summary it stops.
+ * (`prompt`, `steer`, `dictation_start`, `follow_up`, `steer_subagent`, `handoff`, `resume` and
+ * `abort_and_deliver_queue` are also backgrounded there, but start through the serial tail.)
+ * `btw_cancel` is synchronous and must overtake a `btw`
+ * still starting or a long serial command; `abort_branch_summary` likewise overtakes the
+ * `navigate_tree` whose summary it stops. The four {@link LIVE_STARTUP_TYPES} are spread in, so each
+ * reaches `handleCommand` as it is read and the four start their startup wait in read order (see
+ * {@link waitsForStartup}).
  * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
  */
 const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 	"bash",
 	"predict_word",
-	"live_start",
-	"live_connect",
+	...LIVE_STARTUP_TYPES,
 	"btw_cancel",
 	"abort_branch_summary",
 ]);
@@ -464,9 +442,11 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
 /**
  * Dispatch a single parsed frame from the RPC input stream.
  *
- * `bash`, `predict_word`, `prompt`, `steer_subagent`, and `handoff` are dispatched in the
- * background so the caller can keep reading subsequent frames while one is
- * still settling: a `bash` command can run for a long time, and a `prompt`
+ * Every {@link BACKGROUND_COMMANDS} type, and `prompt`, `steer`, `dictation_start`,
+ * `follow_up`, `steer_subagent`, `handoff`, `resume` and `abort_and_deliver_queue`, are dispatched
+ * in the background so the caller
+ * can keep reading subsequent frames while one is still settling: a `bash` command
+ * can run for a long time, and a `prompt`
  * command's response is held until the message is admitted, which can span
  * real wall-clock time (image normalization, a vision-model description call).
  * `steer_subagent` likewise holds its response until the subagent accepts the
@@ -476,7 +456,9 @@ const BACKGROUND_COMMANDS: ReadonlySet<string> = new Set<RpcCommand["type"]>([
  * while a `prompt` or `steer_subagent` is still admitting. `predict_word` is
  * backgrounded too, so a cold prediction engine never stalls the command queue
  * behind a keystroke. `live_start`, `live_connect` and `dictation_start` respond only once
- * connected or recording, so they are backgrounded and their stop commands can cancel them.
+ * connected or recording, so they are backgrounded; `live_stop` and `live_mute` are backgrounded
+ * with them so each of the four reaches `handleCommand` in read order, and a stop never waits
+ * behind the connect it cancels or an unrelated serial command.
  * `handoff` leaves the queue free for steering and `abort` while its compaction is preparing.
  * `resume` and `abort_and_deliver_queue` wait behind earlier user input, so they run in the background like `prompt`.
  * Response correlation is preserved via each command's `id`; ordering across
@@ -554,13 +536,97 @@ const SESSION_CHANGE_TYPES: Record<string, true> = {
 };
 
 /**
+ * Held types an `abort` accepted while they waited withdraws: answered as cancelled instead of run.
+ * Only the types whose success answer already carries the `cancelled` flag their hosts read today,
+ * so the withdrawal invents no answer shape. `branch` is left out because its answer also carries
+ * the selected `text`, and `open_session` because its answer also carries `resumed` and `sessionId`;
+ * neither can be satisfied by `{ cancelled: true }` alone. They, and the held types with no
+ * cancelled answer at all (`compact`, `goal`, `handoff` and the four live types), run when startup
+ * ends whether or not an abort followed them. {@link STARTUP_HELD_TYPES} and {@link NUMBERED_TYPES}
+ * both spread this one, so a withdrawn type can lose neither the hold the withdrawal runs inside
+ * nor the number `isCurrent` reads against it. A Set, not a Record: `type` is untrusted input and
+ * must not hit prototype keys.
+ */
+const ABORT_WITHDRAWN_HELD_TYPES: ReadonlySet<RpcCommand["type"]> = new Set<RpcCommand["type"]>([
+	"new_session",
+	"switch_session",
+	"fork",
+	"navigate_tree",
+]);
+
+/**
+ * Types that always wait for startup, besides the `goal` ops {@link waitsForStartup} adds. The four
+ * {@link ABORT_WITHDRAWN_HELD_TYPES} are spread in, so the withdrawal set cannot outgrow this one:
+ * `handleCommand` withdraws a frame only inside the branch it enters when {@link waitsForStartup}
+ * answers true, so a withdrawn type this set did not hold would never wait, and so would never be
+ * withdrawn. Three of the four reach this set through
+ * {@link SESSION_CHANGE_TYPES} as well, which is why the spread adds `navigate_tree` alone.
+ * A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
+ */
+const STARTUP_HELD_TYPES: ReadonlySet<string> = new Set<RpcCommand["type"]>([
+	...(Object.keys(USER_INPUT_TYPES) as RpcCommand["type"][]),
+	...(Object.keys(SESSION_CHANGE_TYPES) as RpcCommand["type"][]),
+	"compact",
+	...ABORT_WITHDRAWN_HELD_TYPES,
+	"handoff",
+	...LIVE_STARTUP_TYPES,
+]);
+
+/**
+ * Types {@link RpcUserInputGate.accept} numbers, besides the `abort` and `abort_and_restore_queue`
+ * frames it names there; `abort_and_prompt`, the third type it names, is one of the user-input
+ * types spread in here. Spread from the two input records and from
+ * {@link ABORT_WITHDRAWN_HELD_TYPES} so the withdrawal set cannot outgrow it: `isCurrent` answers
+ * false both for a frame an abort invalidated and for a frame that was never numbered, so a
+ * withdrawn type that is not numbered here reads as withdrawn on every startup read, with no abort
+ * behind it. A Set, not a Record: `type` is untrusted input and must not hit prototype keys.
+ */
+const NUMBERED_TYPES: ReadonlySet<string> = new Set<string>([
+	...Object.keys(USER_INPUT_TYPES),
+	...Object.keys(SESSION_CHANGE_TYPES),
+	...ABORT_WITHDRAWN_HELD_TYPES,
+]);
+
+/**
+ * Whether `command` waits for startup to finish before {@link runRpcMode} runs it. Every other
+ * command is answered while startup still runs, which is the point.
+ *
+ * A frame that starts a turn or changes the session waits because an extension's `input` handler
+ * would otherwise run ahead of the `session_start` broadcast, and `reconcile` swaps the active tool
+ * set under a turn already running. The rest wait for the same reason: `goal` creates, resumes,
+ * pauses and clears the goal state `reconcile` is still settling, `compact` rewrites the message set
+ * with a model call, `navigate_tree` opens with a session change, and `handoff` tears the session
+ * down and writes a new one.
+ *
+ * All four live types wait, not only the two that open a session. `live_start` and `live_connect`
+ * open a live session whose first delegation sends a main-session message with `triggerTurn`
+ * (LiveSessionController#handleDelegation). `live_stop` and `live_mute` wait so that the four keep
+ * their arrival order, and the hold orders them because all four are {@link BACKGROUND_COMMANDS}:
+ * each reaches `handleCommand` as it is read and starts its wait on the one `startupSettled`
+ * promise there, and promise reactions run in registration order, so the four resume in read
+ * order. `RpcLiveBridge.start` publishes its controller before its first await, so a `live_stop`
+ * that resumes after a `live_start` finds that controller while it is still connecting and cancels
+ * it. Answered during startup instead, a `live_stop` finds no controller, does nothing and reports
+ * success, and the held `live_start` then opens the host microphone after the host asked it to
+ * stop.
+ *
+ * `goal` with op `get` only reads the goal, so it is answered during startup like any other read —
+ * and it must be, since it is dispatched on the serial tail and would block every frame behind it.
+ * `command.op` is untrusted input like `command.type`: compared as a string, never used as a key.
+ */
+function waitsForStartup(command: RpcCommand): boolean {
+	if (command.type === "goal") return command.op !== "get";
+	return STARTUP_HELD_TYPES.has(command.type);
+}
+
+/**
  * Orders user input and decides whether an accepted frame is still wanted.
  *
- * Every user-input, abort and session-change frame gets a sequence number when it
- * is accepted (read from stdin), not when its handler runs. An abort invalidates
- * input accepted before it immediately. A session change invalidates input accepted
- * before the change frame, and only once the change succeeds: a vetoed change keeps
- * that input, and input pipelined after the change still runs in the new session.
+ * Every {@link NUMBERED_TYPES} frame, and every abort, gets a sequence number when it is accepted
+ * (read from stdin), not when its handler runs. An abort invalidates input accepted before it
+ * immediately. A session change invalidates input accepted before the change frame, and only once
+ * the change succeeds: a vetoed change keeps that input, and input pipelined after the change still
+ * runs in the new session.
  */
 export class RpcUserInputGate {
 	#tail: Promise<void> = Promise.resolve();
@@ -572,13 +638,7 @@ export class RpcUserInputGate {
 	accept(command: RpcCommand): void {
 		const isAbort =
 			command.type === "abort" || command.type === "abort_and_prompt" || command.type === "abort_and_restore_queue";
-		if (
-			!isAbort &&
-			!Object.hasOwn(USER_INPUT_TYPES, command.type) &&
-			!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)
-		) {
-			return;
-		}
+		if (!isAbort && !NUMBERED_TYPES.has(command.type)) return;
 		const sequence = ++this.#sequence;
 		this.#acceptedAt.set(command, sequence);
 		if (isAbort) this.#validFrom = sequence;
@@ -607,10 +667,11 @@ export class RpcUserInputGate {
 	}
 }
 
-/** Starts prompts, steers, follow-ups, `steer_subagent` and `handoff` after earlier ordinary commands, without
- * awaiting admission. Control frames, `bash` and `predict_word` dispatch immediately (see
- * dispatchRpcInputFrame). `acceptInput` runs synchronously in {@link dispatch}, before the
- * handler is queued, so an abort can invalidate a frame that has not started yet. */
+/** Starts user input, `dictation_start`, `steer_subagent` and `handoff` after earlier ordinary
+ * commands without awaiting admission. Control frames and every
+ * {@link BACKGROUND_COMMANDS} type dispatch immediately (see {@link dispatchRpcInputFrame}).
+ * `acceptInput` runs synchronously in {@link dispatch}, before the handler is queued, so an abort
+ * can invalidate a frame that has not started yet. */
 export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
 	#tasks = new Set<Promise<void>>();
@@ -634,9 +695,9 @@ export class RpcInputDispatcher {
 			if (dispatchRpcControlFrame(parsed, this.#deps)) return;
 			const command = parsed as RpcCommand;
 			this.#acceptInput?.(command);
-			// Bash and predict_word retain their immediate side channel. Prompts,
-			// steers, follow-ups, steer_subagent and handoff start through the serial tail,
-			// but dispatchRpcInputFrame doesn't await their responses.
+			// Every BACKGROUND_COMMANDS type keeps its immediate side channel. Prompts,
+			// user input, dictation_start, steer_subagent and handoff start through the
+			// serial tail, but dispatchRpcInputFrame backgrounds their admission.
 			if (BACKGROUND_COMMANDS.has(command.type)) {
 				dispatchRpcInputFrame(command, this.#deps);
 				return;
@@ -681,12 +742,15 @@ export class RpcInputDispatcher {
  * Coordinates deferred shutdown with in-flight background input tasks.
  *
  * `pi.shutdown()` from an extension only *requests* shutdown; the process must
- * not exit while a background-dispatched command (`bash`, `predict_word`,
- * `prompt` or `steer_subagent`, see
+ * not exit while a background-dispatched command (every {@link BACKGROUND_COMMANDS} type, plus
+ * user input, `dictation_start`, `handoff` and `steer_subagent`, see
  * {@link dispatchRpcInputFrame}) still owes the client a response frame. The
  * coordinator tracks those tasks, re-checks the shutdown request whenever one
  * settles (covering a shutdown requested mid-command with no follow-up client
  * frame), and drains every tracked task before invoking `performShutdown`.
+ * `onShutdownRequested` runs once before that drain, so a task waiting on
+ * work outside the client's control (a steer waiting for a subagent's next
+ * turn) can end instead of holding the shutdown.
  * The shutdown sequence is latched so concurrent triggers (input loop and
  * settling tasks) run it exactly once.
  */
@@ -695,10 +759,16 @@ export class RpcShutdownCoordinator {
 	#shutdown: Promise<void> | undefined;
 	readonly #isShutdownRequested: () => boolean;
 	readonly #performShutdown: () => Promise<void>;
+	readonly #onShutdownRequested: (() => void) | undefined;
 
-	constructor(options: { isShutdownRequested: () => boolean; performShutdown: () => Promise<void> }) {
+	constructor(options: {
+		isShutdownRequested: () => boolean;
+		performShutdown: () => Promise<void>;
+		onShutdownRequested?: () => void;
+	}) {
 		this.#isShutdownRequested = options.isShutdownRequested;
 		this.#performShutdown = options.performShutdown;
+		this.#onShutdownRequested = options.onShutdownRequested;
 	}
 
 	/**
@@ -731,6 +801,7 @@ export class RpcShutdownCoordinator {
 	checkShutdownRequested(): Promise<void> {
 		if (!this.#shutdown) {
 			if (!this.#isShutdownRequested()) return Promise.resolve();
+			this.#onShutdownRequested?.();
 			this.#shutdown = this.drain().then(() => this.#performShutdown());
 		}
 		return this.#shutdown;
@@ -815,13 +886,17 @@ export type RpcSubagentResetRegistry = Pick<RpcSubagentRegistry, "clear">;
  * subagents through the same path as the Agent Hub / collab `kill` command.
  * Aborting the live turn and releasing the registry ref as an `aborted`
  * tombstone settles the owning `task` call (foreground or background) with an
- * aborted result, and disposing the session cancels its nested children.
+ * aborted result, and disposing the session stops its nested children.
  *
- * Only ids this session reported as running are reachable (see
- * {@link resolveOwnedLiveSubagent}). Returns `false` (a no-op) for unknown,
- * finished, or already-cancelled subagents so hosts can treat cancelling a
- * vanished subagent as success. Rejects when the tombstone cannot be persisted
- * or the abort fails; the subagent is still detached and disposed.
+ * Reaches a subagent this session lists as running or pending whose ref is
+ * `running`, or `idle` between two turns of a run still being driven, as a
+ * synchronous subagent waiting for its own jobs is (see
+ * {@link resolveOwnedLiveSubagent}). Returns `false` (a
+ * no-op) for unknown, finished, cancelled or other sessions' subagents, and
+ * for an idle one whose result was accepted or whose run already ended, so
+ * hosts can treat cancelling a vanished subagent as success. Rejects when the
+ * tombstone cannot be persisted or the abort fails; the subagent is still
+ * detached and disposed.
  */
 export async function handleRpcCancelSubagent(
 	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
@@ -843,31 +918,54 @@ export async function handleRpcCancelSubagent(
 	return released.value;
 }
 
+/** Roster surface the subagent steer reads: the snapshot and its change notifications. */
+export type RpcSteerSubagentRegistry = Pick<RpcSubagentRegistry, "getSubagents" | "onChange">;
+
 /**
- * Handle RPC `steer_subagent`: send the host's message to a running subagent
- * as its user, the same way Agent Hub chat does: `AgentLifecycleManager.ensureLive`,
- * then `prompt(message, { streamingBehavior: "steer" })` on the subagent's own
- * session. A mid-turn subagent is steered at its next step boundary; one
- * between turns starts its next turn. Because this is `prompt()`, extension,
- * custom and file slash commands run and prompt templates expand as in Agent
- * Hub chat (unlike RPC `steer`, which rejects extension commands). The message
- * is recorded in the subagent's transcript, never attributed to the parent.
+ * Handle RPC `steer_subagent`: send the host's message to a subagent this
+ * session lists as running in `get_subagents`, as its user. The message is
+ * recorded in the subagent's transcript, never attributed to the parent.
  *
- * Only running subagents this session lists in `get_subagents` are reachable
- * (see {@link resolveOwnedLiveSubagent}); one whose result the parent already
- * accepted is refused. A running ref always holds a live session, so
- * `ensureLive` never revives here; it only cancels an in-flight idle park.
+ * The message goes to the subagent's own session, after
+ * `AgentLifecycleManager.ensureLive`, as
+ * `prompt(message, { streamingBehavior: "steer", idleSteer })`, and that
+ * session decides, when the message reaches it, whether the subagent is
+ * mid-turn or between turns (`PromptOptions.idleSteer`). The main
+ * thread's view of the session never decides: for a subagent homed on a
+ * worker it is a mirror the worker's reports update after the fact.
  *
- * Resolves once the message is accepted: queued into a running turn, or the
- * subagent's new turn started (`agent_start`). A refusal before that —
- * including a prompt dropped by an abort, disposal or usage preflight — is
- * returned as the error; the rest of the turn is not awaited and later
- * failures are logged. Returns an error message, or `undefined` once accepted.
+ * A mid-turn subagent is steered the same way Agent Hub chat does: it takes
+ * the message at its next step boundary, and extension, custom and file slash
+ * commands run and prompt templates expand as in Agent Hub chat (unlike RPC
+ * `steer`, which rejects extension commands). Resolves once its `prompt()`
+ * resolves, with the message queued into the running turn.
+ *
+ * A subagent between turns (a synchronous subagent waiting for its own jobs,
+ * or one its executor still sets up before its first prompt, whose ref
+ * already reads running) holds the message as a next-run steer instead, and
+ * the steer resolves once its next run takes it; see
+ * {@link steerOwnedSubagent}.
+ *
+ * An idle one whose result the parent already accepted, or whose run already
+ * ended, is refused, as is an unknown, finished, cancelled or other session's
+ * subagent (see {@link resolveOwnedLiveSubagent}). A live ref holds its
+ * session, so `ensureLive` never revives here; it only cancels an in-flight
+ * idle park.
+ *
+ * A refusal — including a prompt dropped by an abort, disposal or usage
+ * preflight — is returned as the error. Returns an error message, or
+ * `undefined` once accepted.
+ *
+ * `shutdown` aborts when the RPC session shuts down: a steer still waiting
+ * between turns then takes its message back and answers an error, unless a
+ * run already holds the message; the take-back then waits for that run, and
+ * the steer answers success if the run takes the message.
  */
 export async function handleRpcSteerSubagent(
-	subagentRegistry: Pick<RpcSubagentRegistry, "getSubagents">,
+	subagentRegistry: RpcSteerSubagentRegistry,
 	subagentId: string,
 	message: string,
+	shutdown?: AbortSignal,
 ): Promise<string | undefined> {
 	const notRunning = `Subagent not running: ${subagentId}`;
 	const owned = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
@@ -882,25 +980,98 @@ export async function handleRpcSteerSubagent(
 	// or the subagent may have finished in the meantime.
 	const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
 	if (current?.ref !== owned.ref || current.session !== session) return notRunning;
+	return steerOwnedSubagent(subagentRegistry, subagentId, current, message, shutdown);
+}
 
-	const accepted = Promise.withResolvers<void>();
-	const unsubscribe = session.subscribe(event => {
-		if (event.type === "agent_start") accepted.resolve();
-	});
-	session.prompt(message, { streamingBehavior: "steer", throwOnDrop: true }).then(
-		() => accepted.resolve(),
-		err => {
-			accepted.reject(err);
-			logger.warn("steer_subagent message failed", { subagentId, error: String(err) });
-		},
-	);
+/**
+ * Send a steer to a reachable subagent's session, which queues it into its
+ * running turn, or, idle between turns, holds it as a next-run steer
+ * (`SteerOptions.holdUntilNextRun`): starting a turn there would race the
+ * prompt its executor sends next (a yield reminder) into `AgentBusyError`.
+ * The executor's next prompt, or the turn a finished job's result starts,
+ * carries a held message into its first model call. Like RPC `steer`, a held
+ * message rejects extension commands and expands prompt templates.
+ *
+ * A message queued into the running turn answers success once queued, when
+ * the prompt resolves. A held message is named (`SteerOptions.queueId`)
+ * and followed by its own identity, never by its text or timestamp: two
+ * steers of the same text sent in one millisecond are two messages. It
+ * answers success once a run takes exactly this message into its context
+ * (`SteerOptions.onTaken`, reported by the subagent's session, wherever it is
+ * homed). When the subagent stops being reachable first (its result
+ * accepted, cancelled, aborted, or its run ended without another turn), or
+ * `shutdown` aborts, exactly this message is taken back off the queue, so no
+ * later turn delivers it, and the steer answers an error. A run that took the
+ * message off the queue but not yet into its context holds it: the take-back
+ * waits for that run, and the steer answers success if the run takes the
+ * message, or an error once the take-back removes the message the run put
+ * back. A message neither taken back nor seen delivered (someone else removed
+ * it, or the session is gone) answers an error too.
+ */
+async function steerOwnedSubagent(
+	subagentRegistry: RpcSteerSubagentRegistry,
+	subagentId: string,
+	owned: RpcOwnedSubagent,
+	message: string,
+	shutdown: AbortSignal | undefined,
+): Promise<string | undefined> {
+	const runEnded = `Subagent's run ended before the message reached it: ${subagentId}`;
+	// A shutdown already under way sends nothing.
+	if (shutdown?.aborted) return runEnded;
+	let held = false;
+	let delivered = false;
+	const outcome = Promise.withResolvers<"delivered" | "ended">();
+	const end = () => outcome.resolve("ended");
+	const checkReachable = () => {
+		const current = resolveOwnedLiveSubagent(subagentRegistry, subagentId);
+		if (current?.ref !== owned.ref || current.session !== owned.session) end();
+	};
+	// Subscribe before sending, so a shutdown or an end of the run that lands
+	// while the message is held cannot be missed.
+	shutdown?.addEventListener("abort", end, { once: true });
+	const unsubscribers = [
+		subagentRegistry.onChange(checkReachable),
+		AgentRegistry.global().onChange(checkReachable),
+		() => shutdown?.removeEventListener("abort", end),
+	];
 	try {
-		await accepted.promise;
-		return undefined;
-	} catch (err) {
-		return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
+		const idleSteer: IdleSteerOptions = {
+			queueId: crypto.randomUUID(),
+			onTaken: () => {
+				delivered = true;
+				outcome.resolve("delivered");
+			},
+			onHeld: () => {
+				held = true;
+			},
+		};
+		try {
+			await owned.session.prompt(message, {
+				streamingBehavior: "steer",
+				throwOnDrop: true,
+				idleSteer,
+				origin: "outside",
+			});
+		} catch (err) {
+			return `Subagent refused the message: ${err instanceof Error ? err.message : String(err)}`;
+		}
+		// The session reports a hold before its prompt resolves, wherever it is homed.
+		if (!held) return undefined;
+		checkReachable();
+		if ((await outcome.promise) === "delivered") return undefined;
+		let withdrawn = false;
+		try {
+			withdrawn = await owned.session.removeQueuedMessage({ queueId: idleSteer.queueId }, "steering");
+		} catch (err) {
+			logger.debug("steer_subagent could not take back a queued message", { subagentId, error: String(err) });
+		}
+		if (withdrawn) return runEnded;
+		// The session reports a run taking the message before it answers the
+		// take-back, so a delivery that raced the end of the run is known by now.
+		if (delivered) return undefined;
+		return `The message was not delivered to subagent: ${subagentId}`;
 	} finally {
-		unsubscribe();
+		for (const unsubscribe of unsubscribers) unsubscribe();
 	}
 }
 
@@ -965,9 +1136,11 @@ type RpcSessionLookup = Pick<AgentSession["sessionManager"], "getCwd" | "getSess
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
 	"newSession" | "switchSession" | "sessionFile" | "messages" | "model" | "setModel"
-> & {
-	sessionManager: RpcSessionLookup & Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable">;
-};
+> &
+	Partial<Pick<AgentSession, "requestedModel">> & {
+		sessionManager: RpcSessionLookup &
+			Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable">;
+	};
 
 /** Where `open_session` lands, decided by {@link findRpcOpenSessionTarget} before anything changes. */
 export interface RpcOpenSessionTarget {
@@ -1045,9 +1218,11 @@ export async function openRpcSession(
 			: !(await session.newSession(target.fresh));
 		if (!cancelled) subagentRegistry?.clear();
 	}
-	// A resumed session is bound to the model by the switch; an already-open or
-	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !routedModelsAreEqual(session.model, model)) await session.setModel(model);
+	// A resumed session is bound to the model by the switch; an already-open or fresh one selects it as `set_model`
+	// would, unless the session already requests that route (a fallback serving its previous run is not its choice).
+	if (!cancelled && model && !routedModelsAreEqual(session.requestedModel ?? session.model, model)) {
+		await session.setModel(model);
+	}
 	return {
 		cancelled,
 		resumed: !cancelled && resume !== null,
@@ -1643,9 +1818,10 @@ export function applyRpcQueueModeCommand(session: AgentSession, command: RpcQueu
 }
 
 /**
- * Report a store failure as an error `notice` frame and a session move as a
- * warning one (each with a stderr mirror) — issue #11493. Frames go straight
- * through the mode's `output` rather than `session.emitNotice`: dispose clears
+ * Report a store failure as an error `notice` frame, and a session move or
+ * incomplete archive recovery as a warning (each with a stderr mirror) —
+ * issue #11493. Frames go straight through the mode's `output` rather than
+ * `session.emitNotice`: dispose clears
  * the session's event listeners before it closes the store (agent-session.ts
  * `#doDispose`), so a failure latched during `close()` would have no subscriber
  * left to forward it and the client would see a nonzero exit with no notice at
@@ -1664,11 +1840,19 @@ export function registerRpcPersistenceSurface(
 		output({ type: "notice", level: "error", message, source: "session-persistence" });
 		process.stderr.write(`${message}\n`);
 	});
-	const unsubscribeNotices = session.sessionManager.onPersistenceNotice(notice => {
-		const message = formatPersistenceNotice(notice);
-		output({ type: "notice", level: "warning", message, source: "session-persistence" });
-		process.stderr.write(`${message}\n`);
-	});
+	const unsubscribeNotices = session.sessionManager.onPersistenceNotice(
+		notice => {
+			const message = formatPersistenceNotice(notice);
+			output({
+				type: "notice",
+				level: "warning",
+				message,
+				source: notice.reason === "archive-recovery" ? "session-archive" : "session-persistence",
+			});
+			process.stderr.write(`${message}\n`);
+		},
+		{ includeArchive: true },
+	);
 	return () => {
 		unsubscribeFailures();
 		unsubscribeNotices();
@@ -1723,10 +1907,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const outputWriter = new RpcOutputWriter(stdout, failure => {
 		logger.error("RPC output delivery failed", { error: String(failure) });
 		dictationBridge?.dispose();
+		// Stdout failed: release the MCP host and any remaining SQL claims without waiting for output to drain.
 		void session
 			.dispose()
 			.finally(() => disposeLocalMcpHost())
-			.finally(() => process.exit(1));
+			.finally(() => postmortem.exitAfterCleanup(1, { drainStdout: false }));
 	});
 	outputWriter.write(
 		frameEncoder.encodeFrames({
@@ -1791,7 +1976,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const hostToolBridge = new RpcHostToolBridge(output);
 	const hostUriBridge = new RpcHostUriBridge(output);
 	// Live frames go straight to `output`, so `set_event_filter` (session events only) never drops them.
-	const liveBridge = new RpcLiveBridge(session, output, createLiveSession);
+	// The start checks live in the bridge, so a `live_start` frame and a typed `/live on` both make them.
+	const liveBridge = new RpcLiveBridge(session, output, {
+		createSession: createLiveSession,
+		startRefusal: () => {
+			if (sessionDictationBridge.active) return "End dictation before starting live voice";
+			if (sessionChangesInProgress > 0 || shutdownState.requested) return "Session is changing or shutting down";
+			return undefined;
+		},
+	});
 	let lastDictationError: { message: string } | undefined;
 	const sessionDictationBridge = new RpcDictationBridge(
 		session,
@@ -1832,6 +2025,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 	const subagentRegistry = subagentEventBus ? new RpcSubagentRegistry(subagentEventBus, output) : undefined;
+	/** Aborted when the RPC session shuts down: ends every `steer_subagent` waiting for a subagent's next turn. */
+	const betweenTurnSteers = new AbortController();
+
+	// A signal (SIGINT, SIGTERM, SIGHUP) ends the process through postmortem, which runs this before it exits
+	// 130, 143 or 129: dispose the session as the stdin-EOF path, print mode and interactive mode do, so
+	// `session_shutdown` runs and the session manager closes, which releases a SQL store's lease after its last
+	// publish. Registered before this mode emits `session_start` and reconciles goals, so a signal there disposes the
+	// session too. Earlier in startup (while extensions load) no mode teardown exists yet; the store that holds the
+	// lease gives it back itself, after every other cleanup callback has settled (postmortem's `afterOthers`).
+	postmortem.register("rpc-mode-session", async reason => {
+		subagentRegistry?.dispose();
+		sessionDictationBridge.dispose();
+		await liveBridge.stop().catch(() => undefined);
+		await btw.close().catch(() => undefined);
+		await session.dispose({ reason, mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+	});
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
@@ -2053,96 +2262,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		return success(command.id, "set_ask_dialog", { enabled: rpcUiContext.askDialogEnabled });
 	};
 	const onPromptError = (id: string | undefined, command: string) => (promptError: Error) =>
-		output(error(id, command, promptError.message));
+		output(error(id, command, promptError.message, rpcBusyCode(promptError)));
 
-	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Until the
-	// command loop below exists, a dialog answer and the ask-dialog opt-in are handled at once and every
-	// other frame is held, in arrival order, for that loop.
-	let heldFrames: unknown[] | undefined = [];
-	const receiveFrame = (parsed: unknown): void => {
-		if (!heldFrames) {
-			inputDispatcher.dispatch(parsed);
-		} else if (isRpcExtensionUIResponse(parsed)) {
-			pendingExtensionRequests.get(parsed.id)?.resolve(parsed);
-		} else if (isRecord(parsed) && parsed.type === "set_ask_dialog") {
-			output(setAskDialog(parsed as RpcCommand & { type: "set_ask_dialog" }));
-		} else {
-			heldFrames.push(parsed);
-		}
-	};
-	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
-	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
-	const inputRead = readRpcInputFrames(input, receiveFrame, message => output(error(undefined, "parse", message)));
-	const rejectStartupDialogs = (): void => {
-		if (heldFrames) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
-	};
-	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
-
-	// Set up extensions with RPC-based UI context
-	await initializeExtensions(session, {
-		mode: "rpc",
-		// Extension-initiated session changes get the same goal quiesce/reattach as the commands below.
-		wrapSessionChange: <T extends { cancelled: boolean }>(
-			change: () => Promise<T>,
-			{ detachesRun }: { detachesRun: boolean },
-		): Promise<T> =>
-			withSessionChange(async () => {
-				await stopDictationForSessionChange();
-				await btw.close();
-				await goalController.beginSessionChange();
-				using runEnd = watchRunEnd(session);
-				let result: T | undefined;
-				try {
-					result = await change();
-					return result;
-				} finally {
-					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
-					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
-					await goalController.endSessionChange({
-						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
-					});
-					// A reconcile this change queued behind a running one can outlast every handler's hold:
-					// hold settlement until it has run. Never awaited here, since an extension hook inside
-					// that running reconcile may be what started this change.
-					const releaseTail = settleWatcher.hold();
-					void goalController.settled().then(releaseTail, releaseTail);
-					if (result && !result.cancelled) {
-						// As for the host's new/switch commands: a detached run never yields, so
-						// close the prompts it was answering. Branch and navigation leave a live
-						// run streaming to its normal yield.
-						if (detachesRun) promptResults.abortOpen();
-						void settleWatcher.check();
-					}
-				}
-			}),
-		reportSendError: (action, err) => {
-			output(error(undefined, action, err.message));
-		},
-		reportRuntimeError: err => {
-			output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
-		},
-		onShutdown: () => {
-			shutdownState.requested = true;
-			dictationBridge.dispose();
-		},
-		trackAgentInvokingMessage: task => {
-			extensionUserMessageTracker.trackAgentMessageTask(task);
-		},
-		// Headless hosts get the extension runner's no-op UI: hasUI=false, dialogs resolve to defaults.
-		uiContext: headless ? undefined : rpcUiContext,
-	});
-
-	// Output all agent events as JSON; prompt results follow the frame that settled them.
+	// Output all agent events as JSON; prompt results follow the frame that settled them. Installed
+	// before the stdin reader below starts: a command answered during startup would otherwise lose
+	// every event it emits, to the client and to the three observers here.
 	session.subscribe(event => {
 		sessionEvents.forward(event);
-		// Before the prompt-result and settle reports: a goal continuation decided at this
-		// agent_end is scheduled (and reported as pending) before either reads settlement.
+		// A goal continuation is scheduled before prompt-result and settlement reports read its state.
 		goalController.observe(event);
 		promptResults.observe(event);
 		settleWatcher.observe(event);
 	});
-	await goalController.reconcile();
-	await goalController.settled();
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
@@ -2159,7 +2290,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 * at dispose makes `dispose()` reject, and the `notice` frame it emits is
 	 * queued on the asynchronous `outputWriter`: drain that writer before exiting
 	 * or the client never learns the failure (review 3983906393). The durability
-	 * loss is mirrored on stderr and the exit code is nonzero. A dispose
+	 * loss is mirrored on stderr and the exit code is nonzero. An
+	 * `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved ends the same
+	 * way, exit 1, its own stop line on stderr naming the reason. A dispose
 	 * rejection with no latched store failure still surfaces to the caller.
 	 */
 	const disposeAndExit = async (): Promise<never> => {
@@ -2178,22 +2311,30 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// process.exit() cannot await the host's registered exit callback.
 			await disposeLocalMcpHost();
 		} catch (error) {
-			if (!persistenceFailure || error !== persistenceFailure) throw error;
+			if (error instanceof SessionExclusiveStopError) {
+				await disposeLocalMcpHost();
+				await outputWriter.close();
+				return postmortem.exitAfterCleanup(1);
+			}
+			// The latch holds the latest failure, which may not be the one the observer first heard.
+			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+			if (!latched || error !== latched) throw error;
 			await disposeLocalMcpHost();
 			// The notice frame this failure queued must reach the client before the
 			// process ends (review 3983906393).
 			await outputWriter.close();
 			try {
-				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(persistenceFailure.message));
+				await writeStderrLineFlushed(formatPersistenceDurabilityFailure(latched.message));
 			} catch {
 				// A mirror that cannot be written must not cost the exit code.
 			}
-			process.exit(1);
+			return postmortem.exitAfterCleanup(1);
 		}
 		// A failure that already reported and then recovered still leaves its notice
 		// queued here, so the success path drains the same queue before it exits.
 		await outputWriter.close();
-		process.exit(0);
+		// Through postmortem's cleanup, which gives back any session lease the dispose left (a subagent's).
+		return postmortem.exitAfterCleanup(0);
 	};
 
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session);
@@ -2207,10 +2348,42 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
 	};
-	session.subscribeCommandMetadataChanged(() => {
-		void emitAvailableCommandsUpdate();
-	});
-	await emitAvailableCommandsUpdate();
+	// What a built-in reports to the client and the MCP manager `/mcp` works on, for a typed `prompt` and for an
+	// extension's `sendUserInput` alike; defined before `initializeExtensions` because `session_start` handlers
+	// can already send input.
+	const slashCommandHost: SlashCommandHost = {
+		mcpManager: options.mcpManager,
+		// `/mcp reauth` writes config-file credentials; RPC mode wires no tools-changed
+		// callback, so refresh the session binding once the reconnect recovers tools.
+		reconnectMcpServer: options.mcpManager
+			? async (mcpName, selected) => {
+					const manager = options.mcpManager!;
+					const state = await reconnectMcpManagerServer(manager, mcpName, selected);
+					if (state) await session.refreshMCPTools(manager.getTools());
+					return state;
+				}
+			: undefined,
+		output: commandOutput => output({ type: "command_output", text: commandOutput }),
+		refreshCommands: emitAvailableCommandsUpdate,
+		reloadPlugins: reloadPluginState,
+		notifyTitleChanged: async () => {
+			output({
+				type: "session_info_update",
+				title: session.sessionName,
+				sessionId: session.sessionManager.getSessionId(),
+			});
+		},
+		notifyConfigChanged: async () => {
+			// The configuration a client set: the requested model (`get_state.model` is the route serving it).
+			output({
+				type: "config_update",
+				model: session.requestedModel ?? session.model,
+				thinkingLevel: session.thinkingLevel,
+			});
+		},
+		// `/live on|off|status` typed as a `prompt`, or sent through `sendUserInput`, drive this server's live call.
+		live: liveBridge,
+	};
 
 	const inputGate = new RpcUserInputGate();
 	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
@@ -2245,12 +2418,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 			if (!(await isCurrent())) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
+			// An RPC client's prompt, steer or follow-up is input from outside the session.
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, { origin: "outside" });
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, { origin: "outside" });
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -2281,36 +2455,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						sessionManager: session.sessionManager,
 						settings: session.settings,
 						cwd: session.sessionManager.getCwd(),
-						output: commandOutput => output({ type: "command_output", text: commandOutput }),
-						refreshCommands: emitAvailableCommandsUpdate,
-						reloadPlugins: reloadPluginState,
-						mcpManager: options.mcpManager,
-						reconnectMcpServer: options.mcpManager
-							? async (mcpName, selected) => {
-									const manager = options.mcpManager!;
-									const state = await reconnectMcpManagerServer(manager, mcpName, selected);
-									if (state) {
-										// RPC mode wires no tools-changed callback; refresh the
-										// session binding so later prompts see the recovered tools.
-										await session.refreshMCPTools(manager.getTools());
-									}
-									return state;
-								}
-							: undefined,
+						...slashCommandHost,
 						signal: builtinAbort.signal,
+						// An RPC client's command: input from outside the session.
+						origin: "outside",
 						runCommandInBackground: task => {
 							backgroundedBuiltin = true;
 							shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
-						},
-						notifyTitleChanged: async () => {
-							output({
-								type: "session_info_update",
-								title: session.sessionName,
-								sessionId: session.sessionManager.getSessionId(),
-							});
-						},
-						notifyConfigChanged: async () => {
-							output({ type: "config_update", model: session.model, thinkingLevel: session.thinkingLevel });
 						},
 					});
 					if (!backgroundedBuiltin) builtinCommandAborts.delete(builtinAbort);
@@ -2346,6 +2497,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						onPromptAdmitted,
 						onPromptQueued: queued => promptResults.queued(ticket, queued),
 						throwOnDrop: true,
+						origin: "outside",
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
@@ -2467,7 +2619,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await inputGate.enqueue(async () => {
 					if (!(await isCurrentInput(command)) || shutdownState.requested) return;
 					const admitted = Promise.withResolvers<void>();
-					const resuming = session.resume({ onAdmitted: admitted.resolve });
+					const resuming = session.resume({ onAdmitted: admitted.resolve, origin: "outside" });
 					await Promise.race([resuming, admitted.promise]);
 					resuming.catch(onPromptError(id, "resume"));
 				});
@@ -2488,7 +2640,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						// Already acknowledged: owe the late same-id error and a failed prompt_result.
 						const promptError = cause instanceof Error ? cause : new Error(String(cause));
 						onPromptError(id, "abort_and_prompt")(promptError);
-						promptResults.fail(ticket, promptError.message);
+						promptResults.fail(ticket, promptError.message, rpcBusyCode(promptError));
 					},
 				);
 				return success(id, "abort_and_prompt");
@@ -2599,6 +2751,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							allowAskReopen: true,
 							// Rechecked after the summary: work may have started while it ran.
 							requireIdle: true,
+							origin: "outside",
 						});
 					} catch (err) {
 						if (err instanceof SessionBusyError) return error(id, "navigate_tree", err.message, "session_busy");
@@ -2805,9 +2958,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (command.type === "live_connect" && (typeof sdpOffer !== "string" || !sdpOffer.trim())) {
 					return error(id, command.type, "live_connect requires a non-empty sdpOffer");
 				}
-				if (dictationBridge.active) return error(id, command.type, "End dictation before starting live voice");
-				if (sessionChangesInProgress > 0 || shutdownState.requested)
-					return error(id, command.type, "Session is changing or shutting down");
 				try {
 					return success(
 						id,
@@ -2904,7 +3054,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return error(id, "get_subagent_messages", "fromByte must be a finite number");
 					}
 					const sessionFile = subagentRegistry.resolveSessionFile(command);
-					const transcript = await readRpcSubagentTranscript(sessionFile, command.fromByte);
+					const transcript = await readRpcSubagentTranscript(
+						sessionFile,
+						command.fromByte,
+						session.sessionManager.getStorage(),
+					);
 					return success(id, "get_subagent_messages", transcript);
 				} catch (err) {
 					return error(id, "get_subagent_messages", err instanceof Error ? err.message : String(err));
@@ -2936,7 +3090,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (typeof command.message !== "string" || !command.message.trim()) {
 					return error(id, "steer_subagent", "`message` is required for steer_subagent.");
 				}
-				const failure = await handleRpcSteerSubagent(subagentRegistry, command.subagentId, command.message);
+				const failure = await handleRpcSteerSubagent(
+					subagentRegistry,
+					command.subagentId,
+					command.message,
+					betweenTurnSteers.signal,
+				);
 				return failure ? error(id, "steer_subagent", failure) : success(id, "steer_subagent");
 			}
 
@@ -3028,7 +3187,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "compact": {
-				const result = await session.compact(command.customInstructions);
+				const result = await session.compact(command.customInstructions, { origin: "outside" });
 				return success(id, "compact", result);
 			}
 
@@ -3099,6 +3258,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!Array.isArray(sessionIds) || !sessionIds.every(sessionId => typeof sessionId === "string")) {
 					return error(id, "get_session_lease", "sessionIds must be an array of strings");
 				}
+				try {
+					assertSessionsOnDisk(session.sessionManager.getStorage(), "get_session_lease", NO_SESSION_LEASE_REASON);
+				} catch (err) {
+					if (!(err instanceof SessionStorageUnsupportedError)) throw err;
+					return error(id, "get_session_lease", err.message);
+				}
 				return success(id, "get_session_lease", probeSessionLeases(sessionIds));
 			}
 
@@ -3130,7 +3295,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "handoff": {
-				await session.compact(command.customInstructions, { mode: "handoff" });
+				await session.compact(command.customInstructions, { mode: "handoff", origin: "outside" });
 				return success(id, "handoff", {});
 			}
 
@@ -3332,17 +3497,47 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		}
 	};
 
-	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
+	const runCommand = (command: RpcCommand): Promise<RpcResponse> => {
 		if (!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) return handleCommandImpl(command);
 		return withSessionChange(() => handleCommandImpl(command));
 	};
 
+	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
+		if (waitsForStartup(command)) {
+			await startupSettled.promise;
+			// The set is the test, not the promise: `startupSettled` stays resolved for the life of the
+			// process, so reading it here would withdraw every later `new_session`, `switch_session`,
+			// `fork` and `navigate_tree` too. The set holds exactly the frames read while startup ran,
+			// including one that reached this point only afterwards because another held serial frame
+			// was ahead of it. `inputGate.accept` numbered this frame when it was read, so an `abort`
+			// read while it waited is numbered after it and `isCurrent` is false here: the host
+			// withdrew the frame before it ran. Read only for those frames, never generally: a general
+			// read would also withdraw frames that arrived before a session change that succeeded
+			// outside startup, which is a protocol change this does not make.
+			if (
+				framesReadDuringStartup.has(command) &&
+				ABORT_WITHDRAWN_HELD_TYPES.has(command.type) &&
+				!inputGate.isCurrent(command)
+			) {
+				return success(command.id, command.type, { cancelled: true });
+			}
+		}
+		return runCommand(command);
+	};
+
+	// Declared before the shutdown coordinator, whose request check reads it.
+	let startupComplete = false;
+
 	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
 	// process while a background-dispatched bash still owes the client its
 	// response frame. The coordinator drains tracked tasks before exiting and
-	// re-checks the request as each task settles.
+	// re-checks the request as each task settles. A shutdown requested during
+	// startup waits for startup to end, which checks it once more.
 	const shutdownCoordinator = new RpcShutdownCoordinator({
-		isShutdownRequested: () => shutdownState.requested,
+		isShutdownRequested: () => startupComplete && shutdownState.requested,
+		// A steer waiting for a subagent's next turn would hold the drain for as
+		// long as the subagent's job runs: end it, taking its message back.
+		onShutdownRequested: () => betweenTurnSteers.abort(),
 		performShutdown: async () => {
 			// Route through the idempotent session.dispose() so the browser
 			// reaper (releaseTabsForOwner) and other bounded teardown run before
@@ -3364,20 +3559,119 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		onHostUriResult: frame => hostUriBridge.handleResult(frame),
 	};
 
+	// Settles with `startupComplete`: `handleCommand` holds every frame that starts a turn, changes the
+	// session or changes goal state on it. Declared before the dispatcher below, whose `acceptInput`
+	// reads it, and before the reader, which dispatches into `handleCommand`.
+	const startupSettled = Promise.withResolvers<void>();
+	// The frames read while startup ran, which is exactly what `handleCommand`'s abort withdrawal
+	// covers. Weak: a frame is a one-shot object and nothing here may keep it alive.
+	const framesReadDuringStartup = new WeakSet<object>();
+
+	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, and bash
+	// remains background-dispatched so abort_bash can overtake it.
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
-		acceptInput: command => inputGate.accept(command),
+		acceptInput: command => {
+			inputGate.accept(command);
+			// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak
+			// collection, and `handleCommandImpl` answers it as an unknown command anyway.
+			if (startupComplete || !isRecord(command)) return;
+			framesReadDuringStartup.add(command);
+		},
 	});
 
-	// Startup is over: run the frames held back meanwhile, then every later frame, through the dispatcher.
-	// Side-channel frames dispatch immediately, ordinary commands serialize through inputDispatcher, and bash
-	// remains background-dispatched so abort_bash can overtake it. readRpcInputFrames reads line-by-line so a
-	// single malformed line is reported as an error frame and the loop keeps running instead of throwing out of
-	// the reader and killing the whole process (issue #5194).
-	const held = heldFrames;
-	heldFrames = undefined;
-	for (const parsed of held) inputDispatcher.dispatch(parsed);
+	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Every frame
+	// dispatches as it arrives, startup included, so a command sent before startup finishes is answered while it
+	// still runs. readRpcInputFrames reads line-by-line so a single malformed line is reported as an error frame
+	// and the loop keeps running instead of throwing out of the reader and killing the whole process
+	// (issue #5194).
+	// A transport error during startup must not be an unhandled rejection; the final await below still throws it.
+	// Input ending while startup still runs means no client is left to answer a dialog it awaits: reject them.
+	const inputRead = readRpcInputFrames(
+		input,
+		parsed => inputDispatcher.dispatch(parsed),
+		message => output(error(undefined, "parse", message)),
+	);
+	const rejectStartupDialogs = (): void => {
+		if (!startupComplete) pendingExtensionRequests.rejectAll("RPC client disconnected during startup");
+	};
+	inputRead.then(rejectStartupDialogs, rejectStartupDialogs);
+
+	// Set up extensions with RPC-based UI context
+	await initializeExtensions(session, {
+		mode: "rpc",
+		// Extension-initiated session changes get the same goal quiesce/reattach as the commands below.
+		wrapSessionChange: <T extends { cancelled: boolean }>(
+			change: () => Promise<T>,
+			{ detachesRun }: { detachesRun: boolean },
+		): Promise<T> =>
+			withSessionChange(async () => {
+				await stopDictationForSessionChange();
+				await btw.close();
+				await goalController.beginSessionChange();
+				using runEnd = watchRunEnd(session);
+				let result: T | undefined;
+				try {
+					result = await change();
+					return result;
+				} finally {
+					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
+					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
+					await goalController.endSessionChange({
+						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
+					});
+					// A reconcile this change queued behind a running one can outlast every handler's hold:
+					// hold settlement until it has run. Never awaited here, since an extension hook inside
+					// that running reconcile may be what started this change.
+					const releaseTail = settleWatcher.hold();
+					void goalController.settled().then(releaseTail, releaseTail);
+					if (result && !result.cancelled) {
+						// As for the host's new/switch commands: a detached run never yields, so
+						// close the prompts it was answering. Branch and navigation leave a live
+						// run streaming to its normal yield.
+						if (detachesRun) promptResults.abortOpen();
+						void settleWatcher.check();
+					}
+				}
+			}),
+		reportSendError: (action, err) => {
+			output(error(undefined, action, err.message));
+		},
+		reportRuntimeError: err => {
+			output({ type: "extension_error", extensionPath: err.extensionPath, event: err.event, error: err.error });
+		},
+		onShutdown: () => {
+			shutdownState.requested = true;
+			dictationBridge.dispose();
+		},
+		trackAgentInvokingMessage: task => {
+			extensionUserMessageTracker.trackAgentMessageTask(task);
+		},
+		// Headless hosts get the extension runner's no-op UI: hasUI=false, dialogs resolve to defaults.
+		uiContext: headless ? undefined : rpcUiContext,
+		// Start reading commands while a turn a startup handler triggered still runs:
+		// the client gets `negotiate_protocol`, `get_state` and `abort` answered (and an
+		// extension dialog that turn raises gets its response read) instead of waiting
+		// for the whole turn.
+		drainSends: false,
+		slashCommandHost,
+	});
+
+	await goalController.reconcile();
+	await goalController.settled();
+	session.subscribeCommandMetadataChanged(() => {
+		void emitAvailableCommandsUpdate();
+	});
+	await emitAvailableCommandsUpdate();
+	// Startup is over: a client disconnect from here on is handled by the teardown below, not by
+	// rejecting the dialogs startup was awaiting. Frames `handleCommand` held on startup run from here.
+	startupComplete = true;
+	startupSettled.resolve();
+	// Wait for the serial queue before checking a startup shutdown: the coordinator only drains
+	// background tasks, so checking immediately could discard a held serial command's response.
+	void inputDispatcher.drain().then(() => shutdownCoordinator.checkShutdownRequested());
+
 	await inputRead;
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
@@ -3386,6 +3680,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
 	dictationBridge.dispose();
+	// Steers waiting for a subagent's next turn end now, taking their messages
+	// back, instead of holding the drains below for as long as a subagent's job
+	// runs. The roster stays live through the drains: commands the client sent
+	// before closing stdin still run against it.
+	betweenTurnSteers.abort();
 	await liveBridge.stop();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park

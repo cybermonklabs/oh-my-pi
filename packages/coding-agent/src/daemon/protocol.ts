@@ -98,6 +98,12 @@ export interface OpenResult {
 	lease?: string;
 	/** The request created the unit rather than adopting a live one. */
 	created: boolean;
+	/**
+	 * How long before this answer the daemon launched a `proc` unit, on its monotonic clock; older daemons
+	 * omit it. A client that waits for readiness itself counts the spec's timeout from the launch with it,
+	 * not from its request (which may first spawn the daemon or stop a replaced unit).
+	 */
+	launchedMsAgo?: number;
 }
 
 /** Control-mode operations. */

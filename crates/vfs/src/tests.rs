@@ -502,6 +502,69 @@ fn creation_mask_clears_bits_from_host_creations() {
 	assert_eq!(mode(&dir.0.join("fifo")), 0o666);
 }
 
+/// A creation mask applies as well to an open that creates through `O_CREAT`
+/// among its custom flags (with `O_EXCL`, only a new file), whether it writes
+/// or only reads: the new file gets exactly its mode less the mask, whatever
+/// the process umask, and an existing file keeps its mode. One mask looser
+/// than any process umask and one stricter, so the process umask cannot pass
+/// for both.
+#[cfg(unix)]
+#[test]
+fn creation_mask_applies_to_a_custom_o_creat() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let dir = TempDir::new("mask-custom");
+	let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+	let mut creat = OpenOptions::new();
+	creat.write(true).custom_flags(libc::O_CREAT);
+	let mut excl = OpenOptions::new();
+	excl.write(true).custom_flags(libc::O_CREAT | libc::O_EXCL);
+	let mut read_creat = OpenOptions::new();
+	read_creat.read(true).custom_flags(libc::O_CREAT);
+	let mut read_excl = OpenOptions::new();
+	read_excl
+		.read(true)
+		.custom_flags(libc::O_CREAT | libc::O_EXCL);
+	let cases = [
+		("write, O_CREAT", &creat),
+		("write, O_CREAT | O_EXCL", &excl),
+		("read, O_CREAT", &read_creat),
+		("read, O_CREAT | O_EXCL", &read_excl),
+	];
+	let mut wrong = Vec::new();
+	for (mask, want) in [(0, 0o666), (0o077, 0o600)] {
+		let fs = Fs::native().with_creation_mask(Some(mask)).blocking();
+		for (index, (label, options)) in cases.into_iter().enumerate() {
+			let path = dir.0.join(format!("new-{mask:o}-{index}"));
+			match fs.open_with(&path, options) {
+				Ok(_) => {
+					let got = mode(&path);
+					if got != want {
+						wrong.push(format!("{label}, mask {mask:o}: mode {got:o}, not {want:o}"));
+					}
+				},
+				Err(err) => wrong.push(format!("{label}, mask {mask:o}: {err} ({:?})", err.kind())),
+			}
+		}
+	}
+	// An existing file: `O_CREAT` opens it and keeps its mode, `O_EXCL`
+	// refuses it.
+	let fs = Fs::native().with_creation_mask(Some(0o077)).blocking();
+	let existing = dir.0.join("existing");
+	std::fs::write(&existing, "").unwrap();
+	std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+	fs.open_with(&existing, &creat).unwrap();
+	assert_eq!(mode(&existing), 0o644, "O_CREAT on an existing file changed its mode");
+	assert_eq!(
+		fs.open_with(&existing, &excl)
+			.map(drop)
+			.map_err(|err| err.kind()),
+		Err(io::ErrorKind::AlreadyExists),
+		"O_CREAT | O_EXCL on an existing file"
+	);
+	assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn descriptor_overlay_shares_the_pinned_file() {
 	let dir = TempDir::new("mount");
@@ -525,6 +588,25 @@ fn descriptor_overlay_shares_the_pinned_file() {
 	assert!(!fs.is_native_local("/dev/fd/77"));
 	assert!(fs.remove_file("/dev/fd/77").is_err());
 	assert!(path.exists());
+}
+
+/// A native walker must not bypass a descriptor mounted below its root.
+#[test]
+fn descriptor_overlays_disable_native_fast_paths_for_ancestors() {
+	let dir = TempDir::new("mount-scope");
+	let scope = dir.0.join("scope");
+	let path = scope.join("mounted");
+	let backing = std::fs::File::create(dir.0.join("backing")).unwrap();
+	let plain = Fs::native();
+	let mounted = plain.mount_file(&path, File::from(backing));
+
+	assert!(plain.is_native_local(&dir.0));
+	assert!(!mounted.is_native_local(&dir.0));
+	assert!(!mounted.is_native_local(&scope));
+	assert!(!mounted.is_native_local(&path));
+	assert!(mounted.is_native_local(scope.join("mount")));
+	assert!(mounted.is_native_local(dir.0.join("unrelated")));
+	assert!(!mounted.blocking().is_native_local(&scope));
 }
 
 /// A host file opened through a cancelled view fails its reads with the
@@ -577,6 +659,301 @@ fn host_reads_through_a_cancelled_view_fail_with_the_cancellation_error() {
 	assert_eq!(text.len(), 300_000);
 }
 
+/// A FIFO open about to start on this thread, for another thread to act on
+/// (connect the other end, cancel the open) once the open waits.
+///
+/// On Linux the open runs through [`OpenMark::run`] on one CPU fewer than
+/// this thread has, one such open at a time ([`MARKED_OPENS`]). A new thread
+/// starts on the CPUs of the thread that starts it, and only the helpers of
+/// such opens run on exactly those; the helpers of earlier ones (left in
+/// `open` by a cancel nothing could release) started before [`Self::new`].
+/// So the open's helper is the one thread started since that does, whatever
+/// its name. Without CPUs to mark it by (one CPU, or a CPU change that is
+/// refused or does not hold), the wait is the time it was.
+#[cfg(unix)]
+struct FifoOpenWait {
+	/// The opening thread.
+	#[cfg(target_os = "linux")]
+	opener: libc::pid_t,
+	/// The threads alive before the open: its helper is not among them.
+	#[cfg(target_os = "linux")]
+	before: Vec<libc::pid_t>,
+	/// The CPUs the open runs on; `None` when this thread has one CPU or may
+	/// not change its CPUs.
+	#[cfg(target_os = "linux")]
+	marked: Option<libc::cpu_set_t>,
+}
+
+/// Lets one marked FIFO open run at a time: opens of tests that run at once
+/// would get the same CPUs.
+#[cfg(target_os = "linux")]
+static MARKED_OPENS: Mutex<()> = Mutex::new(());
+
+/// Runs the open of a [`FifoOpenWait`] on the CPUs that mark its helper.
+#[cfg(unix)]
+struct OpenMark {
+	/// The opening thread's CPUs, and the open's.
+	#[cfg(target_os = "linux")]
+	cpus:           Option<(libc::cpu_set_t, libc::cpu_set_t)>,
+	/// Held from [`FifoOpenWait::new`] until the opening thread has its own
+	/// CPUs back.
+	#[cfg(target_os = "linux")]
+	_one_at_a_time: parking_lot::MutexGuard<'static, ()>,
+}
+
+#[cfg(target_os = "linux")]
+impl FifoOpenWait {
+	/// Taken on the thread that is about to open the FIFO.
+	fn new() -> (Self, OpenMark) {
+		let one_at_a_time = MARKED_OPENS.lock();
+		let cpus = cpus_of(0).and_then(|all| {
+			let marked = less_one_cpu(&all)?;
+			// The change must hold: it is undone at once, and made again for
+			// the open.
+			let holds = set_cpus(&marked) && cpus_of(0).is_some_and(|now| same_cpus(&now, &marked));
+			// A thread this one starts next must not inherit the marked CPUs.
+			assert!(set_cpus(&all), "could not give this thread its CPUs back");
+			holds.then_some((all, marked))
+		});
+		let wait = Self {
+			opener: current_thread_id(),
+			before: thread_ids(),
+			marked: cpus.map(|(_, marked)| marked),
+		};
+		(wait, OpenMark { cpus, _one_at_a_time: one_at_a_time })
+	}
+
+	/// Whether thread `tid` may be the open's helper: started since
+	/// [`Self::new`], on the open's CPUs, `marked`.
+	fn is_helper(&self, tid: libc::pid_t, marked: &libc::cpu_set_t) -> bool {
+		!self.before.contains(&tid) && cpus_of(tid).is_some_and(|cpus| same_cpus(&cpus, marked))
+	}
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl FifoOpenWait {
+	/// Taken on the thread that is about to open the FIFO.
+	const fn new() -> (Self, OpenMark) {
+		(Self {}, OpenMark {})
+	}
+}
+
+#[cfg(unix)]
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(clippy::unused_self, reason = "without /proc the waits are fixed times")
+)]
+impl FifoOpenWait {
+	/// Returns once the open waits for the other end: the opener sleeps, and
+	/// so does the open's helper (in its `open`). Without `/proc`, or without
+	/// CPUs to mark the helper by, after 150 ms instead.
+	fn wait(&self) {
+		#[cfg(target_os = "linux")]
+		if let Some(marked) = &self.marked {
+			wait_for("the FIFO open waiting for the other end", || {
+				asleep(self.opener)
+					&& thread_ids()
+						.into_iter()
+						.any(|tid| self.is_helper(tid, marked) && asleep(tid))
+			});
+			return;
+		}
+		#[cfg(target_os = "linux")]
+		eprintln!("no CPUs to mark the FIFO open's helper by: waiting 150 ms instead");
+		std::thread::sleep(Duration::from_millis(150));
+	}
+
+	/// Returns once the opener has read every byte written to `fifo` (this
+	/// thread's end) and sleeps, waiting for more. Without `/proc`, after
+	/// 200 ms instead.
+	fn wait_until_drained(&self, fifo: &std::fs::File) {
+		#[cfg(target_os = "linux")]
+		wait_for("the reader waiting for more after reading everything", || {
+			unread(fifo) == 0 && asleep(self.opener)
+		});
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = fifo;
+			std::thread::sleep(Duration::from_millis(200));
+		}
+	}
+}
+
+#[cfg(unix)]
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(clippy::unused_self, reason = "without /proc no CPUs mark the helper")
+)]
+impl OpenMark {
+	/// Runs `open`, the FIFO open, on the CPUs that mark its helper; the
+	/// opening thread gets its own back once `open` returns.
+	fn run<T>(self, open: impl FnOnce() -> T) -> T {
+		#[cfg(target_os = "linux")]
+		if let Some((_, marked)) = &self.cpus {
+			assert!(set_cpus(marked), "sched_setaffinity: {}", io::Error::last_os_error());
+		}
+		open()
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OpenMark {
+	/// Gives the opening thread its own CPUs back, before the next marked
+	/// open may start.
+	fn drop(&mut self) {
+		if let Some((all, _)) = &self.cpus
+			&& !set_cpus(all)
+			&& !std::thread::panicking()
+		{
+			panic!("could not give the opening thread its CPUs back: {}", io::Error::last_os_error());
+		}
+	}
+}
+
+/// Whether a thread named `name` sleeps within three seconds, polled with
+/// pauses from 1 ms up to 20 ms on the runtime's timer. Without `/proc`,
+/// `true` after 200 ms instead.
+#[cfg(unix)]
+async fn named_thread_sleeps(name: &str) -> bool {
+	#[cfg(target_os = "linux")]
+	{
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+		let named_asleep = |tid: libc::pid_t| thread_name(tid) == name && asleep(tid);
+		let mut backoff = Backoff::new();
+		while !thread_ids().into_iter().any(named_asleep) {
+			if tokio::time::Instant::now() >= deadline {
+				return false;
+			}
+			tokio::time::sleep(backoff.pause()).await;
+		}
+		true
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = name;
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		true
+	}
+}
+
+/// The id of the calling thread.
+#[cfg(target_os = "linux")]
+fn current_thread_id() -> libc::pid_t {
+	// SAFETY: `gettid` has no preconditions.
+	unsafe { libc::gettid() }
+}
+
+/// The ids of this process's threads.
+#[cfg(target_os = "linux")]
+fn thread_ids() -> Vec<libc::pid_t> {
+	std::fs::read_dir("/proc/self/task")
+		.unwrap()
+		.filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
+		.collect()
+}
+
+/// The name of this process's thread `tid`; empty once it has exited.
+#[cfg(target_os = "linux")]
+fn thread_name(tid: libc::pid_t) -> String {
+	let comm = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
+	comm.trim_end().to_owned()
+}
+
+/// Whether this process's thread `tid` sleeps (state `S`), as a thread that
+/// waits in a call or is parked does.
+#[cfg(target_os = "linux")]
+fn asleep(tid: libc::pid_t) -> bool {
+	let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).unwrap_or_default();
+	// The name, in parentheses, may hold anything: the state follows the last
+	// `)`.
+	stat
+		.rsplit_once(')')
+		.is_some_and(|(_, rest)| rest.trim_start().starts_with('S'))
+}
+
+/// The CPUs this process's thread `tid` may run on (`0`: the calling
+/// thread); `None` when they cannot be read.
+#[cfg(target_os = "linux")]
+fn cpus_of(tid: libc::pid_t) -> Option<libc::cpu_set_t> {
+	// SAFETY: a `cpu_set_t` is plain bits; all zeros is the empty set.
+	let mut cpus: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+	// SAFETY: `cpus` is valid for writes of one `cpu_set_t` for the call.
+	let read = unsafe { libc::sched_getaffinity(tid, size_of::<libc::cpu_set_t>(), &raw mut cpus) };
+	(read == 0).then_some(cpus)
+}
+
+/// Lets the calling thread run on `cpus` only; `false` when it may not.
+#[cfg(target_os = "linux")]
+fn set_cpus(cpus: &libc::cpu_set_t) -> bool {
+	// SAFETY: `cpus` is valid for reads of one `cpu_set_t` for the call.
+	unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), cpus) == 0 }
+}
+
+/// Whether `a` and `b` hold the same CPUs.
+#[cfg(target_os = "linux")]
+fn same_cpus(a: &libc::cpu_set_t, b: &libc::cpu_set_t) -> bool {
+	// SAFETY: `CPU_EQUAL` only reads both sets.
+	unsafe { libc::CPU_EQUAL(a, b) }
+}
+
+/// `all` without its lowest CPU; `None` when that leaves none.
+#[cfg(target_os = "linux")]
+fn less_one_cpu(all: &libc::cpu_set_t) -> Option<libc::cpu_set_t> {
+	let bits = 8 * size_of::<libc::cpu_set_t>();
+	// SAFETY: `CPU_ISSET` only reads `all`, at a bit within it.
+	let lowest = (0..bits).find(|&cpu| unsafe { libc::CPU_ISSET(cpu, all) })?;
+	let mut less = *all;
+	// SAFETY: `lowest` is a bit within `less`.
+	unsafe { libc::CPU_CLR(lowest, &mut less) };
+	// SAFETY: `CPU_COUNT` only reads `less`.
+	(unsafe { libc::CPU_COUNT(&less) } > 0).then_some(less)
+}
+
+/// Bytes written to the pipe or FIFO of `file` and not read yet.
+#[cfg(target_os = "linux")]
+fn unread(file: &std::fs::File) -> libc::c_int {
+	use std::os::fd::AsRawFd;
+	let mut bytes: libc::c_int = 0;
+	// SAFETY: `FIONREAD` stores one `int` through the pointer, valid for the
+	// call; the descriptor is borrowed from `file` for the call.
+	let done = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &raw mut bytes) };
+	assert_eq!(done, 0, "FIONREAD: {}", io::Error::last_os_error());
+	bytes
+}
+
+/// Polls `ready` until it holds, with pauses from 1 ms up to 20 ms; fails
+/// after 20 seconds, naming `what` it never saw.
+#[cfg(target_os = "linux")]
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+	let deadline = std::time::Instant::now() + Duration::from_secs(20);
+	let mut backoff = Backoff::new();
+	while !ready() {
+		assert!(std::time::Instant::now() < deadline, "never saw {what}");
+		std::thread::sleep(backoff.pause());
+	}
+}
+
+/// The pauses between the checks of a wait only polling can see: 1 ms at
+/// first, twice as long after each failed check, and at most 20 ms, so a
+/// long wait costs almost no CPU.
+#[cfg(target_os = "linux")]
+struct Backoff(Duration);
+
+#[cfg(target_os = "linux")]
+impl Backoff {
+	const fn new() -> Self {
+		Self(Duration::from_millis(1))
+	}
+
+	/// The pause before the next check; it doubles the one after, up to
+	/// 20 ms.
+	fn pause(&mut self) -> Duration {
+		let pause = self.0;
+		self.0 = (pause * 2).min(Duration::from_millis(20));
+		pause
+	}
+}
+
 /// Through a cancellable view, opening a FIFO waits for a writer as a
 /// blocking open does, so even a reader of the bare descriptor (an external
 /// child, `$(< f)`) gets a late writer's data. When no writer comes, the open
@@ -594,11 +971,13 @@ fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token
 	let scoped = BlockingFs::native().with_cancellation(token.clone());
 
 	let writer_path = fifo.clone();
+	let (open, mark) = FifoOpenWait::new();
 	let writer = std::thread::spawn(move || {
-		std::thread::sleep(Duration::from_millis(150));
+		// A late writer: it comes once the open waits for it.
+		open.wait();
 		std::fs::write(writer_path, "hi").unwrap();
 	});
-	let opened = scoped.open(&fifo).unwrap();
+	let opened = mark.run(|| scoped.open(&fifo)).unwrap();
 	let mut descriptor = opened.native().unwrap();
 	let mut text = String::new();
 	descriptor.read_to_string(&mut text).unwrap();
@@ -606,12 +985,14 @@ fn fifo_opens_through_a_cancellable_view_wait_for_a_writer_and_observe_the_token
 	assert_eq!(text, "hi");
 	drop(opened);
 
+	let (open, mark) = FifoOpenWait::new();
 	let canceller = std::thread::spawn(move || {
-		std::thread::sleep(Duration::from_millis(150));
+		// The cancel comes once the open waits for a writer.
+		open.wait();
 		token.cancel();
 	});
 	let started = std::time::Instant::now();
-	let err = scoped.open(&fifo).unwrap_err();
+	let err = mark.run(|| scoped.open(&fifo)).unwrap_err();
 	canceller.join().unwrap();
 	assert!(is_cancelled(&err), "{err}");
 	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
@@ -658,13 +1039,15 @@ fn fifo_this_process_cannot_write_still_opens_on_connect_and_observes_the_token(
 	let token = CancellationToken::new();
 	let scoped = BlockingFs::native().with_cancellation(token.clone());
 
-	// The writer connects, then writes only once the reader's open has
-	// returned, and pauses between two writes, so a descriptor left
-	// non-blocking fails the second read with `WouldBlock`.
+	// The writer connects once the open waits for it, writes only once the
+	// reader's open has returned, and holds its second write until the reader
+	// has read the first and waits for more, so a descriptor left
+	// non-blocking fails that read with `WouldBlock`.
 	let (opened_tx, opened_rx) = mpsc::channel::<()>();
 	let writer_path = fifo.clone();
+	let (open, mark) = FifoOpenWait::new();
 	let writer = std::thread::spawn(move || {
-		std::thread::sleep(Duration::from_millis(150));
+		open.wait();
 		set_mode(&writer_path, 0o600);
 		let mut file = std::fs::OpenOptions::new()
 			.write(true)
@@ -673,11 +1056,11 @@ fn fifo_this_process_cannot_write_still_opens_on_connect_and_observes_the_token(
 		set_mode(&writer_path, 0o400);
 		let waited = opened_rx.recv_timeout(Duration::from_secs(2));
 		file.write_all(b"h").unwrap();
-		std::thread::sleep(Duration::from_millis(200));
+		open.wait_until_drained(&file);
 		file.write_all(b"i").unwrap();
 		waited
 	});
-	let opened = scoped.open(&fifo).unwrap();
+	let opened = mark.run(|| scoped.open(&fifo)).unwrap();
 	let _ = opened_tx.send(());
 	let mut descriptor = opened.native().unwrap();
 	let mut text = String::new();
@@ -687,12 +1070,14 @@ fn fifo_this_process_cannot_write_still_opens_on_connect_and_observes_the_token(
 	assert_eq!(text, "hi");
 	drop(opened);
 
+	let (open, mark) = FifoOpenWait::new();
 	let canceller = std::thread::spawn(move || {
-		std::thread::sleep(Duration::from_millis(150));
+		// The cancel comes once the open waits for a writer.
+		open.wait();
 		token.cancel();
 	});
 	let started = std::time::Instant::now();
-	let err = scoped.open(&fifo).unwrap_err();
+	let err = mark.run(|| scoped.open(&fifo)).unwrap_err();
 	canceller.join().unwrap();
 	assert!(is_cancelled(&err), "{err}");
 	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
@@ -721,25 +1106,36 @@ fn async_whole_file_reads_end_at_the_token_on_a_current_thread_runtime() {
 		});
 		let (done_tx, done_rx) = mpsc::channel();
 		let (path, task_token) = (fifo.clone(), token.clone());
+		// The runtime's blocking pool, where the read waits, by a name of its
+		// own.
+		let pool = format!("fifo-read-{}", u8::from(idle_writer));
 		std::thread::spawn(move || {
 			let runtime = tokio::runtime::Builder::new_current_thread()
 				.enable_all()
+				.thread_name(pool.clone())
 				.build()
 				.unwrap();
 			let result = runtime.block_on(async move {
 				let fs = Fs::native().with_cancellation(task_token.clone());
-				tokio::spawn(async move {
-					tokio::time::sleep(Duration::from_millis(200)).await;
+				let canceller = tokio::spawn(async move {
+					// The cancel comes once the read waits on the blocking pool,
+					// for the writer or for its data.
+					let waited = named_thread_sleeps(&pool).await;
 					task_token.cancel();
+					waited
 				});
-				if idle_writer {
-					fs.open(&path)
-						.await?
-						.read_to_end_async(&mut Vec::new())
-						.await
-				} else {
-					fs.read(&path).await.map(|contents| contents.len())
+				let read = async {
+					if idle_writer {
+						fs.open(&path)
+							.await?
+							.read_to_end_async(&mut Vec::new())
+							.await
+					} else {
+						fs.read(&path).await.map(|contents| contents.len())
+					}
 				}
+				.await;
+				(read, canceller.await.unwrap())
 			});
 			let _ = done_tx.send(result);
 		});
@@ -749,11 +1145,73 @@ fn async_whole_file_reads_end_at_the_token_on_a_current_thread_runtime() {
 		if let Some(writer) = writer {
 			drop(writer.join().unwrap());
 		}
-		let err = result
-			.unwrap_or_else(|_| panic!("idle_writer={idle_writer}: the read ignored its token"))
-			.unwrap_err();
+		let (read, waited) =
+			result.unwrap_or_else(|_| panic!("idle_writer={idle_writer}: the read ignored its token"));
+		assert!(waited, "idle_writer={idle_writer}: the read was never seen waiting");
+		let err = read.unwrap_err();
 		assert!(is_cancelled(&err), "idle_writer={idle_writer}: {err}");
 	}
+}
+
+/// `Fs::write` to a host FIFO waits for room while the reader drains it.
+/// On a current-thread runtime that reader is a task on the same thread, so
+/// a write inline in the async fn holds the only thread and the reader never
+/// runs: the write must run off the runtime worker.
+#[cfg(unix)]
+#[test]
+fn async_write_to_a_fifo_lets_a_reader_on_the_same_runtime_drain_it() {
+	use std::{io::Read as _, os::unix::fs::OpenOptionsExt as _, sync::mpsc};
+
+	const TOTAL: usize = 1 << 20;
+	let dir = TempDir::new("fifo-async-write");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let reader = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo)
+		.unwrap();
+	let (done_tx, done_rx) = mpsc::channel();
+	let path = fifo;
+	std::thread::spawn(move || {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		let result = runtime.block_on(async move {
+			let drain = async {
+				let mut reader = reader;
+				let mut got = 0;
+				let mut buf = vec![0; 64 << 10];
+				// A non-blocking FIFO read gives 0 until a writer opens, and
+				// would-block once one has: both mean "not yet" until all of
+				// it arrived. The reader stays open throughout, so the write's
+				// open finds it.
+				while got < TOTAL {
+					match reader.read(&mut buf) {
+						Ok(n) if n > 0 => got += n,
+						Ok(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+						Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+							tokio::time::sleep(Duration::from_millis(1)).await;
+						},
+						Err(e) => panic!("{e}"),
+					}
+				}
+				got
+			};
+			let fs = Fs::native();
+			let (written, got) = tokio::join!(fs.write(&path, vec![b'x'; TOTAL]), drain);
+			written.map(|()| got)
+		});
+		let _ = done_tx.send(result);
+	});
+	let got = done_rx
+		.recv_timeout(Duration::from_secs(10))
+		.expect("DEADLINE fired: the FIFO write held the runtime's only thread")
+		.unwrap();
+	assert_eq!(got, TOTAL);
 }
 
 /// A FIFO opened non-blocking (`dd iflag=nonblock`) must read without
@@ -774,13 +1232,17 @@ fn fifo_opened_non_blocking_reads_without_waiting() {
 	options.read(true).custom_flags(libc::O_NONBLOCK);
 	let mut file = scoped.open_with(&fifo, &options).unwrap();
 
+	// Ends a read that waits for readiness, two seconds in; a read that has
+	// returned ends this wait at once.
+	let (returned_tx, returned_rx) = std::sync::mpsc::channel::<()>();
 	let canceller = std::thread::spawn(move || {
-		std::thread::sleep(Duration::from_secs(2));
+		let _ = returned_rx.recv_timeout(Duration::from_secs(2));
 		token.cancel();
 	});
 	let started = std::time::Instant::now();
 	let read = file.read(&mut [0; 8]);
 	let elapsed = started.elapsed();
+	drop(returned_tx);
 	assert_eq!(read.ok(), Some(0), "EOF at once");
 	assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
 	canceller.join().unwrap();
@@ -821,8 +1283,10 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 		redirect.write(true).create(true).truncate(true);
 
 		let reader_path = fifo.clone();
+		let (open, mark) = FifoOpenWait::new();
 		let reader = std::thread::spawn(move || {
-			std::thread::sleep(Duration::from_millis(150));
+			// The reader comes once the write open waits for it.
+			open.wait();
 			let set = |mode| {
 				std::fs::set_permissions(&reader_path, std::fs::Permissions::from_mode(mode)).unwrap();
 			};
@@ -833,17 +1297,19 @@ fn fifo_write_opens_through_a_cancellable_view_wait_for_a_reader_and_observe_the
 			file.read_to_string(&mut text).unwrap();
 			text
 		});
-		let mut writer = scoped.open_with(&fifo, &redirect).unwrap();
+		let mut writer = mark.run(|| scoped.open_with(&fifo, &redirect)).unwrap();
 		writer.write_all(b"hi").unwrap();
 		drop(writer);
 		assert_eq!(reader.join().unwrap(), "hi", "mode {mode:o}");
 
+		let (open, mark) = FifoOpenWait::new();
 		let canceller = std::thread::spawn(move || {
-			std::thread::sleep(Duration::from_millis(150));
+			// The cancel comes once the open waits for a reader.
+			open.wait();
 			token.cancel();
 		});
 		let started = std::time::Instant::now();
-		let err = scoped.open_with(&fifo, &redirect).unwrap_err();
+		let err = mark.run(|| scoped.open_with(&fifo, &redirect)).unwrap_err();
 		canceller.join().unwrap();
 		assert!(is_cancelled(&err), "mode {mode:o}: {err}");
 		assert!(started.elapsed() < Duration::from_secs(2), "mode {mode:o}: {:?}", started.elapsed());
@@ -927,6 +1393,23 @@ fn change_scope_reports_net_file_changes_once_its_views_are_dropped() {
 		"edited: edited -> rewritten",
 		"removed: removed -> -",
 	]);
+}
+
+/// Read-only custom opens still report the files they create or truncate.
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_custom_creates_and_truncates_are_reported_as_file_changes() {
+	let dir = TempDir::new("changes-read-only");
+	let created = dir.0.join("created");
+	let truncated = dir.0.join("truncated");
+	std::fs::write(&truncated, "old").unwrap();
+	let lines = ChangeLog::of(|fs| {
+		fs.open_with(&created, OpenOptions::new().read(true).custom_flags(libc::O_CREAT))
+			.unwrap();
+		fs.open_with(&truncated, OpenOptions::new().read(true).custom_flags(libc::O_TRUNC))
+			.unwrap();
+	});
+	assert_eq!(lines, ["created: - -> ", "truncated: old -> "]);
 }
 
 #[test]
@@ -1668,4 +2151,829 @@ fn change_collector_reports_each_flush_once() {
 
 	drop(collector);
 	assert!(drain().is_empty());
+}
+
+/// Held for writing while a test of this binary spawns a process
+/// (`dir_handle::alone`), and for reading while a test looks for ends of its
+/// FIFOs: the spawned process holds a copy of every descriptor of this one
+/// from its fork until its `exec` has closed them (every descriptor here is
+/// close-on-exec), ends this process has closed since included, so a look
+/// meanwhile could see an end this process no longer holds. `Command::spawn`
+/// can return before that close (a vfork-ed parent goes on once the child's
+/// `exec` has replaced its memory), so the spawner holds this until the
+/// child's first output, which the new program writes.
+#[cfg(unix)]
+pub(crate) static SPAWNS: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// Whether the FIFO at `path` has a reader: a write-only open that does not
+/// wait fails with ENXIO when it has none. No process spawn is under way
+/// meanwhile ([`SPAWNS`]).
+#[cfg(unix)]
+fn fifo_has_reader(path: &Path) -> bool {
+	use std::os::unix::fs::OpenOptionsExt;
+	let _no_spawn = SPAWNS.read();
+	match std::fs::OpenOptions::new()
+		.write(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(path)
+	{
+		Ok(_) => true,
+		Err(e) if e.raw_os_error() == Some(libc::ENXIO) => false,
+		Err(e) => panic!("{e}"),
+	}
+}
+
+/// Whether the FIFO at `path` has a writer: a reader that does not wait reads
+/// end of file when it has none, and would block when it has one. No process
+/// spawn is under way meanwhile, as for [`fifo_has_reader`].
+#[cfg(unix)]
+fn fifo_has_writer(path: &Path) -> bool {
+	use std::os::unix::fs::OpenOptionsExt;
+	let _no_spawn = SPAWNS.read();
+	let mut reader = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(path)
+		.unwrap();
+	match reader.read(&mut [0; 1]) {
+		Ok(0) => false,
+		Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+		other => panic!("{other:?}"),
+	}
+}
+
+/// Dropped FIFO opens through a cancellable view (a job aborted while its
+/// redirection waits) leave no end of the FIFO behind once the drop returns:
+/// each round starts a read and a write and drops each as soon as it starts,
+/// in most rounds before its helper runs, and a helper any round leaves
+/// behind fails a later check. A helper the drop came before used to enter
+/// `open(2)` after the drop's release had given up, and stay on the FIFO.
+#[cfg(unix)]
+#[test]
+fn dropped_fifo_opens_through_a_cancellable_view_leave_no_end_behind() {
+	use std::{
+		future::Future,
+		task::{Context, Waker},
+	};
+	let dir = TempDir::new("fifo-drop");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let scoped = Fs::native().with_cancellation(CancellationToken::new());
+	let (mut read, mut write) = (OpenOptions::new(), OpenOptions::new());
+	read.read(true);
+	write.write(true);
+	for round in 0..200 {
+		for (options, end) in [(&read, "read"), (&write, "write")] {
+			let mut open = std::pin::pin!(scoped.open_with(&fifo, options));
+			let started = open.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+			assert!(started.is_pending(), "round {round}: the {end} open did not wait");
+		}
+		assert!(!fifo_has_reader(&fifo), "round {round}: a reader is left on the FIFO");
+		assert!(!fifo_has_writer(&fifo), "round {round}: a writer is left on the FIFO");
+	}
+}
+
+/// With `O_NOFOLLOW`, a FIFO opens through a cancellable view (on Linux its
+/// pin is checked not to be a symbolic link, and the pin's `/proc/self/fd/N`,
+/// which is one, is opened without the flag), and a symbolic link to a FIFO
+/// is refused with ELOOP, as `open(2)` refuses it.
+#[cfg(unix)]
+#[test]
+fn fifo_opens_through_a_cancellable_view_keep_nofollow() {
+	use std::io::Write;
+	let dir = TempDir::new("fifo-nofollow");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let scoped = BlockingFs::native().with_cancellation(CancellationToken::new());
+	let mut options = OpenOptions::new();
+	options.read(true).custom_flags(libc::O_NOFOLLOW);
+
+	// The writer's open waits for the reader the helper's open is.
+	let writer_path = fifo.clone();
+	let writer = std::thread::spawn(move || {
+		let mut file = std::fs::OpenOptions::new()
+			.write(true)
+			.open(writer_path)
+			.unwrap();
+		file.write_all(b"hi").unwrap();
+	});
+	let mut text = String::new();
+	scoped
+		.open_with(&fifo, &options)
+		.unwrap()
+		.read_to_string(&mut text)
+		.unwrap();
+	writer.join().unwrap();
+	assert_eq!(text, "hi");
+
+	let link = dir.0.join("link");
+	std::os::unix::fs::symlink(&fifo, &link).unwrap();
+	let err = scoped.open_with(&link, &options).unwrap_err();
+	assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+}
+
+/// FIFO opens that create, by label: the shell's `>` and `>>`, and a write
+/// with a custom `O_CREAT`.
+#[cfg(target_os = "linux")]
+fn creating_fifo_opens() -> [(&'static str, OpenOptions); 3] {
+	let (mut redirect, mut append, mut custom) =
+		(OpenOptions::new(), OpenOptions::new(), OpenOptions::new());
+	redirect.write(true).create(true).truncate(true);
+	append.append(true).create(true);
+	custom.write(true).custom_flags(libc::O_CREAT);
+	[
+		("> (write, create, truncate)", redirect),
+		(">> (append, create)", append),
+		("write, custom O_CREAT", custom),
+	]
+}
+
+/// Through a cancellable view, the helper of a FIFO open that creates opens
+/// the path, so the kernel checks `O_CREAT` against the path's directory as
+/// for the plain open (`fs.protected_fifos`); the helper of one that creates
+/// nothing opens the pin's `/proc/self/fd/N` where procfs reaches it. Each
+/// of `>`, `>>`, a write with a custom `O_CREAT`, a plain write and a plain
+/// read, through the view's blocking open and its async open. The FIFO's
+/// two ends are held, so each open completes at once. In a process of its
+/// own, as the record of the helpers is the process's.
+#[cfg(target_os = "linux")]
+#[test]
+fn fifo_opens_through_a_cancellable_view_that_create_open_the_path() {
+	use crate::fs::fifo_seam::{Helper, take_helpers};
+	if crate::dir_handle::alone(
+		"tests::fifo_opens_through_a_cancellable_view_that_create_open_the_path",
+	) {
+		return;
+	}
+	let dir = TempDir::new("fifo-route");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let _both = std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(&fifo)
+		.unwrap();
+	let token = CancellationToken::new();
+	let scoped = BlockingFs::native().with_cancellation(token.clone());
+	let fs = Fs::native().with_cancellation(token);
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap();
+	let (mut write, mut read) = (OpenOptions::new(), OpenOptions::new());
+	write.write(true);
+	read.read(true);
+	let mut cases: Vec<_> = creating_fifo_opens()
+		.into_iter()
+		.map(|(label, options)| (label, options, true))
+		.collect();
+	cases.extend([("write", write, false), ("read", read, false)]);
+	let reopen = if Path::new("/proc/self/fd").is_dir() {
+		Helper::Reopen
+	} else {
+		Helper::ByName
+	};
+	let mut wrong = Vec::new();
+	take_helpers();
+	for (label, options, creates) in &cases {
+		let want = vec![if *creates { Helper::ByName } else { reopen }];
+		for route in ["blocking", "async"] {
+			let opened = if route == "blocking" {
+				scoped.open_with(&fifo, options)
+			} else {
+				runtime.block_on(fs.open_with(&fifo, options))
+			};
+			let helpers = take_helpers();
+			if opened.is_err() || helpers != want {
+				wrong.push(format!(
+					"{label}, {route}: {:?}, helpers {helpers:?} where {want:?} are due",
+					opened.map(drop)
+				));
+			}
+		}
+	}
+	assert!(wrong.is_empty(), "FIFO opens under a token: {wrong:#?}");
+}
+
+/// This thread's id, for [`waits_in_open`].
+#[cfg(target_os = "linux")]
+pub(crate) fn thread_id() -> libc::c_long {
+	// SAFETY: `gettid` has no preconditions.
+	unsafe { libc::syscall(libc::SYS_gettid) }
+}
+
+/// Whether the thread `tid` of this process waits in an `open`: its
+/// `/proc/self/task/<tid>/syscall` names `openat` (or, on x86_64, `open`,
+/// which musl's `open()` issues there). Where that file is not there
+/// (gVisor), its state is sleeping, which a thread waiting on a lock also
+/// shows, so there this does not prove the thread is in `open`. `None`
+/// when neither can be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn waits_in_open(tid: libc::c_long) -> Option<bool> {
+	if let Ok(syscall) = std::fs::read_to_string(format!("/proc/self/task/{tid}/syscall")) {
+		let number = syscall.split_whitespace().next()?;
+		return Some(number.parse::<libc::c_long>().is_ok_and(is_open_call));
+	}
+	let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+	Some(stat.rsplit_once(')')?.1.trim_start().starts_with('S'))
+}
+
+/// Whether the system call `number` opens a file by path: `openat`, and
+/// on x86_64 also `open`.
+#[cfg(target_os = "linux")]
+fn is_open_call(number: libc::c_long) -> bool {
+	#[cfg(target_arch = "x86_64")]
+	if number == libc::SYS_open {
+		return true;
+	}
+	number == libc::SYS_openat
+}
+
+/// The FIFO the sticky-directory tests open (this file's and
+/// `dir_handle/tests.rs`'s): a FIFO of another user, which any user may read
+/// and write, in a world-writable sticky directory that user does not own.
+/// `PI_TEST_STICKY_FIFO` names one when set (root makes it before a run as
+/// another user; a wrong one fails the test); else, as root, one is made in
+/// `dir`. `Err` says why there is none.
+#[cfg(target_os = "linux")]
+pub(crate) fn sticky_fifo(dir: &Path) -> Result<PathBuf, String> {
+	use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+	// SAFETY: `geteuid` has no preconditions.
+	let me = unsafe { libc::geteuid() };
+	if let Some(given) = std::env::var_os("PI_TEST_STICKY_FIFO") {
+		let fifo = PathBuf::from(given);
+		let meta = std::fs::metadata(&fifo)
+			.unwrap_or_else(|err| panic!("PI_TEST_STICKY_FIFO {fifo:?}: {err}"));
+		let parent = std::fs::metadata(fifo.parent().unwrap()).unwrap();
+		assert!(meta.file_type().is_fifo(), "PI_TEST_STICKY_FIFO {fifo:?} is no FIFO");
+		assert_eq!(
+			parent.mode() & 0o1002,
+			0o1002,
+			"PI_TEST_STICKY_FIFO {fifo:?}: its directory is not sticky and world-writable"
+		);
+		assert!(
+			meta.uid() != me && meta.uid() != parent.uid(),
+			"PI_TEST_STICKY_FIFO {fifo:?}: owned by this user or by its directory's owner"
+		);
+		assert_eq!(meta.mode() & 0o666, 0o666, "PI_TEST_STICKY_FIFO {fifo:?}: not 0666");
+		return Ok(fifo);
+	}
+	if me != 0 {
+		return Err("not root and no PI_TEST_STICKY_FIFO, so no FIFO of another user".to_owned());
+	}
+	let sticky = dir.join("sticky");
+	std::fs::create_dir(&sticky).unwrap();
+	std::fs::set_permissions(&sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+	let fifo = sticky.join("report.txt");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o666)
+		.unwrap();
+	std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o666)).unwrap();
+	std::os::unix::fs::chown(&fifo, Some(65534), Some(65534)).unwrap();
+	Ok(fifo)
+}
+
+/// With `fs.protected_fifos` at 1 or more, an open that creates of a FIFO
+/// another user owns in a world-writable sticky directory that user does
+/// not own is refused (`EACCES`), so a command that means to create a file
+/// never writes into such a FIFO. Through a cancellable view, blocking and
+/// async, such an open is refused as the plain open is: `>`, `>>` and a
+/// write with a custom `O_CREAT`. The FIFO's read end is held, so an open
+/// that goes ahead ends at once and its write reaches that reader. As root,
+/// which can give the FIFO to another user, or as any user given such a FIFO
+/// (`sticky_fifo`), where `fs.protected_fifos` is 1 or more and the plain
+/// open is refused; elsewhere it checks nothing and says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn fifo_opens_through_a_cancellable_view_that_create_are_refused_in_a_sticky_directory() {
+	use std::os::unix::fs::OpenOptionsExt;
+	let protected = std::fs::read_to_string("/proc/sys/fs/protected_fifos")
+		.ok()
+		.and_then(|value| value.trim().parse::<u32>().ok());
+	if protected.is_none_or(|value| value < 1) {
+		eprintln!("UNKNOWN: fs.protected_fifos is {protected:?}, not 1 or more; nothing was checked");
+		return;
+	}
+	let dir = TempDir::new("fifo-sticky");
+	let fifo = match sticky_fifo(&dir.0) {
+		Ok(fifo) => fifo,
+		Err(why) => {
+			eprintln!("UNKNOWN: {why}; nothing was checked");
+			return;
+		},
+	};
+	let mut reader = std::fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo)
+		.unwrap();
+	let error = |opened: io::Result<File>| {
+		opened
+			.map(|mut file| {
+				let _ = file.write_all(b"written");
+			})
+			.map_err(|err| (err.kind(), err.raw_os_error()))
+	};
+	let plain = BlockingFs::native();
+	let token = CancellationToken::new();
+	let scoped = BlockingFs::native().with_cancellation(token.clone());
+	let fs = Fs::native().with_cancellation(token);
+	let runtime = tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.build()
+		.unwrap();
+	let mut wrong = Vec::new();
+	for (label, options) in creating_fifo_opens() {
+		let want = error(plain.open_with(&fifo, &options));
+		if want.is_ok() {
+			eprintln!(
+				"UNKNOWN: {label}: the plain open gave {want:?}, so fs.protected_fifos does not hold \
+				 here; nothing was checked"
+			);
+			return;
+		}
+		let got = [
+			("blocking", error(scoped.open_with(&fifo, &options))),
+			("async", error(runtime.block_on(fs.open_with(&fifo, &options)))),
+		];
+		for (route, result) in got {
+			if result != want {
+				wrong.push(format!("{label}, {route}: {result:?} where the plain open gives {want:?}"));
+			}
+		}
+	}
+	let mut leaked = Vec::new();
+	let _ = reader.read_to_end(&mut leaked);
+	assert!(
+		wrong.is_empty(),
+		"FIFO opens under a token in a sticky directory (another user's FIFO read {} bytes): \
+		 {wrong:#?}",
+		leaked.len()
+	);
+}
+
+/// A `>` (write, create, truncate) through a cancellable view.
+#[cfg(target_os = "linux")]
+fn redirect() -> OpenOptions {
+	let mut options = OpenOptions::new();
+	options.write(true).create(true).truncate(true);
+	options
+}
+
+/// A helper the drop has left changes no file. A `>` through a cancellable
+/// view whose helper is held up between its last check and its open for
+/// longer than the drop waits for it, as a loaded node can hold a thread:
+/// the token fires while the helper is held, the open fails, and the drop
+/// leaves the helper at its bound. The helper then opens the path:
+/// - a regular file put there keeps its bytes: the helper's open does not
+///   truncate, and it closes what it opened at once;
+/// - where the path names nothing, it leaves at most an empty regular file (its
+///   `O_CREAT` creates one, which it closes at once; what is left, see
+///   [`FifoOpen`]), and nothing else: no bytes, no other kind of file;
+/// - where the path still names the FIFO, the helper waits there as a writer
+///   until a reader comes, which then reads end of file (what is left).
+///
+/// Every wait is bounded, so a regression fails rather than hangs.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_open_whose_helper_the_drop_left_changes_no_file() {
+	use std::{os::unix::fs::OpenOptionsExt, sync::mpsc, time::Instant};
+	const LIMIT: Duration = Duration::from_secs(10);
+	let held_for = crate::fifo::LEAVE_AFTER + Duration::from_secs(1);
+	let wait = |done: &dyn Fn() -> bool| {
+		let start = Instant::now();
+		while !done() && start.elapsed() < LIMIT {
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		done()
+	};
+	let mut wrong = Vec::new();
+	for late in ["a regular file", "nothing", "the FIFO"] {
+		let dir = TempDir::new("fifo-left");
+		let fifo = dir.0.join("fifo");
+		BlockingFs::native()
+			.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+			.unwrap();
+		let (reached_tx, reached) = mpsc::channel();
+		let (moved_tx, moved) = mpsc::channel();
+		let at = fifo.clone();
+		crate::fifo::hooks::before_open(&fifo, move || {
+			let _ = reached_tx.send(());
+			std::thread::sleep(held_for);
+			match late {
+				"a regular file" => {
+					std::fs::rename(&at, at.with_extension("old")).unwrap();
+					std::fs::write(&at, "kept").unwrap();
+				},
+				"nothing" => std::fs::rename(&at, at.with_extension("old")).unwrap(),
+				_ => {},
+			}
+			let _ = moved_tx.send(());
+		});
+		let token = CancellationToken::new();
+		let scoped = BlockingFs::native().with_cancellation(token.clone());
+		let path = fifo.clone();
+		let opener = std::thread::spawn(move || scoped.open_with(&path, &redirect()).map(drop));
+		if reached.recv_timeout(LIMIT).is_err() {
+			wrong.push(format!("{late}: the helper had not reached its open after {LIMIT:?}"));
+		}
+		token.cancel();
+		if !wait(&|| opener.is_finished()) {
+			wrong.push(format!("{late}: the open had not returned {LIMIT:?} after the token fired"));
+		}
+		if moved.recv_timeout(LIMIT).is_err() {
+			wrong.push(format!("{late}: the helper's hold had not ended after {LIMIT:?}"));
+		}
+		let reader = (late == "the FIFO").then(|| {
+			std::thread::sleep(Duration::from_millis(200));
+			if crate::fifo::hooks::ended(&fifo) {
+				wrong.push(format!("{late}: the helper ended with no reader"));
+			}
+			std::fs::OpenOptions::new()
+				.read(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&fifo)
+				.unwrap()
+		});
+		if !wait(&|| crate::fifo::hooks::ended(&fifo)) {
+			wrong.push(format!("{late}: the helper had not ended after {LIMIT:?}"));
+		}
+		match (late, reader) {
+			("a regular file", _) => {
+				let got = std::fs::read_to_string(&fifo).unwrap();
+				if got != "kept" {
+					wrong.push(format!("{late}: the file holds {got:?}, not \"kept\""));
+				}
+			},
+			("nothing", _) => match std::fs::symlink_metadata(&fifo) {
+				Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+				Ok(m) if m.is_file() && m.len() == 0 => {},
+				other => wrong.push(format!(
+					"{late}: the path names {other:?}, not nothing or an empty regular file"
+				)),
+			},
+			(_, Some(mut reader)) => {
+				let mut got = Vec::new();
+				if !matches!(reader.read_to_end(&mut got), Ok(0)) {
+					wrong.push(format!("{late}: the reader got {got:?}, not end of file"));
+				}
+			},
+			_ => unreachable!(),
+		}
+		if opener.is_finished() && opener.join().unwrap().is_ok() {
+			wrong.push(format!("{late}: the open succeeded though its token fired"));
+		}
+	}
+	assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A `>` through a cancellable view whose FIFO is replaced by a regular file
+/// just before its helper's open, while the call still waits for it, opens
+/// that file and truncates it, as `open(2)` of the path with `O_TRUNC` does.
+/// An open that waits instead (its helper on the FIFO the path no longer
+/// names) fails the test within its bound: the token then ends the open.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_open_whose_path_names_a_regular_file_by_its_open_truncates_it() {
+	const LIMIT: Duration = Duration::from_secs(10);
+	let dir = TempDir::new("fifo-live");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let at = fifo.clone();
+	crate::fifo::hooks::before_open(&fifo, move || {
+		std::fs::rename(&at, at.with_extension("old")).unwrap();
+		std::fs::write(&at, "replaced").unwrap();
+	});
+	let token = CancellationToken::new();
+	let scoped = BlockingFs::native().with_cancellation(token.clone());
+	let path = fifo.clone();
+	let opener = std::thread::spawn(move || {
+		let mut file = scoped.open_with(&path, &redirect())?;
+		file.write_all(b"new")
+	});
+	let start = std::time::Instant::now();
+	while !opener.is_finished() && start.elapsed() < LIMIT {
+		std::thread::sleep(Duration::from_millis(5));
+	}
+	let returned = opener.is_finished();
+	if !returned {
+		token.cancel();
+	}
+	let written = opener.join().unwrap();
+	assert!(
+		returned,
+		"the open had not returned after {LIMIT:?}: its helper waits on a FIFO, not the regular \
+		 file at the path"
+	);
+	written.unwrap();
+	assert_eq!(std::fs::read_to_string(&fifo).unwrap(), "new", "the regular file was not truncated");
+}
+
+/// A read-only FIFO open that asks for `O_TRUNC` keeps it when its helper
+/// opens the path (an open that creates), so the kernel asks the write
+/// permission `O_TRUNC` asks, as of the plain open: a FIFO this process may
+/// only read is refused (`EACCES`). Root may write it, so as root both open.
+/// Both of the FIFO's ends are held, so each open ends at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_fifo_open_that_truncates_asks_the_write_permission_of_the_plain_open() {
+	use std::os::unix::fs::PermissionsExt;
+	let dir = TempDir::new("fifo-read-trunc");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let _both = std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(&fifo)
+		.unwrap();
+	std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o444)).unwrap();
+	let mut options = OpenOptions::new();
+	options
+		.read(true)
+		.custom_flags(libc::O_CREAT | libc::O_TRUNC);
+	let outcome = |opened: io::Result<File>| opened.map(drop).map_err(|err| err.raw_os_error());
+	let plain = outcome(BlockingFs::native().open_with(&fifo, &options));
+	let scoped = BlockingFs::native().with_cancellation(CancellationToken::new());
+	assert_eq!(outcome(scoped.open_with(&fifo, &options)), plain, "through a cancellable view");
+	// SAFETY: `geteuid` has no preconditions.
+	if unsafe { libc::geteuid() } != 0 {
+		assert_eq!(plain, Err(Some(libc::EACCES)), "the plain open");
+	}
+}
+
+/// The helper thread of a FIFO open runs with every signal blocked but
+/// those a fault raises in the faulting thread, so a signal sent to the
+/// process goes to a thread of the caller's, never to the helper (omp-shell
+/// starts each of its helper threads so, and its signal handlers count on
+/// it). The mask is read on the helper itself, inside the open it runs; the
+/// open then waits for a writer that never comes, and the drop releases it.
+#[cfg(unix)]
+#[test]
+fn a_fifo_opens_helper_thread_runs_with_the_callers_signals_blocked() {
+	use std::sync::mpsc;
+	let dir = TempDir::new("fifo-mask");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let meta = std::fs::metadata(&fifo).unwrap();
+	let (tx, rx) = mpsc::channel();
+	let open = FifoOpen::start(&fifo, &meta, false, false, false, move |path, _| {
+		// SAFETY: plain data, filled by pthread_sigmask.
+		let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+		// SAFETY: a null new set only reads this thread's mask into `mask`.
+		unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut mask) };
+		// SAFETY: `mask` is a valid set and each number a valid signal.
+		let blocked = |sig| unsafe { libc::sigismember(&raw const mask, sig) } == 1;
+		let open_ones: Vec<libc::c_int> = [
+			libc::SIGINT,
+			libc::SIGQUIT,
+			libc::SIGTERM,
+			libc::SIGHUP,
+			libc::SIGWINCH,
+			libc::SIGCHLD,
+			libc::SIGUSR1,
+		]
+		.into_iter()
+		.filter(|&s| !blocked(s))
+		.collect();
+		let blocked_faults: Vec<libc::c_int> =
+			[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS]
+				.into_iter()
+				.filter(|&s| blocked(s))
+				.collect();
+		tx.send((open_ones, blocked_faults)).unwrap();
+		std::fs::File::open(path)
+	});
+	let (open_ones, blocked_faults) = rx
+		.recv_timeout(Duration::from_secs(30))
+		.expect("the helper ran the open within 30 s");
+	drop(open);
+	assert!(open_ones.is_empty(), "signals open on the helper: {open_ones:?}");
+	assert!(blocked_faults.is_empty(), "fault signals blocked on the helper: {blocked_faults:?}");
+}
+
+/// Failure mode: starting a FIFO open's helper thread puts the calling
+/// thread's mask back through glibc's `pthread_sigmask`, which leaves glibc's
+/// own signals 32 and 33 out of a set it sets: a thread that blocks them with
+/// the system call has them unblocked once the open has started.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn starting_a_fifo_open_keeps_the_callers_block_on_signals_32_and_33() {
+	/// `rt_sigprocmask(how, set)` on the calling thread with the kernel's
+	/// 64-signal set (`pthread_sigmask` leaves glibc's own signals out); the
+	/// mask before the call. A null `set` only reads.
+	fn kernel_mask(how: libc::c_int, set: Option<u64>) -> u64 {
+		let mut old = 0u64;
+		let set = set.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+		// SAFETY: `set` is null or a valid set, `old` is writable, and the
+		// size is the kernel's.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, set, &raw mut old, size_of::<u64>())
+		};
+		assert_eq!(rc, 0, "rt_sigprocmask: {}", std::io::Error::last_os_error());
+		old
+	}
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+	let dir = TempDir::new("fifo-mask-32-33");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let meta = std::fs::metadata(&fifo).unwrap();
+	let (held, after) = std::thread::spawn(move || {
+		kernel_mask(libc::SIG_BLOCK, Some(GLIBC_SIGNALS));
+		let held = kernel_mask(libc::SIG_BLOCK, None);
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		// The helper gives up at once: only the mask around its start counts.
+		let open = FifoOpen::start(&fifo, &meta, false, false, false, |_, _| {
+			Err::<std::fs::File, _>(std::io::Error::from(std::io::ErrorKind::Unsupported))
+		});
+		drop(open);
+		(held, kernel_mask(libc::SIG_BLOCK, None))
+	})
+	.join()
+	.unwrap();
+	assert_eq!(after, held, "the calling thread's mask {held:#x} became {after:#x}");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_native_at_pools_and_reopens_by_retained_parent_authority() {
+	use std::{ffi::CString, os::fd::OwnedFd};
+
+	let dir = TempDir::new("pool-at-rename");
+	let parent = dir.0.join("parent");
+	let renamed = dir.0.join("renamed");
+	std::fs::create_dir(&parent).unwrap();
+	let display = parent.join("file");
+	std::fs::write(&display, "abcdef").unwrap();
+
+	let parent_fd = Arc::new(OwnedFd::from(std::fs::File::open(&parent).unwrap()));
+	let fs = BlockingFs::native().begin_changes();
+	let mut read = OpenOptions::new();
+	read.read(true);
+	let first = fs
+		.open_native_at(
+			Arc::clone(&parent_fd),
+			CString::new("file").unwrap(),
+			&display,
+			&read,
+			|| Ok(()),
+		)
+		.unwrap();
+	assert_eq!(take(&first, 2), "ab");
+
+	// Move the parent away so `display` no longer resolves, then verify reuse
+	// and reopen through the retained directory authority.
+	std::fs::rename(&parent, &renamed).unwrap();
+	let second = fs
+		.open_native_at(
+			Arc::clone(&parent_fd),
+			CString::new("file").unwrap(),
+			&display,
+			&read,
+			|| Ok(()),
+		)
+		.unwrap();
+	let mut owned = first.into_native().unwrap();
+	let mut rest = String::new();
+	owned.read_to_string(&mut rest).unwrap();
+	assert_eq!(rest, "cdef");
+	assert_eq!(take(&second, 6), "abcdef");
+
+	// Unique native claim retires the pool's parent authority so ancestor
+	// descriptors are never retained in the cache.
+	let _ = second.native().unwrap();
+	assert_eq!(Arc::strong_count(&parent_fd), 1);
+	drop(second);
+	drop(owned);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_native_at_fifo_waits_observes_cancel_and_runs_before_fifo() {
+	use std::{
+		ffi::CString,
+		os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
+		sync::atomic::{AtomicUsize, Ordering},
+	};
+
+	let dir = TempDir::new("fifo-at-cancel");
+	let fifo = dir.0.join("fifo");
+	BlockingFs::native()
+		.make_node(&fifo, crate::NodeKind::Fifo, 0o600)
+		.unwrap();
+	let parent_fd = Arc::new(OwnedFd::from(std::fs::File::open(&dir.0).unwrap()));
+	let token = CancellationToken::new();
+	let scoped = BlockingFs::native().with_cancellation(token.clone());
+	let mut read = OpenOptions::new();
+	read.read(true);
+	let hooks = AtomicUsize::new(0);
+
+	let writer_path = fifo.clone();
+	let writer = std::thread::spawn(move || {
+		std::thread::sleep(Duration::from_millis(150));
+		std::fs::write(writer_path, "hi").unwrap();
+	});
+	let opened = scoped
+		.open_native_at(Arc::clone(&parent_fd), CString::new("fifo").unwrap(), &fifo, &read, || {
+			hooks.fetch_add(1, Ordering::Relaxed);
+			Ok(())
+		})
+		.unwrap();
+	let mut descriptor = opened.native().unwrap();
+	let mut text = String::new();
+	descriptor.read_to_string(&mut text).unwrap();
+	writer.join().unwrap();
+	assert_eq!(text, "hi");
+	assert_eq!(hooks.load(Ordering::Relaxed), 1);
+	drop(opened);
+	assert_eq!(Arc::strong_count(&parent_fd), 1);
+
+	let canceller = std::thread::spawn(move || {
+		std::thread::sleep(Duration::from_millis(150));
+		token.cancel();
+	});
+	let started = std::time::Instant::now();
+	let err = scoped
+		.open_native_at(Arc::clone(&parent_fd), CString::new("fifo").unwrap(), &fifo, &read, || {
+			hooks.fetch_add(1, Ordering::Relaxed);
+			Ok(())
+		})
+		.unwrap_err();
+	canceller.join().unwrap();
+	assert!(is_cancelled(&err), "{err}");
+	assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+	assert_eq!(hooks.load(Ordering::Relaxed), 2);
+	let late_writer = std::fs::OpenOptions::new()
+		.write(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo)
+		.unwrap_err();
+	assert_eq!(late_writer.raw_os_error(), Some(libc::ENXIO), "a reader was left open");
+	assert_eq!(Arc::strong_count(&parent_fd), 1);
+}
+
+/// Ordinary and nonblocking opens do not retire a traversal's cursors. A
+/// failing FIFO hook is returned before any helper can take a connection.
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_path_hook_only_precedes_a_cancellable_wait() {
+	use std::os::unix::fs::OpenOptionsExt as _;
+
+	let dir = TempDir::new("fifo-path-hook");
+	let path = dir.0.join("file");
+	let fifo = dir.0.join("fifo");
+	std::fs::write(&path, "payload").unwrap();
+	BlockingFs::native().make_fifo(&fifo, 0o600).unwrap();
+	let fs = Fs::native().with_cancellation(CancellationToken::new());
+	let hooks = AtomicUsize::new(0);
+	let before_fifo = || {
+		hooks.fetch_add(1, Ordering::Relaxed);
+		Err(io::Error::from_raw_os_error(libc::EIO))
+	};
+	let mut read = OpenOptions::new();
+	read.read(true);
+	let file = fs
+		.open_with_before_fifo(&path, &read, before_fifo)
+		.await
+		.unwrap();
+	let mut data = String::new();
+	file.read_to_string_async(&mut data).await.unwrap();
+	assert_eq!(data, "payload");
+	let mut nonblocking = read.clone();
+	nonblocking.custom_flags(libc::O_NONBLOCK);
+	let file = fs
+		.open_with_before_fifo(&fifo, &nonblocking, before_fifo)
+		.await
+		.unwrap();
+	drop(file);
+	assert_eq!(hooks.load(Ordering::Relaxed), 0);
+	let error = fs
+		.open_with_before_fifo(&fifo, &read, before_fifo)
+		.await
+		.unwrap_err();
+	assert_eq!(error.raw_os_error(), Some(libc::EIO));
+	assert_eq!(hooks.load(Ordering::Relaxed), 1);
+	let late_writer = std::fs::OpenOptions::new()
+		.write(true)
+		.custom_flags(libc::O_NONBLOCK)
+		.open(&fifo);
+	assert_eq!(
+		late_writer.unwrap_err().raw_os_error(),
+		Some(libc::ENXIO),
+		"the failed hook started no reader"
+	);
 }

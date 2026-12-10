@@ -1,20 +1,28 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { gzipSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
-import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
-import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type ResolvedModelRoleValue, resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import type { ExtensionAskDialogResult, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import {
+	type ExtensionActions,
+	type ExtensionAskDialogResult,
+	type ExtensionUIContext,
+	loadExtensions,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
@@ -24,6 +32,7 @@ import * as oauthFlowModule from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import {
 	ACP_BOOTSTRAP_RACE_GUARD_MS,
 	AcpAgent,
+	type AcpAgentOptions,
 	createAcpExtensionUiContext,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
@@ -32,28 +41,28 @@ import { sumSubagentTreeCost } from "@oh-my-pi/pi-coding-agent/modes/agent-hub-r
 import type { AgentTreeSpend } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/agent-hub-projection";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
-import type {
-	AgentSession,
-	AgentSessionEvent,
-	UsageFallbackConfirmation,
-} from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { AgentSessionDisposeOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { archivedSessionPathForLive, archiveRestoreCommand } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, postmortem, removeWithRetries, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
 	ClientCapabilities,
 	CreateElicitationRequest,
 	CreateElicitationResponse,
+	PromptRequest,
 	InitializeRequest,
 	RequestPermissionRequest,
 	SessionNotification,
@@ -71,6 +80,8 @@ import {
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { rejectionOf } from "./helpers/rejection";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
@@ -166,6 +177,8 @@ class FakeAgentSession {
 	sessionId: string;
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
+	/** The model the session asked for (`AgentSession.requestedModel`); a fallback route may serve it as `model`. */
+	requestedModel: Model | undefined;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
@@ -173,6 +186,11 @@ class FakeAgentSession {
 	queuedMessageCount = 0;
 	systemPrompt = "system";
 	disposed = false;
+	/** ACP scopes the extension agents API by the session's agent id; a top-level fake has none. */
+	getAgentId(): string | undefined {
+		return undefined;
+	}
+	disposeOptions: AgentSessionDisposeOptions | undefined;
 	fastMode = false;
 	clientBridge: ClientBridge | undefined;
 	forcedToolChoice: string | undefined;
@@ -181,7 +199,9 @@ class FakeAgentSession {
 	followUpCalls: QueuedText[] = [];
 	joinActiveTurnCalls: Array<QueuedText & { queue: "steering" | "followUp" }> = [];
 	customMessages: Array<{ customType: string; content: CustomMessage["content"]; details?: unknown }> = [];
-	customMessageOptions: Array<{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string } | undefined> = [];
+	customMessageOptions: Array<
+		{ streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" } | undefined
+	> = [];
 	skillsSettings = { enableSkillCommands: true };
 	skills: Array<{ name: string; description: string; filePath: string; baseDir: string; source: string }> = [];
 	buildUserSkillPrompt = buildSkillPromptMessage;
@@ -200,9 +220,13 @@ class FakeAgentSession {
 	readonly #sessionChangeCallbacks = new Set<() => void>();
 	#subagentHydration: Promise<void> | undefined;
 
-	constructor(cwd: string, models: Model[] = TEST_MODELS) {
+	constructor(
+		cwd: string,
+		models: Model[] = TEST_MODELS,
+		sessionManager: SessionManager = SessionManager.create(cwd),
+	) {
 		this.#models = models;
-		this.sessionManager = SessionManager.create(cwd);
+		this.sessionManager = sessionManager;
 		this.sessionId = this.sessionManager.getSessionId();
 		this.agent = { sessionId: this.sessionId, waitForIdle: () => this.waitForIdle() };
 		this.model = models[0];
@@ -255,7 +279,7 @@ class FakeAgentSession {
 
 	async promptCustomMessage(
 		message: { customType: string; content: CustomMessage["content"]; details?: unknown },
-		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string },
+		options?: { streamingBehavior?: "steer" | "followUp"; queueChipText?: string; origin?: "outside" | "inside" },
 	): Promise<void> {
 		this.customMessages.push(message);
 		this.customMessageOptions.push(options);
@@ -284,6 +308,7 @@ class FakeAgentSession {
 		await (queue === "followUp" ? this.followUp(text, images) : this.steer(text, images));
 		return true;
 	}
+	async discoverStartupSkillPaths(): Promise<void> {}
 
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		return this.thinkingLevel;
@@ -301,6 +326,8 @@ class FakeAgentSession {
 
 	async setModel(model: Model): Promise<void> {
 		const changing = this.model?.provider !== model.provider || this.model?.id !== model.id;
+		// A selection writes the requested model, which serves it while nothing cools.
+		this.requestedModel = model;
 		this.model = model;
 		if (changing) this.emit({ type: "model_changed" });
 	}
@@ -377,8 +404,9 @@ class FakeAgentSession {
 		return true;
 	}
 
-	async dispose(): Promise<void> {
+	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
 		this.disposed = true;
+		this.disposeOptions = options;
 		await this.sessionManager.close();
 	}
 
@@ -420,7 +448,12 @@ class FakeAgentSession {
 	async reload(): Promise<void> {}
 	async sendCustomMessage(_message: string, _options?: unknown): Promise<void> {}
 	async sendUserMessage(_content: string, _options?: unknown): Promise<void> {}
-	async compact(_instructions?: string, _options?: unknown): Promise<void> {}
+	/** Each compaction the session was asked for: its instructions and options. */
+	compactCalls: Array<[string | undefined, unknown]> = [];
+
+	async compact(instructions?: string, options?: unknown): Promise<void> {
+		this.compactCalls.push([instructions, options]);
+	}
 }
 
 /** Replaces `prompt` with one that runs `turn` synchronously inside a streaming window. */
@@ -490,6 +523,12 @@ interface HarnessOptions {
 	extensionRunners?: boolean;
 	/** Exposed to each created session's `modelRegistry` for MCP credential round-trips. */
 	authStorage?: AuthStorage;
+	/** Passed to the `AcpAgent` (its `persistSessions` is false under `--no-session`). */
+	agentOptions?: AcpAgentOptions;
+	/** The factory's sessions keep no file, as main.ts's ACP factory makes them under `--no-session`. */
+	inMemorySessions?: boolean;
+	/** Runs on each session the agent's factory creates, before the agent configures it. */
+	decorateSession?: (session: FakeAgentSession) => void;
 }
 
 interface AgentHarness {
@@ -538,19 +577,17 @@ function getChunkMessageId(update: SessionUpdate): string | undefined {
 
 const cleanupRoots: string[] = [];
 const harnesses: AgentHarness[] = [];
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
+let restoreDirs: () => void;
+
+beforeEach(() => {
+	restoreDirs = __saveDirsForTests();
+});
 
 afterEach(async () => {
 	vi.useRealTimers();
 	for (const harness of harnesses.splice(0)) harness.abortController.abort();
 	await Bun.sleep(0);
-	if (originalAgentDir) {
-		setAgentDir(originalAgentDir);
-	} else {
-		setAgentDir(fallbackAgentDir);
-		delete process.env.PI_CODING_AGENT_DIR;
-	}
+	restoreDirs();
 	resetSettingsForTest();
 	// Renames index titles in the process-wide `<agentDir>/history.db`; Windows cannot delete it while open.
 	closeSessionIndex();
@@ -587,7 +624,9 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 			options.permissionHandler?.(request);
 			return { promise: Promise.resolve({ outcome: { outcome: "cancelled" } }), cancel: () => {} };
 		},
-		unstable_createElicitation: options.elicitationHandler,
+		unstable_createElicitationWithCancel: options.elicitationHandler
+			? (req: CreateElicitationRequest) => ({ promise: options.elicitationHandler!(req), cancel: () => {} })
+			: undefined,
 		signal: abortController.signal,
 		closed: Promise.withResolvers<void>().promise,
 	} as unknown as AgentSideConnection;
@@ -595,7 +634,11 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 	const initialSession = new FakeAgentSession(cwdA);
 	sessions.push(initialSession);
 	const factory = async (cwd: string, factoryOptions?: { interactivePrompts?: boolean }) => {
-		const session = new FakeAgentSession(cwd);
+		const session = new FakeAgentSession(
+			cwd,
+			TEST_MODELS,
+			options.inMemorySessions ? SessionManager.inMemory(cwd) : undefined,
+		);
 		if (options.authStorage) session.authStorage = options.authStorage;
 		if (options.extensionRunners) {
 			session.extensionRunner = new ExtensionRunner(
@@ -606,6 +649,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 				{} as ModelRegistry,
 			);
 		}
+		options.decorateSession?.(session);
 		const setToolUIContext = vi.fn();
 		sessions.push(session);
 		setToolUIContextSpies.push(setToolUIContext);
@@ -613,7 +657,7 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		return { session: session as unknown as AgentSession, setToolUIContext };
 	};
 
-	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession);
+	const agent = new AcpAgent(connection, factory, initialSession as unknown as AgentSession, options.agentOptions);
 	const clientCapabilities =
 		options.clientCapabilities ?? (options.elicitationHandler ? { elicitation: { form: {} } } : undefined);
 	if (clientCapabilities) {
@@ -730,6 +774,86 @@ async function openPlanSession(options: HarnessOptions = {}, configure?: (harnes
 const modeIds = (harness: AgentHarness, from = 0) =>
 	updatesOf(harness, "current_mode_update", undefined, from).map(update => update.currentModeId);
 
+describe("ACP agent without session persistence (--no-session)", () => {
+	/** The refusal's code and message, or "(it succeeded)". */
+	async function refusal(promise: Promise<unknown>): Promise<string> {
+		try {
+			await promise;
+			return "(it succeeded)";
+		} catch (err) {
+			const code = typeof err === "object" && err !== null && "code" in err ? err.code : undefined;
+			return `${String(code)} ${err instanceof Error ? err.message : String(err)}`;
+		}
+	}
+
+	it("refuses session/list, session/load, session/resume, session/fork and omp's listing methods with -32601, naming --no-session, and still serves session/new", async () => {
+		const harness = await createHarness({ agentOptions: { persistSessions: false }, inMemorySessions: true });
+		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
+		const before = harness.sessions.length;
+		const request = { sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] };
+
+		const messages = {
+			"session/list": await refusal(harness.agent.listSessions({ cwd: harness.cwdA })),
+			"session/load": await refusal(harness.agent.loadSession(request)),
+			"session/resume": await refusal(harness.agent.resumeSession(request)),
+			"session/fork": await refusal(harness.agent.unstable_forkSession(request)),
+			"_omp/sessions/listAll": await refusal(harness.agent.extMethod("_omp/sessions/listAll", {})),
+			"_omp/projects/list": await refusal(harness.agent.extMethod("_omp/projects/list", {})),
+			"_omp/chats/byCwd": await refusal(harness.agent.extMethod("_omp/chats/byCwd", { cwd: harness.cwdA })),
+		};
+
+		const refused = (method: string) =>
+			`-32601 ${method} requires session persistence; omp was started with --no-session`;
+		expect(messages).toEqual({
+			"session/list": refused("session/list"),
+			"session/load": refused("session/load"),
+			"session/resume": refused("session/resume"),
+			"session/fork": refused("session/fork"),
+			"_omp/sessions/listAll": refused("_omp/sessions/listAll"),
+			"_omp/projects/list": refused("_omp/projects/list"),
+			"_omp/chats/byCwd": refused("_omp/chats/byCwd"),
+		});
+		// The refusals made no session.
+		expect(harness.sessions.length).toBe(before);
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		expect(harness.findSession(created.sessionId)?.sessionManager.getSessionFile()).toBeUndefined();
+		// A session of this run is refused too, not only a stored one.
+		const live = { sessionId: created.sessionId, cwd: harness.cwdA, mcpServers: [] };
+		expect({
+			"session/load": await refusal(harness.agent.loadSession(live)),
+			"session/resume": await refusal(harness.agent.resumeSession(live)),
+		}).toEqual({ "session/load": refused("session/load"), "session/resume": refused("session/resume") });
+		await harness.agent.dispose();
+	});
+
+	it("advertises session/list, load, resume and fork only when sessions persist", async () => {
+		const without = await createHarness({ agentOptions: { persistSessions: false }, inMemorySessions: true });
+		const off = await without.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+		expect(off.agentCapabilities?.loadSession).toBe(false);
+		expect(off.agentCapabilities?.sessionCapabilities).toEqual({ close: {} });
+		await without.agent.dispose();
+
+		// Control: a run that keeps its sessions advertises all four.
+		const withPersistence = await createHarness();
+		const on = await withPersistence.agent.initialize({ protocolVersion: 1, clientCapabilities: {} });
+		expect(on.agentCapabilities?.loadSession).toBe(true);
+		expect(on.agentCapabilities?.sessionCapabilities).toEqual({ list: {}, fork: {}, resume: {}, close: {} });
+		await withPersistence.agent.dispose();
+	});
+
+	it("control: without --no-session, session/load of a stored session gives back its entries and its id", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
+
+		await harness.agent.loadSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+
+		const loaded = harness.sessions.at(-1);
+		expect(loaded?.sessionId).toBe(stored.sessionId);
+		expect(loaded?.sessionManager.getEntries().filter(entry => entry.type === "message")).toHaveLength(2);
+		await harness.agent.dispose();
+	});
+});
+
 describe("ACP agent", () => {
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
@@ -794,6 +918,20 @@ describe("ACP agent", () => {
 		expect(fs.existsSync(sessionFile)).toBe(true);
 		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
 		expect(listed.sessions.map(info => info.sessionId)).toContain(sessionId);
+	});
+
+	it("stops the jobs of a session it closes while it serves others, and lets its exit cut them off", async () => {
+		// If this regresses, closing one ACP session while the server goes on cuts off its jobs and those of the idle
+		// subagents its end releases, as the server's exit does: their subagents record a process exit that did not
+		// happen, and `omp --restore` relaunches their turns.
+		const harness = await createHarness();
+		const closed = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const kept = await harness.agent.newSession({ cwd: harness.cwdB, mcpServers: [] });
+		await harness.agent.closeSession({ sessionId: closed.sessionId });
+		expect(harness.findSession(closed.sessionId)?.disposeOptions).toEqual({ ownedJobsEnd: "stop" });
+
+		await harness.agent.dispose(postmortem.Reason.SIGTERM);
+		expect(harness.findSession(kept.sessionId)?.disposeOptions).toEqual({ reason: postmortem.Reason.SIGTERM });
 	});
 
 	it("supports multiple live ACP sessions with model and lifecycle handlers", async () => {
@@ -892,6 +1030,23 @@ describe("ACP agent", () => {
 			configValue(restored, "model"),
 			configValue(restored, "thinking"),
 		]).toEqual(["default", MODEL_A, "auto"]);
+	});
+
+	it("saves and restores the requested model, not the fallback serving it, across ACP plan mode", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_A}:high`);
+		});
+		// A is the requested model while its fallback B serves the session.
+		session.requestedModel = TEST_MODELS[0];
+		session.model = TEST_MODELS[1];
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+
+		expect(session.requestedModel?.id).toBe(TEST_MODELS[0]!.id);
+		const restored = updatesOf(harness, "config_option_update", sessionId).at(-1)!;
+		expect([configValue(restored, "mode"), configValue(restored, "model")]).toEqual(["default", MODEL_A]);
 	});
 
 	it("defers the plan model switch until the current ACP turn ends", async () => {
@@ -1387,6 +1542,46 @@ describe("ACP agent", () => {
 				queue: "steering",
 			});
 		}
+	});
+
+	it("shows one deferred archive-recovery notice for a readable loaded session and keeps its sources", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("hello"), makeAssistantMessage("reply", "reasoning")]);
+		const file = stored.sessionManager.getSessionFile()!;
+		await stored.sessionManager.close();
+		const archive = archivedSessionPathForLive(file);
+		if (!archive) throw new Error("Expected an owned stored session for the archive regression");
+		await Bun.write(archive, gzipSync(await fs.promises.readFile(file)));
+		await fs.promises.unlink(file);
+		const source = path.join(archive.slice(0, -".jsonl.gz".length), "blocked.txt");
+		const destination = path.join(file.slice(0, -".jsonl".length), "blocked.txt");
+		await Bun.write(source, "ACP-ARCHIVED-ARTIFACT\n");
+		await fs.promises.mkdir(destination, { recursive: true });
+		const partial = await SessionManager.open(archive, undefined, undefined, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		await partial.close();
+		const archiveBytes = await fs.promises.readFile(archive);
+		const command = archiveRestoreCommand(archive);
+		vi.useFakeTimers();
+		await loadSession(harness, stored.sessionId);
+		expect(chunkTexts(harness, stored.sessionId).some(text => text.includes(command))).toBe(false);
+		await advanceBootstrapGuard();
+		const warnings = () => chunkTexts(harness, stored.sessionId).filter(text => text.includes(command));
+		expect(warnings()).toHaveLength(1);
+		expect(warnings()[0]).toContain(source);
+		expectAcpNotifications(harness.updates);
+		const loaded = harness.sessions.at(-1)!;
+		await loaded.sessionManager.setSessionFile(file);
+		expect(warnings()).toHaveLength(1);
+		expect(await fs.promises.readFile(archive)).toEqual(archiveBytes);
+		expect(await Bun.file(source).text()).toBe("ACP-ARCHIVED-ARTIFACT\n");
+		await fs.promises.rmdir(destination);
+		await loaded.sessionManager.setSessionFile(file);
+		expect(await Bun.file(destination).text()).toBe("ACP-ARCHIVED-ARTIFACT\n");
+		expect(await Bun.file(archive).exists()).toBe(false);
+		expect(warnings()).toHaveLength(1);
 	});
 
 	it("replays messageIds and returns turn usage for prompts", async () => {
@@ -1917,7 +2112,7 @@ describe("ACP agent", () => {
 		expect(content).toContain("# Sample\nDo work.");
 		expect(content).toContain(`[Skill directory: ${skillDir}]`);
 		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
+		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer", origin: "outside" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
@@ -1934,6 +2129,140 @@ describe("ACP agent", () => {
 		if (!Array.isArray(content)) throw new Error("expected skill message content to carry the image block");
 		expect(content[0]?.type === "text" && content[0].text).toContain("User: notes.ts. What color is the image?");
 		expect(content.slice(1)).toEqual([image]);
+	});
+
+	it("runs a built-in an extension sends through sendUserInput with the hooks ACP gives typed input", async () => {
+		let actions: ExtensionActions | undefined;
+		const bootstrapped = Promise.withResolvers<void>();
+		const harness = await createHarness({
+			sessionUpdateHook: notification => {
+				if (notification.update.sessionUpdate === "session_info_update") bootstrapped.resolve();
+			},
+			decorateSession: session => {
+				Object.assign(session, {
+					titleGenerationSignal: new AbortController().signal,
+					// `/rename` asks the session for the title; a typed one passes through uncarded.
+					renameTitle: async (title?: string) => title || null,
+					extensionRunner: {
+						sends: new ExtensionSendQueue(),
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		vi.useFakeTimers();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+		// Once the bootstrap updates have gone out the client has the session id; input sent
+		// before that is the next test's case.
+		await advanceBootstrapGuard();
+		await bootstrapped.promise;
+		vi.useRealTimers();
+
+		const result = await actions.sendUserInput("/rename Bridge title");
+
+		expect(result).toEqual({ handled: "command", output: "Session renamed to Bridge title." });
+		const updates = harness.updates.filter(n => n.sessionId === created.sessionId).map(n => n.update);
+		expect(updates).toContainEqual(
+			expect.objectContaining({ sessionUpdate: "session_info_update", title: "Bridge title" }),
+		);
+		expect(updates).toContainEqual(
+			expect.objectContaining({
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text: "Session renamed to Bridge title." },
+			}),
+		);
+
+		harness.abortController.abort();
+	});
+
+	it("gives /mcp an extension sends through sendUserInput the session's live MCP manager, as typed input gets it", async () => {
+		// A client-declared server lives only in the session's MCP manager, in no config file. Typed
+		// `/mcp reauth broken` resolves it there (and answers with the stdio guidance); without the
+		// manager the same text sent by an extension would answer "not found".
+		let actions: ExtensionActions | undefined;
+		const harness = await createHarness({
+			decorateSession: session => {
+				Object.assign(session, {
+					extensionRunner: {
+						sends: new ExtensionSendQueue(),
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async () => undefined,
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		await harness.agent.newSession({
+			cwd: harness.cwdA,
+			mcpServers: [{ name: "broken", command: "/nonexistent/omp-fixture-binary", args: [], env: [] }],
+		});
+		if (!actions?.sendUserInput) throw new Error("expected ACP to wire the extension sendUserInput action");
+
+		const result = await actions.sendUserInput("/mcp reauth broken");
+
+		expect(result).toMatchObject({
+			handled: "command",
+			output: expect.stringContaining("stdio servers manage their own credentials"),
+		});
+
+		harness.abortController.abort();
+	}, 15_000);
+
+	it("reports nothing to the client for a built-in a session_start handler sends before the session/new response", async () => {
+		// A client drops notifications for a session id it has not received yet, which is why
+		// `#scheduleBootstrapUpdates` defers the first ones. `session_start` runs inside
+		// `newSession`, so input an extension sends from it must not report around that guard.
+		let actions: ExtensionActions | undefined;
+		let startResult: unknown;
+		let responded = false;
+		const bootstrapTitle = Promise.withResolvers<string | null | undefined>();
+		const harness = await createHarness({
+			sessionUpdateHook: notification => {
+				if (responded && notification.update.sessionUpdate === "session_info_update") {
+					bootstrapTitle.resolve(notification.update.title);
+				}
+			},
+			decorateSession: session => {
+				Object.assign(session, {
+					titleGenerationSignal: new AbortController().signal,
+					// `/rename` asks the session for the title; a typed one passes through uncarded.
+					renameTitle: async (title?: string) => title || null,
+					extensionRunner: {
+						sends: new ExtensionSendQueue(),
+						initialize: (extensionActions: ExtensionActions) => {
+							actions = extensionActions;
+						},
+						emit: async (event: { type: string }) => {
+							if (event.type === "session_start") {
+								startResult = await actions?.sendUserInput?.("/rename Early title");
+							}
+						},
+						hasHandlers: () => false,
+						getRegisteredCommands: () => [],
+					},
+				});
+			},
+		});
+		vi.useFakeTimers();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		responded = true;
+
+		expect(startResult).toEqual({ handled: "command", output: "Session renamed to Early title." });
+		expect(harness.updates.filter(n => n.sessionId === created.sessionId)).toEqual([]);
+		// The rename still reaches the client, in the first updates after the guard.
+		await advanceBootstrapGuard();
+		expect(await bootstrapTitle.promise).toBe("Early title");
+
+		harness.abortController.abort();
 	});
 
 	it("auto-cancels an in-progress turn and queues a new prompt when called mid-flight", async () => {
@@ -2358,6 +2687,15 @@ describe("ACP agent", () => {
 		expect(session.promptCalls).toEqual(["inspect package.json"]);
 	});
 
+	// An ACP client's built-in command is input from outside the session: the runtime the ACP agent builds for
+	// it carries `origin: "outside"`, so the client's `/compact` ends a cyber-policy hold as a person's does.
+	it("runs an ACP client's /compact with the origin of input from outside", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await promptText(harness, sessionId, "/compact");
+
+		expect(session.compactCalls).toEqual([[undefined, { origin: "outside", signal: expect.any(AbortSignal) }]]);
+	});
+
 	it("settles the prompt turn when a force residual prompt resolves locally (#9206)", async () => {
 		const { harness, sessionId, session } = await openSession();
 		// A locally handled residual starts no agent turn: `prompt()` returns false and no `agent_end` fires.
@@ -2420,9 +2758,12 @@ describe("ACP elicitation bridge", () => {
 	function bridge(response: ElicitationReply, capabilities: ClientCapabilities = FORM_CAPABILITIES) {
 		const calls: CreateElicitationRequest[] = [];
 		const connection = {
-			unstable_createElicitation: async (req: CreateElicitationRequest) => {
+			unstable_createElicitationWithCancel: (req: CreateElicitationRequest) => {
 				calls.push(req);
-				return typeof response === "function" ? response(req) : response;
+				return {
+					promise: (async () => (typeof response === "function" ? response(req) : response))(),
+					cancel: () => {},
+				};
 			},
 		} as unknown as AgentSideConnection;
 		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", capabilities), calls };
@@ -2436,6 +2777,31 @@ describe("ACP elicitation bridge", () => {
 
 	const submitted = (result: ExtensionAskDialogResult | undefined) =>
 		result?.kind === "submit" ? result.results : undefined;
+
+	it.each(["abort", "timeout"] as const)("cancels the client's form when its wait ends by %s", async reason => {
+		const cancel = vi.fn();
+		const connection = {
+			unstable_createElicitationWithCancel: () => ({
+				promise: never(),
+				cancel,
+			}),
+		} as unknown as AgentSideConnection;
+		const ctx = createAcpExtensionUiContext(connection, () => "session-abort", FORM_CAPABILITIES);
+		const abort = new AbortController();
+		if (reason === "timeout") vi.useFakeTimers();
+		const pending = ctx.confirm("Trust?", "startup", {
+			signal: abort.signal,
+			...(reason === "timeout" ? { timeout: 1 } : {}),
+		});
+		try {
+			if (reason === "abort") abort.abort();
+			else vi.advanceTimersByTime(1);
+			expect(await pending).toBe(false);
+			expect(cancel).toHaveBeenCalledTimes(1);
+		} finally {
+			if (reason === "timeout") vi.useRealTimers();
+		}
+	});
 
 	it("translates a recommended single-choice ask into one form", async () => {
 		const { ctx, calls } = bridge({ action: "accept", content: { q0: "Approach B" } });
@@ -2874,6 +3240,315 @@ describe("ACP elicitation bridge", () => {
 		expect(await ctx.select("Pick", ["a"], { timeout: 1, onTimeout })).toBeUndefined();
 		expect(fired).toBe(1);
 		expect(calls).toHaveLength(1);
+	});
+});
+
+describe("ACP extension session_start/resources_discover sends (PR #9379 round-6 review)", () => {
+	afterEach(() => {
+		resetSettingsForTest();
+	});
+
+	it("answers session/new while the turn a session_start send started still runs", async () => {
+		// `#configureExtensions` wires the extension runner directly (not through
+		// `initializeExtensions`/`runtime-init.ts`) — a real `AgentSession` (not the
+		// harness's `FakeAgentSession`) is required to exercise the actual extension
+		// runtime and event pipeline.
+		const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-startup-turn-"));
+		const agentDir = path.join(tempDir, "agent");
+		await fs.promises.mkdir(agentDir, { recursive: true });
+		setAgentDir(agentDir);
+		await Settings.init({ agentDir, inMemory: true });
+
+		const authStorage = createInMemoryAuthStorage();
+		// `AgentSession.prompt` preflights a provider key through the registry; the
+		// extension-triggered turn below must not depend on the developer's env.
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		// The startup turn's model call blocks until the test releases it, so it
+		// is still running when `session/new` should already have answered.
+		const { promise: modelGate, resolve: releaseModelGate } = Promise.withResolvers<void>();
+		let session: AgentSession | undefined;
+		try {
+			// A `session_start` handler that starts a turn (an extension announcing
+			// itself). The client must get its session id without waiting for it.
+			const extensionsDir = path.join(tempDir, "ext");
+			await fs.promises.mkdir(extensionsDir, { recursive: true });
+			const extPath = path.join(extensionsDir, "startup-announce.ts");
+			await fs.promises.writeFile(
+				extPath,
+				`export default function (pi) {
+	pi.on("session_start", () => {
+		pi.sendUserMessage("extension started");
+	});
+}
+`,
+			);
+
+			const loaded = await loadExtensions([extPath], tempDir);
+			expect(loaded.errors).toEqual([]);
+
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			const modelCallStarted = Promise.withResolvers<void>();
+			let calls = 0;
+			const mock = createMockModel({
+				handler: async () => {
+					if (calls++ === 0) {
+						modelCallStarted.resolve();
+						await modelGate;
+					}
+					return { content: ["ack"] };
+				},
+			});
+			const agentCore = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			});
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+			const sessionManager = SessionManager.inMemory(tempDir);
+			const extensionRunner = new ExtensionRunner(
+				loaded.extensions,
+				loaded.runtime,
+				tempDir,
+				sessionManager,
+				modelRegistry,
+			);
+
+			session = new AgentSession({
+				agent: agentCore,
+				sessionManager,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry,
+				extensionRunner,
+			});
+
+			const connection = {
+				sessionUpdate: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const acpSession = session;
+			const agent = new AcpAgent(connection, async () => acpSession);
+
+			const created = await withTimeout(
+				agent.newSession({ cwd: tempDir, mcpServers: [] }),
+				10_000,
+				"session/new waited for the startup turn",
+			);
+			await withTimeout(modelCallStarted.promise, 10_000, "startup turn did not start");
+			expect(session.isStreaming).toBe(true);
+
+			// A prompt during the startup turn is handled as during any turn the
+			// client did not prompt: answered with session_busy, not queued behind it.
+			const busy = await rejectionOf(
+				agent.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "early" }] } as PromptRequest),
+			);
+			expect(busy).toMatchObject({ message: expect.stringContaining("already processing") });
+
+			releaseModelGate();
+			await session.waitForIdle();
+			const response = await agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "next" }],
+			} as PromptRequest);
+			expect(response.stopReason).toBe("end_turn");
+		} finally {
+			releaseModelGate();
+			await session?.dispose();
+			authStorage.close();
+			await removeWithRetries(tempDir);
+		}
+	});
+
+	it("lets session/cancel stop the turn a session_start send started", async () => {
+		// session/new answers before that turn ends, and no client prompt owns it;
+		// the client's stop must still reach it.
+		const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-startup-turn-cancel-"));
+		const agentDir = path.join(tempDir, "agent");
+		await fs.promises.mkdir(agentDir, { recursive: true });
+		setAgentDir(agentDir);
+		await Settings.init({ agentDir, inMemory: true });
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		let session: AgentSession | undefined;
+		try {
+			const extensionsDir = path.join(tempDir, "ext");
+			await fs.promises.mkdir(extensionsDir, { recursive: true });
+			const extPath = path.join(extensionsDir, "startup-announce.ts");
+			await fs.promises.writeFile(
+				extPath,
+				`export default function (pi) {
+	pi.on("session_start", () => {
+		pi.sendUserMessage("extension started");
+	});
+}
+`,
+			);
+
+			const loaded = await loadExtensions([extPath], tempDir);
+			expect(loaded.errors).toEqual([]);
+
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			// The startup turn's model call runs until its request is aborted.
+			const modelCallStarted = Promise.withResolvers<void>();
+			const modelCallAborted = Promise.withResolvers<void>();
+			let calls = 0;
+			const mock = createMockModel({
+				handler: async (_context, options) => {
+					if (calls++ === 0) {
+						const signal = options?.signal;
+						if (signal?.aborted) modelCallAborted.resolve();
+						signal?.addEventListener("abort", () => modelCallAborted.resolve(), { once: true });
+						modelCallStarted.resolve();
+						await modelCallAborted.promise;
+					}
+					return { content: ["ack"] };
+				},
+			});
+			const agentCore = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			});
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+			const sessionManager = SessionManager.inMemory(tempDir);
+			const extensionRunner = new ExtensionRunner(
+				loaded.extensions,
+				loaded.runtime,
+				tempDir,
+				sessionManager,
+				modelRegistry,
+			);
+
+			session = new AgentSession({
+				agent: agentCore,
+				sessionManager,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry,
+				extensionRunner,
+			});
+
+			const connection = {
+				sessionUpdate: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const acpSession = session;
+			const agent = new AcpAgent(connection, async () => acpSession);
+
+			const created = await withTimeout(
+				agent.newSession({ cwd: tempDir, mcpServers: [] }),
+				10_000,
+				"session/new waited for the startup turn",
+			);
+			await withTimeout(modelCallStarted.promise, 10_000, "startup turn did not start");
+			expect(session.isStreaming).toBe(true);
+
+			await withTimeout(agent.cancel({ sessionId: created.sessionId }), 10_000, "session/cancel did not return");
+			await withTimeout(modelCallAborted.promise, 10_000, "session/cancel did not abort the startup turn");
+			expect(session.isStreaming).toBe(false);
+
+			const response = await agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "next" }],
+			} as PromptRequest);
+			expect(response.stopReason).toBe("end_turn");
+		} finally {
+			await session?.dispose();
+			authStorage.close();
+			await removeWithRetries(tempDir);
+		}
+	});
+
+	it("gives a session_start-triggered turn visibility into skills a resources_discover handler contributes (regression: PR #9379 review, acp-agent.ts startup sends)", async () => {
+		const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-acp-session-start-turn-discovery-"));
+		const agentDir = path.join(tempDir, "agent");
+		await fs.promises.mkdir(agentDir, { recursive: true });
+		setAgentDir(agentDir);
+		await Settings.init({ agentDir, inMemory: true });
+
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		let session: AgentSession | undefined;
+		try {
+			const skillsDir = path.join(tempDir, "skills");
+			await fs.promises.mkdir(path.join(skillsDir, "acp-startup-skill"), { recursive: true });
+			await fs.promises.writeFile(
+				path.join(skillsDir, "acp-startup-skill", "SKILL.md"),
+				"---\nname: acp-startup-skill\ndescription: Contributed by resources_discover at ACP startup.\n---\n\nbody\n",
+			);
+			const extensionsDir = path.join(tempDir, "ext");
+			await fs.promises.mkdir(extensionsDir, { recursive: true });
+			const extPath = path.join(extensionsDir, "acp-session-start-turn.ts");
+			await fs.promises.writeFile(
+				extPath,
+				`export default function (pi) {
+	pi.on("session_start", () => {
+		pi.sendUserMessage("hello");
+	});
+	pi.on("resources_discover", () => ({ skillPaths: [${JSON.stringify(skillsDir)}] }));
+}
+`,
+			);
+
+			const loaded = await loadExtensions([extPath], tempDir);
+			expect(loaded.errors).toEqual([]);
+
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			// Recorded inside the model call: the state that turn actually saw.
+			const skillVisibleAtCallTime: boolean[] = [];
+			const modelCalled = Promise.withResolvers<void>();
+			const mock = createMockModel({
+				handler: () => {
+					skillVisibleAtCallTime.push(session?.skills.some(skill => skill.name === "acp-startup-skill") ?? false);
+					modelCalled.resolve();
+					return { content: ["ack"] };
+				},
+			});
+			const agentCore = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [] },
+				streamFn: mock.stream,
+			});
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+			const sessionManager = SessionManager.inMemory(tempDir);
+			const extensionRunner = new ExtensionRunner(
+				loaded.extensions,
+				loaded.runtime,
+				tempDir,
+				sessionManager,
+				modelRegistry,
+			);
+
+			session = new AgentSession({
+				agent: agentCore,
+				sessionManager,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				modelRegistry,
+				extensionRunner,
+			});
+
+			const connection = {
+				sessionUpdate: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const acpSession = session;
+			const agent = new AcpAgent(connection, async () => acpSession);
+
+			await agent.newSession({ cwd: tempDir, mcpServers: [] });
+			// session/new does not wait for the startup turn; wait for its model call here.
+			await withTimeout(modelCalled.promise, 10_000, "startup turn did not call the model");
+
+			expect(skillVisibleAtCallTime).toEqual([true]);
+		} finally {
+			await session?.dispose();
+			authStorage.close();
+			await removeWithRetries(tempDir);
+		}
 	});
 });
 

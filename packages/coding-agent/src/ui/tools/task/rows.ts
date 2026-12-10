@@ -10,6 +10,7 @@
  * cells; `Infinity` leaves rows whole.
  */
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
 import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -723,7 +724,14 @@ export function resultRows(
 		for (const nested of result.nestedPatchPaths ?? [])
 			lines.push([...cp, seg(truncate(`Nested patch: ${replaceTabs(shortenPath(nested))}`, ARTIFACT_WIDTH), "dim")]);
 	}
-	if (result.error && (!success || mergeFailed) && (!aborted || result.error !== result.abortReason)) {
+	if (result.retryFailure) {
+		const failure = result.retryFailure;
+		const reason = `auto-retry gave up after ${failure.attempt} ${pluralize("attempt", failure.attempt)}: ${httpErrorReason(failure.errorMessage)}`;
+		lines.push([...cp, seg(clip(flattenLine(sanitizeText(reason)), 80, cx.expanded), "error")]);
+		if (cx.expanded && result.error) {
+			lines.push([...cp, seg(flattenLine(sanitizeText(result.error)), "error")]);
+		}
+	} else if (result.error && (!success || mergeFailed) && (!aborted || result.error !== result.abortReason)) {
 		lines.push([
 			...cp,
 			seg(clip(flattenLine(sanitizeText(result.error)), 70, cx.expanded), mergeFailed ? "warning" : "error"),
@@ -829,11 +837,11 @@ export function progressRows(
 		const retry = progress.retryState;
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
 		const wait = remaining > 0 ? `in ${formatDuration(remaining)}` : "now";
-		const summary = `retrying ${retry.attempt}/${retry.maxAttempts} ${wait}: ${previewLine(sanitizeText(retry.errorMessage), 60)}`;
+		const summary = `retrying ${retry.attempt}/${retry.maxAttempts} ${wait}: ${previewLine(sanitizeText(httpErrorReason(retry.errorMessage)), 60)}`;
 		lines.push([...cp, hook, seg(" "), seg(summary, "warning")]);
 	} else if (progress.retryFailure && !running) {
 		const failure = progress.retryFailure;
-		const summary = `auto-retry gave up after ${failure.attempt} ${pluralize("attempt", failure.attempt)}: ${previewLine(sanitizeText(failure.errorMessage), 80)}`;
+		const summary = `auto-retry gave up after ${failure.attempt} ${pluralize("attempt", failure.attempt)}: ${previewLine(sanitizeText(httpErrorReason(failure.errorMessage)), 80)}`;
 		lines.push([...cp, hook, seg(" "), seg(summary, "error")]);
 	}
 	const extracted = progress.extractedToolData;

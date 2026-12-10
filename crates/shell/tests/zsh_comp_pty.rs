@@ -23,7 +23,7 @@ mod pty_support;
 use std::{
 	fmt::Write as _,
 	fs, io,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	thread,
 	time::{Duration, Instant},
 };
@@ -65,8 +65,16 @@ enum Record {
 	Colours,
 }
 
+/// Cargo runs from the crate root; Bazel stages the snapshots as `data`
+/// under the workspace runfiles root.
 fn snapshot_path(name: &str) -> PathBuf {
-	PathBuf::from(format!("tests/fixtures/zsh_comp_pty/{name}.txt"))
+	let fixtures = Path::new("tests/fixtures/zsh_comp_pty");
+	let root = if fixtures.is_dir() {
+		fixtures
+	} else {
+		Path::new("crates/shell/tests/fixtures/zsh_comp_pty")
+	};
+	root.join(format!("{name}.txt"))
 }
 
 /// Type `keys` and wait for the output to settle.

@@ -28,8 +28,9 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal, SpawnFuture,
-		SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict,
+		Mark, ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal,
+		SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo,
+		Verdict,
 	},
 	commands::{self, SessionCommands},
 	output_decode,
@@ -45,7 +46,8 @@ mod touch;
 mod urls;
 
 /// Time between TERM and KILL when a running external is abandoned (a cancel
-/// unwinds the command that waits for it): pi's `TERM_GRACE`.
+/// unwinds the command that waits for it): pi's `TERM_GRACE`, the default of
+/// [`SessionConfig::term_grace`](crate::session::SessionConfig::term_grace).
 pub const TERM_GRACE: Duration = Duration::from_secs(1);
 
 /// Told about every external a [`PiHost`] spawns, from the engine thread.
@@ -72,7 +74,7 @@ pub trait SpawnObserver: Send + Sync {
 #[derive(Clone, Default)]
 pub struct StdStreams {
 	slots:       Arc<Mutex<Arc<[Slot; 3]>>>,
-	write_order: Arc<Mutex<Option<Arc<Mutex<()>>>>>,
+	write_order: Arc<Mutex<Option<Arc<Mutex<WriteOrder>>>>>,
 	/// Observer and clock for the installed capture generation, registered
 	/// lazily when its engine-side files are acquired.
 	output_end:  Arc<Mutex<Option<CaptureObserver>>>,
@@ -87,6 +89,18 @@ type Slot = Mutex<Option<Box<dyn File>>>;
 struct CaptureObserver {
 	events: Arc<dyn crate::bash::EventSink>,
 	start:  Instant,
+}
+
+/// One traced capture's in-flight write and observer lifetime.
+struct WriteOrder {
+	pending: Option<(usize, Mark)>,
+	active:  Arc<Mutex<bool>>,
+}
+
+impl Default for WriteOrder {
+	fn default() -> Self {
+		Self { pending: None, active: Arc::new(Mutex::new(true)) }
+	}
 }
 
 impl StdStreams {
@@ -138,7 +152,10 @@ impl StdStreams {
 	/// Remove every stream, closing the files installed last.
 	pub fn clear(&self) {
 		let order = self.write_order.lock().clone();
-		let _order = order.as_ref().map(|order| order.lock());
+		let order_guard = order.as_ref().map(|order| order.lock());
+		if let Some(order) = &order_guard {
+			*order.active.lock() = false;
+		}
 		let slots = self.slots.lock();
 		let present = [slots[1].lock().is_some(), slots[2].lock().is_some()];
 		for slot in slots.iter() {
@@ -185,7 +202,7 @@ impl StdStreams {
 				self
 					.write_order
 					.lock()
-					.get_or_insert_with(|| Arc::new(Mutex::new(()))),
+					.get_or_insert_with(|| Arc::new(Mutex::new(WriteOrder::default()))),
 			))
 		} else {
 			None
@@ -206,7 +223,7 @@ struct StreamFile {
 	slots:       Arc<[Slot; 3]>,
 	index:       usize,
 	merged:      bool,
-	write_order: Option<Arc<Mutex<()>>>,
+	write_order: Option<Arc<Mutex<WriteOrder>>>,
 	events:      Option<Arc<dyn crate::bash::EventSink>>,
 	start:       Instant,
 }
@@ -237,20 +254,55 @@ impl File for StreamFile {
 		bytes: &[u8],
 		tag: Option<crate::bash::CmdTag>,
 	) -> Poll<io::Result<usize>> {
-		let _order = self.write_order.as_ref().map(|order| order.lock());
+		self
+			.poll_write_marked_tagged(cx, bytes, tag)
+			.map_ok(|(n, _)| n)
+	}
+
+	fn poll_write_marked_tagged(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+		tag: Option<crate::bash::CmdTag>,
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		let mut order = self.write_order.as_ref().map(|order| order.lock());
+		if let Some(order) = order.as_mut() {
+			if let Some((index, mark)) = &order.pending
+				&& !mark.is_done()
+			{
+				let mut prior = self.slots[*index].lock();
+				if let Some(file) = prior.as_mut()
+					&& file.poll_settle(cx).is_pending()
+				{
+					return Poll::Pending;
+				}
+			}
+			order.pending = None;
+		}
 		let mut slot = self.slots[self.index].lock();
 		let Some(file) = slot.as_mut() else {
-			return Poll::Ready(Ok(bytes.len()));
+			return Poll::Ready(Ok((bytes.len(), None)));
 		};
-		let result = file.poll_write(cx, bytes);
+		let result = file.poll_write_marked(cx, bytes);
 		if self.index != 0
-			&& let Poll::Ready(Ok(n)) = &result
+			&& let Poll::Ready(Ok((n, mark))) = &result
 			&& *n != 0
 			&& let Some(events) = &self.events
 		{
-			let t_ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
 			let fd = if self.merged { 1 } else { self.index as i32 };
-			events.output(tag, t_ns, fd, &bytes[..*n]);
+			if let (Some(mark), Some(order)) = (mark, order.as_mut()) {
+				mark.observe(crate::bash::fs::OutputObservation {
+					events: Arc::clone(events),
+					active: Arc::clone(&order.active),
+					tag,
+					start: self.start,
+					fd,
+				});
+				order.pending = Some((self.index, mark.clone()));
+			} else {
+				let t_ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+				events.output(tag, t_ns, fd, &bytes[..*n]);
+			}
 		}
 		result
 	}
@@ -265,6 +317,22 @@ impl File for StreamFile {
 
 	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.with(Poll::Ready(Ok(())), |f| f.poll_flush(cx))
+	}
+
+	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.with(Poll::Ready(Ok(())), |f| f.poll_settle(cx))
+	}
+
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self.poll_write_marked_tagged(cx, buf, None)
+	}
+
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		self.with(Poll::Ready(Ok(())), |f| f.poll_settle_marked(cx, marks))
 	}
 
 	fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
@@ -421,40 +489,72 @@ impl Launcher {
 		Ok(())
 	}
 
-	/// Start the external `spec` names, now. Text routing and the observer
-	/// see a spawn only once it succeeded.
+	/// Start the external `spec` names. Busy programs wait on `runtime`'s
+	/// timers; tracking, text routing and the observer wrap the settled child.
 	fn launch(
 		&self,
 		mut spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
-	) -> io::Result<Box<dyn ExtProc>> {
+		runtime: &tokio::runtime::Handle,
+	) -> SpawnFuture {
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))
 			.any(|stdio| matches!(stdio, StdioSpec::Pipe(fd) if fd.observes_output()));
 		let mut relays =
 			(self.decoding.is_some() || observed).then(|| Relays::new(self.decoding.as_deref()));
-		if let Some(relays) = &mut relays {
-			self.route_text(&mut spec, relays, self.decoding.is_none())?;
+		if let Some(relays) = &mut relays
+			&& let Err(e) = self.route_text(&mut spec, relays, self.decoding.is_none())
+		{
+			return Box::pin(std::future::ready(Err(e)));
 		}
 		let lineage = spec.lineage;
-		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured_tracked(spec, changes)?
-		} else {
-			self.spawner.spawn_tracked(spec, changes)?
-		};
+		// Only Unix kernels refuse a busy program.
+		#[cfg(not(unix))]
+		let _ = runtime;
+		match self
+			.spawner
+			.start_tracked(spec, self.spawns.measured(lineage.label), changes)
+		{
+			crate::sys::Started::Done(spawned) => {
+				Box::pin(std::future::ready(spawned.map(|child| self.started(child, relays, lineage))))
+			},
+			#[cfg(unix)]
+			busy @ crate::sys::Started::Busy(_) => {
+				// Only a busy spawn takes along what its success needs.
+				let launcher = self.clone();
+				let relays = relays.map(Relays::attached);
+				let runtime = runtime.clone();
+				Box::pin(async move {
+					let child = busy
+						.settle(|wait| runtime_timer(&runtime, tokio::time::Instant::now() + wait))
+						.await?;
+					Ok(launcher.started(child, relays, lineage))
+				})
+			},
+		}
+	}
+
+	/// The external `child` once its spawn succeeded: its text routed through
+	/// `relays`, recorded and observed.
+	fn started(
+		&self,
+		mut child: Box<dyn ExtProc>,
+		relays: Option<Relays<'_>>,
+		lineage: crate::bash::Lineage,
+	) -> Box<dyn ExtProc> {
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
 		}
 		child = self.spawns.track(lineage, child);
-		Ok(match &self.observer {
+		match &self.observer {
 			Some(observer) => {
 				let pid = child.pid();
 				observer.spawned(pid, lineage.detached);
 				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
 			},
 			None => child,
-		})
+		}
 	}
 }
 
@@ -464,22 +564,22 @@ impl PiHost {
 	/// Externals lead their own sessions; one abandoned while running (a
 	/// cancel) gets TERM, then KILL after [`TERM_GRACE`].
 	pub fn new(fs: Box<dyn Fs + Send>, runtime: tokio::runtime::Handle) -> Self {
-		Self::with_sessions(fs, runtime, Sessions::Detach)
+		Self::with_sessions(fs, runtime, Sessions::Detach, TERM_GRACE)
 	}
 
-	/// [`Self::new`], with externals placed as `sessions` says:
-	/// [`Sessions::Inherit`] for a process that is the shell of its own
-	/// terminal ([`Session::for_process`](crate::session::Session::for_process)).
+	/// A host with the requested external session placement and termination
+	/// grace.
 	pub fn with_sessions(
 		fs: Box<dyn Fs + Send>,
 		runtime: tokio::runtime::Handle,
 		sessions: Sessions,
+		grace: Duration,
 	) -> Self {
 		Self {
 			fs,
 			launcher: Launcher {
 				spawner:  NativeSpawner::new(SpawnConfig {
-					grace: TERM_GRACE,
+					grace,
 					sessions,
 					// The session driver is an async task: exits wake its waker
 					// from waiter threads.
@@ -746,13 +846,19 @@ impl crate::bash::Host for PiHost {
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, changes))));
+			let pending = self.launcher.launch(spec, changes, &self.runtime);
+			return Box::pin(async move { logged(pending.await) });
 		};
 		let launcher = self.launcher.clone();
+		let runtime = self.runtime.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			logged(rest.launch(&hosted, |spec| launcher.launch(spec, changes)))
+			logged(
+				rest
+					.launch(&hosted, |spec| launcher.launch(spec, changes, &runtime))
+					.await,
+			)
 		})
 	}
 
@@ -813,17 +919,7 @@ impl crate::bash::Host for PiHost {
 
 	fn timer(&mut self, at: Deadline) -> Box<dyn Timer> {
 		let deadline = tokio::time::Instant::from_std(self.start + Duration::from_nanos(at.0));
-		let shared = Arc::new(TimerShared::default());
-		let fire = Arc::clone(&shared);
-		let task = self.runtime.spawn(async move {
-			tokio::time::sleep_until(deadline).await;
-			fire.fired.store(true, Ordering::Release);
-			let waker = fire.waker.lock().take();
-			if let Some(waker) = waker {
-				waker.wake();
-			}
-		});
-		Box::new(RuntimeTimer { shared, task })
+		runtime_timer(&self.runtime, deadline)
 	}
 
 	fn wall(&self) -> SystemTimeLike {
@@ -943,9 +1039,21 @@ impl crate::bash::Host for PiHost {
 /// session (the terminal, the harness). The tree is resolved at each call, not
 /// cached: a recycled pid of an ancestor that exited is not protected.
 ///
+/// The walk up fails closed: an ancestor that cannot be read for a reason
+/// that proves nothing ([`crate::sys::proc::read`]: no descriptor left, an
+/// `ENOENT` while it still exists, say) refuses every signal the ancestors
+/// read so far do not already refuse, since the target may be one above
+/// it. One that exited, or another user's, ends the walk: no signal of ours
+/// reaches it. Without `/proc` (this process's own entry is `ENOENT`: none
+/// is mounted, or a sandbox hides it) there is no chain to walk: only this
+/// process and its group are refused, as in a shell without the guard; the
+/// guard needs a mounted `/proc`.
+///
 /// # Errors
 ///
-/// `PermissionDenied` for a protected target.
+/// `PermissionDenied` for a protected target, or for any target while an
+/// ancestor cannot be read (`cannot read process N to check it is not the
+/// shell's ancestor: strerror`).
 pub fn check_signal_target(pid: i32) -> io::Result<()> {
 	let refused = || {
 		// pi's wording (`kill: (PID) - refusing to signal the shell process`).
@@ -954,50 +1062,78 @@ pub fn check_signal_target(pid: i32) -> io::Result<()> {
 	if pid == 0 || pid == -1 {
 		return refused();
 	}
-	let protected = protected_processes();
+	let (protected, unread) = protected_processes();
 	let hit = if pid > 0 {
 		protected.iter().any(|&(p, _)| p == pid)
 	} else {
 		protected.iter().any(|&(_, g)| g == -pid)
 	};
-	if hit { refused() } else { Ok(()) }
+	if hit {
+		return refused();
+	}
+	unread.map_or(Ok(()), Err)
 }
 
-/// This process and its ancestors with their process groups, nearest first.
+/// This process and its ancestors with their process groups, nearest first,
+/// and the error of an ancestor the walk could not read for a reason that
+/// proves nothing ([`crate::sys::proc::read`]), above which it could not go.
 /// A recorded parent is followed only while it started no later than its
-/// child: a younger process holding the number is a recycled pid.
+/// child: a younger process holding the number is a recycled pid. When this
+/// process's own entry cannot be read, its parent is the kernel's
+/// (`getppid`, which names the live parent, never a recycled pid).
 #[cfg(unix)]
-fn protected_processes() -> Vec<(i32, i32)> {
+fn protected_processes() -> (Vec<(i32, i32)>, Option<io::Error>) {
+	use crate::sys::proc;
 	let Ok(me) = i32::try_from(std::process::id()) else {
-		return Vec::new();
+		return (Vec::new(), None);
 	};
 	// SAFETY: getpgrp has no preconditions.
 	let own_group = unsafe { libc::getpgrp() };
 	let mut chain = vec![(me, own_group)];
-	let Some(mut cur) = crate::sys::proc::info(me) else {
-		return chain;
+	// The process walked from, its parent, and its start (none for this
+	// process read by `getppid`: its parent is no recycled pid).
+	let (mut pid, mut ppid, mut start) = match proc::read(me) {
+		Ok(Some(own)) => (me, own.ppid, Some(own.start)),
+		// No `/proc`: nothing above this process can be read.
+		Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return (chain, None),
+		// SAFETY: getppid has no preconditions.
+		Ok(None) | Err(_) => (me, unsafe { libc::getppid() }, None),
 	};
 	// A process tree is shallow; the bound only guards a malformed table.
 	for _ in 0..64 {
-		if cur.ppid <= 0 || cur.ppid == cur.pid {
+		if ppid <= 0 || ppid == pid {
 			break;
 		}
-		let Some(parent) = crate::sys::proc::info(cur.ppid) else {
-			break;
+		let parent = match proc::read(ppid) {
+			Ok(Some(parent)) => parent,
+			// Exited, or another user's: no signal of ours reaches it.
+			Ok(None) => break,
+			Err(error) => {
+				if start.is_none() {
+					// The kernel's parent is ours, read or not.
+					// SAFETY: getpgid has no preconditions.
+					chain.push((ppid, unsafe { libc::getpgid(ppid) }));
+				}
+				let why = crate::bash::diag::strerror(&error);
+				let message =
+					format!("cannot read process {ppid} to check it is not the shell's ancestor: {why}");
+				return (chain, Some(io::Error::new(io::ErrorKind::PermissionDenied, message)));
+			},
 		};
-		if parent.start > cur.start {
+		if start.is_some_and(|start| parent.start > start) {
 			break;
 		}
 		chain.push((parent.pid, parent.pgid));
-		cur = parent;
+		(pid, ppid, start) = (parent.pid, parent.ppid, Some(parent.start));
 	}
-	chain
+	(chain, None)
 }
 
 /// Only this process off Unix.
 #[cfg(not(unix))]
-fn protected_processes() -> Vec<(i32, i32)> {
-	i32::try_from(std::process::id()).map_or_else(|_| Vec::new(), |me| vec![(me, me)])
+fn protected_processes() -> (Vec<(i32, i32)>, Option<io::Error>) {
+	let chain = i32::try_from(std::process::id()).map_or_else(|_| Vec::new(), |me| vec![(me, me)]);
+	(chain, None)
 }
 
 /// An external reported to a [`SpawnObserver`].
@@ -1042,12 +1178,34 @@ impl ExtProc for Observed {
 	fn usage(&mut self) -> Option<ProcUsage> {
 		self.child.usage()
 	}
+
+	fn release(&mut self) {
+		self.child.release();
+	}
 }
 
 impl Drop for Observed {
 	fn drop(&mut self) {
 		self.release();
 	}
+}
+
+/// A [`Timer`] that fires at `deadline`, sleeping on `runtime`.
+fn runtime_timer(
+	runtime: &tokio::runtime::Handle,
+	deadline: tokio::time::Instant,
+) -> Box<dyn Timer> {
+	let shared = Arc::new(TimerShared::default());
+	let fire = Arc::clone(&shared);
+	let task = runtime.spawn(async move {
+		tokio::time::sleep_until(deadline).await;
+		fire.fired.store(true, Ordering::Release);
+		let waker = fire.waker.lock().take();
+		if let Some(waker) = waker {
+			waker.wake();
+		}
+	});
+	Box::new(RuntimeTimer { shared, task })
 }
 
 /// State a [`RuntimeTimer`] shares with its sleeping task.

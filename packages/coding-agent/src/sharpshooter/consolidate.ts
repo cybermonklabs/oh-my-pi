@@ -1,7 +1,8 @@
 import * as fs from "node:fs/promises";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { agentPauseGate, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { errorMessage, prompt, withFileLock } from "@oh-my-pi/pi-utils";
@@ -252,13 +253,16 @@ async function consolidateLocked(
 						maxTokens,
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 						toolChoice: "required",
+						// The scheduler fires on a timer, outside any agent loop, so
+						// `/pause` holds the request here until the resume.
+						beforeDispatch: agentPauseGate.dispatchHold(),
 					},
 				);
 			},
 			{ provider: model.provider, onAttempt: message => journal?.(message, input) },
 		);
 		if (response.stopReason === "error") {
-			throw new Error(response.errorMessage || "sharpshooter consolidation model error");
+			throw new Error(errorDisplayText(response) || "sharpshooter consolidation model error");
 		}
 		if (response.stopReason === "length") {
 			throw new Error(

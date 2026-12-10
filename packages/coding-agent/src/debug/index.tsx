@@ -70,6 +70,7 @@ export interface DebugHost {
 	showDebugSelector(): Promise<void>;
 }
 
+/** Outputs last modified more than this many days ago appear in the preview and clear. */
 const ARTIFACT_CACHE_MAX_AGE_DAYS = 30;
 
 /** Debug menu options. */
@@ -93,7 +94,7 @@ const DEBUG_MENU_ITEMS = [
 	{
 		id: "clear-cache",
 		label: "Clear: artifact cache",
-		detail: `Remove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days`,
+		detail: `Remove saved tool outputs last modified more than ${ARTIFACT_CACHE_MAX_AGE_DAYS} days ago`,
 	},
 ] as const;
 
@@ -246,6 +247,7 @@ export class DebugTools {
 				const cpuProfile = await session.stop();
 				return createReportBundle({
 					sessionFile: this.#host.sessionManager.getSessionFile(),
+					storage: this.#host.sessionManager.getStorage(),
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
 					cpuProfile,
@@ -279,6 +281,7 @@ export class DebugTools {
 			const result = await this.#working("Creating report bundle…", () =>
 				createReportBundle({
 					sessionFile: this.#host.sessionManager.getSessionFile(),
+					storage: this.#host.sessionManager.getStorage(),
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
 				}),
@@ -296,6 +299,7 @@ export class DebugTools {
 				setLabel("Creating report bundle…");
 				return createReportBundle({
 					sessionFile: this.#host.sessionManager.getSessionFile(),
+					storage: this.#host.sessionManager.getStorage(),
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
 					memoryStats,
@@ -476,16 +480,16 @@ export class DebugTools {
 
 	async #clearCache(): Promise<void> {
 		const sessionsDir = getSessionsDir();
-		const stats = await getArtifactCacheStats(sessionsDir);
+		const stats = await getArtifactCacheStats(sessionsDir, ARTIFACT_CACHE_MAX_AGE_DAYS);
 		if (stats.count === 0) {
-			this.#host.showStatus("Artifact cache is empty.");
+			this.#host.showStatus(`No artifacts older than ${ARTIFACT_CACHE_MAX_AGE_DAYS} days.`);
 			return;
 		}
 		const sizeStr = formatBytes(stats.totalSize);
 		const oldestStr = stats.oldestDate ? stats.oldestDate.toLocaleDateString() : "unknown";
 		const confirmed = await this.#host.showHookConfirm(
 			"Clear Artifact Cache",
-			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days? Transcripts and other session files stay.`,
+			`Found ${stats.count} saved tool outputs older than ${ARTIFACT_CACHE_MAX_AGE_DAYS} days (${sizeStr})\nOldest output: ${oldestStr}\n\nRemove them? Transcripts and other session files stay.`,
 		);
 		if (!confirmed) {
 			this.#host.showStatus("Cache clear cancelled.");
@@ -498,7 +502,7 @@ export class DebugTools {
 			const line: TspSpan[] = [
 				{
 					s: "success",
-					t: `- Removed ${result.removed} saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days; transcripts and other session files stay`,
+					t: `- Removed ${result.removed} saved tool outputs older than ${ARTIFACT_CACHE_MAX_AGE_DAYS} days; transcripts and other session files stay`,
 				},
 			];
 			// A terminal separates blocks by a blank row; Tern gets the line's own spacer over a wrapped text.

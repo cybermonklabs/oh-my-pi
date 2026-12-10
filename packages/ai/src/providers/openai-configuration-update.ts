@@ -24,6 +24,30 @@
  * (`forkEffortControls`), so it reads the turn's cached prefix.
  */
 
+import type { Api, Model } from "../types";
+
+/** The APIs whose providers plan effort changes as `configuration_update` items. */
+type ConfigurationUpdateApi = "openai-responses" | "openai-codex-responses";
+
+function isConfigurationUpdateApiModel(model: Model<Api>): model is Model<ConfigurationUpdateApi> {
+	return model.api === "openai-responses" || model.api === "openai-codex-responses";
+}
+
+/**
+ * Whether requests to `model` keep the request-level `reasoning.effort` of the conversation's first request and carry
+ * each later change as a `configuration_update` item: GPT-6 models (`compat.supportsConfigurationUpdate`) on the
+ * platform Responses API outside its `pro` reasoning mode, and on Codex. Both providers plan the effort only under
+ * this predicate (and only for a request with a session to keep the baseline in); every other API, Azure Responses
+ * among them, sends each request's own effort.
+ */
+export function sendsConfigurationUpdates(model: Model<Api>): boolean {
+	return (
+		isConfigurationUpdateApiModel(model) &&
+		model.compat.supportsConfigurationUpdate === true &&
+		!(model.api === "openai-responses" && model.reasoningMode === "pro")
+	);
+}
+
 /** `configuration_update` input item; only `reasoning.effort` is updatable. */
 export interface ConfigurationUpdateItem {
 	type: "configuration_update";
@@ -166,18 +190,21 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 	input: Array<TItem | ConfigurationUpdateItem>,
 	requested: TEffort,
 	minimized?: TEffort,
+	retainSentTransitions = false,
 ): TEffort {
-	syncOpenAIEffortControlState(state, input);
+	if (!retainSentTransitions) syncOpenAIEffortControlState(state, input);
 	if (state.baseEffort === undefined) {
 		state.baseEffort = requested;
 		state.currentEffort = requested;
 		return requested;
 	}
 	const effort = minimized ?? requested;
-	if (state.currentEffort !== effort) {
-		const last = input[input.length - 1];
-		const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;
-		const existing = state.transitions.find(transition => transition.index === index);
+	const last = input[input.length - 1];
+	const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;
+	const existing = state.transitions.find(transition => transition.index === index);
+	// The persistent caller selects the epoch. It can neither replace a sent
+	// transition nor insert a second, adjacent update at the same position.
+	if (state.currentEffort !== effort && !(retainSentTransitions && existing)) {
 		if (existing) {
 			existing.effort = effort;
 		} else {

@@ -107,13 +107,29 @@ export class SessionStatsTracker {
 		return this.#host.agent.tokenizer;
 	}
 
-	/** Tool-schema tokens the active model carries in its prompt. */
+	/** Tool-schema tokens of the definitions the next request declares. */
 	#currentToolSchemaTokens(tokenizer = this.#tokenizer): number {
 		const session = this.#host.session;
-		return estimateContextToolSchemaTokens(session.agent?.state?.tools ?? [], tokenizer, session.model, {
+		return estimateContextToolSchemaTokens(session.agent, tokenizer, session.model, {
 			sourceRevision: session.settings?.revision,
-			pruneDescriptions: session.agent?.prunesToolDescriptions?.(session.model),
 		});
+	}
+
+	/**
+	 * Provider anchor `anchor`'s base for {@link #anchoredUsedTokens}: its
+	 * corrected prompt, and what the next request carries of its own output:
+	 * its text, the thinking that replays and its tool-call arguments, which its
+	 * prompt buckets do not hold. The output is counted as the request renders
+	 * it, and at most the output the provider reported for the turn, since an
+	 * opaque reasoning payload is billed at the reasoning's size, not its byte
+	 * size. A provider-reported context occupancy (`usage.contextTokens`)
+	 * already holds the turn.
+	 */
+	#anchorBaseTokens(anchor: AssistantMessage): number {
+		const promptTokens = correctedPromptTokens(anchor);
+		if (anchor.usage.contextTokens !== undefined) return promptTokens;
+		const carried = this.#tokenizer.countMessage(anchor);
+		return promptTokens + (anchor.usage.output > 0 ? Math.min(anchor.usage.output, carried) : carried);
 	}
 
 	/**
@@ -324,7 +340,7 @@ export class SessionStatsTracker {
 		if (useAnchor && anchorAssistant) {
 			anchored = true;
 			usedTokens = this.#anchoredUsedTokens(
-				correctedPromptTokens(anchorAssistant),
+				this.#anchorBaseTokens(anchorAssistant),
 				anchorAssistant.contextSnapshot ?? current,
 				current,
 				usageTailStart(activeMessages, anchorIndex),
@@ -349,7 +365,7 @@ export class SessionStatsTracker {
 			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
 			if (liveAnchor) {
 				usedTokens = this.#anchoredUsedTokens(
-					correctedPromptTokens(liveAnchor.message),
+					this.#anchorBaseTokens(liveAnchor.message),
 					liveAnchor.message.contextSnapshot ?? current,
 					current,
 					usageTailStart(activeMessages, liveAnchor.index),

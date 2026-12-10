@@ -185,6 +185,49 @@ describe("runRootCommand — cross-project --resume", () => {
 	}
 	const isolatedSettings = (extra = {}) => Settings.isolated({ "marketplace.autoUpdate": "off", ...extra });
 
+	it.each(["same", "different"])(
+		"keeps the launch directory and session file on a %s-directory resume",
+		async kind => {
+			const session = await mockGlobalMatch(resumedProject);
+			const launch = kind === "same" ? resumedProject : launchProject;
+			const settings = isolatedSettings();
+			const rawArgs = ["--cwd", launch, "--resume", session.path, "--resume-in-cwd", "--print"];
+			const parsed = parseArgs(rawArgs);
+			expect(parsed.resumeInCwd).toBe(true);
+			Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });
+			const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+			const stopped = new Error("stop after session options");
+			let manager: SessionManager | undefined;
+			let selectedCwd: string | undefined;
+			try {
+				await expect(
+					runRootCommand(parsed, rawArgs, {
+						discoverAuthStorage: async () => authStorage,
+						settings,
+						createAgentSession: async options => {
+							manager = options?.sessionManager;
+							selectedCwd = options?.cwd;
+							throw stopped;
+						},
+					}),
+				).rejects.toBe(stopped);
+				expect(samePath(process.cwd(), launch)).toBe(true);
+				expect(selectedCwd).toBe(launch);
+				expect(manager?.getCwd()).toBe(launch);
+				expect(manager?.getSessionId()).toBe(session.id);
+				expect(manager?.getSessionFile()).toBe(session.path);
+				if (kind === "same") {
+					await manager?.setAdditionalDirectories([launchProject]);
+					expect(manager?.getHeader()?.additionalDirectories).toEqual([launchProject]);
+				}
+			} finally {
+				authStorage.close();
+				await manager?.close();
+			}
+		},
+		15_000,
+	);
+
 	it("uses the destination cwd after access returns during resume", async () => {
 		const settings = isolatedSettings();
 		const reloadForCwd = vi.spyOn(settings, "reloadForCwd");

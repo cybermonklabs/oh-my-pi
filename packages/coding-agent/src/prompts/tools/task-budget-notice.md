@@ -1,0 +1,1 @@
+[budget notice] You have used {{requests}} requests in this run (soft budget: {{budget}}). Wrap up now: finish the current step and deliver your final report, stating exactly where you stopped and what remains. At {{stopThreshold}} requests the run is force-stopped and you will be asked to report whatever you have.

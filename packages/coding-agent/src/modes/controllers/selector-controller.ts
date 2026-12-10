@@ -91,8 +91,9 @@ import { conversationGraphShown } from "../../ui/overlays/pickers/conversation-g
 import { foldSessionFamilies } from "../view-model/overlays/session-families";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
-import { FileSessionStorage } from "../../session/session-storage";
-import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
+import { defaultSessionStorage } from "../../session/session-storage";
+import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
+import { listLogoutAccounts, listLogoutProviders, logoutCredential } from "../../slash-commands/helpers/logout";
 import { connectedProviderName } from "../view-model/chrome/format";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
@@ -490,7 +491,7 @@ export class SelectorController {
 								onPluginsChanged: async () => {
 									const projectPath = await resolveActiveProjectRegistryPath(this.ctx.sessionManager.getCwd());
 									clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-									await this.ctx.refreshSkillState();
+									await this.ctx.refreshSkillState({ rediscover: true });
 									await this.ctx.refreshSlashCommandState();
 									resetCapabilities();
 								},
@@ -554,6 +555,7 @@ export class SelectorController {
 			? this.ctx.session.modelRegistry.authStorage.oauth.identity(currentProvider, this.ctx.session.sessionId)
 			: undefined;
 		const usageModelSelectors = this.ctx.session.getUsageReportingModelSelectors(reports);
+		const storage = this.ctx.sessionManager.getStorage();
 		const menu = this.#claimMenu(kind);
 		const size = this.ctx.shell.size;
 		const dashboard = new UsageDashboardModel({
@@ -572,6 +574,7 @@ export class SelectorController {
 			// A rejection leaves the dashboard up with "History unavailable" in place of the heatmap.
 			loadActivity: async (push, signal) => {
 				try {
+					assertSessionsOnDisk(storage, "/usage activity heatmap", STATS_DISK_ONLY_REASON);
 					await loadDailyActivity(push, signal);
 				} catch (error) {
 					logger.warn("Usage activity history unavailable", {
@@ -768,8 +771,9 @@ export class SelectorController {
 	async showAgentsDashboard(): Promise<void> {
 		if (this.#focusOpenMenu("agents-dashboard")) return;
 		const menu = this.#claimMenu("agents-dashboard");
-		const activeModel = this.ctx.session.model;
-		const activeModelPattern = activeModel ? `${activeModel.provider}/${activeModel.id}` : undefined;
+		// An agent that inherits takes the model the session asked for, not the route serving it.
+		const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
+		const activeModelPattern = requestedModel ? `${requestedModel.provider}/${requestedModel.id}` : undefined;
 		const defaultModelPattern = this.ctx.settings.getModelRole("default");
 		const deps = createAgentsHubDeps(
 			getProjectDir(),
@@ -935,9 +939,11 @@ export class SelectorController {
 			switched = true;
 			await apply();
 		};
-		// The target reads what this pass writes: no provider-native method it cannot replay.
+		// The target reads what this pass writes: no provider-native method it cannot replay. A person's model
+		// switch: input from outside the session.
 		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
 			readerModel: model,
+			origin: "outside",
 		});
 		await switchAfterCompaction(outcome);
 	}
@@ -952,7 +958,8 @@ export class SelectorController {
 		if (this.#focusOpenMenu(menuKind)) return;
 		const viewed = this.ctx.viewSession;
 		const currentContextTokens = viewed.getContextUsage()?.tokens ?? 0;
-		const current = viewed.model;
+		// The picker marks the model the session asked for; the route serving it shows in the status line.
+		const current = viewed.requestedModel ?? viewed.model;
 		const quickRoleOrder = cfgCycleOrder.get(this.ctx.settings);
 		const quickRoleCycle = viewed.getRoleModelCycle(quickRoleOrder);
 		const currentSelector = current ? `${current.provider}/${current.id}` : undefined;
@@ -1206,7 +1213,9 @@ export class SelectorController {
 							const resolved = resolveModelRoleValue(fallbackRoleValue, roleModelCandidates(session), {
 								settings: this.ctx.settings,
 							});
-							const liveDiffers = !routedModelsAreEqual(session.model, resolved.model);
+							// The session's choice is its requested model; a fallback serving it meanwhile is no choice.
+							const live = session.requestedModel ?? session.model;
+							const liveDiffers = !routedModelsAreEqual(live, resolved.model);
 							if (resolved.model && (fallbackRoleValue !== previousEffectiveRoleValue || liveDiffers)) {
 								const fallbackModel = resolved.model;
 								const isAuto = resolved.thinkingLevel === AUTO_THINKING;
@@ -1338,6 +1347,8 @@ export class SelectorController {
 			onCancel: () => done(),
 		};
 		const size = this.ctx.shell.size;
+		// The hub marks the session's requested model, not a fallback serving it meanwhile.
+		const requestedModel = this.ctx.session.requestedModel ?? this.ctx.session.model;
 		this.#showFullscreenMenu(
 			"model-hub",
 			menu,
@@ -1351,9 +1362,7 @@ export class SelectorController {
 					callbacks,
 					options: {
 						initialProviderId: hubOptions.initialProviderId,
-						currentSelector: this.ctx.session.model
-							? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
-							: undefined,
+						currentSelector: requestedModel ? `${requestedModel.provider}/${requestedModel.id}` : undefined,
 					},
 					terminalRows: () => size().rows,
 					terminalColumns: () => size().columns,
@@ -1577,7 +1586,7 @@ export class SelectorController {
 		const sessionFile = this.ctx.sessionManager.getSessionFile();
 		if (!sessionFile) return [];
 		// A fork family lives in its session's own directory (forks keep the cwd): read only that, without repairs.
-		const storage = new FileSessionStorage();
+		const storage = this.ctx.sessionManager.getStorage();
 		const sessions = await listSessionsReadOnly(this.ctx.sessionManager.getSessionDir(), storage);
 		if (closed()) return [];
 		const families = foldSessionFamilies(sessions, new Set(), () => false, sessionFile);
@@ -1993,6 +2002,8 @@ export class SelectorController {
 							summarize: wantsSummary,
 							customInstructions,
 							allowAskReopen: true,
+							// A person's `/tree` pick: input from outside the session.
+							origin: "outside",
 						});
 
 						// Selecting an `ask` toolResult doesn't land the leaf directly —
@@ -2009,6 +2020,7 @@ export class SelectorController {
 								customInstructions,
 								allowAskReopen: true,
 								reanswerAskResult: reanswer,
+								origin: "outside",
 							});
 						}
 
@@ -2225,9 +2237,15 @@ export class SelectorController {
 						// claim it; the live rename would then fork onto
 						// a sibling and still report success, leaving the
 						// row here pointing at the old path. Claim the
-						// lease up front and refuse while it is held by
-						// someone else.
-						const claim = new FileSessionStorage().claimSession(session.id, session.path);
+						// lease up front, waiting for SQL storage's answer,
+						// and refuse while someone else holds it. A storage
+						// that claims nothing has no other owner to refuse for.
+						const storage = this.ctx.sessionManager.getStorage();
+						const claim = storage.acquireSessionClaim
+							? await storage.acquireSessionClaim(session.id, session.path)
+							: storage.claimSession
+								? storage.claimSession(session.id, session.path)
+								: () => {};
 						if (!claim) {
 							throw new Error("Failed to rename session: it is currently in use by another omp process");
 						}
@@ -2325,7 +2343,7 @@ export class SelectorController {
 	 * recaps, so their rows are purged there too.
 	 */
 	async #deleteSessionWithArtifacts(sessionPath: string): Promise<void> {
-		await new FileSessionStorage().deleteSessionWithArtifacts(sessionPath, {
+		await SessionManager.deleteSessionFile(sessionPath, this.ctx.sessionManager.getStorage(), {
 			recapJournalPath: this.ctx.sessionManager.getRecapJournalPath(),
 		});
 	}
@@ -2474,7 +2492,7 @@ export class SelectorController {
 		}
 
 		// Check if session file exists (may not exist for brand new sessions)
-		const storage = new FileSessionStorage();
+		const storage = defaultSessionStorage();
 		const fileExists = await storage.exists(sessionFile);
 		if (!fileExists) {
 			this.ctx.showError("Session has not been saved yet");
@@ -2496,7 +2514,7 @@ export class SelectorController {
 			return;
 		}
 
-		// Delete the session file and artifacts directory
+		// Delete the session file and artifacts directory, refusing while another process holds it.
 		await this.#deleteSessionWithArtifacts(sessionFile);
 
 		// Show session selector
@@ -2697,13 +2715,14 @@ export class SelectorController {
 		}
 
 		const { getOAuthProviders } = await loadProviderAuthUi();
+		let logoutProviders: ReadonlySet<string> | undefined;
 		if (mode === "logout") {
 			await this.#refreshOAuthProviderAuthState();
-			const oauthProviders = getOAuthProviders();
-			const loggedInProviders = oauthProviders.filter(provider =>
-				this.ctx.session.modelRegistry.authStorage.credentials.has(provider.id),
-			);
-			if (loggedInProviders.length === 0) {
+			const removableProviders = await listLogoutProviders(this.ctx.session.modelRegistry.authStorage);
+			logoutProviders = removableProviders;
+			if (
+				!getOAuthProviders().some(provider => removableProviders.has(provider.storeCredentialsAs ?? provider.id))
+			) {
 				this.ctx.showStatus("No stored provider credentials to log out. Remove env or config auth at its source.");
 				return;
 			}
@@ -2714,10 +2733,17 @@ export class SelectorController {
 		let open = true;
 		const authSession = this.ctx.session;
 		const authStorage = authSession.modelRegistry.authStorage;
-		for (const provider of getOAuthProviders()) {
+		const providers = getOAuthProviders();
+		const listed = new Set(
+			providers
+				.filter(provider => logoutProviders?.has(provider.storeCredentialsAs ?? provider.id))
+				.map(provider => provider.id),
+		);
+		for (const provider of providers) {
+			if (mode === "logout" && provider.storeCredentialsAs && listed.has(provider.storeCredentialsAs)) continue;
 			const stored =
 				mode === "logout"
-					? authStorage.credentials.has(provider.id)
+					? logoutProviders?.has(provider.storeCredentialsAs ?? provider.id)
 					: authStorage.keys.source(provider.id) !== undefined;
 			if (!stored) continue;
 			authState.set(new Map([...authState.peek(), [provider.id, "checking"]]));
@@ -2739,7 +2765,8 @@ export class SelectorController {
 			return OAuthSelector({
 				mode,
 				auth: this.ctx.session.modelRegistry.authStorage,
-				disabledProviders: cfgDisabledProviders.get(settings),
+				disabledProviders: cfgDisabledProviders.get(this.ctx.settings),
+				logoutProviders,
 				authState,
 				onSelect: selectedProviderId => {
 					close();
@@ -2925,6 +2952,7 @@ export class SelectorController {
 			remote,
 			sessionFile,
 			sessionId: this.ctx.sessionManager.getSessionId(),
+			storage: this.ctx.sessionManager.getStorage(),
 		});
 		const size = this.ctx.shell.size;
 		let cancelled = false;

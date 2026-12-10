@@ -12,6 +12,7 @@
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
+import type { EvalHeldAgentResult } from "../tools/details/eval";
 import tanResultTemplate from "../prompts/system/tan-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "../task/task-details";
 import { escapeHarnessTags } from "./harness-tags";
@@ -70,6 +71,8 @@ type AsyncResultJobDetails = {
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
 	schema?: StructuredSubagentOutput;
+	/** The subagents whose results the job's result hands over (`AsyncJobDetails.agentResults`): this delivery is their handover. */
+	agentResults?: EvalHeldAgentResult[];
 };
 
 export type AsyncResultDetails = {
@@ -217,6 +220,7 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
 			meta: entry.job?.latestDetails?.meta,
+			agentResults: entry.job?.latestDetails?.agentResults,
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
 			hasStructuredData,
@@ -239,6 +243,7 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			durationMs: job.durationMs,
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
+			...(job.agentResults ? { agentResults: job.agentResults } : {}),
 		})),
 	};
 	const text = prompt.render(asyncResultTemplate, {

@@ -2,7 +2,7 @@ import { buildEvalUrlRoots, LocalProtocolHandler } from "../internal-urls";
 import { contextLocalProtocolOptions } from "../internal-urls/context";
 import type { ToolSession } from "../tools";
 import type { BackendProbeOptions } from "./probe";
-import type { EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
+import type { EvalHeldAgentResult, EvalLanguage, EvalStatusEvent } from "../tools/details/eval";
 import type { EvalCellResult } from "./executor-base";
 import type { FileChange } from "../tools/file-changes";
 
@@ -47,6 +47,10 @@ export interface ExecutorBackendExecOptions {
 	onReply?: (text: string) => void;
 	/** Each file the cell changed outside the edit tools: its own file I/O (Python), `sh()` and `write()`. */
 	onFileChange?: (change: FileChange) => void;
+	/** Receives the subagents whose results the cell's bridged calls hand it. */
+	onAgentResults?: (results: EvalHeldAgentResult[]) => void;
+	/** The `eval` call the cell runs under: the spawns its bridged calls make record it as theirs. */
+	spawnCallId?: string;
 }
 
 /**

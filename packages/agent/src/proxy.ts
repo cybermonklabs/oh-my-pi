@@ -6,7 +6,6 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
-	EventStream,
 	type FetchImpl,
 	type ImageContent,
 	type Model,
@@ -14,26 +13,22 @@ import {
 	type StopReason,
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
+import { clearErrorText } from "@oh-my-pi/pi-ai/error/error-text";
 import {
 	clearStreamingPartialJson,
 	kStreamingPartialJson,
 	type StreamingPartialJsonCarrier,
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
 
-// Event stream adapter for proxy SSE events
-export class ProxyMessageEventStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+// Proxy SSE uses the standard assistant stream, with thinking metadata owned by the server.
+export class ProxyMessageEventStream extends AssistantMessageEventStream {
 	constructor() {
-		super(
-			event => event.type === "done" || event.type === "error",
-			event => {
-				if (event.type === "done") return event.message;
-				if (event.type === "error") return event.error;
-				throw new Error("Unexpected event type");
-			},
-		);
+		super(false);
 	}
 }
 
@@ -61,7 +56,12 @@ export type ProxyAssistantMessageEvent =
 	| {
 			type: "error";
 			reason: Extract<StopReason, "aborted" | "error">;
+			/** The failure's own text; decisions read it. */
 			errorMessage?: string;
+			/** `errorMessage` as the server's omp shows it, when that differs. Display only. */
+			errorDisplayMessage?: string;
+			/** Delay the failed response's headers asked for, in ms. */
+			errorRetryAfterMs?: number;
 			usage: AssistantMessage["usage"];
 			content?: AssistantMessage["content"];
 	  };
@@ -133,7 +133,8 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 		}
 
 		try {
-			response = await (options.fetch ?? fetch)(`${options.proxyUrl}/api/stream`, {
+			const send = transportFetch(model, options.fetch, options.beforeDispatch, options.wrapTransport);
+			response = await send(`${options.proxyUrl}/api/stream`, {
 				method: "POST",
 				headers: {
 					Authorization: `Bearer ${options.authToken}`,
@@ -256,7 +257,7 @@ function processProxyEvent(
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			};
-			partial.errorMessage = undefined;
+			clearErrorText(partial);
 			partial.errorId = undefined;
 			partial.duration = undefined;
 			(partial as { stopReason?: string }).stopReason = undefined;
@@ -406,6 +407,8 @@ function processProxyEvent(
 		case "error":
 			partial.stopReason = proxyEvent.reason;
 			partial.errorMessage = proxyEvent.errorMessage;
+			partial.errorDisplayMessage = proxyEvent.errorDisplayMessage;
+			partial.errorRetryAfterMs = proxyEvent.errorRetryAfterMs;
 			partial.usage = proxyEvent.usage;
 			if (proxyEvent.content !== undefined) partial.content = proxyEvent.content;
 			else finalizeBufferedArguments(partial, partialJsonByIndex);

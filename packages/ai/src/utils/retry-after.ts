@@ -3,14 +3,19 @@ import { extractRetryHint } from "@oh-my-pi/pi-utils";
 
 export type HeadersLike = Headers | Record<string, string | undefined> | undefined | null;
 
-/** Extracts retry timing using the provider or its upstream's declared timestamp timezone. */
+/**
+ * Retry timing from the provider's own text and parsed response headers,
+ * longest first. Never pass display text, which can contain local paths.
+ * Naive timestamps use the provider or upstream's declared timezone.
+ */
 export function extractProviderRetryHint(
 	provider: string | undefined,
 	message: string | undefined,
 	baseUrl?: string,
+	headerRetryAfterMs?: number,
 ): number | undefined {
 	const naiveResetTimezoneOffset = provider === undefined ? undefined : retryResetTimezoneOffsetFor(provider, baseUrl);
-	return extractRetryHint(undefined, message, { naiveResetTimezoneOffset });
+	return extractRetryHint(undefined, message, { naiveResetTimezoneOffset, headerRetryAfterMs });
 }
 
 const RETRY_AFTER_HINT = "retry-after-ms=";
@@ -18,11 +23,6 @@ const RETRY_AFTER_HINT = "retry-after-ms=";
 export function errorMessageText(error: unknown): string {
 	if (error == null) return "";
 	return error instanceof Error ? error.message : JSON.stringify(error);
-}
-
-/** `message` without the hint {@link appendRetryAfterHint} adds at its end. */
-export function stripRetryAfterHint(message: string): string {
-	return message.replace(/ retry-after-ms=\d+(?:\.\d+)?$/, "");
 }
 
 export function appendRetryAfterHint(message: string, headers: HeadersLike): string {
@@ -36,10 +36,6 @@ export function appendRetryAfterHint(message: string, headers: HeadersLike): str
 	}
 
 	return `${message} ${RETRY_AFTER_HINT}${retryAfterMs}`;
-}
-
-export function formatErrorMessageWithRetryAfter(error: unknown): string {
-	return appendRetryAfterHint(errorMessageText(error), getHeadersFromError(error));
 }
 
 export function getRetryAfterMsFromHeaders(headers: HeadersLike): number | undefined {

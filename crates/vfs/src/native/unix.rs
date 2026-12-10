@@ -1,16 +1,17 @@
 //! Unix host operations.
 
 use std::{
-	ffi::{CString, OsStr, OsString},
+	ffi::{CStr, CString, OsStr, OsString},
 	fs, io,
 	os::{
-		fd::{AsRawFd, IntoRawFd, RawFd},
+		fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
 		unix::{
 			ffi::OsStrExt,
 			fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt},
 		},
 	},
 	path::Path,
+	sync::Arc,
 	time::UNIX_EPOCH,
 };
 
@@ -20,11 +21,11 @@ use crate::{
 	types::{FileId, FileKind, FileTime, NodeKind, Permissions, StatFs, SymlinkKind},
 };
 
-fn cstr(path: &Path) -> io::Result<CString> {
+pub(super) fn cstr(path: &Path) -> io::Result<CString> {
 	CString::new(path.as_os_str().as_bytes()).map_err(|_| nul_in_path())
 }
 
-fn cvt(ret: libc::c_int) -> io::Result<()> {
+pub(super) fn cvt(ret: libc::c_int) -> io::Result<()> {
 	(ret != -1).ok_or_else(io::Error::last_os_error)
 }
 
@@ -46,7 +47,7 @@ pub(crate) fn file_set_permissions(file: &fs::File, permissions: Permissions) ->
 	file.set_permissions(fs::Permissions::from_mode(permissions.mode()))
 }
 
-fn timespec(time: FileTime) -> libc::timespec {
+pub(crate) fn timespec(time: FileTime) -> libc::timespec {
 	// SAFETY: `timespec` is a plain C struct (some targets add private padding
 	// fields); all-zero is a valid value and the public fields are set below.
 	let mut spec: libc::timespec = unsafe { std::mem::zeroed() };
@@ -165,6 +166,29 @@ impl Stamp {
 			gid:  meta.gid(),
 		}
 	}
+
+	#[allow(clippy::unnecessary_cast, reason = "libc stat field widths differ across Unix")]
+	pub(crate) fn at(dir: BorrowedFd<'_>, name: &CStr) -> Option<Self> {
+		let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+		// SAFETY: stat is writable; dir and name stay live.
+		if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), stat.as_mut_ptr(), 0) } != 0 {
+			return None;
+		}
+		// SAFETY: fstatat succeeded and initialized stat.
+		let stat = unsafe { stat.assume_init() };
+		Some(Self {
+			dev:  stat.st_dev as u64,
+			ino:  stat.st_ino as u64,
+			mode: stat.st_mode as u32,
+			uid:  stat.st_uid as u32,
+			gid:  stat.st_gid as u32,
+		})
+	}
+
+	#[allow(clippy::unnecessary_cast, reason = "libc mode_t differs across Unix")]
+	pub(crate) const fn is_fifo(self) -> bool {
+		self.mode & libc::S_IFMT as u32 == libc::S_IFIFO as u32
+	}
 }
 
 /// The stamp of `file` when it is a regular file.
@@ -256,6 +280,71 @@ pub(crate) fn remove_xattr(path: &Path, name: &OsStr, follow: bool) -> io::Resul
 		xattr::remove_deref(path, name)
 	} else {
 		xattr::remove(path, name)
+	}
+}
+
+/// Native authority for one leaf. Clones share the same directory descriptor,
+/// including when a FIFO helper has to outlive its caller.
+#[derive(Clone, Debug)]
+pub(crate) struct AtPath {
+	pub(crate) dir:  Arc<OwnedFd>,
+	pub(crate) name: CString,
+}
+
+impl AtPath {
+	pub(crate) fn stamp(&self) -> Option<Stamp> {
+		Stamp::at(self.dir.as_fd(), &self.name)
+	}
+
+	pub(crate) fn open(&self, options: &crate::OpenOptions) -> io::Result<fs::File> {
+		let writable = options.is_write() || options.is_append();
+		let access = match (options.is_read(), writable) {
+			(true, true) => libc::O_RDWR,
+			(true, false) => libc::O_RDONLY,
+			(false, true) => libc::O_WRONLY,
+			(false, false) => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
+		};
+		if (!writable && (options.is_create() || options.is_create_new() || options.is_truncate()))
+			|| (options.is_append() && options.is_truncate() && !options.is_create_new())
+		{
+			return Err(io::Error::from_raw_os_error(libc::EINVAL));
+		}
+		let mut flags = access | (options.get_custom_flags() & !libc::O_ACCMODE) | libc::O_CLOEXEC;
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		{
+			flags |= libc::O_LARGEFILE;
+		}
+		if options.is_append() {
+			flags |= libc::O_APPEND;
+		}
+		if options.is_truncate() && !options.is_create_new() {
+			flags |= libc::O_TRUNC;
+		}
+		if options.is_create_new() {
+			flags |= libc::O_CREAT | libc::O_EXCL;
+		} else if options.is_create() {
+			flags |= libc::O_CREAT;
+		}
+		loop {
+			// SAFETY: the owned directory and NUL-terminated name stay live;
+			// mode is the ordinary variadic mode_t promotion for openat.
+			let fd = unsafe {
+				libc::openat(
+					self.dir.as_raw_fd(),
+					self.name.as_ptr(),
+					flags,
+					options.get_mode().unwrap_or(0o666),
+				)
+			};
+			if fd >= 0 {
+				// SAFETY: openat returned a fresh descriptor owned only here.
+				return Ok(unsafe { fs::File::from_raw_fd(fd) });
+			}
+			let error = io::Error::last_os_error();
+			if error.kind() != io::ErrorKind::Interrupted {
+				return Err(error);
+			}
+		}
 	}
 }
 

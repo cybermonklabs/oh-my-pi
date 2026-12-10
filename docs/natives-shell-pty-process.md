@@ -54,6 +54,10 @@ Rust starts a `omp_shell::session::Session` (the bash engine driven by a task on
 - skip-list for shell-sensitive vars (`PS1`, `PWD`, `SHLVL`, bash function exports, etc.),
 - a non-exported `env="$env"` fallback so PowerShell-style `$env:NAME` survives parameter expansion unless the user shadows `env`.
 
+`timeout` and `nohup` classify their operand using borrowed name bytes and the session's tool configuration, without constructing an owned `PATH`/working-directory lookup. Utilities that resolve executable paths, such as `env`, `xargs`, and `find -exec`, retain their owned lookup state. For diagnostics, `nohup` borrows its command name from the retained original arguments only after an exec failure. It skips exactly one leading `--`: `nohup -- --help` attempts to run `--help`. Invalid filename and argument bytes remain unchanged.
+
+An empty command operand does not name the working directory. `exec` skips its missing-command directory check for that operand, so `timeout 5 ""` and `nohup ""` report not found (127). Both wrappers still report actual directory operands as permission denied (126).
+
 URL-backed external spawns return an owned `SpawnFuture`, which the VM polls without blocking the driver. Cancelling a pending spawn drops its provider request before launching a process. External I/O pumps and decoding relays are cooperative state machines polled with the process; they do not park threads around engine I/O. Shared process-substitution feeds retain one OS pipe per engine descriptor and return unread bytes when their last holder closes. The standalone `obash` driver uses the same pollable operations without requiring a Tokio runtime.
 
 Session env behavior:
@@ -93,6 +97,16 @@ Three search-related builtins are worth calling out:
 - `ast-grep` (also `sg`) runs ast-grep 0.50's `run` command (`-p`/`-r`/`-U`, `--json`, context, `--heading`, `--files-with-matches`, `--stdin`) on the `omp-ast` search engine with ast-grep's piped (uncolored) output; `scan`, `test`, `new`, `lsp`, `outline`, `--config`, `--interactive`, `--kind`, `--debug-query`, and `--inspect` exit 2 as unsupported.
 
 Walks rooted on a local filesystem (`find`, `fd`, `rg`, `grep -r`, and the `grep`/`glob` natives) list network mounts below the root (NFS, SMB, autofs, sshfs, …; read from the mount table in `crates/xfs/src/fs/mounts.rs`) but do not descend into them; name the mount as the search root to walk it. ovnfs mounts are always walked. The ordered traversal behind `find` lists the next directories ahead on the blocking pool while listings are slow (network filesystems, cold caches) and stays serial while they are fast.
+
+Symlinks swapped in during a walk:
+
+- `grep -r`, `rg`, `fd` and `find` walk with `omp-xfs`. A walk that does not follow symlinks opens each directory relative to its parent, or below the walk's root, without following a symlink on the way. `find` without `-L` or `-H` checks its starting point with `lstat`, and opens it the same way. `grep -r`, `rg` and `fd` follow a starting point that is a symlink, as GNU grep, ripgrep and fd do.
+- `rm -r`, and `mv` of a directory across filesystems, remove with `rm`'s descriptor walk. It opens each directory, the operand included, only as the directory that `lstat` found.
+- `chmod -R` walks by path, so it follows a directory that is swapped for a symlink at any depth.
+- `du` walks by path, so it follows a directory that is swapped for a symlink at any depth.
+- `cp -r` walks its source and destination by path, so it follows a directory that is swapped for a symlink at any depth.
+- `ls -R` walks by path, so it follows a directory that is swapped for a symlink at any depth.
+- `diff -r` walks both trees by path, so it follows a directory that is swapped for a symlink at any depth.
 
 Each builtin runs inside the shell process (no `fork`/`exec`) against the `omp-builtins` `Host` view of the shell (`src/host.rs`): stdio routes through the command's (possibly piped/redirected) file descriptors, path operands resolve against the shell working directory, the shell's exported environment is visible, and abort/timeout cancellation is honored. Because these builtins shadow system binaries, registration is gated (`ExtrasGate` in `crates/shell/src/extras.rs`, built in `crates/shell/src/tools/mod.rs`):
 

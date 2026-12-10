@@ -42,6 +42,7 @@ import {
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { mapInSlices, nextSlice, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { ProviderDiscovery } from "./models-config-schema";
 import { resolveProviderEndpointType } from "./provider-endpoint-type";
 
@@ -265,7 +266,7 @@ async function readDiscoveryJson(response: Response, url: string): Promise<unkno
 	if (!response.ok) {
 		throw new DiscoveryHttpError(response.status, url);
 	}
-	return await response.json();
+	return await readJsonInSlices(response);
 }
 
 /** Only a transport failure before response headers can mean an absent local server. */
@@ -685,7 +686,7 @@ async function discoverOllamaModelMetadata(
 			if (!response.ok) {
 				return null;
 			}
-			return (await response.json()) as unknown;
+			return (await readJsonInSlices(response)) as unknown;
 		});
 		if (!isRecord(payload)) {
 			return null;
@@ -753,7 +754,7 @@ export async function discoverOllamaModels(
 			),
 		),
 	);
-	return entries.map(entry => {
+	return mapInSlices(entries, entry => {
 		const metadata = metadataById.get(entry.id);
 		return buildProviderModel(providerConfig, {
 			id: entry.id,
@@ -789,7 +790,7 @@ async function discoverLlamaCppServerMetadata(
 			if (!response.ok) {
 				return null;
 			}
-			return (await response.json()) as unknown;
+			return (await readJsonInSlices(response)) as unknown;
 		});
 		if (!isRecord(payload)) {
 			return null;
@@ -863,6 +864,7 @@ async function discoverLlamaCppModelsAt(
 	}
 	const discovered: Model<Api>[] = [];
 	for (const item of models) {
+		while (sliceExpired()) await nextSlice();
 		const { id, decision } = item;
 		const contextWindow =
 			item.runtimeContextWindow ??
@@ -915,7 +917,7 @@ export async function discoverLlamaCppModelRuntimeMetadata(
 				if (!response.ok) {
 					return undefined;
 				}
-				const payload: unknown = await response.json();
+				const payload = await readJsonInSlices(response);
 				return isRecord(payload) ? parseLlamaCppModelList(payload.data) : [];
 			}),
 			discoverLlamaCppServerMetadata(ctx, nativeBaseUrl, headers, customTimeoutMs),
@@ -1308,6 +1310,7 @@ export async function discoverOpenAIModelsList(
 	const references = getBundledModelReferenceIndex();
 	const specs: ModelSpec<Api>[] = [];
 	for (const item of models) {
+		while (sliceExpired()) await nextSlice();
 		const id = item.id;
 		if (!id) continue;
 		if (providerConfig.discovery.type === "litellm" && !isSelectableLiteLLMModelMode(item.mode)) continue;
@@ -1445,6 +1448,7 @@ export async function discoverOpenAIModelsList(
 	}
 	const built: Model<Api>[] = [];
 	for (const spec of specs) {
+		while (sliceExpired()) await nextSlice();
 		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
 			buildProviderModel(providerConfig, spec),
 		);
@@ -1524,6 +1528,7 @@ export async function discoverLiteLLMModels(
 	}
 	const built: Model<Api>[] = [];
 	for (const spec of richModels) {
+		while (sliceExpired()) await nextSlice();
 		const model = skipAmbiguousModel(providerConfig.provider, spec.id, () =>
 			buildProviderModel(providerConfig, { ...spec, headers: baseHeaders }),
 		);
@@ -1590,6 +1595,7 @@ export async function discoverProxyModels(
 	const items = payload.data ?? [];
 	const discovered: Model<Api>[] = [];
 	for (const item of items) {
+		while (sliceExpired()) await nextSlice();
 		const id = item.id;
 		if (!id) continue;
 		const endpoints = item.supported_endpoint_types ?? [];

@@ -423,6 +423,49 @@ pub struct SpawnSpec<'a> {
 	/// has no such process). `None` for every other spawn. Hosts that
 	/// cannot do this on their platform fail the spawn with `Unsupported`.
 	pub ctty:        Option<OsHandle>,
+	/// What the host does with a program the kernel refuses as busy
+	/// (`ETXTBSY`: a process holds it open for writing) ([`OnBusy`]).
+	pub on_busy:     OnBusy,
+}
+
+/// What a host does with a program the kernel refuses to run because a
+/// process holds it open for writing (`ETXTBSY`) ([`SpawnSpec::on_busy`]).
+///
+/// Shell sessions that are threads of one process meet this when one
+/// writes a program while another forks: the child holds a copy of the
+/// write descriptor until its own exec. A host tries such a program again
+/// after waits of about 1 s in all, then fails with `ETXTBSY`, as at once
+/// before; a host whose kernel never refuses a busy program ignores this.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OnBusy {
+	/// The spawn completes once the program ran, or its waits ran out.
+	#[default]
+	Retry,
+	/// The spawn fails with `ETXTBSY` at once, without waiting. The engine
+	/// asks this for the external that gives a background job its `$!`:
+	/// it renders the report a refusal would print, then asks again with
+	/// [`OnBusy::Child`].
+	Fail,
+	/// The spawn returns once a process exists that tries the program
+	/// again itself, as bash's forked child is `$!` before its exec: the
+	/// script goes on, and only a use of the job (`wait $!`) waits for the
+	/// tries. The process holds only the descriptors the program gets
+	/// while it waits. When its last try still finds the program busy it
+	/// writes `report` to its fd 2 and exits with `status`; any other exec
+	/// failure is reported as a [`ChildRedirs`] exec failure, with
+	/// `exec_diag`. A host spawns a possible shell text file (no `#!`, no
+	/// NUL in its first line) as for [`OnBusy::Retry`]: its exec may yet
+	/// fail with `ENOEXEC`, which the engine runs as a script, and a process
+	/// already returned could not.
+	Child {
+		/// What the engine prints when the program stays busy, newline
+		/// included.
+		report:    BString,
+		/// The status of the command then.
+		status:    u8,
+		/// What precedes the description of any other exec failure.
+		exec_diag: BString,
+	},
 }
 
 /// The redirections a spawned process applies itself ([`SpawnSpec::redirs`]).
@@ -437,10 +480,11 @@ pub struct SpawnSpec<'a> {
 /// opens (or the exec) to complete. The process applies `list` in order;
 /// when an entry fails it writes that entry's `diag`, the error's
 /// description (`strerror`) and a newline to its fd 2 and exits with
-/// status 1. When the exec fails it writes `exec_diag`, the description and
-/// a newline and exits with 127 (not found) or 126 (any other error), as
-/// bash's child does. The engine's `ENOEXEC` fallback cannot run after this
-/// return; a host may refuse the deferred spawn to let the engine apply the
+/// status 1 ([`ChildRedir::Fail`]: its `text`), and applies none after it.
+/// When the exec fails it writes `exec_diag`, the description and a newline
+/// and exits with 127 (not found) or 126 (any other error), as bash's child
+/// does. The engine's `ENOEXEC` fallback cannot run after this return; a
+/// host may refuse the deferred spawn to let the engine apply the
 /// redirections and retry when the executable may need that fallback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildRedirs {
@@ -480,6 +524,18 @@ pub enum ChildRedir {
 	Close {
 		/// The fd closed.
 		fd: i32,
+	},
+	/// A redirection the engine found bad: a dup of, or `/dev/fd/N` naming,
+	/// no fd of the process (`3<&9` with fd 9 closed; the process must not
+	/// take the host's own fd 9), or a target that is no single word. Write
+	/// `text` (`bash: line 1: 9: Bad file descriptor`, the newline included)
+	/// to fd 2 and exit with status 1. bash's child fails such a
+	/// redirection in its place in the list, after the ones before it, so an
+	/// open of a FIFO before it still opens, and the FIFO's other end sees
+	/// the process come and go.
+	Fail {
+		/// The whole message.
+		text: BString,
 	},
 }
 

@@ -1,11 +1,22 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-names";
 import { resolveExplicitModelRole } from "../config/model-resolver";
 import { assistantTurnProducedOutput, usageContextTokens } from "../session/messages";
 import { modelRoleOf } from "../session/session-entries";
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	isSameJournalFile,
+	retryRacedRead,
+	SessionReadConflictError,
+	sessionJournalLiveness,
+	type SessionStorage,
+	type SessionStorageStat,
+} from "../session/session-storage";
 import { type AiuTotals, addCallAiu, callAiu } from "../session/aiu-billing";
 import { loadBundledAgents } from "../task/agents";
 import { isReadOnlyAgent } from "../task/read-only-policy";
@@ -15,13 +26,28 @@ import {
 	type AgentMetricsSummary,
 	type AgentRef,
 	type AgentRegistryApi,
+	bareAgentId,
+	collectAgentFamily,
 	MAIN_AGENT_ID,
+	qualifyPersistedAgentId,
 } from "./agent-registry";
-import { type PersistedScanOptions, sessionFileBelongsToRoot } from "./persisted-agents";
+import {
+	findAttachedJournalRef,
+	noteSuppressedTranscript,
+	type PersistedScanOptions,
+	sessionFileBelongsToRoot,
+} from "./persisted-agents";
 import { getAgentTombstonePath } from "./agent-tombstone";
+import { MetadataWindowConflictError, metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
+/** Bytes of a transcript a key-indexed store reads first for a roster row. */
+const METADATA_FIRST_READ_BYTES = 64 * 1024;
+/** Bytes of the bounded prefix read after it, and of each window read past it. */
+const MAX_METADATA_PREFIX_BYTES = 1024 * 1024;
+/** Retries after a rewrite. Exhaustion throws so the roster latch permits a later scan. */
+const METADATA_WINDOW_RETRIES = 3;
 /**
  * Upper bound on records scanned to compute an advisor transcript's Hub metrics.
  * Well above any healthy advisor file (post issue #9553 the file grows O(new
@@ -49,12 +75,15 @@ interface PersistedTranscript {
 /** Size and mtime of a transcript when a ref's history was last read from it; an unchanged transcript is not read again. */
 const historyStamps = new WeakMap<AgentRef, string>();
 
-async function transcriptStamp(sessionFile: string): Promise<string | undefined> {
+function transcriptStamp(sessionFile: string, storage: SessionStorage): string | undefined {
+	const stat = transcriptStat(sessionFile, storage);
+	return stat && `${stat.size}:${stat.mtimeMs}`;
+}
+
+function transcriptStat(sessionFile: string, storage: SessionStorage): SessionStorageStat | undefined {
 	try {
-		const stat = await fs.promises.stat(sessionFile);
-		return `${stat.size}:${stat.mtimeMs}`;
+		return storage.statSync(sessionFile);
 	} catch (error) {
-		// A vanished transcript reads as empty history, as before.
 		if (isFilesystemError(error)) throw error;
 		return undefined;
 	}
@@ -160,9 +189,19 @@ function isFilesystemError(error: unknown): boolean {
 	return typeof code === "string" && code !== "ENOENT";
 }
 
+/** Storage faults and exhausted rewrite races invalidate a roster latch rather than inventing empty metadata. */
+function isReadFailure(error: unknown): boolean {
+	return (
+		isFilesystemError(error) ||
+		error instanceof SessionReadConflictError ||
+		error instanceof MetadataWindowConflictError
+	);
+}
+
 async function readPersistedAgentHistory(
 	transcript: PersistedTranscript,
 	shouldContinue: () => boolean,
+	storage: SessionStorage,
 ): Promise<AgentHistorySummary> {
 	const parents = new Map<string, string | undefined>();
 	const assistantById = new Map<string, AssistantMetrics>();
@@ -175,70 +214,82 @@ async function readPersistedAgentHistory(
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
 	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
 	try {
-		await visitEntriesFromFileStream(
-			transcript.sessionFile,
-			entry => {
-				const record = recordOf(entry);
-				if (!record) return;
-				const id = typeof record.id === "string" ? record.id : undefined;
-				if (!id) return;
-				const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
-				parents.set(id, parentId);
-				// Same replay rule as `sessionEntryLeafId`: an entry written off the active
-				// branch (late usage, a routed bash result) restores the leaf it captured
-				// instead of becoming the leaf itself.
-				if (typeof record.activeLeafId === "string") {
-					leafId = record.activeLeafId;
-				} else if (record.activeLeafId === null) {
-					leafId = undefined;
-				} else {
-					leafId = id;
-					selfSelectedLeafId = id;
-				}
-				const parsedTimestamp = timestampOf(record.timestamp);
-				if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
-				if (record.type === "model_usage") {
-					const usage = recordOf(record.usage);
-					const cost = recordOf(usage?.cost);
-					directCost += finiteNumber(cost?.total);
-					addCallAiu(directAiu, callAiu(record));
-					return;
-				}
-				if (record.type === "model_change" && typeof record.model === "string") {
-					modelChangeById.set(id, {
-						model: record.model,
-						role: typeof record.role === "string" ? record.role : undefined,
-						resolvedModelIsFallback: record.resolvedModelIsFallback === true,
-					});
-					return;
-				}
-				if (record.type !== "message") return;
-				const message = recordOf(record.message);
-				if (message?.role === "assistant") {
-					const assistant = assistantMetrics(message);
-					assistantById.set(id, assistant);
-					directCost += assistant.cost;
-					addCallAiu(directAiu, callAiu(message));
-				}
-			},
-			// Advisor transcripts are the one file that can grow pathologically large
-			// (issue #9553); cap their scan so one bad transcript can't stall the Hub
-			// on the render thread. Healthy advisor files sit far below this bound,
-			// so their metrics stay exact; a capped legacy file reports approximate
-			// (lower-bound) cost/tokens rather than freezing `hub list`.
-			{
-				shouldContinue,
-				maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
-					? MAX_ADVISOR_HISTORY_LINES
-					: undefined,
-			},
-		);
+		await retryRacedRead(() => {
+			parents.clear();
+			assistantById.clear();
+			modelChangeById.clear();
+			leafId = undefined;
+			selfSelectedLeafId = undefined;
+			leafTimestamp = undefined;
+			directCost = 0;
+			directAiu.nano = 0;
+			directAiu.unknownCalls = 0;
+			return visitEntriesFromFileStream(
+				transcript.sessionFile,
+				entry => {
+					const record = recordOf(entry);
+					if (!record) return;
+					const id = typeof record.id === "string" ? record.id : undefined;
+					if (!id) return;
+					const parentId = typeof record.parentId === "string" ? record.parentId : undefined;
+					parents.set(id, parentId);
+					// Same replay rule as `sessionEntryLeafId`: an entry written off the active
+					// branch (late usage, a routed bash result) restores the leaf it captured
+					// instead of becoming the leaf itself.
+					if (typeof record.activeLeafId === "string") {
+						leafId = record.activeLeafId;
+					} else if (record.activeLeafId === null) {
+						leafId = undefined;
+					} else {
+						leafId = id;
+						selfSelectedLeafId = id;
+					}
+					const parsedTimestamp = timestampOf(record.timestamp);
+					if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+					if (record.type === "model_usage") {
+						const usage = recordOf(record.usage);
+						const cost = recordOf(usage?.cost);
+						directCost += finiteNumber(cost?.total);
+						addCallAiu(directAiu, callAiu(record));
+						return;
+					}
+					if (record.type === "model_change" && typeof record.model === "string") {
+						modelChangeById.set(id, {
+							model: record.model,
+							role: typeof record.role === "string" ? record.role : undefined,
+							resolvedModelIsFallback: record.resolvedModelIsFallback === true,
+						});
+						return;
+					}
+					if (record.type !== "message") return;
+					const message = recordOf(record.message);
+					if (message?.role === "assistant") {
+						const assistant = assistantMetrics(message);
+						assistantById.set(id, assistant);
+						directCost += assistant.cost;
+						addCallAiu(directAiu, callAiu(message));
+					}
+				},
+				// Advisor transcripts are the one file that can grow pathologically large
+				// (issue #9553); cap their scan so one bad transcript can't stall the Hub
+				// on the render thread. Healthy advisor files sit far below this bound,
+				// so their metrics stay exact; a capped legacy file reports approximate
+				// (lower-bound) cost/tokens rather than freezing `hub list`.
+				{
+					shouldContinue,
+					storage,
+					maxRecords: isAdvisorTranscriptName(path.basename(transcript.sessionFile))
+						? MAX_ADVISOR_HISTORY_LINES
+						: undefined,
+				},
+			);
+		});
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band; a vanished file
 		// (ENOENT) degrades to empty history. Any other filesystem fault is
 		// transient and surfaces to the caller instead of masquerading as a
 		// transcript with no history.
-		if (isFilesystemError(error)) throw error;
+		if (isReadFailure(error)) throw error;
 		return {};
 	}
 
@@ -328,26 +379,27 @@ function nestedPatchFilesFor(dir: string, transcriptName: string, entries: reado
 		.map(name => path.join(dir, name));
 }
 
+/** Sidecars stay local even when the transcripts are database rows. */
+async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
+	try {
+		return await fs.promises.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return [];
+		throw error;
+	}
+}
+
 /**
- * Read only the small session prefix needed by the Hub. A subagent's first
- * `session_init` is written before its conversation, so this never walks a
- * multi-megabyte historical transcript just to populate one roster row.
+ * The few records a roster row needs: a subagent's first `session_init`, or an advisor's header.
+ * A key-indexed store supplies a bounded prefix, then windows when the init lies past that prefix.
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
 	nestedPatchPaths: readonly string[] = [],
+	storage: SessionStorage,
 ): Promise<PersistedAgentMetadata> {
-	// Settle immediately instead of leaving a rejecting promise pending while
-	// the transcript stream runs: a stat fault (EACCES/EMFILE/EIO) must not
-	// surface as an unhandled rejection if the stream errors first or takes
-	// long. ENOENT stays the tolerated optional-file race (a transcript listed
-	// by readdir can vanish before its metadata is read); the fault is captured
-	// and rethrown only after the stream has settled, so the roster latch drops
-	// and the next call retries.
-	const stat: Promise<{ file?: fs.Stats; error?: unknown }> = fs.promises.stat(sessionFile).then(
-		file => ({ file }),
-		error => (isFilesystemError(error) ? { error } : { file: undefined }),
-	);
+	const stat = transcriptStat(sessionFile, storage);
 	const artifactBase = sessionFile.slice(0, -".jsonl".length);
 	const outputPath = `${artifactBase}.md`;
 	const patchPath = `${artifactBase}.patch`;
@@ -357,14 +409,25 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
-	try {
-		await visitEntriesFromFileStream(
+	let records = 0;
+	const advisor = isAdvisorTranscriptName(path.basename(sessionFile));
+	const scan = (chunks?: () => AsyncIterable<Uint8Array>) => {
+		createdAt = undefined;
+		activity = undefined;
+		history = {};
+		hasSessionInit = false;
+		hasConversation = false;
+		records = 0;
+		return visitEntriesFromFileStream(
 			sessionFile,
 			entry => {
+				records++;
 				const record = recordOf(entry);
 				if (!record) return;
 				if (record.type === "session") {
 					createdAt ??= timestampOf(record.timestamp);
+					// Advisor discovery needs only the header, not the growing conversation.
+					if (advisor) return false;
 					return;
 				}
 				if (record.type === "model_change") {
@@ -399,26 +462,49 @@ async function readPersistedAgentMetadata(
 				};
 				return false;
 			},
-			{ maxRecords: MAX_METADATA_LINES },
+			{ maxRecords: MAX_METADATA_LINES, storage, chunks: chunks?.() },
 		);
+	};
+	try {
+		if (storage instanceof FileSessionStorage) {
+			await retryRacedRead(() => scan());
+		} else {
+			await retryRacedRead(() => scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES)));
+			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
+				await retryRacedRead(() =>
+					scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)),
+				);
+			}
+			// A record longer than a MiB can precede the init, such as a large tool output.
+			// With ranged reads, fetch one window at a time until the init or record bound is reached.
+			if (!advisor && !hasSessionInit && records < MAX_METADATA_LINES) {
+				const windows = storage.readTextFrom
+					? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)
+					: undefined;
+				for (let retries = 0; ; retries++) {
+					try {
+						await scan(windows);
+						break;
+					} catch (error) {
+						if (
+							!(error instanceof MetadataWindowConflictError || error instanceof SessionReadConflictError) ||
+							retries >= METADATA_WINDOW_RETRIES
+						)
+							throw error;
+					}
+				}
+			}
+		}
 	} catch (error) {
-		// Malformed and truncated records are skipped in-band by the stream
-		// visitor, so the only errors reaching this catch are filesystem
-		// faults. ENOENT races degrade to an incomplete record; transient
-		// faults (EACCES/EMFILE/EIO) surface so the roster latch drops and the
-		// next call retries. A readable transcript with a malformed metadata
-		// prefix still yields what it can.
-		if (isFilesystemError(error)) throw error;
+		// Malformed records are skipped in-band. Storage faults and rewrites through every retry
+		// surface so the roster latch drops and the next call retries.
+		if (isReadFailure(error)) throw error;
 	}
-	const [statResult, [hasOutput, hasPatch]] = await Promise.all([stat, artifactFiles]);
-	// A transient stat fault surfaces now that both reads have settled; ENOENT
-	// already degraded to an undefined file above.
-	if (statResult.error !== undefined) throw statResult.error;
-	const file = statResult.file;
+	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
 		activity,
-		createdAt: createdAt ?? file?.birthtimeMs,
-		lastActivity: file?.mtimeMs,
+		createdAt: createdAt ?? stat?.birthtimeMs,
+		lastActivity: stat?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
 		history: {
 			...history,
@@ -429,19 +515,26 @@ async function readPersistedAgentMetadata(
 	};
 }
 
-async function readPersistedVibeChildIds(sessionFile: string, shouldContinue: () => boolean): Promise<Set<string>> {
+async function readPersistedVibeChildIds(
+	sessionFile: string,
+	shouldContinue: () => boolean,
+	storage: SessionStorage,
+): Promise<Set<string>> {
 	const ids = new Set<string>();
 	try {
-		await visitEntriesFromFileStream(
-			sessionFile,
-			entry => {
-				for (const id of persistedVibeChildIds([entry])) ids.add(id);
-			},
-			{ shouldContinue },
-		);
+		await retryRacedRead(() => {
+			ids.clear();
+			return visitEntriesFromFileStream(
+				sessionFile,
+				entry => {
+					for (const id of persistedVibeChildIds([entry])) ids.add(id);
+				},
+				{ shouldContinue, storage },
+			);
+		});
 		return ids;
 	} catch (error) {
-		if (isFilesystemError(error)) throw error;
+		if (isReadFailure(error)) throw error;
 		return new Set();
 	}
 }
@@ -454,24 +547,29 @@ export async function scanPersistedSubagents(
 	const shouldContinue = options.shouldContinue ?? (() => true);
 	const hydrateHistory = options.hydrateHistory ?? true;
 	if (!shouldContinue()) return;
+	const storage = options.storage ?? defaultSessionStorage();
+	await storage.refresh?.();
 	// The main transcript can be large: read it once, and only for a transcript the registry does not hold yet.
 	let vibeOwnedIds: Promise<Set<string>> | undefined;
-	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue));
+	const vibeOwned = () => (vibeOwnedIds ??= readPersistedVibeChildIds(sessionFile, shouldContinue, storage));
 	const root = sessionFile.slice(0, -6);
 	// The main session a restored agent's record names (`history.rootSessionId`): the one whose tree this restores.
 	let rootSessionId: Promise<string | undefined> | undefined;
-	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile));
+	const readRootSessionId = () => (rootSessionId ??= readSessionHeaderId(sessionFile, storage));
 	const transcripts: PersistedTranscript[] = [];
 	await registerPersistedSubagentsFromDir(
 		registry,
 		root,
-		undefined,
+		options.rootParentId,
 		vibeOwned,
 		readRootSessionId,
 		transcripts,
 		shouldContinue,
 		sessionFile,
+		storage,
 		options.owned,
+		options.rootParentId !== undefined,
+		options.suppressed,
 		options.onCopiedRef,
 	);
 	if (!hydrateHistory || !shouldContinue()) return;
@@ -484,9 +582,20 @@ export async function scanPersistedSubagents(
 			if (!transcript) return;
 			const ref = registry.get(transcript.id);
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
-			const stamp = await transcriptStamp(transcript.sessionFile);
+			const stamp = transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
-			const history = await readPersistedAgentHistory(transcript, shouldContinue);
+			let history: AgentHistorySummary;
+			try {
+				history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
+			} catch (error) {
+				if (!(error instanceof SessionReadConflictError)) throw error;
+				// Do not stamp a raced history. Other subagents still hydrate; the next scan reads this one again.
+				logger.warn("Persisted subagent history read raced by rewrites", {
+					sessionFile: transcript.sessionFile,
+					error: error.message,
+				});
+				continue;
+			}
 			if (!shouldContinue()) return;
 			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
 				historyStamps.set(ref, stamp);
@@ -494,6 +603,33 @@ export async function scanPersistedSubagents(
 		}
 	});
 	await Promise.all(workers);
+}
+
+/** Keep a transcript's existing scoped key, or choose a free key without replacing another generation. */
+function scopedPersistedAgentId(
+	registry: AgentRegistryApi,
+	ownerId: string,
+	fsId: string,
+	sessionFile: string,
+): string {
+	// Reuse identity even if an earlier generation's bare or qualified slot was released.
+	for (const ref of registry.list()) {
+		if (ref.parentId === ownerId && ref.sessionFile === sessionFile && bareAgentId(ref.id, ownerId) === fsId) {
+			return ref.id;
+		}
+	}
+	const bare = registry.get(fsId);
+	if (
+		!bare ||
+		(collectAgentFamily(registry, ownerId).has(fsId) &&
+			(bare.sessionFile === null || bare.sessionFile === sessionFile))
+	) {
+		return fsId;
+	}
+	for (let ordinal = 1; ; ordinal++) {
+		const id = qualifyPersistedAgentId(ownerId, fsId, ordinal);
+		if (!registry.get(id)) return id;
+	}
 }
 
 async function registerPersistedSubagentsFromDir(
@@ -505,42 +641,132 @@ async function registerPersistedSubagentsFromDir(
 	transcripts: PersistedTranscript[],
 	shouldContinue: () => boolean,
 	rootSessionFile: string,
-	owned?: Map<string, string>,
+	storage: SessionStorage,
+	owned: Map<string, string> | undefined,
+	// Unscoped roster refreshes retain their existing cross-root supersession behavior.
+	scoped: boolean,
+	suppressed?: Map<string, string>,
 	onCopiedRef?: (ref: AgentRef) => void,
 ): Promise<void> {
 	if (!shouldContinue()) return;
-	let entries: fs.Dirent[];
-	try {
-		entries = await fs.promises.readdir(dir, { withFileTypes: true });
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code === "ENOENT" || code === "ENOTDIR") return;
-		throw error;
-	}
-	if (!shouldContinue()) return;
-	const childDirectories = new Set<string>();
-	for (const entry of entries) {
-		if (entry.isDirectory()) childDirectories.add(entry.name);
-	}
+	const names = storage
+		.listFilesSync(dir, "*.jsonl")
+		.map(file => path.basename(file))
+		.filter(name => !name.includes(".bak"))
+		.sort();
+	const localEntries = await localDirEntries(dir);
+	if (!shouldContinue() || names.length === 0) return;
+	const childDirectories = new Set(storage.listDirsSync(dir));
+	// Only real child directories from this listing may be traversed: transcript
+	// stems such as "." and "..", or symlinks, must not revisit ancestors.
+	// Child directories retain their on-disk stems, not qualified registry keys.
+	const registerChildrenOf = async (fsId: string, id = fsId): Promise<void> => {
+		if (!childDirectories.has(fsId)) return;
+		await registerPersistedSubagentsFromDir(
+			registry,
+			path.join(dir, fsId),
+			id,
+			vibeOwned,
+			rootSessionId,
+			transcripts,
+			shouldContinue,
+			rootSessionFile,
+			storage,
+			owned,
+			scoped,
+			suppressed,
+			onCopiedRef,
+		);
+	};
+	const recordExistingTranscript = async (ref: AgentRef, sessionFile: string): Promise<void> => {
+		// A fork that copied this tree moved the ref onto its own id; its transcript still names this root.
+		const rootId = await rootSessionId();
+		if (!shouldContinue()) return;
+		if (rootId !== undefined && ref.history?.rootSessionId !== rootId) {
+			registry.setHistory(ref.id, { rootSessionId: rootId }, sessionFile);
+		}
+		owned?.set(ref.id, sessionFile);
+		transcripts.push({
+			id: ref.id,
+			sessionFile,
+			createdAt: ref.createdAt,
+			lastActivity: ref.lastActivity,
+		});
+	};
+	// A journal with a writer is not a parked transcript. Resolve its name to
+	// the local session that runs it, or remember why it cannot be revived.
+	// Its parked children remain restorable in either case.
+	const takeLiveJournal = async (entryName: string, sessionFile: string): Promise<boolean> => {
+		const liveness = sessionJournalLiveness(sessionFile);
+		if (liveness === "free") return false;
+		if (isAdvisorTranscriptName(entryName)) return true;
+		const id = entryName.slice(0, -".jsonl".length);
+		const live = findAttachedJournalRef(registry, sessionFile, liveness);
+		if (live?.sessionFile) {
+			noteSuppressedTranscript(id, sessionFile, "free");
+			suppressed?.delete(id);
+			if (live.id === id && live.sessionFile === sessionFile) {
+				await recordExistingTranscript(live, sessionFile);
+			} else {
+				if (live.id !== id) {
+					const phantom = registry.get(id);
+					if (
+						phantom &&
+						!phantom.session &&
+						phantom.sessionFile &&
+						isSameJournalFile(phantom.sessionFile, sessionFile)
+					) {
+						registry.unregister(id, phantom);
+					}
+					registry.bindLiveName(id, live.id, live.sessionFile);
+				}
+				owned?.set(id, live.sessionFile);
+			}
+		} else if (liveness === "here") {
+			// An opening revive or a disposing park already owns this transition.
+			logger.debug("Roster scan skipped a journal this process is opening", { id, sessionFile });
+		} else {
+			noteSuppressedTranscript(id, sessionFile, liveness);
+			suppressed?.set(id, sessionFile);
+			// Preserve fork/rewind copy reporting without offering the copy as
+			// another agent. Only matching header ids prove it is this ref's copy.
+			const existing = registry.get(id);
+			if (
+				onCopiedRef &&
+				existing?.kind === "sub" &&
+				existing.sessionFile &&
+				!isSameJournalFile(existing.sessionFile, sessionFile) &&
+				existing.status !== "parked"
+			) {
+				const [sourceId, copiedId] = await Promise.all([
+					readSessionHeaderId(existing.sessionFile, storage),
+					readSessionHeaderId(sessionFile, storage),
+				]);
+				if (!shouldContinue()) return true;
+				if (sourceId !== undefined && sourceId === copiedId && registry.get(id) === existing) onCopiedRef(existing);
+			}
+		}
+		await registerChildrenOf(id);
+		return true;
+	};
 	let entriesSinceYield = 0;
-	for (const entry of entries) {
+	for (const name of names) {
 		if (!shouldContinue()) return;
 		if (++entriesSinceYield >= 16) {
 			entriesSinceYield = 0;
 			await Bun.sleep(0);
 		}
 		if (!shouldContinue()) return;
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl") || entry.name.includes(".bak")) continue;
-		const sessionFile = path.join(dir, entry.name);
+		const sessionFile = path.join(dir, name);
+		if (await takeLiveJournal(name, sessionFile)) continue;
 		// The advisor transcript is observability-only: register it as a non-peer
 		// `advisor` kind under its owning session so the Hub can show its read-only
 		// transcript, but it never joins agent-facing rosters and is not revivable.
-		if (isAdvisorTranscriptName(entry.name)) {
+		if (isAdvisorTranscriptName(name)) {
 			const owner = parentId ?? MAIN_AGENT_ID;
 			// `__advisor.jsonl` → the default advisor (no slug); `__advisor.<slug>.jsonl`
 			// → a named advisor, keyed and labeled by its slug.
-			const slug =
-				entry.name === ADVISOR_TRANSCRIPT_FILENAME ? "" : entry.name.slice("__advisor.".length, -".jsonl".length);
+			const slug = name === ADVISOR_TRANSCRIPT_FILENAME ? "" : name.slice("__advisor.".length, -".jsonl".length);
 			const advisorId = slug ? `${owner}/advisor:${slug}` : `${owner}/advisor`;
 			const displayName = slug ? `advisor:${slug}` : "advisor";
 			const existing = registry.get(advisorId);
@@ -548,7 +774,10 @@ async function registerPersistedSubagentsFromDir(
 			// user task literally named `<owner>/advisor`): leave it, skip the advisor.
 			if (existing && existing.kind !== "advisor") continue;
 			if (existing?.sessionFile !== sessionFile) {
-				const [metadata, rootId] = await Promise.all([readPersistedAgentMetadata(sessionFile), rootSessionId()]);
+				const [metadata, rootId] = await Promise.all([
+					readPersistedAgentMetadata(sessionFile, [], storage),
+					rootSessionId(),
+				]);
 				if (!shouldContinue()) return;
 				// The id is reused across `/new`; refresh it to the current session's file.
 				if (existing) registry.unregister(advisorId);
@@ -564,6 +793,7 @@ async function registerPersistedSubagentsFromDir(
 					lastActivity: metadata.lastActivity,
 					history: { ...metadata.history, readOnly: true, rootSessionId: rootId },
 					status: "parked",
+					storage,
 				});
 				owned?.set(advisorId, sessionFile);
 				transcripts.push({
@@ -583,9 +813,10 @@ async function registerPersistedSubagentsFromDir(
 			}
 			continue;
 		}
-		const id = entry.name.slice(0, -6);
-		const existing = registry.get(id);
-		if (existing?.sessionFile !== sessionFile && (await vibeOwned()).has(id)) continue;
+		const fsId = name.slice(0, -6);
+		noteSuppressedTranscript(fsId, sessionFile, "free");
+		const existingBare = registry.get(fsId);
+		if (existingBare?.sessionFile !== sessionFile && (await vibeOwned()).has(fsId)) continue;
 		let tombstoned = false;
 		try {
 			await fs.promises.access(getAgentTombstonePath(sessionFile));
@@ -597,6 +828,12 @@ async function registerPersistedSubagentsFromDir(
 			if (isFilesystemError(error)) throw error;
 		}
 		if (!shouldContinue()) return;
+		const ownerId = parentId ?? MAIN_AGENT_ID;
+		let id = scoped ? scopedPersistedAgentId(registry, ownerId, fsId, sessionFile) : fsId;
+		const existing = scoped ? registry.get(id) : existingBare;
+		// Both probes yield: re-check before latching an existing ref or
+		// deriving a parked ref from an answer that may have become stale.
+		if (await takeLiveJournal(name, sessionFile)) continue;
 		const replaceable =
 			existing !== undefined &&
 			existing.kind === "sub" &&
@@ -613,12 +850,12 @@ async function registerPersistedSubagentsFromDir(
 			if (
 				existing.kind === "sub" &&
 				existing.sessionFile !== null &&
-				existing.sessionFile !== sessionFile &&
+				!isSameJournalFile(existing.sessionFile, sessionFile) &&
 				existing.status !== "parked"
 			) {
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([
-					readSessionHeaderId(existing.sessionFile),
-					readSessionHeaderId(sessionFile),
+					readSessionHeaderId(existing.sessionFile, storage),
+					readSessionHeaderId(sessionFile, storage),
 				]);
 				if (!shouldContinue()) return;
 				if (sourceHeaderId !== undefined && sourceHeaderId === copiedHeaderId && registry.get(id) === existing) {
@@ -626,31 +863,25 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
-				// A fork that copied this tree moved the live ref onto its own id; its transcript still names this root.
-				const rootId = await rootSessionId();
-				if (!shouldContinue()) return;
-				if (rootId !== undefined && existing.history?.rootSessionId !== rootId) {
-					registry.setHistory(id, { rootSessionId: rootId }, sessionFile);
-				}
-				owned?.set(id, sessionFile);
-				transcripts.push({
-					id,
-					sessionFile,
-					createdAt: existing.createdAt,
-					lastActivity: existing.lastActivity,
-				});
+				await recordExistingTranscript(existing, sessionFile);
 			}
 		} else {
 			const expected = existing ?? null;
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, entry.name, entries)),
+				readPersistedAgentMetadata(sessionFile, nestedPatchFilesFor(dir, name, localEntries), storage),
 				rootSessionId(),
 			]);
 			if (!shouldContinue()) return;
-			// Metadata reads yield. A spawn may claim the id while this scan is
-			// inspecting the file; never replace that live generation with a
-			// transcript-derived parked ref.
-			const current = registry.get(id);
+			// A resume can claim the journal before its session is registered.
+			if (await takeLiveJournal(name, sessionFile)) continue;
+			// A spawn may claim the id while metadata is read: never replace it.
+			let current = registry.get(id);
+			// A scan or spawn can claim any candidate while metadata is read.
+			// Resolve again before attributing descendants to that candidate.
+			if (scoped && expected === null && current !== undefined && current.sessionFile !== sessionFile) {
+				id = scopedPersistedAgentId(registry, ownerId, fsId, sessionFile);
+				current = registry.get(id);
+			}
 			const stillUnclaimed = expected === null && !current;
 			const stillReplaceable =
 				expected !== null && current === expected && current.status === "parked" && current.session === null;
@@ -660,9 +891,9 @@ async function registerPersistedSubagentsFromDir(
 			if ((stillUnclaimed || stillReplaceable) && !(metadata.incomplete && !tombstoned)) {
 				const input = {
 					id,
-					displayName: id,
+					displayName: fsId,
 					kind: "sub" as const,
-					parentId: parentId ?? MAIN_AGENT_ID,
+					parentId: ownerId,
 					session: null,
 					sessionFile,
 					activity: metadata.activity,
@@ -670,6 +901,8 @@ async function registerPersistedSubagentsFromDir(
 					lastActivity: metadata.lastActivity,
 					history: { ...metadata.history, rootSessionId: rootId },
 					status: tombstoned ? ("aborted" as const) : ("parked" as const),
+					// Record before the registered event so a listener's kill finds the transcript's storage.
+					storage,
 				};
 				const vacated = stillUnclaimed || (expected !== null && registry.unregister(id, expected));
 				if (vacated && registry.registerIfAvailable(input, null)) {
@@ -684,21 +917,6 @@ async function registerPersistedSubagentsFromDir(
 				}
 			}
 		}
-		// A transcript stem is not proof of a child directory: "." and ".."
-		// revisit ancestors, and symlinks can point back into the same tree.
-		if (childDirectories.has(id)) {
-			await registerPersistedSubagentsFromDir(
-				registry,
-				path.join(dir, id),
-				id,
-				vibeOwned,
-				rootSessionId,
-				transcripts,
-				shouldContinue,
-				rootSessionFile,
-				owned,
-				onCopiedRef,
-			);
-		}
+		await registerChildrenOf(fsId, id);
 	}
 }

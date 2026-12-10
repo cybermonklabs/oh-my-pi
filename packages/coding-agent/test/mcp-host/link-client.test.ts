@@ -10,7 +10,7 @@ import {
 	unsubscribeFromResources,
 } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { type MCPElicitRequest, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
-import type { MCPElicitHandler } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { MCPElicitHandler, MCPToolDefinition } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { rejectionOf } from "../helpers/rejection";
 import { FakeHost, type FakeTunnel, type Message, metaOf, paramsOf, settled } from "./link-fake-host";
 
@@ -115,6 +115,29 @@ describe("modern MCP client operations", () => {
 		expect(connection.serverInfo).toEqual({ name: "fixture-server", version: "3.1.0", title: undefined });
 		expect(connection.capabilities).toEqual(DISCOVER.capabilities);
 		expect(connection.instructions).toBe("Use wisely.");
+	});
+
+	it("turns tool-only availability into real discovery before an ordinary client invokes a tool", async () => {
+		const seed: MCPToolDefinition[] = [{ name: "ping", inputSchema: { type: "object" } }];
+		const resolve = host.resolve.bind(host);
+		host.resolve = async spec => (spec.cacheOnly ? { seed } : resolve(spec));
+		const connection = await connect({ cacheOnly: true, catalogKey: "fixture-config" });
+		expect(await listTools(connection)).toEqual(seed);
+		expect(connection.catalogState).toBe("seed");
+		expect(connection.capabilities).toEqual({});
+		expect(host.tunnels).toEqual([]);
+		const calling = callTool(connection, "ping", { value: "first" });
+		const tunnel = await host.attached(1);
+		const list = await tunnel.next("tools/list");
+		expect(tunnel.sent.filter(message => message.method === "tools/call")).toEqual([]);
+		tunnel.push({ id: list.id, result: { tools: toolsListed("ping", "fresh") } });
+		const request = await tunnel.next("tools/call");
+		tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "verified" }] } });
+		expect(await calling).toMatchObject({ content: [{ type: "text", text: "verified" }] });
+		expect((await listTools(connection)).map(tool => tool.name)).toEqual(["ping", "fresh"]);
+		expect(connection.catalogState).toBe("discovered");
+		expect(connection.instructions).toBe("Use wisely.");
+		expect(tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
 	});
 
 	it("delivers stream notifications to the owner as the server sent them, keeping acknowledgements to itself", async () => {

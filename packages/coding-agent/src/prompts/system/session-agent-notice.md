@@ -6,6 +6,12 @@ Now available:
 - `{{ item.name }}`: {{ item.description }}
 {% endfor %}
 {% endif %}
+{% if updated %}
+Updated (this description replaces the earlier one):
+{% for item in updated %}
+- `{{ item.name }}`: {{ item.description }}
+{% endfor %}
+{% endif %}
 {% if removed %}
 No longer available; calls fail:
 {% for item in removed %}

@@ -4,7 +4,7 @@
  * the `/resume` selector run fullscreen before any session exists.
  */
 import * as path from "node:path";
-import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
+import { getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { SessionPickerOptions } from "../modes/view-model/apps/session-picker";
 import type {
 	SessionFamilyTreeLoader,
@@ -97,6 +97,6 @@ export async function selectSession<T extends SessionSelectorEntry>(
 			done: done.promise,
 		};
 	});
-	if (exit) process.exit(0);
+	if (exit) return postmortem.exitAfterCleanup(0);
 	return picked;
 }

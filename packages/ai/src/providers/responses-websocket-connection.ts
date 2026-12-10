@@ -1,5 +1,7 @@
 import type { IncomingMessage } from "node:http";
-import type { RawSseEvent } from "../types";
+import { assertModelCallAllowed } from "../model-call-guard";
+import type { Api, DispatchHold, Model, RawSseEvent } from "../types";
+import { dispatchWhenOpen, notifyRequestDispatched } from "../utils/dispatch-hold";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -46,7 +48,15 @@ export interface ResponsesWebSocketTimeouts {
 	idleTimeoutMs?: number;
 }
 
-export type ResponsesWebSocketExchange = { send: Record<string, unknown> } | { receive: true };
+/**
+ * What {@link ResponsesWebSocketConnection.streamRequest} does: put a frame on the wire for `model`, or read a
+ * response the server already started. `hold` is the caller's dispatch hold, awaited after the request-debug
+ * dump; the frame goes out in the same synchronous step as the hold's last check and the read of `model`'s
+ * model-call guards.
+ */
+export type ResponsesWebSocketExchange =
+	| { send: Record<string, unknown>; model: Model<Api>; hold?: DispatchHold }
+	| { receive: true };
 
 export interface ResponsesWebSocketControlFrames {
 	consume(frame: Record<string, unknown>): boolean | Error;
@@ -140,6 +150,11 @@ export class ResponsesWebSocketConnection {
 	#lastInboundAt = 0;
 	#lastPingAt = 0;
 	#lastSeenResponseId?: string;
+	/**
+	 * Observer reports for inbound frames that arrived while {@link sendControl}
+	 * was handing a frame to the socket; set only during that call.
+	 */
+	#reportsAfterSend?: (() => void)[];
 
 	constructor(options: ResponsesWebSocketConnectionOptions) {
 		this.#options = options;
@@ -367,11 +382,11 @@ export class ResponsesWebSocketConnection {
 			const payload = typeof data === "string" ? data : "";
 			const raw = [`: ws ← (parse-error: ${reason})`];
 			if (payload) raw.push(`data: ${payload}`);
-			notifyRawSseEvent(this.#streamObserver, { event: "parse_error", data: payload, raw });
+			this.#reportInbound(observer => notifyRawSseEvent(observer, { event: "parse_error", data: payload, raw }));
 			this.#push(new ResponsesWebSocketTransportError("protocol", "stream", String(error), { cause: error }));
 			return;
 		}
-		notifyFrame(this.#streamObserver, parsed, text, "←");
+		this.#reportInbound(observer => notifyFrame(observer, parsed, text, "←"));
 		const control = this.#options.controlFrames?.consume(parsed);
 		if (control instanceof Error) {
 			if (this.#activeRequest) this.#push(control);
@@ -380,6 +395,12 @@ export class ResponsesWebSocketConnection {
 		if (!control) this.#push(parsed);
 	}
 
+	/**
+	 * Streams one request over the socket. `onOwned` runs when the request takes the socket: for a read (an attach),
+	 * at once; for a send, in the step its frame goes out, so a frame the model-call guards hold (or an abort or a
+	 * failed request dump before it) takes nothing the socket holds for its next frame, such as Codex's accepted
+	 * steering.
+	 */
 	async *streamRequest(
 		exchange: ResponsesWebSocketExchange,
 		timeouts: ResponsesWebSocketTimeouts,
@@ -402,7 +423,7 @@ export class ResponsesWebSocketConnection {
 				"aborted",
 			);
 		try {
-			onOwned?.();
+			if (!("send" in exchange)) onOwned?.();
 			this.#streamObserver = observer;
 			if ("send" in exchange) this.#dropStaleFrames();
 			signal?.addEventListener("abort", onAbort, { once: true });
@@ -420,7 +441,22 @@ export class ResponsesWebSocketConnection {
 				this.#debugResponseLog = debugSession
 					? await debugSession.openResponseLog("WebSocket 101 Switching Protocols", this.#handshakeHeaders)
 					: undefined;
-				this.sendControl(exchange.send);
+				// The debug dump above outlasts a `/pause` engaged while it runs, and
+				// this frame is what the provider bills. It goes out in the same
+				// synchronous step as the hold's last check, so a pause landing after
+				// the hold answered still stops it. The model-call guards are read in
+				// that step too: the dump and the hold can outlast the caller's own
+				// read, and a resend (a stale anchor's complete replay) has none of its
+				// own. A held frame is not sent, and the request fails with the hold's
+				// error; it takes nothing the socket holds for its next frame
+				// (`onOwned`), which the request whose frame does go out takes.
+				const frame = exchange.send;
+				const model = exchange.model;
+				await dispatchWhenOpen(exchange.hold, signal, () => {
+					assertModelCallAllowed(model);
+					onOwned?.();
+					this.sendControl(frame, exchange.hold);
+				});
 			}
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();
@@ -505,25 +541,53 @@ export class ResponsesWebSocketConnection {
 		}
 	}
 
-	sendControl(frame: Record<string, unknown>): void {
+	/**
+	 * Hand `frame` to the socket, then tell the raw-stream observer of it.
+	 * Callers run this in the same synchronous step as a dispatch hold's last
+	 * check, and the observer is caller code: told before the send, it could
+	 * close the gate on a frame that goes out anyway, and it would hear of a
+	 * frame the socket then refused. A send that throws tells it nothing.
+	 */
+	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold): void {
 		const payload = JSON.stringify(frame);
-		notifyFrame(this.#streamObserver, frame, payload, "→");
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
 			throw new ResponsesWebSocketTransportError("unavailable", "stream", "websocket connection is unavailable", {
 				cause: this.#closedError?.cause,
 			});
 		}
+		const arrived: (() => void)[] = [];
+		this.#reportsAfterSend = arrived;
 		try {
-			socket.send(payload);
-		} catch (error) {
-			throw new ResponsesWebSocketTransportError(
-				"send",
-				"stream",
-				`websocket send failed: ${error instanceof Error ? error.message : String(error)}`,
-				{ cause: error },
-			);
+			try {
+				socket.send(payload);
+			} catch (error) {
+				throw new ResponsesWebSocketTransportError(
+					"send",
+					"stream",
+					`websocket send failed: ${error instanceof Error ? error.message : String(error)}`,
+					{ cause: error },
+				);
+			}
+			notifyRequestDispatched(dispatch);
+			notifyFrame(this.#streamObserver, frame, payload, "→");
+		} finally {
+			this.#reportsAfterSend = undefined;
+			for (const report of arrived) report();
 		}
+	}
+
+	/**
+	 * Tell the raw-stream observer of an inbound frame. One that arrives while
+	 * {@link sendControl} is handing a frame to the socket is told right after
+	 * that frame instead: a socket that delivers its reply within `send` must
+	 * not have the reply reported before the frame it answers.
+	 */
+	#reportInbound(notify: (observer: (event: RawSseEvent) => void) => void): void {
+		const observer = this.#streamObserver;
+		if (!observer) return;
+		if (this.#reportsAfterSend) this.#reportsAfterSend.push(() => notify(observer));
+		else notify(observer);
 	}
 
 	#retire(error: ResponsesWebSocketTransportError, reason: string): void {

@@ -3,6 +3,7 @@ import { type ConfiguredThinkingLevel } from "../../utils/render-utils";
 import type { StructuredSubagentOutput } from "../../task/task-details";
 import { type JobWidgetView } from "./job-widget";
 import type { IrcDeliveryReceipt } from "../../irc/irc-types";
+import type { EvalHeldAgentResult } from "./eval";
 
 /** Whether a wait snapshot contains only running jobs and no cancellations. */
 export function isWaitingPollDetails(details: unknown): boolean {
@@ -80,6 +81,8 @@ export interface JobSnapshot {
 	 * turn's output; undefined where the body does not report it.
 	 */
 	agentOutputPublished?: boolean;
+	/** Subagents whose results this settled job hands over with its own (a work pool's workers). */
+	agentResults?: EvalHeldAgentResult[];
 }
 
 /** Outcome of cancelling one background job. */

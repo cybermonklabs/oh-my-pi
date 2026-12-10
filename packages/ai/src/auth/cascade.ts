@@ -477,7 +477,12 @@ export class KeyCascade implements KeysApi {
 		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
 		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
 		if (apiKey === undefined) return undefined;
-		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
+		return {
+			apiKey,
+			credentialId,
+			credentialType: "api_key",
+			...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
+		};
 	}
 
 	/**
@@ -513,7 +518,7 @@ export class KeyCascade implements KeysApi {
 			// As on the ordinary environment path: the request is not
 			// OAuth-authenticated, so the session's OAuth pin must not attribute it.
 			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
-			return { apiKey: envKey };
+			return { apiKey: envKey, credentialType: this.#envCredentialType(provider, envKey) };
 		}
 
 		const storedKey = await this.#deps.selector.selectServiceTierApiKey(
@@ -603,6 +608,8 @@ export class KeyCascade implements KeysApi {
 			return {
 				apiKey: oauthResolved.apiKey,
 				credentialId,
+				credentialType: "oauth",
+				...(credential.loginProvider ? { loginProvider: credential.loginProvider } : {}),
 				...(credentialId !== undefined && credential.access ? { oauthAccess: credential.access } : {}),
 				...(credentialId !== undefined ? { oauthIdentity } : {}),
 				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
@@ -610,10 +617,7 @@ export class KeyCascade implements KeysApi {
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
-			throw new AIError.MissingApiKeyError(
-				provider,
-				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,
-			);
+			throw new AIError.AccountPoolUnavailableError(provider, sessionId);
 		}
 		const loginApiKey = await this.#selectStoredApiKey(
 			provider,
@@ -634,7 +638,13 @@ export class KeyCascade implements KeysApi {
 		}
 
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return this.#unstoredKey(provider, envKey, options);
+		if (envKey) {
+			const resolved = this.#unstoredKey(provider, envKey, options);
+			if (resolved && envKey !== AUTHENTICATED_SENTINEL) {
+				resolved.credentialType = this.#envCredentialType(provider, envKey);
+			}
+			return resolved;
+		}
 		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,
@@ -644,6 +654,12 @@ export class KeyCascade implements KeysApi {
 		if (storedApiKey) return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, storedApiKey);
 		if (oauthRefreshFailure) throw oauthRefreshFailure;
 		return undefined;
+	}
+
+	/** An env bearer is OAuth when it came from one of the provider's OAuth-token env vars. */
+	#envCredentialType(provider: string, envKey: string): "oauth" | "api_key" {
+		const oauthTokenEnv = authPolicyFor(provider)?.oauthTokenEnv;
+		return oauthTokenEnv?.some(name => $env[name]?.trim() === envKey.trim()) ? "oauth" : "api_key";
 	}
 
 	/**

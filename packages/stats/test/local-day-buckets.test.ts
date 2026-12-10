@@ -15,9 +15,11 @@ const at = (iso: string) => Date.parse(iso);
  */
 async function expectServerDaySeries(tz: string, timestamps: number[], expected: number[][]) {
 	using temp = TempDir.createSync("@pi-stats-local-day-");
-	// Stats DB location follows PI_CONFIG_DIR / XDG_DATA_HOME, so isolate both.
+	// Keep the stats DB under this fixture's PI_CONFIG_DIR, not the preload's config root or XDG paths.
 	const env = { ...process.env, PI_CONFIG_DIR: path.relative(os.homedir(), temp.join("config")), TZ: tz };
-	for (const key of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete env[key];
+	for (const key of ["OMP_CONFIG_ROOT", "OMP_DOWNLOAD_ROOT", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) {
+		delete env[key];
+	}
 	const probe = path.join(import.meta.dir, "helpers/local-day-series-probe.ts");
 	const child = Bun.spawn([process.execPath, probe, temp.path(), JSON.stringify(timestamps)], {
 		env,

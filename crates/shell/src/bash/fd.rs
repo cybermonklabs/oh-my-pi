@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::bash::{
-	fs::{File, FileKind},
+	fs::{File, FileKind, Mark},
 	host::{OsHandle, StdFd},
 	mem::MemFile,
 };
@@ -280,6 +280,33 @@ impl FdRef {
 		}
 	}
 
+	/// Write a prefix of `buf`, with its chunk's [`Mark`]
+	/// ([`File::poll_write_marked`]).
+	pub fn poll_write_marked(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_write_marked(cx, buf),
+			None => Poll::Ready(Err(bad_fd())),
+		}
+	}
+
+	/// [`Self::poll_write_marked`] with a known execution identity
+	/// ([`File::poll_write_marked_tagged`]).
+	pub fn poll_write_marked_tagged(
+		&self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+		tag: crate::bash::ids::CmdTag,
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_write_marked_tagged(cx, buf, Some(tag)),
+			None => Poll::Ready(Err(bad_fd())),
+		}
+	}
+
 	/// Attribute successful visible writes to `tag` using a trace-only heap
 	/// wrapper. Non-observed handles are returned unchanged; retagging
 	/// replaces rather than nests wrappers. Shared-description identity,
@@ -361,6 +388,23 @@ impl FdRef {
 		}
 	}
 
+	/// Wait until the writes the file took are out ([`File::poll_settle`]).
+	pub fn poll_settle(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_settle(cx),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
+	/// Wait until this writer's chunks are out, with their first error
+	/// ([`File::poll_settle_marked`]).
+	pub fn poll_settle_marked(&self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		match self.0.state.lock().file() {
+			Some(f) => f.poll_settle_marked(cx, marks),
+			None => Poll::Ready(Ok(())),
+		}
+	}
+
 	/// Kind of the underlying object; `None` when closed or lost.
 	pub fn kind(&self) -> Option<FileKind> {
 		self.0.state.lock().file_ref().map(File::kind)
@@ -413,6 +457,46 @@ impl FdRef {
 	}
 }
 
+/// One pollable fd write that is done only once the chunk it handed off is
+/// out ([`File::poll_settle_marked`]), so its result is that chunk's. The
+/// call holds the descriptor it wrote to, so a later fd-table change cannot
+/// send its settle elsewhere. Dropping the call drops its result, not the
+/// write it handed off.
+#[derive(Default)]
+pub struct WriteCall {
+	/// The descriptor, byte count and mark of a write whose settle is
+	/// pending.
+	taken: Option<(FdRef, usize, Option<Mark>)>,
+}
+
+impl WriteCall {
+	/// Write a prefix of `bytes` to `file` and settle it: the count written,
+	/// or the write's or its chunk's error. After `Pending` from the settle,
+	/// the next poll only finishes that write (`file` and `bytes` are not
+	/// used again until it has).
+	pub(crate) fn poll(
+		&mut self,
+		cx: &mut Context<'_>,
+		file: &FdRef,
+		bytes: &[u8],
+	) -> Poll<io::Result<usize>> {
+		if let Some((held, n, mark)) = &self.taken {
+			let result = std::task::ready!(held.poll_settle_marked(cx, mark.as_slice()));
+			let n = *n;
+			self.taken = None;
+			return Poll::Ready(result.map(|()| n));
+		}
+		let (n, mark) = std::task::ready!(file.poll_write_marked(cx, bytes))?;
+		match file.poll_settle_marked(cx, mark.as_slice()) {
+			Poll::Ready(result) => Poll::Ready(result.map(|()| n)),
+			Poll::Pending => {
+				self.taken = Some((file.clone(), n, mark));
+				Poll::Pending
+			},
+		}
+	}
+}
+
 /// Trace-only forwarding descriptor. Its base is always an unwrapped
 /// visible capture, so retagging cannot build a chain of wrappers.
 struct TaggedOutput {
@@ -442,6 +526,33 @@ impl File for TaggedOutput {
 
 	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.base.poll_flush(cx)
+	}
+
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self.base.poll_write_marked_tagged(cx, bytes, self.tag)
+	}
+
+	fn poll_write_marked_tagged(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+		tag: Option<crate::bash::ids::CmdTag>,
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self
+			.base
+			.poll_write_marked_tagged(cx, bytes, tag.unwrap_or(self.tag))
+	}
+
+	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.base.poll_settle(cx)
+	}
+
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		self.base.poll_settle_marked(cx, marks)
 	}
 
 	fn seek(&mut self, pos: crate::bash::fs::SeekFrom) -> io::Result<u64> {

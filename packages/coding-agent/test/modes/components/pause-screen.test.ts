@@ -21,6 +21,7 @@ import { VibeWaitTool } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { Settings } from "../../../src/config/settings";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import { vibeParent } from "../../helpers/Ucodingagen20";
@@ -379,6 +380,156 @@ describe("pause screen", () => {
 			await run.done; // must resolve immediately, not park
 			expect(run.ctx.shell.overlays.open()).toBe(false);
 			expect(agentPauseGate.paused).toBe(true); // foreign pause not stolen
+		} finally {
+			run.term.dispose();
+		}
+	});
+
+	it("keeps the gate closed until the terminal accepts the dismissal", async () => {
+		const run = startPause();
+		const painted = Promise.withResolvers<void>();
+		const accepted = Promise.withResolvers<void>();
+		Object.defineProperty(run.ctx.shell, "host", {
+			configurable: true,
+			value: {
+				async renderAccepted() {
+					run.term.render();
+					painted.resolve();
+					await accepted.promise;
+				},
+			},
+		});
+		try {
+			run.term.press("enter");
+			await painted.promise;
+			expect(run.ctx.shell.overlays.open()).toBe(false);
+			expect(agentPauseGate.paused).toBe(true);
+			accepted.resolve();
+			await run.done;
+			expect(agentPauseGate.paused).toBe(false);
+		} finally {
+			accepted.resolve();
+			run.term.dispose();
+		}
+	});
+
+	it("repaints after a close failure and releases the gate even when that paint fails", async () => {
+		const run = startPause();
+		const overlay = run.ctx.shell.overlays.top()!;
+		const close = overlay.close.bind(overlay);
+		vi.spyOn(overlay, "close").mockImplementation(() => {
+			close();
+			throw new Error("focus restore failed");
+		});
+		let painted = false;
+		Object.defineProperty(run.ctx.shell, "host", {
+			configurable: true,
+			value: {
+				async renderAccepted() {
+					painted = true;
+					run.term.render();
+					throw new Error("paint failed");
+				},
+			},
+		});
+		try {
+			run.term.press("enter");
+			await expect(run.done).rejects.toThrow("paint failed");
+			expect(painted).toBe(true);
+			expect(run.ctx.shell.overlays.open()).toBe(false);
+			expect(agentPauseGate.paused).toBe(false);
+		} finally {
+			run.term.dispose();
+		}
+	});
+
+	it.each(["\x1b[27;1;32~", "\x1b[27;1;13~", "\x1b[32u", "\x1b[13u"])(
+		"resumes on the decoded resume key %j",
+		async raw => {
+			const run = startPause();
+			try {
+				for (const event of decodeInput(raw)) run.ctx.shell.input(event);
+				await run.done;
+				expect(agentPauseGate.paused).toBe(false);
+			} finally {
+				run.term.dispose();
+			}
+		},
+	);
+
+	it.each([
+		["paste alone", "\x1b[200~ \r\x03\x1b[201~", [{ type: "paste", paste: { text: " \r\x03" } }], "\r"],
+		[
+			"paste with trailing Enter in the same read",
+			"\x1b[200~pasted text\x1b[201~\r",
+			[
+				{ type: "paste", paste: { text: "pasted text" } },
+				{ type: "key", key: { id: "enter", kind: "press", afterPaste: true } },
+			],
+			"\r",
+		],
+		["Kitty Enter release", "\x1b[13;1:3u", [{ type: "key", key: { id: "enter", kind: "release" } }], "\x1b[13;1:1u"],
+		["Kitty Space release", "\x1b[32;1:3u", [{ type: "key", key: { id: "space", kind: "release" } }], "\x1b[32;1:1u"],
+		[
+			"Kitty Ctrl+C release",
+			"\x1b[99;5:3u",
+			[{ type: "key", key: { id: "ctrl+c", kind: "release" } }],
+			"\x1b[99;5:1u",
+		],
+	] as const)(
+		"keeps holding without forwarding %s until a later deliberate press",
+		async (_name, raw, expected, resume) => {
+			const run = startPause();
+			const composerKey = vi.spyOn(run.ctx.composer.field.handlers, "onKey");
+			const composerPaste = vi.spyOn(run.ctx.composer.field.handlers, "onPaste");
+			const unhandledKey = vi.fn(() => false);
+			const removeGlobalKey = run.ctx.addGlobalKeyHandler(unhandledKey);
+			run.ctx.composer.setText("unsent draft");
+			try {
+				const events = decodeInput(raw, { kitty: true });
+				expect(events).toMatchObject(expected);
+				for (const event of events) run.ctx.shell.input(event);
+				await Promise.resolve();
+				expect(run.ctx.shell.overlays.open()).toBe(true);
+				expect(agentPauseGate.paused).toBe(true);
+				expect(composerKey).not.toHaveBeenCalled();
+				expect(composerPaste).not.toHaveBeenCalled();
+				expect(unhandledKey).not.toHaveBeenCalled();
+				expect(run.ctx.composer.text()).toBe("unsent draft");
+
+				const resumeEvents = decodeInput(resume, { kitty: true });
+				expect(resumeEvents).toMatchObject([{ type: "key", key: { kind: "press" } }]);
+				for (const event of resumeEvents) {
+					if (event.type === "key") expect(event.key.afterPaste).toBeUndefined();
+					run.ctx.shell.input(event);
+				}
+				await run.done;
+				expect(run.ctx.shell.overlays.open()).toBe(false);
+				expect(agentPauseGate.paused).toBe(false);
+				expect(composerKey).not.toHaveBeenCalled();
+				expect(composerPaste).not.toHaveBeenCalled();
+				expect(unhandledKey).not.toHaveBeenCalled();
+				expect(run.ctx.composer.text()).toBe("unsent draft");
+			} finally {
+				removeGlobalKey();
+				composerKey.mockRestore();
+				composerPaste.mockRestore();
+				if (run.ctx.shell.overlays.open()) run.term.press("enter");
+				await run.done;
+				run.term.dispose();
+			}
+		},
+	);
+
+	it("keeps holding for arrows, mouse input, pastes and modified space", async () => {
+		const run = startPause();
+		try {
+			for (const raw of ["\x1b[A", "\x1b[<0;10;5M", "\x1b[200~ \x1b[201~", "\x1b[27;2;32~"]) {
+				for (const event of decodeInput(raw)) run.ctx.shell.input(event);
+				expect(agentPauseGate.paused).toBe(true);
+			}
+			run.term.press("escape");
+			await run.done;
 		} finally {
 			run.term.dispose();
 		}

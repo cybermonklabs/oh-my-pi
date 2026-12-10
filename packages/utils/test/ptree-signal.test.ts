@@ -99,6 +99,33 @@ describe("ptree signal abort handling", () => {
 		expect(child.exitReason).toBeInstanceOf(AbortError);
 	});
 
+	it.each(["kill", "dispose"] as const)(
+		"does not trigger unhandledRejection when %s ends the process before anyone waits",
+		async how => {
+			const child = await expectNoUnhandledRejection(async () => {
+				const child = spawn(IDLE);
+				// The child must be running when the kill lands; a child that never started would pass the
+				// abort checks below too, so the test reads its first line before it kills it.
+				try {
+					const reader = child.stdout.getReader();
+					const first = await reader.read();
+					reader.releaseLock();
+					expect(new TextDecoder().decode(first.value)).toContain("ready");
+				} catch (error) {
+					// A child that fails the readiness check must not outlive the test.
+					child[Symbol.dispose]();
+					await child.proc.exited;
+					throw error;
+				}
+				if (how === "kill") child.kill(new AbortError(new Error("stop"), ""));
+				else child[Symbol.dispose]();
+				await child.proc.exited;
+				return child;
+			});
+			expect(await child.wait().catch((error: unknown) => error)).toBeInstanceOf(AbortError);
+		},
+	);
+
 	// Collection starts only after root exit and stderr EOF detached the signal listener, so the read must re-arm
 	// cancellation for inherited pipes; without a detached group, reader cutoff alone must release wait().
 	it.skipIf(onWindows).each([false, true])(

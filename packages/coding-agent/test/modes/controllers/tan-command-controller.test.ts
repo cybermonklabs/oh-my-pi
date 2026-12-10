@@ -1,25 +1,38 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import {
+	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
+	AsyncJobManager,
+	type AsyncJobRegisterOptions,
+	type AsyncJobRunResult,
+} from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionPathEntry, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { plainTurnAbortReason, turnAbortKind } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { defaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { assistantMessage } from "../../helpers/tcodingagen17";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 interface CapturedJobRunContext {
 	jobId: string;
@@ -69,7 +82,13 @@ function createCloneStub(overrides: CloneOptions = {}) {
 	const listeners = new Set<(event: TanSessionEvent) => void>();
 	const activeToolNames = overrides.activeToolNames ?? ["read", "bash"];
 	const clone = {
-		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
+		agent: {
+			appendMessage,
+			state: { messages },
+			inheritToolDescriptions: vi.fn(),
+			pruneToolDescriptions: false,
+			intentTracing: false,
+		},
 		sessionManager: overrides.sessionManager,
 		setTodoPhases: vi.fn(),
 		getActiveToolNames: vi.fn(() => activeToolNames),
@@ -131,6 +150,16 @@ interface ContextOptions {
 	extensionPaths?: unknown;
 	messages?: AgentMessage[];
 	generateTitle?: (context: string) => Promise<string | null>;
+	/** The prompt the parent sends now: its base, unless a per-turn `before_agent_start` override replaced it. */
+	systemPrompt?: string[];
+	/** The parent's committed base prompt with the sources and request switches recorded beside it. */
+	baseSystemPromptState?: {
+		systemPrompt: string[];
+		sources: unknown;
+		pruneToolDescriptions: boolean;
+		intentTracing: boolean;
+	};
+	settings?: Settings;
 }
 
 function createContext(overrides: ContextOptions = {}) {
@@ -156,11 +185,19 @@ function createContext(overrides: ContextOptions = {}) {
 		asyncJobManager: { register },
 		sessionId: "parent-session",
 		configuredThinkingLevel: vi.fn(() => undefined),
-		systemPrompt: ["system prompt"],
+		systemPrompt: overrides.systemPrompt ?? ["system prompt"],
+		baseSystemPromptState: overrides.baseSystemPromptState ?? {
+			systemPrompt: ["system prompt"],
+			sources: undefined,
+			pruneToolDescriptions: false,
+			intentTracing: false,
+		},
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => []),
 		modelRegistry: { authStorage: { marker: "auth" } },
+		// The clone must share the root's cyber-policy closure.
+		cyberPolicyClosure: { marker: "root-closure" },
 		preparedExtensions: overrides.preparedExtensions,
 		effectiveExtensionRoots: overrides.effectiveExtensionRoots,
 		extensionPaths: overrides.extensionPaths,
@@ -175,6 +212,7 @@ function createContext(overrides: ContextOptions = {}) {
 	const getSessionId = vi.fn(() => "parent-local-session");
 	const sessionManager = {
 		getHeader: vi.fn(() => undefined),
+		getStorage: vi.fn(() => defaultSessionStorage()),
 		getSessionFile: vi.fn(() => parentFile),
 		getCwd: vi.fn(() => tempDir.path()),
 		getSessionDir: vi.fn(() => tempDir.path()),
@@ -193,7 +231,7 @@ function createContext(overrides: ContextOptions = {}) {
 		session,
 		sessionManager,
 		eventBus,
-		settings: Settings.isolated({ "task.enableLsp": true }),
+		settings: overrides.settings ?? Settings.isolated({ "task.enableLsp": true }),
 		showStatus: vi.fn(),
 		showWarning: vi.fn(),
 		showError: vi.fn(),
@@ -274,7 +312,7 @@ describe("TanCommandController", () => {
 			harness.parentFile,
 			harness.tempDir.path(),
 			harness.parentArtifactsDir,
-			undefined,
+			defaultSessionStorage(),
 			{
 				trigger: "tan",
 				copyArtifacts: false,
@@ -427,7 +465,15 @@ describe("TanCommandController", () => {
 	it.each([
 		[
 			"prepared extensions",
-			[{ path: "/ext/provider.ts", resolvedPath: "/ext/provider.ts", factory: null, error: null }],
+			[
+				{
+					path: "/ext/provider.ts",
+					scope: "explicit",
+					resolvedPath: "/ext/provider.ts",
+					factory: null,
+					error: null,
+				},
+			],
 		],
 		["an empty prepared list", []],
 	] as [string, PreparedExtension[]][])(
@@ -439,7 +485,7 @@ describe("TanCommandController", () => {
 				configured: [],
 				configuredLevel: "user",
 			};
-			const extensionPaths = ["/ext/provider.ts"];
+			const extensionPaths: ExtensionPathEntry[] = [{ path: "/ext/provider.ts", scope: "explicit" }];
 			const tan = await dispatch("chase the tangent", {
 				context: { preparedExtensions: prepared, effectiveExtensionRoots, extensionPaths },
 			});
@@ -451,6 +497,36 @@ describe("TanCommandController", () => {
 			expect(opts?.disableExtensionDiscovery).toBe(true);
 		},
 	);
+
+	it("collapses an empty prepared-extensions list to undefined so the child selects the path fallback", async () => {
+		// `[]` is truthy: if forwarded verbatim the child would bind an empty
+		// factory list and skip the populated path fallback, then prune the shared
+		// registry from an empty source set — the exact failure the fix prevents.
+		const effectiveExtensionRoots: EffectiveExtensionRoots = {
+			explicit: ["/ext/provider.ts"],
+			mode: "explicit-only",
+			configured: [],
+			configuredLevel: "user",
+		};
+		const extensionPaths: ExtensionPathEntry[] = [{ path: "/ext/provider.ts", scope: "explicit" }];
+		const harness = createContext({ preparedExtensions: [], effectiveExtensionRoots, extensionPaths });
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const { clone } = createCloneStub({ lastAssistantText: "done" });
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: clone } as unknown as CreateAgentSessionResult;
+		});
+		const controller = new TanCommandController(harness.ctx);
+
+		await controller.start("chase the tangent");
+		const capturedRun = harness.capturedRun;
+		if (!capturedRun) throw new Error("run function was not captured");
+		await capturedRun({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
+
+		expect(capturedOptions?.preloadedPreparedExtensions).toBeUndefined();
+		expect(capturedOptions?.preloadedExtensionPaths).toEqual(extensionPaths);
+	});
 
 	it("aborts the cloned agent when the background job signal aborts", async () => {
 		const promptStarted = Promise.withResolvers<void>();
@@ -478,6 +554,8 @@ describe("TanCommandController", () => {
 				providerPromptCacheKey: "parent-session",
 				parentTaskPrefix: tan.harness.agentId,
 				agentDisplayName: "tan",
+				// The clone forks the transcript: the root's hold holds it, and its refusal holds the root.
+				cyberPolicyClosure: { marker: "root-closure" },
 			}),
 		);
 	});
@@ -497,6 +575,42 @@ describe("TanCommandController", () => {
 		expect(opts?.providerSessionId).toMatch(/^parent-session:tan:/);
 	});
 
+	// Regression: the clone copied the committed base while a per-turn override replaced it, unlike the prompt the
+	// parent sends, and paired the copy with the base's sources and request switches.
+	it.each([
+		["its base", ["system prompt"], true],
+		["a per-turn override", ["overridden prompt"], false],
+	] as [string, string[], boolean][])(
+		"copies the parent's prompt as sent while it sends %s, paired with the base's sources and switches only for the base",
+		async (_label, asSent, pairsBase) => {
+			const sources = { blocks: ["system prompt"], sources: [] };
+			const tan = await dispatch("follow the tangent", {
+				context: {
+					systemPrompt: asSent,
+					baseSystemPromptState: {
+						systemPrompt: ["system prompt"],
+						sources,
+						pruneToolDescriptions: true,
+						intentTracing: true,
+					},
+				},
+			});
+			await tan.run();
+			const opts = tan.created();
+			expect(opts?.systemPrompt).toEqual(asSent);
+			if (pairsBase) {
+				expect(opts?.systemPromptRequestSwitches).toMatchObject({
+					pruneToolDescriptions: true,
+					intentTracing: true,
+				});
+				expect(opts?.systemPromptSources as unknown).toBe(sources);
+			} else {
+				expect(opts?.systemPromptRequestSwitches).toBeUndefined();
+				expect(opts?.systemPromptSources).toBeUndefined();
+			}
+		},
+	);
+
 	it("parks the finished tan in the registry so it stays visible in the Agent Hub", async () => {
 		const appendSessionInit = vi.fn();
 		const registry = AgentRegistry.global();
@@ -511,6 +625,7 @@ describe("TanCommandController", () => {
 			task: "park me",
 			tools: ["read", "bash"],
 			mountedTools: [],
+			spawns: "*",
 		});
 		// Parked (not unregistered) before dispose; the hub reads its transcript from the session file.
 		expect(setStatus).toHaveBeenCalledWith(tan.harness.agentId, "parked");
@@ -558,6 +673,28 @@ describe("TanCommandController", () => {
 		const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
 		expect(await Bun.file(published).text()).toBe(report);
 	});
+
+	it.each([true, false])(
+		"applies the owner's secret masking setting (%s) to its published report only",
+		async maskOn => {
+			const secret = "synthetic-tan-api-key-4821";
+			const report = `Deploy with ${secret}.`;
+			const tan = await dispatch("review the deployment", {
+				context: { settings: Settings.isolated({ "secrets.maskSessionStore": maskOn }) },
+				clone: { lastAssistantText: report },
+			});
+			vi.spyOn(storeMask, "processSessionStoreMasker").mockReturnValue(
+				new storeMask.SessionStoreMasker({
+					env: () => ({ TAN_API_KEY: secret }),
+					agentDir: tan.harness.tempDir.path(),
+				}),
+			);
+
+			expect(await tan.run()).toEqual({ text: report, agentOutputPublished: true });
+			const published = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`);
+			expect(await Bun.file(published).text()).toBe(maskOn ? "Deploy with [REDACTED:env:TAN_API_KEY]." : report);
+		},
+	);
 
 	// Regression: id allocation skips `.json` files, so an orphan `<id>.json` paired with the
 	// published `<id>.md` and `agent://<id>/<field>` answered with another agent's data.
@@ -722,5 +859,100 @@ describe("TanCommandController", () => {
 			);
 			expect(requests).toHaveLength(1);
 		});
+	});
+});
+
+describe("TanCommandController: the jobs a tan's clone owns", () => {
+	/**
+	 * Runs a tan whose clone (a session on the job manager, as the parent's is) starts a job it
+	 * owns in its turn, as its eval `agent()` handle or background `task` does, and resolves with
+	 * the reason that job aborted with. `endTan` ends the tan's job while the tan waits on the
+	 * clone's job; without it, the clone acknowledged its job's delivery, so the tan finishes
+	 * without waiting for it.
+	 */
+	async function cloneJobAbortReason(endTan?: (tan: AbortController) => void): Promise<unknown> {
+		const harness = createContext({ activeToolNames: [], enabledToolNames: [] });
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const bundledModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundledModel) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5 model");
+		const manager = new AsyncJobManager({});
+		const authStorage = createInMemoryAuthStorage();
+		const jobRunning = Promise.withResolvers<void>();
+		const abortReason = Promise.withResolvers<unknown>();
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const cloneId = options?.agentId;
+			const clone = new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					initialState: { model: bundledModel, systemPrompt: ["test"], tools: [] },
+					streamFn: createMockModel({ handler: () => ({ content: ["ok"] }) }).stream,
+				}),
+				sessionManager: SessionManager.inMemory(harness.tempDir.path()),
+				settings: Settings.isolated(),
+				modelRegistry: new ModelRegistry(authStorage, path.join(harness.tempDir.path(), "models.yml")),
+				asyncJobManager: manager,
+				agentId: cloneId,
+			});
+			// The clone's tools and its model's turn are not under test: its turn only starts the job.
+			vi.spyOn(clone, "setActiveToolPresentation").mockResolvedValue();
+			vi.spyOn(clone, "prompt").mockImplementation(async () => {
+				const jobId = manager.register(
+					"task",
+					"Reader",
+					async ({ signal }) => {
+						const aborted = Promise.withResolvers<void>();
+						signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+						jobRunning.resolve();
+						await aborted.promise;
+						abortReason.resolve(signal.reason);
+						return "ended";
+					},
+					{ ownerId: cloneId, agentId: "Reader" },
+				);
+				if (!endTan) manager.acknowledgeDeliveries([jobId]);
+				return true;
+			});
+			return { session: clone } as unknown as CreateAgentSessionResult;
+		});
+		try {
+			await new TanCommandController(harness.ctx).start("chase the tangent");
+			const run = harness.capturedRun;
+			if (!run) throw new Error("run function was not captured");
+			const tan = new AbortController();
+			const result = run({ jobId: "job-123", signal: tan.signal, reportProgress: async () => {} });
+			if (endTan) {
+				await jobRunning.promise;
+				endTan(tan);
+			}
+			await result.catch(() => {});
+		} finally {
+			// A job the clone's dispose left running ends here, with the manager's shutdown reason.
+			await manager.dispose({ timeoutMs: 1000 });
+			authStorage.close();
+		}
+		return abortReason.promise;
+	}
+
+	it("stops them when the tan's job is stopped", async () => {
+		// If this regresses, a cancelled `/tan` cuts its clone's jobs off: their subagents are parked with their
+		// turns, as a process exit leaves them, instead of stopping with the tan the user stopped.
+		const reason = await cloneJobAbortReason(tan => tan.abort(plainTurnAbortReason("stop")));
+		expect(reason).not.toBe(ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+		expect(turnAbortKind(reason)).toBe("stop");
+	});
+
+	it("cuts them off when the parent's shutdown ends the tan's job", async () => {
+		// If this regresses, the parent's shutdown stops the clone's jobs: their subagents end as stopped work
+		// instead of being parked, as every job a shutdown cuts off is.
+		const reason = await cloneJobAbortReason(tan => tan.abort(ASYNC_JOB_MANAGER_SHUTDOWN_REASON));
+		expect(reason).toBe(ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+	});
+
+	it("stops the jobs its clone still owns when the tan finishes", async () => {
+		// If this regresses, a finished tan cuts off the jobs its clone did not wait on: their subagents are
+		// parked with their turns, as a process exit leaves them, instead of stopping with the finished tan.
+		const reason = await cloneJobAbortReason();
+		expect(reason).not.toBe(ASYNC_JOB_MANAGER_SHUTDOWN_REASON);
+		expect(turnAbortKind(reason)).toBe("stop");
 	});
 });

@@ -5,6 +5,7 @@
  */
 import { FdStream, Process, reapChild, spawnRaw } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { managedChildEnv } from "../subprocess/worker-client";
 import type { ChildExit, ChildSpawn, ManagedChild, ManagedChildState } from "./module";
 
 /** How long a reaped child's pipes get to deliver output written right before its exit. */
@@ -25,6 +26,20 @@ export function isSameProcess(pid: number, startedAt: number | undefined): boole
 	if (startedAt === undefined) return true;
 	const observed = process.startTime();
 	return observed !== null && Math.abs(observed - startedAt) <= START_TIME_TOLERANCE_MS;
+}
+
+/** Liveness check for a managed child, preferring the kernel start mark when recorded. */
+function isSameManagedProcess(pid: number, startedAt: number, processStart: string | undefined): boolean {
+	if (processStart === undefined) return isSameProcess(pid, startedAt);
+	const target = Process.fromPid(pid);
+	if (target) return target.status() === "running" && (target.startMark === null || target.startMark === processStart);
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code !== "ESRCH" && code !== "EPERM";
+	}
 }
 
 /** Output delivered to a sink, buffered until the sink is attached. */
@@ -59,6 +74,7 @@ class RawManagedChild implements ManagedChild {
 	readonly pid: number;
 	readonly exited: Promise<ChildExit>;
 	readonly #startedAt: number;
+	readonly #processStart: string | undefined;
 	readonly #fds: { stdin: number; stdout: number; stderr: number };
 	readonly #stdin: FdStream;
 	readonly #stdoutStream: FdStream;
@@ -66,11 +82,15 @@ class RawManagedChild implements ManagedChild {
 	readonly #stdout = new OutputChannel();
 	readonly #stderr = new OutputChannel();
 	#done = false;
+	#running = true;
+	/** A successful reap releases PID ownership before the output drain finishes. */
+	#reaped = false;
 	#inputClosed = false;
 
 	constructor(state: ManagedChildState) {
 		this.pid = state.pid;
 		this.#startedAt = state.startedAt;
+		this.#processStart = state.processStart;
 		this.#fds = { stdin: state.stdin, stdout: state.stdout, stderr: state.stderr };
 		const { pid, startedAt } = state;
 		const stdin = new FdStream(state.stdin);
@@ -93,13 +113,17 @@ class RawManagedChild implements ManagedChild {
 			let exit: ChildExit;
 			try {
 				const result = await reapChild(pid);
+				this.#reaped = true;
 				exit = { exitCode: result.exitCode ?? undefined, signal: result.signal ?? undefined };
+				this.#running = false;
 			} catch (error) {
+				// A failed wait cannot prove that this is still our unreaped child.
+				this.#running = false;
 				logger.debug("reapChild failed; polling the process instead", {
 					pid,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				while (isSameProcess(pid, startedAt)) await Bun.sleep(250);
+				while (isSameManagedProcess(pid, startedAt, state.processStart)) await Bun.sleep(250);
 				exit = {};
 			}
 			// Output written right before exit is still in the pipes. The grace timer is cleared
@@ -117,6 +141,10 @@ class RawManagedChild implements ManagedChild {
 			stderr.close();
 			return exit;
 		})();
+	}
+
+	get running(): boolean {
+		return this.#running;
 	}
 
 	write(data: string | Uint8Array): boolean {
@@ -152,7 +180,7 @@ class RawManagedChild implements ManagedChild {
 	}
 
 	kill(signal: NodeJS.Signals = "SIGTERM"): void {
-		if (this.#done) return;
+		if (this.#done || this.#reaped) return;
 		try {
 			if (process.platform === "win32") Process.fromPid(this.pid)?.killTree();
 			else process.kill(-this.pid, signal);
@@ -166,16 +194,22 @@ class RawManagedChild implements ManagedChild {
 	}
 
 	state(): ManagedChildState {
-		return { pid: this.pid, startedAt: this.#startedAt, ...this.#fds };
+		return { pid: this.pid, startedAt: this.#startedAt, processStart: this.#processStart, ...this.#fds };
 	}
 }
 
-/** Spawn `spec` in its own process group with three raw pipes. The env is used exactly as given. */
+/** Spawn spec in its own process group, readdressing only an omp child's private handoff. */
 export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
-	const raw = spawnRaw({ application: spec.application, args: spec.args, env: spec.env, cwd: spec.cwd });
+	const raw = spawnRaw({
+		application: spec.application,
+		args: spec.args,
+		env: managedChildEnv(spec.env),
+		cwd: spec.cwd,
+	});
 	return new RawManagedChild({
 		pid: raw.pid,
 		startedAt: processStartTime(raw.pid) ?? Date.now(),
+		processStart: Process.fromPid(raw.pid)?.startMark ?? undefined,
 		stdin: raw.stdin,
 		stdout: raw.stdout,
 		stderr: raw.stderr,
@@ -184,6 +218,11 @@ export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
 
 /** Re-attach to a child that survived a re-exec; undefined when the pid is gone or now names another process. */
 export function adoptChild(state: ManagedChildState): ManagedChild | undefined {
-	if (!isSameProcess(state.pid, state.startedAt)) return undefined;
+	if (state.processStart === undefined) {
+		if (!isSameProcess(state.pid, state.startedAt)) return undefined;
+	} else {
+		const target = Process.fromPid(state.pid);
+		if (!target || target.status() !== "running" || target.startMark !== state.processStart) return undefined;
+	}
 	return new RawManagedChild(state);
 }

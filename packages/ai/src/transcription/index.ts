@@ -17,7 +17,11 @@ export function isTranscriptionApi(api: Api): api is TranscriptionApi {
 	return TRANSCRIPTION_APIS.some(id => id === api);
 }
 
-/** Dispatch an audio transcription through the transport selected by the catalog model. */
+/**
+ * Dispatch an audio transcription through the transport selected by the catalog model. It passes no
+ * model-call guard: its input is recorded audio, in coding-agent only a person's own dictated speech, so a
+ * hold does not keep a person from dictating.
+ */
 export function transcribeAudio(
 	model: Model<Api>,
 	request: TranscriptionRequest,

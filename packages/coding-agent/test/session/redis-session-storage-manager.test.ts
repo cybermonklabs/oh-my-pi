@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { createFakeRedis } from "../helpers/session-dirs-2";
+import { createFakeRedis } from "../helpers/fake-redis";
 
 // `path.resolve` makes the virtual dirs absolute on every platform: on Windows
 // `/sessions/x` is drive-relative, and `SessionManager` resolves it when reopening.
@@ -70,7 +70,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		const reopened = await SessionManager.open(files[0], sessionDir, storage);
 		expect(reopened.getLeafEntry()?.type).toBe("message");
 		await reopened.close();
-	});
+	}, 30_000);
 
 	it("rejects a stale rewrite after another Redis storage appends", async () => {
 		const { redis, storage, sessionDir } = await setup("shared");
@@ -83,41 +83,60 @@ describe("SessionManager + RedisSessionStorage", () => {
 
 		await expect(first.rewriteEntries()).rejects.toBeInstanceOf(SessionWriteConflictError);
 		expect(redis.strings.get(`omp:sessions:file:${sessionFile}`)).toContain("durable Redis peer turn");
-	});
+	}, 30_000);
 
 	it("does not count a session as resumable while its Redis removal is in flight", async () => {
-		// remove() deletes the file key before the metadata HDEL; an exit-time resume hint read
-		// while the HDEL is stalled would advertise a session whose content is already gone.
+		// The removal script has run on the server but its reply has not arrived; an exit-time
+		// resume hint read meanwhile would advertise a session whose content is already gone.
 		const redis = createFakeRedis();
-		const hdelStarted = Promise.withResolvers<void>();
-		const allowHdel = Promise.withResolvers<void>();
-		const hdel = redis.hdel.bind(redis);
-		redis.hdel = async (key, ...fields) => {
-			hdelStarted.resolve();
-			await allowHdel.promise;
-			return hdel(key, ...fields);
+		const removalRan = Promise.withResolvers<void>();
+		const allowReply = Promise.withResolvers<void>();
+		const send = redis.send.bind(redis);
+		redis.send = async (command, args) => {
+			const result = await send(command, args);
+			if (args[0]?.includes("OMP_REMOVE")) {
+				removalRan.resolve();
+				await allowReply.promise;
+			}
+			return result;
 		};
 		const { storage, sessionDir } = await setup("removing", redis);
 		const { manager, sessionFile } = await createOnDisk(storage, sessionDir);
 		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
 
 		const removal = manager.dropSession(sessionFile);
-		await hdelStarted.promise;
-		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
-
-		allowHdel.resolve();
-		await removal;
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
-	});
+		// Never rejects, so the case waits for the removal however it ends, after the reply is let through.
+		const settled = removal.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		let held: { stored: boolean; confirmed: boolean } | undefined;
+		try {
+			await Promise.race([removalRan.promise, settled]);
+			held = {
+				stored: redis.strings.has(`omp:sessions:file:${sessionFile}`),
+				confirmed: manager.isSessionConfirmedOnDisk(),
+			};
+		} finally {
+			allowReply.resolve();
+		}
+		expect({ held, error: await settled, after: manager.isSessionConfirmedOnDisk() }).toEqual({
+			held: { stored: false, confirmed: false },
+			error: undefined,
+			after: false,
+		});
+	}, 30_000);
 
 	it("keeps a session unconfirmed after a Redis removal fails past its file delete", async () => {
-		// remove() deletes the file key, then the metadata HDEL rejects: the rollback restores the
-		// index entry, but the content is gone, so an exit-time resume hint must not offer it.
+		// The script deleted the session, then its reply was lost. The local rollback
+		// cannot advertise the restored index entry as a durable transcript.
 		const { redis, storage, sessionDir } = await setup("failed-removal");
 		const { manager, sessionFile } = await createOnDisk(storage, sessionDir);
-		redis.hdel = async () => {
-			throw new Error("connection lost");
+		const send = redis.send.bind(redis);
+		redis.send = async (command, args) => {
+			const result = await send(command, args);
+			if (args[0]?.includes("OMP_REMOVE")) throw new Error("connection lost");
+			return result;
 		};
 
 		await expect(manager.dropSession(sessionFile)).rejects.toThrow("connection lost");
@@ -127,13 +146,16 @@ describe("SessionManager + RedisSessionStorage", () => {
 
 		// An append extends whatever the backend holds, which no longer includes the header.
 		const writer = storage.openWriter(sessionFile);
-		await writer.append("{}\n");
-		await writer.close();
+		try {
+			await writer.append("{}\n");
+		} finally {
+			await writer.close();
+		}
 		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// A later full write replaces the content, so the backend confirms the path again.
 		storage.writeTextSync(sessionFile, "rewritten\n");
 		await storage.drain();
 		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
-	});
+	}, 30_000);
 });

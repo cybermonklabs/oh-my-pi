@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { setImmediate } from "node:timers/promises";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -9,7 +9,12 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { BeforeAgentStartEvent, Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeAgentStartEvent,
+	Extension,
+	SessionBeforeCompactEvent,
+	SessionBeforeCompactResult,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
@@ -23,13 +28,16 @@ import {
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { until } from "./helpers/tcodingagen21";
 
 const BASE = ["base identity", "base tools"];
 const BACKENDS = ["mnemopi", "hindsight"] as const;
@@ -96,11 +104,30 @@ const userOrCustom = (messages: AgentMessage[]) =>
 const customOf = (messages: AgentMessage[], type: string) =>
 	messages.filter(message => message.role === "custom" && message.customType === type);
 
+/**
+ * Whether `promise` settles within `turns` macrotask turns. Every session here is in memory, so work that waits on
+ * nothing the test holds settles within them; work that waits on a held handler does not settle at all.
+ */
+async function settlesWithin(promise: Promise<unknown>, turns = 200): Promise<boolean> {
+	let settled = false;
+	void promise.then(
+		() => {
+			settled = true;
+		},
+		() => {
+			settled = true;
+		},
+	);
+	for (let turn = 0; turn < turns && !settled; turn++) await setImmediate();
+	return settled;
+}
+
 describe("queued user delivery policy", () => {
 	let session: AgentSession;
 	const tempDirs: TempDir[] = [];
 
 	afterEach(async () => {
+		setSystemTime();
 		await session?.dispose();
 		for (const dir of tempDirs.splice(0)) dir.removeSync();
 		vi.restoreAllMocks();
@@ -116,8 +143,14 @@ describe("queued user delivery policy", () => {
 		const events: BeforeAgentStartEvent[] = [];
 		const delivered: AgentMessage[] = [];
 		const manager = SessionManager.inMemory();
-		// Only credential lookup is needed; requests use the local scripted provider.
-		const registry = { getApiKey: async () => "test-key" } as unknown as ModelRegistry;
+		// Only credential lookup is needed, a model list for a manual compaction to read, and the lookup and
+		// cooldown reads of each run's route choice; requests use the local scripted provider.
+		const registry = {
+			getApiKey: async () => "test-key",
+			getAvailable: () => [],
+			find: () => undefined,
+			selectorSuppression: () => undefined,
+		} as unknown as ModelRegistry;
 		let beforePrepare: (() => Promise<void>) | undefined;
 		const extensions = [
 			extension("policy", async event => {
@@ -215,6 +248,7 @@ describe("queued user delivery policy", () => {
 		backendId: "mnemopi" | "hindsight",
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
+		overrides: Record<string, unknown> = {},
 	) {
 		const dir = TempDir.createSync("@pi-queued-memory-");
 		tempDirs.push(dir);
@@ -233,6 +267,7 @@ describe("queued user delivery policy", () => {
 			"hindsight.autoRetain": false,
 			"hindsight.autoRecall": true,
 			"hindsight.mentalModelsEnabled": false,
+			...overrides,
 		});
 		const backend = await memoryBackend.resolveMemoryBackend(settings);
 		let recalls = 0;
@@ -329,6 +364,104 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).not.toContain("recovered recall");
 		expect(fx.prompt(1)).toEqual(fx.prompt(0));
 		expect(fx.recalls()).toBe(1);
+	});
+
+	it("pauses compaction recall after a failed first-turn recall without rewriting the prompt", async () => {
+		const fx = await setupMemory("hindsight", async attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		const { requests } = fx;
+		await session.prompt("lookup unavailable");
+		await session.prompt("lookup skipped");
+		await session.prompt("lookup skipped again");
+		const state = session.getHindsightSessionState()!;
+		const messages = [{ role: "user", content: "look up the project" }];
+		expect(await state.recallForCompaction(messages)).toBeUndefined();
+		expect(fx.recalls()).toBe(1);
+		expect(requests).toHaveLength(3);
+		for (const request of requests) expect(JSON.stringify(request)).not.toContain("recovered recall");
+
+		setSystemTime(Date.now() + 60_000 + 1_000);
+		expect(await state.recallForCompaction(messages)).toContain("recovered recall");
+		expect(fx.recalls()).toBe(2);
+		await session.prompt("lookup after the wait");
+		expect(requests.at(-1)?.systemPrompt).toEqual(requests[0]?.systemPrompt);
+	});
+
+	it("does not rewrite hindsight prompts after a first turn delivered during a reset's pause", async () => {
+		const failedAt = Date.now();
+		setSystemTime(failedAt);
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		expect(await session.newSession()).toBe(true);
+
+		await session.prompt("first prompt during the pause");
+		expect(fx.recalls()).toBe(1);
+		expect(fx.requests).toHaveLength(2);
+		expect(fx.prompt(1)).not.toContain("recovered recall");
+		const pausedPrompt = fx.requests[1].systemPrompt;
+
+		setSystemTime(failedAt + 60_000 + 1_000);
+		await session.prompt("ordinary prompt after the pause");
+		expect(fx.recalls()).toBe(1);
+		expect(fx.requests).toHaveLength(3);
+		expect(fx.requests[2].systemPrompt).toEqual(pausedPrompt);
+	});
+
+	it("a replacement hindsight state recalls without inheriting the prior state's pause", async () => {
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		await session.prompt("lookup unavailable");
+		const state = session.getHindsightSessionState()!;
+		session.setHindsightSessionState(
+			new HindsightSessionState({
+				sessionId: session.sessionId,
+				session,
+				config: state.config,
+				client: state.client,
+				bankId: state.bankId,
+				banksSet: state.banksSet,
+			}),
+		);
+		state.dispose();
+
+		await session.prompt("first prompt in the replacement state");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests).toHaveLength(2);
+		expect(fx.prompt(1)).toContain("recovered recall");
+		const recalledPrompt = fx.requests[1].systemPrompt;
+
+		setSystemTime(Date.now() + 60_000 + 1_000);
+		await session.prompt("ordinary prompt after the pause");
+		expect(fx.recalls()).toBe(2);
+		expect(fx.requests).toHaveLength(3);
+		expect(fx.requests[2].systemPrompt).toEqual(recalledPrompt);
+	});
+
+	it("recalls after the pause when its first paused turn was cancelled before delivery", async () => {
+		const failedAt = Date.now();
+		setSystemTime(failedAt);
+		const fx = await setupMemory("hindsight", attempt => {
+			if (attempt === 1) throw new Error("recall unavailable");
+			return "recovered recall";
+		});
+		const state = session.getHindsightSessionState()!;
+		expect(await state.recallForCompaction([{ role: "user", content: "look up the project" }])).toBeUndefined();
+		await fx.interrupt(() => session.steer("cancel paused first turn"));
+		expect(fx.requests).toEqual([]);
+		expect(fx.recalls()).toBe(1);
+
+		setSystemTime(failedAt + 60_000 + 1_000);
+		await session.prompt("deliver after the pause");
+		await session.waitForIdle();
+		expect(fx.recalls()).toBe(2);
+		expect(fx.prompt(0)).toContain("recovered recall");
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {
@@ -441,7 +574,7 @@ describe("queued user delivery policy", () => {
 		expect(fx.prompt(1)).toContain("recall overflow");
 	});
 
-	it("prepares idle steer and follow-up from saved policy, never for synthetic continuations", async () => {
+	it("prepares idle steer, follow-up and a synthetic batch starting its own run from saved policy", async () => {
 		const { requests, manager, events, delivered } = setup();
 		await session.steer("first queued task");
 		await session.waitForIdle();
@@ -458,9 +591,10 @@ describe("queued user delivery policy", () => {
 			[...BASE, "policy:first queued task", "independent policy"],
 			[...BASE, "independent policy"],
 			on,
-			on,
+			[...BASE, "policy:", "independent policy"],
 		]);
-		expect(events.map(event => event.prompt)).toEqual(["first queued task", "off steer", "on follow-up"]);
+		expect(events.map(event => event.prompt)).toEqual(["first queued task", "off steer", "on follow-up", ""]);
+		expect(events.map(event => event.reason)).toEqual(["prompt", "prompt", "prompt", "wake"]);
 		expect(customOf(delivered, "prepared-context")).toMatchObject([
 			{ content: "context:first queued task", attribution: "user" },
 			{ content: "context:off steer" },
@@ -929,5 +1063,366 @@ describe("queued user delivery policy", () => {
 		expect(delivered.filter(message => message.role === "user")).toMatchObject(
 			["first task", "dequeued input"].map(queued),
 		);
+	});
+
+	it("does not add policy preparation to synthetic-only queue continuations", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { requests, events } = setup([
+			async () => {
+				started.resolve();
+				await release.promise;
+				return { content: ["first response"] };
+			},
+			{ content: ["continued"] },
+		]);
+		const prompt = session.prompt("user task");
+		await started.promise;
+		await session.followUp("internal continuation", undefined, { synthetic: true });
+		release.resolve();
+		await prompt;
+		await session.waitForIdle();
+		expect(events.map(event => event.prompt)).toEqual(["user task"]);
+		expect(requests).toHaveLength(2);
+		expect(requests[1].systemPrompt).toEqual(requests[0].systemPrompt);
+	});
+
+	it("prepares a run that agent messages start with the handlers' current answer, after the run before it ended and after /new", async () => {
+		const live = Promise.withResolvers<void>();
+		const { requests, events, manager } = setup([
+			{ content: ["done"] },
+			{ content: ["done"] },
+			() => {
+				live.resolve();
+				return { content: ["working"], delayMs: 60_000 };
+			},
+			{ content: ["done"] },
+		]);
+		await session.prompt("original");
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		await session.followUp("internal continuation", undefined, { synthetic: true });
+		await session.waitForIdle();
+		const running = session.prompt("in flight");
+		await live.promise;
+		expect(await session.newSession()).toBe(true);
+		await running.catch(() => {});
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "wake", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			[...BASE, "independent policy"],
+			[...BASE, "independent policy"],
+			[...BASE, "policy:", "independent policy"],
+		]);
+	});
+
+	it("prepares the batch a manual compaction drains with the handlers' current answer, not the answer of the run it aborted", async () => {
+		const live = Promise.withResolvers<void>();
+		const { requests, events, manager, extensions } = setup(
+			[
+				{ content: ["done"] },
+				() => {
+					live.resolve();
+					return { content: ["working"], delayMs: 60_000 };
+				},
+				{ content: ["done"] },
+			],
+			undefined,
+			{
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"compaction.autoContinue": false,
+					"compaction.keepRecentTokens": 1,
+					"todo.enabled": false,
+				}),
+			},
+		);
+		extensions[0]!.handlers.set("session_before_compact", [
+			async (...args: unknown[]): Promise<SessionBeforeCompactResult> => {
+				const { preparation } = args[0] as SessionBeforeCompactEvent;
+				return {
+					compaction: {
+						summary: "compacted",
+						shortSummary: undefined,
+						firstKeptEntryId: preparation.firstKeptEntryId,
+						tokensBefore: preparation.tokensBefore,
+						details: {},
+					},
+				};
+			},
+		]);
+		await session.prompt("original");
+		const running = session.prompt("in flight");
+		await live.promise;
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		await session.compact();
+		await running.catch(() => {});
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			[...BASE, "policy:in flight", "independent policy"],
+			[...BASE, "independent policy"],
+		]);
+	});
+
+	it("prepares the run agent messages start with the handlers' current answer after a prompt that committed its preparation and ended before its run went live", async () => {
+		const { requests, events, manager } = setup();
+		await session.prompt("original");
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
+		let calls = 0;
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(async function (
+			this: SessionMaintenance,
+			messages,
+		) {
+			if (calls++ === 0) {
+				reached.resolve();
+				await release.promise;
+			}
+			return maintain.call(this, messages);
+		});
+		const dropped = session.prompt("dropped", { throwOnDrop: true });
+		await reached.promise;
+		const first = manager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user");
+		if (!first) throw new Error("Expected the first prompt's entry");
+		await session.navigateTree(first.id);
+		release.resolve();
+		await expect(dropped).rejects.toBeInstanceOf(PromptDroppedError);
+		manager.appendCustomEntry("policy-mode", { enabled: false });
+		await session.steer("carry on", undefined, { attribution: "agent" });
+		await session.waitForIdle();
+
+		expect(events.map(event => event.reason)).toEqual(["prompt", "prompt", "wake"]);
+		expect(requests.map(request => request.systemPrompt)).toEqual([
+			[...BASE, "policy:original", "independent policy"],
+			[...BASE, "independent policy"],
+		]);
+	});
+
+	it("ends a background delivery's preparation at an abort without waiting on a held handler, and keeps the delivery", async () => {
+		const { events, requests, delivered, pausePreparation } = setup();
+		const entered = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		pausePreparation(() => {
+			entered.resolve();
+			return held.promise;
+		});
+		// A delivery with no receipt, as an advisor note, an MCP notification or a late diagnostic is sent.
+		session.yieldQueue.register<string>("note", {
+			build: notes => ({
+				role: "custom",
+				customType: "note",
+				content: notes.join("\n"),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			}),
+		});
+		session.yieldQueue.enqueue("note", "late diagnostic");
+		// A build that prepares no turn for the delivery sends it at once.
+		await Promise.race([entered.promise, session.waitForIdle()]);
+
+		const aborted = session.abort();
+		const abortSettled = await settlesWithin(aborted);
+		held.resolve();
+		await aborted;
+		await session.waitForIdle();
+
+		expect(abortSettled).toBe(true);
+		expect(events.map(event => event.reason)).toEqual(["wake"]);
+		expect(requests).toEqual([]);
+		expect(delivered.filter(message => message.role === "custom" && message.customType === "note")).toHaveLength(1);
+	});
+
+	it.each(["in a held handler", "while it waits for a pooled yield transition"] as const)(
+		"ends an IRC wake's preparation at an abort %s, and keeps the message",
+		async where => {
+			let rebuildGate: Promise<void> | undefined;
+			const { events, delivered, pausePreparation } = setup(undefined, async () => {
+				await rebuildGate;
+				return { systemPrompt: [...BASE] };
+			});
+			const entered = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const transitionHeld = Promise.withResolvers<void>();
+			const discovery = Promise.withResolvers<void>();
+			if (where === "in a held handler") {
+				// Only the first preparation is held: the message may wake again after the abort.
+				pausePreparation(() => {
+					if (events.length > 1) return Promise.resolve();
+					entered.resolve();
+					return held.promise;
+				});
+			} else {
+				// The wake waits for the transition first; an MCP discovery still running would then hold its
+				// preparation up to the turn's discovery wait, unless the abort already ended that wait.
+				session.setPendingMCPDiscovery(discovery.promise);
+				rebuildGate = transitionHeld.promise;
+				void session.setWorkPoolYieldItems([{ id: "pool#1", index: 1 }]);
+			}
+			const waitingForTransition = vi.spyOn(session, "whenWorkPoolYieldSettled");
+			await session.deliverIrcMessage({
+				id: "irc-1",
+				from: "Peer",
+				to: MAIN_AGENT_ID,
+				body: "ping",
+				ts: Date.now(),
+			});
+			// A build that prepares no turn for the wake sends it at once.
+			if (where === "in a held handler") await Promise.race([entered.promise, session.waitForIdle()]);
+			else {
+				await until(
+					() => waitingForTransition.mock.calls.length > 0,
+					"the IRC wake to wait for the pooled yield transition",
+				);
+			}
+
+			await session.abort();
+			rebuildGate = undefined;
+			transitionHeld.resolve();
+			await session.whenWorkPoolYieldSettled();
+			// Idle deliveries share a one-second window; let the retry enter before measuring its settle.
+			if (where === "in a held handler") {
+				await until(() => events.length > 1, "the stranded IRC wake to prepare after its delivery window");
+			}
+			const idleSettled = await settlesWithin(session.waitForIdle());
+			held.resolve();
+			discovery.resolve();
+			await session.setWorkPoolYieldItems([]);
+			await session.waitForIdle();
+
+			expect(idleSettled).toBe(true);
+			expect(events[0]?.reason).toBe("wake");
+			expect(
+				delivered.filter(message => message.role === "custom" && message.customType === "irc:incoming"),
+			).toHaveLength(1);
+		},
+	);
+
+	it("cancels both a prompt's setup and an IRC wake's preparation that run at once", async () => {
+		const { events, pausePreparation } = setup();
+		const bothEntered = Promise.withResolvers<void>();
+		const wakeEntered = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<void>();
+		// The first two preparations are held; anything after the abort runs through.
+		pausePreparation(() => {
+			if (events.length > 2) return Promise.resolve();
+			if (events.length === 1) wakeEntered.resolve();
+			if (events.length === 2) bothEntered.resolve();
+			return held.promise;
+		});
+		await session.deliverIrcMessage({ id: "irc-1", from: "Peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
+		await wakeEntered.promise;
+		// While the wake is preparing, a hidden next-turn message starts a prompt of its own, whose setup runs as well.
+		await session.sendCustomMessage(
+			{ customType: "nudge", content: "carry on", display: false, attribution: "agent" },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+		// A build that prepares no turn for the wake has only the prompt's preparation to hold.
+		const bothPreparing = await settlesWithin(bothEntered.promise);
+
+		const abortSettled = await settlesWithin(session.abort());
+		await until(() => events.length > 2, "the stranded IRC wake to prepare after its delivery window");
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		held.resolve();
+		await session.waitForIdle();
+
+		expect(events.slice(0, 2).map(event => event.reason)).toEqual(["wake", "prompt"]);
+		expect({ bothPreparing, abortSettled, idleSettled }).toEqual({
+			bothPreparing: true,
+			abortSettled: true,
+			idleSettled: true,
+		});
+	});
+
+	/** Holds the first `count` preparations until `release`; `entered(i)` settles when the i-th (from 0) starts. */
+	function holdPreparations(
+		events: BeforeAgentStartEvent[],
+		pausePreparation: (fn: () => Promise<void>) => void,
+		count: number,
+	) {
+		const starts = Array.from({ length: count }, () => Promise.withResolvers<void>());
+		const held = Promise.withResolvers<void>();
+		pausePreparation(() => {
+			starts[events.length - 1]?.resolve();
+			return events.length <= count ? held.promise : Promise.resolve();
+		});
+		const entered = (index: number): Promise<void> => {
+			const start = starts[index];
+			if (!start) throw new Error(`Only ${count} preparations are held`);
+			return start.promise;
+		};
+		return { entered, release: () => held.resolve() };
+	}
+
+	/** A hidden next-turn message that asks for a turn: sent while a run is being set up, it starts a prompt of its own. */
+	function sendHiddenNextTurn(content: string): Promise<boolean> {
+		return session.sendCustomMessage(
+			{ customType: "nudge", content, display: false, attribution: "agent" },
+			{ deliverAs: "nextTurn", triggerTurn: true },
+		);
+	}
+
+	it("cancels both a turn-triggering message's preparation and a hidden next-turn prompt's setup that run at once", async () => {
+		const { events, pausePreparation } = setup();
+		const { entered, release } = holdPreparations(events, pausePreparation, 2);
+		const sent = session.sendCustomMessage(
+			{ customType: "card", content: "card text", display: true },
+			{ triggerTurn: true },
+		);
+		const messagePreparing = await settlesWithin(entered(0));
+		await sendHiddenNextTurn("carry on");
+		const promptPreparing = await settlesWithin(entered(1));
+
+		const abortSettled = await settlesWithin(session.abort());
+		const sendSettled = await settlesWithin(sent);
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		release();
+		await sent;
+		await session.waitForIdle();
+
+		expect(events.slice(0, 2).map(event => event.reason)).toEqual(["wake", "prompt"]);
+		expect({ messagePreparing, promptPreparing, abortSettled, sendSettled, idleSettled }).toEqual({
+			messagePreparing: true,
+			promptPreparing: true,
+			abortSettled: true,
+			sendSettled: true,
+			idleSettled: true,
+		});
+	});
+
+	it("cancels two hidden next-turn prompts' setups that run at once", async () => {
+		const { events, pausePreparation } = setup();
+		const { entered, release } = holdPreparations(events, pausePreparation, 3);
+		// A turn-triggering message's preparation is the run being set up when the hidden messages arrive.
+		const sent = session.sendCustomMessage(
+			{ customType: "card", content: "card text", display: true },
+			{ triggerTurn: true },
+		);
+		await settlesWithin(entered(0));
+		await sendHiddenNextTurn("first nudge");
+		const firstPreparing = await settlesWithin(entered(1));
+		await sendHiddenNextTurn("second nudge");
+		const secondPreparing = await settlesWithin(entered(2));
+
+		const abortSettled = await settlesWithin(session.abort());
+		const idleSettled = await settlesWithin(session.waitForIdle());
+		release();
+		await sent;
+		await session.waitForIdle();
+
+		expect(events.slice(0, 3).map(event => event.reason)).toEqual(["wake", "prompt", "prompt"]);
+		expect({ firstPreparing, secondPreparing, abortSettled, idleSettled }).toEqual({
+			firstPreparing: true,
+			secondPreparing: true,
+			abortSettled: true,
+			idleSettled: true,
+		});
 	});
 });

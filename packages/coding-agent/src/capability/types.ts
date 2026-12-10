@@ -150,8 +150,9 @@ export interface SourceMeta {
 	level: "user" | "project" | "native";
 	/**
 	 * Registry or CLI source that supplied a plugin root, when the provider
-	 * tracks it (currently `claude-plugins`: `"omp"` for omp's own registry,
-	 * `"plugin-dir"` for `--plugin-dir`).
+	 * tracks it (`claude-plugins`: `"omp"` for omp's registry or `"plugin-dir"` for
+	 * `--plugin-dir`; `omp-plugins` hooks: `"explicit"`, `"configured"` or `"installed"`
+	 * for the package root's lane, which determines the extension scope).
 	 */
 	origin?: string;
 	/**

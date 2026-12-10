@@ -29,9 +29,10 @@ import type {
 	ModelRegistryOwner,
 	ModelRegistryRefreshOptions,
 	ProviderConfigInput,
+	SelectorCooldown,
 } from "../../config/model-registry";
 import { declaredTools } from "../../utils/tool-declarations";
-import { type RemoteObject, registerRpcError, rpcSync } from "../rpc";
+import { type RemoteObject, RpcClosedError, RpcTimeoutError, registerRpcError, rpcSync } from "../rpc";
 import type {
 	MainGenerateImage,
 	MainStreamSimple,
@@ -342,6 +343,28 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 
 	invalidateCommandConfigs(provider?: string): void {
 		this.#remote.notify("invalidateCommandConfigs", provider);
+	}
+	/**
+	 * Waits for main's answer, the cooldown that stands there, so the mirror keeps a later deadline main holds before
+	 * main's change reaches it. A link that closed or timed out answers nothing: the mirror keeps its own record.
+	 */
+	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown | undefined {
+		try {
+			return this.#remote.callSync("suppressSelector", selector, untilMs, cause, walkOnly);
+		} catch (error) {
+			if (!(error instanceof RpcClosedError || error instanceof RpcTimeoutError)) throw error;
+			logger.warn("model registry mirror: cooldown not recorded on the main thread", {
+				selector,
+				error: error.message,
+			});
+			return undefined;
+		}
+	}
+	clearSuppressedSelectors(): void {
+		this.#remote.notify("clearSuppressedSelectors");
+	}
+	commandKeyRetryAfterMs(provider: string): Promise<number | undefined> {
+		return this.#remote.call("commandKeyRetryAfterMs", provider);
 	}
 
 	refresh(strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions): Promise<void> {

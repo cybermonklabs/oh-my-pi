@@ -16,6 +16,10 @@
 //! build paths from raw names ([`join_path`], [`child_path`],
 //! [`with_file_name`]) encode, [`file_name`] decodes once.
 //!
+//! [`Fs::open_dir`] opens a [`DirHandle`], below which every call names one
+//! entry: a descriptor on the host, a path on a provider (see
+//! [`dir_handle`]).
+//!
 //! # Threading contract
 //!
 //! Host operations never involve futures on either facade. Provider
@@ -35,7 +39,10 @@
 mod canonicalize;
 mod changes;
 mod dir;
+pub mod dir_handle;
 mod error;
+#[cfg(unix)]
+mod fifo;
 mod file;
 mod fs;
 mod metadata;
@@ -57,10 +64,13 @@ pub use changes::{
 	report_touch, report_touch_changes,
 };
 pub use dir::{DirEntry, ReadDir};
+pub use dir_handle::DirHandle;
 pub use error::{
 	cancelled, crosses_devices, invalid_argument, is_a_directory, is_cancelled, no_provider,
 	not_a_directory, permission_denied, read_only_filesystem, unsupported,
 };
+#[cfg(unix)]
+pub use fifo::{FifoOpen, TruncateRegular};
 #[cfg(windows)]
 pub use file::wait_pipe_readable;
 pub use file::{File, FileHandle, POLL_SLICE};

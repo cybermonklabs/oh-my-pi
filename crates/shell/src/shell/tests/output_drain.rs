@@ -1,4 +1,5 @@
-//! Unix only (`next_read`): the Windows readers stop at a cancel.
+//! A cancelled reader keeps what the pipe holds (`next_read`; on Windows,
+//! `PipeReader`).
 
 use std::io::Write as _;
 
@@ -102,9 +103,8 @@ async fn a_cancelled_reader_stops_at_what_the_pipe_held() {
 	assert!(read <= capacity, "read {read} bytes, more than the pipe holds ({capacity})");
 }
 
-/// A reader parked on a consumer that stopped taking chunks never sees the
-/// post-exit cancel; the run aborts it once `READER_SHUTDOWN_TIMEOUT` has
-/// passed instead of waiting for it for ever.
+/// Without a run deadline, a reader parked on a consumer that stopped
+/// taking chunks has a finite shutdown bound and reports incomplete output.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_ends_when_its_consumer_stops_reading() {
 	// Full, and never read: the reader's first send parks.
@@ -117,6 +117,10 @@ async fn a_run_ends_when_its_consumer_stops_reading() {
 		.expect("the run waited for a consumer that stopped reading")
 		.expect("execute should succeed");
 	assert_eq!(result.exit_code, Some(0));
+	assert!(!result.cancelled);
+	assert!(!result.timed_out);
+	assert!(result.output_incomplete, "aborting the parked reader must report missing output");
+	assert!(!result.output_dropped, "no run deadline passed");
 }
 
 /// The same for `execute_shell_streams`, whose byte reader must park on its
@@ -140,11 +144,62 @@ fn a_streams_run_ends_when_its_consumer_stops_reading() {
 			ShellExecuteOptions { command: "echo parked".to_string(), ..Default::default() };
 		let streams = StreamSinks { stdout: Some(tx), stderr: None };
 		let run = execute_shell_streams(options, streams, CancelToken::default());
-		let _ = done_tx.send(runtime.block_on(run).map(|result| result.exit_code));
+		let _ = done_tx.send(runtime.block_on(run));
 	});
-	let exit_code = done
+	let result = done
 		.recv_timeout(Duration::from_secs(30))
 		.expect("the run waited for a consumer that stopped reading")
 		.expect("execute should succeed");
-	assert_eq!(exit_code, Some(0));
+	assert_eq!(result.exit_code, Some(0));
+	assert!(!result.cancelled);
+	assert!(!result.timed_out);
+	assert!(result.output_incomplete, "aborting the parked byte reader must report missing output");
+	assert!(!result.output_dropped, "no run deadline passed");
+}
+
+/// A disconnected byte consumer loses output even when the reader ends
+/// normally.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streams_run_reports_a_dropped_output_sink() {
+	let (tx, rx) = flume::unbounded::<Bytes>();
+	drop(rx);
+	let options = ShellExecuteOptions { command: "echo lost".to_owned(), ..Default::default() };
+	let result = execute_shell_streams(
+		options,
+		StreamSinks { stdout: Some(tx), stderr: None },
+		CancelToken::default(),
+	)
+	.await
+	.expect("execute should succeed");
+	assert!(result.output_incomplete, "a dropped sink must report missing output");
+	assert!(!result.cancelled);
+	assert!(!result.timed_out);
+}
+
+/// A descriptor that cannot supply pipe bytes reports failure rather than a
+/// clean EOF.
+#[tokio::test(flavor = "current_thread")]
+async fn output_readers_report_io_failure() {
+	let dir = tempfile::tempdir().unwrap();
+	let cancel = CancellationToken::new();
+	cancel.cancel();
+	let (activity, _seen) = flume::bounded::<()>(1);
+	let reader = || fs::File::open(dir.path()).unwrap();
+	assert!(read_output_bytes(reader(), None, cancel.clone(), activity.clone()).await);
+	assert!(read_output(reader(), None, cancel.clone(), activity.clone()).await);
+	let output = read_output_buffered(reader(), None, cancel, activity, 1 << 20).await;
+	assert!(output.incomplete, "a buffered reader must report its I/O failure");
+}
+
+/// The text API also reports chunks rejected by a disconnected callback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_reports_a_dropped_output_callback() {
+	let (tx, rx) = flume::unbounded::<String>();
+	drop(rx);
+	let options = ShellExecuteOptions { command: "echo lost".to_owned(), ..Default::default() };
+	let result = execute_shell(options, Some(tx), CancelToken::default())
+		.await
+		.unwrap();
+	assert!(result.output_incomplete, "a dropped callback must report missing output");
+	assert_eq!(result.exit_code, Some(0));
 }

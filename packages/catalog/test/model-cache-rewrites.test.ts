@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,6 +9,7 @@ import {
 	getModelCacheWriteStats,
 	readCacheForHeaderRestore,
 	readModelCache,
+	readModelCacheSteps,
 	readModelCaches,
 	retainModelCacheConnection,
 	staticCatalogSources,
@@ -453,11 +454,16 @@ describe("model cache write churn", () => {
 	});
 
 	it("reads back every bundled provider snapshot it writes", () => {
+		// What is checked is that each snapshot parses back whole, not that it is on the disk: one in-memory
+		// connection serves the writes and reads. A database file synced the disk some 400 times here, and on a
+		// loaded machine those syncs alone outlasted the test's timeout.
+		const memoryDb = ":memory:";
+		using _cache = retainModelCacheConnection(memoryDb);
 		const rejected: string[] = [];
 		for (const providerId of getBundledProviders()) {
 			const models = getBundledModels(providerId as GeneratedProvider);
-			writeModelCache(providerId, Date.now(), models, false, "fp", dbPath);
-			const entry = readModelCache(providerId, TTL_MS, Date.now, dbPath);
+			writeModelCache(providerId, Date.now(), models, false, "fp", memoryDb);
+			const entry = readModelCache(providerId, TTL_MS, Date.now, memoryDb);
 			if (entry?.models.length !== models.length) rejected.push(providerId);
 		}
 		expect(rejected).toEqual([]);
@@ -517,5 +523,57 @@ describe("model cache corruption self-heal", () => {
 		write(Date.now(), ["discovered"], true, ext);
 		expect((await quarantined()).length).toBeGreaterThan(0);
 		expect(readIds(Date.now(), ext)).toEqual(["discovered"]);
+	});
+});
+
+describe("sliced cache reads", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it("separates reading model bytes from parsing and reuses a warm retained row", () => {
+		using _connection = retainModelCacheConnection(dbPath);
+		write(
+			1_000,
+			Array.from({ length: 200 }, (_, index) => `m-${index}`),
+		);
+		let parses = 0;
+		const parse = JSON.parse;
+		vi.spyOn(JSON, "parse").mockImplementation((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+			if (text.length > 10_000) parses++;
+			return parse(text, reviver);
+		});
+		const steps = readModelCacheSteps(P, TTL_MS, () => 1_000, dbPath);
+		expect(steps.next().done).toBe(false);
+		expect(parses).toBe(0);
+		const parsed = steps.next();
+		expect(parsed.done).toBe(true);
+		expect(parses).toBe(1);
+		expect(parsed.value?.models.map(row => row.id)).toEqual(Array.from({ length: 200 }, (_, index) => `m-${index}`));
+		expect(readModelCacheSteps(P, TTL_MS, () => 1_000, dbPath).next().done).toBe(true);
+	});
+
+	it("does not memoize a stale parse after a write on the same connection", () => {
+		// A retained handle has the same own-write data_version behavior as the default handle.
+		using _connection = retainModelCacheConnection(dbPath);
+		write(1_000, ["a"]);
+		const steps = readModelCacheSteps(P, TTL_MS, () => 1_000, dbPath);
+		expect(steps.next().done).toBe(false);
+		write(2_000, ["b"]);
+		expect(steps.next().value?.models.map(row => row.id)).toEqual(["a"]);
+		expect(readIds(2_000)).toEqual(["b"]);
+	});
+
+	it("deletes a corrupt row only while that payload and its provenance still match", () => {
+		write(1_000, ["a"]);
+		const corrupt = (updatedAt: number) =>
+			sql("UPDATE model_cache SET models = ?, updated_at = ? WHERE provider_id = ?", "[{not json", updatedAt, P);
+		corrupt(1_500);
+		const steps = readModelCacheSteps(P, TTL_MS, () => 2_000, dbPath);
+		expect(steps.next().done).toBe(false);
+		write(2_000, ["b"]);
+		expect(steps.next().value).toBeNull();
+		expect(readIds(2_000)).toEqual(["b"]);
+		corrupt(2_500);
+		expect(read(3_000)).toBeNull();
+		expect(query(dbPath, "SELECT * FROM model_cache")).toEqual([]);
 	});
 });

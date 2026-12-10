@@ -616,7 +616,7 @@ mod tests {
 	use super::*;
 	use crate::rsync::{
 		log::LogConfig,
-		transport::{Connection, local_pair},
+		transport::{Connection, local_pair, wait},
 	};
 
 	const PASSWORD: &[u8] = b"s3cr3t pw";
@@ -921,13 +921,48 @@ mod tests {
 		assert_eq!(err.code, RERR_CONTIMEOUT);
 		assert_eq!(err.message.as_deref(), Some("[Receiver] connection timed out -- exiting"));
 		assert_eq!(err.site, Some(("io.c", 173)));
-		// The limit is gone once the handshake returned.
+		// The limit is gone once the handshake returned: the read blocks instead of
+		// failing at its first check of the expired deadline.
+		let (tx, rx) = std::sync::mpsc::channel();
 		let probe = std::thread::spawn(move || {
+			tx.send(wait::Sleeper::current()).unwrap();
 			let mut buf = [0u8; 1];
 			let _ = conn.reader.read(&mut buf);
 		});
-		std::thread::sleep(Duration::from_millis(300));
+		let reader = rx.recv().unwrap();
+		reader.wait_asleep("the read after the handshake to block", Duration::from_millis(300));
 		assert!(!probe.is_finished());
+		drop(server);
+		probe.join().unwrap();
+	}
+
+	/// The connect deadline is cleared when the handshake returns: a read
+	/// after it stays blocked through a window of three times the deadline
+	/// (300 ms, the window this test's predecessor held), measured from the
+	/// moment the read is seen asleep. A limit that lingers and expires
+	/// inside the window ends the read.
+	#[test]
+	fn connect_deadline_is_gone_once_the_handshake_returned() {
+		let fs = omp_vfs::BlockingFs::native();
+		let args = [OsString::from("mod")];
+		let (mut conn, server) = local_pair(Arc::new(AtomicBool::new(false)));
+		let cfg = DaemonConfig {
+			connect_deadline: Some(Instant::now() + Duration::from_millis(100)),
+			..base_cfg(&args, &fs)
+		};
+		let (logger, ..) = test_logger();
+		let err = daemon_handshake(&mut conn, &cfg, &logger).unwrap_err();
+		assert_eq!(err.code, RERR_CONTIMEOUT);
+		let (tx, rx) = std::sync::mpsc::channel();
+		let probe = std::thread::spawn(move || {
+			tx.send(wait::Sleeper::current()).unwrap();
+			let mut buf = [0u8; 1];
+			let _ = conn.reader.read(&mut buf);
+		});
+		let reader = rx.recv().unwrap();
+		reader.wait_asleep("the read after the handshake to block", Duration::from_millis(300));
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(!probe.is_finished(), "the read after the handshake ended: a limit outlived it");
 		drop(server);
 		probe.join().unwrap();
 	}
@@ -1023,17 +1058,17 @@ mod tests {
 	}
 
 	/// The reference binary as a real daemon: module listing and a password
-	/// login, over TCP.
+	/// login, over TCP. The reference is the conformance suite's rsync 3.5.1,
+	/// so the test runs wherever that suite does (and fails like it when the
+	/// Jobs require one): openrsync (`/usr/bin/rsync` on macOS) has no daemon
+	/// mode, and older distro rsyncs (3.2.x, protocol 31) negotiate down.
 	#[cfg(unix)]
 	#[test]
 	fn live_reference_daemon_listing_and_auth() {
-		let Some(rsync) = ["/opt/homebrew/bin/rsync", "/usr/local/bin/rsync", "/usr/bin/rsync"]
-			.into_iter()
-			.map(Path::new)
-			.find(|p| p.exists() && is_protocol_33_samba_rsync(p))
-		else {
+		let Some(rsync) = crate::rsync::conformance::reference() else {
 			return;
 		};
+		let rsync = rsync.as_path();
 		let dir = tempfile::tempdir().unwrap();
 		let root = dir.path();
 		std::fs::create_dir(root.join("data")).unwrap();
@@ -1103,30 +1138,25 @@ mod tests {
 		assert_eq!(err.code, 5);
 	}
 
-	/// A samba rsync whose daemon negotiates protocol 33, which the test pins.
-	/// openrsync (`/usr/bin/rsync` on macOS) has no daemon mode, and older
-	/// distro rsyncs (3.2.x, protocol 31) negotiate down.
-	#[cfg(unix)]
-	fn is_protocol_33_samba_rsync(path: &Path) -> bool {
-		std::process::Command::new(path).arg("--version").output().is_ok_and(|out| {
-			let version = String::from_utf8_lossy(&out.stdout);
-			version.starts_with("rsync  version 3.") && version.contains("protocol version 33")
-		})
-	}
-
 	#[test]
 	fn cancellation_during_greeting_maps_to_signal() {
 		let cancel = Arc::new(AtomicBool::new(false));
-		let (mut conn, _server) = local_pair(Arc::clone(&cancel));
+		let (mut conn, mut server) = local_pair(Arc::clone(&cancel));
 		let fs = omp_vfs::BlockingFs::native();
 		let args = [OsString::from("mod")];
 		let flag = Arc::clone(&cancel);
-		std::thread::spawn(move || {
-			std::thread::sleep(Duration::from_millis(100));
+		let handshake = wait::Sleeper::current();
+		let canceller = std::thread::spawn(move || {
+			// Cancel once the greeting is out and the handshake sleeps waiting for
+			// the daemon's.
+			line(&mut BufReader::new(&mut server.reader));
+			handshake.wait_asleep("the handshake to block on the reply", Duration::from_millis(100));
 			flag.store(true, Ordering::Relaxed);
+			server
 		});
 		let (logger, ..) = test_logger();
 		let err = daemon_handshake(&mut conn, &base_cfg(&args, &fs), &logger).unwrap_err();
+		drop(canceller.join().unwrap());
 		assert_eq!(err.code, crate::rsync::exit::RERR_SIGNAL);
 	}
 }

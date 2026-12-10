@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -10,6 +11,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { toExtensionPathEntry } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
@@ -21,7 +23,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { MemoryStdin, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
+import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
+import { Reason } from "@oh-my-pi/pi-utils/postmortem";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
@@ -71,14 +76,21 @@ describe("guarded prepaint shutdown", () => {
 				import { beginStartupComposer } from "@oh-my-pi/pi-coding-agent/modes/startup-composer";
 				import { takeStartupComposerLease } from "@oh-my-pi/pi-coding-agent/modes/startup-frame";
 				import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+				import { register } from "@oh-my-pi/pi-utils/postmortem";
 				const term = memoryTerminal({ columns: 80, rows: 24 });
 				beginStartupComposer({ driver: term.options, cache: false });
 				await takeStartupComposerLease().ready;
 				if (!term.options.stdin.isRaw) throw new Error("prepaint did not claim the terminal");
-				process.on("exit", () => fs.writeSync(1, JSON.stringify({ raw: term.options.stdin.isRaw })));
+				let cleaned = false;
+				register("startup-exit-probe", async () => {
+					await Promise.resolve();
+					cleaned = true;
+				});
+				process.on("exit", () => fs.writeSync(1, JSON.stringify({ raw: term.options.stdin.isRaw, cleaned })));
 				await withHostGuard(async () => {
 					try { process.exit(99); } catch (error) { if (!(error instanceof ExtensionExitError)) throw error; }
 					term.feed(${JSON.stringify(input)});
+					await Promise.withResolvers<never>().promise;
 				});
 				throw new Error("startup interrupt did not exit");`,
 			],
@@ -90,7 +102,7 @@ describe("guarded prepaint shutdown", () => {
 			new Response(child.stderr).text(),
 		]);
 		expect(status, stderr).toBe(code);
-		expect(JSON.parse(stdout)).toEqual({ raw: false });
+		expect(JSON.parse(stdout)).toEqual({ raw: false, cleaned: true });
 	});
 });
 
@@ -169,7 +181,12 @@ describe("outer startup collaboration gate", () => {
 				return {
 					session: testSession.session,
 					setToolUIContext: () => {},
-					extensionsResult: options.preloadedExtensions,
+					extensionsResult: {
+						...options.preloadedExtensions,
+						preparedExtensions: options.preloadedExtensions.preparedExtensions?.map(prepared =>
+							toExtensionPathEntry(prepared),
+						),
+					},
 					eventBus: options.eventBus,
 				};
 			},
@@ -458,6 +475,92 @@ describe("startup prepaint frame", () => {
 		turn.resolve(true);
 		await initialTurn;
 	});
+
+	it.each(
+		(["unsaved", "saved", "unconfirmed", "disk failure", "teardown failed"] as const).flatMap(state => {
+			const routes =
+				state === "unsaved" || state === "saved"
+					? ([
+							"stop",
+							"ctrl+d",
+							"disconnect",
+							Reason.UNCAUGHT_EXCEPTION,
+							Reason.EXIT,
+							Reason.MANUAL,
+							Reason.SIGHUP,
+							Reason.SIGTERM,
+							Reason.SIGINT,
+						] as const)
+					: (["stop", Reason.UNCAUGHT_EXCEPTION, Reason.MANUAL] as const);
+			return routes.map(route => ({ state, route }));
+		}),
+	)(
+		"flushes a $state session through $route using the session policy except on signals and disconnect",
+		async ({ state, route }) => {
+			// Keep all rows pending so this matrix measures exit policy, not pressure retirement.
+			const lease = await prepaint({ columns: 40, rows: 10, preferences: { screen: "fullscreen" } });
+			// Startup normally plays or skips this intro in init(); this fixture adopts without init().
+			lease.frame.welcome.skipIntro();
+			const { mode, session, sessionManager } = await adopt(lease, { inMemory: state === "unsaved" });
+			if (state !== "unsaved") await sessionManager.ensureOnDisk();
+			if (state === "unconfirmed") {
+				vi.spyOn(sessionManager, "isSessionConfirmedOnDisk").mockReturnValue(false);
+				expect(sessionManager.isSessionOnDisk()).toBe(true);
+			}
+			if (state === "disk failure") {
+				const directory = path.dirname(sessionManager.getSessionFile()!);
+				await fs.rm(directory, { recursive: true, force: true });
+				await Bun.write(directory, "not a directory\n");
+				let failure: unknown;
+				await sessionManager.rewriteEntries().catch(error => {
+					failure = error;
+				});
+				expect(sessionManager.hasPersistenceFailure()).toBe(true);
+				const clean = cleanup!;
+				cleanup = async () => {
+					await clean().catch(error => {
+						if (error !== failure) throw error;
+					});
+				};
+			}
+			if (state === "teardown failed") {
+				const dispose = vi.spyOn(session, "dispose").mockImplementation(async () => {
+					session.beginDispose();
+					throw new Error("session log not written");
+				});
+				vi.spyOn(mode, "showError").mockImplementation(() => {});
+				await mode.shutdown();
+				expect(mode.teardownFailed).toBe(true);
+				dispose.mockRestore();
+			}
+			const rows: string[] = [];
+			mode.shell.host!.onFrame(frame => {
+				for (const row of frame.history) {
+					const text = Bun.stripANSI(row).trim();
+					if (text.startsWith("row-")) rows.push(text);
+				}
+			});
+			const blocks = 1_100;
+			batch(() => {
+				for (let i = 0; i < blocks; i++) mode.present(() => jsx("rows", { lines: [`row-${i}`] }));
+			});
+			if (route === "stop") mode.stop();
+			else if (route === "ctrl+d") {
+				term.press("ctrl+d");
+				await term.waitFor(() => exit.mock.calls.length > 0);
+				expect(exit).toHaveBeenCalledWith(0);
+			} else if (route === "disconnect") {
+				// The fixture supplies the memory stdin behind the driver's stream interface.
+				const stdin = term.memory.options.stdin as MemoryStdin;
+				stdin.emit("end");
+			} else emergencyTerminalRestore(route);
+			await mode.shell.stop();
+			const forcedCap =
+				route === "disconnect" || route === Reason.SIGHUP || route === Reason.SIGTERM || route === Reason.SIGINT;
+			const kept = state === "saved" || forcedCap ? EXIT_FLUSH_MAX_ROWS / 2 : blocks;
+			expect(rows).toEqual(Array.from({ length: kept }, (_, i) => `row-${blocks - kept + i}`));
+		},
+	);
 
 	it("stops an unadopted prepaint frame on dispose, and leaves an adopted one running", async () => {
 		const abandoned = await prepaint();

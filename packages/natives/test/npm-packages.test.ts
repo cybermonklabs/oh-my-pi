@@ -1,5 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
+import { addonSetDigest } from "../scripts/embed-native";
 import { buildLeafManifest, generateNpmPackages } from "../scripts/gen-npm-packages";
 import { useTempDirs } from "./helpers/tnatives1";
 
@@ -58,6 +59,25 @@ describe("generated native npm leaf packages", () => {
 		expect("exports" in manifest).toBe(false);
 		expect(await leafFile("LICENSE").text()).toBe("MIT payload\n");
 		expect(await leafFile("THIRD-PARTY-NOTICES.txt").text()).toBe("Notice payload\n");
+	});
+
+	it("records each addon's size and SHA-256, and the set's digest, in the leaf's package.json", async () => {
+		const addons = { "pi_natives.win32-x64.node": "addon bytes" };
+		const packageDir = await packageWith({
+			LICENSE: "MIT payload\n",
+			"THIRD-PARTY-NOTICES.txt": "Notice payload\n",
+			...Object.fromEntries(Object.entries(addons).map(([file, bytes]) => [`native/${file}`, bytes])),
+		});
+
+		const [leaf] = await generateNpmPackages({ packageDir, tags: ["win32-x64"] });
+
+		const files = Object.entries(addons).map(([filename, bytes]) => ({
+			filename,
+			size: bytes.length,
+			sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+		}));
+		const manifest = await Bun.file(path.join(leaf.dir, "package.json")).json();
+		expect(manifest.nativeAddons).toEqual({ digest: addonSetDigest(files), files });
 	});
 
 	it("refuses to stand in another notice for the natives package's own", async () => {

@@ -5,25 +5,28 @@
  * Only a previous load can tell whether an extension's factory registers state
  * that must exist before the first frame: model providers (startup model
  * resolution), keyboard shortcuts (bound once at editor setup), composer shapes
- * (installed at UI init), file-mutation fallbacks (installed at runner init), or
+ * (installed at UI init), file-mutation fallbacks (installed at runner init),
  * custom message renderers, assistant reply renderers and link schemes (the
  * first frame replays the transcript with them, and the schemes reach the
- * markdown renderer at UI init), or the todo backend `todo.backend` selects
- * (a resumed session's list goes to it at `session_start`; an extension whose
- * backends are all unselected may defer). Each load records that verdict in agent.db,
- * keyed by the module's resolved path and fingerprinted by its size and mtime.
- * A source with no verdict for its current fingerprint loads eagerly and
- * records one, so a changed module is never deferred on stale knowledge.
+ * markdown renderer at UI init), a `resources_discover` handler (the startup
+ * pass folds its skill, prompt and theme directories into the session before
+ * the first prompt; a late bind replays only `session_start`), or the todo
+ * backend `todo.backend` selects (a resumed session's list goes to it at
+ * `session_start`; an extension whose backends are all unselected may defer).
+ * Each load records that verdict in agent.db, keyed by the module's resolved
+ * path and fingerprinted by its size and mtime. A source with no verdict for
+ * its current fingerprint loads eagerly and records one, so a changed module is
+ * never deferred on stale knowledge.
  */
 import * as fs from "node:fs/promises";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AgentStorageApi } from "../../session/agent-storage";
 import { resolvePath } from "../utils";
-import type { Extension } from "./types";
+import type { Extension, ExtensionPathEntry } from "./types";
 
 // Bumped whenever canBindAfterStartup counts a new registration, so verdicts recorded without it
 // are not trusted.
-const CACHE_PREFIX = "extension_startup:v3:";
+const CACHE_PREFIX = "extension_startup:v4:";
 const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 interface StartupVerdict {
@@ -33,10 +36,10 @@ interface StartupVerdict {
 	todoBackends: string[];
 }
 
-/** Discovered extension paths split by whether they must bind before the session is created. */
+/** Discovered extension entries split by whether they must bind before the session is created. */
 export interface StartupExtensionPartition {
-	eager: string[];
-	deferred: string[];
+	eager: ExtensionPathEntry[];
+	deferred: ExtensionPathEntry[];
 }
 
 async function fingerprintSource(resolvedPath: string): Promise<string | undefined> {
@@ -83,33 +86,33 @@ export function canBindAfterStartup(extension: Extension): boolean {
 		extension.assistantTextRenderers.length === 0 &&
 		extension.assistantThinkingRenderers.length === 0 &&
 		extension.linkSchemes.length === 0 &&
-		extension.messageRenderers.size === 0
+		extension.messageRenderers.size === 0 &&
+		!extension.handlers.get("resources_discover")?.length
 	);
 }
 
 /**
- * Split extension paths into those that must load before session creation and
+ * Split extension entries into those that must load before session creation and
  * those a recorded verdict for their current source proves safe to bind later.
- * A source that registers the `todoBackend` id (the `todo.backend` setting)
- * stays eager. Order within each list follows `paths`.
+ * A source registering the selected `todoBackend` stays eager. Order within each list follows `entries`.
  */
 export async function partitionStartupExtensions(
 	storage: AgentStorageApi,
-	paths: readonly string[],
+	entries: readonly ExtensionPathEntry[],
 	cwd: string,
 	todoBackend: string,
 ): Promise<StartupExtensionPartition> {
 	const deferrable = await Promise.all(
-		paths.map(async extensionPath => {
-			const resolvedPath = resolvePath(extensionPath, cwd);
+		entries.map(async entry => {
+			const resolvedPath = resolvePath(entry.path, cwd);
 			const verdict = readVerdict(storage, resolvedPath);
 			if (!verdict?.deferrable || verdict.todoBackends.includes(todoBackend)) return false;
 			return verdict.fingerprint === (await fingerprintSource(resolvedPath));
 		}),
 	);
 	const partition: StartupExtensionPartition = { eager: [], deferred: [] };
-	for (let index = 0; index < paths.length; index++) {
-		(deferrable[index] ? partition.deferred : partition.eager).push(paths[index]);
+	for (let index = 0; index < entries.length; index++) {
+		(deferrable[index] ? partition.deferred : partition.eager).push(entries[index]);
 	}
 	return partition;
 }

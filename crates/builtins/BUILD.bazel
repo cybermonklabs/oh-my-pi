@@ -1,6 +1,6 @@
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -120,6 +120,8 @@ rust_library(
     aliases = aliases(),
     compile_data = glob([
         "src/*.txt",
+        # GNU cp's recorded probe matrix.
+        "src/*.txt.zst",
         # The `file` magic database and rule order.
         "src/file/magic*",
         # Embedded Perl modules.
@@ -160,6 +162,7 @@ _FOREIGN_OWNER_TESTS = "::foreign_owner::"
 
 rust_test(
     name = "builtins_test",
+    timeout = "eternal",
     args = [
         "--skip",
         _FOREIGN_OWNER_TESTS,
@@ -169,7 +172,10 @@ rust_test(
     data = glob(["src/perl/tests/corpus/**"]),
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + ["//crates/vendor/grep-searcher"],
+    deps = all_crate_deps(normal_dev = True) + [
+        "//crates/shell",
+        "//crates/vendor/grep-searcher",
+    ],
 )
 
 native_test(
@@ -182,4 +188,12 @@ native_test(
         "@platforms//os:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+)
+
+# rustdoc compiles the crate's sources too, so it takes the same list.
+rust_doc_test(
+    name = "builtins_doc_test",
+    crate = ":builtins",
+    crate_features = _BUILTINS_FEATURES,
+    deps = all_crate_deps(normal_dev = True),
 )

@@ -159,9 +159,11 @@ Behavior in interactive mode (`extension-ui-controller.ts`):
 
 - Saves composer text.
 - Without `options.overlay`, shows your view in place of the composer; with it, as an overlay (`fullscreen` for the alternate screen).
-- `options.onHandle` receives the overlay handle.
+- `options.onHandle` receives the overlay handle. Closing it releases the view's blocked status but leaves the custom promise pending until `done` or signal cancellation.
 - `options.signal` aborts the flow and rejects its promise with the signal's reason (or `AbortError`); a view returned after cancellation is disposed rather than mounted.
 - Focuses your view: a node root takes focus (handle keys with `onKey`); a rows object gets raw input in `handleInput`.
+- Untimed extension custom views report blocked status while presented, using the label `an extension custom dialog`. `options.waitKind` defaults to `question`; use `permission` when the view asks to approve an operation. Closing or replacing the view releases its status hold without settling the custom promise. The built-in bash console manages its own status and reports blocked only while waiting for input.
+- `options.timeout` is an advisory, factory-managed deadline in milliseconds. A positive value skips blocked status and user-wait accounting; the host starts no timer and enforces no deadline. The factory must call `done` or abort its signal when its own deadline expires. Omitted, zero or negative values keep the untimed behavior.
 - On `done(result)`: disposes the view, closes the overlay if present, restores the composer and its text, resolves the promise.
   Call `done(...)` to complete successfully; factory failures and signal cancellation reject the promise.
 

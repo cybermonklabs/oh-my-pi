@@ -23,7 +23,7 @@ import type { LoadContext, LoadResult } from "../capability/types";
 import { settings } from "../config/settings";
 import { slashCommandFrontmatterDisplay } from "../extensibility/inventory/inspector-model";
 import { cfgCommandsEnableOpencodeProject } from "../extensibility/settings";
-import { createSourceMeta, getProjectPath, loadFilesFromDir, scanSkillsFromDir } from "./helpers";
+import { createSourceMeta, getProjectPath, loadFilesFromDir, parseMcpBooleanField, scanSkillsFromDir } from "./helpers";
 
 const PROVIDER_ID = "opencode";
 const DISPLAY_NAME = "OpenCode";
@@ -134,6 +134,7 @@ interface OpenCodeMCPConfig {
 	url?: string;
 	headers?: Record<string, string>;
 	enabled?: boolean;
+	lazy?: boolean | string;
 	timeout?: number;
 	oauth?: {
 		clientId?: string;
@@ -279,6 +280,7 @@ function buildMCPServer(name: string, serverConfig: OpenCodeMCPConfig, configPat
 		url: typeof serverConfig.url === "string" ? serverConfig.url : undefined,
 		headers: serverConfig.headers && typeof serverConfig.headers === "object" ? serverConfig.headers : undefined,
 		enabled: serverConfig.enabled,
+		lazy: parseMcpBooleanField(serverConfig.lazy),
 		timeout: typeof serverConfig.timeout === "number" ? serverConfig.timeout : undefined,
 		oauth: normalizeOAuth(serverConfig.oauth),
 		transport,

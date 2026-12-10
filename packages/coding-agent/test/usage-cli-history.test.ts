@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore, type UsageHistoryEntry } from "@oh-my-pi/pi-ai";
-import { startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
+import { allowAuthBrokerForTests, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { memoryAuthStorage, runUsageJson, useUsageEnv } from "./helpers/tcodingagen35-usage";
 
 const BROKER_ENV = ["OMP_AUTH_BROKER_URL", "OMP_AUTH_BROKER_TOKEN"] as const;
@@ -23,6 +23,7 @@ test("omp usage --history reads the broker host's record, not the client's own s
 		bearerTokens: ["history-bearer"],
 		disableRefresher: true,
 	});
+	using _broker = allowAuthBrokerForTests(handle.url);
 	process.env.OMP_AUTH_BROKER_URL = handle.url;
 	process.env.OMP_AUTH_BROKER_TOKEN = "history-bearer";
 	useUsageEnv(memoryAuthStorage());

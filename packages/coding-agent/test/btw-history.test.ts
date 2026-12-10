@@ -36,7 +36,7 @@ describe("BtwHistoryStore", () => {
 	let directory: string;
 	let artifactsDir: string;
 	let historyDir: string;
-	const open = (scope?: string) => BtwHistoryStore.open(artifactsDir, scope);
+	const open = (scope?: string) => BtwHistoryStore.open(artifactsDir, { scope });
 	const reopen = async (scope?: string) => (await open(scope)).getRecords();
 	const entryPath = (id: string, ext = "json") => path.join(historyDir, `entry-${id}.${ext}`);
 

@@ -9,7 +9,7 @@ import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { getModelMatchPreferences, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import type { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionTools, type SessionToolsHost } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
@@ -277,6 +277,32 @@ describe("per-call model advertisement", () => {
 		});
 	});
 
+	it("uses the same committed per-call model advertisement for task and eval before the legacy fallback", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+		const settings = Settings.isolated({
+			"task.perCallModel": "on",
+			modelRoles: { default: "mock/target" },
+		});
+		const committed = getPerCallModelAdvertisement(settings, undefined, registry);
+		settings.setModelRole("default", "mock/other");
+		const toolSession = {
+			cwd: "/tmp/omp-percallmodel-committed",
+			hasUI: false,
+			settings,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			isToolActive: () => false,
+			advertisedPerCallModels: () => committed,
+			advertisedPerCallModel: () => getPerCallModelAdvertisement(settings, undefined, registry),
+		} as unknown as ToolSession;
+		const task = await TaskTool.create(toolSession);
+		const evalTool = new EvalTool(toolSession);
+		for (const description of [task.description, evalTool.description]) {
+			expect(description).toContain("`mock/target` (default)");
+			expect(description).not.toContain("`mock/other` (default)");
+		}
+	});
+
 	it("keeps the rendered task and eval descriptions byte-stable across a role edit", async () => {
 		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 		const settings = Settings.isolated({
@@ -284,12 +310,7 @@ describe("per-call model advertisement", () => {
 			modelRoles: { default: "mock/target", slow: "mock/other" },
 		});
 		const host: SessionToolsHost = {
-			agent: {
-				state: { tools: [], messages: [], systemPrompt: [] },
-				setSystemPrompt: () => {},
-				setTools: () => {},
-				setStandbyTools: () => {},
-			} as unknown as Agent,
+			agent: new Agent({ initialState: { tools: [], messages: [], systemPrompt: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			effectiveExtensionRoots: () => ({}) as never,
@@ -305,11 +326,17 @@ describe("per-call model advertisement", () => {
 			steeringArrivalRelease: () => {},
 			queuedMessageCount: () => 0,
 			planModeEnabled: () => false,
+			sessionSpawns: () => "*",
 			model: () => undefined,
 			memoryBackendSession: () => ({}) as never,
 			clearInheritedProviderPromptCacheKey: () => {},
+			transcriptPromptCacheLive: () => false,
+			toolDefinitionsDigest: tools => host.agent.declaredToolsFingerprint(host.model(), tools),
 			clearMemoryPromotionSnapshot: () => {},
 			captureMemoryPromotionSnapshot: () => {},
+			adoptMemoryRecall: () => {},
+			memoryRecall: () => undefined,
+			memoryRecallScope: () => undefined,
 			emitNotice: () => {},
 			mcpStartupMount: () => false,
 			notifyCommandMetadataChanged: () => {},

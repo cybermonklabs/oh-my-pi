@@ -127,7 +127,9 @@ pub trait FsPending<T>: Send {
 /// and resolves `..` logically unless `set -P`). A `scheme://` name (an RFC
 /// 3986 scheme of two or more characters) counts as absolute and reaches the
 /// filesystem as written, relative names under such a working directory join
-/// it with `/` ([`url_root_len`]).
+/// it with `/` ([`url_root_len`]). An empty path (an empty word: `< ""`)
+/// names no file: every operation on it fails with `NotFound` (`ENOENT`), as
+/// the kernel's do.
 ///
 /// Device paths (`/dev/null`, `/dev/fd/N`, `/dev/tcp/…`, host devices) are
 /// ordinary [`Fs::open`] results with the matching [`FileKind`].
@@ -306,10 +308,48 @@ pub trait DirIter: Send {
 pub trait File: Send {
 	/// Read into `buf`; `Ok(0)` is end of file. Must not block.
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>>;
-	/// Write a prefix of `buf`. Must not block.
+	/// Write a prefix of `buf`. Must not block. A host file that hands the
+	/// bytes to a writer thread reports here no error of that chunk: a writer
+	/// that needs it writes with [`File::poll_write_marked`] and settles with
+	/// the mark, which only it holds.
 	fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
-	/// Flush buffered writes (called before the engine closes the fd).
+	/// Flush buffered writes. The engine does not call it when it closes an
+	/// fd. Unlike [`File::poll_settle`], it asks the object behind the file
+	/// to flush (a provider's flush is called).
 	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+	/// [`File::poll_write`], with the [`Mark`] of the chunk it handed to a
+	/// writer thread (`None` when it wrote as it took): the writer settles with
+	/// its own marks ([`File::poll_settle_marked`]) to get their errors.
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		match self.poll_write(cx, buf) {
+			Poll::Ready(Ok(n)) => Poll::Ready(Ok((n, None))),
+			Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+			Poll::Pending => Poll::Pending,
+		}
+	}
+	/// Ready once every write this file took is out of the shell: in the
+	/// kernel, or failed. It takes no write's error (a writer takes its own
+	/// with [`File::poll_settle_marked`]). A file that writes as it takes is
+	/// settled at once; a host file that hands writes to a writer thread
+	/// waits for it. The engine settles before it counts output as written,
+	/// so whatever runs next (an external that inherits the fd, another
+	/// writer on the same pipe) comes after it. Unlike [`File::poll_flush`]
+	/// this asks nothing of the object behind the file (a provider's flush
+	/// is not called).
+	fn poll_settle(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Poll::Ready(Ok(()))
+	}
+	/// [`File::poll_settle`] for one writer: Ready once its chunks (`marks`,
+	/// from [`File::poll_write_marked`]) are out, with the first error among
+	/// them, which it takes. Another writer's error is not returned.
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		let _ = marks;
+		self.poll_settle(cx)
+	}
 	/// Reposition (`<>` redirections, `read -N` on regular files).
 	fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;
 	/// What kind of object this is.
@@ -347,8 +387,143 @@ pub trait File: Send {
 	) -> Poll<io::Result<usize>> {
 		self.poll_write(cx, bytes)
 	}
+	/// [`Self::poll_write_marked`] with the execution identity used by
+	/// observed visible streams.
+	fn poll_write_marked_tagged(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+		_tag: Option<crate::bash::ids::CmdTag>,
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self.poll_write_marked(cx, bytes)
+	}
 	/// Duplicate (`n>&m` into an external, `exec 3>&1`).
 	fn dup(&self) -> io::Result<Box<dyn File>>;
+}
+
+/// One chunk a writer thread took for a write ([`File::poll_write_marked`]).
+///
+/// The chunk's result is kept in its mark and nowhere else, so only the
+/// writer holding the mark gets the chunk's error, by settling with it
+/// ([`File::poll_settle_marked`]): no other writer, settle or flush can take
+/// it, and a mark its writer drops goes away once the thread is done with
+/// the chunk. Clones share one result, which the first settle takes. The
+/// mark also holds the chunk's bytes, which the thread writes from, so an
+/// observer of visible output ([`OutputObservation`]) sees the bytes that
+/// reached the kernel without a second copy.
+#[derive(Clone)]
+pub struct Mark(std::sync::Arc<MarkedChunk>);
+
+struct MarkedChunk {
+	bytes: Vec<u8>,
+	state: parking_lot::Mutex<MarkedState>,
+}
+
+#[derive(Default)]
+struct MarkedState {
+	/// `Some` once the thread is done with the chunk.
+	result:   Option<io::Result<()>>,
+	/// Bytes of the chunk the kernel took so far.
+	written:  usize,
+	/// Who reports those bytes as visible output, until the chunk is done.
+	observer: Option<OutputObservation>,
+}
+
+/// A visible stream's observer for bytes actually written to the kernel.
+/// Closing the run disables it under the same lock used by `emit`.
+pub(crate) struct OutputObservation {
+	pub events: std::sync::Arc<dyn crate::bash::EventSink>,
+	pub active: std::sync::Arc<parking_lot::Mutex<bool>>,
+	pub tag:    Option<crate::bash::CmdTag>,
+	pub start:  std::time::Instant,
+	pub fd:     i32,
+}
+
+impl OutputObservation {
+	pub(crate) fn emit(&self, bytes: &[u8]) {
+		if bytes.is_empty() {
+			return;
+		}
+		let active = self.active.lock();
+		if *active {
+			let t_ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+			self.events.output(self.tag, t_ns, self.fd, bytes);
+		}
+	}
+}
+
+impl std::fmt::Debug for Mark {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Mark")
+			.field("done", &self.is_done())
+			.finish()
+	}
+}
+
+impl Mark {
+	/// A chunk of `bytes` not written yet.
+	pub(crate) fn new(bytes: Vec<u8>) -> Self {
+		Self(std::sync::Arc::new(MarkedChunk {
+			bytes,
+			state: parking_lot::Mutex::new(MarkedState::default()),
+		}))
+	}
+
+	/// The chunk's bytes, for the thread to write.
+	pub(crate) fn bytes(&self) -> &[u8] {
+		&self.0.bytes
+	}
+
+	/// Record each successful kernel write, including a prefix of a chunk
+	/// whose later write fails.
+	pub(crate) fn wrote(&self, n: usize) {
+		let mut state = self.0.state.lock();
+		let begin = state.written;
+		state.written += n;
+		if let Some(observer) = &state.observer {
+			observer.emit(&self.0.bytes[begin..state.written]);
+		}
+	}
+
+	/// Attach `observer` and report to it what the thread already wrote;
+	/// once the chunk is done, nothing more comes.
+	pub(crate) fn observe(&self, observer: OutputObservation) {
+		let mut state = self.0.state.lock();
+		observer.emit(&self.0.bytes[..state.written]);
+		if state.result.is_none() {
+			state.observer = Some(observer);
+		}
+	}
+
+	/// The thread is done with the chunk: `Ok` once it is in the kernel,
+	/// else the write's error.
+	pub(crate) fn finish(&self, result: io::Result<()>) {
+		let mut state = self.0.state.lock();
+		state.observer = None;
+		state.result = Some(result);
+	}
+
+	/// Whether the thread is done with the chunk.
+	pub(crate) fn is_done(&self) -> bool {
+		self.0.state.lock().result.is_some()
+	}
+
+	/// The error of a chunk the thread is done with, which it takes: a later
+	/// call, or one for a chunk that went out or is not done, gives `Ok`.
+	/// Another writer, settle or flush cannot take it.
+	pub(crate) fn take_error(&self) -> io::Result<()> {
+		let mut state = self.0.state.lock();
+		match state.result.take() {
+			Some(Err(e)) => {
+				state.result = Some(Ok(()));
+				Err(e)
+			},
+			other => {
+				state.result = other;
+				Ok(())
+			},
+		}
+	}
 }
 
 /// Kind of an open [`File`].
@@ -400,6 +575,12 @@ impl OpenFlags {
 	/// Union of two flag sets.
 	pub const fn with(self, other: Self) -> Self {
 		Self(self.0 | other.0)
+	}
+
+	/// These flags without those of `other`.
+	#[must_use]
+	pub const fn without(self, other: Self) -> Self {
+		Self(self.0 & !other.0)
 	}
 
 	/// Whether every flag of `other` is set.

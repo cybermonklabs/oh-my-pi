@@ -5,6 +5,7 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
+import type { InputOrigin } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -67,6 +68,15 @@ export interface SlashCommandRuntime {
 	output: (text: string) => Promise<void> | void;
 	/** Show a titled read-only listing; absent where the host has no report surface (callers then use `output`). */
 	report?: (title: string, text: string) => void;
+	/**
+	 * `"outside"` when a client or a person typed the command over RPC, ACP or print, or when an extension
+	 * relays a person's command through `sendUserInput` with that origin; commands that send the history to
+	 * a model (`/compact`, `/handoff`) pass it on. The TUI's `handle` adapter leaves it unset: the TUI's
+	 * `/compact` and `/handoff` run their `handleTui` handlers, which pass the origin themselves. Unset when
+	 * the session or an extension runs a command of its own. It changes no behaviour: no command ends the
+	 * session's cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 */
+	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
 	/** Reload plugin state (caches, skills, slash commands, project registries) and re-emit available commands. */
@@ -99,7 +109,53 @@ export interface SlashCommandRuntime {
 	 * push once subscribed to them, hosts without such a subscription (RPC) always push.
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
+	/**
+	 * The host's live voice call, which `/live on|off|status` drives. RPC mode provides it (its
+	 * `RpcLiveBridge`); hosts without one (ACP, print mode, subagents) answer `/live` as not available.
+	 */
+	live?: SlashCommandLiveHost;
 }
+
+/** State of a host's live voice call, as `/live status` reports it. */
+export type LiveCallStatus =
+	| { state: "off" }
+	| {
+			state: "starting" | "open";
+			/** Where the call goes: `codex`, `openai` (GPT-Live), or the `live.endpoint` server's base URL. */
+			provider: string;
+			/** The voice in use; none on GPT-Live's API (`live.provider: openai`), which gets none from omp. */
+			voice?: string;
+			/** When the call was asked for. */
+			since: Date;
+			muted: boolean;
+	  };
+
+/** One live voice call at a time on the host's audio (microphone and speaker). */
+export interface SlashCommandLiveHost {
+	/** Starts a call; resolves once it records, rejects with the reason it cannot start. */
+	start(): Promise<{ voice?: string }>;
+	/** Ends the call, if one is open; resolves once it has ended. */
+	stop(): Promise<void>;
+	status(): LiveCallStatus;
+}
+
+/**
+ * Host hooks shared by typed built-ins and extension `sendUserInput`, including the host's live voice call.
+ * Request-scoped cancellation and turn ownership stay with the request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "report"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "notifyTitleChanged"
+	| "notifySessionPinChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+	| "live"
+>;
 
 /**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a
@@ -127,6 +183,12 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	acpDescription?: string;
 	/** ACP-specific override for the advertised input hint. */
 	acpInputHint?: string;
+	/**
+	 * Not offered to ACP clients (`available_commands_update`), though ACP still runs `handle` when the
+	 * command is typed: the command needs what no ACP host has (`/live` drives the host's live call, which
+	 * only RPC mode and the terminal run), so ACP answers it as not available. RPC mode still lists it.
+	 */
+	acpHidden?: boolean;
 	/** Text/ACP-mode handler; the TUI adapts it when no `handleTui` is provided. */
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */

@@ -558,6 +558,10 @@ fn sock_halves(
 struct Pipe {
 	state:   Mutex<PipeState>,
 	changed: Condvar,
+	/// Test builds only: the bytes writers put into this direction
+	/// ([`duplex_bytes`]).
+	#[cfg(test)]
+	carried: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -659,6 +663,8 @@ impl Write for PipeWriter {
 			if room > 0 {
 				let n = room.min(buf.len());
 				state.buf.extend(&buf[..n]);
+				#[cfg(test)]
+				self.pipe.carried.fetch_add(n as u64, Ordering::Relaxed);
 				if state.armed && state.boundary.is_none() {
 					state.boundary = Some(n);
 				}
@@ -708,13 +714,58 @@ pub(crate) fn local_pair(cancel: Arc<AtomicBool>) -> (Connection, Connection) {
 			ctl:    ctl.clone(),
 		}
 	};
-	let new_pipe =
-		|| Arc::new(Pipe { state: Mutex::new(PipeState::default()), changed: Condvar::new() });
+	let new_pipe = || {
+		Arc::new(Pipe {
+			state:   Mutex::new(PipeState::default()),
+			changed: Condvar::new(),
+			#[cfg(test)]
+			carried: Arc::default(),
+		})
+	};
 	let to_server = new_pipe();
 	let to_client = new_pipe();
+	#[cfg(test)]
+	duplex_bytes::record(&to_server.carried, &to_client.carried);
 	let client = half(&cancel, &ConnCtl::default(), &to_client, &to_server);
 	let server = half(&cancel, &ConnCtl::default(), &to_server, &to_client);
 	(client, server)
+}
+
+/// Test support: the bytes each in-process duplex carried, counted where a
+/// writer puts them into the pipe ([`local_pair`]), apart from the session's
+/// own byte counters, as a remote shell's `tee` counts a connection.
+#[cfg(test)]
+pub(crate) mod duplex_bytes {
+	use std::{
+		cell::RefCell,
+		sync::{
+			Arc,
+			atomic::{AtomicU64, Ordering},
+		},
+	};
+
+	thread_local! {
+		/// The pairs this thread made: a local copy makes its pair on the
+		/// thread that runs the client.
+		static PAIRS: RefCell<Vec<(Arc<AtomicU64>, Arc<AtomicU64>)>> = const { RefCell::new(Vec::new()) };
+	}
+
+	pub(super) fn record(to_server: &Arc<AtomicU64>, to_client: &Arc<AtomicU64>) {
+		PAIRS.with_borrow_mut(|pairs| pairs.push((Arc::clone(to_server), Arc::clone(to_client))));
+	}
+
+	/// Takes the pairs the calling thread made since it last took them, in
+	/// order: the bytes the client half wrote and the bytes the server half
+	/// wrote, each.
+	pub(crate) fn take_this_threads() -> Vec<(u64, u64)> {
+		PAIRS
+			.with_borrow_mut(std::mem::take)
+			.iter()
+			.map(|(to_server, to_client)| {
+				(to_server.load(Ordering::Relaxed), to_client.load(Ordering::Relaxed))
+			})
+			.collect()
+	}
 }
 
 /// Reader over a child's stdout pipe on Windows, where anonymous pipes cannot
@@ -1144,6 +1195,8 @@ pub(crate) fn spawn_shell(
 	let mut cmd = env.command(program).map_err(|err| exec_error(&err))?;
 	cmd.args(&argv[1..]);
 	cmd.envs(cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+	// On Linux the remote shell gets the OOM adjustment of tool processes.
+	crate::host::tool_process(&mut cmd, None, crate::host::ToolEnv::Cleared);
 	let blocking = cfg.blocking_io || rsh_like;
 
 	let ctl = ConnCtl::default();
@@ -1225,6 +1278,73 @@ fn spawn_piped(
 			child:  Some(ChildGuard::new(env, child, Arc::clone(cancel), report, role)),
 			ctl:    ctl.clone(),
 		})
+	}
+}
+
+/// Test support: bounded waits for what another thread does.
+#[cfg(test)]
+pub(crate) mod wait {
+	use std::time::{Duration, Instant};
+
+	use crate::host::Backoff;
+
+	/// How long a test waits for an event before it fails.
+	const BOUND: Duration = Duration::from_secs(30);
+
+	/// Polls `ready` until it holds, with pauses from 1 ms up to 20 ms; fails
+	/// naming `what` when it does not within 30 s.
+	pub(crate) fn until(what: &str, mut ready: impl FnMut() -> bool) {
+		let deadline = Instant::now() + BOUND;
+		let mut backoff = Backoff::new();
+		while !ready() {
+			assert!(Instant::now() < deadline, "timed out after {BOUND:?} waiting for {what}");
+			std::thread::sleep(backoff.pause());
+		}
+	}
+
+	/// A thread that is about to block, named by its kernel thread id on Linux,
+	/// where `/proc` shows whether it sleeps.
+	#[derive(Clone, Copy)]
+	pub(crate) struct Sleeper {
+		#[cfg(target_os = "linux")]
+		tid: libc::pid_t,
+	}
+
+	impl Sleeper {
+		/// The calling thread.
+		pub(crate) fn current() -> Self {
+			Self {
+				// SAFETY: gettid has no preconditions.
+				#[cfg(target_os = "linux")]
+				tid: unsafe { libc::gettid() },
+			}
+		}
+
+		/// Waits until the thread sleeps in a blocking call (`/proc` state `S`);
+		/// fails when it ends first. Off Linux no thread state can be read: it
+		/// sleeps `fallback`, the fixed wait this replaced.
+		pub(crate) fn wait_asleep(self, what: &str, fallback: Duration) {
+			#[cfg(target_os = "linux")]
+			{
+				let _ = fallback;
+				let path = format!("/proc/self/task/{}/stat", self.tid);
+				let mut ended = false;
+				until(what, || {
+					// The state follows the command name, which may hold spaces
+					// and parentheses.
+					let stat = std::fs::read_to_string(&path).unwrap_or_default();
+					let state = stat.rsplit_once(") ").and_then(|(_, rest)| rest.chars().next());
+					ended = matches!(state, None | Some('Z' | 'X'));
+					ended || state == Some('S')
+				});
+				assert!(!ended, "waiting for {what}: the thread ended");
+			}
+			#[cfg(not(target_os = "linux"))]
+			{
+				let _ = what;
+				std::thread::sleep(fallback);
+			}
+		}
 	}
 }
 
@@ -1347,11 +1467,15 @@ mod tests {
 		let (mut client, server) = local_pair(Arc::clone(&cancel));
 		let flag = Arc::clone(&cancel);
 		let started = Instant::now();
+		let (tx, rx) = std::sync::mpsc::channel();
 		let blocked = std::thread::spawn(move || {
+			tx.send(wait::Sleeper::current()).unwrap();
 			let mut buf = [0u8; 1];
 			client.reader.read_exact(&mut buf).unwrap_err()
 		});
-		std::thread::sleep(Duration::from_millis(150));
+		// Cancel once the read sleeps on the empty pipe.
+		let reader = rx.recv().unwrap();
+		reader.wait_asleep("the read to block on the empty pipe", Duration::from_millis(150));
 		flag.store(true, Ordering::Relaxed);
 		let err = blocked.join().unwrap();
 		assert!(started.elapsed() < Duration::from_secs(5));
@@ -1421,7 +1545,7 @@ mod tests {
 
 	#[cfg(unix)]
 	mod shell {
-		use std::{os::unix::fs::PermissionsExt, path::Path};
+		use std::path::Path;
 
 		use super::*;
 		use crate::rsync::log::{LogConfig, Logger};
@@ -1430,10 +1554,11 @@ mod tests {
 			Logger::local(Box::new(io::sink()), Box::new(io::sink()), LogConfig::default())
 		}
 
+		/// Writes `#!/bin/sh` and `body` as the program `dir/name`, through
+		/// [`crate::testprog`], and returns its path.
 		fn script(dir: &Path, name: &str, body: &str) -> String {
 			let path = dir.join(name);
-			std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+			crate::testprog::write(&path, &format!("#!/bin/sh\n{body}"));
 			path.to_string_lossy().into_owned()
 		}
 
@@ -1599,6 +1724,41 @@ mod tests {
 			}
 		}
 
+		/// A child forked while a script is written, as another test's thread
+		/// can fork at any time, keeps no hold on the script: here one is forked
+		/// in the middle of the write and lives until the script has run. When
+		/// this process wrote the script itself, that child kept its descriptor
+		/// and the run failed: `Failed to exec ...: Text file busy (26)`.
+		#[test]
+		fn a_child_forked_while_the_script_is_written_leaves_it_runnable() {
+			use crate::testprog::{LINGER, LINGERING, end_lingering};
+
+			struct Cleanup;
+			impl Drop for Cleanup {
+				fn drop(&mut self) {
+					LINGER.set(false);
+					end_lingering();
+				}
+			}
+			let _cleanup = Cleanup;
+
+			let dir = tempfile::tempdir().unwrap();
+			let logger = logger();
+			LINGER.set(true);
+			let rsh = script(dir.path(), "forked-rsh", "exit 3\n");
+			LINGER.set(false);
+			let lingering = LINGERING.get().expect("a child was forked during the write");
+			// SAFETY: signal 0 sends nothing.
+			let alive = unsafe { libc::kill(lingering, 0) } == 0;
+			let cancel = Arc::new(AtomicBool::new(false));
+			let got = spawn_shell(&child_env(dir.path()), &base_cfg(&rsh, &logger), cancel)
+				.map(|conn| conn.finish().err().map(|e| e.code))
+				.map_err(|e| e.message);
+			end_lingering();
+			assert!(alive, "the child forked during the write ran on while the script ran");
+			assert_eq!(got, Ok(Some(3)));
+		}
+
 		#[test]
 		fn missing_shell_fails_like_failed_exec() {
 			let dir = tempfile::tempdir().unwrap();
@@ -1620,24 +1780,29 @@ mod tests {
 		/// The cancel kills the shell: the read ends with the cancel's error, and
 		/// `finish` returns it once it killed and reaped the shell, within 30 s
 		/// of the cancel. The bound starts at the cancel, so a slow start does
-		/// not count against it, and the shell's `sleep 120` outlives it, so the
+		/// not count against it, and the shell's `sleep 600` outlives it, so the
 		/// shell cannot end by itself inside it.
 		#[test]
 		fn cancel_kills_the_shell() {
 			let dir = tempfile::tempdir().unwrap();
-			let rsh = script(dir.path(), "sleepy-rsh", "exec sleep 120\n");
+			let rsh = script(dir.path(), "sleepy-rsh", "exec sleep 600\n");
 			let logger = logger();
 			let cancel = Arc::new(AtomicBool::new(false));
 			let mut conn =
 				spawn_shell(&child_env(dir.path()), &base_cfg(&rsh, &logger), Arc::clone(&cancel))
 					.unwrap();
 			let flag = Arc::clone(&cancel);
+			let reader = wait::Sleeper::current();
 			let canceller = std::thread::spawn(move || {
-				std::thread::sleep(Duration::from_millis(150));
+				// Cancel once the read sleeps waiting for the shell's output.
+				reader.wait_asleep("the read to block on the shell", Duration::from_millis(150));
 				let cancelled_at = Instant::now();
 				flag.store(true, Ordering::Relaxed);
 				cancelled_at
 			});
+			// The read ends with the cancel's error (a shell left to run to
+			// its end would give end of file instead), and `finish` returns it
+			// once it killed and reaped the shell.
 			let mut buf = [0u8; 1];
 			let err = conn.reader.read(&mut buf).unwrap_err();
 			assert_eq!(RsyncError::from_io(&err, 12).code, RERR_SIGNAL);
@@ -1645,5 +1810,6 @@ mod tests {
 			let after_cancel = Instant::now().saturating_duration_since(canceller.join().unwrap());
 			assert!(after_cancel < Duration::from_secs(30), "the shell ended {after_cancel:?} after the cancel");
 		}
+
 	}
 }

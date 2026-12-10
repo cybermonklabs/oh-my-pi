@@ -13,7 +13,7 @@ it("rejects overflow before a UTF-8 spool exceeds its byte budget and cleans up 
 	spyOn(TempDir, "createSync").mockReturnValue(dir);
 	const sink = new Writable({ highWaterMark: 1, write() {} });
 	const failures: Error[] = [];
-	const writer = new RpcOutputWriter(sink, error => failures.push(error), { maxSpoolBytes: 5 });
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), { maxSpoolBytes: 5, memoryBacklogBytes: 1 });
 	try {
 		writer.write(["first", "éé\n"]);
 		expect(fs.statSync(dir.join("output")).size).toBe(5);
@@ -46,6 +46,7 @@ it("keeps serving a reader that drains slower than output arrives, past the spoo
 	const failures: Error[] = [];
 	const block = 64 * 1024;
 	const writer = new RpcOutputWriter(sink, error => failures.push(error), {
+		memoryBacklogBytes: 1,
 		maxSpoolBytes: 4 * block,
 		segmentBytes: 2 * block,
 	});
@@ -77,7 +78,7 @@ it("fails close when a connected reader stops draining and removes its spool", a
 	const sink = new Writable({ highWaterMark: 1, write() {} });
 	const failures: Error[] = [];
 	// Real timers: the deadline under test is the writer's own timer.
-	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 20 });
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 20, memoryBacklogBytes: 1 });
 	writer.write(["first", "pending"]);
 	const closing = writer.close().then(
 		() => null,
@@ -107,7 +108,10 @@ it("lets close finish for a reader that keeps draining slowly past the stall dea
 	});
 	const failures: Error[] = [];
 	// Real timers: the deadline under test is the writer's own timer, raced against real file reads.
-	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 100 });
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), {
+		closeStallMs: 100,
+		memoryBacklogBytes: 1,
+	});
 	// Lines over the 64 KiB read block: every one takes at least one separate write.
 	const lines = Array.from({ length: 20 }, (_, i) => `${String(i).padStart(2, "0")}${"x".repeat(70 * 1024)}\n`);
 	try {

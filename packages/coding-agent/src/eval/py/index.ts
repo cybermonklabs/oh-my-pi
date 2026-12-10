@@ -72,6 +72,8 @@ export default {
 			onReply: opts.onReply,
 			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
+			onAgentResults: opts.onAgentResults,
+			spawnCallId: opts.spawnCallId,
 			toolSession: opts.session,
 		};
 		const result = await executePython(code, executorOptions);

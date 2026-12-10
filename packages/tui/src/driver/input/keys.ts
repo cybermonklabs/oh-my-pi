@@ -337,6 +337,14 @@ function decodeCsiU(seq: string, params: string): KeyEvent | null {
 function decodeCsi(seq: string): KeyEvent | null {
 	const body = seq.slice(2);
 	if (body.length === 0) return null;
+	// Some modifyOtherKeys senders omit the tilde. A flushed partial
+	// sequence has the same key identity as its terminated form.
+	if (body.startsWith("27;")) {
+		const fields = /^27;(\d+);(\d+)~?$/.exec(body);
+		const mods = num(fields?.[1]);
+		const cp = num(fields?.[2]);
+		return mods === undefined || cp === undefined ? null : codepointKey(seq, cp, mods, "press");
+	}
 	// Linux console function keys: CSI [ A … CSI [ E.
 	if (body[0] === "[") {
 		const linux: Readonly<Record<string, string>> = { A: "f1", B: "f2", C: "f3", D: "f4", E: "f5" };
@@ -351,12 +359,6 @@ function decodeCsi(seq: string): KeyEvent | null {
 	if (final === "~") {
 		const number = num(fields[0]?.split(":")[0]);
 		if (number === undefined) return null;
-		if (number === 27) {
-			// xterm modifyOtherKeys: CSI 27 ; mod ; codepoint ~
-			const mods = num(fields[1]);
-			const cp = num(fields[2]);
-			return mods === undefined || cp === undefined ? null : codepointKey(seq, cp, mods, "press");
-		}
 		// `CSI 13 ; mod ~` is a modified Enter (the legacy Shift+Enter some terminals send);
 		// bare `CSI 13 ~` stays F3, and no terminal sends modified F3 that way.
 		const name = number === 13 && fields[1] !== undefined ? "enter" : TILDE_KEYS[number];

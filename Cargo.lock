@@ -5811,6 +5811,7 @@ dependencies = [
  "omp-ast",
  "omp-diff",
  "omp-iso",
+ "omp-shell",
  "omp-vfs",
  "omp-xfs",
  "onig",
@@ -6053,6 +6054,7 @@ version = "19.4.8"
 dependencies = [
  "async-trait",
  "libc",
+ "memchr",
  "parking_lot",
  "tokio",
  "tokio-util",

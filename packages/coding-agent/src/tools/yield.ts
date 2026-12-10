@@ -359,21 +359,41 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
 	readonly #submittedWorkPoolItems = new Set<string>();
+	#descriptionKey = -1;
+	#description = "";
+	/** The work-pool parameters by the item numbers they enumerate: one object per list, so their identity follows it. */
+	#workPoolParameters: { indices: readonly number[]; value: TSchema } | undefined;
 
 	get strict(): boolean {
 		return this.#workPoolItems().length === 0 && this.#schemaStrict;
 	}
 
 	get description(): string {
-		return prompt.render(yieldDescription, {
-			hasOutputSchema: this.#validate !== undefined,
-			workPoolItems: this.#workPoolItems().length > 0,
-		});
+		const hasOutputSchema = this.#validate !== undefined;
+		const workPoolItems = this.#workPoolItems().length > 0;
+		const key = (hasOutputSchema ? 1 : 0) | (workPoolItems ? 2 : 0);
+		if (key !== this.#descriptionKey) {
+			this.#description = prompt.render(yieldDescription, { hasOutputSchema, workPoolItems });
+			this.#descriptionKey = key;
+		}
+		return this.#description;
 	}
 
 	get parameters(): TSchema {
 		const items = this.#workPoolItems();
-		return items.length > 0 ? wrapWorkPoolYieldParameters(items) : this.#parameters;
+		if (items.length === 0) return this.#parameters;
+		const indices = items.map(item => item.index);
+		const cached = this.#workPoolParameters;
+		if (
+			cached &&
+			cached.indices.length === indices.length &&
+			cached.indices.every((index, position) => Object.is(index, indices[position]))
+		) {
+			return cached.value;
+		}
+		const value = wrapWorkPoolYieldParameters(items);
+		this.#workPoolParameters = { indices, value };
+		return value;
 	}
 
 	constructor(session: ToolSession) {
@@ -795,6 +815,22 @@ export function resetYieldTurnState(tool: AgentTool | undefined): void {
 	if (tool && canResetTurnState(tool)) tool.resetTurnState();
 }
 
+/**
+ * Whether a `yield` tool result whose call succeeded ends its run: every yield but an incremental
+ * section (`type` a non-empty string array) that does not complete its workpool batch.
+ */
+export function yieldEndsRun(details: unknown): boolean {
+	if (!details || typeof details !== "object") return true;
+	const record = details as Record<string, unknown>;
+	if (record.complete === true) return true;
+	return !(
+		record.status === "success" &&
+		Array.isArray(record.type) &&
+		record.type.length > 0 &&
+		record.type.every(item => typeof item === "string")
+	);
+}
+
 // Register subprocess tool handler for extraction + termination.
 subprocessToolRegistry.register<YieldDetails>("yield", {
 	extractData: event => {
@@ -812,17 +848,5 @@ subprocessToolRegistry.register<YieldDetails>("yield", {
 			schemaOverridden: record.schemaOverridden === true ? true : undefined,
 		};
 	},
-	shouldTerminate: event => {
-		if (event.isError) return false;
-		const details = event.result?.details;
-		if (!details || typeof details !== "object") return true;
-		const record = details as Record<string, unknown>;
-		if (record.complete === true) return true;
-		return !(
-			record.status === "success" &&
-			Array.isArray(record.type) &&
-			record.type.length > 0 &&
-			record.type.every(item => typeof item === "string")
-		);
-	},
+	shouldTerminate: event => !event.isError && yieldEndsRun(event.result?.details),
 });

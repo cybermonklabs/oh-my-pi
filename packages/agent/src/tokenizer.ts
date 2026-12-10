@@ -14,14 +14,15 @@ import {
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import {
 	dropsForeignReasoningPayload,
+	dropsForeignThinking,
 	isSameModelTurn,
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
-import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
+import type { CatalogPolicyInputs, ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
-import { isRecord, materializeString, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
@@ -61,6 +62,7 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		providerType?: string;
 	};
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
@@ -282,7 +284,8 @@ function messageCounterOptions(
 		// The visible text a demoted thinking block is sent as; empty thinking is dropped.
 		demote: thinking => (model && thinking.trim() ? renderDemotedThinking(model.id, thinking) : undefined),
 		keepsThinking: signature => isLiteLLMThinkingSignature(signature) || replaysSignedReasoningText(signature),
-		json: value => stringifyJson(value) ?? "null",
+		// Arguments are any JSON, as deep as a transcript line holds; a bigint as its decimal string.
+		json: value => stringifyDeepJson(value, { bigintAsString: true }) ?? "null",
 	};
 }
 
@@ -361,11 +364,13 @@ export class Tokenizer {
 	readonly #dropsOllamaThinking: boolean;
 	readonly #dropsCompletionsThinking: boolean;
 	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
-	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
+	/** Signature-binding hosts may preserve kept blocks from the same deployment. */
 	readonly #readsDeploymentSignatures: boolean;
 	/** Factory's Gemini generate wire, whose replay pass keeps only Google-origin reasoning. */
 	readonly #factoryGeminiWire: boolean;
 	readonly reasoningReplayKey: string;
+	/** The target whose classifier decides whether another model's thinking replays. */
+	readonly #thinkingReader: (CatalogPolicyInputs & { compat?: Model["compat"] }) | undefined;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
@@ -422,6 +427,19 @@ export class Tokenizer {
 			model?.api === "factory-droid-agent" &&
 			model.id !== undefined &&
 			isFactoryDroidGeminiWire({ id: model.id, requestModelId: model.requestModelId });
+		this.#thinkingReader =
+			model?.api && model.provider && model.id
+				? {
+						api: model.api,
+						provider: model.provider,
+						id: model.id,
+						reasoning: model.reasoning === true,
+						requestModelId: model.requestModelId,
+						thinking: model.thinking,
+						providerType: model.providerType,
+						compat: model.compat,
+					}
+				: undefined;
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
@@ -486,6 +504,16 @@ export class Tokenizer {
 	}
 
 	/**
+	 * Drop the memoized estimates of `message`. A message a history drops can
+	 * outlive it: a session keeps the message of each entry before a compaction's
+	 * cut as its transcript, with the body moved to a store, and a memo keyed by
+	 * its identity would keep its counts for the session's life.
+	 */
+	forget(message: AgentMessage): void {
+		this.#estimates.delete(message);
+	}
+
+	/**
 	 * {@link countMessage} for the transcript's latest surviving assistant turn
 	 * (`isSurvivingAssistant`), which an Anthropic Messages replay keeps
 	 * byte-for-byte (`transformMessages`): a turn whose tool calls ended without
@@ -514,11 +542,9 @@ export class Tokenizer {
 	}
 
 	/**
-	 * Whether `message`'s signed reasoning reaches this reader natively: from
-	 * the same model, host and wire, or from another Claude model on the same
-	 * Anthropic deployment, which keeps the signature (`transformMessages`).
-	 * Claude bills that reasoning when the reader can read it and drops the
-	 * block otherwise, so such a turn counts high rather than low.
+	 * Whether `message`'s reasoning is bound to this reader's deployment.
+	 * The replay plan excludes other models' thinking when the target's
+	 * classifier disallows it before applying the native-reasoning price.
 	 */
 	#replaysReasoningNatively(message: AssistantMessage): boolean {
 		const reader = this.#reasoningReader;
@@ -634,6 +660,7 @@ export class Tokenizer {
 	 * native count to apply block by block.
 	 */
 	#replayPlan(message: AssistantMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): natives.ReplayPlan {
+		const dropsThinking = this.#thinkingReader !== undefined && dropsForeignThinking(message, this.#thinkingReader);
 		// Replayed native Responses reasoning is billed as input at the turn's
 		// reported reasoning tokens, not at its ~3x larger ciphertext size, so it
 		// is a token price and counts in both arms. Its thinking signature never
@@ -650,9 +677,10 @@ export class Tokenizer {
 		// below, not these bytes. The compaction floor excludes the payload, and
 		// native server-tool blocks with it: their local byte size diverges
 		// from provider billing.
-		const chargesPayload = !excludeEncryptedReasoning && signaturesPriced && this.#receivesReasoningPayload(message);
+		const chargesPayload =
+			!dropsThinking && !excludeEncryptedReasoning && signaturesPriced && this.#receivesReasoningPayload(message);
 		return {
-			thinking: this.#thinkingReplay(message),
+			thinking: dropsThinking ? natives.ThinkingReplay.Dropped : this.#thinkingReplay(message),
 			signatures: chargesPayload && !replaysPayload,
 			redacted: chargesPayload,
 			serverTools: !excludeEncryptedReasoning,
@@ -662,7 +690,7 @@ export class Tokenizer {
 			// size less the visible text shake has since elided from it. The
 			// floor keeps the visible count.
 			outputFloor:
-				!excludeEncryptedReasoning && !signaturesPriced && this.#replaysReasoningNatively(message)
+				!dropsThinking && !excludeEncryptedReasoning && !signaturesPriced && this.#replaysReasoningNatively(message)
 					? message.usage.output - (message.elidedOutputTokens ?? 0)
 					: undefined,
 			// On the Anthropic Messages API the latest assistant turn keeps an

@@ -15,6 +15,7 @@ import {
 	type OAuthAccountIdentity,
 	type OAuthAccountSummary,
 	type ResetCreditRedeemOutcome,
+	isAutoDisabledCredential,
 	isWithinUsageReserve,
 	resolveCredentialIdentityKey,
 	resolveUsedFraction,
@@ -34,7 +35,6 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
-import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
@@ -70,6 +70,7 @@ import {
 	collectStoredAccounts,
 	usageAuthRejectedHint,
 	collectUnreportedAccounts,
+	hasActiveAccount,
 	selectReportableAccounts,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
@@ -212,6 +213,7 @@ function collectIdentityStrings(
 		}
 	}
 	for (const account of accounts) {
+		add(account.identityKey);
 		add(account.email);
 		add(account.accountId);
 		add(account.projectId);
@@ -220,6 +222,7 @@ function collectIdentityStrings(
 		add(account.enterpriseUrl);
 	}
 	for (const summary of disabled) {
+		add(summary.identityKey);
 		add(summary.email);
 		add(summary.accountId);
 		add(summary.orgId);
@@ -633,42 +636,8 @@ export function actionableDisables(
 	return disabled.filter(summary => isActionableDisable(summary, activeAccounts));
 }
 
-function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
-	if (summary.type !== "oauth") return false;
-	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
-
-	// Do not display tombstone if there is an active account for the same provider
-	// matching the same identity (email, accountId, or org).
-	const summaryEmail = summary.email?.toLowerCase();
-	const summaryAccountId = summary.accountId?.toLowerCase();
-	const summaryOrgId = summary.orgId?.toLowerCase();
-	// A managed MCP OAuth provider id names one server login, so an identity-less
-	// tombstone there is restored by any identity-less login of that provider.
-	// Elsewhere identity-less logins can coexist (e.g. two Devin browser logins)
-	// and a sibling is not a re-login.
-	const anonymousRestorable =
-		!summaryEmail && !summaryAccountId && !summaryOrgId && isManagedMCPOAuthCredentialId(summary.provider);
-
-	const matchesActive = activeAccounts.some(account => {
-		if (account.provider !== summary.provider || account.type !== "oauth") return false;
-
-		const accountEmail = account.email?.toLowerCase();
-		const accountAccountId = account.accountId?.toLowerCase();
-		const accountOrgId = account.orgId?.toLowerCase();
-
-		if (anonymousRestorable && !accountEmail && !accountAccountId && !accountOrgId) return true;
-
-		// If email or accountId match, it's the same identity
-		if (summaryEmail && accountEmail && summaryEmail === accountEmail) return true;
-		if (summaryAccountId && accountAccountId && summaryAccountId === accountAccountId) return true;
-
-		// Fallback: if orgId matches and neither email nor accountId contradicts
-		if (summaryOrgId && accountOrgId && summaryOrgId === accountOrgId) return true;
-
-		return false;
-	});
-
-	return !matchesActive;
+function isActionableDisable(summary: DisabledCredentialSummary, accounts: readonly UsageAccountIdentity[]): boolean {
+	return isAutoDisabledCredential(summary) && !hasActiveAccount(summary, accounts);
 }
 
 /** Human-sized disable cause: the upstream `error_description` when embedded, else the first clause. */
@@ -1290,6 +1259,7 @@ function maskIdentity(redaction: Map<string, string>, value: string | undefined)
 function redactUsageAccountForJson<T extends UsageAccountIdentity>(account: T, redaction: Map<string, string>): T {
 	return {
 		...account,
+		identityKey: maskIdentity(redaction, account.identityKey),
 		email: maskIdentity(redaction, account.email),
 		accountId: maskIdentity(redaction, account.accountId),
 		projectId: maskIdentity(redaction, account.projectId),
@@ -1870,6 +1840,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			if (redaction) {
 				disabledForJson = disabledForJson.map(summary => ({
 					...summary,
+					identityKey: maskIdentity(redaction, summary.identityKey),
 					email: maskIdentity(redaction, summary.email),
 					accountId: maskIdentity(redaction, summary.accountId),
 					orgId: maskIdentity(redaction, summary.orgId),

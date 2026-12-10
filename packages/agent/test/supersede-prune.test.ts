@@ -107,6 +107,12 @@ const stalePass = (entries: SessionEntry[], over: Partial<SupersedePruneConfig> 
 		protectedTools: [],
 		...over,
 	});
+/** The per-turn supersede pass's config, for a test that runs the pass itself, more than once. */
+const cfg = (over: Partial<SupersedePruneConfig> = {}): SupersedePruneConfig => ({
+	supersedeKey: readToolSupersedeKey,
+	protectedTools: [],
+	...over,
+});
 /** Overflow prune pass; by default everything sits inside the age protect window. */
 const overflowPass = (entries: SessionEntry[], over: Partial<PruneConfig> = {}) =>
 	pruneToolOutputs(entries, tokenizer, { protectTokens: 1_000_000, minimumSavings: 0, protectedTools: [], ...over });
@@ -459,6 +465,102 @@ describe("cache-stable boundary — warm prefix protection", () => {
 		expect(resultText(results[0]!)).toBe(F);
 		expect(resultMessage(results[0]!).prunedAt).toBeUndefined();
 		expect(resultMessage(results[1]!).prunedAt).toBeDefined();
+	});
+});
+
+describe("tool calls before the compaction boundary", () => {
+	/** Count reads of `entry`'s message content, as a body read back from disk would be counted. */
+	function countContentReads(entry: SessionMessageEntry): { reads: number } {
+		const counter = { reads: 0 };
+		const message = entry.message as { content: unknown };
+		const content = message.content;
+		Object.defineProperty(message, "content", {
+			get: () => {
+				counter.reads++;
+				return content;
+			},
+			enumerable: true,
+			configurable: true,
+		});
+		return counter;
+	}
+
+	test("pair a sent result with its call before the boundary and read that prefix once across passes", () => {
+		const [call1, result1] = readPair("src/foo.ts", T0, FILE_CONTENT);
+		const boundary = textEntry("kept from here", T0 + 500);
+		const [call2, result2] = readPair("src/foo.ts", T0 + 1_000, FILE_CONTENT);
+		const orphan = messageEntry(toolResult("read", "call-missing", FILE_CONTENT, T0 + 1_500), T0 + 1_500);
+		const entries: SessionEntry[] = [call1, boundary, result1, call2, result2, orphan];
+		const prefixReads = countContentReads(call1);
+		const config = cfg({ keepBoundaryId: boundary.id, now: T0 + 2_000 });
+
+		// result1's call sits before the boundary: found there, it keys result1, which result2 supersedes.
+		expect(pruneSupersededToolResults(entries, tokenizer, config).prunedCount).toBe(1);
+		expect(resultText(result1)).toBe(SUPERSEDED_NOTICE);
+		const readsAfterFirstPass = prefixReads.reads;
+
+		// The orphan misses again on the next pass; the prefix is not walked again for it.
+		expect(pruneSupersededToolResults(entries, tokenizer, config).prunedCount).toBe(0);
+		expect(prefixReads.reads).toBe(readsAfterFirstPass);
+	});
+
+	test("hold only the latest compaction's prefix index, and still pair each result with its call", async () => {
+		/** Every tool-call block a read of a prefix assistant's content handed out, by call id. */
+		const handedOut: Array<[id: string, block: WeakRef<object>]> = [];
+		/** Give `entry` fresh content on every read, as a body read back from disk has. */
+		const readFresh = (entry: SessionMessageEntry): void => {
+			const message = entry.message as { content: AssistantMessage["content"] };
+			const content = message.content;
+			Object.defineProperty(message, "content", {
+				get: () =>
+					content.map(block => {
+						const copy = { ...block };
+						if (copy.type === "toolCall") handedOut.push([copy.id, new WeakRef(copy)]);
+						return copy;
+					}),
+				enumerable: true,
+				configurable: true,
+			});
+		};
+		const calls: SessionMessageEntry[] = [];
+		const results: SessionMessageEntry[] = [];
+		for (let compaction = 0; compaction < 3; compaction++) {
+			const [call, result] = readPair(`src/file-${compaction}.ts`, T0 + compaction, FILE_CONTENT);
+			readFresh(call);
+			calls.push(call);
+			results.push(result);
+		}
+
+		// Each compaction keeps a result whose call lies before its boundary, and a newer read that supersedes it.
+		const entries: SessionEntry[] = [...calls];
+		let config = cfg();
+		for (let compaction = 0; compaction < 3; compaction++) {
+			const at = T0 + 100 * (compaction + 1);
+			const boundary = textEntry(`kept from compaction ${compaction + 1}`, at);
+			const [newerCall, newerResult] = readPair(`src/file-${compaction}.ts`, at, FILE_CONTENT);
+			entries.push(boundary, results[compaction], newerCall, newerResult);
+			config = cfg({ keepBoundaryId: boundary.id, now: at + 1_000 });
+			expect(pruneSupersededToolResults([...entries], tokenizer, config).prunedCount).toBe(1);
+			expect(resultText(results[compaction])).toBe(SUPERSEDED_NOTICE);
+		}
+
+		// A call resolved from a prefix lives only in that prefix's index; only the newest compaction's stays.
+		// A WeakRef keeps its target to the end of the job that made or read it, so each round yields first.
+		let alive: string[] = [];
+		for (let round = 0; round < 20; round++) {
+			await Bun.sleep(0);
+			Bun.gc(true);
+			alive = handedOut.filter(([, block]) => block.deref() !== undefined).map(([id]) => id);
+			if (alive.length <= 1) break;
+		}
+		expect(alive).toEqual([resultMessage(results[2]).toolCallId]);
+
+		// The session's entries are all still there, and the newest index still serves its next pass:
+		// a result whose call is nowhere misses without reading the prefix again.
+		const handedOutBefore = handedOut.length;
+		entries.push(messageEntry(toolResult("read", "call-missing", FILE_CONTENT, T0 + 400), T0 + 400));
+		expect(pruneSupersededToolResults([...entries], tokenizer, config).prunedCount).toBe(0);
+		expect(handedOut.length).toBe(handedOutBefore);
 	});
 });
 

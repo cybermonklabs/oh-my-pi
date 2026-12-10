@@ -37,11 +37,11 @@ import {
 	StructuredSubagentError,
 	type StructuredSubagentRequest,
 } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/subagent-settings";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -496,10 +496,12 @@ describe("structured subagent dispatch", () => {
 
 	it("suppresses plan capability sources while preserving non-plan propagation", async () => {
 		mockDiscovery();
-		const mcpManager = {};
-		const extensionPaths = ["/plugins/example.ts"];
+		const mcpManager = {} as NonNullable<ToolSession["mcpManager"]>;
+		const extensionPaths: NonNullable<ToolSession["extensionPaths"]> = [
+			{ path: "/plugins/example.ts", scope: "user" },
+		];
 		const preparedExtensions = [
-			{ path: extensionPaths[0], resolvedPath: extensionPaths[0], factory: () => {}, error: null },
+			{ ...extensionPaths[0]!, resolvedPath: extensionPaths[0]!.path, factory: () => {}, error: null },
 		];
 		const customToolPaths = [{ path: "/tools/example.ts", source: "project" }];
 		const sources = { mcpManager, extensionPaths, customToolPaths };
@@ -563,55 +565,58 @@ describe("structured subagent dispatch", () => {
 		expect(options[1]?.allowRestrictedExtensionTools).toBeFalsy();
 	});
 
-	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
-		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
-		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
-		mockDiscovery();
-		const roots = { explicit: [], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
-		const extensionRoots = () => roots;
-		// createAgentSession gives every tool session its own protocol options; the fallback built from a
-		// bare test session would close over that session.
-		const localProtocolOptions = { getArtifactsDir: () => null, getSessionId: () => null };
-		const parameters = { type: "object", properties: {} };
-		const descriptor = {
-			name: "review_echo",
-			description: "Echo a review note.",
-			parameters,
-			language: "python" as const,
-		};
-		// What the executor carries past the run; these four end with it.
-		const runScoped = new Set(["onProgress", "onToolResult", "onCleanupDeferred", "signal"]);
-		const kept: Array<Partial<executorModule.ExecutorOptions>> = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async executorOptions => {
-			kept.push(Object.fromEntries(Object.entries(executorOptions).filter(([key]) => !runScoped.has(key))));
-			return result();
-		});
-		const spawners: WeakRef<ToolSession>[] = [];
-		for (let i = 0; i < 3; i++) {
-			const parent = session();
-			cfgEvalToolsEnabled.set(parent.settings, true);
-			Object.assign(parent, { effectiveExtensionRoots: extensionRoots, localProtocolOptions });
-			spawners.push(new WeakRef(parent));
-			await settle({ session: parent, customTools: createEvalCustomTools(parent, [descriptor]) });
-		}
-		// The spy's call log holds each run's whole options; keep only `kept`.
-		vi.restoreAllMocks();
-
-		expect(await liveAfterGc(spawners)).toBe(0);
-		expect(kept).toHaveLength(3);
-		for (const options of kept) {
-			expect(options.extensionRoots?.()).toBe(roots);
-			expect(options.customTools?.map(tool => tool.name)).toEqual(["review_echo"]);
-		}
-		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
-		const outcome = await kept[0]!.customTools![0]!.execute("call-1", {}, undefined, undefined as never, undefined);
-		expect(outcome.content).toEqual([
+	/**
+	 * A parked child keeps its spawn options (its revive capture) for as long as it can be revived.
+	 * Nothing in them may hold the session that spawned it: a lead whose lanes spawn reviewers would
+	 * otherwise keep every finished lane in memory. The check runs in a process of its own with concurrent
+	 * JIT compilation off: in a process that has warmed the subagent code, an optimizing-JIT plan on a
+	 * background thread can keep a parent session reachable, so a collection there says little about what
+	 * the kept options hold.
+	 */
+	async function probeSpawners(reference: "dropped" | "held"): Promise<{
+		kept: number;
+		extensionRootsKept: boolean;
+		customToolNames: (string[] | undefined)[];
+		remaining: number;
+		toolText?: string;
+	}> {
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				path.join(import.meta.dir, "../fixtures/structured-subagent-spawner-release-probe.ts"),
+				reference,
+			],
 			{
-				type: "text",
-				text: expect.stringContaining('The session whose python kernel defined "review_echo" has ended.'),
+				cwd: path.join(import.meta.dir, "../../../.."),
+				env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
+				stdout: "pipe",
+				stderr: "pipe",
 			},
+		);
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
 		]);
-	});
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout);
+	}
+
+	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
+		const outcome = await probeSpawners("dropped");
+		expect(outcome.kept).toBe(3);
+		expect(outcome.extensionRootsKept).toBe(true);
+		expect(outcome.customToolNames).toEqual([["review_echo"], ["review_echo"], ["review_echo"]]);
+		expect(outcome.remaining).toBe(0);
+		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
+		expect(outcome.toolText).toContain('The session whose python kernel defined "review_echo" has ended.');
+	}, 30_000);
+
+	it("keeps a spawning session something else still holds (control)", async () => {
+		const outcome = await probeSpawners("held");
+		expect(outcome.kept).toBe(3);
+		expect(outcome.remaining).toBe(3);
+	}, 30_000);
 });
 
 describe("structured subagent artifacts and results", () => {
@@ -770,6 +775,90 @@ describe("structured subagent artifacts and results", () => {
 		expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
 		await expect(fs.stat(artifactsDir() ?? "")).resolves.toBeDefined();
 	});
+
+	it("hands a detached run's owner a disposal of its temporary artifacts that waits for the cleanup the run left going on", async () => {
+		mockDiscovery();
+		const lateCleanup = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			options.onCleanupDeferred?.(lateCleanup.promise);
+			return result();
+		});
+		let dispose: (() => Promise<void>) | undefined;
+		const settled = await runStructuredSubagent(
+			request({
+				detached: true,
+				retainArtifacts: true,
+				onArtifactsRetained: cleanup => {
+					dispose = cleanup;
+				},
+			}),
+		);
+		try {
+			expect(settled.temporaryArtifacts).toBe(true);
+			const removals = vi.spyOn(fs, "rm");
+			const disposed = dispose?.();
+			expect(removals.mock.calls.some(([target]) => target === settled.artifactsDir)).toBe(false);
+			lateCleanup.resolve();
+			await disposed;
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+		} finally {
+			lateCleanup.resolve();
+			await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+		}
+	});
+
+	/**
+	 * Mock an isolated run that holds peer messages back for its whole run and, as `runIsolatedSubprocess` does at its
+	 * end, hands that hold to its caller when the caller takes it over, else lets them wake the agent before it returns;
+	 * the merge records its turn in `order` before it ends as `merge` says.
+	 */
+	function mockIsolatedRunAndMerge(order: string[], merge: () => Promise<void>): void {
+		vi.spyOn(isolationRunner, "prepareIsolationContext").mockResolvedValue({ repoRoot: "/tmp" } as never);
+		vi.spyOn(isolationRunner, "runIsolatedSubprocess").mockImplementation(async ({ baseOptions }) => {
+			const releaseWakes = (): void => {
+				order.push("wakes released");
+			};
+			if (baseOptions.deferIrcWakeRelease) baseOptions.deferIrcWakeRelease(releaseWakes);
+			else releaseWakes();
+			return { ...result(), patchPath: "/artifacts/Worker.patch", hasRootChanges: true };
+		});
+		vi.spyOn(isolationRunner, "mergeIsolatedChanges").mockImplementation(async () => {
+			order.push("merge");
+			await merge();
+			return { summary: "", changesApplied: true, hadAnyChanges: true, mergedBranchForNestedPatches: false };
+		});
+		vi.spyOn(isolationRunner, "applyEligibleNestedPatches").mockImplementation(async () => {
+			order.push("nested apply");
+			return "";
+		});
+	}
+
+	it("lets held peer messages wake an isolated agent only after its parent merged its changes", async () => {
+		// If this regresses, a peer message held during the run wakes a turn in the worktree while the parent still
+		// applies the run's patch, and a release can then write that turn's change into the patch being applied.
+		mockDiscovery();
+		const order: string[] = [];
+		mockIsolatedRunAndMerge(order, async () => {});
+
+		const settled = await runStructuredSubagent(request(isolated()));
+
+		expect(settled.changesApplied).toBe(true);
+		expect(order).toEqual(["merge", "nested apply", "wakes released"]);
+		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+	});
+
+	it("lets held peer messages wake an isolated agent once its parent's merge threw", async () => {
+		// If this regresses, a merge that throws leaves the run's held peer messages held: they never wake the agent.
+		mockDiscovery();
+		const order: string[] = [];
+		mockIsolatedRunAndMerge(order, async () => {
+			throw new Error("apply failed");
+		});
+
+		await expect(runStructuredSubagent(request(isolated()))).rejects.toThrow("apply failed");
+
+		expect(order).toEqual(["merge", "wakes released"]);
+	});
 });
 
 describe("per-call model preflight", () => {
@@ -788,6 +877,7 @@ describe("per-call model preflight", () => {
 	function perCallSession({ config, sessionAgents = [], cold, refreshing }: Omit<PerCallCase, "call">): ToolSession {
 		return Object.assign(session({ config: { "task.perCallModel": "on", ...config }, sessionAgents }), {
 			getActiveModelString: () => "mock/parent",
+			getRequestedModelPatterns: () => ["mock/parent"],
 			modelRegistry: {
 				getAll: () => [target, painter],
 				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
@@ -890,11 +980,10 @@ describe("per-call model preflight", () => {
 	it.each(["SDK overlay", "nested subagent"])("reloads removed on-disk role grants through an %s", async kind => {
 		const taskConfig = 'task:\n  perCallModel: "on"\n  isolation:\n    enabled: false\n';
 		await using live = await liveSettings(`${taskConfig}modelRoles:\n  review: mock/target\n`);
-		const child = executorModule.createSubagentSettings(live.settings, {
+		const child = createSubagentSettings(live.settings, {
 			modelRoles: { ...live.settings.getModelRoles(), advisor: "mock/other" },
 		});
-		const settings =
-			kind === "SDK overlay" ? live.settings.overlay({}) : executorModule.createSubagentSettings(child);
+		const settings = kind === "SDK overlay" ? live.settings.overlay({}) : createSubagentSettings(child);
 		const liveSession = Object.assign(perCallSession({}), { cwd: live.projectDir, settings });
 		const call = request({ session: liveSession, perCallModel: "mock/target:high" });
 		mockDiscovery();

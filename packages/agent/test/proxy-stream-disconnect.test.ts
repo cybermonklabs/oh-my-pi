@@ -90,6 +90,22 @@ describe("streamProxy — server disconnect without terminal event", () => {
 		}
 	});
 
+	it("keeps the server's display text and header retry delay apart from the provider's text", async () => {
+		const terminal: ProxyAssistantMessageEvent = {
+			type: "error",
+			reason: "error",
+			errorMessage: "429 rate_limit_error: slow down",
+			errorDisplayMessage: "429 rate_limit_error: slow down retry-after-ms=60000",
+			errorRetryAfterMs: 60_000,
+			usage: ZERO_USAGE,
+		};
+		const { result } = await runProxy([{ type: "start" }, terminal]);
+
+		expect(result.errorMessage).toBe("429 rate_limit_error: slow down");
+		expect(result.errorDisplayMessage).toBe("429 rate_limit_error: slow down retry-after-ms=60000");
+		expect(result.errorRetryAfterMs).toBe(60_000);
+	});
+
 	it("restores terminal blocks that have no proxy stream events", async () => {
 		const finalizedContent: AssistantMessage["content"] = [
 			{ type: "thinking", thinking: "Search first.", thinkingSignature: "sig-1" },
@@ -128,6 +144,30 @@ describe("streamProxy — server disconnect without terminal event", () => {
 		]);
 		expect(result.content).toEqual(finalizedContent);
 	});
+
+	it.each(["done", "error"] as const)(
+		"preserves server thinking durations on %s without adding client timings",
+		async kind => {
+			for (const duration of [undefined, 0, 2_500]) {
+				const content: AssistantMessage["content"] = [
+					{ type: "thinking", thinking: "plan", ...(duration === undefined ? {} : { duration }) },
+				];
+				const terminal: ProxyAssistantMessageEvent =
+					kind === "done"
+						? { type: "done", reason: "stop", usage: ZERO_USAGE, content }
+						: { type: "error", reason: "error", errorMessage: "proxy failure", usage: ZERO_USAGE, content };
+				const { result } = await runProxy([
+					{ type: "start" },
+					{ type: "thinking_start", contentIndex: 0 },
+					{ type: "thinking_delta", contentIndex: 0, delta: "plan" },
+					{ type: "thinking_end", contentIndex: 0 },
+					terminal,
+				]);
+				expect(result.content).toEqual(content);
+				expect(result.stopReason).toBe(kind === "done" ? "stop" : "error");
+			}
+		},
+	);
 
 	it("does not leak partialJson when server disconnects mid-tool-call", async () => {
 		// The catch-block error path must scrub partialJson before pushing the error event.

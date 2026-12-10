@@ -18,6 +18,8 @@ import type { Settings } from "../config/settings";
 import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
 import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { cfgTaskCrossInstance } from "./settings";
+import * as path from "node:path";
+import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 
 /**
  * Manages agent output ID allocation to ensure uniqueness.
@@ -41,6 +43,7 @@ export class AgentOutputManager {
 	readonly #getSessionFile: (() => string | undefined) | undefined;
 	readonly #parentPrefix: string | undefined;
 	readonly #settings: Settings | undefined;
+	readonly #storage: SessionStorage | undefined;
 
 	/**
 	 * @param getArtifactsDir The session folder, scanned on the first allocation.
@@ -50,12 +53,18 @@ export class AgentOutputManager {
 	 */
 	constructor(
 		getArtifactsDir: () => string | null,
-		options?: { parentPrefix?: string; getSessionFile?: () => string | undefined; settings?: Settings },
+		options?: {
+			parentPrefix?: string;
+			getSessionFile?: () => string | undefined;
+			settings?: Settings;
+			storage?: SessionStorage;
+		},
 	) {
 		this.#getArtifactsDir = getArtifactsDir;
 		this.#getSessionFile = options?.getSessionFile;
 		this.#parentPrefix = options?.parentPrefix;
 		this.#settings = options?.settings;
+		this.#storage = options?.storage;
 		// Reserve the advisor transcript stem: a subagent allocated this id would
 		// write `<id>.jsonl`, clobbering the advisor's `__advisor.jsonl` in the same
 		// artifacts dir. Reserving bumps such a request to `__advisor-2`.
@@ -68,12 +77,12 @@ export class AgentOutputManager {
 	}
 
 	/**
-	 * Seed the taken-id set from output files already on disk so a resumed
-	 * session never reuses a name that would clobber a prior subagent's output.
+	 * Seed the taken-id set from prior output so a resumed session never
+	 * reuses a name that would clobber a prior subagent's output.
 	 */
 	async #ensureInitialized(): Promise<void> {
 		if (this.#initialized) return;
-		this.#initializing ??= this.#seedFromDisk();
+		this.#initializing ??= this.#seedFromPriorOutput();
 		await this.#initializing;
 		this.#initialized = true;
 	}
@@ -85,7 +94,7 @@ export class AgentOutputManager {
 		return this.#getArtifactsDir();
 	}
 
-	async #seedFromDisk(): Promise<void> {
+	async #seedFromPriorOutput(): Promise<void> {
 		const dir = this.#scanDir();
 		if (!dir) return;
 
@@ -93,8 +102,11 @@ export class AgentOutputManager {
 		try {
 			files = await fs.readdir(dir);
 		} catch {
-			return; // Directory doesn't exist yet
+			files = []; // Directory doesn't exist yet
 		}
+		const storage = this.#storage ?? defaultSessionStorage();
+		await storage.refresh?.();
+		for (const transcript of storage.listFilesSync(dir, "*.jsonl")) files.push(path.basename(transcript));
 
 		const prefix = this.#parentPrefix ? `${this.#parentPrefix}.` : "";
 		for (const file of files) {

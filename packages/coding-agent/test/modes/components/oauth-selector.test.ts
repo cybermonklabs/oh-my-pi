@@ -4,6 +4,11 @@ import type { OAuthProviderInfo } from "@oh-my-pi/pi-ai/oauth/types";
 import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import { OAuthSelector, type OAuthSelectorAuthSource } from "../../../src/ui/overlays/pickers/oauth-selector";
 import { mountOverlay } from "../../helpers/overlay-terminal";
+import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../../../src/config/model-registry";
+import { SelectorController } from "../../../src/modes/controllers/selector-controller";
+import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -150,6 +155,44 @@ describe("OAuth selector", () => {
 		expect(rendered).toContain("OpenCode Go");
 		expect(rendered).toContain("logged in");
 		expect(selected).toEqual(["opencode-go"]);
+	});
+
+	it("offers an alias login's stored credentials for logout once, under the provider that stores them", async () => {
+		const providers = getOAuthProviders();
+		const target = providers.find(provider => provider.id === "openai-codex");
+		const alias = providers.find(provider => provider.storeCredentialsAs === "openai-codex");
+		expect(target).toBeDefined();
+		expect(alias).toBeDefined();
+		if (!target || !alias) throw new Error("Expected the Codex login and its alias");
+		await using temp = await TempDir.create("@oauth-selector-alias-");
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			await authStorage.credentials.set("openai-codex", {
+				type: "oauth",
+				access: "synthetic-access",
+				refresh: "synthetic-refresh",
+				expires: Date.now() + 60_000,
+			});
+			const registry = new ModelRegistry(authStorage, temp.join("models.yml"));
+			const validation = spyOn(registry, "getApiKeyForProvider").mockResolvedValue("synthetic-access");
+			const ctx = createInteractiveModeContext({ session: { modelRegistry: registry, sessionId: "oauth-alias" } });
+			const term = attachTerminal(ctx);
+			try {
+				await new SelectorController(ctx).showOAuthSelector("logout");
+				term.render();
+				const rendered = term.screen().join("\n");
+				expect(rendered).toContain(target.name);
+				expect(rendered).not.toContain(alias.name);
+				// The controller first refreshes every provider, then validates each visible row once.
+				const validated = validation.mock.calls.slice(providers.length).map(([provider]) => provider);
+				expect(validated).toEqual(["openai-codex"]);
+			} finally {
+				term.dispose();
+				validation.mockRestore();
+			}
+		} finally {
+			authStorage.close();
+		}
 	});
 
 	it.each([

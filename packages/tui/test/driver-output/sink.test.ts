@@ -60,7 +60,7 @@ describe("streamSink", () => {
 	});
 
 	it.skipIf(process.platform === "win32")(
-		"coalesces async fd writes in FIFO order, propagates fatal fd errors, and drops a stale backlog for sync writes",
+		"coalesces scheduled fd writes in FIFO order, propagates fatal fd errors, and drops a stale backlog for sync writes",
 		async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-fd-"));
 			try {
@@ -85,7 +85,7 @@ describe("streamSink", () => {
 					expect(fs.readFileSync(outPath, "utf8")).toBe("first-second-third");
 					expect(errors).toEqual([]);
 
-					// Switching to sync writes drops unstarted async chunks and writes synchronously.
+					// Switching to sync writes drops chunks whose scheduled turn has not run.
 					sink.write("A".repeat(80 * 1024));
 					sink.syncWrites?.("drop");
 					expect(sink.pending()).toBe(0);
@@ -93,13 +93,12 @@ describe("streamSink", () => {
 					sink.write("!RESTORE!");
 					const content = fs.readFileSync(outPath, "utf8");
 					expect(content).toContain(`${STREAM_RESET}!RESTORE!`);
-					// At most the single 64KB chunk already in-flight + reset prefix was written; the trailing 16KB was discarded.
+					// Only the first 64 KiB chunk reached the descriptor; the trailing 16 KiB was discarded.
 					expect(content.length).toBeLessThan(`first-second-third${STREAM_RESET}!RESTORE!`.length + 64 * 1024 + 1);
 					sink.write("!SYNC_TAIL!");
 					expect(fs.readFileSync(outPath, "utf8")).toEndWith("!SYNC_TAIL!");
 
-					// Even when a sync write runs immediately while an async write is still in-flight,
-					// reset prefix and payload are emitted in one writeSync call without interleaving.
+					// A sync write after a partially delivered frame emits reset and payload together.
 					sink.asyncWrites?.();
 					sink.write("B".repeat(70 * 1024));
 					sink.syncWrites?.("drop");
@@ -129,8 +128,7 @@ describe("streamSink", () => {
 					fs.closeSync(fd);
 				}
 
-				// "flush" delivers a teardown queued behind a backlog instead of dropping it. Appending keeps the
-				// in-flight async write and the sync remainder from overwriting each other, whichever lands first.
+				// "flush" delivers a teardown queued behind a backlog instead of dropping it.
 				const flushPath = path.join(dir, "flush.bin");
 				const appendFd = fs.openSync(flushPath, "a");
 				try {
@@ -148,7 +146,7 @@ describe("streamSink", () => {
 					fs.closeSync(appendFd);
 				}
 
-				// Sub-check: syncWrites("flush") with inFlightBytes > 0 and unsentBytes === 0 arms needsSyncReset for a subsequent write.
+				// A partially delivered frame is closed before the next restore write.
 				const flushResetPath = path.join(dir, "flush-reset.bin");
 				const resetFd = fs.openSync(flushResetPath, "a");
 				try {
@@ -190,7 +188,7 @@ describe("streamSink", () => {
 		"ends asynchronous writes between escape sequences, never inside a TSP chunk another writer would corrupt",
 		async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-cut-"));
-			const write = spyOn(fs, "write");
+			const write = spyOn(fs, "writeSync");
 			try {
 				const outPath = path.join(dir, "out.bin");
 				const fd = fs.openSync(outPath, "w");
@@ -204,7 +202,7 @@ describe("streamSink", () => {
 					const writes = write.mock.calls.map((call: unknown[]) => {
 						const [, buf, offset, length] = call;
 						if (!(buf instanceof Uint8Array) || typeof offset !== "number" || typeof length !== "number")
-							throw new Error("fs.write was called without a buffer slice");
+							throw new Error("fs.writeSync was called without a buffer slice");
 						return Buffer.from(buf).toString("latin1", offset, offset + length);
 					});
 					expect(writes.length).toBeGreaterThan(3);
@@ -224,18 +222,10 @@ describe("streamSink", () => {
 		async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-tail-"));
 			const eagain = Promise.withResolvers<void>();
-			const failWithEagain = Object.assign(
-				(...args: unknown[]) => {
-					const callback = args.at(-1);
-					queueMicrotask(() => {
-						if (typeof callback === "function")
-							callback(Object.assign(new Error("EAGAIN"), { code: "EAGAIN" }), 0);
-						eagain.resolve();
-					});
-				},
-				{ __promisify__: fs.write.__promisify__ },
-			);
-			const write = spyOn(fs, "write").mockImplementationOnce(failWithEagain);
+			const write = spyOn(fs, "writeSync").mockImplementationOnce(() => {
+				eagain.resolve();
+				throw Object.assign(new Error("EAGAIN"), { code: "EAGAIN" });
+			});
 			vi.useFakeTimers();
 			try {
 				const outPath = path.join(dir, "out.bin");
@@ -255,6 +245,71 @@ describe("streamSink", () => {
 			} finally {
 				vi.useRealTimers();
 				write.mockRestore();
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"synchronously drains across repeated EAGAIN without an async callback",
+		() => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-sync-"));
+			const outPath = path.join(dir, "out.bin");
+			const fd = fs.openSync(outPath, "w");
+			const eagain = () => {
+				throw Object.assign(new Error("EAGAIN"), { code: "EAGAIN" });
+			};
+			const write = spyOn(fs, "writeSync")
+				.mockImplementationOnce(eagain)
+				.mockImplementationOnce(eagain)
+				.mockImplementationOnce(eagain)
+				.mockImplementationOnce(eagain);
+			const sleep = spyOn(Atomics, "wait").mockImplementation(() => "timed-out");
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd });
+				sink.write("restore");
+				expect(sink.pending()).toBe(7);
+				sink.flushSync?.();
+				expect(sleep).toHaveBeenCalledTimes(3);
+				expect(sink.pending()).toBe(0);
+				expect(fs.readFileSync(outPath, "utf8")).toBe("restore");
+			} finally {
+				sleep.mockRestore();
+				write.mockRestore();
+				fs.closeSync(fd);
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"discards once without synchronous output, reset bytes, or a later retry",
+		async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ui-sink-disconnect-"));
+			const fd = fs.openSync(path.join(dir, "out.bin"), "w");
+			const write = spyOn(fs, "writeSync").mockImplementation(() => {
+				throw Object.assign(new Error("EAGAIN"), { code: "EAGAIN" });
+			});
+			vi.useFakeTimers();
+			try {
+				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd });
+				sink.write("undelivered");
+				const flushing = sink.flush();
+				sink.discard?.();
+				sink.discard?.();
+				sink.write("late restore");
+				sink.syncWrites?.("drop");
+				sink.syncWrites?.("flush");
+				sink.flushSync?.();
+				vi.advanceTimersByTime(1000);
+				await flushing;
+				await sink.flush();
+				expect(write).toHaveBeenCalledTimes(1);
+				expect(sink.pending()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+				write.mockRestore();
+				fs.closeSync(fd);
 				fs.rmSync(dir, { recursive: true, force: true });
 			}
 		},

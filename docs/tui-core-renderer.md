@@ -238,11 +238,13 @@ is left as it was.
   them, Escape restores the reading position and draft. Inline and native
   hosts decline transcript actions.
 - Nothing reaches history until the shutdown flush, which composes the usual
-  inline frame: the writer leaves the alternate screen and writes every block
-  after the commit frontier below where the session started. With
-  `tui.exitTranscript: false`, fullscreen exits without this flush. Emergency
-  restoration never invokes application painters: the crash reporter prints a
-  resume command after cleanup when the session reached durable storage.
+  inline frame: the writer leaves the alternate screen and writes the eligible
+  settled prefix after the commit frontier below where the session started.
+  With `tui.exitTranscript: false`, fullscreen exits without this flush.
+  Emergency restoration uses the same eligible prefix and exit policy, with
+  signals and disconnects always capped (see section 3.1).
+  The crash reporter prints a resume command after cleanup when the session
+  reached durable storage.
 - The commit frontier survives switching modes at runtime: blocks committed
   inline stay committed, a fullscreen stretch commits nothing, and the next
   inline frame retires from the frontier on, so every block reaches history
@@ -295,13 +297,22 @@ The renderer never probes the user's scroll position.
 ### 3.1 Shutdown
 
 `Host.stop()` flushes before it hands the terminal back
-(`TermBackend.flush()`): one last frame writes every live `main` block as it is
-now (settled or not) into history, after the ledger a pending replay still
-owes, and keeps the dock as the viewport. When the writer cannot write inline
-yet (a resize borrow, a quiet resize, an anchor probe), or the driver skips the
-frame because output is backlogged, the writer holds that frame and writes it
-from the viewport top when the driver stops. `Host.suspend()` does
-not flush: the display is replayed when the program resumes.
+(`TermBackend.flush(options)`): one last frame writes the eligible settled
+`main` prefix before its first active block and keeps the dock as the viewport.
+A fullscreen flush with no history rows leaves the normal screen and its
+shell cursor untouched instead of writing only the dock.
+A row cap selects the newest whole blocks from that prefix; acknowledgement
+also retires the older omitted blocks. An exiting flush cancels a queued
+destructive clear/replay, preserving history the terminal already owns.
+When a resize or output backlog prevents an inline write, the writer holds
+the flush frame and writes it from the viewport top when the driver stops.
+Non-signal emergency exits use the host's lazy exit policy; signals and
+disconnects always cap the flush at 2,000 rows.
+
+`Host.suspend()` never invokes the exit policy. It flushes the eligible prefix
+in full for an inline handoff, but flushes nothing while a fullscreen session
+or overlay holds the terminal. A clearing replay queued under that overlay
+stays queued across the handoff and runs after the overlay closes.
 
 ## 4. ANSI and width invariants
 

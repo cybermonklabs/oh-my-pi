@@ -39,24 +39,25 @@ export interface SubagentEventPayload {
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
+const GATED_ITEM_KEYS = ["model"] as const;
 
 /**
- * Keep a batch item's `model` key through undeclared-key deletion: argument
- * validation re-attaches only root keys, so without this an undeclared
- * `tasks[].model` (per-call model disabled) is deleted before execute()
- * instead of reaching the preflight refusal, leaving the child on its own
- * model while the caller believes it pinned another. Other stale item keys are
- * still deleted, and the wire schema is unchanged.
+ * Keep an unadvertised model through undeclared-key deletion so it reaches preflight refusal
+ * instead of silently dispatching on another model.
  */
-function keepItemModelKey<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
+function keepGatedItemKeys<T, I>(item: FluentType<T, I>): FluentType<unknown, I> {
 	return item.onUndeclaredKey("ignore").pipe((input: unknown): unknown => {
 		const out: unknown = item(input);
 		if (out instanceof type.errors || !isRecord(out) || !isRecord(input)) return out;
-		if (Object.hasOwn(input, "model") && !Object.hasOwn(out, "model")) out.model = input.model;
+		for (const key of GATED_ITEM_KEYS) {
+			if (Object.hasOwn(input, key) && !Object.hasOwn(out, key)) out[key] = input[key];
+		}
 		return out;
 	});
 }
 
+// The cached default schemas omit per-call `model`; generated schemas declare it only
+// when task.perCallModel allows task calls. Undeclared models still reach preflight.
 export const taskItemSchema = type({
 	"name?": "string",
 	agent: "string = 'task'",
@@ -100,11 +101,16 @@ const taskSchemaNoIsolation = type({
 	"tools?": "string[]",
 	"+": "delete",
 });
+const taskSchemaWithModelGuard = keepGatedItemKeys(taskSchema);
+const taskSchemaNoIsolationWithModelGuard = keepGatedItemKeys(taskSchemaNoIsolation);
+
 function guardBatchAgent(schema: BaseType): BaseType {
-	// Inspect the input before undeclared-key deletion can erase the requested agent.
+	// Inspect the input before undeclared-key deletion can erase the requested agent. Presence is the
+	// value, not the key: an own `agent` holding `undefined` names no agent, and refusing it would
+	// reject a call that asked for nothing — `validateShapeParams` tests the same field the same way.
 	return schema.in
 		.narrow((params, ctx) => {
-			if (params !== null && typeof params === "object" && Object.hasOwn(params, "agent")) {
+			if (params !== null && typeof params === "object" && "agent" in params && params.agent !== undefined) {
 				return ctx.reject("a batch with `agent` specified in `tasks[].agent`, not at the top level");
 			}
 			return true;
@@ -115,18 +121,23 @@ function guardBatchAgent(schema: BaseType): BaseType {
 const taskSchemaBatch = guardBatchAgent(
 	type.raw({
 		context: "string",
-		tasks: keepItemModelKey(taskItemSchemaIsolated).array(),
+		tasks: keepGatedItemKeys(taskItemSchemaIsolated).array(),
 		"+": "delete",
 	}),
 );
 const taskSchemaBatchNoIsolation = guardBatchAgent(
 	type.raw({
 		context: "string",
-		tasks: keepItemModelKey(taskItemSchema).array(),
+		tasks: keepGatedItemKeys(taskItemSchema).array(),
 		"+": "delete",
 	}),
 );
-const ALL_TASK_SCHEMAS = [taskSchema, taskSchemaNoIsolation, taskSchemaBatch, taskSchemaBatchNoIsolation] as const;
+const ALL_TASK_SCHEMAS = [
+	taskSchemaWithModelGuard,
+	taskSchemaNoIsolationWithModelGuard,
+	taskSchemaBatch,
+	taskSchemaBatchNoIsolation,
+] as const;
 
 type DynamicTaskSchema = (typeof ALL_TASK_SCHEMAS)[number];
 export type TaskSchema = typeof taskSchema;
@@ -161,11 +172,10 @@ function createTaskSchema(options: {
 		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
 		: {};
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
-	// `model` is declared only when the caller may send it: a per-call selector
-	// while `task.perCallModel` allows task calls. An
-	// undeclared `model` still reaches preflight (root keys survive lenient
-	// validation; batch items keep it via keepItemModelKey) and is refused there.
-	const gatedFields = options.perCallModel ? { "model?": "string" } : {};
+	// Undeclared selectors still reach preflight through keepGatedItemKeys.
+	// Preserve arrays through validation so empty model placeholders agree with streamed planning.
+	// Populated arrays are rejected by the per-call model validator.
+	const gatedFields = options.perCallModel ? { "model?": "string | string[]" } : {};
 	if (options.batchEnabled) {
 		if (options.isolationEnabled) {
 			const item = type.raw({
@@ -183,7 +193,7 @@ function createTaskSchema(options: {
 			return guardBatchAgent(
 				type.raw({
 					context: "string",
-					tasks: keepItemModelKey(item).array(),
+					tasks: keepGatedItemKeys(item).array(),
 					"+": "delete",
 				}),
 			);
@@ -202,13 +212,29 @@ function createTaskSchema(options: {
 		return guardBatchAgent(
 			type.raw({
 				context: "string",
-				tasks: keepItemModelKey(item).array(),
+				tasks: keepGatedItemKeys(item).array(),
 				"+": "delete",
 			}),
 		);
 	}
 	if (options.isolationEnabled) {
-		return type.raw({
+		return keepGatedItemKeys(
+			type.raw({
+				"name?": "string",
+				agent,
+				...taskFields,
+				solutionSpace: "string",
+				...effortField,
+				...schemaFields,
+				...toolsField,
+				...gatedFields,
+				"isolated?": "boolean",
+				"+": "delete",
+			}),
+		);
+	}
+	return keepGatedItemKeys(
+		type.raw({
 			"name?": "string",
 			agent,
 			...taskFields,
@@ -217,21 +243,9 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
-			"isolated?": "boolean",
 			"+": "delete",
-		});
-	}
-	return type.raw({
-		"name?": "string",
-		agent,
-		...taskFields,
-		solutionSpace: "string",
-		...effortField,
-		...schemaFields,
-		...toolsField,
-		...gatedFields,
-		"+": "delete",
-	});
+		}),
+	);
 }
 
 /** Build the task wire schema for the current settings and spawn policy. */
@@ -257,7 +271,7 @@ export function getTaskSchema(options: {
 	const perCallModel = options.perCallModel ?? false;
 	if (defaultAgent === "task" && !effortEnabled && evalToolsEnabled && structured && !steps && !perCallModel) {
 		if (options.batchEnabled) return options.isolationEnabled ? taskSchemaBatch : taskSchemaBatchNoIsolation;
-		return options.isolationEnabled ? taskSchema : taskSchemaNoIsolation;
+		return options.isolationEnabled ? taskSchemaWithModelGuard : taskSchemaNoIsolationWithModelGuard;
 	}
 	const key = `${options.isolationEnabled ? "iso" : "flat"}:${options.batchEnabled ? "batch" : "single"}:${effortEnabled ? "effort" : "default"}:${evalToolsEnabled ? "tools" : "notools"}:${structured ? "structured" : "prose"}:${steps ? "steps" : "task"}:${perCallModel ? "model" : "nomodel"}:${defaultAgent}`;
 	const cached = taskSchemaCache.get(key);

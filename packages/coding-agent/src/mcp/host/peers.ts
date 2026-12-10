@@ -215,6 +215,7 @@ class PeerWire {
 				// The upstream tags the request and stops routing the moment it is answered,
 				// so progress a server sends after its result never reaches the caller.
 				onProgress: onProgress && (progress => onProgress({ ...progress })),
+				resumeCredentials: options?.resumeCredentials,
 			});
 			if (!isRecord(result)) {
 				throw new MCPTransportError({

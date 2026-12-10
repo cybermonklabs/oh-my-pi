@@ -6,6 +6,7 @@ import type {
 	ExtensionUIDialogOptions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { AuthStorage, isAutoDisabledCredential } from "@oh-my-pi/pi-ai";
 import {
 	type PendingExtensionRequest,
 	type RpcExtensionUIResponse,
@@ -65,6 +66,9 @@ function spawnChild(temp: TempDir, args: string[], timeout = 20_000) {
 		timeout,
 	});
 }
+
+/** Leave held frames pending while the startup dialog waits, before answering that dialog. */
+const HELD_FRAME_WINDOW_MS = 2_000;
 
 /** Spawns an offline SDK runtime with the given inline `extensions` and `runRpcMode` options source. */
 async function spawnRuntime(temp: TempDir, extensions: string, rpcOptions = "") {
@@ -214,7 +218,7 @@ describe("RPC extension UI over a live process", () => {
   }`,
 		);
 
-	it("answers a dialog session_start awaits, running commands sent meanwhile only after startup, in order", async () => {
+	it("answers a dialog session_start awaits, and answers commands sent meanwhile while it waits, in order", async () => {
 		await using temp = await TempDir.create("@rpc-startup-dialog-");
 		const child = await startupDialogRuntime(temp);
 		const stderr = new Response(child.stderr).text();
@@ -224,37 +228,85 @@ describe("RPC extension UI over a live process", () => {
 			if (!isRecord(frame)) continue;
 			if (frame.type === "extension_ui_request" && frame.method === "form") {
 				formId = frame.id;
-				// Held until startup finishes; set_ask_dialog is served during startup independently of forms.
+				// Negotiate v2 and enable the ask dialog before the prompt; the form stays pending until s3 answers.
+				child.stdin.write(`${JSON.stringify({ id: "np", type: "negotiate_protocol", protocolVersion: 2 })}\n`);
+				child.stdin.write(`${JSON.stringify({ id: "ask", type: "set_ask_dialog", enabled: true })}\n`);
 				for (const id of ["s1", "s2"]) child.stdin.write(`${JSON.stringify({ id, type: "get_state" })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "p", type: "prompt", message: "/probe" })}\n`);
 				child.stdin.write(`${JSON.stringify({ id: "s3", type: "get_state" })}\n`);
-				await sendFrame(child, {
-					id: "ask",
-					type: "set_ask_dialog",
-					enabled: true,
-				});
+				await child.stdin.flush();
 			} else if (frame.type === "response" && frame.id === "ask") {
 				seen.push("ask");
-				await sendFrame(child, {
-					type: "extension_ui_response",
-					id: formId,
-					data: { trust: "yes" },
-				});
 			} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
 				seen.push(String(frame.message));
-			} else if (frame.type === "response" && typeof frame.id === "string" && /^(s\d|p)$/.test(frame.id)) {
+				// Both notifies seen: nothing is left to answer, so end stdin and drain stdout to its end.
+				// Ending it earlier would reject the dialog startup awaits, which the test below covers.
+				if (seen.includes('{"trust":"yes"}') && seen.includes("askDialog:function")) child.stdin.end();
+			} else if (frame.type === "response" && typeof frame.id === "string" && /^(np|s\d|p)$/.test(frame.id)) {
 				seen.push(`${frame.id}:${frame.success}`);
-				// Drain stdout to its end: closing the reader early would break the child's output pipe.
-				if (frame.id === "s3") child.stdin.end();
+				// Answer the dialog only now: every frame answered above was answered while startup waited.
+				if (frame.id === "s3") {
+					await sendFrame(child, {
+						type: "extension_ui_response",
+						id: formId,
+						data: { trust: "yes" },
+					});
+				}
 			}
 		}
 		await child.exited;
-		// The probe's own frames race the later state responses; every other frame's order is fixed.
+		// The prompt's own response races the later state responses; every other frame's order is
+		// fixed. The startup hold covers `prompt`, so the probe runs only once startup finishes and
+		// its notify arrives after the form's.
 		expect(
-			seen.filter(entry => entry !== "p:true" && entry !== "askDialog:function"),
+			seen.filter(entry => entry !== "p:true"),
 			await stderr,
-		).toEqual(["ask", '{"trust":"yes"}', "s1:true", "s2:true", "s3:true"]);
-		expect(seen).toContain("askDialog:function");
+		).toEqual(["np:true", "ask", "s1:true", "s2:true", "s3:true", '{"trust":"yes"}', "askDialog:function"]);
+	}, 30_000);
+
+	it("holds a session change sent while startup waits, and the command behind it, until startup finishes", async () => {
+		await using temp = await TempDir.create("@rpc-startup-dialog-session-");
+		const child = await startupDialogRuntime(temp);
+		const stderr = new Response(child.stderr).text();
+		const seen: string[] = [];
+		let formId: unknown;
+		for await (const frame of readJsonl<unknown>(child.stdout)) {
+			if (!isRecord(frame)) continue;
+			if (frame.type === "extension_ui_request" && frame.method === "form") {
+				formId = frame.id;
+				// A session change waits for startup, and the dispatcher serializes the get_state behind
+				// it, so neither may be answered before the confirm is. `btw_cancel` skips the serial
+				// queue and is answered at once: its response proves the two frames ahead of it on stdin
+				// were already read, so both are waiting before the confirm is answered.
+				child.stdin.write(`${JSON.stringify({ id: "n", type: "new_session" })}\n`);
+				child.stdin.write(`${JSON.stringify({ id: "s", type: "get_state" })}\n`);
+				child.stdin.write(`${JSON.stringify({ id: "read", type: "btw_cancel" })}\n`);
+				await child.stdin.flush();
+			} else if (frame.type === "extension_ui_request" && frame.method === "notify") {
+				seen.push(String(frame.message));
+			} else if (frame.type === "response" && typeof frame.id === "string" && /^(n|s|read)$/.test(frame.id)) {
+				seen.push(`${frame.id}:${frame.success}`);
+				if (frame.id === "read") {
+					// The agent now has nothing to do but the two held frames. A session change that
+					// did not wait would finish inside this window — far longer than one takes — and
+					// its response would land before the notify below. Real time is what separates
+					// "held until startup" from "ran at once": the dialog is answered only after it.
+					await Bun.sleep(HELD_FRAME_WINDOW_MS);
+					await sendFrame(child, {
+						type: "extension_ui_response",
+						id: formId,
+						data: { trust: "yes" },
+					});
+				}
+				// The session change and the frame behind it are back: nothing is left to answer.
+				if (frame.id === "s") child.stdin.end();
+			}
+		}
+		await child.exited;
+		// `read` is answered while startup waits; the confirm's `true` notify comes from startup itself.
+		// Both responses after it prove `new_session` — and the `get_state` the dispatcher put behind
+		// it — waited for startup to finish rather than running during the window above.
+		expect(seen, await stderr).toEqual(["read:true", '{"trust":"yes"}', "n:true", "s:true"]);
 	}, 30_000);
 
 	it("rejects a dialog session_start awaits when stdin closes, so the process still exits", async () => {
@@ -672,6 +724,102 @@ const DEPLOY_DEFAULTS = {
 /** The protocol v1 limit `RpcFrameEncoder.maxIntactFrameBytes` reports. */
 const FRAME_LIMIT = MAX_RPC_FRAME_BYTES - 1;
 
+it("lists and removes a failure-disabled login over RPC without leaving a recoverable tombstone", async () => {
+	await using temp = await TempDir.create("@rpc-logout-disabled-");
+	const fixturePath = temp.join("runtime.ts");
+	const sourceDir = path.resolve(import.meta.dir, "../src");
+	const dbPath = temp.join("auth.db");
+	await Bun.write(
+		fixturePath,
+		`
+import { createAgentSession, Settings } from ${JSON.stringify(path.join(sourceDir, "sdk.ts"))};
+import { AuthStorage } from ${JSON.stringify(path.join(sourceDir, "session/auth-storage.ts"))};
+import { runRpcMode } from ${JSON.stringify(path.join(sourceDir, "modes/rpc/rpc-mode.ts"))};
+globalThis.fetch = async () => { throw new Error("Offline logout fixture refuses network"); };
+const authStorage = await AuthStorage.create(${JSON.stringify(dbPath)});
+await authStorage.credentials.set("anthropic", [{ type: "oauth", access: "access", refresh: "refresh", expires: Date.now() + 60000, email: "disabled@example.test" }]);
+await authStorage.credentials.disable(authStorage.credentials.list("anthropic")[0].id, "oauth refresh failed: invalid_grant");
+const { session } = await createAgentSession({ cwd: process.cwd(), authStorage, toolNames: [], enableMCP: false, enableLsp: false, disableExtensionDiscovery: true, settings: Settings.isolated({ "compaction.enabled": false }) });
+await runRpcMode(session);
+`,
+	);
+	const child = Bun.spawn([process.execPath, fixturePath], {
+		cwd: temp.path(),
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: temp.join("home"),
+			PI_CODING_AGENT_DIR: temp.join("agent"),
+			XDG_CONFIG_HOME: temp.join("config"),
+			XDG_DATA_HOME: temp.join("data"),
+			XDG_CACHE_HOME: temp.join("cache"),
+			CI: "true",
+			PI_NO_TITLE: "1",
+		},
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: 20_000,
+	});
+	const stderr = new Response(child.stderr).text();
+	const send = async (frame: object) => {
+		child.stdin.write(`${JSON.stringify(frame)}\n`);
+		await child.stdin.flush();
+	};
+	let finished = false;
+	let errorOutput = "";
+	try {
+		await send({ type: "get_logout_accounts", providerId: "anthropic", id: "accounts" });
+		for await (const frame of readJsonl<unknown>(child.stdout)) {
+			if (!isRecord(frame) || frame.type !== "response") continue;
+			if (frame.id === "accounts") {
+				const accounts = isRecord(frame.data) && Array.isArray(frame.data.accounts) ? frame.data.accounts : [];
+				expect(accounts).toHaveLength(1);
+				const account = accounts[0];
+				if (!isRecord(account)) throw new Error("RPC did not offer the disabled login");
+				const credentialId = account.credentialId;
+				expect(credentialId).toEqual(expect.any(Number));
+				expect(account.label).toContain("(disabled)");
+				expect(frame).toMatchObject({
+					success: true,
+					data: {
+						accounts: [
+							expect.objectContaining({
+								label: expect.stringContaining("disabled@example.test"),
+								detail: expect.stringContaining("disabled"),
+								active: false,
+							}),
+						],
+					},
+				});
+				await send({
+					type: "logout",
+					providerId: "anthropic",
+					credentialId,
+					id: "logout",
+				});
+			} else if (frame.id === "logout") {
+				expect(frame).toMatchObject({ success: true });
+				await send({ type: "get_logout_accounts", providerId: "anthropic", id: "after" });
+			} else if (frame.id === "after") {
+				expect(frame).toMatchObject({ success: true, data: { accounts: [] } });
+				finished = true;
+				break;
+			}
+		}
+	} finally {
+		child.stdin.end();
+		child.kill();
+		await child.exited;
+		errorOutput = await stderr;
+	}
+	if (!finished) throw new Error(`RPC logout fixture did not finish: ${errorOutput}`);
+	const authStorage = await AuthStorage.create(dbPath);
+	try {
+		expect((await authStorage.credentials.listDisabled("anthropic")).some(isAutoDisabledCredential)).toBe(false);
+	} finally {
+		authStorage.close();
+	}
+}, 60_000);
 describe("RPC form dialog", () => {
 	/** Opens `html` as a form dialog and answers it with `response`. */
 	const DECK_FORM = `<form><booldeck><card name="fix"><p>Fix it?</p></card><card name="ship"><p>Ship it?</p></card></booldeck></form>`;

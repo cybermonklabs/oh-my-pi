@@ -187,6 +187,17 @@ export function settingsPythonEnv(settings: Settings): Record<string, string | u
 	return filterEnv(settings.getShellConfig().env, evalEnvPassthrough(settings));
 }
 
+/** Rebuild a probed runtime over the current environment without changing its interpreter or venv layout. */
+export function rebasePythonRuntime(
+	runtime: PythonRuntime,
+	baseEnv: Record<string, string | undefined>,
+): PythonRuntime {
+	const env = runtime.venvPath
+		? applyVenvEnv(baseEnv, runtime.venvPath, path.dirname(runtime.pythonPath))
+		: { ...baseEnv };
+	return { ...runtime, env };
+}
+
 /**
  * Cache-key fragment for the environment `settings`' session hands Python: a hash of the filtered values,
  * not just the passthrough names, so a runtime resolved with one session's values never serves another's.

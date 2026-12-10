@@ -1000,7 +1000,12 @@ pub struct AssistantMessage {
 	pub response_id: Option<String>,
 	pub upstream_provider: Option<String>,
 	pub upstream_model: Option<String>,
+	/// The failure's own text: what the provider sent, or omp's text for a failure it detected itself. Retry and classification decisions read this.
 	pub error_message: Option<String>,
+	/// `errorMessage` as omp shows it, when that differs: with the rejected request's dump path, a provider-specific explanation or the response's retry hint added. Display only; it can name local paths.
+	pub error_display_message: Option<String>,
+	/// The delay, in milliseconds, the failed response's headers asked for before a retry. Retry decisions read this with `errorMessage`.
+	pub error_retry_after_ms: Option<f64>,
 	pub error_status: Option<i64>,
 	pub error_id: Option<f64>,
 	pub provider_payload: Option<Map<String, Value>>,
@@ -1050,6 +1055,12 @@ impl Serialize for AssistantMessage {
 		if let Some(value) = &self.error_message {
 			map.serialize_entry("errorMessage", value)?;
 		}
+		if let Some(value) = &self.error_display_message {
+			map.serialize_entry("errorDisplayMessage", value)?;
+		}
+		if let Some(value) = &self.error_retry_after_ms {
+			map.serialize_entry("errorRetryAfterMs", value)?;
+		}
 		if let Some(value) = &self.error_status {
 			map.serialize_entry("errorStatus", value)?;
 		}
@@ -1082,6 +1093,8 @@ impl Serialize for AssistantMessage {
 				"upstreamProvider" if self.upstream_provider.is_some() => continue,
 				"upstreamModel" if self.upstream_model.is_some() => continue,
 				"errorMessage" if self.error_message.is_some() => continue,
+				"errorDisplayMessage" if self.error_display_message.is_some() => continue,
+				"errorRetryAfterMs" if self.error_retry_after_ms.is_some() => continue,
 				"errorStatus" if self.error_status.is_some() => continue,
 				"errorId" if self.error_id.is_some() => continue,
 				"providerPayload" if self.provider_payload.is_some() => continue,
@@ -1112,6 +1125,8 @@ impl<'de> Deserialize<'de> for AssistantMessage {
 			upstream_provider: take(&mut extra, "upstreamProvider"),
 			upstream_model: take(&mut extra, "upstreamModel"),
 			error_message: take(&mut extra, "errorMessage"),
+			error_display_message: take(&mut extra, "errorDisplayMessage"),
+			error_retry_after_ms: take(&mut extra, "errorRetryAfterMs"),
 			error_status: take(&mut extra, "errorStatus"),
 			error_id: take(&mut extra, "errorId"),
 			provider_payload: take(&mut extra, "providerPayload"),
@@ -3551,7 +3566,7 @@ pub struct SessionEntries {
 /// Raw session tree roots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTree {
-	pub tree: Vec<Map<String, Value>>,
+	pub tree: crate::DeepJson<Vec<Map<String, Value>>>,
 	#[serde(rename = "leafId", deserialize_with = "Deserialize::deserialize")]
 	pub leaf_id: Option<String>,
 }
@@ -3875,6 +3890,8 @@ pub struct AgentEndEvent {
 	pub telemetry: Option<Map<String, Value>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub coverage: Option<Map<String, Value>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stop: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4022,6 +4039,12 @@ pub struct AutoRetryEndEvent {
 	pub attempt: i64,
 	#[serde(rename = "finalError", default, skip_serializing_if = "Option::is_none")]
 	pub final_error: Option<String>,
+	/// Error kind of the failure that ended the retry: kind labels joined by `|` (e.g. `usage-limit`, `transient|usage-limit`), or `status:<code>` for an error known only by its HTTP status; test membership, not equality.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub kind: Option<String>,
+	/// Epoch ms when the failing credential's limit resets, as the provider stated it; absent when the provider stated no time. Covers only the account this run used; another stored account may become usable sooner.
+	#[serde(rename = "resetAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub reset_at_ms: Option<i64>,
 	/// Persisted retry errors whose presentation changed when the retry settled.
 	#[serde(rename = "retryErrors", default = "default_auto_retry_end_event_retry_errors")]
 	pub retry_errors: Vec<Map<String, Value>>,
@@ -4328,9 +4351,13 @@ pub struct PromptError {
 	pub model: Option<String>,
 	#[serde(rename = "httpStatus", default, skip_serializing_if = "Option::is_none")]
 	pub http_status: Option<i64>,
-	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request.
+	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub code: Option<LitCostCap>,
+	pub code: Option<PromptErrorCode>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub route: Option<String>,
+	#[serde(rename = "retryAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub retry_at_ms: Option<i64>,
 }
 
 /// Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.
@@ -5642,7 +5669,8 @@ pub struct LiveStartParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveStartResult {
-	pub voice: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5657,9 +5685,10 @@ pub struct LiveConnectParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveConnectResult {
-	pub voice: String,
 	#[serde(rename = "sdpAnswer")]
 	pub sdp_answer: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub voice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6211,23 +6240,32 @@ impl LogoutAccountType {
 	}
 }
 
-/// The constant `"cost_cap"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct LitCostCap;
-
-impl Serialize for LitCostCap {
-	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		serializer.serialize_str("cost_cap")
-	}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PromptErrorCode {
+	#[serde(rename = "cost_cap")]
+	CostCap,
+	#[serde(rename = "session_busy")]
+	SessionBusy,
+	#[serde(rename = "cyber_policy")]
+	CyberPolicy,
+	#[serde(rename = "model_cooldown")]
+	ModelCooldown,
+	#[serde(rename = "context_overflow")]
+	ContextOverflow,
+	#[serde(rename = "no_route")]
+	NoRoute,
 }
 
-impl<'de> Deserialize<'de> for LitCostCap {
-	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-		let value = Value::deserialize(deserializer)?;
-		if value.as_str() == Some("cost_cap") {
-			Ok(Self)
-		} else {
-			Err(D::Error::custom(format!("expected \"cost_cap\", got {value}")))
+impl PromptErrorCode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::CostCap => "cost_cap",
+			Self::SessionBusy => "session_busy",
+			Self::CyberPolicy => "cyber_policy",
+			Self::ModelCooldown => "model_cooldown",
+			Self::ContextOverflow => "context_overflow",
+			Self::NoRoute => "no_route",
 		}
 	}
 }
@@ -6773,7 +6811,12 @@ impl Command for GetEntriesCommand {
 	type Output = SessionEntries;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		serde_json::from_value::<SessionEntries>(data.unwrap_or_else(|| Value::Object(Map::new())))
+		let mut data = data.unwrap_or_else(|| Value::Object(Map::new()));
+		// Raw JSON is moved into its fields, not rebuilt through serde (see `crate::deep`).
+		let mut raw = crate::deep::Detached::new(&mut data, [("entries", Value::Array(Vec::new()))]);
+		let mut result = serde_json::from_value::<SessionEntries>(data)?;
+		raw.place(0, "entries", &mut result.entries)?;
+		Ok(result)
 	}
 }
 
@@ -6787,7 +6830,12 @@ impl Command for GetTreeCommand {
 	type Output = SessionTree;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		serde_json::from_value::<SessionTree>(data.unwrap_or_else(|| Value::Object(Map::new())))
+		let mut data = data.unwrap_or_else(|| Value::Object(Map::new()));
+		// Raw JSON is moved into its fields, not rebuilt through serde (see `crate::deep`).
+		let mut raw = crate::deep::Detached::new(&mut data, [("tree", Value::Array(Vec::new()))]);
+		let mut result = serde_json::from_value::<SessionTree>(data)?;
+		raw.place(0, "tree", &mut result.tree)?;
+		Ok(result)
 	}
 }
 
@@ -6903,7 +6951,12 @@ impl Command for GetSubagentMessagesCommand {
 	type Output = SubagentMessages;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		serde_json::from_value::<SubagentMessages>(data.unwrap_or_else(|| Value::Object(Map::new())))
+		let mut data = data.unwrap_or_else(|| Value::Object(Map::new()));
+		// Raw JSON is moved into its fields, not rebuilt through serde (see `crate::deep`).
+		let mut raw = crate::deep::Detached::new(&mut data, [("entries", Value::Array(Vec::new()))]);
+		let mut result = serde_json::from_value::<SubagentMessages>(data)?;
+		raw.place(0, "entries", &mut result.entries)?;
+		Ok(result)
 	}
 }
 
@@ -6943,7 +6996,7 @@ impl Command for SteerSubagentCommand {
 	}
 }
 
-/// Start a live voice session bound to this session; returns the voice in use.
+/// Start a live voice session bound to this session; returns the voice in use, none with `live.provider: openai`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LiveStartCommand {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6955,7 +7008,7 @@ pub struct LiveStartCommand {
 impl Command for LiveStartCommand {
 	const NAME: &'static str = "live_start";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = String;
+	type Output = Option<String>;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<LiveStartResult>(data.unwrap_or_else(|| Value::Object(Map::new()))).map(|result| result.voice)
@@ -7067,7 +7120,12 @@ impl Command for SetModelCommand {
 	type Output = ModelInfo;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		serde_json::from_value::<ModelInfo>(data.unwrap_or_else(|| Value::Object(Map::new())))
+		let mut data = data.unwrap_or_else(|| Value::Object(Map::new()));
+		// Raw JSON is moved into its fields, not rebuilt through serde (see `crate::deep`).
+		let mut raw = crate::deep::Detached::new(&mut data, [("compat", Value::Null)]);
+		let mut result = serde_json::from_value::<ModelInfo>(data)?;
+		raw.place(0, "compat", &mut result.compat)?;
+		Ok(result)
 	}
 }
 
@@ -7236,7 +7294,13 @@ impl Command for CompactCommand {
 	type Output = CompactionResult;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		serde_json::from_value::<CompactionResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+		let mut data = data.unwrap_or_else(|| Value::Object(Map::new()));
+		// Raw JSON is moved into its fields, not rebuilt through serde (see `crate::deep`).
+		let mut raw = crate::deep::Detached::new(&mut data, [("details", Value::Null), ("preserveData", Value::Null)]);
+		let mut result = serde_json::from_value::<CompactionResult>(data)?;
+		raw.place(0, "details", &mut result.details)?;
+		raw.place(1, "preserveData", &mut result.preserve_data)?;
+		Ok(result)
 	}
 }
 
@@ -7319,7 +7383,14 @@ impl Command for BashCommand {
 	type Output = BashResult;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		serde_json::from_value::<BashResult>(data.unwrap_or_else(|| Value::Object(Map::new())))
+		let mut data = data.unwrap_or_else(|| Value::Object(Map::new()));
+		// Raw JSON is moved into its fields, not rebuilt through serde (see `crate::deep`).
+		let mut raw = crate::deep::Detached::new(&mut data, [("artifactError", Value::Null), ("minimized", Value::Null), ("trace", Value::Null)]);
+		let mut result = serde_json::from_value::<BashResult>(data)?;
+		raw.place(0, "artifactError", &mut result.artifact_error)?;
+		raw.place(1, "minimized", &mut result.minimized)?;
+		raw.place(2, "trace", &mut result.trace)?;
+		Ok(result)
 	}
 }
 

@@ -2,10 +2,12 @@ import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { CONTEXT_NOTES_ENTRY_TYPE } from "../../src/session/context-notes";
 import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
 import {
 	buildSessionContext,
 	type BuildSessionContextOptions,
+	CONTINUE_REMINDER_MESSAGE_TYPE,
 	type StrippedToolCallsMarker,
 } from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
@@ -182,5 +184,68 @@ describe("buildSessionContext failed replay tails", () => {
 
 		const failedTool = buildSessionContext(chain(...failedToolTurn), undefined, undefined, transcript).messages;
 		expect(shape(failedTool)).toEqual(["user:go", "assistant:error", "toolResult"]);
+	});
+});
+
+describe("buildSessionContext continue reminders", () => {
+	// Regression: after a native Anthropic compaction whose kept region starts
+	// at a kept turn, the context notes go right after that turn, in front of
+	// its continue reminder, and the rebuild then dropped the reminder as if it
+	// followed no kept turn: the model read the continuation without the
+	// reminder it read live.
+	it("keeps a kept turn's reminder when the context notes sit between them", () => {
+		const text = (t: string) => [{ type: "text" as const, text: t }];
+		// `continued` is the literal `true` (`AssistantMessage.continued?: true`); a widened boolean is no message.
+		const keptTurn = {
+			...(assistant("error", text("Here is the first part")) as AssistantMessage),
+			continued: true as const,
+		};
+		const entries = chain(
+			user("answer in two parts"),
+			{
+				entry: {
+					type: "custom",
+					customType: CONTEXT_NOTES_ENTRY_TYPE,
+					data: { version: 1, text: "Keep the rollback plan." },
+				},
+			},
+			keptTurn,
+			{
+				entry: {
+					type: "custom_message",
+					customType: CONTINUE_REMINDER_MESSAGE_TYPE,
+					content: "Continue exactly where it stopped.",
+					display: false,
+					attribution: "agent",
+				},
+			},
+			assistant("stop", text(", and here is the rest.")),
+			{
+				entry: {
+					type: "compaction",
+					summary: "Native summary",
+					// The kept turn, e2.
+					firstKeptEntryId: "e2",
+					tokensBefore: 100,
+					preserveData: {
+						anthropicCompaction: { provider: "anthropic", content: "Native summary", signature: "sig" },
+					},
+				},
+			},
+			user("and then?"),
+		);
+
+		const context = buildSessionContext(entries);
+
+		expect(
+			context.messages.map(message => (message.role === "custom" ? `custom:${message.customType}` : message.role)),
+		).toEqual([
+			"compactionSummary",
+			"assistant",
+			`custom:${CONTEXT_NOTES_ENTRY_TYPE}`,
+			`custom:${CONTINUE_REMINDER_MESSAGE_TYPE}`,
+			"assistant",
+			"user",
+		]);
 	});
 });

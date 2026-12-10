@@ -3,6 +3,7 @@ import type {
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
+	ProviderContextRequest,
 	StreamFn,
 	ThinkingLevel,
 	ToolCallContext,
@@ -28,6 +29,7 @@ import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
+import type { AnySetting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { ThinkingLevelCeiling } from "../thinking/levels";
 import type { SkillsSettings } from "../extensibility/settings";
@@ -37,9 +39,11 @@ import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
+import type { ExtensionPathEntry, ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
 import type { MCPLoadResult } from "../mcp";
+import type { AgentSession } from "./agent-session";
 import type { CacheWarmer } from "./cache-warmer";
+import type { DateCwdReminderInjector } from "./date-cwd-reminder";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
@@ -55,13 +59,25 @@ import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
+import type { LivePromptBuild } from "./session-entries";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
+import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { ModelCandidates } from "./retry-fallback-chains";
 
 /** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
+
+/**
+ * How a dispose ends the jobs the session owns (its eval `agent()` handles, its workpool
+ * batches), whose subagents read the kind from the abort reason: `"stop"` stops them, so
+ * their subagents end with the session and `omp --restore` leaves them; `"shutdown"` cuts
+ * them off with the job manager's shutdown reason, so the task executor parks their
+ * subagents and `omp --restore` goes on with them.
+ */
+export type OwnedJobsEnd = "stop" | "shutdown";
 
 /** Options controlling session disposal. */
 export interface AgentSessionDisposeOptions {
@@ -77,13 +93,32 @@ export interface AgentSessionDisposeOptions {
 	 * Postmortem reason that triggered this dispose (signal/fatal teardown
 	 * paths). When set, the persisted `session_exit` diagnostic records it
 	 * instead of the generic `"dispose"` used for normal programmatic disposal
-	 * (`/quit`, test teardown, subagent completion). A reason that ends the process
-	 * under the turn (`EXIT`, also a subagent cut off by its owner's shutdown;
-	 * `SIGTERM`/`SIGHUP` from the host, such as a terminal restarting; a fatal
-	 * error) additionally records a turn still in flight as interrupted, so
-	 * `omp --restore` goes on with it. `SIGINT` and `MANUAL` stop it, as a quit does.
+	 * (`/quit`, test teardown, subagent completion). A process-ending reason labels
+	 * an in-flight cut-off turn as interrupted. SIGINT stops the turn, as Esc does;
+	 * `ownedJobsEnd` otherwise determines whether the turn and its jobs stop or are cut off.
 	 */
 	reason?: postmortem.Reason;
+	/**
+	 * When the final close fails, keep the conversation in memory (the agent's messages and the session
+	 * manager's entries) instead of releasing it, also after the send of a close the store refused for an
+	 * outage lands or ends (the session manager is sealed with `keepEntries`). The interactive mode sets
+	 * it: after a failed teardown it stays open, so its user can still `/export` or `/dump` the session the
+	 * store did not take. Every other caller releases it, as after a close that lands.
+	 */
+	keepTranscriptAfterFailedClose?: boolean;
+	/**
+	 * How this dispose ends what the session still runs: its turn, also one waiting to retry,
+	 * and the jobs it owns ({@link OwnedJobsEnd}). Only the process exit cuts them off: every
+	 * dispose while the process goes on says `"stop"`, and a dispose that names none cuts them
+	 * off, as `"shutdown"` does. A top-level session's dispose passes its kind on to every job
+	 * left on the job manager it owns. At the process exit (a session that binds process state
+	 * and does not say `"stop"`) it passes it on to the agents the lifecycle teardown releases;
+	 * any other end releases the agents under the session once its turn and jobs have stopped,
+	 * and stops them unless it says `"shutdown"`.
+	 * Apart from {@link reason}, so the process teardown cuts off an idle subagent's jobs
+	 * while its `session_exit` record stays a plain dispose.
+	 */
+	ownedJobsEnd?: OwnedJobsEnd;
 }
 
 /** Listener notified when command metadata changes. */
@@ -195,6 +230,15 @@ export interface InitialRetryFallbackState {
 	originalSelector: string;
 	/** Thinking selector configured for the unavailable primary. */
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
+	/**
+	 * Picks the primary's level once restoration finds it, for a primary that
+	 * was not in the catalog at startup: session creation's own precedence for
+	 * a fresh spawn (task effort, `:level`, agent default, the model's own
+	 * default level, settings default) on that model, never the level a revived
+	 * session persisted while the fallback served.
+	 * Replaces `originalThinkingLevel` when set.
+	 */
+	resolveOriginalThinkingLevel?: (primary: Model) => ConfiguredThinkingLevel | undefined;
 	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
 	pinned?: boolean;
 }
@@ -218,20 +262,26 @@ export interface AgentSessionConfig {
 	 */
 	preparedExtensions?: readonly PreparedExtension[];
 	/**
-	 * Source paths of the parent's loaded extensions. Forwarded alongside
+	 * Source paths of the parent's loaded extensions, each with its scope. Forwarded alongside
 	 * {@link preparedExtensions} as the fallback the child rebinds from when a
 	 * parent construction path produced no prepared factories (mirrors the task
 	 * subagent forward) — keeps the child from building an empty extension set.
 	 */
-	extensionPaths?: readonly string[];
+	extensionPaths?: readonly ExtensionPathEntry[];
 	/** Raw SDK `additionalExtensionPaths`; used when no inherited root provider exists. */
 	additionalExtensionPaths?: readonly string[];
 	/** Mirror of `disableExtensionDiscovery`; used when no inherited root provider exists. */
 	disableExtensionDiscovery?: boolean;
 	/** Cost gate of the session tree; refuses this session's model requests at `session.maxCost`. */
 	costGate?: CostGateApi;
-	/** Whether the session spawn policy permits the read-only `scout` subagent. Defaults to true. */
-	scoutAllowedBySpawnPolicy?: boolean;
+	/**
+	 * The session tree's cyber-policy closure; a subagent receives its root's. Without one the session
+	 * owns a closure of its own. No input ends its hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
+	 */
+	cyberPolicyClosure?: CyberPolicyClosureApi;
+	/** The session's spawn policy (an agent's `spawns` frontmatter): which agents it may spawn. Defaults to `*`, any. */
+	spawns?: string;
 	/** Whether the caller explicitly requested yolo/auto-approve behavior for this session. */
 	autoApprove?: boolean;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
@@ -252,8 +302,17 @@ export interface AgentSessionConfig {
 	 * startup fallback, are not affected.
 	 */
 	disableModelFallback?: boolean;
-	/** Retry chain ownership when startup selected one of its fallback entries. */
-	initialRetryFallback?: InitialRetryFallbackState;
+	/**
+	 * The one `retry.fallbackChains` key the session's own model walks; no other chain applies to it,
+	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
+	 */
+	exclusiveRetryFallbackRole?: string;
+	/**
+	 * The candidates a list gave the requested model (its role, the list's later models and the tail after the
+	 * model's own chain: a spawn's default chain, then the parent's model a task spawn or cold revive names), as
+	 * `TurnRecovery.routeCandidates` reads them. They are this session's alone, never read from a shared `Settings`.
+	 */
+	modelCandidates?: ModelCandidates;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**
@@ -292,7 +351,7 @@ export interface AgentSessionConfig {
 	/** Tool bridge context used by user-initiated Python cells to project enabled eval preludes. */
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
 	explicitSkills?: Skill[];
 	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
@@ -301,6 +360,15 @@ export interface AgentSessionConfig {
 	skillWarnings?: SkillWarning[];
 	/** Whether runtime reloads may rediscover disk-backed skills. */
 	skillsReloadable?: boolean;
+	/**
+	 * A fixed `skills` snapshot was forwarded for perf (subagent inheriting
+	 * its parent's discovery), not to freeze the set: `discoverStartupSkillPaths`
+	 * still merges directories the subagent's own `resources_discover`
+	 * handlers contribute at its own startup into the inherited snapshot.
+	 */
+	mergeDiscoveredSkillPaths?: boolean;
+	/** Parent-hidden skill names, independent of a discovered skill's frontmatter. */
+	inheritedHiddenSkillNames?: readonly string[];
 	/** Custom TypeScript slash commands. */
 	customCommands?: LoadedCustomCommand[];
 	skillsSettings?: SkillsSettings;
@@ -361,7 +429,12 @@ export interface AgentSessionConfig {
 	/** Current session pre-LLM message transform pipeline. */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 	/** Provider request transform applied after message conversion. */
-	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
+	transformProviderContext?: (
+		context: Context,
+		model: Model,
+		signal?: AbortSignal,
+		request?: ProviderContextRequest,
+	) => Context | Promise<Context>;
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
 	 * conversation, so it gets its own transform state (the date/cwd reminder).
@@ -371,6 +444,7 @@ export interface AgentSessionConfig {
 		context: Context,
 		model: Model,
 		signal?: AbortSignal,
+		request?: ProviderContextRequest,
 	) => Context | Promise<Context>;
 	/**
 	 * Descriptions of input images for text-only models, shared with {@link transformProviderContext}. Summaries
@@ -378,6 +452,12 @@ export interface AgentSessionConfig {
 	 * see images.
 	 */
 	imageDescriptions?: ImageDescriptions;
+	/**
+	 * The date/cwd reminder injector {@link transformProviderContext} applies. A
+	 * compaction tells it which turns the history still holds, so it keeps nothing
+	 * for the turns the compaction cut.
+	 */
+	dateCwdReminder?: DateCwdReminderInjector;
 	/** Stream wrapper for side-channel requests. */
 	sideStreamFn?: StreamFn;
 	/** Stream wrapper for advisor requests. */
@@ -392,8 +472,11 @@ export interface AgentSessionConfig {
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	/** Per-session raw SSE diagnostic buffer. */
 	rawSseDebugBuffer?: RawSseDebugBuffer;
-	/** Current session message-to-LLM conversion pipeline, for the destination receiving the request. */
-	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
+	/**
+	 * Current session message-to-LLM conversion pipeline, for a request to `model` (a side request's route; by
+	 * default the agent's model): its images go out as that model reads them.
+	 */
+	convertToLlm?: (messages: AgentMessage[], model?: Model) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
@@ -402,6 +485,32 @@ export interface AgentSessionConfig {
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */
 	toolCommands?: ToolCommandState;
+	/** Each setting the startup system prompt's build read, with the value it read: a bound prompt holds their changes. */
+	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
+	/**
+	 * Digest of the prompt inputs the operator gives explicitly, or undefined when they cannot be compared; a
+	 * resumed transcript's stored prompt is sent again only while it is unchanged, or while {@link operatorFrameDigest}
+	 * is.
+	 */
+	operatorPromptDigest?: string;
+	/**
+	 * Digest of the operator's prompt inputs but the appended text (the system prompt, the custom system prompt and
+	 * the template), or undefined when they cannot be compared: a resumed transcript's stored prompt is sent again
+	 * while it is unchanged, the appended text's changed sections told to the model at the request's tail.
+	 */
+	operatorFrameDigest?: string;
+	/**
+	 * The session a `/tan` clone forks while that session withholds a change (`TanCommandController`): the clone's
+	 * fixed system prompt is that session's build, so a prompt the copied transcript stores is restored under that
+	 * session's operator inputs, not the clone's.
+	 */
+	tanParent?: AgentSession;
+	/**
+	 * A `/tan` clone's parent's live build ({@link AgentSession.livePromptBuild}), beside the clone's fixed system
+	 * prompt: the live texts of the instruction sections the clone's notices tell while its base has the bytes of the
+	 * parent's.
+	 */
+	livePromptBuild?: LivePromptBuild;
 	/** Names pinned top-level during runtime repartitioning. */
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
@@ -494,12 +603,24 @@ export interface AgentSessionConfig {
 	showsTitle?: boolean;
 }
 
+/**
+ * Where a piece of input came from, set only where it crosses the session's outer boundary.
+ * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
+ * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
+ * extension relaying a person's turn). Anything else, unset included, came from inside the session:
+ * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
+ * route's cooldown or the cyber-policy hold: each ends at its deadline.
+ */
+export type InputOrigin = "outside" | "inside";
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
 	submittedAt?: number;
+	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -519,6 +640,18 @@ export interface PromptOptions {
 	 *  an in-flight tool batch, injecting at the next step boundary instead (see
 	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
 	streamingBehavior?: "steer" | "followUp" | "aside";
+	/**
+	 * With `streamingBehavior: "steer"`: a session that is not streaming where this prompt
+	 * would start a turn (at its entry, or at a later re-check before dispatch) starts none.
+	 * It holds the message as a next-run steer, as
+	 * `steer(text, images, { holdUntilNextRun: true, queueId, onTaken })` queues it, calls
+	 * `onHeld`, and resolves. Held at entry, the message is handled as `steer` handles it
+	 * (prompt templates expand, an extension command is refused); held at a re-check, it keeps
+	 * what this prompt already did to it. A streaming session queues the message into its
+	 * running turn as without this option, and `onHeld` is not called. Not for use with
+	 * {@link followUps}.
+	 */
+	idleSteer?: IdleSteerOptions;
 	/** Optional tool choice override for the next LLM call. */
 	toolChoice?: ToolChoice;
 	/** Send as a developer/system message instead of user. */
@@ -527,6 +660,8 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
+	tag?: string;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -562,6 +697,16 @@ export interface PromptOptions {
 	followUps?: readonly PromptFollowUp[];
 }
 
+/** {@link PromptOptions.idleSteer}: how a steer that finds its session idle waits for the next run. */
+export interface IdleSteerOptions {
+	/** {@link SteerOptions.queueId} of the held message. */
+	queueId: string;
+	/** {@link SteerOptions.onTaken} of the held message. */
+	onTaken: () => void;
+	/** Called synchronously once the message is held on the steering queue for the next run. */
+	onHeld: () => void;
+}
+
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
  *  before it reached the agent (an abort or usage preflight denial raced turn
  *  setup), so it was never persisted to the session. A prompt carrying
@@ -587,6 +732,8 @@ export type PromptFollowUp = string | { text: string; richText: readonly RichTex
 export interface FollowUpOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
+	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -601,11 +748,42 @@ export interface FollowUpOptions {
 export interface SteerOptions {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
+	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/**
+	 * Queue the message as a next-run steer: it starts no run of its own and waits on
+	 * the steering queue until a run's steering poll takes it. An idle session's next
+	 * run injects it before its first model call, and a streaming run at its next step
+	 * boundary. No queued-message drain (on queueing, when the session settles, after
+	 * an abort, a compaction or a frame rescue) starts a turn for it alone, so it never
+	 * races the prompt of whoever drives the session (the task executor for a subagent).
+	 */
+	holdUntilNextRun?: boolean;
+	/**
+	 * A name for the queued message, unique within the session: the take-back
+	 * `removeQueuedMessage({ queueId }, "steering")` removes exactly this message,
+	 * whatever else is queued with the same text. A name rather than the message
+	 * object, so it survives the copies a session homed on another thread hands across.
+	 */
+	queueId?: string;
+	/**
+	 * Called once, when a run takes exactly this queued message into its context
+	 * (the session emits its `message_end`); never for another message with the
+	 * same text, and not at all if the message is taken back first.
+	 */
+	onTaken?: () => void;
 }
+
+/**
+ * The queued message a take-back removes: the first whose submitted text (or
+ * queued chip text) is the string, or exactly the message a steer named with
+ * {@link SteerOptions.queueId}.
+ */
+export type QueuedMessageTarget = string | { readonly queueId: string };
 
 /** Options for AgentSession.sendUserMessage(). */
 export interface SendUserMessageOptions {
@@ -613,6 +791,8 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this message came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Result from cycleModel(). */
@@ -752,6 +932,12 @@ export interface EphemeralTurnOptions {
 	purpose?: string;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
+	/**
+	 * Send only on the route serving the session (`AgentSession.model`), whose prompt cache the caller judged
+	 * (`AgentSession.promptCacheExpiresAt`): when the router chooses another route for the turn, it rejects before
+	 * anything is built and sends nothing.
+	 */
+	servingRouteOnly?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
 }

@@ -301,7 +301,8 @@ function* roleAssignmentsWork(
 		return ThinkingLevel.Inherit;
 	};
 
-	const roles: RoleAssignments = {};
+	// No prototype: a role named `__proto__` is an entry like any other, and a role with none reads `undefined`.
+	const roles: RoleAssignments = Object.create(null);
 	const configured = new Set<string>();
 	for (const role of settings.knownRoleIds) {
 		const value = settings.getModelRole(role);

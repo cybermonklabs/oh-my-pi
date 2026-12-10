@@ -1,4 +1,15 @@
-import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
+import {
+	afterAll,
+	afterEach,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	setDefaultTimeout,
+	spyOn,
+	vi,
+} from "bun:test";
 
 // Browser globals read inside page.evaluate callbacks; absent from bun-types.
 declare const devicePixelRatio: number;
@@ -36,18 +47,71 @@ const VISIBLE_BROWSER_AVAILABLE = process.env.OMP_TEST_VISIBLE_BROWSER === "1" &
 // One headless Chromium for the file: every test opens and closes its own tabs, and none changes the browser in a
 // way another test reads.
 let sharedHeadless: PuppeteerBrowserHandle | undefined;
+/** How the shared Chromium ended and what it printed last, for the error of a test that loses it. */
+let describeSharedChromium = (): string => "";
 
-beforeAll(async () => {
-	if (!CHROMIUM_AVAILABLE) return;
+async function launchSharedHeadless(): Promise<void> {
 	const launched = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 	if (!("browser" in launched)) throw new Error("Expected a Puppeteer browser");
 	holdBrowser(launched);
 	sharedHeadless = launched;
+	const chromium = launched.browser.process();
+	let stderrTail = "";
+	chromium?.stderr?.on("data", (chunk: Buffer) => {
+		stderrTail = (stderrTail + chunk.toString()).slice(-4_000);
+	});
+	describeSharedChromium = () => {
+		const ended =
+			chromium?.exitCode != null || chromium?.signalCode != null
+				? `exited (code ${chromium.exitCode}, signal ${chromium.signalCode})`
+				: "was still running, so only its CDP connection dropped";
+		return `Chromium pid ${chromium?.pid} ${ended}. Its last stderr:\n${stderrTail || "(none)"}`;
+	};
+}
+
+beforeAll(async () => {
+	if (!CHROMIUM_AVAILABLE) return;
+	await launchSharedHeadless();
+});
+
+/** Replace a shared browser that is gone, so one test that lost it does not fail every test after it. */
+async function relaunchSharedHeadless(): Promise<void> {
+	const lost = sharedHeadless;
+	sharedHeadless = undefined;
+	if (lost) await releaseBrowser(lost, { kill: true }).catch(() => undefined);
+	await launchSharedHeadless();
+}
+
+beforeEach(async () => {
+	// When a test times out, the runner kills the child processes left running, the shared Chromium included.
+	if (sharedHeadless && !sharedHeadless.browser.connected) await relaunchSharedHeadless();
+});
+
+afterEach(async () => {
+	vi.useRealTimers();
+	if (!sharedHeadless || sharedHeadless.browser.connected) return;
+	// The test that lost the shared browser fails here; the tests after it start on a new one.
+	const lost = describeSharedChromium();
+	await relaunchSharedHeadless();
+	throw new Error(`The shared headless browser disconnected during this test. ${lost}`);
 });
 
 afterAll(async () => {
 	if (sharedHeadless) await releaseBrowser(sharedHeadless, { kill: true });
 });
+
+/**
+ * Each open, call and reattach these tests make carries a budget (`timeoutMs`) that the supervisor turns into
+ * phase deadlines on this thread's clock, such as a third of it for a new tab worker to start. Tests that drive
+ * the shared browser run this thread's clock fake and never move it, so a loaded host cannot spend a budget
+ * before the step under test: each step waits on the browser's and the tab worker's own events. Tab workers run
+ * on their own threads, on real clocks.
+ */
+function driveSupervisorClock(): void {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+}
 
 function headless(): PuppeteerBrowserHandle {
 	if (!sharedHeadless?.browser.connected) throw new Error("Expected the shared headless browser");
@@ -187,6 +251,7 @@ describe("browser tab worker startup", () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
+	driveSupervisorClock();
 	it("continues detached polling after a real document context replacement", async () => {
 		const page = await headless().browser.newPage();
 		const queried = Promise.withResolvers<void>();
@@ -648,6 +713,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser input", () => {
+	driveSupervisorClock();
 	it("clicks background tabs through selector, observed handle, and raw Puppeteer actions", async () => {
 		const fixture = `<button onclick="document.querySelector('output').textContent++">Increment</button><output>0</output>`;
 		await withTab({ url: html(fixture) }, async name => {
@@ -792,6 +858,7 @@ describe("visible OMP-owned browser tabs", () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () => {
+	driveSupervisorClock();
 	/** Watch the page at `url` over a CDP session of the test's own; `crashed` resolves once Chromium reports its renderer died. */
 	async function watchRenderer(
 		browser: PuppeteerBrowserHandle,
@@ -909,6 +976,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 	});
 
 	it("leaves a tab closed while its crashed page is being reattached closed", async () => {
+		// Connected-page discovery polls this clock before the crash; freeze only the reattach budget.
+		vi.useRealTimers();
 		const launched = headless();
 		const name = `crashed-closed-${crypto.randomUUID()}`;
 		const url = `data:text/html,<title>${name}</title>`;
@@ -921,13 +990,18 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 				{ cwd: process.cwd() },
 			);
 			await acquireTab(name, connected, { target: url, timeoutMs: 30_000 });
+			vi.useFakeTimers();
 			const tab = workerTab(name);
 			await crashRenderer(url);
 			const crashedWorker = tab.worker;
 			let released: Promise<boolean> | undefined;
-			// The reattach terminates the crashed page's worker before starting a new one: close the tab right then.
-			const terminateSpy = afterTerminate(crashedWorker, async () => {
-				released ??= releaseTab(name, { kill: false });
+			const terminate = crashedWorker.terminate.bind(crashedWorker);
+			const terminateSpy = spyOn(crashedWorker, "terminate").mockImplementation(async () => {
+				if (released) return await terminate();
+				// Close while this worker can still answer; terminating first would wait on the frozen grace clock.
+				released = releaseTab(name, { kill: false });
+				await released;
+				await terminate();
 			});
 			try {
 				const outcome = await failure(name, "return 1;");
@@ -949,13 +1023,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 			const tab = workerTab(name);
 			await crashRenderer(url);
 			let reopening = false;
-			// The reattach terminates the crashed page's worker first: close the tab (its page goes with it) and open
-			// a new one under the same name right then, so the reattach finds no page. The close terminates it again.
-			const terminateSpy = afterTerminate(tab.worker, async () => {
-				if (reopening) return;
+			const terminate = tab.worker.terminate.bind(tab.worker);
+			const terminateSpy = spyOn(tab.worker, "terminate").mockImplementation(async () => {
+				if (reopening) return await terminate();
 				reopening = true;
 				await releaseTab(name, { kill: true });
 				await acquireTab(name, headless(), { url: `data:text/html,<title>${name}-new</title>`, timeoutMs: 30_000 });
+				await terminate();
 			});
 			try {
 				expect(await failure(name, "return 1;")).toContain("was closed");
@@ -1031,6 +1105,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tabs whose renderer crashed", () =
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("closing an OMP-owned page", () => {
+	driveSupervisorClock();
 	it("closes the page by id when its worker reports closed without closing it", async () => {
 		const name = `unconfirmed-close-${crypto.randomUUID()}`;
 		try {

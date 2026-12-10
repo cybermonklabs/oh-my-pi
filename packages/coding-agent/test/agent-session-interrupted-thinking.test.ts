@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import { type AgentMessage, agentLoop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -171,7 +171,7 @@ describe("AgentSession interrupted thinking persistence", () => {
 		expect(JSON.stringify(convertToLlm(messages, GPT)).includes(reasoning)).toBe(kept);
 	});
 
-	it("makes hidden continuity available in agent state before awaited message_end delivery finishes", async () => {
+	async function delayedMessageEndSession() {
 		const release = Promise.withResolvers<void>();
 		const entered = Promise.withResolvers<void>();
 		const harness = await createSession(GPT, pi => {
@@ -180,13 +180,35 @@ describe("AgentSession interrupted thinking persistence", () => {
 				await release.promise;
 			});
 		});
+		return { harness, release, entered };
+	}
+
+	it("makes hidden continuity available in agent state before awaited message_end delivery finishes", async () => {
+		const { harness, release, entered } = await delayedMessageEndSession();
 		const persisted = entryAppended(harness.sessionManager, isHiddenEntry);
 		emit(harness, thinking());
 		await entered.promise;
-
 		expect(harness.session.agent.state.messages.some(isHidden)).toBe(true);
 		release.resolve();
 		await persisted;
+	});
+
+	it("stores hidden continuity under its sent timestamp when message_end delivery delays persistence", async () => {
+		const { harness, release, entered } = await delayedMessageEndSession();
+		const persisted = entryAppended(harness.sessionManager, isHiddenEntry);
+		emit(harness, thinking());
+		await entered.promise;
+		const sent = harness.session.agent.state.messages.find(isHidden);
+		if (!sent) throw new Error("Expected hidden continuity in agent state");
+		setSystemTime(sent.timestamp + 1_000);
+		try {
+			release.resolve();
+			await persisted;
+		} finally {
+			setSystemTime();
+		}
+		const reread = harness.sessionManager.buildSessionContext().messages.find(isHidden);
+		expect(reread?.timestamp).toBe(sent.timestamp);
 	});
 
 	it.each([

@@ -182,6 +182,27 @@ pub(crate) fn for_each_nonempty_match<M: Matcher>(
 	Ok(())
 }
 
+/// The part of a selected `line` searched for the matches in it: the line
+/// without the terminator `searcher` ended it with, as the searcher matches a
+/// line to select it, so that `$` matches at the end of the line as in GNU
+/// grep and ripgrep. A multi-line search keeps the whole span, since a match
+/// in it may end with a line terminator.
+pub(crate) fn line_text<'a, M: Matcher>(
+	searcher: &Searcher,
+	matcher: &M,
+	line: &'a [u8],
+) -> &'a [u8] {
+	let terminator = searcher.line_terminator();
+	if searcher.multi_line_with_matcher(matcher) || !terminator.is_suffix(line) {
+		return line;
+	}
+	let mut end = line.len() - 1;
+	if terminator.is_crlf() && end > 0 && line[end - 1] == b'\r' {
+		end -= 1;
+	}
+	&line[..end]
+}
+
 #[derive(Parser, Debug)]
 #[command(
 	name = "grep",
@@ -1164,9 +1185,6 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 		line_number: Option<u64>,
 		line_offset: u64,
 	) -> io::Result<()> {
-		// Match the line without its terminator, as GNU grep does, so `$`
-		// anchors at its end.
-		let line = line.strip_suffix(&[self.opts.record.terminator]).unwrap_or(line);
 		for_each_nonempty_match(self.matcher, line, line_offset, |found, match_offset| {
 			self.write_prefix(line_number, match_offset, b':')?;
 			self.write_record(&line[found.start()..found.end()])
@@ -1235,7 +1253,7 @@ impl<M: Matcher, W: Write> GrepSink<'_, M, W> {
 impl<M: Matcher, W: Write> Sink for GrepSink<'_, M, W> {
 	type Error = io::Error;
 
-	fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+	fn matched(&mut self, searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
 		if self.opts.binary_files == BinaryFiles::WithoutMatch && self.binary.load(Ordering::Relaxed) {
 			return Ok(false);
 		}
@@ -1260,7 +1278,8 @@ impl<M: Matcher, W: Write> Sink for GrepSink<'_, M, W> {
 			self.write_group_separator()?;
 		}
 		if self.opts.only_matching {
-			self.print_only_matching(mat.bytes(), mat.line_number(), start)?;
+			let line = line_text(searcher, self.matcher, mat.bytes());
+			self.print_only_matching(line, mat.line_number(), start)?;
 		} else {
 			self.write_prefix(mat.line_number(), start, b':')?;
 			self.write_record(mat.bytes())?;
@@ -1396,21 +1415,30 @@ impl FileSearch {
 	}
 }
 
-/// What one search worker reuses across files: its searcher, read buffer, output buffer, and the opener of a native tree's files.
+/// What one search worker reuses across files: its searcher, read buffer, output buffer, and the opener of a walked tree's files.
 struct Worker {
 	searcher: Searcher,
 	buf:      Vec<u8>,
 	out:      Vec<u8>,
-	opener:   Option<FileOpener>,
+	opener:   Option<Opener>,
 	/// Reused for the path of each listed file.
 	path:     PathBuf,
 	/// Reused for the displayed name of each listed file.
 	display:  PathBuf,
 }
 
+/// How a worker opens a listed file: below the walk's root handle with no
+/// symlink followed on the way, for a walk that does not follow symlinks
+/// (`-r`); by path through the file's directory, for a native walk that does
+/// (`-R`).
+enum Opener {
+	Beneath(omp_xfs::fs::Session, Arc<omp_xfs::fs::Dir>),
+	Path(FileOpener),
+}
+
 /// A file being searched.
 enum Input {
-	/// A regular file a native walk listed, opened relative to its directory.
+	/// A regular file a walk listed, opened by the walker.
 	Listed(omp_xfs::fs::File),
 	Source(stdio::Source),
 }
@@ -1420,7 +1448,7 @@ impl Input {
 	/// than from the path it was opened by.
 	async fn metadata(&self) -> Option<omp_vfs::Metadata> {
 		match self {
-			Self::Listed(file) => file.metadata().ok(),
+			Self::Listed(file) => file.metadata_async().await.ok(),
 			Self::Source(source) => source.handle_metadata().await,
 		}
 	}
@@ -1604,8 +1632,8 @@ struct Listed {
 /// Everything the concurrent per-file searches of one directory operand share.
 struct DirSearch<M> {
 	fs:       omp_vfs::Fs,
-	/// The directory operand's files; a native tree's open through each
-	/// worker's [`FileOpener`]. `None` for a file operand.
+	/// The directory operand's files, opened through each worker's
+	/// [`Opener`]. `None` for a file operand.
 	listed:   Option<Listed>,
 	halt:     Halt,
 	operand:  OsString,
@@ -1625,11 +1653,13 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 			searcher: self.searcher.build(),
 			buf:      vec![0u8; READ_CHUNK],
 			out:      Vec::new(),
-			opener:   self
-				.listed
-				.as_ref()
-				.filter(|listed| listed.layer.is_native())
-				.map(|listed| FileOpener::new(&listed.layer)),
+			opener:   self.listed.as_ref().and_then(|listed| match listed.files.root_dir() {
+				Some(root) => Some(Opener::Beneath(listed.layer.session(), Arc::clone(root))),
+				None => listed
+					.layer
+					.is_native()
+					.then(|| Opener::Path(FileOpener::new(&listed.layer))),
+			}),
 			path:     PathBuf::new(),
 			display:  PathBuf::new(),
 		}
@@ -1659,17 +1689,43 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		FileSearch { out, err, had_error, matched, opened_group: result.opened_group }
 	}
 
-	/// Opens `path`: a listed file of a native tree through the worker's
-	/// opener, anything that fails there (a special file, an error) through
-	/// `fs`, which reports it as a standalone open would.
-	async fn open(&self, worker: &mut Worker, path: &Path) -> io::Result<Input> {
-		if let Some(opener) = &mut worker.opener
-			&& self.fs.is_native_local(path)
-			&& let Ok(file) = opener.open(path).await
-		{
-			return Ok(Input::Listed(file));
+	/// Opens `path`, the listed file at walk-relative `rel` (`None` for a file
+	/// operand). A walk that does not follow symlinks opens it below the
+	/// walk's root with no symlink followed on the way, and never by path, so
+	/// a symlink swapped in since the listing is refused. A symlink that is the
+	/// file itself (its directory still opens below the root) is skipped with
+	/// no message and no error status (`None`), as GNU grep skips a file whose
+	/// `O_NOFOLLOW` open finds a symlink; one on the way to it is an error.
+	/// Otherwise a native tree's file opens through the worker's by-path
+	/// opener, and anything that fails there (a special file, an error)
+	/// through `fs`, which reports it as a standalone open would.
+	async fn open(&self, worker: &mut Worker, rel: Option<&[u8]>, path: &Path) -> io::Result<Option<Input>> {
+		match (&mut worker.opener, rel) {
+			(Some(Opener::Beneath(session, root)), Some(rel)) => {
+				return match session.open_file_beneath(root, rel).await {
+					Ok((file, _)) => Ok(Some(Input::Listed(file))),
+					Err(err) if omp_xfs::fs::is_symlink_refusal(&err) => {
+						let parent = rel
+							.iter()
+							.rposition(|&b| omp_xfs::fs::is_rel_separator(b))
+							.map(|at| &rel[..at]);
+						let file_is_the_link = match parent {
+							Some(parent) => session.open_dir_beneath(root, parent).await.is_ok(),
+							None => true,
+						};
+						if file_is_the_link { Ok(None) } else { Err(err) }
+					},
+					Err(err) => Err(err),
+				};
+			},
+			(Some(Opener::Path(opener)), Some(_)) if self.fs.is_native_local(path) => {
+				if let Ok(file) = opener.open(path).await {
+					return Ok(Some(Input::Listed(file)));
+				}
+			},
+			_ => {},
 		}
-		stdio::Source::open(&self.fs, path).await.map(Input::Source)
+		stdio::Source::open(&self.fs, path).await.map(|source| Some(Input::Source(source)))
 	}
 
 	/// Searches the `index`th listed file, its paths built in the worker's
@@ -1690,7 +1746,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		} else {
 			display = display_path_for_operand(&self.operand, &self.resolved, &path);
 		}
-		let found = self.search_at(worker, &path, &display, stream, grouped).await;
+		let found = self.search_at(worker, Some(rel), &path, &display, stream, grouped).await;
 		(worker.path, worker.display) = (path, display);
 		found
 	}
@@ -1703,7 +1759,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		grouped: bool,
 	) -> FileSearch {
 		let display_path = display_path_for_operand(&self.operand, &self.resolved, path);
-		self.search_at(worker, path, &display_path, stream, grouped).await
+		self.search_at(worker, None, path, &display_path, stream, grouped).await
 	}
 
 	/// The search of a file that is also the file stdout lands in, refused
@@ -1739,13 +1795,15 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 	async fn search_at(
 		&self,
 		worker: &mut Worker,
+		rel: Option<&[u8]>,
 		path: &Path,
 		display_path: &Path,
 		stream: Option<(&mut Host, &mut StreamWriter)>,
 		grouped: bool,
 	) -> FileSearch {
-		match self.open(worker, path).await {
-			Ok(mut input) => {
+		match self.open(worker, rel, path).await {
+			Ok(None) => FileSearch { out: Vec::new(), err: Vec::new(), had_error: false, matched: Ok(false), opened_group: false },
+			Ok(Some(mut input)) => {
 				if self.opts.refuse_output_file && self.is_output_file(&input).await {
 					return self.refused(display_path);
 				}
@@ -1818,6 +1876,8 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 			return Ok(false);
 		},
 	};
+	#[cfg(test)]
+	crate::host::run_hook(resolved);
 	let mut errors: Vec<_> = files.errors().iter().collect();
 	errors.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 	for error in errors {
@@ -1838,7 +1898,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 		matcher:  matcher.clone(),
 		searcher: searcher.clone(),
 		opts:     opts.clone(),
-		stdout:   host.stdout_file(),
+		stdout:   host.stdout_file().await,
 	});
 	let mut any = false;
 	if opts.line_buffered {
@@ -2174,7 +2234,7 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 			// `--label` names standard input everywhere else, so it names it
 			// in the refusal diagnostic too.
 			let input_name = cli.label.as_deref().unwrap_or_else(|| OsStr::new("(standard input)"));
-			if opts.refuse_output_file && host.stdin_is_stdout() {
+			if opts.refuse_output_file && host.stdin_is_stdout().await {
 				// GNU grep refuses standard input that is the file its output
 				// lands in: the matches it writes would be read back and
 				// matched again, so the input is never read.
@@ -2262,7 +2322,7 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 					matcher:  matcher.clone(),
 					searcher: builder.clone(),
 					opts:     opts.clone(),
-					stdout:   host.stdout_file(),
+					stdout:   host.stdout_file().await,
 				};
 				let found = if opts.line_buffered {
 					shared.search(&mut shared.worker(), &resolved, Some((host, &mut out)), grouped).await
@@ -2482,7 +2542,87 @@ mod tests {
 	use crate::openfile as openfiles;
 	use crate::host::{Host, run_async_util, run_caught_async};
 	#[cfg(unix)]
-	use crate::host::{Invocation, run_async_utility, tree_with_sparse_file};
+	use crate::host::{Invocation, SwapTree, run_async_utility, tree_with_sparse_file};
+
+	const ONE_FILE: &[u8] = b"needle\n";
+
+	/// One read-only provider file, `mem://d/f`; nothing else exists.
+	#[derive(Debug)]
+	struct OneFile;
+
+	fn one_file_meta() -> omp_vfs::Metadata {
+		omp_vfs::Metadata::new(
+			omp_vfs::FileType::from_kind(omp_vfs::FileKind::File),
+			ONE_FILE.len() as u64,
+			omp_vfs::Permissions::from_mode(0o644),
+		)
+	}
+
+	#[async_trait::async_trait]
+	impl omp_vfs::FileSystem for OneFile {
+		fn is_native_local(&self, path: &Path) -> bool {
+			!omp_vfs::is_virtual_path(path)
+		}
+
+		async fn open(&self, path: &Path, _options: &omp_vfs::OpenOptions) -> io::Result<omp_vfs::File> {
+			if path != Path::new("mem://d/f") {
+				return Err(io::ErrorKind::NotFound.into());
+			}
+			Ok(omp_vfs::File::from_handle(OneFileHandle))
+		}
+
+		async fn metadata(&self, path: &Path) -> io::Result<omp_vfs::Metadata> {
+			if path != Path::new("mem://d/f") {
+				return Err(io::ErrorKind::NotFound.into());
+			}
+			Ok(one_file_meta())
+		}
+
+		async fn read_dir(&self, _path: &Path) -> io::Result<omp_vfs::ReadDir> {
+			Err(io::ErrorKind::NotFound.into())
+		}
+	}
+
+	#[derive(Debug)]
+	struct OneFileHandle;
+
+	#[async_trait::async_trait]
+	impl omp_vfs::FileHandle for OneFileHandle {
+		async fn read(&self, _buf: &mut [u8]) -> io::Result<usize> {
+			Ok(0)
+		}
+
+		async fn write(&self, _buf: &[u8]) -> io::Result<usize> {
+			Err(io::ErrorKind::PermissionDenied.into())
+		}
+
+		async fn seek(&self, _pos: io::SeekFrom) -> io::Result<u64> {
+			Ok(0)
+		}
+
+		async fn metadata(&self) -> io::Result<omp_vfs::Metadata> {
+			Ok(one_file_meta())
+		}
+	}
+
+	/// grep asks a walked file's identity (is it the file stdout lands in?)
+	/// from its async body. For a file a walk opened on a provider tree the
+	/// blocking query panicked on a current-thread runtime, so `grep -r` over
+	/// that tree into a regular file ended with `internal error`.
+	#[tokio::test(flavor = "current_thread")]
+	async fn a_listed_provider_file_reports_its_identity_on_a_current_thread_runtime() {
+		let vfs = omp_vfs::Fs::new(Arc::new(OneFile));
+		let mut session = omp_xfs::Fs::new(&vfs, Path::new("mem://d")).session();
+		let (file, _) = session
+			.open_file(Path::new("mem://d/f"))
+			.await
+			.expect("open the provider file");
+		let opened = Input::Listed(file)
+			.metadata()
+			.await
+			.expect("the opened file's identity");
+		assert_eq!(opened.len(), ONE_FILE.len() as u64);
+	}
 
 	#[tokio::test(flavor = "multi_thread")]
 	async fn path_separator_rewrites_the_native_separator_on_windows() {
@@ -2557,6 +2697,43 @@ mod tests {
 		let (code, out, err) = run(&["-rq", "e", "/"], "").await;
 		assert_eq!((code, out.as_str()), (2, ""));
 		assert!(err.starts_with("grep: refusing") && err.contains("--allow-root"), "stderr: {err}");
+	}
+
+	/// `grep -r` reads no file through a directory swapped, between the
+	/// walk's listing and the file's open, for a symlink to a directory
+	/// outside the operand that holds a file of the listed name, and reports
+	/// the refused open (exit 2); `-R`, which follows symlinks, still reads
+	/// through the link.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn recursive_grep_reads_no_file_through_a_directory_swapped_after_the_walk() {
+		let tree = SwapTree::new("needle inside\n", "needle outside\n");
+		tree.swap_at(tree.root.clone());
+		let root_arg = tree.root.to_str().unwrap();
+		let (code, out, err) = run(&["-r", "needle", root_arg], "").await;
+		assert!(tree.swapped(), "the swap ran");
+		assert!(!out.contains("outside"), "read through the swapped link: {out:?} {err:?}");
+		assert!(code == 2 && err.contains("sub/decoy.txt: "), "{code} {err:?}");
+		let (_, followed, _) = run(&["-R", "needle", root_arg], "").await;
+		assert!(followed.contains("needle outside"), "-R follows the link: {followed:?}");
+	}
+
+	/// `grep -r` skips a listed file swapped for a symlink after the walk with
+	/// no message and no error status, as GNU grep 3.11 does (its `O_NOFOLLOW`
+	/// open fails with `ELOOP`), and searches the others; `-R` reads through
+	/// the link.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn recursive_grep_skips_a_file_swapped_for_a_symlink_after_the_walk() {
+		let tree = SwapTree::new("needle inside\n", "needle outside\n");
+		std::fs::write(tree.sub.join("other.txt"), "needle other\n").unwrap();
+		tree.swap_file_at(tree.root.clone());
+		let root_arg = tree.root.to_str().unwrap();
+		let (code, out, err) = run(&["-r", "needle", root_arg], "").await;
+		assert!(tree.swapped(), "the swap ran");
+		assert_eq!((code, out, err), (0, format!("{root_arg}/sub/other.txt:needle other\n"), String::new()));
+		let (_, followed, _) = run(&["-R", "needle", root_arg], "").await;
+		assert!(followed.contains("needle outside"), "-R follows the link: {followed:?}");
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -4193,6 +4370,85 @@ mod tests {
 		] {
 			let (code, out, err) = run_in_locale(args, stdin, "C").await;
 			assert_eq!((code, out), (expected.0, expected.1.to_vec()), "grep {args:?}: {err}");
+		}
+	}
+
+	/// `-o` searches a line without its terminator, as GNU grep does. It used
+	/// to search the line with its newline, where a `$` that ends the pattern
+	/// cannot match, so `grep -oE '[0-9]+$'` printed nothing while `grep -c`
+	/// counted both lines. Every expectation is GNU grep 3.8's output for the
+	/// same input, read from a file and from stdin.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn only_matching_prints_a_match_anchored_at_the_line_end() {
+		let input = "const DaemonAPIVersion = 258\nx 7\n";
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("f"), input).unwrap();
+		for (args, want) in [
+			(vec!["-oE", "[0-9]+$"], "258\n7\n"),
+			(vec!["-o", "8$"], "8\n"),
+			(vec!["-noE", "[0-9]+$"], "1:258\n2:7\n"),
+			(vec!["-no", "8$"], "1:8\n"),
+			(vec!["-boE", "[0-9]+$"], "25:258\n31:7\n"),
+			(vec!["-bo", "8$"], "27:8\n"),
+			// `-c` counts selected lines, with or without `-o`.
+			(vec!["-coE", "[0-9]+$"], "2\n"),
+			(vec!["-co", "8$"], "1\n"),
+		] {
+			let (code, out, err) = run(&args, input).await;
+			assert_eq!((code, out.as_str()), (0, want), "stdin {args:?}: {err}");
+			let mut file_args = args.clone();
+			file_args.push("f");
+			let (code, capture) = run_async_util::<Grep>(&file_args, "", tree.path()).await;
+			let out = capture.out();
+			assert_eq!((code, out.as_str()), (0, want), "file {args:?}: {}", capture.err());
+		}
+
+		// Nor is the terminator itself part of a match.
+		let (code, out, err) = run(&["-o", "[^b]"], "a\n").await;
+		assert_eq!((code, out.as_str()), (0, "a\n"), "{err}");
+	}
+
+	/// A last line with no terminator is searched to its end, next to lines
+	/// that have one. Expectations are GNU grep 3.8's output.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn only_matching_anchors_at_the_end_of_an_unterminated_last_line() {
+		for (args, input, want) in [
+			(["-oE", "[0-9]+$"], "a 12", "12\n"),
+			(["-no", "8$"], "x 7\nv 258", "2:8\n"),
+			(["-noE", "[0-9]+$"], "const DaemonAPIVersion = 258\nx 7", "1:258\n2:7\n"),
+		] {
+			let (code, out, err) = run(&args, input).await;
+			assert_eq!((code, out.as_str()), (0, want), "{args:?} on {input:?}: {err}");
+		}
+	}
+
+	/// `-x -o` prints a line that is the whole match, and nothing for a line
+	/// that only contains it. Expectations are GNU grep 3.8's output.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn whole_line_only_matching_prints_the_line() {
+		let (code, out, err) = run(&["-xo", "abc"], "abc\nabcd\nxabc\n").await;
+		assert_eq!((code, out.as_str()), (0, "abc\n"), "{err}");
+		let (code, out, err) = run(&["-xoE", "[0-9]+"], "258\nx 7\n").await;
+		assert_eq!((code, out.as_str()), (0, "258\n"), "{err}");
+	}
+
+	/// Under `-z`, `$` matches at the end of each NUL-terminated record. The
+	/// searcher used to run such a pattern over a buffer of many records, where
+	/// `$` matches only at the end of the buffer, so no record was selected;
+	/// and `-o` searched each record with its NUL. Expectations are GNU grep
+	/// 3.8's output.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn null_data_anchors_at_the_end_of_each_record() {
+		let input = "a1\0b2\0";
+		for (args, want) in [
+			(["-z", "[0-9]$"], "a1\0b2\0"),
+			(["-zo", "[0-9]$"], concat!("1\0", "2\0")),
+			(["-zno", "[0-9]$"], concat!("1:1\0", "2:2\0")),
+			(["-zbo", "[0-9]$"], concat!("1:1\0", "4:2\0")),
+			(["-zxo", "a1"], "a1\0"),
+		] {
+			let (code, out, err) = run(&args, input).await;
+			assert_eq!((code, out.as_str()), (0, want), "{args:?}: {err}");
 		}
 	}
 }

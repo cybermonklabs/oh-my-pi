@@ -11,6 +11,7 @@ import {
 	drainAbortedShells,
 	executeBash,
 	isPersistentShellCdCommand,
+	OUTPUT_DROPPED_NOTICE,
 	releaseShellSessions,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
@@ -29,6 +30,8 @@ import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
+
+import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -149,6 +152,8 @@ function savedImagePaths(output: string): string[] {
 		.filter(line => line.startsWith("Image saved: "))
 		.map(line => line.slice("Image saved: ".length));
 }
+// Several cases route the native `Shell.run` by the exact command it receives, which a prefix rewrites.
+withoutAmbientShellPrefix();
 
 describe("executeBash", () => {
 	let tempDir: string;
@@ -238,12 +243,13 @@ describe("executeBash", () => {
 	it("marks a run whose output stream stopped early incomplete, keeping its exit status", async () => {
 		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(async (_options, onChunk) => {
 			onChunk?.(null, "first\n");
-			return nativeResult({ exitCode: 0, cancelled: false, outputIncomplete: true });
+			return nativeResult({ exitCode: 0, cancelled: false, outputDropped: false, outputIncomplete: true });
 		});
 		const result = await run("printf 'first\\n'; sleep 1; printf 'last\\n'");
 		expect(result.exitCode).toBe(0);
 		expect(result.outputIncomplete).toBe(true);
 		expect(result.output).toStartWith("[output incomplete:");
+		expect(result.output).not.toContain(OUTPUT_DROPPED_NOTICE);
 		expect(result.output).toContain("first");
 	});
 
@@ -582,6 +588,77 @@ describe("executeBash", () => {
 		expect(result.output.trim()).toBe("done");
 	});
 
+	it.skipIf(process.platform !== "linux")(
+		"keeps a real native bridge tail after the JavaScript watchdog's former total cap",
+		async () => {
+			const sessionKey = crypto.randomUUID();
+			const release = path.join(tempDir, "bridge-release");
+			const timeout = 1_000;
+			const formerCap = timeout + 5_000;
+			const realSetTimeout = globalThis.setTimeout;
+			let watchdog: (() => void) | undefined;
+			let watchdogChecked = false;
+			// Run the actual watchdog after the first native callback returns,
+			// before another N-API callback can race it. Time itself stays real.
+			vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+				handler: () => void,
+				ms?: number,
+				...rest: unknown[]
+			) => {
+				if (ms === formerCap && watchdog === undefined) {
+					watchdog = handler;
+					return realSetTimeout(() => {}, ms);
+				}
+				return realSetTimeout(handler, ms, ...rest);
+			}) as typeof globalThis.setTimeout);
+			const controller = new AbortController();
+			const chunks: string[] = [];
+			let firstDeliveredAt: number | undefined;
+			let lastConsumedAt = 0;
+			try {
+				const result = await run(`printf 'first\\n'; ${awaitRelease(release)}; printf 'last\\n'; exit 17`, {
+					timeout,
+					sessionKey,
+					signal: controller.signal,
+					minimize: false,
+					chunkThrottleMs: 0,
+					onChunk: chunk => {
+						const first = firstDeliveredAt === undefined;
+						firstDeliveredAt ??= performance.now();
+						chunks.push(chunk);
+						lastConsumedAt = performance.now() - firstDeliveredAt;
+						if (!first) return;
+						// Release the producer; never wait for it in this callback.
+						// All 11 output bytes fit the 64-slot bridge even with
+						// one-byte reads. This tests the bridge/JS backstop, not
+						// the core reader's separately tested DRAIN_STALL.
+						fs.writeFileSync(release, "");
+						Bun.sleepSync(formerCap + 250);
+						queueMicrotask(() => {
+							if (watchdog) {
+								watchdogChecked = true;
+								watchdog();
+							}
+						});
+					},
+				});
+				expect(watchdogChecked).toBe(true);
+				expect(lastConsumedAt).toBeGreaterThan(formerCap);
+				expect(chunks.join("")).toBe("first\nlast\n");
+				expect(result).toMatchObject({ exitCode: 17, cancelled: false, exited: true });
+				expect(result.timedOut).not.toBe(true);
+				expect(result.outputIncomplete).not.toBe(true);
+				expect(result.output).not.toContain(OUTPUT_DROPPED_NOTICE);
+				expect(result.output).not.toContain("shell unresponsive");
+				expect(result.output).not.toContain("[output incomplete:");
+			} finally {
+				controller.abort();
+				releaseShellSessions(sessionKey);
+			}
+		},
+		30_000,
+	);
+
 	itUnix("returns promptly and runs follow-ups on a fork while native abort cleanup stalls", async () => {
 		const originalRun = piNatives.Shell.prototype.run;
 		let runCalls = 0;
@@ -603,6 +680,37 @@ describe("executeBash", () => {
 		expect((await run("echo next", { sessionKey: "hung-native-abort" })).output.trim()).toBe("next");
 		expect(runCalls).toBe(2);
 	});
+
+	it.each([false, true])(
+		"uses only the dropped-output notice and keeps its exit code (bridge incomplete: %s)",
+		async outputIncomplete => {
+			// The shell's run_deadline tests cover the stalled drain; this tests its native result.
+			vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation((_options, onChunk) => {
+				onChunk?.(null, "first\n");
+				return Promise.resolve(
+					nativeResult({
+						exitCode: 0,
+						cancelled: false,
+						outputDropped: true,
+						outputIncomplete,
+					}),
+				);
+			});
+
+			const result = await executeBash("printf 'first\\nsecond\\n'", {
+				cwd: tempDir,
+				timeout: 5000,
+				sessionKey: "output-dropped",
+			});
+
+			expect(result).toMatchObject({ exitCode: 0, cancelled: false });
+			expect(result.outputIncomplete).toBeUndefined();
+			expect(result.timedOut).toBeUndefined();
+			expect(result.output.split("\n")[0]).toBe(`[${OUTPUT_DROPPED_NOTICE}]`);
+			expect(result.output).not.toContain("[output incomplete:");
+			expect(result.output).toContain("first");
+		},
+	);
 
 	itUnix("restores persistent sessions after native abort cleanup settles", async () => {
 		const settled = Promise.withResolvers<ShellRunResult>();

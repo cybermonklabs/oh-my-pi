@@ -714,8 +714,9 @@ describe("anthropic stream envelope handling", () => {
 			true,
 		],
 		["none", { type: "api_error", message: "invalid response" }, undefined, undefined, 1, false],
-		// Streamed rate limits/overloads carry the HTTP status of the same refusal.
-		["none", rateLimited, undefined, 429, 11, true],
+		// Streamed rate limits/overloads carry the HTTP status of the same refusal. The provider does not
+		// send a streamed rate limit again: turn recovery owns that wait, one request per attempt.
+		["none", rateLimited, undefined, 429, 1, true],
 		["none", overloaded, undefined, 529, 11, true],
 	])(
 		"classifies an in-band error frame after the %s prefix: %j",
@@ -738,6 +739,44 @@ describe("anthropic stream envelope handling", () => {
 			expect(contentOf(result)).toEqual(content);
 		},
 	);
+
+	// Regression: a rate limit the API streams before the response begins was sent
+	// again by the provider up to ten times within a minute, the whole request each
+	// time, before turn recovery could wait out the limit; every resend is one more
+	// request against the same per-minute limit.
+	it("hands a rate_limit_error frame before message_start on after one request, and still retries an HTTP 429 and an overload frame", async () => {
+		const providerRetryWait = vi.fn(async () => {});
+		const bodies = stubCreate(() => rawSse([sseFrame({ type: "error", error: rateLimited })]));
+
+		const { result } = await run({ providerRetryWait });
+
+		expect(bodies).toHaveLength(1);
+		expect(providerRetryWait).not.toHaveBeenCalled();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(429);
+		expect(result.errorMessage).toContain("rate_limit_error");
+		vi.restoreAllMocks();
+
+		// The provider still sends the request again for an HTTP 429 response and
+		// for an overload it streams before the response begins.
+		const refusals: MockReply[] = [
+			httpError(
+				429,
+				'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your rate limit."}}',
+			),
+			rawSse([sseFrame({ type: "error", error: overloaded })]),
+		];
+		for (const refusal of refusals) {
+			const attempts = stubCreate(attempt => (attempt === 1 ? refusal : rawSse(textFrames("after the retry"))));
+
+			const { result: retried } = await run({ providerRetryWait: async () => {} });
+
+			expect(attempts).toHaveLength(2);
+			expect(retried.stopReason).toBe("stop");
+			expect(contentOf(retried)).toEqual([{ type: "text", text: "after the retry" }]);
+			vi.restoreAllMocks();
+		}
+	});
 
 	it.each([
 		// An `error` frame with no data line: nothing in it to quote.

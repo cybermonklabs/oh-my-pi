@@ -8,7 +8,7 @@ import { untrack } from "@oh-my-pi/pi-tui";
 import type { TerminalCapabilities } from "@oh-my-pi/pi-tui/driver/contract";
 import type { InputEvent, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { getProjectDir } from "@oh-my-pi/pi-utils/dirs";
-import { exitProcess } from "@oh-my-pi/pi-utils/postmortem";
+import { exitAfterCleanup } from "@oh-my-pi/pi-utils/postmortem";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { configOverlayPaths, readConfigOverlay } from "../config/config-overlays";
 import { initTheme } from "../ui/theme/service";
@@ -124,8 +124,9 @@ function startFrame(options: PrepaintComposerOptions) {
 			thinkingLevel: status?.facts.thinkingLevel ?? "off",
 		}),
 	);
-	// The keyboard belongs to the host even while a tool factory has guarded process.exit.
-	const exit = options.exit ?? ((code: number) => exitProcess(code, { emitExitEvent: true }));
+	// Startup may already hold a SQL lease. Release it before the native, guard-safe exit, preserving exit hooks.
+	const exit =
+		options.exit ?? ((code: number) => void exitAfterCleanup(code, { exit: "native", emitExitEvent: true }));
 	// Until the interactive mode's keys exist: Ctrl+C clears a draft, then exits (130); Ctrl+D
 	// forward-deletes in a draft and exits (0) on an empty one, so a raw-mode user can always abort.
 	// Ahead of the focused composer, which takes both keys for its own editing.

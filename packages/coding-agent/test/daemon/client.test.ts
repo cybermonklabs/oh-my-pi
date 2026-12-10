@@ -3,23 +3,29 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } fr
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { FileLock, IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "../../src/daemon/build";
-import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient, isolateDaemonForSmokeTest, probeDaemon } from "../../src/daemon/client";
 import {
 	daemonDbPath,
+	daemonDir,
 	daemonEndpoint,
 	daemonLaunchClaimPath,
+	daemonLockPath,
 	daemonStartFailurePath,
 	daemonTokenPath,
 } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
 	type DaemonCompletionEvent,
+	type DaemonEvent,
+	type DaemonOp,
+	type DaemonRequest,
 	type DaemonResults,
 	GLOBAL_SCOPE,
 	type ProcSpec,
+	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
@@ -82,7 +88,16 @@ function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promi
  * each `upgrade` with the next scripted reply. After a `reexec: true` it drops the connection and
  * welcomes later clients with this process's own build. It can also drop the old link after welcome.
  */
-async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handoverOnWelcome = false } = {}) {
+async function scriptedDaemon(
+	replies: Array<DaemonResults["upgrade"]>,
+	{
+		handoverOnWelcome = false,
+		respond,
+	}: {
+		handoverOnWelcome?: boolean;
+		respond?: (request: DaemonRequest, connection: IpcConnection) => void;
+	} = {},
+) {
 	let build = "0.0.1+1";
 	let upgrades = 0;
 	const waiters: Array<{ count: number; resolve: () => void }> = [];
@@ -108,9 +123,10 @@ async function scriptedDaemon(replies: Array<DaemonResults["upgrade"]>, { handov
 					}
 					return;
 				}
-				const request = JSON.parse(line) as { id: string; op: string };
+				const request = JSON.parse(line) as DaemonRequest;
 				if (request.op !== "upgrade") {
-					connection.send(JSON.stringify({ id: request.id, ok: true, result: { pid: process.pid, build } }));
+					if (respond) respond(request, connection);
+					else connection.send(JSON.stringify({ id: request.id, ok: true, result: { pid: process.pid, build } }));
 					return;
 				}
 				upgrades++;
@@ -210,6 +226,40 @@ describe("daemon client upgrade deferral", () => {
 });
 
 describe("daemon client", () => {
+	it("removes an isolated test daemon's sidecar with its private temporary root", async () => {
+		const runtimeDir = harness.dir;
+		const lockPath = daemonLockPath();
+		const lock = FileLock.tryAcquire(lockPath);
+		try {
+			expect(lock.acquired).toBe(true);
+			expect(await Bun.file(lockPath).exists()).toBe(process.platform !== "win32");
+		} finally {
+			lock.release();
+		}
+		await harness.dispose();
+		expect(await Bun.file(lockPath).exists()).toBe(false);
+		await expect(fs.stat(runtimeDir)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("removes a smoke-test daemon's sidecar with its private temporary root", async () => {
+		const cleanup = await isolateDaemonForSmokeTest();
+		const runtimeDir = daemonDir();
+		const lockPath = daemonLockPath();
+		try {
+			const lock = FileLock.tryAcquire(lockPath);
+			try {
+				expect(lock.acquired).toBe(true);
+				expect(await Bun.file(lockPath).exists()).toBe(process.platform !== "win32");
+			} finally {
+				lock.release();
+			}
+		} finally {
+			await cleanup();
+		}
+		expect(await Bun.file(lockPath).exists()).toBe(false);
+		await expect(fs.stat(runtimeDir)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it("talks to the successor when the old daemon disconnects just after welcome", async () => {
 		const daemon = await scriptedDaemon([], { handoverOnWelcome: true });
 		const dial = IpcConnection.connect.bind(IpcConnection);
@@ -469,6 +519,242 @@ describe("daemon client", () => {
 			expect(received).toBe("first line\nsecond line\n");
 		} finally {
 			tunnel.close();
+		}
+	});
+});
+
+describe("daemon client process-field validation", () => {
+	function wireUnit(processStart?: unknown) {
+		const unit: UnitSnapshot = {
+			id: "process-fields",
+			kind: "proc",
+			scope: GLOBAL_SCOPE,
+			key: "process-fields",
+			label: "Process fields",
+			generation: "generation-1",
+			state: "running",
+			pids: [],
+			createdAt: 1,
+			startedAt: 1,
+			restartCount: 0,
+			outputBytes: 0,
+			leases: 0,
+			policy: { hold: "persist", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" },
+			supervised: true,
+		};
+		return processStart === undefined ? unit : { ...unit, processStart };
+	}
+
+	const operations: DaemonOp[] = [
+		{ op: "list" },
+		{ op: "open", kind: "proc", scope: GLOBAL_SCOPE, key: "process-fields" },
+		{ op: "describe", unit: "process-fields" },
+		{ op: "stop", unit: "process-fields", timeoutMs: 0 },
+		{ op: "detach", unit: "process-fields" },
+		{ op: "restart", unit: "process-fields" },
+		{ op: "mode", unit: "process-fields", mode: "persist" },
+		{ op: "logs", unit: "process-fields", lines: 1, head: false, follow: false, timeoutMs: 0 },
+		{ op: "wait", unit: "process-fields", for: "ready", timeoutMs: 0 },
+		{ op: "send", unit: "process-fields" },
+		{ op: "attach", unit: "process-fields" },
+		{
+			op: "register",
+			kind: "external",
+			scope: GLOBAL_SCOPE,
+			key: "process-fields",
+			label: "External",
+			pid: process.pid,
+		},
+	];
+
+	it("rejects malformed launch ages and accepts omitted and finite ages over IPC", async () => {
+		let age: string | undefined;
+		const daemon = await scriptedDaemon([], {
+			respond(request, connection) {
+				const suffix = age === undefined ? "" : `,"launchedMsAgo":${age}`;
+				// Overflowing JSON numbers exercise Infinity, which JSON.stringify would replace with null.
+				connection.send(
+					`{"id":${JSON.stringify(request.id)},"ok":true,"result":{"unit":${JSON.stringify(wireUnit())},"created":true${suffix}}}`,
+				);
+			},
+		});
+		try {
+			const connected = await daemonClient();
+			for (age of ["null", '""', '"12"', "false", "[]", "{}", "1e400", "-1e400"]) {
+				await expect(connected.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "process-fields" })).rejects.toThrow(
+					"result.launchedMsAgo must be a finite number",
+				);
+			}
+			for (const value of [undefined, 0, -1, 12.5]) {
+				age = value === undefined ? undefined : String(value);
+				const opened = await connected.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "process-fields" });
+				expect(opened.launchedMsAgo).toBe(value);
+			}
+		} finally {
+			await closeDaemonClient();
+			await daemon.close();
+		}
+	});
+
+	it("validates processStart on every snapshot result without interpreting module payloads", async () => {
+		let mark: unknown;
+		const modulePayload = { unit: { processStart: null }, launchedMsAgo: "module-owned data" };
+		const resultFor = (op: DaemonOp["op"]) =>
+			op === "call"
+				? { result: modulePayload }
+				: op === "list"
+					? { units: [wireUnit(), wireUnit(mark)] }
+					: { unit: wireUnit(mark), created: true, matched: false };
+		const daemon = await scriptedDaemon([], {
+			respond(request, connection) {
+				connection.send(JSON.stringify({ id: request.id, ok: true, result: resultFor(request.op) }));
+			},
+		});
+		try {
+			const connected = await daemonClient();
+			for (mark of [null, "", 0, false, [], {}]) {
+				for (const operation of operations) {
+					await expect(connected.request(operation)).rejects.toThrow(
+						"unit.processStart must be a non-empty string",
+					);
+				}
+			}
+			// The old parser checked length, not trimmed length, and allowed older peers to omit the mark.
+			for (mark of [undefined, "boot:123", " "]) {
+				for (const operation of operations) {
+					const received: unknown = await connected.request(operation);
+					expect(received).toEqual(resultFor(operation.op));
+				}
+			}
+			const received: unknown = await connected.call("example", "payload");
+			expect(received).toEqual(modulePayload);
+		} finally {
+			await closeDaemonClient();
+			await daemon.close();
+		}
+	});
+
+	it("drops malformed unit, notify and completion snapshots without acknowledging the completion", async () => {
+		const delivered: DaemonEvent[] = [];
+		const acks: string[] = [];
+		let queued: unknown[] = [];
+		const events = (mark: unknown, completionId: string) => [
+			{ ev: "unit", unit: wireUnit(mark) },
+			{
+				ev: "notify",
+				owner: "process-owner",
+				unit: wireUnit(mark),
+				pattern: "ready",
+				lines: ["ready"],
+				omitted: 0,
+				stopped: false,
+			},
+			{ ev: "completed", owner: "process-owner", completionId, unit: wireUnit(mark) },
+		];
+		const daemon = await scriptedDaemon([], {
+			respond(request, connection) {
+				if (request.op === "subscribe") acks.push(...(request.acks ?? []));
+				if (request.op === "ping") {
+					for (const event of queued) connection.send(JSON.stringify(event));
+					queued = [];
+				}
+				connection.send(JSON.stringify({ id: request.id, ok: true, result: {} }));
+			},
+		});
+		try {
+			const connected = await daemonClient();
+			connected.onUnit(event => {
+				delivered.push(event);
+			});
+			connected.onNotify("process-owner", event => {
+				delivered.push(event);
+			});
+			connected.onCompletion("process-owner", event => {
+				delivered.push(event);
+			});
+			for (const mark of [null, "", 0, false, [], {}]) {
+				queued = events(mark, "invalid-then-valid");
+				await connected.request({ op: "ping" });
+				await connected.request({ op: "ping" });
+				expect(delivered).toHaveLength(0);
+				expect(acks).toEqual([]);
+			}
+			const expected = [...events(undefined, "legacy"), ...events("boot:123", "invalid-then-valid")];
+			queued = [...expected];
+			await connected.request({ op: "ping" });
+			await waitFor(() => acks.length === 2, "valid completion acknowledgements");
+			const received: unknown = delivered;
+			expect(received).toEqual(expected);
+			expect(acks).toEqual(["legacy", "invalid-then-valid"]);
+		} finally {
+			await closeDaemonClient();
+			await daemon.close();
+		}
+	});
+
+	it("validates the separate attach reply before exposing a tunnel", async () => {
+		let mark: unknown;
+		const daemon = await scriptedDaemon([], {
+			respond(request, connection) {
+				connection.send(JSON.stringify({ id: request.id, ok: true, result: { unit: wireUnit(mark) } }));
+			},
+		});
+		try {
+			const connected = await daemonClient();
+			for (mark of [null, "", 0, false, [], {}]) {
+				await expect(connected.attach("process-fields")).rejects.toThrow(
+					"unit.processStart must be a non-empty string",
+				);
+			}
+			for (mark of [undefined, "boot:123"]) {
+				const tunnel = await connected.attach("process-fields");
+				try {
+					const received: unknown = tunnel.unit;
+					expect(received).toEqual(wireUnit(mark));
+				} finally {
+					tunnel.close();
+				}
+			}
+		} finally {
+			await closeDaemonClient();
+			await daemon.close();
+		}
+	});
+
+	it("still releases an abandoned open lease when its late process fields are invalid", async () => {
+		const openingRequest = Promise.withResolvers<{ request: DaemonRequest; connection: IpcConnection }>();
+		const released = Promise.withResolvers<string>();
+		const daemon = await scriptedDaemon([], {
+			respond(request, connection) {
+				if (request.op === "open") {
+					openingRequest.resolve({ request, connection });
+					return;
+				}
+				if (request.op === "release") released.resolve(request.lease);
+				connection.send(JSON.stringify({ id: request.id, ok: true, result: {} }));
+			},
+		});
+		try {
+			const connected = await daemonClient();
+			const controller = new AbortController();
+			const opening = connected.open(
+				{ kind: "proc", scope: GLOBAL_SCOPE, key: "process-fields" },
+				controller.signal,
+			);
+			const late = await openingRequest.promise;
+			controller.abort();
+			await expect(opening).rejects.toThrow(/aborted/);
+			late.connection.send(
+				JSON.stringify({
+					id: late.request.id,
+					ok: true,
+					result: { unit: wireUnit(""), launchedMsAgo: "invalid", created: true, lease: "late-lease" },
+				}),
+			);
+			expect(await released.promise).toBe("late-lease");
+		} finally {
+			await closeDaemonClient();
+			await daemon.close();
 		}
 	});
 });
