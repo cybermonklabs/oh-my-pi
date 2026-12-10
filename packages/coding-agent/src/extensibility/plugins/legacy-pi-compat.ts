@@ -5994,13 +5994,51 @@ function importWithRuntimeOptions(
 }
 
 /**
+ * The file that Bun's `import()` loads for `specifier` in the CommonJS file at
+ * `importerPath`, found by Bun's resolver from that file's directory and from
+ * no other place. Where Bun cannot resolve it there, this throws Bun's own
+ * error for it, which names the file by `importerKey`, its key in the load,
+ * as Bun's messages name each file that the loader serves.
+ */
+function resolveFromCommonJsFile(specifier: string, importerPath: string, importerKey: string): string {
+	const directory = path.dirname(importerPath);
+	try {
+		return Bun.resolveSync(specifier, directory);
+	} catch (error) {
+		// That error names the directory, as Bun names whatever it resolves
+		// from. Asked from the key, it names the key; it reads the key as a
+		// directory, so that call only supplies the error, and an answer from it
+		// is never taken. A relative path that climbs out of that directory can
+		// find from the key a file that the file's own directory does not (`../x`
+		// beside the file), so it is asked next for the path that the specifier
+		// names from the directory, which does not resolve either.
+		const candidates = specifier.startsWith(".") ? [specifier, path.resolve(directory, specifier)] : [specifier];
+		let named: unknown = error;
+		for (const candidate of candidates) {
+			try {
+				Bun.resolveSync(candidate, importerKey);
+			} catch (keyedError) {
+				named = keyedError;
+				break;
+			}
+		}
+		throw named;
+	}
+}
+
+/**
  * Evaluate the original specifier and options once. A computed reach adds no
  * graph edge, but a known target still uses the originating context's key.
  * A package root with no `exports` map resolves as Bun resolves it at run
  * time ({@link resolveNativePackageRoot}), where a static import or a literal
  * `import()` of a root with both `module` and `main` takes `module` first.
- * A bare specifier that a CommonJS graph file imports, whose target is
- * outside the graph, resolves from that file's own location, as in Bun.
+ * In a CommonJS graph file, a relative, `#imports`, absolute, `file:` or bare
+ * specifier whose target is outside the graph resolves from that file's own
+ * directory, as Bun's `import()` there resolves it, and imports that file by
+ * its plain URL ({@link resolveFromCommonJsFile}).
+ * A TypeBox specifier imports the host's TypeBox surface by the specifier that
+ * a static import's rewrite gives it ({@link rewriteLegacyExtensionSource}):
+ * Bun's resolve hook does not see this `import()`.
  * Native import validates the copied options and supplies unsupported errors.
  */
 function importComputed(
@@ -6020,8 +6058,10 @@ function importComputed(
 			return nativeImport(text, options).then(() => nativeImport(nodeModuleSource(importerPath, rank)));
 		}
 		if (isBuiltinSpecifier(text)) return nativeImport(text, options);
+		if (TYPEBOX_SHIM_PATH && TYPEBOX_SPECIFIER_FILTER.test(text)) {
+			return nativeImport(toImportSpecifier(TYPEBOX_SHIM_PATH), options);
+		}
 		let resolved: string | null = null;
-		let bare = false;
 		try {
 			const remapped = remapLegacyPiSpecifier(text);
 			if (remapped) {
@@ -6029,23 +6069,57 @@ function importComputed(
 			} else {
 				resolved = resolveGraphImport(text, importerPath, "native");
 				resolved ??= nativeAssetTarget(text, importerPath, resolved);
-				bare = isBareExtensionDependencySpecifier(text);
 			}
 		} catch {
 			// Native import reports resolution failures, with its own error.
 		}
-		if (!resolved) return nativeImport(text, options);
-		const physical = realpathOrSelf(resolved);
-		// A CommonJS body runs in a function that the loader compiles, whose
-		// `import()` resolves a bare specifier from the loader's own module. Its
-		// target outside the graph is imported by the path that the loader
-		// resolved from the file's own location, where Bun resolves it.
-		const code = owner.graph.modules.has(physical)
-			? loadRecordKey(owner, physical)
-			: bare && owner.graph.commonJs.has(importerPath)
-				? toImportSpecifier(physical)
-				: text;
-		if (isNativeAssetTarget(physical)) {
+		let physical = resolved === null ? null : realpathOrSelf(resolved);
+		let code = text;
+		if (physical !== null && owner.graph.modules.has(physical)) {
+			code = loadRecordKey(owner, physical);
+		} else if (
+			owner.graph.commonJs.has(importerPath) &&
+			!isHostServedSpecifier(text) &&
+			(text.startsWith(".") ||
+				text.startsWith("#") ||
+				text.startsWith("file:") ||
+				path.isAbsolute(text) ||
+				isBareExtensionDependencySpecifier(text))
+		) {
+			// A CommonJS body runs in a function that the loader compiles, whose
+			// own `import()` resolves from the loader's module. Resolve from the
+			// file's directory alone instead, not with the loader's own answer,
+			// which can come from elsewhere (a workspace member), and import the
+			// target by its plain URL, Bun's own record of it.
+			let target: string;
+			try {
+				target = resolveFromCommonJsFile(text, importerPath, loadRecordKey(owner, importerPath));
+			} catch (error) {
+				// Bun checks an import's options before it resolves the specifier.
+				// Import a path below the CommonJS file, which cannot exist, with the
+				// same options: Bun reads them once, as it would have, and refuses
+				// invalid ones with its own TypeError, which wins; any other refusal
+				// leaves the resolution error.
+				return nativeImport(toImportSpecifier(path.join(importerPath, "options-check.mjs")), options).then(
+					() => {
+						throw error;
+					},
+					(optionsError: unknown) => {
+						throw optionsError instanceof TypeError ? optionsError : error;
+					},
+				);
+			}
+			physical = path.isAbsolute(target) ? realpathOrSelf(target) : null;
+			code =
+				physical === null
+					? target
+					: owner.graph.modules.has(physical)
+						? loadRecordKey(owner, physical)
+						: toImportSpecifier(target);
+		} else if (physical === null) {
+			return nativeImport(text, options);
+		}
+		if (physical !== null && isNativeAssetTarget(physical)) {
 			return importWithRuntimeOptions(
 				code,
 				physical,
