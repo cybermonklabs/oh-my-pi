@@ -191,7 +191,13 @@ import {
 	readResumeRecord,
 	refreshedResumeRecord,
 } from "./resume-record";
-import { changesBeforeCut, type SessionReducer, SessionReducerReads, sessionReducersDigest } from "./session-reducers";
+import {
+	changesBeforeCut,
+	type SessionEntryReader,
+	type SessionReducer,
+	SessionReducerReads,
+	sessionReducersDigest,
+} from "./session-reducers";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import "./core-reducers";
 import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
@@ -1969,6 +1975,8 @@ export class SessionManager {
 	#loadRevision = 0;
 	/** The session reducers' states over this session's entries ({@link readReducer}). */
 	readonly #reducerReads = new SessionReducerReads();
+	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
+	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -8343,7 +8351,11 @@ export class SessionManager {
 		return this.readReducer(usageReducer).totals;
 	}
 
-	/** Read a reducer from its stored state and loaded tail, or from every entry after a full load. */
+	/**
+	 * Read a reducer from its stored state and loaded tail, or from every entry after a full load.
+	 * A stored state reads the bodies of older entries it names by id through the history reader.
+	 * No read splices older entries into the loaded tail.
+	 */
 	readReducer<State, Answer>(reducer: SessionReducer<State, Answer, void>, query?: void, now?: number): Answer;
 	readReducer<State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query, now?: number): Answer;
 	readReducer<State, Answer, Query>(
@@ -8370,6 +8382,7 @@ export class SessionManager {
 				this.#history === undefined,
 				unmasked,
 				this.#header.id,
+				this.#readEntries,
 			);
 		} catch (error) {
 			if (this.#history && error instanceof SessionHistoryNotLoadedError) this.#fence(error.message, error);

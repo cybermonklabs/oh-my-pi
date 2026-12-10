@@ -26,6 +26,7 @@ import {
 	foldSessionReducer,
 	readSessionReducer,
 	reducerResumeBase,
+	type SessionEntryReader,
 	type SessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { promptRecordsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
@@ -42,6 +43,8 @@ export interface ResumedView {
 	readonly record: ResumeRecord;
 	/** The read's time: no earlier than the record's build. */
 	readonly now: number;
+	/** Reads by id the entries before the cut that the record's states name. */
+	readonly history?: SessionEntryReader;
 }
 
 /** What both reads know beside the entries (the generated-session tests' `ReadContext`). */
@@ -97,7 +100,15 @@ export function resumedRead<State, Answer, Query>(
 ): Answer | typeof FENCED {
 	if (!reducerResumeBase(view.tail, view.tailPath, view.now, view.record.sessionId)) return FENCED;
 	try {
-		return readSessionReducer(reducer, view.tail, view.tailPath, view.now, query, view.record.sessionId);
+		return readSessionReducer(
+			reducer,
+			view.tail,
+			view.tailPath,
+			view.now,
+			query,
+			view.record.sessionId,
+			view.history,
+		);
 	} catch (error) {
 		if (error instanceof SessionHistoryNotLoadedError) return FENCED;
 		throw error;

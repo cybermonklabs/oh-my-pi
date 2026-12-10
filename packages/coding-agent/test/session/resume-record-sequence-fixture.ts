@@ -89,7 +89,7 @@ import {
 	resumedRead,
 	type ResumedView,
 } from "./resumed-readers";
-import { credentialPins } from "./reducer-readers";
+import { credentialPins, entriesReader } from "./reducer-readers";
 
 const NOW = Date.now();
 const DAY = 24 * 60 * 60 * 1000;
@@ -931,6 +931,7 @@ function differences(s: SessionManager, compactionId: string): string[] {
 		tailPath: path.slice(pathCut).map(entry => byId.get(entry.id)!),
 		record,
 		now: Date.now(),
+		history: entriesReader(all),
 	};
 	const read: ReadContext = {
 		sessionId: s.getSessionId(),
