@@ -5999,6 +5999,8 @@ function importWithRuntimeOptions(
  * A package root with no `exports` map resolves as Bun resolves it at run
  * time ({@link resolveNativePackageRoot}), where a static import or a literal
  * `import()` of a root with both `module` and `main` takes `module` first.
+ * A bare specifier that a CommonJS graph file imports, whose target is
+ * outside the graph, resolves from that file's own location, as in Bun.
  * Native import validates the copied options and supplies unsupported errors.
  */
 function importComputed(
@@ -6019,6 +6021,7 @@ function importComputed(
 		}
 		if (isBuiltinSpecifier(text)) return nativeImport(text, options);
 		let resolved: string | null = null;
+		let bare = false;
 		try {
 			const remapped = remapLegacyPiSpecifier(text);
 			if (remapped) {
@@ -6026,13 +6029,22 @@ function importComputed(
 			} else {
 				resolved = resolveGraphImport(text, importerPath, "native");
 				resolved ??= nativeAssetTarget(text, importerPath, resolved);
+				bare = isBareExtensionDependencySpecifier(text);
 			}
 		} catch {
 			// Native import reports resolution failures, with its own error.
 		}
 		if (!resolved) return nativeImport(text, options);
 		const physical = realpathOrSelf(resolved);
-		const code = owner.graph.modules.has(physical) ? loadRecordKey(owner, physical) : text;
+		// A CommonJS body runs in a function that the loader compiles, whose
+		// `import()` resolves a bare specifier from the loader's own module. Its
+		// target outside the graph is imported by the path that the loader
+		// resolved from the file's own location, where Bun resolves it.
+		const code = owner.graph.modules.has(physical)
+			? loadRecordKey(owner, physical)
+			: bare && owner.graph.commonJs.has(importerPath)
+				? toImportSpecifier(physical)
+				: text;
 		if (isNativeAssetTarget(physical)) {
 			return importWithRuntimeOptions(
 				code,
