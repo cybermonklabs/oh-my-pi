@@ -6,11 +6,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
-import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, type AgentTool, type AgentToolContext, runInToolCall } from "@oh-my-pi/pi-agent-core";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { isPerCallContextMessage, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -33,8 +33,9 @@ import type {
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "../../ai/test/helpers/deep-nesting";
 
 describe("ExtensionRunner", () => {
 	let tempDir: TempDir;
@@ -79,7 +80,13 @@ describe("ExtensionRunner", () => {
 			.map(entry => path.join(extensionsDir, entry.name))
 			.sort();
 		const explicitPaths = configuredPaths.map(configuredPath => path.resolve(tempDir.path(), configuredPath));
-		const result = await loadExtensions([...discoveredPaths, ...explicitPaths], tempDir.path());
+		const result = await loadExtensions(
+			[
+				...discoveredPaths.map(file => ({ path: file, scope: "project" as const })),
+				...explicitPaths.map(file => ({ path: file, scope: "explicit" as const })),
+			],
+			tempDir.path(),
+		);
 		const testRoots = [
 			extensionsDir,
 			...configuredPaths.map(configuredPath => path.resolve(tempDir.path(), configuredPath)),
@@ -160,6 +167,80 @@ describe("ExtensionRunner", () => {
 
 		runner.initialize(actions, contextActions, undefined, undefined, "tui");
 		expect(runner.createContext().mode).toBe("tui");
+	});
+
+	it("gives a tool call's context a ui whose dialogs name that call", async () => {
+		// A registered tool's own `ctx.ui` is the session's host UI, shared by
+		// everything: the dialog it raises has to say which call it belongs to,
+		// or a surface tracking that call never learns its wait ended.
+		const result = await loadTestExtensions();
+		const runner = new ExtensionRunner(
+			result.extensions,
+			result.runtime,
+			tempDir.path(),
+			sessionManager,
+			modelRegistry,
+		);
+		// The execution is live state, so each frame is read as it opens.
+		const frames: Array<{ prompt: string; declared?: string; call?: string; finished?: boolean }> = [];
+		runner.setUserWaitTracker((dialog, frame) => {
+			frames.push({
+				prompt: frame.prompt,
+				declared: frame.toolCallId,
+				call: frame.toolCallExecution?.toolCallId,
+				finished: frame.toolCallExecution?.finished,
+			});
+			return dialog();
+		});
+		runner.initialize(
+			{
+				sendMessage: () => {},
+				sendUserMessage: async () => {},
+				appendEntry: () => {},
+				setLabel: () => {},
+				getActiveTools: () => [],
+				getAllTools: () => [],
+				setActiveTools: async () => {},
+				getCommands: () => [],
+				setModel: async () => false,
+				getThinkingLevel: () => undefined,
+				setThinkingLevel: () => {},
+				getSessionName: () => undefined,
+				setSessionName: async () => {},
+			},
+			{
+				getModel: () => undefined,
+				isIdle: () => true,
+				abort: () => {},
+				hasPendingMessages: () => false,
+				shutdown: () => {},
+				getContextUsage: () => undefined,
+				compact: async () => {},
+				getSystemPrompt: () => [],
+			},
+			undefined,
+			{ select: async () => "yes", notify: () => {} } as unknown as ExtensionUIContext,
+		);
+
+		const owner = {};
+		let keptPastTheCall: ExtensionUIContext | undefined;
+		await runInToolCall(owner, "call-1", async () => {
+			const ui = runner.createContext(undefined, { toolName: "ask", toolCallId: "call-1" }).ui;
+			keptPastTheCall = ui;
+			await ui.select("Proceed?", ["yes"]);
+			await ui.select("Declared by the call", ["yes"], { toolCallId: "call-2" });
+		});
+		// The holder keeps the `ui`, and the `ui` keeps the run it was handed to.
+		// That run is over, so the session reads it and claims no call.
+		await keptPastTheCall!.select("After the call", ["yes"]);
+		await runner.createContext().ui.select("Unrelated?", ["yes"]);
+
+		expect(frames).toEqual([
+			{ prompt: "Proceed?", declared: undefined, call: "call-1", finished: false },
+			{ prompt: "Declared by the call", declared: "call-2", call: undefined, finished: undefined },
+			{ prompt: "After the call", declared: undefined, call: "call-1", finished: true },
+			{ prompt: "Unrelated?", declared: undefined, call: undefined, finished: undefined },
+		]);
 	});
 
 	it("uses required context actions when command actions are unavailable", async () => {
@@ -977,6 +1058,225 @@ describe("ExtensionRunner", () => {
 			expect(await runner.emitAssistantMessage(message)).toBeUndefined();
 			expect(errors).toHaveLength(1);
 			expect(errors[0]?.error).toContain("non-text blocks");
+		});
+
+		// A tool call's arguments are any JSON, as deep as JSON.parse reads; handlers see a copy that is compared back.
+		it("rewrites text beside a tool call nested past JSON.stringify's reach", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "assistant-message-deep.ts"),
+				`export default pi => pi.on("assistant_message", event => ({
+					content: [{ ...event.message.content[0], text: "rewritten" }, event.message.content[1]],
+				}));`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { note: nestedChain() } };
+			const message = {
+				...createAssistantMessage("original"),
+				content: [{ type: "text" as const, text: "original" }, toolCall],
+			};
+
+			const rewritten = await runner.emitAssistantMessage(message);
+
+			expect(rewritten?.[0]).toEqual({ type: "text", text: "rewritten" });
+			expect(rewritten?.[1]).toBe(toolCall);
+		});
+	});
+
+	describe("context", () => {
+		// A tool call's arguments are any JSON, as deep as JSON.parse reads; the handler edits a copy of the history.
+		it("hands a handler a copy of a history holding a tool call nested past JSON.stringify's reach", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "context-deep.ts"),
+				`export default pi => pi.on("context", event => {
+					event.messages.find(message => message.role === "assistant").content.push({ type: "text", text: "noted" });
+					return { messages: event.messages.map(message => ({ ...message })) };
+				});`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const toolCall = { type: "toolCall" as const, id: "call-1", name: "read", arguments: { note: nestedChain() } };
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall] };
+			const untouched = { ...createAssistantMessage("reading again"), content: [{ ...toolCall, id: "call-2" }] };
+
+			const projected = await runner.emitContext([
+				{ role: "user", content: "read it", timestamp: 1 },
+				assistant,
+				untouched,
+			]);
+
+			// The handler's edit stays on its copy; the history keeps the call alone.
+			expect(assistant.content).toHaveLength(1);
+			const rewritten = projected[1];
+			if (rewritten?.role !== "assistant") throw new Error("Expected the assistant message");
+			expect(rewritten.content.map(block => block.type)).toEqual(["toolCall", "text"]);
+			const call = rewritten.content[0];
+			expect(call?.type === "toolCall" && nestingOf(call.arguments.note)).toEqual({
+				levels: DEEP_LEVELS,
+				bottom: { leaf: "bottom" },
+			});
+			// The edited message is this call's own context; the one the handler left alone, equal to its
+			// history message at every depth, keeps its place in the cached prefix.
+			expect(isPerCallContextMessage(rewritten)).toBe(true);
+			expect(projected[2] && isPerCallContextMessage(projected[2])).toBe(false);
+		});
+
+		// A handler's own `structuredClone` of each message reaches about 40,000 levels, past where a recursive
+		// comparison stops (about 16,000): the runner compares each copy, which no longer carries its history
+		// position, with the message it replaced.
+		it("compares a handler's structured copy of a history holding a tool call nested 20,000 levels", async () => {
+			fs.writeFileSync(
+				path.join(extensionsDir, "context-structured-copy.ts"),
+				`export default pi => pi.on("context", event => ({ messages: event.messages.map(message => structuredClone(message)) }));`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call-1",
+				name: "read",
+				arguments: { note: nestedChain({ leaf: "bottom" }, 20_000) },
+			};
+			const assistant = { ...createAssistantMessage("reading"), content: [toolCall] };
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, assistant]);
+
+			const copied = projected[1];
+			if (copied?.role !== "assistant") throw new Error("Expected the assistant message");
+			const call = copied.content[0];
+			expect(call?.type === "toolCall" && nestingOf(call.arguments.note)).toEqual({
+				levels: 20_000,
+				bottom: { leaf: "bottom" },
+			});
+			// An unchanged copy keeps its place in the cached prefix.
+			expect(isPerCallContextMessage(copied)).toBe(false);
+		});
+
+		// A tool result's details are any value the tool returned; a handler reading a Map in them must get a Map.
+		it("hands a handler the Map a tool result's details hold, not the `{}` a JSON copy leaves", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "context-details-map.ts"),
+				`export default pi => pi.on("context", event => ({
+					messages: event.messages.map(message => {
+						if (message.role !== "toolResult") return message;
+						const lines = message.details.lines;
+						const text = lines instanceof Map ? "a.ts has " + lines.get("a.ts") : "lines is " + JSON.stringify(lines);
+						return { ...message, content: [{ type: "text", text }] };
+					}),
+				}));`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const toolResult: AgentMessage = {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "read a.ts" }],
+				details: { lines: new Map([["a.ts", 12]]) },
+				isError: false,
+				timestamp: 2,
+			};
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, toolResult]);
+
+			const rewritten = projected[1];
+			expect(rewritten?.role === "toolResult" && rewritten.content).toEqual([{ type: "text", text: "a.ts has 12" }]);
+		});
+
+		// A tool result's details are any value the tool returned, and a live one can refer to itself. The handler's
+		// copy keeps the cycle, and comparing that copy back with the history answers as `Bun.deepEquals` does,
+		// instead of failing the request before it reaches the provider.
+		const cyclicToolResult = (): AgentMessage => {
+			const details: Record<string, unknown> = { path: "a.ts" };
+			details.self = details;
+			return {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "text", text: "read a.ts" }],
+				details,
+				isError: false,
+				timestamp: 2,
+			};
+		};
+
+		it("keeps the copy a no-op handler leaves of tool result details that refer to themselves", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "context-noop.ts"),
+				`export default pi => pi.on("context", () => undefined);`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+			const toolResult = cyclicToolResult();
+
+			const projected = await runner.emitContext([{ role: "user", content: "read it", timestamp: 1 }, toolResult]);
+
+			const copy = projected[1];
+			if (copy?.role !== "toolResult" || !isRecord(copy.details)) throw new Error("Expected the tool result");
+			expect(copy).not.toBe(toolResult);
+			expect(copy.details.self).toBe(copy.details);
+			// Unchanged from the history, so it keeps its place in the cached prefix.
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, false]);
+		});
+
+		it("marks per-call a handler's rewrite of self-referring details to a cycle of another shape", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "context-cycle.ts"),
+				`export default pi => pi.on("context", event => ({
+					messages: event.messages.map(message => {
+						if (message.role !== "toolResult") return message;
+						const outer = { path: "a.ts" };
+						outer.self = { path: "a.ts", self: outer };
+						return { ...message, details: outer };
+					}),
+				}));`,
+			);
+			const result = await loadTestExtensions();
+			const runner = new ExtensionRunner(
+				result.extensions,
+				result.runtime,
+				tempDir.path(),
+				sessionManager,
+				modelRegistry,
+			);
+
+			const projected = await runner.emitContext([
+				{ role: "user", content: "read it", timestamp: 1 },
+				cyclicToolResult(),
+			]);
+
+			// Two objects that refer to each other differ from one that refers to itself, as `Bun.deepEquals` answers.
+			expect(projected.map(message => isPerCallContextMessage(message))).toEqual([false, true]);
 		});
 	});
 
@@ -2808,11 +3108,13 @@ describe("ExtensionRunner", () => {
 				{ type: "ui_select" },
 				{ type: "tool_approval_resolved", approved: true },
 			]);
-			expect(select).toHaveBeenCalledWith(expect.stringContaining("Allow tool: dangerous_tool"), [
-				"Approve",
-				"Approve dangerous_tool for this session",
-				"Deny",
-			]);
+			// The select is this host's approval dialog, so the call declares the
+			// wait it opens as a permission one, and which call it belongs to.
+			expect(select).toHaveBeenCalledWith(
+				expect.stringContaining("Allow tool: dangerous_tool"),
+				["Approve", "Approve dangerous_tool for this session", "Deny"],
+				{ waitKind: "permission", toolCallId: expect.any(String) },
+			);
 			delete globalState.__approvalEvents;
 		});
 
@@ -2848,7 +3150,10 @@ describe("ExtensionRunner", () => {
 			const critical = { ...approvalTool, approval: () => ({ tier: "exec" as const, override: true }) };
 			select.mockImplementationOnce(async () => "Approve");
 			await run(critical, "call-critical");
-			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"]);
+			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
+				waitKind: "permission",
+				toolCallId: "call-critical",
+			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
 			await run(approvalTool, "call-new-session");

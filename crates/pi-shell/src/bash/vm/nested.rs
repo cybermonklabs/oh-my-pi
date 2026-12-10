@@ -2,7 +2,7 @@
 //! [`Resolved::SelfShell`](crate::bash::Resolved::SelfShell) (`bash`, `sh`)
 //! runs as a child vproc with a fresh shell's state instead of an OS process.
 //!
-//! The child's overlay hides everything its parent shell sees (variables,
+//! The child's image keeps nothing its parent shell sees (variables,
 //! functions, aliases, the hash table, traps, the directory stack, jobs)
 //! and holds what a new bash starts with: the exported environment of the
 //! command, bash's startup variables, the invocation's options
@@ -16,7 +16,7 @@
 //! same way ([`start_script`]): bash's `shell_execve` reinitializes the
 //! shell from the command's environment and reads the file as its script.
 
-use bstr::{BString, ByteSlice};
+use bstr::{BStr, BString, ByteSlice};
 
 use super::{
 	Cx, Kernel, builtins,
@@ -28,7 +28,7 @@ use super::{
 		Vproc,
 	},
 	startup_values,
-	state::{self, Overlay, Var},
+	state::{self, Var},
 };
 use crate::bash::{
 	event::{EventData, WaitKey},
@@ -62,8 +62,7 @@ pub fn in_subshell(store: &mut dyn StateStore, vp: &Vproc) -> bool {
 /// Finish the command with `bytes` written to its `fd` and `status`.
 fn reply(vp: &mut Vproc, fd: i32, bytes: Vec<u8>, status: i32) -> Option<Flow> {
 	let s = st(vp);
-	s.writes
-		.push_back(PendingWrite { fd, bytes: bytes.into(), off: 0 });
+	s.writes.push_back(PendingWrite::new(fd, bytes.into()));
 	s.status = status;
 	s.stage = Stage::Output;
 	None
@@ -147,7 +146,7 @@ pub fn start(
 			}
 		},
 	};
-	let new = New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin };
+	let new = New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin, async_int: true };
 	launch(k, vp, cx, &new, &src, stdin)
 }
 
@@ -177,8 +176,79 @@ pub fn start_script(
 	};
 	let pairs = env_pairs(env);
 	let dollar0 = args.dollar0_in(&pairs);
-	let new = New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin: "" };
+	// The script runs in the process that tried to execute it: `INT` stays
+	// ignored for it as that process holds it ignored itself (bash's
+	// `SIG_IGNORED`), not as the process starts others with it.
+	let candidate = st(vp).exec_as.is_some() || st(vp).in_place || runs_in_the_async_process(vp);
+	let async_int = match candidate
+		.then(|| exec::async_ignored(cx.store, vp, crate::bash::Signal::Int, false))
+		.transpose()
+	{
+		Ok(own) => own.unwrap_or(false),
+		Err(err) => {
+			k.fail(err);
+			return Some(Flow::Discard(1));
+		},
+	};
+	let new = New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin: "", async_int };
 	launch(k, vp, cx, &new, text, false)
+}
+
+/// Whether the script `vp` runs now (its base frame's `Exec`, which ends
+/// its code, `!` aside) is the whole command of a background job or of a
+/// stage of the job's own pipeline (`./script &`, `./script | cat &`, `!
+/// ./script &`, with substitutions in its words): bash's asynchronous child
+/// starts it in its own process, with `INT` and `QUIT` still ignored as an
+/// asynchronous command's (`setup_async_signals`). Anywhere else in a job
+/// (`( ./script ) &`, `{ ./script; } &`, a list, a function, a pipeline
+/// inside a `( … )`) bash forks it from that process, and the fork puts
+/// `INT` back to its default (`restore_original_signals`, `INT` being a
+/// signal the shell itself handles); `QUIT` stays ignored (bash 5.3.20).
+/// bash only (zsh's ignore is its traps).
+fn runs_in_the_async_process(vp: &Vproc) -> bool {
+	use crate::bash::ir::{Opcode, SpawnKind};
+	let [f] = vp.frames.as_slice() else {
+		return false;
+	};
+	let Some(u) = f.unit.as_deref() else {
+		return false;
+	};
+	let code = |pc: u32| u.ops.get(pc as usize).map(|op| op.code);
+	let next = match code(f.pc + 1) {
+		Some(Opcode::Not) => code(f.pc + 2),
+		next => next,
+	};
+	if vp.parent.is_none() || f.kind != FrameKind::Subshell || next != Some(Opcode::SubExit) {
+		return false;
+	}
+	match super::killed::base_spawn(u, f.pc) {
+		Some((s, i)) if past_jumps(u, s.stages[i].entry) == f.pc => match s.kind {
+			SpawnKind::Background => true,
+			SpawnKind::Pipeline => u.ops.iter().enumerate().any(|(pc, op)| {
+				op.code == Opcode::Spawn
+					&& u
+						.spawns
+						.get(op.a as usize)
+						.is_some_and(|sp| std::ptr::eq(sp, s))
+					&& u32::try_from(pc).is_ok_and(|pc| exec::job_pipeline(u, pc))
+			}),
+			_ => false,
+		},
+		_ => false,
+	}
+}
+
+/// `pc` past the `Jmp`s at it: a command's substitutions (`$( )`,
+/// `` ` ` ``, `<( )`) compile their bodies inline before it, each jumped
+/// over.
+fn past_jumps(u: &crate::bash::ir::Unit, mut pc: u32) -> u32 {
+	for _ in 0..u.ops.len() {
+		match u.ops.get(pc as usize) {
+			Some(op) if op.code == crate::bash::ir::Opcode::Jmp => pc = op.a,
+			_ => break,
+		}
+	}
+	pc
 }
 
 /// The environment as name/value pairs.
@@ -190,13 +260,18 @@ fn env_pairs(env: &EnvView) -> Vec<(BString, BString)> {
 
 /// What a new shell starts from.
 struct New<'a> {
-	args:    &'a ShellArgs,
-	env:     &'a EnvView,
+	args:      &'a ShellArgs,
+	env:       &'a EnvView,
 	/// [`Self::env`] as pairs.
-	pairs:   &'a [(BString, BString)],
-	dollar0: &'a [u8],
+	pairs:     &'a [(BString, BString)],
+	dollar0:   &'a [u8],
 	/// `$-`'s `c` or `s` (`MiscKey::RunOrigin`), empty for a script.
-	origin:  &'static str,
+	origin:    &'static str,
+	/// The asynchronous ignore of `INT` reaches the new shell
+	/// ([`builtins::hard_ignore`]): always for a `bash -c`, a real `exec`; for
+	/// a script the OS would not execute only as [`runs_in_the_async_process`]
+	/// says, or under `exec`.
+	async_int: bool,
 }
 
 /// Start the new shell `new` describes, reading `src` (standard input when
@@ -214,7 +289,7 @@ fn launch(
 	src: &[u8],
 	stdin: bool,
 ) -> Option<Flow> {
-	let New { args, env, pairs, dollar0, origin } = *new;
+	let New { args, env, pairs, .. } = *new;
 	// The startup files (`BASH_ENV` for a non-interactive bash): the first
 	// readable candidate of each.
 	let home = env
@@ -255,7 +330,10 @@ fn launch(
 			notes.push(b'\n');
 		},
 	}
-	let mut child = match fresh_shell(k, cx, vp, args, pairs, dollar0, origin) {
+	if let Some(flow) = exec::fork_failed(k, vp, cx, 1, exec::line_of(vp, 0)) {
+		return Some(flow);
+	}
+	let mut child = match fresh_shell(k, cx, vp, new) {
 		Ok(child) => child,
 		Err(err) => {
 			k.fail(err);
@@ -263,14 +341,10 @@ fn launch(
 		},
 	};
 	if let Some(text) = args.listing_text() {
-		child
-			.out
-			.push_back(PendingWrite { fd: 1, bytes: text.into(), off: 0 });
+		child.out.push_back(PendingWrite::new(1, text.into()));
 	}
 	if !notes.is_empty() {
-		child
-			.out
-			.push_back(PendingWrite { fd: 2, bytes: notes.into(), off: 0 });
+		child.out.push_back(PendingWrite::new(2, notes.into()));
 	}
 	let mut kind = FrameKind::script(src, crate::bash::syntax::Pos::START, ScriptKind::Run);
 	if let FrameKind::Script { stdin: s, .. } = &mut kind {
@@ -305,51 +379,47 @@ fn fresh_shell(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &Vproc,
-	args: &ShellArgs,
-	env: &[(BString, BString)],
-	dollar0: &[u8],
-	origin: &str,
+	new: &New<'_>,
 ) -> Result<Vproc, StoreError> {
+	let New { args, pairs: env, dollar0, origin, async_int, .. } = *new;
 	let vpid = k.vpid(cx.store);
-	let mut ov = Overlay::default();
+	let (mut image, _) = state::fork_image(&k.root, cx.store, vp)?;
 	// Nothing of the parent shell shows through.
-	for (key, _) in state::scan(&k.root, cx.store, vp, Table::Var)? {
-		if let KeyBuf::Var(name) = key {
-			ov.vars.insert(name, None);
-		}
-	}
-	for table in [Table::Func, Table::Alias, Table::CmdHash, Table::DirStack, Table::Job] {
-		for (key, _) in state::scan(&k.root, cx.store, vp, table)? {
-			ov.records.insert(key, None);
-		}
+	image.clear_vars();
+	let mut hidden = Vec::new();
+	for table in [Table::Func, Table::Alias, Table::CmdHash, Table::DirStack] {
+		image.each_record(table, &mut |key, _| hidden.push(key.to_buf()));
 	}
 	// Signals ignored by the parent stay ignored (a new process inherits
 	// them); every other trap is reset.
-	for (key, rec) in state::scan(&k.root, cx.store, vp, Table::Trap)? {
+	image.each_record(Table::Trap, &mut |key, rec| {
 		let ignored = matches!(
-			(&key, &rec),
-			(KeyBuf::Trap(TrapKey::Signal(_)), Record::Trap { action, .. }) if action.is_empty()
+			(key, rec),
+			(Key::Trap(TrapKey::Signal(_)), Record::Trap { action, .. }) if action.is_empty()
 		);
 		if !ignored {
-			ov.records.insert(key, None);
+			hidden.push(key.to_buf());
 		}
-	}
-	for key in [
-		MiscKey::LastBg,
-		MiscKey::LastArg,
-		MiscKey::History,
-		MiscKey::HistoryCounts,
-		MiscKey::HistoryTimes,
-		MiscKey::ZshHistory,
-		MiscKey::ZshHistoryState,
-		MiscKey::ZshHistoryLine,
-		MiscKey::ZshHistoryStack,
-		MiscKey::DisabledBuiltins,
-		MiscKey::LoadedBuiltins,
-		MiscKey::ForeignEnv,
-		MiscKey::HardIgnored,
-	] {
-		ov.records.insert(KeyBuf::Misc(key), None);
+	});
+	hidden.extend(
+		[
+			MiscKey::LastArg,
+			MiscKey::History,
+			MiscKey::HistoryCounts,
+			MiscKey::HistoryTimes,
+			MiscKey::ZshHistory,
+			MiscKey::ZshHistoryState,
+			MiscKey::ZshHistoryLine,
+			MiscKey::ZshHistoryStack,
+			MiscKey::DisabledBuiltins,
+			MiscKey::LoadedBuiltins,
+			MiscKey::ForeignEnv,
+			MiscKey::HardIgnored,
+		]
+		.map(KeyBuf::Misc),
+	);
+	for key in hidden {
+		image.del(key.as_key());
 	}
 	let vpid_text = BString::from(vpid.0.to_string());
 	let interactive = if args.interactive { "1" } else { "0" };
@@ -358,14 +428,12 @@ fn fresh_shell(
 		(MiscKey::Dollar0, BString::from(dollar0)),
 		(MiscKey::ShellPid, vpid_text.clone()),
 		(MiscKey::NestedShell, vpid_text),
-		(MiscKey::Status, BString::from("0")),
 		(MiscKey::RunOrigin, BString::from(origin)),
 		(MiscKey::Interactive, BString::from(interactive)),
 	] {
-		ov.records
-			.insert(KeyBuf::Misc(key), Some(Record::Misc(value)));
+		image.put(Key::Misc(key), Record::Misc(value));
 	}
-	ov.positional = Some(args.args.clone());
+	image.put(Key::Misc(MiscKey::Positional), Record::Words(args.args.clone()));
 	// The environment, as `Shell::create` imports it.
 	let mut foreign = Vec::new();
 	for (name, value) in env {
@@ -379,12 +447,10 @@ fn fresh_shell(
 				{
 					exec::announce(k, cx, vp.vpid, vp.runs.front(), &unit, unit.line);
 				}
-				ov.records
-					.insert(KeyBuf::Func(BString::from(func)), Some(rec));
+				image.put(Key::Func(BStr::new(func)), rec);
 			}
 		} else if is_ident(name) {
-			ov.vars
-				.insert(name.clone(), Some(Var::scalar(value.clone(), Attrs::EXPORT)));
+			image.set_var(name, Some(Var::scalar(value.clone(), Attrs::EXPORT)));
 		} else {
 			let mut entry = name.clone();
 			entry.push(b'=');
@@ -393,20 +459,17 @@ fn fresh_shell(
 		}
 	}
 	if !foreign.is_empty() {
-		ov.records
-			.insert(KeyBuf::Misc(MiscKey::ForeignEnv), Some(Record::Words(foreign)));
+		image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign));
 	}
-	if !matches!(ov.vars.get(&b"PWD"[..]), Some(Some(_))) {
-		ov.vars
-			.insert(BString::from("PWD"), Some(Var::scalar(vp.cwd.clone(), Attrs::EXPORT)));
+	if image.var(b"PWD").is_none() {
+		image.set_var(b"PWD", Some(Var::scalar(vp.cwd.clone(), Attrs::EXPORT)));
 	}
 	let zsh = args.mode.dialect() == crate::bash::ids::Dialect::Zsh;
 	let shlvl = env
 		.iter()
 		.find(|(n, _)| n.as_slice() == b"SHLVL")
 		.map_or(0, |(_, v)| super::imported_shlvl(v, zsh));
-	ov.vars
-		.insert(BString::from("SHLVL"), Some(Var::scalar((shlvl + 1).to_string(), Attrs::EXPORT)));
+	image.set_var(b"SHLVL", Some(Var::scalar((shlvl + 1).to_string(), Attrs::EXPORT)));
 	// `$PPID` is the parent shell's `$$`.
 	let ppid = match state::record(cx.store, vp, Key::Misc(MiscKey::ShellPid))? {
 		Some(Record::Misc(v)) => std::str::from_utf8(v)
@@ -415,22 +478,44 @@ fn fresh_shell(
 			.unwrap_or(k.shell_pid),
 		_ => k.shell_pid,
 	};
-	let need_shell = !matches!(ov.vars.get(&b"SHELL"[..]), Some(Some(_)));
+	let need_shell = image.var(b"SHELL").is_none();
 	let values = if args.mode.dialect() == crate::bash::ids::Dialect::Zsh {
 		super::zsh_startup_values(cx, k.engine.config().platform)
 	} else {
 		startup_values(cx, &args.shell_name, ppid, k.engine.config().platform, super::StartupVars {
 			lookup_shell: need_shell,
 			interactive:  args.interactive,
+			login_home:   args.login_home(env),
 		})
 	};
 	for (name, var, forced) in values {
-		if forced || !matches!(ov.vars.get(name), Some(Some(_))) {
-			ov.vars.insert(BString::from(name), Some(var));
+		if forced || image.var(name).is_none() {
+			image.set_var(name, Some(var));
 		}
 	}
-	let mut child = Vproc::new(vpid, Some(vp.vpid), vp.fds.clone(), vp.cwd.clone(), Some(ov), true);
-	child.rlimits.clone_from(&vp.rlimits);
+	// A new process: a generator of its own, `$SECONDS` counting from zero,
+	// or in bash from `SECONDS` in its environment (`init_seconds_var`).
+	let seconds = if args.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		0
+	} else {
+		image
+			.var(b"SECONDS")
+			.and_then(Var::as_scalar)
+			.and_then(super::builtins::valid_number)
+			.unwrap_or(0)
+	};
+	let mut child =
+		Vproc::new(vpid, Some(vp.vpid), vp.fds.clone(), vp.cwd.clone(), Some(image), true);
+	child.clock = Some(super::proc::Clock {
+		rand: state::Random::new((cx.host.random() & 0xffff_ffff) as u32),
+		reseed: false,
+		start_ns: cx.host.now_ns(),
+		seconds,
+		seconds_plain: false,
+		random_plain: false,
+		cells_plain: 0,
+	});
+	child.set_rlimits(vp.rlimits().to_vec());
 	child.lineage = vp.lineage;
 	// A new shell's options, then the invocation's.
 	state::reset_options(&mut k.root, cx.store, &mut child);
@@ -459,6 +544,6 @@ fn fresh_shell(
 		};
 		super::mode::init_zsh_options(&mut k.root, cx.store, &mut child, &start)?;
 	}
-	builtins::hard_ignore(k, cx.store, vp, &mut child)?;
+	builtins::hard_ignore(k, cx.store, vp, &mut child, async_int)?;
 	Ok(child)
 }

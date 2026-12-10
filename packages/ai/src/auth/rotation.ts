@@ -1,7 +1,7 @@
 import { scheduler } from "node:timers/promises";
 import * as AIError from "../error";
 import { isUsageLimitOutcome } from "../error/rate-limit";
-import { extractProviderRetryHint } from "../utils/retry-after";
+import { extractProviderRetryHint, getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
@@ -388,6 +388,8 @@ export class RateLimits implements LimitsApi {
 	 *   temporarily block only that requested model, then rotate.
 	 * - other account-scoped policy denial → temporarily block that account
 	 *   without marking its credential suspect, then rotate through siblings.
+	 * - `cyber_policy` refusal → no block and no switch: it judges the request's
+	 *   content, which a sibling would receive too.
 	 * - otherwise (hard 401 / auth failure) → mark the credential suspect (or
 	 *   reload when no broker hook is wired) and block it, then drop matching
 	 *   sticky state.
@@ -405,15 +407,20 @@ export class RateLimits implements LimitsApi {
 	): Promise<CredentialRotation> {
 		await this.#deps.pool.adoptExternalChanges();
 		const error = options?.error;
+		if (AIError.isCyberPolicyRefusal(error)) return { switched: false };
 		const status = AIError.status(error);
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+		// A failed turn's text carries only the provider's words: header timing
+		// arrives as `retryAfterMs` or on the thrown error's headers.
+		const headerRetryAfterMs = options?.retryAfterMs ?? getRetryAfterMsFromHeaders(getHeadersFromError(error));
 		const exactCursorModelPolicy = AIError.isCursorPlanAccountPolicyError(error, provider);
 		const accountPolicy = exactCursorModelPolicy || AIError.isAccountPolicyError(error);
-		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message))) {
+		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message, headerRetryAfterMs))) {
 			// Thread the provider-specified reset window (e.g. Devin "Your limit
-			// will reset in 13 minutes") into the block duration so the credential
-			// is not reselected and hammered while the cap remains active.
-			const retryAfterMs = extractProviderRetryHint(provider, message);
+			// will reset in 13 minutes", or the response's retry headers) into the
+			// block duration so the credential is not reselected and hammered
+			// while the cap remains active.
+			const retryAfterMs = extractProviderRetryHint(provider, message, headerRetryAfterMs);
 			const mark = await this.markReached(provider, sessionId, {
 				retryAfterMs,
 				providerTimed: retryAfterMs !== undefined,
