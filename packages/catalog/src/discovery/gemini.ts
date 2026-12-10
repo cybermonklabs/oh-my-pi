@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { readJsonInSlices } from "@oh-my-pi/pi-utils/event-loop-slice";
 import { getBundledModels } from "../models";
 import { toModelSpec } from "../provider-models/bundled-references";
 import type { FetchImpl, Model, ModelSpec } from "../types";
@@ -96,11 +97,12 @@ export async function fetchGeminiModels(
 	let nextPageToken: string | undefined;
 
 	for (let page = 0; page < maxPages; page += 1) {
-		const requestUrl = buildModelsUrl(baseUrl, options.apiKey, pageSize, nextPageToken);
 		let response: Response;
 		try {
+			const requestUrl = buildModelsUrl(baseUrl, pageSize, nextPageToken);
 			response = await fetchImpl(requestUrl, {
 				method: "GET",
+				headers: { "x-goog-api-key": options.apiKey },
 				signal: options.signal,
 			});
 		} catch {
@@ -113,7 +115,7 @@ export async function fetchGeminiModels(
 
 		let payload: unknown;
 		try {
-			payload = await response.json();
+			payload = await readJsonInSlices(response);
 		} catch {
 			return null;
 		}
@@ -144,9 +146,8 @@ export async function fetchGeminiModels(
 	return Array.from(modelsById.values()).sort((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildModelsUrl(baseUrl: string, apiKey: string, pageSize: number, pageToken?: string): URL {
+function buildModelsUrl(baseUrl: string, pageSize: number, pageToken?: string): URL {
 	const url = new URL(`${baseUrl}/models`);
-	url.searchParams.set("key", apiKey);
 	url.searchParams.set("pageSize", String(pageSize));
 	if (pageToken) {
 		url.searchParams.set("pageToken", pageToken);
