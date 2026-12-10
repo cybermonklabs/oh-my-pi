@@ -1526,6 +1526,7 @@ describe("native-kind comparator negative controls", () => {
 		["RF-WORKSPACE/nul-ancestor/mjs/typeless/E", "native", ["workspaceScan"]],
 		["NK-ORACLE-ADDITIONAL/import-first-observation/js/typeless/entry", "native-twin", ["first", "second"]],
 		[MODULE_MAIN_IMPORT, "native", ["selectedFiles"]],
+		["NK-ORACLE/observation-only/js/typeless/E", "native-twin", ["entry", "value"]],
 		["RF-PREP/called/mjs/typeless/entry", "loader", []],
 		["RF-PARSER/duplicate-default/js/typeless/entry", "loader", []],
 	];
