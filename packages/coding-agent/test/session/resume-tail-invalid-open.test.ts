@@ -19,6 +19,7 @@ import {
 	registerFoldedCards,
 	REOPEN_IDS,
 	rewriteCompaction,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
 const CASES = [
@@ -82,7 +83,7 @@ describe("invalidated resume state through the real SDK", () => {
 			const answers: string[] = [];
 			const requests: string[] = [];
 			for (const storage of [new FileSessionStorage(), new FullReadStorage()]) {
-				await Bun.write(fixture.file, bytes);
+				await Bun.write(fixture.file, storage instanceof FullReadStorage ? withoutResumeRecords(bytes) : bytes);
 				const reset = deterministic(REOPEN_IDS);
 				if (reason === "backward clock") setSystemTime(new Date(FIXED_NOW - 1000));
 				const settings = Settings.isolated({

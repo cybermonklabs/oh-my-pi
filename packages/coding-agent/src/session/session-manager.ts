@@ -1186,6 +1186,12 @@ interface LoadedTranscript extends SessionFileVisit {
 	history?: SessionHistory;
 }
 
+/** Plain strings describe integrity failures found while validating stored ranges. */
+type MemoryReducerFallbackCause =
+	| string
+	| SessionHistoryNotLoadedError
+	| { kind: "admission" | "capability" | "byte-limit"; reason: string };
+
 /**
  * Where a manager that read its session from a compaction's cut on (`SessionManager.#loadTranscriptTail`) reads the
  * entries before the cut ({@link SessionManager.loadHistory}), and what it checks them against. The entries before
@@ -8525,7 +8531,8 @@ export class SessionManager {
 	 * ({@link #memoryReducerFallback}), so no valid memory operation is permanently refused. Besides the first Hindsight
 	 * full-session retain ({@link readFullRetentionMessages}), these are the memory operations' whole reads: a
 	 * record/transcript disagreement, reported as a defect, and a Hindsight first append whose window reaches past the
-	 * tool results the record kept (`FIRST_APPEND_PAST_KEPT_RESULTS` in hindsight/memory-transcript.ts).
+	 * tool results the record kept (`FIRST_APPEND_PAST_KEPT_RESULTS` in hindsight/memory-transcript.ts), a planned read
+	 * past the record's bound.
 	 */
 	async readReducerWindow<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -8547,7 +8554,7 @@ export class SessionManager {
 				structuredCloneDeep(this.#entries),
 				this.#index.leafId(),
 				now,
-				"record admission changed",
+				{ kind: "admission", reason: "record admission changed" },
 				cache,
 			);
 		}
@@ -8566,7 +8573,7 @@ export class SessionManager {
 				structuredCloneDeep(this.#entries),
 				this.#index.leafId(),
 				now,
-				error.message,
+				error,
 				cache,
 			);
 		}
@@ -8591,7 +8598,7 @@ export class SessionManager {
 					structuredCloneDeep(this.#entries),
 					this.#index.leafId(),
 					now,
-					error.message,
+					error,
 					cache,
 				);
 			}
@@ -8602,8 +8609,8 @@ export class SessionManager {
 		const tailSnapshot = structuredCloneDeep(this.#entries);
 		const leafId = this.#index.leafId();
 		const operationQuery = structuredCloneDeep(query);
-		const fallback = (reason: string) =>
-			this.#memoryReducerFallback(reducer, operationQuery, history, tailSnapshot, leafId, now, reason, cache);
+		const fallback = (cause: MemoryReducerFallbackCause) =>
+			this.#memoryReducerFallback(reducer, operationQuery, history, tailSnapshot, leafId, now, cause, cache);
 		const revision = this.#bodyRevision;
 		const digest = sessionReducersDigest();
 		const current = () =>
@@ -8612,7 +8619,7 @@ export class SessionManager {
 			this.#index.branchView(false) === branch &&
 			sessionReducersDigest() === digest;
 		const readRange = this.#storage.readBytesRange;
-		if (!readRange) return fallback("storage lacks an exact range reader");
+		if (!readRange) return fallback({ kind: "capability", reason: "storage lacks an exact range reader" });
 
 		const rangesInput: StoredSessionLine[] = [];
 		for (const item of missing) {
@@ -8623,7 +8630,7 @@ export class SessionManager {
 		}
 		const coalesced = coalesceStoredSessionLines(rangesInput, plan.coalesceGap);
 		if (coalesced.bytes > plan.byteLimit) {
-			return fallback("memory ranges exceed byte limit");
+			return fallback({ kind: "byte-limit", reason: "memory ranges exceed byte limit" });
 		}
 
 		const fetched = new Map<string, SessionEntry>();
@@ -8733,7 +8740,7 @@ export class SessionManager {
 			return answer;
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-			return fallback(error.message);
+			return fallback(error);
 		}
 	}
 
@@ -8811,9 +8818,10 @@ export class SessionManager {
 	}
 
 	/**
-	 * One operation-local full read for a memory operation whose window was refused: a record/transcript disagreement is
-	 * a defect, not a permanent refusal of a valid memory operation. Each read counts in
-	 * {@link SessionManager.historyFallbacks} under its `reason`, the refusal's message.
+	 * One operation-local full read for a refused memory window. A read past the record's bound, changed admission,
+	 * unavailable range capability or a byte-limit refusal logs at info with its reason. An id, digest, parse or
+	 * stored-range disagreement keeps the warning "Session memory window disagrees with transcript". Every read
+	 * counts in {@link SessionManager.historyFallbacks} under the unchanged refusal reason.
 	 */
 	async #memoryReducerFallback<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -8822,15 +8830,36 @@ export class SessionManager {
 		tail: SessionEntry[],
 		leafId: string | null,
 		now: number,
-		reason: string,
+		cause: MemoryReducerFallbackCause,
 		cache?: SessionReducerWindowCache,
 	): Promise<Answer> {
+		const reason = typeof cause === "string" ? cause : cause instanceof Error ? cause.message : cause.reason;
+		const kind =
+			typeof cause === "string"
+				? "disagreement"
+				: cause instanceof SessionHistoryNotLoadedError
+					? cause.pastBound
+						? "bound"
+						: "disagreement"
+					: cause.kind;
 		SessionManager.historyFallbacks[reason] = (SessionManager.historyFallbacks[reason] ?? 0) + 1;
-		logger.warn("Session memory window disagrees with transcript", {
-			reducer: reducer.id,
-			compactionId: history.compactionId,
-			reason,
-		});
+		const detail = { reducer: reducer.id, compactionId: history.compactionId, reason };
+		switch (kind) {
+			case "bound":
+				logger.info("Session memory window past the record's bound: planned whole read", detail);
+				break;
+			case "admission":
+				logger.info("Session memory record admission changed: whole read", detail);
+				break;
+			case "capability":
+				logger.info("Session memory range reader unavailable: whole read", detail);
+				break;
+			case "byte-limit":
+				logger.info("Session memory ranges exceed read-byte limit: whole read", detail);
+				break;
+			case "disagreement":
+				logger.warn("Session memory window disagrees with transcript", detail);
+		}
 		const entries = await this.#memoryOperationEntries(history, tail);
 		if (cache) cache.fullPrefix = entries.slice(0, entries.length - tail.length);
 		const byId = new Map(entries.map(entry => [entry.id, entry]));

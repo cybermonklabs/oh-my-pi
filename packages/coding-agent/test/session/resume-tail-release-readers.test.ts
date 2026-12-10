@@ -44,6 +44,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, copiesIn, toolCallAnswer } from "../helpers/anthropic-gateway";
 import { MESSAGE_START_FRAME, OVERLOADED_FRAME, RATE_LIMIT_FRAME, TEXT_FRAMES } from "../helpers/kept-turn-session";
+import { watchFullHistoryReads } from "./reducer-readers";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
 	assistant,
@@ -58,6 +59,7 @@ import {
 	shapeOf,
 	toolResult,
 	user,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
 const KiB = 1024;
@@ -165,6 +167,12 @@ async function onBothPaths<T>(
 		reply?: (turn: number) => Response;
 		/** After each run's close, read what a full open of the stored session gives ({@link reopenedOutcome}). */
 		reopen?: boolean;
+		/**
+		 * The full run reads the stored bytes without their resume records ({@link withoutResumeRecords}), so no reader
+		 * starts from a record: a full open. Off, it reads them with the records, as a feature whose stored session is
+		 * compared entry by entry, records included, needs.
+		 */
+		fullOpen?: boolean;
 	} = {},
 ): Promise<[Run<T>, Run<T>]> {
 	const runs: Run<T>[] = [];
@@ -172,23 +180,36 @@ async function onBothPaths<T>(
 		[new FileSessionStorage(), "partial"],
 		[new FullReadStorage(), "full"],
 	] as const) {
-		await Bun.write(f.file, f.bytes);
+		await Bun.write(f.file, expected === "full" && open.fullOpen ? withoutResumeRecords(f.bytes) : f.bytes);
 		const undo = deterministic(REOPEN_IDS);
 		const unfixClock = fixMonotonicClock();
 		const fences = SessionManager.historyFenceHits.total;
+		const manager =
+			expected === "full"
+				? await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true })
+				: undefined;
+		const semantic = manager ? watchFullHistoryReads(manager) : undefined;
 		let opened: OpenedSession | undefined;
 		let run: Run<T>;
 		try {
-			opened = await openAgentSession(f.file, f.dir, storage, open.options, open.reply);
+			opened = await openAgentSession(
+				f.file,
+				f.dir,
+				storage,
+				{ ...open.options, ...(manager && { sessionManager: manager }) },
+				open.reply,
+			);
 			expect(opened.path).toBe(expected);
 			expect(opened.manager.isHistoryLoaded()).toBe(expected === "full");
 			const result = await feature(opened);
+			semantic?.check();
 			run = {
 				result,
 				fences: SessionManager.historyFenceHits.total - fences,
 				loaded: opened.manager.isHistoryLoaded(),
 			};
 		} finally {
+			semantic?.restore();
 			await opened?.close();
 			unfixClock();
 			undo();
@@ -295,6 +316,7 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
  */
 async function reopenedOutcome(f: Fixture): Promise<string> {
 	const reopened = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
+	const semantic = watchFullHistoryReads(reopened);
 	try {
 		const entries = reopened.getEntries();
 		expect(idsMissingFromRecords(entries)).toEqual({});
@@ -306,8 +328,10 @@ async function reopenedOutcome(f: Fixture): Promise<string> {
 			leaf: reopened.getLeafId(),
 		};
 		const context = withoutTimings(reopened.buildSessionContext().messages.slice(-6));
+		semantic.check();
 		return withMintedIdsNamed({ stored, context });
 	} finally {
+		semantic.restore();
 		await reopened.close();
 	}
 }
@@ -325,10 +349,13 @@ async function onBothManagers<T>(f: Fixture, feature: (manager: SessionManager) 
 		await Bun.write(f.file, f.bytes);
 		const undo = deterministic(REOPEN_IDS);
 		const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+		const semantic = full ? watchFullHistoryReads(manager) : undefined;
 		try {
 			expect(manager.isHistoryLoaded()).toBe(full);
 			results.push(await feature(manager));
+			semantic?.check();
 		} finally {
+			semantic?.restore();
 			await manager.close();
 			undo();
 		}
@@ -689,15 +716,19 @@ describe("release readers after a partial resume", () => {
 				manager.appendMessage(assistant("the last answer", "anthropic"));
 			},
 		});
-		const [partial, full] = await onBothPaths(f, async ({ session, requests }) => {
-			const atOpen = {
-				probe: session.agent.sentToolDefinition("probe") ?? null,
-				lint: session.agent.sentToolDefinition("lint") ?? null,
-			};
-			await session.prompt("the next request");
-			expect(requests).toHaveLength(1);
-			return JSON.stringify({ atOpen, request: requests[0] });
-		});
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, requests }) => {
+				const atOpen = {
+					probe: session.agent.sentToolDefinition("probe") ?? null,
+					lint: session.agent.sentToolDefinition("lint") ?? null,
+				};
+				await session.prompt("the next request");
+				expect(requests).toHaveLength(1);
+				return JSON.stringify({ atOpen, request: requests[0] });
+			},
+			{ fullOpen: true },
+		);
 		// The partial resume reads no entry before the cut, at open or for the first request.
 		expect(partial).toMatchObject({ fences: 0, loaded: false });
 		expect(partial.result).toBe(full.result);
@@ -816,25 +847,29 @@ describe("release readers after a partial resume", () => {
 			using dir = TempDir.createSync("@omp-resume-release-btw-");
 			const { steps, loadsHistory } = BTW_BASES[base]!;
 			const f = await generateCompactedSession(dir.path(), steps);
-			const [partial, full] = await onBothPaths(f, async ({ session, requests }) => {
-				const first = await runBtwTurn(session, {
-					question: "a side question",
-					conversationKey: "btw:first-topic:0",
-					topicId: "first-topic",
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
-				// The same question as another topic's, whose saved notices a reopened session read from disk.
-				const followUp = await runBtwTurn(session, {
-					question: "a side question",
-					conversationKey: "btw:saved-topic:0",
-					topicId: "saved-topic",
-					notices: { ...first.notices!, notices: [{ turn: 0, message: SAVED_NOTICE }] },
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
-				return withMintedIdsNamed({ base: first.notices, followUp: followUp.notices, requests });
-			});
+			const [partial, full] = await onBothPaths(
+				f,
+				async ({ session, requests }) => {
+					const first = await runBtwTurn(session, {
+						question: "a side question",
+						conversationKey: "btw:first-topic:0",
+						topicId: "first-topic",
+						onTextDelta: () => {},
+						signal: new AbortController().signal,
+					});
+					// The same question as another topic's, whose saved notices a reopened session read from disk.
+					const followUp = await runBtwTurn(session, {
+						question: "a side question",
+						conversationKey: "btw:saved-topic:0",
+						topicId: "saved-topic",
+						notices: { ...first.notices!, notices: [{ turn: 0, message: SAVED_NOTICE }] },
+						onTextDelta: () => {},
+						signal: new AbortController().signal,
+					});
+					return withMintedIdsNamed({ base: first.notices, followUp: followUp.notices, requests });
+				},
+				{ fullOpen: true },
+			);
 			expect(partial.result).toBe(full.result);
 			expect(partial).toMatchObject({ fences: 0, loaded: loadsHistory });
 			const { base: named, followUp } = JSON.parse(partial.result);
@@ -852,23 +887,32 @@ describe("release readers after a partial resume", () => {
 	it("sends the vibe mode note again after a public compaction as after a full resume", async () => {
 		using dir = TempDir.createSync("@omp-resume-release-vibe-");
 		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
-		const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
-			session.setVibeModeState({ enabled: true });
-			await session.prompt("the next request");
-			await session.waitForIdle();
-			// Kept from a custom entry after the turn: the cut lies past the entry the note went out after, and the live
-			// context, rebuilt from the compaction, holds no note.
-			appendPublicCompaction({ at: "turn_end", keptFrom: "custom", rebuild: true }, session, manager);
-			// A turn that no prompt starts, so it sends no note of its own.
-			await session.sendCustomMessage(
-				{ customType: "test.wake", content: "a wake after the compaction", display: false, attribution: "agent" },
-				{ deliverAs: "nextTurn", triggerTurn: true },
-			);
-			await session.waitForIdle();
-			return requests.map(request =>
-				copiesIn({ system: request.system, messages: request.messages }, "<vibe-mode>"),
-			);
-		});
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				session.setVibeModeState({ enabled: true });
+				await session.prompt("the next request");
+				await session.waitForIdle();
+				// Kept from a custom entry after the turn: the cut lies past the entry the note went out after, and the
+				// live context, rebuilt from the compaction, holds no note.
+				appendPublicCompaction({ at: "turn_end", keptFrom: "custom", rebuild: true }, session, manager);
+				// A turn that no prompt starts, so it sends no note of its own.
+				await session.sendCustomMessage(
+					{
+						customType: "test.wake",
+						content: "a wake after the compaction",
+						display: false,
+						attribution: "agent",
+					},
+					{ deliverAs: "nextTurn", triggerTurn: true },
+				);
+				await session.waitForIdle();
+				return requests.map(request =>
+					copiesIn({ system: request.system, messages: request.messages }, "<vibe-mode>"),
+				);
+			},
+			{ fullOpen: true },
+		);
 		// The prompt's request carries the note, and the request after the compaction carries it once again.
 		expect(full.result).toEqual([1, 1]);
 		expect(partial.result).toEqual(full.result);
@@ -1158,13 +1202,23 @@ describe("release readers after a partial resume", () => {
 			await Bun.write(f.file, f.bytes);
 			const undo = deterministic(REOPEN_IDS);
 			const fences = SessionManager.historyFenceHits.total;
-			const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), turn =>
-				turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn),
+			const manager =
+				storage instanceof FullReadStorage
+					? await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true })
+					: undefined;
+			const semantic = manager ? watchFullHistoryReads(manager) : undefined;
+			const opened = await openAgentSession(
+				f.file,
+				f.dir,
+				storage,
+				{ ...retryOn(), ...(manager && { sessionManager: manager }) },
+				turn => (turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
 			);
 			try {
 				const loadedAtOpen = opened.manager.isHistoryLoaded();
 				await opened.session.prompt("the next request");
 				await opened.session.waitForIdle();
+				semantic?.check();
 				runs.push({
 					path: opened.path,
 					loadedAtOpen,
@@ -1173,6 +1227,7 @@ describe("release readers after a partial resume", () => {
 					stored: "",
 				});
 			} finally {
+				semantic?.restore();
 				await opened.close();
 				undo();
 			}

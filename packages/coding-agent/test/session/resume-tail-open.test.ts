@@ -27,6 +27,7 @@ import {
 	REOPEN_IDS,
 	type OpenedSession,
 	user,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
 async function start(opened: OpenedSession): Promise<void> {
@@ -65,7 +66,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 			[new FileSessionStorage(), false],
 			[new FullReadStorage(), true],
 		] as const) {
-			await Bun.write(fixture.file, bytes);
+			await Bun.write(fixture.file, full ? withoutResumeRecords(bytes) : bytes);
 			const reset = deterministic(REOPEN_IDS);
 			hooks = 0;
 			const fences = SessionManager.historyFenceHits.total;
@@ -119,7 +120,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 		);
 		const requests: string[] = [];
 		for (const storage of [new FileSessionStorage(), new FullReadStorage()]) {
-			await Bun.write(fixture.file, bytes);
+			await Bun.write(fixture.file, storage instanceof FullReadStorage ? withoutResumeRecords(bytes) : bytes);
 			const reset = deterministic(REOPEN_IDS);
 			hooks = 0;
 			const fences = SessionManager.historyFenceHits.total;
@@ -222,7 +223,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 				[new FileSessionStorage(), false],
 				[new FullReadStorage(), true],
 			] as const) {
-				await Bun.write(file, bytes);
+				await Bun.write(file, full ? withoutResumeRecords(bytes) : bytes);
 				const reset = deterministic(REOPEN_IDS);
 				const fences = SessionManager.historyFenceHits.total;
 				// Unrestricted tools bind the actual built-in adapter, unlike the fixture's default empty tool list.
@@ -288,7 +289,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 			[new FileSessionStorage(), false],
 			[new FullReadStorage(), true],
 		] as const) {
-			await Bun.write(fixture.file, bytes);
+			await Bun.write(fixture.file, full ? withoutResumeRecords(bytes) : bytes);
 			const reset = deterministic(REOPEN_IDS);
 			const fences = SessionManager.historyFenceHits.total;
 			const opened = await openAgentSession(fixture.file, dir.path(), storage);
@@ -328,7 +329,7 @@ describe("real resume through SDK, hooks and the first provider request", () => 
 			[new FileSessionStorage(), false],
 			[new FullReadStorage(), true],
 		] as const) {
-			await Bun.write(fixture.file, bytes);
+			await Bun.write(fixture.file, full ? withoutResumeRecords(bytes) : bytes);
 			const reset = deterministic(REOPEN_IDS);
 			const settings = Settings.isolated({
 				"compaction.enabled": false,

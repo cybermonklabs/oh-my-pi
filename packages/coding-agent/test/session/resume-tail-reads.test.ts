@@ -29,6 +29,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { byteSize } from "../helpers/longest-value";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { type FullHistoryReadChecks, watchFullHistoryReads } from "./reducer-readers";
 import {
 	damageOlderLines,
 	deterministic,
@@ -46,6 +47,7 @@ import {
 	registerFoldedCards,
 	rewriteCompaction,
 	shapeOf,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 import { raceAfterFirstChunk } from "./chunked-read-race";
@@ -667,7 +669,7 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark", ()
 				const paths: string[] = [];
 				try {
 					for (const full of [false, true]) {
-						await d.seed(text);
+						await d.seed(full ? withoutResumeRecords(text) : text);
 						const storage = await d.open();
 						if (full) Object.defineProperty(storage, "readChunks", { value: undefined });
 						const undo = deterministic(REOPEN_IDS);
@@ -806,11 +808,18 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 		root?.removeSync();
 	});
 
+	interface StreamResumeAnswers {
+		path: OpenedSession["path"];
+		answers: unknown;
+		history: unknown;
+		malformedRecords: number;
+	}
+
 	/**
 	 * What a resume opened by `open` gives, as the paired cases read it: the path it took, its context, messages,
 	 * usage and totals, the first and later requests and the replies, and every entry once the older ones are read.
 	 */
-	async function resumeAnswers(open: () => Promise<OpenedSession>) {
+	async function resumeAnswers(open: () => Promise<OpenedSession>, check?: () => void): Promise<StreamResumeAnswers> {
 		const realGenerateId = sessionMigrations.generateId;
 		let next = REOPEN_IDS;
 		setSystemTime(new Date(FIXED_NOW));
@@ -830,6 +839,7 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 		try {
 			opened = await open();
 			const answers = await modelAnswers(opened);
+			check?.();
 			await opened.manager.loadHistory();
 			const history: unknown = JSON.parse(
 				JSON.stringify({
@@ -877,15 +887,29 @@ describe("c-resume-reads: a record whose line starts with a byte-order mark, in 
 						);
 						// The first driver appends replies; restore the identical bytes and part boundaries for the reference.
 						await store(await db.open(), file, target);
-						const reference = await resumeAnswers(async () => {
-							const storage = await db.open();
-							const tail = vi.spyOn(sessionLoader, "canReadSessionTail").mockReturnValue(false);
-							try {
-								return await openAgentSession(target, root.path(), storage);
-							} finally {
-								tail.mockRestore();
-							}
-						});
+						let semantic: FullHistoryReadChecks | undefined;
+						let reference: StreamResumeAnswers;
+						try {
+							reference = await resumeAnswers(
+								async () => {
+									const storage = await db.open();
+									const tail = vi.spyOn(sessionLoader, "canReadSessionTail").mockReturnValue(false);
+									try {
+										const manager = await SessionManager.open(target, root.path(), storage, {
+											suppressBreadcrumb: true,
+										});
+										// Fold exactly what this stream parser kept; never resegment the marked source.
+										semantic = watchFullHistoryReads(manager);
+										return await openAgentSession(target, root.path(), storage, { sessionManager: manager });
+									} finally {
+										tail.mockRestore();
+									}
+								},
+								() => semantic!.check(),
+							);
+						} finally {
+							semantic?.restore();
+						}
 						expect(reference.path).toBe("full");
 						// Context, usage, requests and history must agree with the actual full-stream parser.
 						expect(digest(resumed.answers)).toBe(digest(reference.answers));

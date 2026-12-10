@@ -32,6 +32,7 @@ import {
 	type SessionReducerWindowCache,
 	type SessionReducer,
 	type SessionReducerWindowPlan,
+	unmatchedReducerBody,
 } from "../session/session-reducers";
 import { entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { toolResultPruneTargets } from "../session/tool-result-prunes";
@@ -139,7 +140,8 @@ export const MEMORY_TRANSCRIPT_RANGE_GAP = 0;
 /**
  * Why a first append is refused when its window holds a call that a record's trimmed tool results cannot answer
  * ({@link MemoryTranscriptState.toolResultsKept}). The operation then reads the whole transcript once, and the session
- * manager counts that read under this refusal's message (`SessionManager.historyFallbacks`).
+ * manager counts that read under this refusal's message (`SessionManager.historyFallbacks`). It is a refusal past the
+ * record's bound (`pastReducerBound`), so that read is logged at info as a planned whole read, not as a disagreement.
  */
 export const FIRST_APPEND_PAST_KEPT_RESULTS = "a first append whose window reaches past the record's kept tool results";
 
@@ -743,8 +745,9 @@ function appendReach(
 
 /**
  * `journal` with each entry at `indexes`, one a stored state keeps without its body, replaced by the entry `history`
- * reads under its id, in one read; `journal` itself when there is none. Throws where the caller gives no reader, or its
- * reader holds no entry under the id or another kind of entry: the read then needs the session's older entries loaded.
+ * reads under its id, in one read; `journal` itself when there is none. Throws ({@link unmatchedReducerBody}) where the
+ * caller gives no reader, its reader holds no entry under the id or another kind of entry, or the entry's body digest
+ * disagrees with the record: the read then needs the session's older entries as the transcript holds them.
  */
 function readBodies(
 	journal: readonly SessionEntry[],
@@ -753,7 +756,8 @@ function readBodies(
 	items: Readonly<Record<string, MemoryTranscriptItem>>,
 ): readonly SessionEntry[] {
 	if (indexes.length === 0) return journal;
-	if (!history) throw pastReducerBound(memoryTranscriptReducer, "an entry from before the cut, and no reader of them");
+	if (!history)
+		throw unmatchedReducerBody(memoryTranscriptReducer, "an entry from before the cut, and no reader of them");
 	const read = history(indexes.map(index => journal[index]!.id));
 	const whole = [...journal];
 	indexes.forEach((index, at) => {
@@ -766,9 +770,9 @@ function readBodies(
 				? entry.type === "message" && entry.message.role === message.role
 				: entry.type === "custom" && frame.type === "custom" && entry.customType === frame.customType);
 		if (!entry || !same)
-			throw pastReducerBound(memoryTranscriptReducer, "an entry from before the cut the reader lacks");
+			throw unmatchedReducerBody(memoryTranscriptReducer, "an entry from before the cut the reader lacks");
 		if (items[frame.id]?.digest !== memoryTranscriptBodyDigest(entry)) {
-			throw pastReducerBound(
+			throw unmatchedReducerBody(
 				memoryTranscriptReducer,
 				"a stored body whose effective digest disagrees with the record",
 			);
@@ -965,13 +969,13 @@ function readableJournal(
 	}
 	let whole = readBodies(state.journal, [...needed], history, state.items);
 	if (outside.length > 0) {
-		if (!history) throw pastReducerBound(memoryTranscriptReducer, "an ancillary body with no reader");
+		if (!history) throw unmatchedReducerBody(memoryTranscriptReducer, "an ancillary body with no reader");
 		const fetched = history(outside);
 		const additions = outside
 			.map((id, at) => {
 				const entry = fetched[at];
 				if (!entry || entry.id !== id || state.items[id]?.digest !== memoryTranscriptBodyDigest(entry)) {
-					throw pastReducerBound(memoryTranscriptReducer, "an ancillary body whose id or digest disagrees");
+					throw unmatchedReducerBody(memoryTranscriptReducer, "an ancillary body whose id or digest disagrees");
 				}
 				return entry;
 			})

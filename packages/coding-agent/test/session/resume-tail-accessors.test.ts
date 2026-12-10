@@ -6,12 +6,14 @@ import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { semanticSessionValue } from "./reducer-readers";
 import {
 	deterministic,
 	FIXED_NOW,
 	FullReadStorage,
 	generateEveryKindSession,
 	openAgentSession,
+	openFullReference,
 	registerFoldedCards,
 	REOPEN_IDS,
 } from "./resume-tail-fixture";
@@ -118,7 +120,9 @@ describe("partial session entry-accessor census", () => {
 		const full = await SessionManager.open(fixture.file, dir.path(), new FullReadStorage(), {
 			suppressBreadcrumb: true,
 		});
+		let oracle: SessionManager | undefined;
 		try {
+			oracle = await openFullReference(fixture.file, dir.path(), bytes);
 			for (const [name, read, mustFence] of reads) {
 				await Bun.write(fixture.file, bytes);
 				const manager = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {
@@ -127,6 +131,7 @@ describe("partial session entry-accessor census", () => {
 				try {
 					expect(manager.isHistoryLoaded(), name).toBe(false);
 					const expected = JSON.stringify(await read(full));
+					const semanticExpected = semanticSessionValue(await read(oracle));
 					const fences = SessionManager.historyFenceHits.total;
 					if (mustFence) {
 						expect(() => read(manager), name).toThrow(SessionHistoryNotLoadedError);
@@ -134,15 +139,22 @@ describe("partial session entry-accessor census", () => {
 						await manager.loadHistory();
 					} else {
 						expect(JSON.stringify(await read(manager)), name).toBe(expected);
+						expect(semanticSessionValue(await read(manager)), `${name}: record-free answer`).toEqual(
+							semanticExpected,
+						);
 						expect(manager.isHistoryLoaded(), name).toBe(false);
 						expect(SessionManager.historyFenceHits.total - fences, name).toBe(0);
 					}
 					expect(JSON.stringify(await read(manager)), name).toBe(expected);
+					expect(semanticSessionValue(await read(manager)), `${name}: complete record-free answer`).toEqual(
+						semanticExpected,
+					);
 				} finally {
 					await manager.close();
 				}
 			}
 		} finally {
+			await oracle?.close();
 			await full.close();
 		}
 	}, 120_000);

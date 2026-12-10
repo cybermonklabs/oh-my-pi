@@ -5,8 +5,9 @@
  * plus the entries from its cut on with the reference; a read past what the record retains throws
  * `SessionHistoryNotLoadedError`, which {@link reducerAnswers} reports as {@link Fenced}.
  */
-import { expect } from "bun:test";
+import { expect, vi } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
+import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isEvalActivity } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
@@ -66,6 +67,7 @@ import {
 	branchFactsReducer,
 	MODEL_COOLDOWN_ENTRY_TYPE,
 	PROVIDER_FALLBACKS_ENTRY_TYPE,
+	type SessionFactsAnswer,
 	sessionFactsReducer,
 } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { observePromptCache, promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
@@ -89,6 +91,7 @@ import {
 	hasConversationalHistory,
 	lastModelChangeRole,
 	SessionEntryIndex,
+	type SessionManager,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type AnySessionReducer,
@@ -98,10 +101,13 @@ import {
 	reducerResumeBase,
 	type SessionEntryReader,
 	type SessionReducer,
+	type SessionReducerWindowCache,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	promptDigestOfEntry,
+	type PromptRecordsAnswer,
 	promptRecordsReducer,
+	type StoredPromptRecord,
 	toolsDigestOfEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
@@ -112,6 +118,7 @@ import {
 	getTodoHudVisibility,
 	todoReducer,
 } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { cloneJsonTree, structuredCloneDeep } from "@oh-my-pi/pi-utils";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
 
 /** The scopes, texts, digests and banks the generators write, and one each that they never write. */
@@ -617,6 +624,122 @@ function withoutResume(entry: SessionEntry): SessionEntry {
 	if (entry.type !== "compaction" || !("resume" in entry)) return entry;
 	const { resume: _resume, ...plain } = entry;
 	return plain;
+}
+
+/** Raw entry comparisons can also check their semantic content without a compaction's storage-only resume payload. */
+export function semanticSessionValue(value: unknown): unknown {
+	const text = JSON.stringify(value, (_key, item) => (item?.type === "compaction" ? withoutResumeRecord(item) : item));
+	return text === undefined ? undefined : JSON.parse(text);
+}
+
+export interface FullHistoryReadChecks {
+	check(): void;
+	restore(): void;
+}
+
+/**
+ * The prompt a `{ record }` read's `record` gives its callers (`SessionTools.#storedPrompt`), read through the
+ * reducer's own prompt read (`promptOfRecord` in session-tools.ts): a bounded record's compressed copy decoded, else
+ * the entry the fold read the record from. A record whose copy the bound dropped refuses that read past its bound; a
+ * caller holding every entry, as a whole-history session does, then reads the entry the record names by id.
+ */
+function storedRecordPrompt(record: StoredPromptRecord, entries: readonly SessionEntry[], now: number) {
+	const history = entriesReader(entries);
+	try {
+		return promptRecordsReducer.read({ stored: [record], holds: {} }, now, record.digest, history).storedPrompt;
+	} catch (error) {
+		if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
+		const [entry] = history([record.id]);
+		return entry && storedPromptOfEntry(entry);
+	}
+}
+
+/**
+ * `answer` of the reducer `reducerId` as its callers read it, for the comparison with the record-free full fold; the
+ * answer of any other reducer whole. `core.prompt-records`: a `{ record }` read's record by its digest and id, with the
+ * prompt it resolves to ({@link storedRecordPrompt}) in place of the compressed copy a bounded state stores, which
+ * callers read only through that resolution. `core.session-facts`: the conversation tip by its own enumerable
+ * string-keyed values (`cloneJsonTree`). A stored state holds a JSON copy of the tip, without the symbol-keyed tags of
+ * a live message (`kPersistedSessionEntryId`, its request's provider and image placeholder), which `Bun.deepEquals`
+ * compares and no caller reads: `getConversationTip` gives the tip to `ui-helpers.ts`, which reads its timestamp.
+ */
+function callerAnswer(reducerId: string, answer: unknown, entries: readonly SessionEntry[], now: number): unknown {
+	if (reducerId === promptRecordsReducer.id) {
+		const prompts = answer as PromptRecordsAnswer;
+		const record = prompts.storedPromptRecord;
+		if (!record) return answer;
+		const resolvedPrompt = storedRecordPrompt(record, entries, now);
+		return { ...prompts, storedPromptRecord: { digest: record.digest, id: record.id, resolvedPrompt } };
+	}
+	if (reducerId === sessionFactsReducer.id) {
+		const facts = answer as SessionFactsAnswer;
+		return { ...facts, conversationTip: cloneJsonTree(facts.conversationTip) };
+	}
+	return answer;
+}
+
+/**
+ * Check the semantic reads of an independently opened whole-history manager without changing their returned answers.
+ * Each oracle folds its complete parsed entries from init, with every resume base removed, at the actual query's
+ * branch and time, and both answers are compared as their callers read them ({@link callerAnswer}). This also checks
+ * reads after the operation writes another compaction. Assertions are deferred so a hook's error handler cannot
+ * swallow them; the caller checks before restoring the spy.
+ */
+export function watchFullHistoryReads(manager: SessionManager): FullHistoryReadChecks {
+	const read = manager.readReducer.bind(manager);
+	const differences: Array<{ reducer: string; actual: unknown; expected: unknown }> = [];
+	const checked: typeof manager.readReducer = <State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query?: Query,
+		now = Date.now(),
+		cache?: SessionReducerWindowCache,
+	): Answer => {
+		const entries = manager
+			.getEntries()
+			.map((entry): SessionEntry => (entry.type === "compaction" ? withoutResumeRecord(entry) : entry));
+		const byId = new Map(entries.map(entry => [entry.id, entry]));
+		const path = manager.getBranch().map(entry => byId.get(entry.id)!);
+		let expected: unknown;
+		let refused = false;
+		try {
+			expected = fullReadSessionReducer(reducer, entries, path, now, query as Query);
+		} catch (error) {
+			expected = error;
+			refused = true;
+		}
+		const actual = read(reducer, query as Query, now, cache);
+		const got = callerAnswer(reducer.id, actual, entries, now);
+		const want = refused ? expected : callerAnswer(reducer.id, expected, entries, now);
+		if (refused || !Bun.deepEquals(got, want)) {
+			differences.push({
+				reducer: reducer.id,
+				actual: structuredCloneDeep(got),
+				expected: structuredCloneDeep(want),
+			});
+		}
+		return actual;
+	};
+	const spy = vi.spyOn(manager, "readReducer").mockImplementation(checked);
+	return {
+		check() {
+			expect(differences, "semantic reads against the record-free full fold").toEqual([]);
+			for (const entry of manager.getEntries()) {
+				if (entry.type === "compaction" && entry.resume) {
+					compareRecordReads(
+						{
+							getEntries: () => manager.getEntries(),
+							getBranch: () => manager.getBranch(entry.id),
+							getEntry: id => manager.getEntry(id),
+							getSessionId: () => manager.getSessionId(),
+						},
+						entry.id,
+						"stored record against whole-history readers",
+					);
+				}
+			}
+		},
+		restore: () => spy.mockRestore(),
+	};
 }
 
 /** Independent full-history comparisons and record outcomes, by reducer/query answer. */

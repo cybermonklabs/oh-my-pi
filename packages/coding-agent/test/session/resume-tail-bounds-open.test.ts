@@ -15,7 +15,9 @@ import {
 	openAgentSession,
 	registerFoldedCards,
 	REOPEN_IDS,
+	openFullReference,
 	user,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
 for (const reason of [
@@ -81,7 +83,7 @@ for (const reason of [
 				[new FileSessionStorage(), manager],
 				[new FullReadStorage(), undefined],
 			] as const) {
-				await Bun.write(fixture.file, bytes);
+				await Bun.write(fixture.file, supplied ? bytes : withoutResumeRecords(bytes));
 				const reset = deterministic(REOPEN_IDS + 0x10000);
 				const before = { ...SessionManager.transcriptLoads };
 				const fences = SessionManager.historyFenceHits.total;
@@ -172,6 +174,7 @@ describe("real bounded open beside a host that holds the session", () => {
 			const whole = await SessionManager.open(sibling, dir.path(), new FullReadStorage(), {
 				suppressBreadcrumb: true,
 			});
+			const oracle = await openFullReference(sibling, dir.path(), await Bun.file(sibling).text());
 			try {
 				// The sibling read whole is the guest's session: every entry the guest had at open, then its two.
 				expect(whole.getEntries().map(entry => entry.id)).toEqual([...idsAtOpen, id, request]);
@@ -180,7 +183,11 @@ describe("real bounded open beside a host that holds the session", () => {
 				expect(whole.getHeader()?.parentSession).toBe(guestId);
 				expect(whole.getLeafId()).toBe(request);
 				expect(JSON.stringify(whole.buildSessionContext())).toBe(JSON.stringify(manager.buildSessionContext()));
+				expect(manager.buildSessionContext()).toEqual(oracle.buildSessionContext());
+				expect(whole.buildSessionContext()).toEqual(oracle.buildSessionContext());
+				expect(manager.getUsageStatistics()).toEqual(oracle.getUsageStatistics());
 			} finally {
+				await oracle.close();
 				await whole.close();
 			}
 			closed = true;
