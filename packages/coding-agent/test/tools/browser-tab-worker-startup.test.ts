@@ -253,6 +253,9 @@ describe("browser tab worker startup", () => {
 describe.skipIf(!CHROMIUM_AVAILABLE)("OMP-owned browser evaluation", () => {
 	driveSupervisorClock();
 	it("continues detached polling after a real document context replacement", async () => {
+		// No supervisor budget here: this thread polls the page itself, and the retry after the replaced context
+		// sleeps on this thread's clock (`Bun.sleep`), which a frozen clock never releases.
+		vi.useRealTimers();
 		const page = await headless().browser.newPage();
 		const queried = Promise.withResolvers<void>();
 		const replaced = Promise.withResolvers<void>();
