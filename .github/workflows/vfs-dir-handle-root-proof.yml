@@ -1,0 +1,331 @@
+# One-use proof tooling, not a release member or a permanent CI lane.
+# It runs, as root, the two Darwin directory-handle tests that print UNKNOWN
+# as a nonroot user (run 48421235421), so their root halves are observed.
+# A workflow-only child of SOURCE_SHA: it runs only on a push to the verify
+# branch below and tests SOURCE_SHA's own tree. No source, test or config
+# edits, no skips, no profile overrides.
+name: VFS directory-handle root proof
+run-name: VFS directory-handle root proof at 22fc97a61e9f
+
+"on":
+  push:
+    branches: [verify/vfs-dir-handle-root-proof-22fc97a6]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vfs-dir-handle-root-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  SOURCE_SHA: 22fc97a61e9fa4b409dbde77df98f2e46bcd221a
+  SOURCE_TREE: 58dc546d1c347de3dd60cf19b011696640d6a1f9
+  SOURCE_PARENT: b7e7a7f537439a4e967535111048e23019e35389
+  PROOF_BRANCH: verify/vfs-dir-handle-root-proof-22fc97a6
+  RUST_CHANNEL: nightly-2026-11-08
+  NEXTEST_VERSION: "0.9.149"
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+  # `bash -c "$PROOF_RUN" proof-run NAME PACKAGE_ARGS...` runs the step's
+  # NEXTEST_FILTER once and checks its log against the step's EXPECTED_TESTS
+  # (one "binary-id test-name" per line): each expected test passes exactly
+  # once, no other test runs, and nextest starts exactly that many. Lines a
+  # test prints with `UNKNOWN:` or `skipped:` (a premise it could not check)
+  # are listed in NAME-unknown.txt and as warnings; they do not fail the run.
+  PROOF_RUN: |
+    name=$1
+    shift
+    : "${PROOF_LOGS:?}" "${EXPECTED_TESTS:?}" "${NEXTEST_FILTER:?}" "${PROOF_CHECK:?}"
+    expected=$PROOF_LOGS/$name-expected.txt
+    result=$PROOF_LOGS/$name-result.txt
+    unknown=$PROOF_LOGS/$name-unknown.txt
+    printf '%s\n' "$EXPECTED_TESTS" | sed '/^[[:space:]]*$/d' > "$expected"
+    : > "$unknown"
+    command=(cargo nextest run --locked "$@" --lib --no-tests=fail --retries=0 --color=never --status-level=pass --final-status-level=fail --success-output=immediate --failure-output=immediate-final -E "$NEXTEST_FILTER")
+    { printf '%q ' "${command[@]}"; printf '\n'; } | tee "$PROOF_LOGS/$name-command.txt"
+    if "${command[@]}" 2>&1 | tee "$PROOF_LOGS/$name.log"; then
+      pipeline_status=("${PIPESTATUS[@]}")
+    else
+      pipeline_status=("${PIPESTATUS[@]}")
+    fi
+    printf 'status=RAN\nnextest_exit=%s\nlog_exit=%s\n' "${pipeline_status[0]}" "${pipeline_status[1]}" | tee "$result"
+    awk -v unknown_file="$unknown" "$PROOF_CHECK" "$expected" "$PROOF_LOGS/$name.log" | tee -a "$result"
+    check_status=${PIPESTATUS[0]}
+    while IFS= read -r line; do
+      line=${line//%/%25}
+      printf '::warning title=%s printed UNKNOWN::%s\n' "$name" "$line"
+    done < "$unknown"
+    { printf '### %s\n\n```\n' "$name"; cat "$result"; printf '```\n'; } >> "$GITHUB_STEP_SUMMARY"
+    if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
+    if [ "${pipeline_status[1]}" -ne 0 ]; then exit 1; fi
+    exit "$check_status"
+  # PROOF_RUN's checker. File 1: the expected tests. File 2: the nextest log.
+  PROOF_CHECK: |
+    FNR == NR {
+      sub(/\r$/, "")
+      if (NF == 0) next
+      key = $1 " " $2
+      if (NF != 2 || key in expected) { printf "bad_expected_line=%s\n", $0; bad_lines++ }
+      expected[key] = 1
+      expected_count++
+      next
+    }
+    { sub(/\r$/, "") }
+    /^[[:space:]]*Starting[[:space:]]+[0-9]+[[:space:]]+tests?[[:space:]]/ {
+      for (i = 1; i < NF; i++) if ($i == "Starting") { started = $(i + 1); break }
+      starts++
+    }
+    /^[[:space:]]*Summary[[:space:]]+\[/ { summary = $0; sub(/^[[:space:]]+/, "", summary) }
+    /^[[:space:]]*[A-Z][A-Z0-9-]*[[:space:]]+\[[^]]*\][[:space:]]+\([^)]*\)[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]*$/ {
+      if ($1 == "SLOW") next
+      key = $(NF - 1) " " $NF
+      current = key
+      if ($1 == "PASS" || $1 == "LEAK") {
+        passed[key]++
+        if ($1 == "LEAK") leaked[key] = 1
+      } else {
+        failed[key] = $1
+      }
+      next
+    }
+    index($0, "UNKNOWN:") || tolower($0) ~ /(^|[[:space:]])skipped:/ {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      who = (current == "" ? "(before any test)" : current)
+      printf "unknown_line=%s: %s\n", who, line
+      print who ": " line > unknown_file
+      unknown_lines++
+    }
+    END {
+      for (k in passed) {
+        passed_count++
+        printf "passed_test=%s\n", k
+        if (!(k in expected)) { printf "unexpected_test=%s\n", k; unexpected++ }
+        if (passed[k] != 1) { printf "repeated_test=%s (%d passes)\n", k, passed[k]; repeated++ }
+      }
+      for (k in failed) { printf "failed_test=%s %s\n", failed[k], k; failures++ }
+      for (k in leaked) printf "leaked_test=%s\n", k
+      for (k in expected) if (!(k in passed)) { printf "missing_test=%s\n", k; missing++ }
+      printf "expected_count=%d\npassed_count=%d\n", expected_count, passed_count
+      printf "started_count=%s\n", (starts == 1 ? started : "unparsed (" starts + 0 " Starting lines)")
+      printf "missing_count=%d\nunexpected_count=%d\nfailed_count=%d\nunknown_lines=%d\n", missing, unexpected, failures, unknown_lines
+      if (summary != "") printf "nextest_summary=%s\n", summary
+      bad = bad_lines || missing || unexpected || repeated || failures || starts != 1 || started + 0 != expected_count
+      printf "verdict=%s\n", (bad ? "FAIL" : "PASS")
+      exit bad
+    }
+
+jobs:
+  vfs_dir_handle_macos_root:
+    name: Root-only directory-handle tests on Darwin
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare proof logs and verify the one-use trigger
+        timeout-minutes: 2
+        run: |
+          logs="$RUNNER_TEMP/vfs-dir-handle-root-proof"
+          mkdir -p "$logs"
+          echo "PROOF_LOGS=$logs" >> "$GITHUB_ENV"
+          printf 'status=NOT RUN\n' > "$logs/macos-root-result.txt"
+          {
+            echo "event=$GITHUB_EVENT_NAME"
+            echo "ref=$GITHUB_REF"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "run_attempt=$GITHUB_RUN_ATTEMPT"
+          } | tee "$logs/trigger.txt"
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/$PROOF_BRANCH"
+
+      - name: Check out SOURCE_SHA rather than the workflow commit
+        id: source
+        timeout-minutes: 5
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: cybermonklabs/oh-my-pi
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Record and verify the exact source binding
+        id: source_identity
+        timeout-minutes: 2
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          parents=$(git show -s --format=%P HEAD)
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          {
+            echo "workflow_ref=$WORKFLOW_REF"
+            echo "workflow_sha=$WORKFLOW_SHA"
+            echo "source_repository=cybermonklabs/oh-my-pi"
+            echo "source_sha=$actual"
+            echo "source_tree=$tree"
+            echo "source_parents=$parents"
+            echo "source_status_begin"
+            printf '%s\n' "$status"
+            echo "source_status_end"
+            git show -s --format='commit=%H%ntree=%T%nparents=%P%nauthor_date=%aI%ncommitter_date=%cI' HEAD
+            git ls-tree -r HEAD -- crates/vfs/src/dir_handle/mod.rs crates/vfs/src/dir_handle/tests.rs crates/vfs/src/dir_handle/native/mod.rs crates/vfs/src/dir_handle/native/darwin.rs crates/vfs/src/dir_handle/native/unix.rs crates/xfs/src/walk/tests.rs crates/xfs/src/fs/tests.rs crates/builtins/src/mv.rs crates/builtins/src/rm.rs crates/vfs/Cargo.toml crates/xfs/Cargo.toml crates/builtins/Cargo.toml rust-toolchain.toml Cargo.toml Cargo.lock .cargo/config.toml .config/nextest.toml
+          } | tee "$PROOF_LOGS/source.txt"
+          test "$actual" = "$SOURCE_SHA"
+          test "$tree" = "$SOURCE_TREE"
+          test "$parents" = "$SOURCE_PARENT"
+          test -z "$status"
+          test "$WORKFLOW_SHA" != "$SOURCE_SHA"
+          test "$WORKFLOW_REF" = "cybermonklabs/oh-my-pi/.github/workflows/vfs-dir-handle-root-proof.yml@refs/heads/$PROOF_BRANCH"
+
+      - name: Record the actual Darwin runner, its nonroot user and passwordless sudo
+        id: runner
+        timeout-minutes: 2
+        run: |
+          {
+            echo "runner_label=macos-15"
+            echo "runner_os=$RUNNER_OS"
+            echo "runner_arch=$RUNNER_ARCH"
+            echo "image=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+            uname -a
+            uname -m
+            /usr/bin/sw_vers
+            id
+            printf 'open_file_limit='
+            ulimit -n
+            printf 'stack_limit_kib='
+            ulimit -s
+          } 2>&1 | tee "$PROOF_LOGS/runner.txt"
+          test "$RUNNER_OS" = macOS
+          test "$(uname -s)" = Darwin
+          test "$(id -u)" != 0
+          test "$(sudo -n id -u)" = 0
+          case "$(uname -m)/$RUNNER_ARCH" in
+            arm64/ARM64 | x86_64/X64) ;;
+            *) echo '::error::Runner and native architecture do not agree'; exit 1 ;;
+          esac
+
+      - name: Install the source toolchain's exact channel
+        id: rust
+        timeout-minutes: 15
+        run: |
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test "$channel" = "$RUST_CHANNEL"
+          rustup toolchain install "$channel" --profile minimal --no-self-update 2>&1 | tee "$PROOF_LOGS/rustup-install.log"
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - name: Install the existing pinned nextest
+        id: nextest
+        timeout-minutes: 10
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          checksum: "true"
+
+      - name: Record tool identities and require a native Darwin Rust host
+        id: toolchain
+        timeout-minutes: 3
+        run: |
+          {
+            command -v rustc cargo cargo-nextest
+            rustup show active-toolchain
+            rustc -vV
+            cargo -vV
+            cargo nextest --version
+            cat rust-toolchain.toml .cargo/config.toml .config/nextest.toml
+            echo 'cargo_profile=standard default test profile; no --cargo-profile or CARGO_PROFILE overrides added'
+            echo 'nextest_profile=repository default; --retries=0; no configuration edits'
+          } 2>&1 | tee "$PROOF_LOGS/toolchain.txt"
+          case "$(uname -m)" in
+            arm64) host=aarch64-apple-darwin ;;
+            x86_64) host=x86_64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          rustc -vV | grep -Fx "host: $host"
+          case "$(cargo nextest --version)" in
+            "cargo-nextest $NEXTEST_VERSION" | "cargo-nextest $NEXTEST_VERSION "*) ;;
+            *) echo '::error::Unexpected nextest version'; exit 1 ;;
+          esac
+
+      # The two tests whose root halves the nonroot run 48421235421 could not
+      # check: each prints `UNKNOWN: not root` and skips that half unless its
+      # effective uid is 0 (tests.rs:653-679 and tests.rs:1227-1233). Run them
+      # as root with the same toolchain, filter and checker, and require that
+      # neither prints an UNKNOWN or skipped line.
+      - name: Run the two root-only directory-handle tests as root
+        id: root_tests
+        if: ${{ always() && steps.source_identity.outcome == 'success' && steps.runner.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        timeout-minutes: 40
+        env:
+          NEXTEST_FILTER: >-
+            package(omp-vfs) & (test(=dir_handle::tests::unix::chown_at_changes_the_entry_named)
+            | test(=dir_handle::tests::unix::a_masked_create_dir_at_returns_the_error_of_setting_the_mode))
+          EXPECTED_TESTS: |
+            omp-vfs dir_handle::tests::unix::chown_at_changes_the_entry_named
+            omp-vfs dir_handle::tests::unix::a_masked_create_dir_at_returns_the_error_of_setting_the_mode
+        run: |
+          set +e
+          # Pass exactly the variables the run reads: sudo resets the environment.
+          sudo -n env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" "RUST_BACKTRACE=$RUST_BACKTRACE" \
+            "PROOF_LOGS=$PROOF_LOGS" "PROOF_RUN=$PROOF_RUN" "PROOF_CHECK=$PROOF_CHECK" "EXPECTED_TESTS=$EXPECTED_TESTS" \
+            "NEXTEST_FILTER=$NEXTEST_FILTER" "GITHUB_STEP_SUMMARY=$GITHUB_STEP_SUMMARY" \
+            bash -c 'id -u; bash -c "$PROOF_RUN" proof-run macos-root -p omp-vfs' 2>&1 | tee "$PROOF_LOGS/root-invocation.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$(head -n 1 "$PROOF_LOGS/root-invocation.log")" = 0
+          if [ -s "$PROOF_LOGS/macos-root-unknown.txt" ]; then
+            echo '::error::A root-only test still printed an UNKNOWN or skipped line'
+            cat "$PROOF_LOGS/macos-root-unknown.txt"
+            exit 1
+          fi
+          exit "$status"
+
+      - name: Require the source tree and all source assertions to remain unchanged
+        id: final_source
+        if: ${{ always() && steps.source.outcome == 'success' }}
+        timeout-minutes: 2
+        run: |
+          actual=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          status=$(git status --porcelain=v1 --untracked-files=all)
+          {
+            echo "source_sha=$actual"
+            echo "source_tree=$tree"
+            echo "source_status_begin"
+            printf '%s\n' "$status"
+            echo "source_status_end"
+            git diff --exit-code HEAD --
+          } 2>&1 | tee "$PROOF_LOGS/final-source.txt"
+          test "$actual" = "$SOURCE_SHA"
+          test "$tree" = "$SOURCE_TREE"
+          test -z "$status"
+
+      - name: Record all step outcomes without hiding an earlier failure
+        if: always()
+        timeout-minutes: 1
+        env:
+          SOURCE_OUTCOME: ${{ steps.source_identity.outcome }}
+          RUNNER_OUTCOME: ${{ steps.runner.outcome }}
+          RUST_OUTCOME: ${{ steps.rust.outcome }}
+          NEXTEST_OUTCOME: ${{ steps.nextest.outcome }}
+          TOOLCHAIN_OUTCOME: ${{ steps.toolchain.outcome }}
+          ROOT_OUTCOME: ${{ steps.root_tests.outcome }}
+          FINAL_SOURCE_OUTCOME: ${{ steps.final_source.outcome }}
+        run: |
+          printf 'source=%s\nrunner=%s\nrust=%s\nnextest=%s\ntoolchain=%s\nroot_tests=%s\nfinal_source=%s\n' "$SOURCE_OUTCOME" "$RUNNER_OUTCOME" "$RUST_OUTCOME" "$NEXTEST_OUTCOME" "$TOOLCHAIN_OUTCOME" "$ROOT_OUTCOME" "$FINAL_SOURCE_OUTCOME" | tee "$PROOF_LOGS/outcomes.txt"
+
+      - name: Retain complete proof logs even on failure
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: vfs-dir-handle-root-proof-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vfs-dir-handle-root-proof/
+          if-no-files-found: error
+          retention-days: 14
