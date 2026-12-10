@@ -5,7 +5,10 @@ import {
 	type RedisSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage, type SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageAdapter,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
 import { byteSize, Longest, recordClient } from "./longest-value";
@@ -89,13 +92,17 @@ export class MemoryWindowFileStorage extends FileSessionStorage {
 		const openSpy = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
 			const handle = await open(...args);
 			if (args[0] === file) {
+				// The storage reads a range by positioned reads into its own buffer; count what each one returns.
 				const read = handle.read.bind(handle);
-				const spy = vi.spyOn(handle, "read").mockImplementation(async (...readArgs) => {
-					const result = await read(...readArgs);
-					returnedBytes += result.bytesRead;
-					return result;
+				Object.defineProperty(handle, "read", {
+					configurable: true,
+					value: async (buffer: Uint8Array, offset: number, length: number, position: number) => {
+						const result = await read(buffer, offset, length, position);
+						returnedBytes += result.bytesRead;
+						return result;
+					},
 				});
-				restoreReads.push(() => spy.mockRestore());
+				restoreReads.push(() => Reflect.deleteProperty(handle, "read"));
 			}
 			return handle;
 		});
@@ -122,8 +129,14 @@ export class MemoryWindowFileStorage extends FileSessionStorage {
 
 	override readChunks(file: string, fromByte?: number): AsyncIterable<Uint8Array>;
 	override readChunks(file: string, fromByte: number, view: "stored", maxBytes?: number): AsyncIterable<Uint8Array>;
-	override async *readChunks(file: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<Uint8Array> {
-		const chunks = view === "stored" ? super.readChunks(file, fromByte, view, maxBytes) : super.readChunks(file, fromByte);
+	override async *readChunks(
+		file: string,
+		fromByte = 0,
+		view?: "stored",
+		maxBytes?: number,
+	): AsyncIterable<Uint8Array> {
+		const chunks =
+			view === "stored" ? super.readChunks(file, fromByte, view, maxBytes) : super.readChunks(file, fromByte);
 		let streamed = 0;
 		try {
 			for await (const chunk of chunks) {
@@ -140,11 +153,12 @@ export class MemoryWindowFileStorage extends FileSessionStorage {
 	}
 }
 
-export type MemoryStoreKind = "file" | "redis" | "sqlite" | "postgres";
+export type MemoryStoreKind = "file" | "redis" | "sqlite" | "postgres" | "mysql";
 export const MEMORY_STORES: ReadonlyArray<{ kind: MemoryStoreKind; url?: string }> = [
 	{ kind: "file" },
 	{ kind: "sqlite", url: "sqlite" },
 	{ kind: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
+	{ kind: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
 	{ kind: "redis", url: process.env.OMP_TEST_REDIS_URL },
 ];
 
@@ -155,7 +169,7 @@ export interface MemoryWindowStore {
 	close(): Promise<void>;
 }
 
-/** A real disposable store; PostgreSQL and Redis are supplied by the test job, never started by a test. */
+/** A real disposable store; PostgreSQL, MySQL and Redis are supplied by the test job, never started by a test. */
 export async function memoryWindowStore(kind: MemoryStoreKind, url?: string): Promise<MemoryWindowStore> {
 	const counter = new MemoryReadCounter();
 	const name = `omp_mw_${process.pid}_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -178,7 +192,7 @@ export async function memoryWindowStore(kind: MemoryStoreKind, url?: string): Pr
 				if (typeof method !== "function") return method;
 				return async (...args: unknown[]) => {
 					const answer: unknown = await Reflect.apply(method, object, args);
-					counter.record(answer, property === "getrange" || (property === "send" && args[0] === "GETRANGE"));
+					counter.record(answer);
 					return answer;
 				};
 			},
@@ -196,11 +210,19 @@ export async function memoryWindowStore(kind: MemoryStoreKind, url?: string): Pr
 		};
 	}
 	const dir = kind === "sqlite" ? TempDir.createSync("@omp-memory-window-sqlite-") : undefined;
-	if (!dir && !url) throw new Error("A disposable PostgreSQL URL is required");
+	if (!dir && !url) throw new Error(`A disposable ${kind === "mysql" ? "MySQL" : "PostgreSQL"} URL is required`);
 	const client = new SQL(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url!);
-	const wrapped = recordClient(client, new Longest(), undefined, (query, rows) => counter.record(rows, query.includes("range_bytes")));
+	// Only the rows' values: a result array also carries its command tag ("SELECT"), which is no returned payload.
+	const wrapped = recordClient(client, new Longest(), undefined, (query, rows) =>
+		counter.record([...rows], query.includes("range_bytes")),
+	);
 	const leaseTable = `${name}_leases`;
-	const storage = await SqlSessionStorage.create({ client: wrapped, adapter: kind as SqlSessionStorageAdapter, table: name, leaseTable });
+	const storage = await SqlSessionStorage.create({
+		client: wrapped,
+		adapter: kind as SqlSessionStorageAdapter,
+		table: name,
+		leaseTable,
+	});
 	return {
 		storage,
 		counter,

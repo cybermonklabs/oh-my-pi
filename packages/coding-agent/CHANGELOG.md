@@ -116,6 +116,7 @@
 - Shared inherited skill lists across in-thread subagents to reduce memory retained by kept-alive subagents ([#20857](https://github.com/can1357/oh-my-pi/pull/20857) by [@sjawhar](https://github.com/sjawhar))
 - `before_agent_start` also fires, with `reason: "wake"` and an empty `prompt`, before a run that a message starts rather than a prompt: an agent-attributed custom message sent with `triggerTurn`, an IRC wake, a background result such as an async job's, or a batch of agent messages that starts a run. Its `systemPrompt` applies to that run and its `message` is ignored, so an extension's system prompt is in every request from the first, in a resumed process too, and a run started by a message no longer makes the provider write the whole prompt to its cache again
 - An abort no longer waits for a `before_agent_start` handler that is still running, for a prompt or for a run a message starts: the turn's preparation ends at once, and the handler's dialogs and side turns are cancelled, while a tool it registered is kept
+- Compaction resume records are format version 3: the usage totals' record of what they counted (each reply's or side call's origin, so a copy of it is not billed twice) is packed at about 3.4 bytes an origin instead of about 6.8, so a long session's record grows more slowly with its history and stays further from its 256 KiB cap. A version 2 record is refused, and that session's next resume reads its whole transcript once; its next compaction writes a version 3 record.
 
 ### Fixed
 
@@ -175,7 +176,7 @@
 - Partial resumes can read older history with damaged lines: the first history read discovers the damage, reads the file in full, and recovers the entries a full open would keep when the original open window and header still match.
 - A compaction's resume record now holds each completed reply as the session file stores it, so a resume from the record reads the same memory transcript as a full read of the session.
 - Hindsight and Mnemopi recall and retention read their older memory windows without loading history from background hooks. A refused read is reported without advancing retention or persisting a recall, and turns continue; a record/transcript disagreement reports a defect and uses one operation-local full read. Hindsight's first full-session retain reads the complete transcript into its own cache rather than the running manager.
-- Custom session storage needs `readBytesRange` (or an indexed backend's `readRange`) for partial opens, in addition to chunked reads. File, SQLite, PostgreSQL and Redis implement physically clamped stored-byte ranges; older custom backends remain supported through complete opens.
+- Custom session storage needs `readBytesRange` (or an indexed backend's `readRange`) for partial opens, in addition to chunked reads. File, SQLite, PostgreSQL and MySQL implement physically clamped stored-byte ranges; Redis sessions and older custom backends open complete transcripts.
 - Partial resumes no longer decompress and validate every unchanged reducer state again for each reader.
 - Message-deduplication state no longer crowds entry ids out of compaction resume records in long sessions.
 - Hidden session-stop continuations no longer crowd entry ids out of compaction resume records in long sessions.

@@ -31,6 +31,23 @@ import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-rec
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
 export const RESUME_RECORD_MAX_BYTES = 256 * 1024;
 
+/**
+ * Most bytes a record grows by for each entry of the window its states keep (`core.memory-transcript`'s journal): a
+ * window entry is a frame of its id, stored line range, body digest, role and flag, and never its body. Measured: about
+ * 91 bytes each.
+ */
+export const RESUME_RECORD_WINDOW_ENTRY_BYTES = 128;
+
+/**
+ * Most bytes a record grows by, on average, for each entry before its cut, measured from 1,000 to 10,000 such entries:
+ * the id set gives each id {@link ID_FILTER_BITS_PER_ID} bits in filters that each double the one before (2.67 bytes
+ * an entry measured over that range), and `core.usage` stores each usage origin in at most `USAGE_ORIGIN_STORED_BYTES`
+ * (session-usage.ts), about half the entries being replies or side calls. `core.turn-persistence`'s two fixed-size
+ * filters grow as they fill, up to `TURN_PERSISTENCE_STORED_MAX_BYTES` (turn-persistence.ts): one fixed allowance for
+ * the record, not a cost per entry.
+ */
+export const RESUME_RECORD_PRE_CUT_ENTRY_BYTES = 6;
+
 /** What {@link buildResumeRecord} reads. */
 export interface ResumeRecordSource {
 	/** The id of the session the record is for, as its header names it. */
@@ -138,14 +155,22 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	for (let index = from; index < cut.fileIndex; index++) {
 		const entry = entries[index]!;
 		if (entry.type !== "custom") continue;
-		const targets = (isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ?? toolResultPruneTargets(entry);
+		const targets =
+			(isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ??
+			toolResultPruneTargets(entry);
 		if (targets.length === 0) continue;
-		const afterCutIds = afterCut ??= new Set([source.compaction.id, ...entries.slice(cut.fileIndex).map(candidate => candidate.id)]);
+		const afterCutIds = (afterCut ??= new Set([
+			source.compaction.id,
+			...entries.slice(cut.fileIndex).map(candidate => candidate.id),
+		]));
 		if (targets.some(id => afterCutIds.has(id))) {
-			logger.warn("Compaction written without its resume record: a pre-cut mutation targets an entry at or after the cut", {
-				entryId: entry.id,
-				compactionId: source.compaction.id,
-			});
+			logger.warn(
+				"Compaction written without its resume record: a pre-cut mutation targets an entry at or after the cut",
+				{
+					entryId: entry.id,
+					compactionId: source.compaction.id,
+				},
+			);
 			return undefined;
 		}
 	}

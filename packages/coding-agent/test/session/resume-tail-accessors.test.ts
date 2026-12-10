@@ -1,4 +1,6 @@
 import { describe, expect, it } from "bun:test";
+import { memoryTranscriptReducer, memoryTranscriptWindow } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
+import { extractMessagesFrom } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -6,6 +8,7 @@ import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-st
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	deterministic,
+	FIXED_NOW,
 	FullReadStorage,
 	generateEveryKindSession,
 	openAgentSession,
@@ -37,7 +40,16 @@ const METADATA: Record<string, true> = {
 	getTaskSiblingCandidate: true,
 };
 
+// A reader may answer asynchronously (`readReducerWindow`, `readFullRetentionMessages`); the census compares what it
+// resolves to.
 type Read = (manager: SessionManager) => unknown;
+
+/**
+ * The recall turns the window reader's census case asks for: more user turns than the every-kind session holds from
+ * its newest compaction's cut on (about 15), fewer than that and the six before the cut that the bounded memory state
+ * keeps by the default settings, so a partial open reads the older bodies by their stored ranges.
+ */
+const WINDOW_RECALL_TURNS = 18;
 
 // Turn iterators and maps into the values their consumers actually read.
 const REDUCED: Record<string, Read> = {
@@ -50,7 +62,22 @@ const REDUCED: Record<string, Read> = {
 	getConversationTip: manager => manager.getConversationTip(),
 	getLeafEntry: manager => manager.getLeafEntry(),
 	getBranchFromCut: manager => manager.getBranchFromCut(),
+	// The branch as far back as the manager holds it, never fenced: a partial open holds fewer entries before the cut
+	// by design, and each ends with the branch from the cut.
+	getLoadedBranch: manager => manager.getLoadedBranch().slice(-manager.getBranchFromCut().length),
 	buildTranscriptSinceCompaction: manager => manager.buildTranscriptSinceCompaction(),
+	// A read time after the records were built, the same for both opens: the answer's document time is the read's.
+	readReducerWindow: manager =>
+		manager.readReducerWindow(
+			memoryTranscriptReducer,
+			{ recallTurns: WINDOW_RECALL_TURNS, resolveAppendResults: true, resolveDocuments: true },
+			memoryTranscriptWindow,
+			FIXED_NOW + 24 * 60 * 60_000,
+		),
+	// The messages a full-session Hindsight retain sends, as it extracts them (`hindsight/state.ts`). Its resident tail
+	// and their versions are the manager's own loaded entries, which a partial open holds fewer of by design.
+	readFullRetentionMessages: async manager =>
+		extractMessagesFrom((await manager.readFullRetentionMessages()).messages, 0),
 };
 
 describe("partial session entry-accessor census", () => {
@@ -99,18 +126,18 @@ describe("partial session entry-accessor census", () => {
 				});
 				try {
 					expect(manager.isHistoryLoaded(), name).toBe(false);
-					const expected = JSON.stringify(read(full));
+					const expected = JSON.stringify(await read(full));
 					const fences = SessionManager.historyFenceHits.total;
 					if (mustFence) {
 						expect(() => read(manager), name).toThrow(SessionHistoryNotLoadedError);
 						expect(SessionManager.historyFenceHits.total - fences, name).toBe(1);
 						await manager.loadHistory();
 					} else {
-						expect(JSON.stringify(read(manager)), name).toBe(expected);
+						expect(JSON.stringify(await read(manager)), name).toBe(expected);
 						expect(manager.isHistoryLoaded(), name).toBe(false);
 						expect(SessionManager.historyFenceHits.total - fences, name).toBe(0);
 					}
-					expect(JSON.stringify(read(manager)), name).toBe(expected);
+					expect(JSON.stringify(await read(manager)), name).toBe(expected);
 				} finally {
 					await manager.close();
 				}

@@ -1101,7 +1101,10 @@ export async function visitEntriesFromFileStream(
 export function visitEntriesFromChunksSync(
 	chunks: Iterable<Uint8Array>,
 	visit: (entry: FileEntry) => void | boolean,
-	options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk" | "onStoredChunk" | "markedRecords"> & {
+	options: Pick<
+		VisitEntriesFromFileStreamOptions,
+		"onMalformedRecord" | "onChunk" | "onStoredChunk" | "markedRecords"
+	> & {
 		title?: SessionTitleUpdate;
 	} = {},
 ): SessionTitleUpdate | undefined {

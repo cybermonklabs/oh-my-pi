@@ -78,8 +78,9 @@ describe("a completed reply before a compaction's cut", () => {
 		const transient = { ...earlier, message: { ...storedEarlier.message, errorId: 0 } } as SessionEntry;
 		expect(memoryTranscriptBodyDigest(transient)).not.toBe(memoryTranscriptBodyDigest(earlier));
 		const stored = await storedRecords(sessionManager);
-		const earlierAt = stored.findIndex(entry => entry.id === earlierId);
-		const cutAt = stored.findIndex(entry => entry.id === compaction.resume!.cutEntryId);
+		// The title slot line has no id.
+		const earlierAt = stored.findIndex(entry => "id" in entry && entry.id === earlierId);
+		const cutAt = stored.findIndex(entry => "id" in entry && entry.id === compaction.resume!.cutEntryId);
 		expect(earlierAt).toBeGreaterThanOrEqual(0);
 		expect(cutAt).toBeGreaterThanOrEqual(0);
 		expect(earlierAt).toBeLessThan(cutAt);
@@ -97,16 +98,26 @@ describe("a completed reply before a compaction's cut", () => {
 		const ranges = vi.spyOn(partialStorage, "readBytesRange");
 		try {
 			const query = { recallTurns: 2 };
-			const expected = fullReadSessionReducer(memoryTranscriptReducer, full.getEntries(), full.getBranch(), Date.now(), query);
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				Date.now(),
+				query,
+			);
 			const answer = await readMemoryTranscript(partial, query);
 			expect(answer.recallMessages).toEqual(expected.recallMessages);
-			expect(answer.recallMessages).toContainEqual(expect.objectContaining({
-				role: "assistant",
-				content: expect.stringContaining("An earlier answer."),
-			}));
+			expect(answer.recallMessages).toContainEqual(
+				expect.objectContaining({
+					role: "assistant",
+					content: expect.stringContaining("An earlier answer."),
+				}),
+			);
 			expect(ranges.mock.calls.length).toBeGreaterThan(0);
 			expect(chunks).not.toHaveBeenCalled();
-			expect(warn.mock.calls.filter(([, detail]) => isRecord(detail) && detail.reducer === memoryTranscriptReducer.id)).toEqual([]);
+			expect(
+				warn.mock.calls.filter(([, detail]) => isRecord(detail) && detail.reducer === memoryTranscriptReducer.id),
+			).toEqual([]);
 			expect(partial.isHistoryLoaded()).toBe(false);
 		} finally {
 			warn.mockRestore();

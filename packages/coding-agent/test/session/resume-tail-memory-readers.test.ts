@@ -1,7 +1,11 @@
 /** Real partial opens exercise the memory readers, exact stored ranges, refusal/retry, and concurrent appends. */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { appendDocumentId, persistAppendClaim, persistAppendMarker } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
+import {
+	appendDocumentId,
+	persistAppendClaim,
+	persistAppendMarker,
+} from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import {
 	MEMORY_TRANSCRIPT_RANGE_LIMIT,
 	memoryTranscriptReducer,
@@ -12,18 +16,42 @@ import {
 } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { persistRetainedThrough, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import { loadMnemopi, loadMnemopiCore, MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import {
+	loadMnemopi,
+	loadMnemopiCore,
+	MnemopiSessionState,
+	setMnemopiSessionState,
+} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { decodeReducerState, encodeReducerState, fullReadSessionReducer, readSessionReducer, registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import {
+	decodeReducerState,
+	encodeReducerState,
+	fullReadSessionReducer,
+	readSessionReducer,
+	registerSessionReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { loadSessionReducers } from "@oh-my-pi/pi-coding-agent/session/session-reducer-loaders";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
-import { assistantMessage, FakeBank, Process, retainScope, startClock, stopClock, transcriptOf } from "../hindsight-retain-harness";
-import { installMemoryTranscript, MEMORY_STORES, memoryWindowStore, type MemoryWindowStore } from "../helpers/memory-window-store";
+import {
+	assistantMessage,
+	FakeBank,
+	Process,
+	retainScope,
+	startClock,
+	stopClock,
+	transcriptOf,
+} from "../hindsight-retain-harness";
+import {
+	installMemoryTranscript,
+	MEMORY_STORES,
+	memoryWindowStore,
+	type MemoryWindowStore,
+} from "../helpers/memory-window-store";
 import { entriesReader, recordTail } from "./reducer-readers";
 import { openAgentSession } from "./resume-tail-fixture";
 
@@ -42,11 +70,14 @@ beforeAll(() => {
 	if (!requireAllStores) return;
 	const present = {
 		postgres: Boolean(process.env.OMP_TEST_SQL_POSTGRES_URL?.trim()),
+		mysql: Boolean(process.env.OMP_TEST_SQL_MYSQL_URL?.trim()),
 		redis: Boolean(process.env.OMP_TEST_REDIS_URL?.trim()),
 	};
 	console.log(`MEMORY_REQUIRED_STORES_POST_SCRUB ${JSON.stringify(present)}`);
-	if (!present.postgres || !present.redis) {
-		throw new Error("Four-store verification requires isolated OMP_TEST_SQL_POSTGRES_URL and OMP_TEST_REDIS_URL in the test process after the runner scrub");
+	if (!present.postgres || !present.mysql || !present.redis) {
+		throw new Error(
+			"All-store verification requires isolated OMP_TEST_SQL_POSTGRES_URL, OMP_TEST_SQL_MYSQL_URL and OMP_TEST_REDIS_URL in the test process after the runner scrub",
+		);
 	}
 });
 afterAll(() => {
@@ -71,7 +102,8 @@ afterEach(async () => {
 function settingsFor(engine: Engine): Record<string, unknown> {
 	return {
 		"memory.backend": engine === "mnemopi" ? "mnemopi" : "hindsight",
-		"hindsight.retainMode": engine === "hindsight-full-session" ? "full-session" : engine === "hindsight-append" ? "append" : "last-turn",
+		"hindsight.retainMode":
+			engine === "hindsight-full-session" ? "full-session" : engine === "hindsight-append" ? "append" : "last-turn",
 		"hindsight.retainEveryNTurns": 2,
 		"hindsight.retainOverlapTurns": 0,
 		"hindsight.recallContextTurns": 3,
@@ -93,10 +125,20 @@ function question(turn: number): string {
 
 function turn(manager: SessionManager, number: number): { user: string; result: string; answer: string } {
 	const user = manager.appendMessage({ role: "user", content: question(number), timestamp: Date.now() });
-	manager.appendMessage(assistantMessage([{ type: "toolCall", id: `read-${number}`, name: "read", arguments: { path: `file-${number}.txt` } }], "toolUse"));
+	manager.appendMessage(
+		assistantMessage(
+			[{ type: "toolCall", id: `read-${number}`, name: "read", arguments: { path: `file-${number}.txt` } }],
+			"toolUse",
+		),
+	);
 	const result = manager.appendMessage({
-		role: "toolResult", toolCallId: `read-${number}`, toolName: "read", content: [{ type: "text", text: `tool result ${number}` }],
-		details: {}, isError: false, timestamp: Date.now(),
+		role: "toolResult",
+		toolCallId: `read-${number}`,
+		toolName: "read",
+		content: [{ type: "text", text: `tool result ${number}` }],
+		details: {},
+		isError: false,
+		timestamp: Date.now(),
 	});
 	const answer = manager.appendMessage(assistantMessage([{ type: "text", text: `answer ${number}` }], "stop"));
 	return { user, result, answer };
@@ -117,37 +159,80 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 	const dir = directory();
 	const storage = new FileSessionStorage();
 	let manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
-	manager.appendSessionInit({ systemPrompt: "system", task: "task", tools: ["read"] });
+	manager.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read"] });
 	manager.appendModelChange("anthropic/claude-sonnet-4-6");
 	const scope = retainScope();
 	if (mutation && mutation !== "patch-u5") {
-		manager.appendCustomEntry(mutation === "prune-u4" ? "tool_result_prune" : "entry_patch", mutation === "prune-u4"
-			? { results: [{ entryId: TARGET, notice: "U4 result pruned before the cut", prunedAt: Date.now() }] }
-			: { patches: [{ entryId: TARGET, message: { content: [{ type: "text", text: mutation === "forward-u5" ? "forward U5 target" : "patched U4 target" }] } }] });
+		// A session's first write is whole, and a whole write folds each `entry_patch` into its target's line: this
+		// placeholder names no entry yet, so the record would be stored empty. On disk first, it is appended as is.
+		await manager.ensureOnDisk();
+		manager.appendCustomEntry(
+			mutation === "prune-u4" ? "tool_result_prune" : "entry_patch",
+			mutation === "prune-u4"
+				? { results: [{ entryId: TARGET, notice: "U4 result pruned before the cut", prunedAt: Date.now() }] }
+				: {
+						patches: [
+							{
+								entryId: TARGET,
+								message: {
+									content: [
+										{
+											type: "text",
+											text: mutation === "forward-u5" ? "forward U5 target" : "patched U4 target",
+										},
+									],
+								},
+							},
+						],
+					},
+		);
 	}
 	// These bytes precede every window. A range reader must skip them, including on SQL append-part stores.
-	for (let index = 0; index < 4; index++) manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+	for (let index = 0; index < 4; index++)
+		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
 	const turns: Fixture["turns"] = [];
 	let seedText = "";
 	for (let number = 1; number <= 5; number++) {
 		turns.push(turn(manager, number));
 		if (number === 4 && mutation === "patch-u5") {
-			manager.appendCustomEntry("entry_patch", { patches: [{ entryId: TARGET, message: { content: [{ type: "text", text: "patched U4 target" }] } }] });
+			manager.appendCustomEntry("entry_patch", {
+				patches: [{ entryId: TARGET, message: { content: [{ type: "text", text: "patched U4 target" }] } }],
+			});
 		}
 		if (number !== 2) continue;
-		seedText = transcriptOf([["user", question(1)], ["assistant", "answer 1"], ["user", question(2)], ["assistant", "answer 2"]]);
+		seedText = transcriptOf([
+			["user", question(1)],
+			["assistant", "answer 1"],
+			["user", question(2)],
+			["assistant", "answer 2"],
+		]);
 		if (engine === "hindsight-last-turn") persistRetainedThrough(manager, scope, turns[1]!.answer, Date.now());
 		if (engine === "hindsight-append") {
 			const document = appendDocumentId(manager.getSessionId(), scope);
 			const operation = crypto.randomUUID();
 			persistAppendClaim(manager, {
-				version: 1, scopeCodes: toCodes(scope), documentCodes: toCodes(document), operationCodes: toCodes(operation),
-				lastEntryCodes: toCodes(turns[1]!.answer), firstEntryCodes: toCodes(turns[0]!.user), replace: false,
-				parts: [seedText], sourceTime: Date.now(), sessionIdCodes: toCodes(manager.getSessionId()), metadata: {}, entities: [],
+				version: 1,
+				scopeCodes: toCodes(scope),
+				documentCodes: toCodes(document),
+				operationCodes: toCodes(operation),
+				lastEntryCodes: toCodes(turns[1]!.answer),
+				firstEntryCodes: toCodes(turns[0]!.user),
+				replace: false,
+				parts: [seedText],
+				sourceTime: Date.now(),
+				sessionIdCodes: toCodes(manager.getSessionId()),
+				metadata: {},
+				entities: [],
 			});
 			persistAppendMarker(manager, {
-				version: 1, scopeCodes: toCodes(scope), documentCodes: toCodes(document), lastEntryCodes: toCodes(turns[1]!.answer),
-				lastOperationCodes: toCodes(operation), openOperationCodes: [], replaceNext: false, refused: false,
+				version: 1,
+				scopeCodes: toCodes(scope),
+				documentCodes: toCodes(document),
+				lastEntryCodes: toCodes(turns[1]!.answer),
+				lastOperationCodes: toCodes(operation),
+				openOperationCodes: [],
+				replaceNext: false,
+				refused: false,
 			});
 		}
 	}
@@ -156,7 +241,8 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 	if (!file) throw new Error("Expected the source session to be stored");
 	if (mutation) {
 		await manager.close();
-		const target = mutation === "prune-u4" ? turns[3]!.result : mutation === "forward-u5" ? turns[4]!.user : turns[3]!.user;
+		const target =
+			mutation === "prune-u4" ? turns[3]!.result : mutation === "forward-u5" ? turns[4]!.user : turns[3]!.user;
 		const stored = await Bun.file(file).text();
 		await storage.writeText(file, stored.replace(TARGET, target));
 		manager = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
@@ -172,14 +258,29 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 		admissions.generated++;
 		if (!compaction.resume) admissions.rejected++;
 	}
-	return { dir, file, bytes, compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry, turns, seedText, scope };
+	return {
+		dir,
+		file,
+		bytes,
+		compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry,
+		turns,
+		seedText,
+		scope,
+	};
 }
 
-async function pair(data: Fixture, store: MemoryWindowStore): Promise<{ partial: SessionManager; full: SessionManager }> {
+async function pair(
+	data: Fixture,
+	store: MemoryWindowStore,
+): Promise<{ partial: SessionManager; full: SessionManager }> {
 	await installMemoryTranscript(store, data.bytes);
 	const partial = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
 	cleanup.push(() => partial.close());
-	const full = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+	// File storage allows one writer per session id in a process, so a file-backed reference that writes first would
+	// move the partial session's next write to a sibling. Memory storage reads the same bytes whole and claims nothing.
+	const reference = new MemorySessionStorage();
+	await reference.writeText(data.file, await Bun.file(data.file).text());
+	const full = await SessionManager.open(data.file, data.dir.path(), reference, { suppressBreadcrumb: true });
 	cleanup.push(() => full.close());
 	await full.loadHistory();
 	expect(partial.isHistoryLoaded()).toBe(false);
@@ -204,16 +305,36 @@ interface MnemopiProcess {
 
 function mnemopi(manager: SessionManager): MnemopiProcess {
 	const dir = directory();
-	const settings = Settings.isolated({ ...settingsFor("mnemopi"), "mnemopi.scoping": "global", "mnemopi.dbPath": dir.join("memory.db"), "mnemopi.noEmbeddings": true, "mnemopi.llmMode": "none" });
+	const settings = Settings.isolated({
+		...settingsFor("mnemopi"),
+		"mnemopi.scoping": "global",
+		"mnemopi.dbPath": dir.join("memory.db"),
+		"mnemopi.noEmbeddings": true,
+		"mnemopi.llmMode": "none",
+	});
 	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	const session = {
-		sessionId: manager.getSessionId(), settings, sessionManager: manager,
+		sessionId: manager.getSessionId(),
+		settings,
+		sessionManager: manager,
 		modelRegistry: { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined },
-		getXdevToolEntries: () => [], getHindsightSessionState: () => undefined, emitNotice: () => {},
-		subscribe: (listener: (event: AgentSessionEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); },
-		refreshBaseSystemPrompt: async () => {}, isDisposed: false, addDisposer: () => {},
+		getXdevToolEntries: () => [],
+		getHindsightSessionState: () => undefined,
+		emitNotice: () => {},
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+		refreshBaseSystemPrompt: async () => {},
+		isDisposed: false,
+		addDisposer: () => {},
 	} as unknown as AgentSession;
-	const state = new MnemopiSessionState({ sessionId: manager.getSessionId(), config: loadMnemopiConfig(settings, dir.path()), session, lastRetainedTurn: 2 });
+	const state = new MnemopiSessionState({
+		sessionId: manager.getSessionId(),
+		config: loadMnemopiConfig(settings, dir.path()),
+		session,
+		lastRetainedTurn: 2,
+	});
 	setMnemopiSessionState(session, state);
 	const started = vi.spyOn(state, "maybeRecallOnAgentStart");
 	const ended = vi.spyOn(state, "maybeRetainOnAgentEnd");
@@ -246,22 +367,38 @@ async function reader(engine: Engine, manager: SessionManager, data: Fixture) {
 		const query = vi.spyOn(state, "collectScopedRecallResults");
 		const retain = vi.spyOn(state, "rememberInScope");
 		return {
-			state, recall: (prompt: string) => state.beforeAgentStartPrompt(prompt),
-			retain: () => binding.end(), position: () => state.lastRetainedTurn,
+			state,
+			recall: (prompt: string) => state.beforeAgentStartPrompt(prompt),
+			retain: () => binding.end(),
+			position: () => state.lastRetainedTurn,
 			force: () => state.forceRetainCurrentSession({ extract: false }),
 			queries: () => query.mock.calls.map(([text]) => text),
-			transcripts: () => retain.mock.calls.filter(([, options]) => options?.source === "coding-agent-transcript").map(([text]) => typeof text === "string" ? text : text.content),
+			transcripts: () =>
+				retain.mock.calls
+					.filter(([, options]) => options?.source === "coding-agent-transcript")
+					.map(([text]) => (typeof text === "string" ? text : text.content)),
 		};
 	}
 	const bank = new FakeBank();
-	if (engine === "hindsight-append") bank.documents.set(appendDocumentId(manager.getSessionId(), data.scope), data.seedText);
-	const process = new Process(manager, bank, { retainMode: engine.slice("hindsight-".length) as "last-turn" | "append" | "full-session", retainEveryNTurns: 2, retainOverlapTurns: 0, recallContextTurns: 3, recallMaxQueryChars: 100_000 });
+	if (engine === "hindsight-append")
+		bank.documents.set(appendDocumentId(manager.getSessionId(), data.scope), data.seedText);
+	// The harness config leaves recall off; these readers recall on the first turn, as `hindsight.autoRecall` does.
+	const process = new Process(manager, bank, {
+		autoRecall: true,
+		retainMode: engine.slice("hindsight-".length) as "last-turn" | "append" | "full-session",
+		retainEveryNTurns: 2,
+		retainOverlapTurns: 0,
+		recallContextTurns: 3,
+		recallMaxQueryChars: 100_000,
+	});
 	process.state.lastRetainedTurn = 2;
 	const query = vi.spyOn(bank, "recall");
 	cleanup.push(() => process.state.dispose());
 	return {
-		state: process.state, recall: (prompt: string) => process.state.beforeAgentStartPrompt(prompt),
-		retain: () => process.state.maybeRetainOnAgentEnd(), position: () => process.state.lastRetainedTurn,
+		state: process.state,
+		recall: (prompt: string) => process.state.beforeAgentStartPrompt(prompt),
+		retain: () => process.state.maybeRetainOnAgentEnd(),
+		position: () => process.state.lastRetainedTurn,
 		force: () => process.state.forceRetainCurrentSession(),
 		queries: () => query.mock.calls.map(([, text]) => text),
 		transcripts: () => bank.retains.map(request => request.transcript),
@@ -270,6 +407,44 @@ async function reader(engine: Engine, manager: SessionManager, data: Fixture) {
 
 for (const kind of MEMORY_STORES) {
 	const available = kind.kind === "file" || kind.kind === "sqlite" || kind.url !== undefined;
+	// Redis refreshes on read, so it resumes by a whole read and has no range read ("Resume from the newest
+	// compaction" in docs/session.md). The partial-open, byte-count and pre-cut patch cases run on the other stores.
+	if (kind.kind === "redis") {
+		describe.skipIf(!available && !requireAllStores)(`${kind.kind}: memory readers after a whole open`, () => {
+			for (const engine of ENGINES) {
+				it(`${engine} opens whole despite a usable record and answers as the full open does, with no range read`, async () => {
+					const data = await fixture(engine);
+					expect(data.compaction.resume).toBeDefined();
+					const store = await newStore(kind);
+					await installMemoryTranscript(store, data.bytes);
+					const opened = await SessionManager.open(store.target, undefined, store.storage, {
+						suppressBreadcrumb: true,
+					});
+					cleanup.push(() => opened.close());
+					expect(opened.isHistoryLoaded()).toBe(true);
+					// No backend range read, so indexed storage exposes none: no memory window can read a range.
+					expect(store.storage.readBytesRange).toBeUndefined();
+					const actual = await reader(engine, opened, data);
+					const full = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
+						suppressBreadcrumb: true,
+					});
+					cleanup.push(() => full.close());
+					await full.loadHistory();
+					const reference = await reader(engine, full, data);
+					await reference.recall(PROMPT);
+					await reference.retain();
+					await actual.recall(PROMPT);
+					await actual.retain();
+					expect(actual.queries()).toEqual(reference.queries());
+					expect(actual.queries().join("\n")).toContain("question 4:");
+					expect(actual.transcripts()).toEqual(reference.transcripts());
+					expect(actual.transcripts().join("\n")).toContain("answer 5");
+					expect(actual.position()).toBe(reference.position());
+				});
+			}
+		});
+		continue;
+	}
 	describe.skipIf(!available && !requireAllStores)(`${kind.kind}: memory readers after a real partial open`, () => {
 		for (const engine of ENGINES) {
 			it(`${engine} recalls the full open's older messages and preserves the open's own reads`, async () => {
@@ -278,16 +453,22 @@ for (const kind of MEMORY_STORES) {
 				const store = await newStore(kind);
 				await installMemoryTranscript(store, data.bytes);
 				store.counter.start();
-				const baseline = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
+				const baseline = await SessionManager.open(store.target, undefined, store.storage, {
+					suppressBreadcrumb: true,
+				});
 				const baselineReads = store.counter.stop();
 				expect(baseline.isHistoryLoaded()).toBe(false);
 				await baseline.close();
 				store.counter.start();
-				const partial = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
+				const partial = await SessionManager.open(store.target, undefined, store.storage, {
+					suppressBreadcrumb: true,
+				});
 				cleanup.push(() => partial.close());
 				const actual = await reader(engine, partial, data);
 				expect(store.counter.stop()).toEqual(baselineReads);
-				const full = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+				const full = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
 				cleanup.push(() => full.close());
 				await full.loadHistory();
 				const reference = await reader(engine, full, data);
@@ -355,7 +536,11 @@ for (const kind of MEMORY_STORES) {
 			const original = store.storage.readBytesRange!.bind(store.storage);
 			let held = false;
 			vi.spyOn(store.storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
-				if (!held) { held = true; arrived.resolve(); await release.promise; }
+				if (!held) {
+					held = true;
+					arrived.resolve();
+					await release.promise;
+				}
 				return original(file, start, bytes);
 			});
 			const load = vi.spyOn(partial, "loadHistory");
@@ -363,7 +548,9 @@ for (const kind of MEMORY_STORES) {
 			const warn = vi.spyOn(logger, "warn");
 			const pending = actual.start();
 			try {
-				expect(await Promise.race([arrived.promise.then(() => "reading"), pending.then(() => "settled")])).toBe("reading");
+				expect(await Promise.race([arrived.promise.then(() => "reading"), pending.then(() => "settled")])).toBe(
+					"reading",
+				);
 				turn(partial, 6);
 				await partial.flush();
 			} finally {
@@ -406,8 +593,21 @@ for (const kind of MEMORY_STORES) {
 				expect(data.compaction.resume).toBeDefined();
 				const store = await newStore(kind);
 				const { partial, full } = await pair(data, store);
-				const query = { scope: data.scope, append: { everyNTurns: 2, options: { cwd: data.dir.path(), excludePatterns: [], editMode: "replace" as never } }, documentId: appendDocumentId(partial.getSessionId(), data.scope) };
-				const expected = fullReadSessionReducer(memoryTranscriptReducer, full.getEntries(), full.getBranch(), Date.now(), query);
+				const query = {
+					scope: data.scope,
+					append: {
+						everyNTurns: 2,
+						options: { cwd: data.dir.path(), excludePatterns: [], editMode: "replace" as never },
+					},
+					documentId: appendDocumentId(partial.getSessionId(), data.scope),
+				};
+				const expected = fullReadSessionReducer(
+					memoryTranscriptReducer,
+					full.getEntries(),
+					full.getBranch(),
+					Date.now(),
+					query,
+				);
 				const warn = vi.spyOn(logger, "warn");
 				const ranges = vi.spyOn(store.storage, "readBytesRange");
 				const chunks = vi.spyOn(store.storage, "readChunks");
@@ -419,13 +619,31 @@ for (const kind of MEMORY_STORES) {
 					const result = full.getEntry(data.turns[3]!.result);
 					if (!result) throw new Error("Expected the independently loaded pruned result");
 					expect(JSON.stringify(result)).toContain("U4 result pruned before the cut");
-					const state = decodeReducerState(data.compaction.resume!.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
+					const state = decodeReducerState(
+						data.compaction.resume!.reducers,
+						memoryTranscriptReducer.id,
+					) as MemoryTranscriptState;
 					expect(state.items[result.id]?.digest).toBe(memoryTranscriptBodyDigest(result));
 				} else {
 					const named = answer.appendWindow!.find(entry => entry.entryId === data.turns[3]!.user);
 					expect(JSON.stringify(named)).toContain("patched U4 target");
 				}
-				expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
+				if (mutation === "patch-u5") {
+					// The patch's line follows the window's last line, so one exact read covers both, with no gap byte.
+					const state = decodeReducerState(
+						data.compaction.resume!.reducers,
+						memoryTranscriptReducer.id,
+					) as MemoryTranscriptState;
+					const first = state.journal.findIndex(entry => entry.id === data.turns[2]!.user);
+					const last = state.journal.findIndex(entry => entry.id === data.turns[3]!.answer);
+					const patch = state.mutations.find(item => item.targets.includes(data.turns[3]!.user));
+					if (first === -1 || last === -1 || !patch) throw new Error("Expected the record's window and patch");
+					const ids = [...state.journal.slice(first, last + 1).map(entry => entry.id), patch.id];
+					const stored = ids.reduce((sum, id) => sum + state.items[id]!.line!.bytes, 0);
+					expect(ranges.mock.calls.map(([, , requested]) => requested)).toEqual([stored]);
+				} else {
+					expect(ranges.mock.calls.length).toBeGreaterThanOrEqual(2);
+				}
 				expect(reads.perCallBytes).toEqual(ranges.mock.calls.map(([, , bytes]) => bytes));
 				expect(reads.bytes).toBeLessThan(100_000);
 				expect(chunks).not.toHaveBeenCalled();
@@ -449,7 +667,10 @@ for (const kind of MEMORY_STORES) {
 			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
 			chunks.mockClear();
 			ranges.mockClear();
-			for (const number of [6, 7]) { turn(partial, number); turn(full, number); }
+			for (const number of [6, 7]) {
+				turn(partial, number);
+				turn(full, number);
+			}
 			await reference.retain();
 			await actual.retain();
 			expect(actual.transcripts()).toEqual(reference.transcripts());
@@ -470,7 +691,9 @@ for (const kind of MEMORY_STORES) {
 			cleanup.push(() => opened.close());
 			expect(opened.isHistoryLoaded()).toBe(true);
 			const answer = await readMemoryTranscript(opened, { recallTurns: 3 });
-			expect(answer.recallMessages!.find(message => message.role === "user" && message.content === "forward U5 target")).toBeDefined();
+			expect(
+				answer.recallMessages!.find(message => message.role === "user" && message.content === "forward U5 target"),
+			).toBeDefined();
 		});
 	});
 }
@@ -485,12 +708,21 @@ describe("memory refusal and later delivery", () => {
 			const before = await store.storage.readText(store.target);
 			const warn = vi.spyOn(logger, "warn");
 			const original = store.storage.readBytesRange!.bind(store.storage);
-			vi.spyOn(store.storage, "readBytesRange").mockRejectedValueOnce(new Error("record-named body is temporarily unavailable")).mockImplementation(original);
+			vi.spyOn(store.storage, "readBytesRange")
+				.mockRejectedValueOnce(new Error("record-named body is temporarily unavailable"))
+				.mockImplementation(original);
 			await actual.retain();
 			expect(actual.position()).toBe(2);
 			expect(actual.transcripts()).toEqual([]);
 			expect(await store.storage.readText(store.target)).toBe(before);
-			expect(warn.mock.calls.some(([, detail]) => isRecord(detail) && typeof detail.error === "string" && detail.error.includes("record-named body is temporarily unavailable"))).toBe(true);
+			expect(
+				warn.mock.calls.some(
+					([, detail]) =>
+						isRecord(detail) &&
+						typeof detail.error === "string" &&
+						detail.error.includes("record-named body is temporarily unavailable"),
+				),
+			).toBe(true);
 			turn(partial, 6);
 			await actual.retain();
 			expect(actual.position()).toBe(6);
@@ -517,11 +749,21 @@ describe("memory refusal and later delivery", () => {
 			expect(actual.state.hasRecalledForFirstTurn).toBe(false);
 			expect(actual.position()).toBe(2);
 			expect(await store.storage.readText(store.target)).toBe(before);
-			expect(warn.mock.calls.some(([, detail]) => isRecord(detail) && typeof detail.error === "string" && detail.error.includes("recall body temporarily absent"))).toBe(true);
+			expect(
+				warn.mock.calls.some(
+					([, detail]) =>
+						isRecord(detail) &&
+						typeof detail.error === "string" &&
+						detail.error.includes("recall body temporarily absent"),
+				),
+			).toBe(true);
 			// The next turn can still be appended and delivered by the owning turn loop.
 			const next = turn(partial, 6);
 			await partial.flush();
-			expect(partial.getEntry(next.answer)).toMatchObject({ type: "message", message: { role: "assistant", stopReason: "stop" } });
+			expect(partial.getEntry(next.answer)).toMatchObject({
+				type: "message",
+				message: { role: "assistant", stopReason: "stop" },
+			});
 			expect(partial.readReducer(memoryTranscriptReducer, {}).userTurns).toBe(6);
 		});
 	}
@@ -537,7 +779,11 @@ describe("memory refusal and later delivery", () => {
 		const original = store.storage.readBytesRange!.bind(store.storage);
 		let held = false;
 		vi.spyOn(store.storage, "readBytesRange").mockImplementation(async (file, start, bytes) => {
-			if (!held) { held = true; arrived.resolve(); await release.promise; }
+			if (!held) {
+				held = true;
+				arrived.resolve();
+				await release.promise;
+			}
 			return original(file, start, bytes);
 		});
 		const current = SessionManager.inMemory(data.dir.path());
@@ -547,7 +793,9 @@ describe("memory refusal and later delivery", () => {
 		const first = actual.end();
 		let queued: Promise<void> | undefined;
 		try {
-			expect(await Promise.race([arrived.promise.then(() => "reading"), first.then(() => "settled")])).toBe("reading");
+			expect(await Promise.race([arrived.promise.then(() => "reading"), first.then(() => "settled")])).toBe(
+				"reading",
+			);
 			queued = actual.end();
 			Object.defineProperty(actual.state.session, "sessionManager", { value: current, configurable: true });
 			actual.state.setSessionId(current.getSessionId());
@@ -559,7 +807,10 @@ describe("memory refusal and later delivery", () => {
 		expect(remembered).not.toHaveBeenCalled();
 		await actual.end();
 		expect(remembered.mock.calls).toHaveLength(1);
-		expect(remembered.mock.calls[0]?.[1]?.metadata).toMatchObject({ session_id: current.getSessionId(), retained_through_user_turn: 2 });
+		expect(remembered.mock.calls[0]?.[1]?.metadata).toMatchObject({
+			session_id: current.getSessionId(),
+			retained_through_user_turn: 2,
+		});
 	});
 
 	for (const damage of ["digest", "line-start", "line-size", "entry-id"] as const) {
@@ -570,8 +821,10 @@ describe("memory refusal and later delivery", () => {
 			const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id) as MemoryTranscriptState;
 			const id = data.turns[3]!.user;
 			if (damage === "digest") state.items[id]!.digest = "0".repeat(64);
-			if (damage === "line-start") state.items[id]!.line = { ...state.items[id]!.line!, start: state.items[id]!.line!.start + 1 };
-			if (damage === "line-size") state.items[id]!.line = { ...state.items[id]!.line!, bytes: state.items[id]!.line!.bytes - 1 };
+			if (damage === "line-start")
+				state.items[id]!.line = { ...state.items[id]!.line!, start: state.items[id]!.line!.start + 1 };
+			if (damage === "line-size")
+				state.items[id]!.line = { ...state.items[id]!.line!, bytes: state.items[id]!.line!.bytes - 1 };
 			if (damage === "entry-id") {
 				const replacement = "not-the-stored-entry";
 				state.journal.find(entry => entry.id === id)!.id = replacement;
@@ -580,13 +833,25 @@ describe("memory refusal and later delivery", () => {
 			}
 			record.reducers.states[memoryTranscriptReducer.id] = encodeReducerState(state);
 			const rows = new TextDecoder().decode(data.bytes).split("\n");
-			const at = rows.findIndex(line => { try { return JSON.parse(line).id === data.compaction.id; } catch { return false; } });
+			const at = rows.findIndex(line => {
+				try {
+					return JSON.parse(line).id === data.compaction.id;
+				} catch {
+					return false;
+				}
+			});
 			rows[at] = JSON.stringify(data.compaction);
 			data.bytes = new TextEncoder().encode(rows.join("\n"));
 			const store = await newStore({ kind: "file" });
 			const { partial, full } = await pair(data, store);
 			const query = { recallTurns: 3 };
-			const expected = fullReadSessionReducer(memoryTranscriptReducer, full.getEntries(), full.getBranch(), Date.now(), query);
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				Date.now(),
+				query,
+			);
 			const warn = vi.spyOn(logger, "warn");
 			const chunks = vi.spyOn(store.storage, "readChunks");
 			const before = await store.storage.readText(store.target);
@@ -619,22 +884,45 @@ describe("SDK memory readers and range admission", () => {
 				"mnemopi.noEmbeddings": true,
 				"mnemopi.llmMode": "none",
 			});
-			const opened = await openAgentSession(store.target, data.dir.path(), store.storage, { sessionManager: partial, settings });
+			const opened = await openAgentSession(store.target, data.dir.path(), store.storage, {
+				sessionManager: partial,
+				settings,
+			});
 			cleanup.push(() => opened.close());
 			expect(partial.isHistoryLoaded()).toBe(false);
-			const position = partial.readReducer(memoryTranscriptReducer, { scope: data.scope, metadataOnly: true }).retained;
+			const position = partial.readReducer(memoryTranscriptReducer, {
+				scope: data.scope,
+				metadataOnly: true,
+			}).retained;
 			const warn = vi.spyOn(logger, "warn");
 			vi.spyOn(store.storage, "readBytesRange").mockRejectedValue(new Error("SDK recall body temporarily absent"));
 			await opened.session.prompt("Complete this new user turn despite the missing older memory.");
 			await opened.session.waitForIdle();
 			expect(opened.requests).toHaveLength(1);
 			const reply = opened.session.messages.findLast(message => message.role === "assistant");
-			expect(reply).toMatchObject({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "seen 1" }] });
-			expect(partial.readReducer(memoryTranscriptReducer, { scope: data.scope, metadataOnly: true }).retained).toEqual(position);
-			expect(warn.mock.calls.some(([, detail]) => isRecord(detail) && typeof detail.error === "string" && detail.error.includes("SDK recall body temporarily absent"))).toBe(true);
+			expect(reply).toMatchObject({
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "seen 1" }],
+			});
+			expect(
+				partial.readReducer(memoryTranscriptReducer, { scope: data.scope, metadataOnly: true }).retained,
+			).toEqual(position);
+			expect(
+				warn.mock.calls.some(
+					([, detail]) =>
+						isRecord(detail) &&
+						typeof detail.error === "string" &&
+						detail.error.includes("SDK recall body temporarily absent"),
+				),
+			).toBe(true);
 			await partial.flush();
 			const records = (await store.storage.readText(store.target))!.split("\n").flatMap(line => {
-				try { return [JSON.parse(line) as { type?: string; customType?: string }]; } catch { return []; }
+				try {
+					return [JSON.parse(line) as { type?: string; customType?: string }];
+				} catch {
+					return [];
+				}
 			});
 			expect(records.filter(entry => entry.type === "custom" && entry.customType === "memory_recall")).toEqual([]);
 			expect(partial.isHistoryLoaded()).toBe(false);
@@ -648,17 +936,25 @@ describe("SDK memory readers and range admission", () => {
 		const readBytesRange = store.storage.readBytesRange;
 		Object.defineProperty(store.storage, "readBytesRange", { value: undefined, configurable: true, writable: true });
 		const run = async () => {
-			const manager = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
+			const manager = await SessionManager.open(store.target, undefined, store.storage, {
+				suppressBreadcrumb: true,
+			});
 			try {
 				const state = await reader("mnemopi", manager, data);
 				await state.recall(PROMPT);
 				return { full: manager.isHistoryLoaded(), queries: state.queries() };
-			} finally { await manager.close(); }
+			} finally {
+				await manager.close();
+			}
 		};
 		const oldBackend = await run();
 		expect(oldBackend.full).toBe(true);
 		expect(oldBackend.queries.join("\n")).toContain("question 4:");
-		Object.defineProperty(store.storage, "readBytesRange", { value: readBytesRange, configurable: true, writable: true });
+		Object.defineProperty(store.storage, "readBytesRange", {
+			value: readBytesRange,
+			configurable: true,
+			writable: true,
+		});
 		const capableBackend = await run();
 		expect(capableBackend.full).toBe(false);
 		expect(capableBackend.queries).toEqual(oldBackend.queries);
@@ -674,14 +970,62 @@ describe("SDK memory readers and range admission", () => {
 		} finally {
 			registerSessionReducer(memoryTranscriptReducer, { settings: memoryTranscriptSettings });
 		}
-		const opened = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), { suppressBreadcrumb: true });
+		const opened = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
 		cleanup.push(() => opened.close());
+		await opened.admitHistory();
 		expect(opened.isHistoryLoaded()).toBe(true);
 		const query = { recallTurns: 3 };
 		const { all, tail, tailPath } = recordTail(opened, data.compaction.id);
-		expect(() => readSessionReducer(memoryTranscriptReducer, tail, tailPath, Date.now(), query, opened.getSessionId(), entriesReader(all))).toThrow(SessionHistoryNotLoadedError);
-		const expected = fullReadSessionReducer(memoryTranscriptReducer, opened.getEntries(), opened.getBranch(), Date.now(), query);
+		expect(() =>
+			readSessionReducer(
+				memoryTranscriptReducer,
+				tail,
+				tailPath,
+				Date.now(),
+				query,
+				opened.getSessionId(),
+				entriesReader(all),
+			),
+		).toThrow(SessionHistoryNotLoadedError);
+		const expected = fullReadSessionReducer(
+			memoryTranscriptReducer,
+			opened.getEntries(),
+			opened.getBranch(),
+			Date.now(),
+			query,
+		);
 		expect((await readMemoryTranscript(opened, query)).recallMessages).toEqual(expected.recallMessages);
+	});
+
+	it("refuses an older memory-transcript record at the SDK's own start, so a resumed role's first memory read answers as a full open", async () => {
+		// Without this refusal, a role resuming an older record would answer from a state it cannot read.
+		await initSettings("mnemopi");
+		loadSessionReducers();
+		registerSessionReducer({ ...memoryTranscriptReducer, version: 3 }, { settings: memoryTranscriptSettings });
+		let data: Fixture;
+		try {
+			data = await fixture("mnemopi");
+		} finally {
+			registerSessionReducer(memoryTranscriptReducer, { settings: memoryTranscriptSettings });
+		}
+		const store = await newStore({ kind: "file" });
+		const { partial, full } = await pair(data, store);
+		const opened = await openAgentSession(store.target, data.dir.path(), store.storage, { sessionManager: partial });
+		cleanup.push(() => opened.close());
+		expect(partial.isHistoryLoaded()).toBe(true);
+		const warn = vi.spyOn(logger, "warn");
+		const query = { recallTurns: 3 };
+		const expected = fullReadSessionReducer(
+			memoryTranscriptReducer,
+			full.getEntries(),
+			full.getBranch(),
+			Date.now(),
+			query,
+		);
+		expect((await readMemoryTranscript(partial, query)).recallMessages).toEqual(expected.recallMessages);
+		expect(defectCount(warn.mock.calls)).toBe(0);
 	});
 
 	it("counts a genuinely over-limit generated window as an omitted record, rather than a false partial admission", async () => {
@@ -690,8 +1034,17 @@ describe("SDK memory readers and range admission", () => {
 		const storage = new FileSessionStorage();
 		const manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
 		let cut = "";
+		// Persistence shortens any one string past 500,000 characters (`MAX_PERSIST_CHARS`, session-persistence.ts), so
+		// each turn's 800,000 characters go in two text blocks that the writer stores whole.
 		for (let number = 1; number <= 24; number++) {
-			cut = manager.appendMessage({ role: "user", content: `oversized window turn ${number}: ${"x".repeat(800_000)}`, timestamp: Date.now() });
+			cut = manager.appendMessage({
+				role: "user",
+				content: [
+					{ type: "text", text: `oversized window turn ${number}: ${"x".repeat(400_000)}` },
+					{ type: "text", text: "x".repeat(400_000) },
+				],
+				timestamp: Date.now(),
+			});
 			manager.appendMessage(assistantMessage([{ type: "text", text: `answer ${number}` }], "stop"));
 		}
 		const compactionId = manager.appendCompaction("large-window summary", undefined, cut, 100);
@@ -699,13 +1052,19 @@ describe("SDK memory readers and range admission", () => {
 		const compaction = manager.getEntry(compactionId);
 		const file = manager.getSessionFile();
 		if (compaction?.type !== "compaction" || !file) throw new Error("Expected the generated session");
-		expect((await storage.stat(file))!.size).toBeGreaterThan(MEMORY_TRANSCRIPT_RANGE_LIMIT);
+		expect(storage.statSync(file).size).toBeGreaterThan(MEMORY_TRANSCRIPT_RANGE_LIMIT);
 		expect(compaction.resume).toBeUndefined();
-		console.log(`MEMORY_RANGE_LIMIT ${JSON.stringify({ generated: 1, rejected: 1, bound: MEMORY_TRANSCRIPT_RANGE_LIMIT })}`);
+		console.log(
+			`MEMORY_RANGE_LIMIT ${JSON.stringify({ generated: 1, rejected: 1, bound: MEMORY_TRANSCRIPT_RANGE_LIMIT })}`,
+		);
 		await manager.close();
 		const opened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
 		cleanup.push(() => opened.close());
 		expect(opened.isHistoryLoaded()).toBe(true);
-		expect((await readMemoryTranscript(opened, { recallTurns: 1 })).recallMessages!.map(message => message.content.split(":")[0])).toEqual(["oversized window turn 24", "answer 24"]);
+		expect(
+			(await readMemoryTranscript(opened, { recallTurns: 1 })).recallMessages!.map(
+				message => message.content.split(":")[0],
+			),
+		).toEqual(["oversized window turn 24", "answer 24"]);
 	}, 120_000);
 });

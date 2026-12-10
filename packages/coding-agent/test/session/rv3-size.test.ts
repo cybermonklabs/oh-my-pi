@@ -7,16 +7,39 @@
  * The cap boundary uses fixed entry ids: a record of exactly
  * 262,144 bytes is written whole and without a warning, one of 262,145 is written without its id set, and one that is
  * over the cap without its id set is left out, each of the two with its warning; those sessions use fixed entry ids.
+ * The growth case writes sessions with 100, 1,000 and 10,000 entries before the cut and the same window, and one with
+ * 1,000 and a wider window, and holds each record's growth to the figures resume-record.ts states.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, setSystemTime, spyOn } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
-import { RESUME_RECORD_MAX_BYTES, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import {
+	RESUME_RECORD_MAX_BYTES,
+	RESUME_RECORD_PRE_CUT_ENTRY_BYTES,
+	RESUME_RECORD_WINDOW_ENTRY_BYTES,
+	readResumeRecord,
+} from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import type { CompactionEntry, ResumeRecord } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { readSessionReducer, registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import {
+	decodeReducerState,
+	readSessionReducer,
+	registerSessionReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	type PackedOrigins,
+	USAGE_ORIGIN_STORED_BYTES,
+	unpackOrigins,
+	usageReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import {
+	TURN_PERSISTENCE_STORED_MAX_BYTES,
+	turnPersistenceReducer,
+} from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
+import { logger, stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
 import { type RelayKinds, relayReads, relayReducer, relayRules, withRelayReducer } from "./resume-record-relay-kinds";
 
 const HOUR = 3_600_000;
@@ -261,4 +284,134 @@ describe("the cap the writer uses", () => {
 			"Compaction written without its resume record: the record passes its size cap",
 		]);
 	});
+});
+
+describe("the record's growth with the entries before its cut and with its window", () => {
+	/** The last turns before the cut: the window of the default memory settings (3 retain turns, 2 overlap, 1 more). */
+	const LAST_TURNS = 6;
+
+	/**
+	 * The record of a session written through `SessionManager` on file storage, so its window items carry their stored
+	 * line ranges as a production record's do, read back from its compaction's stored line: a model change,
+	 * request/reply pairs (each reply with usage, as a model's reply has), then {@link LAST_TURNS} last turns, each a
+	 * request, `toolCalls` tool calls with their results, and a reply; `beforeCut` entries in all before the kept
+	 * request the compaction keeps from.
+	 */
+	async function generatedRecord(beforeCut: number, toolCalls: number): Promise<ResumeRecord> {
+		using dir = TempDir.createSync("@omp-record-growth-");
+		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			manager.appendModelChange("anthropic/claude-opus-4-5");
+			await manager.ensureOnDisk();
+			const file = manager.getSessionFile()!;
+			const request = (content: string) => ({ role: "user" as const, content, timestamp: Date.now() });
+			const filler = beforeCut - 1 - LAST_TURNS * (2 + 2 * toolCalls);
+			for (let n = 0; n < filler; n++) {
+				manager.appendMessage(n % 2 === 0 ? request(`request ${n}`) : assistant(`reply ${n}`));
+			}
+			for (let turn = 0; turn < LAST_TURNS; turn++) {
+				manager.appendMessage(request(`last request ${turn}`));
+				for (let call = 0; call < toolCalls; call++) {
+					// An Anthropic-shaped tool call id.
+					const id = `toolu_${crypto.randomUUID().replaceAll("-", "").slice(0, 24)}`;
+					const calling: AssistantMessage = {
+						...assistant(`calling ${call}`),
+						content: [
+							{ type: "text", text: `calling ${call}` },
+							{ type: "toolCall", id, name: "read", arguments: { path: "notes.md" } },
+						],
+						stopReason: "toolUse",
+					};
+					manager.appendMessage(calling);
+					manager.appendMessage({
+						role: "toolResult",
+						toolCallId: id,
+						toolName: "read",
+						content: [{ type: "text", text: "the notes" }],
+						isError: false,
+						timestamp: Date.now(),
+					});
+				}
+				manager.appendMessage(assistant(`last reply ${turn}`));
+			}
+			// Every line is written, so the record's window items carry their stored ranges.
+			await manager.flush();
+			const kept = manager.appendMessage(request("kept"));
+			const compactionId = manager.appendCompaction("summary", undefined, kept, 10);
+			await manager.flush();
+			const stored = (await Bun.file(file).text())
+				.split("\n")
+				.filter(text => text.includes(compactionId))
+				.map(text => JSON.parse(text) as { type?: string; id?: string })
+				.find((entry): entry is CompactionEntry => entry.type === "compaction" && entry.id === compactionId);
+			if (!stored?.resume) throw new Error(`Expected the compaction of ${beforeCut} entries to carry its record`);
+			return stored.resume;
+		} finally {
+			await manager.close();
+		}
+	}
+
+	/**
+	 * What the case bounds of `record`, printed as one `RECORD_GROWTH` line as the measurement probe prints it: its
+	 * counts, its bytes, `core.turn-persistence`'s stored bytes, and `core.usage`'s origins with its stored bytes.
+	 */
+	function partsOf(point: string, record: ResumeRecord) {
+		const states: Record<string, { raw: number; stored: number }> = {};
+		for (const [id, stored] of Object.entries(record.reducers.states)) {
+			const raw = Bun.zstdDecompressSync(Buffer.from(stored, "base64")).byteLength;
+			states[id] = { raw, stored: Buffer.byteLength(stored, "utf8") };
+		}
+		const { journal } = decodeReducerState(record.reducers, memoryTranscriptReducer.id) as { journal: unknown[] };
+		const { origins: packed } = decodeReducerState(record.reducers, usageReducer.id) as { origins: PackedOrigins };
+		const origins = Object.keys(unpackOrigins(packed) ?? {}).length;
+		const parts = {
+			series: "generated",
+			point,
+			entriesBeforeCut: record.entryCount,
+			windowEntries: journal.length,
+			recordBytes: writerBytes(record),
+			idSet: { filters: record.ids?.filters.length ?? 0, bytes: record.ids ? writerBytes(record.ids) : 0 },
+			states,
+			usageOrigins: { count: origins, bytes: writerBytes(packed) },
+		};
+		console.log(`RECORD_GROWTH ${JSON.stringify(parts)}`);
+		return {
+			...parts,
+			filters: states[turnPersistenceReducer.id]!.stored,
+			usage: { origins, stored: states[usageReducer.id]!.stored },
+		};
+	}
+
+	it("keeps its growth within the stated figures, under a quarter of its cap at 10,000 entries", async () => {
+		// The clock moves, as a real session's does: an earlier case of this file left it fixed.
+		setSystemTime();
+		const at100 = partsOf("pre-cut-100", await generatedRecord(100, 0));
+		const at1000 = partsOf("pre-cut-1000", await generatedRecord(1_000, 0));
+		const at10000 = partsOf("pre-cut-10000", await generatedRecord(10_000, 0));
+		const wider = partsOf("window-tool-calls-4", await generatedRecord(1_000, 4));
+		// The pre-cut series keeps one window; the last pair varies the window with the entries before the cut fixed.
+		expect([at100.windowEntries, at10000.windowEntries]).toEqual([at1000.windowEntries, at1000.windowEntries]);
+		expect(wider.entriesBeforeCut).toBe(at1000.entriesBeforeCut);
+		expect(wider.windowEntries).toBeGreaterThan(at1000.windowEntries);
+		// The turn-persistence filters are one fixed allowance, within their stated maximum at every size.
+		for (const point of [at100, at1000, at10000, wider]) {
+			expect(point.filters).toBeLessThanOrEqual(TURN_PERSISTENCE_STORED_MAX_BYTES);
+		}
+		expect(wider.recordBytes - at1000.recordBytes).toBeLessThanOrEqual(
+			RESUME_RECORD_WINDOW_ENTRY_BYTES * (wider.windowEntries - at1000.windowEntries) +
+				(wider.filters - at1000.filters),
+		);
+		expect(at10000.recordBytes - at1000.recordBytes).toBeLessThanOrEqual(
+			RESUME_RECORD_PRE_CUT_ENTRY_BYTES * (at10000.entriesBeforeCut - at1000.entriesBeforeCut) +
+				TURN_PERSISTENCE_STORED_MAX_BYTES,
+		);
+		// `core.usage` keeps every origin, each in at most the bytes session-usage.ts states.
+		expect(at10000.usage.stored - at1000.usage.stored).toBeLessThanOrEqual(
+			USAGE_ORIGIN_STORED_BYTES * (at10000.usage.origins - at1000.usage.origins),
+		);
+		// Room for long sessions: a record past its cap means a full open on every resume.
+		expect(at10000.recordBytes).toBeLessThan(RESUME_RECORD_MAX_BYTES / 4);
+	}, 600_000);
 });

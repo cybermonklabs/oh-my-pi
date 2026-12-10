@@ -512,7 +512,8 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 				reach = Math.max(reach, Number(row.start_offset) + returned);
 			}
 		});
-		const storage = await SqlSessionStorage.create({ client });
+		// A synchronous call (`openWriter`) refuses a path the storage has not loaded, as every other case here loads it.
+		const storage = await createLoaded({ client });
 		const writer = storage.openWriter(path);
 		for (let n = 0; n < 6; n++) await writer.append(`${n}:${"😀".repeat(30_000 + n * 7)}\n`);
 		await writer.close();

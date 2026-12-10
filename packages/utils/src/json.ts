@@ -53,7 +53,8 @@ export function visitJsonlValueRanges<T>(
 		while (at < input.length) {
 			const code = typeof input === "string" ? input.charCodeAt(at) : input[at];
 			if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0xfeff) at++;
-			else if (typeof input !== "string" && code === 0xef && input[at + 1] === 0xbb && input[at + 2] === 0xbf) at += 3;
+			else if (typeof input !== "string" && code === 0xef && input[at + 1] === 0xbb && input[at + 2] === 0xbf)
+				at += 3;
 			else break;
 		}
 		const from = at;
@@ -63,12 +64,25 @@ export function visitJsonlValueRanges<T>(
 			for (at++; at < input.length; at++) {
 				const code = typeof input === "string" ? input.charCodeAt(at) : input[at];
 				if (code === 0x5c) at++;
-				else if (code === 0x22) { at++; break; }
+				else if (code === 0x22) {
+					at++;
+					break;
+				}
 			}
 		} else if (typeof value === "number") {
 			while (at < input.length) {
 				const code = typeof input === "string" ? input.charCodeAt(at) : input[at]!;
-				if (!((code >= 0x30 && code <= 0x39) || code === 0x2d || code === 0x2b || code === 0x2e || code === 0x65 || code === 0x45)) break;
+				if (
+					!(
+						(code >= 0x30 && code <= 0x39) ||
+						code === 0x2d ||
+						code === 0x2b ||
+						code === 0x2e ||
+						code === 0x65 ||
+						code === 0x45
+					)
+				)
+					break;
 				at++;
 			}
 		} else {

@@ -19,7 +19,13 @@ export function storedSessionLine(entry: FileEntry): StoredSessionLine | undefin
 
 /** Shared validation at the physical range-read boundary; never allow a rounded or wrapping byte budget. */
 export function assertStoredSessionRange(start: number, bytes: number): void {
-	if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(bytes) || bytes < 0 || !Number.isSafeInteger(start + bytes)) {
+	if (
+		!Number.isSafeInteger(start) ||
+		start < 0 ||
+		!Number.isSafeInteger(bytes) ||
+		bytes < 0 ||
+		!Number.isSafeInteger(start + bytes)
+	) {
 		throw new RangeError("Stored session ranges require nonnegative safe-integer offsets and lengths");
 	}
 }

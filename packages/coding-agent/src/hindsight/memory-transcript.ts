@@ -16,7 +16,12 @@ import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mn
 import type { ResumeRecord, SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "../session/messages";
-import { coalesceStoredSessionLines, storedSessionLine, rememberStoredSessionLine, type StoredSessionLine } from "../session/session-entry-ranges";
+import {
+	coalesceStoredSessionLines,
+	storedSessionLine,
+	rememberStoredSessionLine,
+	type StoredSessionLine,
+} from "../session/session-entry-ranges";
 import {
 	decodeReducerState,
 	encodeReducerState,
@@ -291,7 +296,9 @@ function frameOf(entry: SessionEntry): SessionEntry {
 		return { type: "custom", customType: MESSAGE_FRAME_TYPE, id, parentId, timestamp, data };
 	}
 	if (entry.type !== "custom") return entry;
-	const pending = entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE || entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE;
+	const pending =
+		entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE ||
+		entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE;
 	if (!isRecord(entry.data) || !isCodes(entry.data.scopeCodes)) return pending ? positionOf(entry) : entry;
 	const record = pendingRecordOf(entry, fromCodes(entry.data.scopeCodes));
 	if (record?.kind === "retain") return { ...entry, data: { ...record.data, transcriptParts: [] } };
@@ -311,7 +318,13 @@ export function memoryTranscriptBodyDigest(entry: SessionEntry): string {
 	if (entry.type === "message") {
 		const message = entry.message;
 		if (message.role === "user") {
-			body = { ...message, content: typeof message.content === "string" ? message.content : message.content.filter(block => block.type === "text") };
+			body = {
+				...message,
+				content:
+					typeof message.content === "string"
+						? message.content
+						: message.content.filter(block => block.type === "text"),
+			};
 		} else if (message.role === "assistant") {
 			const { usage: _usage, content, ...metadata } = sanitizeRehydratedOpenAIResponsesAssistantMessage(message);
 			body = { ...metadata, content: content.filter(block => block.type === "text" || block.type === "toolCall") };
@@ -321,7 +334,12 @@ export function memoryTranscriptBodyDigest(entry: SessionEntry): string {
 	} else if (entry.type === "custom") {
 		body = entry.data;
 	}
-	const payload = { type: entry.type, ...(entry.type === "custom" && { customType: entry.customType }), timestamp: entry.timestamp, body };
+	const payload = {
+		type: entry.type,
+		...(entry.type === "custom" && { customType: entry.customType }),
+		timestamp: entry.timestamp,
+		body,
+	};
 	let serialized: string;
 	try {
 		serialized = stableStringifyJson(payload);
@@ -338,7 +356,13 @@ export function memoryTranscriptBodyDigest(entry: SessionEntry): string {
 function boundTranscriptItems(source: MemoryTranscriptState, bounded: MemoryTranscriptState): MemoryTranscriptState {
 	const bodyIds = new Set<string>();
 	for (const entry of bounded.journal) {
-		if (messageFrameOf(entry) || (entry.type === "custom" && (entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE || entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE))) bodyIds.add(entry.id);
+		if (
+			messageFrameOf(entry) ||
+			(entry.type === "custom" &&
+				(entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE ||
+					entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE))
+		)
+			bodyIds.add(entry.id);
 	}
 	if (!memoryTranscriptSettings().appendEnabled) {
 		bounded.toolResults = Object.create(null);
@@ -353,9 +377,11 @@ function boundTranscriptItems(source: MemoryTranscriptState, bounded: MemoryTran
 	for (const id of ids) {
 		const held = byId.get(id);
 		const prior = source.items[id];
-		const line = held ? storedSessionLine(held.entry) ?? prior?.line : prior?.line;
+		const line = held ? (storedSessionLine(held.entry) ?? prior?.line) : prior?.line;
 		const digest = bodyIds.has(id)
-			? held && held.index >= source.frames ? memoryTranscriptBodyDigest(held.entry) : prior?.digest
+			? held && held.index >= source.frames
+				? memoryTranscriptBodyDigest(held.entry)
+				: prior?.digest
 			: undefined;
 		items[id] = {
 			order: held ? source.orders[held.index]! : prior!.order,
@@ -473,7 +499,8 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 			if (marker !== -1) picks.add(marker);
 		}
 	}
-	if (start === 0) return boundTranscriptItems(state, { ...state, journal: journal.map(frameOf), frames: journal.length });
+	if (start === 0)
+		return boundTranscriptItems(state, { ...state, journal: journal.map(frameOf), frames: journal.length });
 	let userTurnsBefore = state.userTurnsBefore;
 	let documentTimeBefore = state.documentTimeBefore;
 	let claimsTrimmed = state.claimsTrimmed;
@@ -652,9 +679,13 @@ function readBodies(
 			(message
 				? entry.type === "message" && entry.message.role === message.role
 				: entry.type === "custom" && frame.type === "custom" && entry.customType === frame.customType);
-		if (!entry || !same) throw pastReducerBound(memoryTranscriptReducer, "an entry from before the cut the reader lacks");
+		if (!entry || !same)
+			throw pastReducerBound(memoryTranscriptReducer, "an entry from before the cut the reader lacks");
 		if (items[frame.id]?.digest !== memoryTranscriptBodyDigest(entry)) {
-			throw pastReducerBound(memoryTranscriptReducer, "a stored body whose effective digest disagrees with the record");
+			throw pastReducerBound(
+				memoryTranscriptReducer,
+				"a stored body whose effective digest disagrees with the record",
+			);
 		}
 		whole[index] = entry;
 	});
@@ -713,14 +744,23 @@ function transcriptBodyPlan(state: MemoryTranscriptState, query: MemoryTranscrip
 }
 
 /** Ancillary bodies are selected from ids/flags captured in the record, never discovered by a storage scan. */
-function extraBodyIds(state: MemoryTranscriptState, query: MemoryTranscriptQuery, firstAppendFrom: number | undefined): Set<string> {
+function extraBodyIds(
+	state: MemoryTranscriptState,
+	query: MemoryTranscriptQuery,
+	firstAppendFrom: number | undefined,
+): Set<string> {
 	const ids = new Set<string>();
 	if (query.resolveAppendResults && firstAppendFrom !== undefined) {
-		if (!state.toolResultsComplete) throw pastReducerBound(memoryTranscriptReducer, "an append whose result index is incomplete");
+		if (!state.toolResultsComplete)
+			throw pastReducerBound(memoryTranscriptReducer, "an append whose result index is incomplete");
 		for (let index = firstAppendFrom; index < state.journal.length; index++) {
 			const entry = state.journal[index]!;
 			const frame = messageFrameOf(entry);
-			const calls = frame?.toolCalls ?? (entry.type === "message" && entry.message.role === "assistant" ? entry.message.content.filter(block => block.type === "toolCall").map(block => block.id) : []);
+			const calls =
+				frame?.toolCalls ??
+				(entry.type === "message" && entry.message.role === "assistant"
+					? entry.message.content.filter(block => block.type === "toolCall").map(block => block.id)
+					: []);
 			for (const call of calls) {
 				const id = state.toolResults[call];
 				if (typeof id === "string") ids.add(id);
@@ -736,21 +776,29 @@ function extraBodyIds(state: MemoryTranscriptState, query: MemoryTranscriptQuery
 }
 
 /** Resolve cursor windows and cadence against this operation's captured fold, not a later append. */
-function resolveMemoryTranscriptQuery(state: MemoryTranscriptState, query: MemoryTranscriptQuery): MemoryTranscriptQuery {
+function resolveMemoryTranscriptQuery(
+	state: MemoryTranscriptState,
+	query: MemoryTranscriptQuery,
+): MemoryTranscriptQuery {
 	if (query.afterUserTurn === undefined && query.gate === undefined) return query;
 	let turns = state.userTurnsBefore;
 	for (const entry of state.journal) if (countsAsUserTurn(entry)) turns++;
 	if (query.gate && !query.gate.forced && turns - query.gate.lastUserTurn < query.gate.everyNTurns) {
 		return { recallTurns: 0, metadataOnly: true };
 	}
-	return query.afterUserTurn === undefined ? query : {
-		...query,
-		recallTurns: query.afterUserTurn <= 0 ? Number.POSITIVE_INFINITY : Math.max(0, turns - query.afterUserTurn),
-	};
+	return query.afterUserTurn === undefined
+		? query
+		: {
+				...query,
+				recallTurns: query.afterUserTurn <= 0 ? Number.POSITIVE_INFINITY : Math.max(0, turns - query.afterUserTurn),
+			};
 }
 
 /** Capture the complete id/range plan, patches included, before the memory operation starts I/O. */
-export function memoryTranscriptWindow(state: MemoryTranscriptState, query: MemoryTranscriptQuery): SessionReducerWindowPlan {
+export function memoryTranscriptWindow(
+	state: MemoryTranscriptState,
+	query: MemoryTranscriptQuery,
+): SessionReducerWindowPlan {
 	query = resolveMemoryTranscriptQuery(state, query);
 	if (state.bound !== undefined) checkMemoryTranscriptBound(state, state.bound, query);
 	const { needed, firstAppendFrom } = transcriptBodyPlan(state, query);
@@ -761,7 +809,11 @@ export function memoryTranscriptWindow(state: MemoryTranscriptState, query: Memo
 	return {
 		entries: [...ids].map(id => {
 			const mutation = mutations.get(id);
-			return { id, line: state.items[id]?.line, ...(mutation && { customType: mutation.customType, targets: mutation.targets }) };
+			return {
+				id,
+				line: state.items[id]?.line,
+				...(mutation && { customType: mutation.customType, targets: mutation.targets }),
+			};
 		}),
 		coalesceGap: MEMORY_TRANSCRIPT_RANGE_GAP,
 		byteLimit: MEMORY_TRANSCRIPT_RANGE_LIMIT,
@@ -788,24 +840,32 @@ function readableJournal(
 	if (outside.length > 0) {
 		if (!history) throw pastReducerBound(memoryTranscriptReducer, "an ancillary body with no reader");
 		const fetched = history(outside);
-		const additions = outside.map((id, at) => {
-			const entry = fetched[at];
-			if (!entry || entry.id !== id || state.items[id]?.digest !== memoryTranscriptBodyDigest(entry)) {
-				throw pastReducerBound(memoryTranscriptReducer, "an ancillary body whose id or digest disagrees");
-			}
-			return entry;
-		}).sort((a, b) => state.items[a.id]!.order - state.items[b.id]!.order);
+		const additions = outside
+			.map((id, at) => {
+				const entry = fetched[at];
+				if (!entry || entry.id !== id || state.items[id]?.digest !== memoryTranscriptBodyDigest(entry)) {
+					throw pastReducerBound(memoryTranscriptReducer, "an ancillary body whose id or digest disagrees");
+				}
+				return entry;
+			})
+			.sort((a, b) => state.items[a.id]!.order - state.items[b.id]!.order);
 		const merged: SessionEntry[] = [];
 		let added = 0;
 		whole.forEach((entry, index) => {
-			while (added < additions.length && state.items[additions[added]!.id]!.order < state.orders[index]!) merged.push(additions[added++]!);
+			while (added < additions.length && state.items[additions[added]!.id]!.order < state.orders[index]!)
+				merged.push(additions[added++]!);
 			merged.push(entry);
 		});
 		merged.push(...additions.slice(added));
 		whole = merged;
 	}
 	if (firstAppendFrom === undefined || query.resolveAppendResults) return whole;
-	return readBodies(whole, firstAppendResults(whole, firstAppendFrom, state.bound !== undefined), history, state.items);
+	return readBodies(
+		whole,
+		firstAppendResults(whole, firstAppendFrom, state.bound !== undefined),
+		history,
+		state.items,
+	);
 }
 
 /**
@@ -856,7 +916,20 @@ export const memoryTranscriptReducer: SessionReducer<
 		"and from where the next retain, append and recall windows can start, by the memory settings; before that " +
 		"each scope's position marker and newer markers, newest pending record and append documents' newest claim " +
 		"and marker",
-	init: () => ({ journal: [], orders: [], nextOrder: 0, frames: 0, userTurnsBefore: 0, claimsTrimmed: false, items: Object.create(null), mutations: [], toolResults: Object.create(null), toolResultsComplete: true, claims: [], mnemopiCursors: Object.create(null) }),
+	init: () => ({
+		journal: [],
+		orders: [],
+		nextOrder: 0,
+		frames: 0,
+		userTurnsBefore: 0,
+		claimsTrimmed: false,
+		items: Object.create(null),
+		mutations: [],
+		toolResults: Object.create(null),
+		toolResultsComplete: true,
+		claims: [],
+		mnemopiCursors: Object.create(null),
+	}),
 	step(state, entry) {
 		const kept = entry.type === "message" || isHindsightRecord(entry) ? entry : positionOf(entry);
 		const line = storedSessionLine(entry);
@@ -864,19 +937,42 @@ export const memoryTranscriptReducer: SessionReducer<
 		state.journal.push(kept);
 		state.orders.push(state.nextOrder++);
 		if (entry.type === "custom") {
-			const targets = (isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ?? toolResultPruneTargets(entry);
+			const targets =
+				(isEntryPatchRecord(entry) ? entryPatchesOf(entry)?.map(patch => patch.entryId) : undefined) ??
+				toolResultPruneTargets(entry);
 			if (targets.length > 0) state.mutations.push({ id: entry.id, customType: entry.customType, targets });
 		}
 		if (entry.type === "message" && entry.message.role === "toolResult") {
-			Object.defineProperty(state.toolResults, entry.message.toolCallId, { value: entry.id, enumerable: true, writable: true, configurable: true });
+			Object.defineProperty(state.toolResults, entry.message.toolCallId, {
+				value: entry.id,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
 		}
-		if (entry.type === "custom" && entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE && isRecord(entry.data) && isCodes(entry.data.scopeCodes)) {
+		if (
+			entry.type === "custom" &&
+			entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE &&
+			isRecord(entry.data) &&
+			isCodes(entry.data.scopeCodes)
+		) {
 			const scope = fromCodes(entry.data.scopeCodes);
 			const claim = appendClaimOf(entry, scope);
 			if (claim) state.claims.push({ id: entry.id, scope, documentId: fromCodes(claim.documentCodes) });
 		}
-		if (entry.type === "custom" && entry.customType === MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE && isRecord(entry.data) && typeof entry.data.scope === "string" && Number.isSafeInteger(entry.data.userTurns)) {
-			Object.defineProperty(state.mnemopiCursors, entry.data.scope, { value: entry.data.userTurns, enumerable: true, writable: true, configurable: true });
+		if (
+			entry.type === "custom" &&
+			entry.customType === MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE &&
+			isRecord(entry.data) &&
+			typeof entry.data.scope === "string" &&
+			Number.isSafeInteger(entry.data.userTurns)
+		) {
+			Object.defineProperty(state.mnemopiCursors, entry.data.scope, {
+				value: entry.data.userTurns,
+				enumerable: true,
+				writable: true,
+				configurable: true,
+			});
 		}
 	},
 	bound: boundMemoryTranscript,
@@ -931,10 +1027,24 @@ export const memoryTranscriptReducer: SessionReducer<
 			answer.appendState = findAppendState(journal, scope, query.documentId);
 			if (query.documentText) {
 				const request = query.documentRequest;
-				const before = request?.before === undefined ? journal.length : journal.findIndex(entry => entry.id === request.before);
+				const before =
+					request?.before === undefined ? journal.length : journal.findIndex(entry => entry.id === request.before);
 				if (before === -1) throw pastReducerBound(memoryTranscriptReducer, "an append claim the reader lacks");
-				answer.documentText = appendRequestText(journal, scope, query.documentId, request?.replace ?? true, request?.parts ?? [], before);
-				answer.documentEntities = appendDocumentEntities(journal, scope, query.documentId, request?.entities ?? [], before);
+				answer.documentText = appendRequestText(
+					journal,
+					scope,
+					query.documentId,
+					request?.replace ?? true,
+					request?.parts ?? [],
+					before,
+				);
+				answer.documentEntities = appendDocumentEntities(
+					journal,
+					scope,
+					query.documentId,
+					request?.entities ?? [],
+					before,
+				);
 			}
 		}
 		return answer;
@@ -953,21 +1063,47 @@ export const memoryTranscriptReducer: SessionReducer<
 		typeof state.claimsTrimmed === "boolean" &&
 		Array.isArray(state.orders) &&
 		state.orders.length === state.journal.length &&
-		state.orders.every((order, index, orders) => Number.isSafeInteger(order) && order >= 0 && (index === 0 || order > orders[index - 1])) &&
+		state.orders.every(
+			(order, index, orders) =>
+				Number.isSafeInteger(order) && order >= 0 && (index === 0 || order > orders[index - 1]),
+		) &&
 		Number.isSafeInteger(state.nextOrder) &&
 		isRecord(state.items) &&
-		Object.values(state.items).every(item =>
-			isRecord(item) && Number.isSafeInteger(item.order) &&
-			(item.digest === undefined || (typeof item.digest === "string" && /^[0-9a-f]{64}$/.test(item.digest))) &&
-			(item.line === undefined || (isRecord(item.line) && typeof item.line.start === "number" && Number.isSafeInteger(item.line.start) && item.line.start >= 0 && typeof item.line.bytes === "number" && Number.isSafeInteger(item.line.bytes) && item.line.bytes > 0 && Number.isSafeInteger(item.line.start + item.line.bytes))),
+		Object.values(state.items).every(
+			item =>
+				isRecord(item) &&
+				Number.isSafeInteger(item.order) &&
+				(item.digest === undefined || (typeof item.digest === "string" && /^[0-9a-f]{64}$/.test(item.digest))) &&
+				(item.line === undefined ||
+					(isRecord(item.line) &&
+						typeof item.line.start === "number" &&
+						Number.isSafeInteger(item.line.start) &&
+						item.line.start >= 0 &&
+						typeof item.line.bytes === "number" &&
+						Number.isSafeInteger(item.line.bytes) &&
+						item.line.bytes > 0 &&
+						Number.isSafeInteger(item.line.start + item.line.bytes))),
 		) &&
 		Array.isArray(state.mutations) &&
-		state.mutations.every(mutation => isRecord(mutation) && typeof mutation.id === "string" && typeof mutation.customType === "string" && Array.isArray(mutation.targets) && mutation.targets.every(id => typeof id === "string")) &&
+		state.mutations.every(
+			mutation =>
+				isRecord(mutation) &&
+				typeof mutation.id === "string" &&
+				typeof mutation.customType === "string" &&
+				Array.isArray(mutation.targets) &&
+				mutation.targets.every(id => typeof id === "string"),
+		) &&
 		isRecord(state.toolResults) &&
 		Object.values(state.toolResults).every(id => typeof id === "string") &&
 		typeof state.toolResultsComplete === "boolean" &&
 		Array.isArray(state.claims) &&
-		state.claims.every(claim => isRecord(claim) && typeof claim.id === "string" && typeof claim.scope === "string" && typeof claim.documentId === "string") &&
+		state.claims.every(
+			claim =>
+				isRecord(claim) &&
+				typeof claim.id === "string" &&
+				typeof claim.scope === "string" &&
+				typeof claim.documentId === "string",
+		) &&
 		isRecord(state.mnemopiCursors) &&
 		Object.values(state.mnemopiCursors).every(Number.isSafeInteger) &&
 		(state.bound === undefined || Number.isSafeInteger(state.bound)),
@@ -998,7 +1134,10 @@ export function sealMemoryTranscriptRanges(
 		items[id] = { ...item, line };
 		if (line.start !== item.line?.start || line.bytes !== item.line?.bytes) changed = true;
 	}
-	const plan = coalesceStoredSessionLines(Object.values(items).map(item => item.line!), MEMORY_TRANSCRIPT_RANGE_GAP);
+	const plan = coalesceStoredSessionLines(
+		Object.values(items).map(item => item.line!),
+		MEMORY_TRANSCRIPT_RANGE_GAP,
+	);
 	if (plan.bytes > MEMORY_TRANSCRIPT_RANGE_LIMIT) {
 		logger.warn("Compaction written without its resume record: memory ranges exceed the physical read limit", {
 			bytes: plan.bytes,
@@ -1022,9 +1161,17 @@ export function sealMemoryTranscriptRanges(
 export function hasStoredMemoryTranscriptRanges(record: ResumeRecord): boolean {
 	try {
 		const state = decodeReducerState(record.reducers, memoryTranscriptReducer.id);
-		return memoryTranscriptReducer.validate(state) && Object.values(state.items).every(item =>
-			item.line !== undefined && Number.isSafeInteger(item.line.start) && item.line.start >= 0 &&
-			Number.isSafeInteger(item.line.bytes) && item.line.bytes > 0 && Number.isSafeInteger(item.line.start + item.line.bytes),
+		return (
+			memoryTranscriptReducer.validate(state) &&
+			Object.values(state.items).every(
+				item =>
+					item.line !== undefined &&
+					Number.isSafeInteger(item.line.start) &&
+					item.line.start >= 0 &&
+					Number.isSafeInteger(item.line.bytes) &&
+					item.line.bytes > 0 &&
+					Number.isSafeInteger(item.line.start + item.line.bytes),
+			)
 		);
 	} catch {
 		return false;
@@ -1037,5 +1184,11 @@ export function readMemoryTranscript(
 	query: MemoryTranscriptQuery,
 	cache?: SessionReducerWindowCache,
 ): Promise<MemoryTranscriptAnswer> {
-	return session.readReducerWindow(memoryTranscriptReducer, { ...query, resolveAppendResults: true, resolveDocuments: true }, memoryTranscriptWindow, undefined, cache);
+	return session.readReducerWindow(
+		memoryTranscriptReducer,
+		{ ...query, resolveAppendResults: true, resolveDocuments: true },
+		memoryTranscriptWindow,
+		undefined,
+		cache,
+	);
 }

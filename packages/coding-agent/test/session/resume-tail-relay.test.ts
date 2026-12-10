@@ -67,8 +67,12 @@ describe("neutral relay readers through SDK hooks and the first request", () => 
 			await loadExtensionFromFactory(extension, dir.path(), new EventBus(), new ExtensionRuntime());
 			const undo = deterministic();
 			const generated = longSession(kinds, 4, 8, (session, _compactionId, hour) => {
-				// Put large core history before the final cut: small files intentionally take a full read.
-				if (hour === 4) session.appendMessage(user("x".repeat(2 * SESSION_TAIL_FIRST_WINDOW_BYTES)));
+				// Put large core history before the final cut: small files intentionally take a full read. A session line
+				// keeps a string of at most 500,000 characters (`MAX_PERSIST_CHARS` in session-persistence.ts), so the
+				// writer below would cut one longer message and leave the file under the 1 MiB a partial open needs
+				// (`canReadSessionTail`). Four messages of half a window each stay whole in every line.
+				if (hour !== 4) return;
+				for (let n = 0; n < 4; n++) session.appendMessage(user("x".repeat(SESSION_TAIL_FIRST_WINDOW_BYTES / 2)));
 			});
 			generated.session.appendModelChange("anthropic/claude-opus-5-5");
 			generated.session.appendMessage(user("the request after the last compaction"));
@@ -82,6 +86,17 @@ describe("neutral relay readers through SDK hooks and the first request", () => 
 				].join("\n"),
 			);
 			await generated.session.close();
+			// The in-memory session wrote no file, so its records name no stored line range, and a session file holding
+			// such a record opens whole (docs/session.md: a builder that cannot provide the ranges omits the record).
+			// One full rewrite through the session writer gives each record the ranges of the lines it wrote.
+			const writer = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			try {
+				await writer.rewriteEntries();
+			} finally {
+				await writer.close();
+			}
 			undo();
 			const bytes = await Bun.file(file).bytes();
 			const requests: string[] = [];

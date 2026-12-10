@@ -6,6 +6,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
@@ -37,10 +38,11 @@ import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { answer, toolCallAnswer } from "../helpers/anthropic-gateway";
+import { answer, copiesIn, toolCallAnswer } from "../helpers/anthropic-gateway";
 import { MESSAGE_START_FRAME, OVERLOADED_FRAME, RATE_LIMIT_FRAME, TEXT_FRAMES } from "../helpers/kept-turn-session";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
@@ -118,6 +120,28 @@ async function generateCompactedSession(dir: string, steps: FixtureSteps): Promi
 }
 
 /**
+ * Fix the monotonic clock (`performance.now()`) for one run, as {@link deterministic} fixes the wall clock: it stands
+ * still but for the waits the run sleeps through `scheduler.wait`, each of which still waits and then moves it on by
+ * its delay, so a deadline on it (`sleepLong`, the retry's backoff) passes. A provider reply's `duration` and `ttft`
+ * are read off this clock, and no reply's stream holds such a wait: both runs store the same replies, so a resume
+ * record's stored ranges and digests of them agree. Returns the undo.
+ */
+function fixMonotonicClock(): () => void {
+	const fixed = performance.now();
+	let waited = 0;
+	const wait = scheduler.wait.bind(scheduler);
+	const now = vi.spyOn(performance, "now").mockImplementation(() => fixed + waited);
+	const sleep = vi.spyOn(scheduler, "wait").mockImplementation(async (delay, options) => {
+		await wait(delay, options);
+		waited += delay;
+	});
+	return () => {
+		sleep.mockRestore();
+		now.mockRestore();
+	};
+}
+
+/**
  * One run of a feature: its result, the history fence hits during it, whether the history was loaded after it, and,
  * when asked for, what a full open of the stored session gives after the run's close.
  */
@@ -130,7 +154,8 @@ interface Run<T> {
 
 /**
  * `feature` on an `AgentSession` over the fixture, once after a partial resume and once after a full one, each opened
- * with `open`'s SDK options and provider replies ({@link openAgentSession}).
+ * with `open`'s SDK options and provider replies ({@link openAgentSession}), ids and both clocks fixed
+ * ({@link deterministic}, {@link fixMonotonicClock}).
  */
 async function onBothPaths<T>(
 	f: Fixture,
@@ -149,6 +174,7 @@ async function onBothPaths<T>(
 	] as const) {
 		await Bun.write(f.file, f.bytes);
 		const undo = deterministic(REOPEN_IDS);
+		const unfixClock = fixMonotonicClock();
 		const fences = SessionManager.historyFenceHits.total;
 		let opened: OpenedSession | undefined;
 		let run: Run<T>;
@@ -164,6 +190,7 @@ async function onBothPaths<T>(
 			};
 		} finally {
 			await opened?.close();
+			unfixClock();
 			undo();
 		}
 		if (open.reopen) run.stored = await reopenedOutcome(f);
@@ -201,7 +228,8 @@ function storedOutcome(manager: SessionManager): unknown {
  * `entry` as its JSON gives it, the reducer states of a compaction's resume record decoded from their compressed
  * text, so the replies those states hold are compared as the entries themselves are, and without the bits of its id
  * filter, which hash the ids each run minted ({@link withMintedIdsNamed} names those in text, not in bits). Only
- * {@link reopenedOutcome} takes it, and it checks the filter's membership in place of the bits.
+ * {@link reopenedOutcome} takes it, and it checks the filter's membership in place of the bits. `core.usage`'s packed
+ * origins are replaced by the ids they decode to, sorted, for the same reason; origins that do not decode throw.
  */
 function withRecordStatesDecoded(entry: SessionEntry): unknown {
 	const plain = JSON.parse(JSON.stringify(entry));
@@ -210,6 +238,10 @@ function withRecordStatesDecoded(entry: SessionEntry): unknown {
 	plain.resume.reducers.states = Object.fromEntries(
 		Object.keys(reducers.states).map(id => [id, decodeReducerState(reducers, id)]),
 	);
+	const usage = plain.resume.reducers.states[usageReducer.id];
+	const origins = unpackOrigins(usage.origins);
+	if (!origins) throw new Error(`${usageReducer.id}: the origins of compaction ${entry.id}'s record do not decode`);
+	usage.origins = Object.keys(origins).sort();
 	for (const filter of plain.resume.ids?.filters ?? []) delete filter.bits;
 	return plain;
 }
@@ -811,6 +843,38 @@ describe("release readers after a partial resume", () => {
 		},
 		120_000,
 	);
+
+	// Vibe mode's note is never stored: the session keeps the entry it went out after, and a turn whose context lost
+	// the note gets it again while the branch holds that entry. A compaction an embedder appends through the public
+	// `SessionManager` reads no history, so after a partial resume it can put the cut past that entry while the session
+	// still holds only the entries it read and appended. A walk of the branch from the cut then missed the entry, and
+	// the turn after the compaction went without the note, where the same turn after a full resume carries it.
+	it("sends the vibe mode note again after a public compaction as after a full resume", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-vibe-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
+			session.setVibeModeState({ enabled: true });
+			await session.prompt("the next request");
+			await session.waitForIdle();
+			// Kept from a custom entry after the turn: the cut lies past the entry the note went out after, and the live
+			// context, rebuilt from the compaction, holds no note.
+			appendPublicCompaction({ at: "turn_end", keptFrom: "custom", rebuild: true }, session, manager);
+			// A turn that no prompt starts, so it sends no note of its own.
+			await session.sendCustomMessage(
+				{ customType: "test.wake", content: "a wake after the compaction", display: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			);
+			await session.waitForIdle();
+			return requests.map(request =>
+				copiesIn({ system: request.system, messages: request.messages }, "<vibe-mode>"),
+			);
+		});
+		// The prompt's request carries the note, and the request after the compaction carries it once again.
+		expect(full.result).toEqual([1, 1]);
+		expect(partial.result).toEqual(full.result);
+		// The partial resume read no entry before its cut, so its walk ran on the entries it holds.
+		expect(partial).toMatchObject({ fences: 0, loaded: false });
+	}, 120_000);
 
 	// The Gemini loop guard aborts a planning runaway and discards the aborted turn, finding its entry and the rows after
 	// it on the whole stored branch, then sends a reminder; it reads the history first, as a whole-branch walk met the

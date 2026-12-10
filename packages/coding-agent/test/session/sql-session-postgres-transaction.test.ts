@@ -156,6 +156,8 @@ const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
 const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
 const CHUNKS_PAGE =
 	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
+/** An exact range read: only the bytes of the range, cut in the query from the row and the parts it overlaps. */
+const RANGE_READ = /^SELECT bytes FROM \(SELECT 0 AS range_start, /;
 /** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
 const UNTITLED = { title: null, title_source: null, title_updated_at: null };
 
@@ -497,6 +499,12 @@ function answer(
 		// A page from `next` (the second value): the session's one part when the page starts at it.
 		const size = server.sessions.get(first) ?? 0;
 		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
+	}
+	if (RANGE_READ.test(sql)) {
+		// The session's bytes are one part at offset 0, none in the row; the driver reads that part whole.
+		if (session === undefined) return reply([]);
+		const size = server.sessions.get(session) ?? 0;
+		return reply([{ bytes: new Uint8Array() }, { bytes: Buffer.from("x".repeat(size)) }]);
 	}
 	if (INSERT_PART.test(sql)) {
 		// Values path, offset, content.
@@ -2034,6 +2042,15 @@ const OPERATIONS = {
 			[CHUNKS_START, "read"],
 			[CHUNKS_PAGE, "read"],
 		],
+	},
+	readRange: {
+		async drive(fake) {
+			// A session of two bytes, read as one exact range.
+			fake.server.sessions.set(FILE, 2);
+			const storage = await claiming(fake);
+			expect(Buffer.from((await storage.readBytesRange?.(FILE, 0, 2)) ?? new Uint8Array()).toString()).toBe("xx");
+		},
+		sites: [[RANGE_READ, "read"]],
 	},
 	writeFullStream: {
 		async drive(fake) {

@@ -11322,12 +11322,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether the current branch since its newest context reset (`/clear`) carried a vibe mode note. The note is never
 	 * persisted, so the record is the entry the newest one went out after ({@link #vibeModeNoteSentAfter}): the branch
-	 * holds it and grows past it.
+	 * holds it and grows past it. That entry was the leaf when the note went out in this process, so this manager holds
+	 * it, also after a compaction put it before the cut: the walk reads the branch as far back as the manager holds it
+	 * (`SessionManager.getLoadedBranch`), the whole branch once the history is loaded. A session read from its newest
+	 * compaction on reads no older entry for it, and answers as a full open does.
 	 */
 	#branchCarriesVibeModeNote(): boolean {
 		const after = this.#vibeModeNoteSentAfter;
 		if (after === undefined) return false;
-		const branch = this.sessionManager.getBranchFromCut();
+		const branch = this.sessionManager.getLoadedBranch();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index];
 			if (entry.id === after) return index < branch.length - 1;

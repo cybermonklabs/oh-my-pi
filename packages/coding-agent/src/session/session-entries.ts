@@ -212,9 +212,11 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 /**
  * Format version of the {@link ResumeRecord} this build writes; a reader takes a record of its own version only.
  * Version 1 is retired: its records could have lost rollback state and multi-key expiry boundaries, so a reader
- * refuses them and reads complete history instead.
+ * refuses them and reads complete history instead. Version 2 is retired: its `core.usage` state held the origins its
+ * totals counted as JSON text, about 6.8 stored bytes each; version 3 holds them packed (`PackedOrigins` in
+ * session-usage.ts), so a reader refuses a version 2 record and reads complete history instead.
  */
-export const RESUME_RECORD_VERSION = 2;
+export const RESUME_RECORD_VERSION = 3;
 
 /**
  * The state a resume derives from the entries before a compaction's cut (the first entry its

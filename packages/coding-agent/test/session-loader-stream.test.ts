@@ -540,9 +540,14 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		assertRanges(streamed);
 
 		const suffix: FileEntry[] = [];
-		await sessionLoader.visitSessionSuffix(file, new FileSessionStorage(), Buffer.byteLength(slot + headerLine, "utf8"), entry => {
-			suffix.push(entry);
-		});
+		await sessionLoader.visitSessionSuffix(
+			file,
+			new FileSessionStorage(),
+			Buffer.byteLength(slot + headerLine, "utf8"),
+			entry => {
+				suffix.push(entry);
+			},
+		);
 		expect(suffix.map(e => (e.type === "session" ? e.id : e.id))).toEqual(["m1", "m2", "m3"]);
 		assertRanges(suffix);
 	});

@@ -111,6 +111,19 @@ interface PersistenceState {
 const PERSISTENCE_FILTER_BYTES = 4 * 1024;
 const EMPTY_PERSISTENCE_FILTER = Buffer.alloc(PERSISTENCE_FILTER_BYTES).toString("base64");
 
+/**
+ * Most bytes a bounded state of {@link turnPersistenceReducer} takes in a record, whatever its filters hold: its JSON
+ * text is the two filters' base64 text, of fixed length, and at most 128 bytes of other fields (no pending entry, the
+ * flag and the newest earlier message time); zstd stores no input in more than its bound (the input, 1/256 of it, and
+ * a 2,048th of what the input falls short of 128 KiB), and the record's base64 adds a third. The filters' text
+ * compresses less as they fill, so the state grows toward this as a session does: one fixed allowance for a record.
+ */
+export const TURN_PERSISTENCE_STORED_MAX_BYTES = (() => {
+	const raw = 2 * EMPTY_PERSISTENCE_FILTER.length + 128;
+	const compressed = raw + (raw >> 8) + ((128 * 1024 - raw) >> 11);
+	return 4 * Math.ceil(compressed / 3);
+})();
+
 function isPersistenceFilter(value: unknown): value is string {
 	if (typeof value !== "string" || value.length !== EMPTY_PERSISTENCE_FILTER.length) return false;
 	const bytes = Buffer.from(value, "base64");

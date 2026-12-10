@@ -36,7 +36,12 @@ export type SessionEntryReader = (ids: readonly string[]) => readonly (SessionEn
 
 /** A memory operation's immutable id/range plan, captured before its first asynchronous read. */
 export interface SessionReducerWindowPlan {
-	readonly entries: readonly { readonly id: string; readonly line?: StoredSessionLine; readonly customType?: string; readonly targets?: readonly string[] }[];
+	readonly entries: readonly {
+		readonly id: string;
+		readonly line?: StoredSessionLine;
+		readonly customType?: string;
+		readonly targets?: readonly string[];
+	}[];
 	readonly coalesceGap: number;
 	readonly byteLimit: number;
 }

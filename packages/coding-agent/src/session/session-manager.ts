@@ -46,7 +46,12 @@ import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { retainedMessageVersions } from "../hindsight/transcript";
 import { hasStoredMemoryTranscriptRanges, sealMemoryTranscriptRanges } from "../hindsight/memory-transcript";
-import { coalesceStoredSessionLines, storedSessionLine, rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
+import {
+	coalesceStoredSessionLines,
+	storedSessionLine,
+	rememberStoredSessionLine,
+	type StoredSessionLine,
+} from "./session-entry-ranges";
 import {
 	recordMaskedHistory,
 	type SessionStoreMask,
@@ -269,7 +274,12 @@ import {
 	WINDOW_ENTRY_PATCH_HOOKS,
 	withoutEntryPatches,
 } from "./entry-patches";
-import { applyToolResultPrunes, isToolResultPruneData, TOOL_RESULT_PRUNE_CUSTOM_TYPE, toolResultPruneTargets } from "./tool-result-prunes";
+import {
+	applyToolResultPrunes,
+	isToolResultPruneData,
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	toolResultPruneTargets,
+} from "./tool-result-prunes";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const utf8Encoder = new TextEncoder();
@@ -2015,7 +2025,10 @@ export class SessionManager {
 	set #entries(entries: SessionEntry[]) {
 		const lines = new Map<string, StoredSessionLine>();
 		for (const entry of entries) {
-			const line = this.#index.get(entry.id) === entry ? this.#storedLines.get(entry.id) ?? storedSessionLine(entry) : storedSessionLine(entry);
+			const line =
+				this.#index.get(entry.id) === entry
+					? (this.#storedLines.get(entry.id) ?? storedSessionLine(entry))
+					: storedSessionLine(entry);
 			if (line) lines.set(entry.id, line);
 		}
 		this.#storedLines = lines;
@@ -4047,7 +4060,13 @@ export class SessionManager {
 	 * resume record copies again each entry this manager holds, as that entry's
 	 * line now holds it ({@link refreshedResumeRecord}), unless a later patch or prune changed its pre-cut state.
 	 */
-	#lineFor(entry: FileEntry, mask = this.storeMask(), withoutPatches = false, layout?: SessionLineLayout, lineStart?: number): string {
+	#lineFor(
+		entry: FileEntry,
+		mask = this.storeMask(),
+		withoutPatches = false,
+		layout?: SessionLineLayout,
+		lineStart?: number,
+	): string {
 		const record = coldEntryForPersistence(entry);
 		const read = record ?? entry;
 		let source = withoutPatches ? withoutEntryPatches(read) : read;
@@ -4068,9 +4087,10 @@ export class SessionManager {
 			if (resume) {
 				resume = sealMemoryTranscriptRanges(
 					resume,
-					id => id === source.id && lineStart !== undefined
-						? { start: lineStart, bytes: 0 }
-						: layout.lines.get(id) ?? (layout.complete ? undefined : this.#storedLines.get(id)),
+					id =>
+						id === source.id && lineStart !== undefined
+							? { start: lineStart, bytes: 0 }
+							: (layout.lines.get(id) ?? (layout.complete ? undefined : this.#storedLines.get(id))),
 					layout.complete,
 				);
 				if (resume) resume = recordWithinCap(resume);
@@ -4110,7 +4130,11 @@ export class SessionManager {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
 			if (line) rememberStoredSessionLine(entry, line);
-			if (stamp.revision === this.#bodyRevision && entry.type === "compaction" && stamp.layout.resumes.has(entry.id)) {
+			if (
+				stamp.revision === this.#bodyRevision &&
+				entry.type === "compaction" &&
+				stamp.layout.resumes.has(entry.id)
+			) {
 				const resume = stamp.layout.resumes.get(entry.id);
 				if (resume) entry.resume = resume;
 				else delete entry.resume;
@@ -8431,8 +8455,18 @@ export class SessionManager {
 	 * A stored state reads the bodies of older entries it names by id through the history reader.
 	 * No read splices older entries into the loaded tail.
 	 */
-	readReducer<State, Answer>(reducer: SessionReducer<State, Answer, void>, query?: void, now?: number, cache?: SessionReducerWindowCache): Answer;
-	readReducer<State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query, now?: number, cache?: SessionReducerWindowCache): Answer;
+	readReducer<State, Answer>(
+		reducer: SessionReducer<State, Answer, void>,
+		query?: void,
+		now?: number,
+		cache?: SessionReducerWindowCache,
+	): Answer;
+	readReducer<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		now?: number,
+		cache?: SessionReducerWindowCache,
+	): Answer;
 	readReducer<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
 		query: Query,
@@ -8495,7 +8529,16 @@ export class SessionManager {
 		cache.prepare(history, this.#bodyRevision, sessionReducersDigest());
 		if (cache.fullPrefix) return this.readReducer(reducer, query, now, cache);
 		if (this.storeMask() !== null || history.record.rules !== carryRulesDigest() || now < history.record.builtAt) {
-			return this.#memoryReducerFallback(reducer, query, history, structuredCloneDeep(this.#entries), this.#index.leafId(), now, "record admission changed", cache);
+			return this.#memoryReducerFallback(
+				reducer,
+				query,
+				history,
+				structuredCloneDeep(this.#entries),
+				this.#index.leafId(),
+				now,
+				"record admission changed",
+				cache,
+			);
 		}
 		const branch = this.#index.branchView(false);
 		let state: State;
@@ -8517,7 +8560,8 @@ export class SessionManager {
 			);
 		}
 		const bodies = new Map<string, SessionEntry>();
-		const missing: Array<{ id: string; line?: StoredSessionLine; customType?: string; targets?: readonly string[] }> = [];
+		const missing: Array<{ id: string; line?: StoredSessionLine; customType?: string; targets?: readonly string[] }> =
+			[];
 		for (const item of plan.entries) {
 			const held = this.#index.get(item.id) ?? cache.entries.get(item.id);
 			if (held) bodies.set(item.id, held);
@@ -8529,7 +8573,16 @@ export class SessionManager {
 				return reducer.read(state, now, query, read);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
-				return this.#memoryReducerFallback(reducer, query, history, structuredCloneDeep(this.#entries), this.#index.leafId(), now, error.message, cache);
+				return this.#memoryReducerFallback(
+					reducer,
+					query,
+					history,
+					structuredCloneDeep(this.#entries),
+					this.#index.leafId(),
+					now,
+					error.message,
+					cache,
+				);
 			}
 		}
 
@@ -8538,7 +8591,8 @@ export class SessionManager {
 		const tailSnapshot = structuredCloneDeep(this.#entries);
 		const leafId = this.#index.leafId();
 		const operationQuery = structuredCloneDeep(query);
-		const fallback = (reason: string) => this.#memoryReducerFallback(reducer, operationQuery, history, tailSnapshot, leafId, now, reason, cache);
+		const fallback = (reason: string) =>
+			this.#memoryReducerFallback(reducer, operationQuery, history, tailSnapshot, leafId, now, reason, cache);
 		const revision = this.#bodyRevision;
 		const digest = sessionReducersDigest();
 		const current = () =>
@@ -8594,16 +8648,23 @@ export class SessionManager {
 					}
 					const item = expected.get(entry.id);
 					const line = storedSessionLine(entry);
-					if (!item?.line || !line || range.start + line.start !== item.line.start || line.bytes !== item.line.bytes) {
+					if (
+						!item?.line ||
+						!line ||
+						range.start + line.start !== item.line.start ||
+						line.bytes !== item.line.bytes
+					) {
 						malformed++;
 						return false;
 					}
-					if (item.customType !== undefined && (
-						entry.type !== "custom" || entry.customType !== item.customType ||
-						patchedEntryIds(entry).some(id => !item.targets?.includes(id)) ||
-						(entry.customType === ENTRY_PATCH_CUSTOM_TYPE && !isEntryPatchData(entry.data)) ||
-						(entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE && !isToolResultPruneData(entry.data))
-					)) {
+					if (
+						item.customType !== undefined &&
+						(entry.type !== "custom" ||
+							entry.customType !== item.customType ||
+							patchedEntryIds(entry).some(id => !item.targets?.includes(id)) ||
+							(entry.customType === ENTRY_PATCH_CUSTOM_TYPE && !isEntryPatchData(entry.data)) ||
+							(entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE && !isToolResultPruneData(entry.data)))
+					) {
 						malformed++;
 						return false;
 					}
@@ -8612,7 +8673,9 @@ export class SessionManager {
 				},
 				{
 					markedRecords: history.markedRecords,
-					onMalformedRecord: () => { malformed++; },
+					onMalformedRecord: () => {
+						malformed++;
+					},
 				},
 			);
 			if (malformed > 0) {
@@ -8636,7 +8699,12 @@ export class SessionManager {
 		}
 		mutations.sort((a, b) => a.offset - b.offset);
 		const prunes = mutations.flatMap(({ entry }) => {
-			if (entry.type !== "custom" || entry.customType !== TOOL_RESULT_PRUNE_CUSTOM_TYPE || !isToolResultPruneData(entry.data)) return [];
+			if (
+				entry.type !== "custom" ||
+				entry.customType !== TOOL_RESULT_PRUNE_CUSTOM_TYPE ||
+				!isToolResultPruneData(entry.data)
+			)
+				return [];
 			const results = entry.data.results.filter(result => found.has(result.entryId));
 			return [{ ...entry, data: { results } }];
 		});
@@ -8662,11 +8730,16 @@ export class SessionManager {
 	 * The first Hindsight full-session retain is the one exception to the memory-window byte bound: its upsert needs
 	 * every message. Read the prefix once into this operation's own map, never into the manager, then use its cache.
 	 */
-	async readFullRetentionMessages(): Promise<{ messages: SessionEntry[]; residentTail: SessionEntry[]; residentVersions: number }> {
+	async readFullRetentionMessages(): Promise<{
+		messages: SessionEntry[];
+		residentTail: SessionEntry[];
+		residentVersions: number;
+	}> {
 		const residentTail = this.#entries.slice();
 		const residentVersions = retainedMessageVersions(residentTail, 0, residentTail.length - 1);
 		const history = this.#history;
-		if (!history) return { messages: residentTail.filter(entry => entry.type === "message"), residentTail, residentVersions };
+		if (!history)
+			return { messages: residentTail.filter(entry => entry.type === "message"), residentTail, residentVersions };
 		const tail = structuredCloneDeep(residentTail);
 		return {
 			messages: (await this.#memoryOperationEntries(history, tail)).filter(entry => entry.type === "message"),
@@ -9856,6 +9929,20 @@ export class SessionManager {
 		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
 		const branch = this.#index.branchView(false);
 		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel)));
+	}
+
+	/**
+	 * The active-leaf branch as far back as this manager holds its entries, read without the fence: the whole branch
+	 * (the entries of `getBranchView()`) once the history is loaded; of a session read from its newest compaction on,
+	 * the leaf back to the first entry the open read. That part takes in every entry this process appended, also those
+	 * a compaction in this process left before its cut, where `getBranchFromCut()` starts after them. An entry's parent
+	 * lies before it in the file, so a branch that holds an entry this manager holds holds it in this part: for a
+	 * reader that looks for such an entry, such as the leaf at an earlier moment of this process, with no history read.
+	 * Never read it as a whole branch: the entries before the open's cut are not in it. The array is the manager's
+	 * memo, live as `getBranchView()`'s is: never mutate it.
+	 */
+	getLoadedBranch(): readonly SessionEntry[] {
+		return this.#index.branchView(false);
 	}
 
 	/**

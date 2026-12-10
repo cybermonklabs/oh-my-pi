@@ -237,7 +237,8 @@ describe("parseJsonlLenient", () => {
 	});
 
 	it("reports exact UTF-16 record spans on CRLF, whitespace, multibyte/astral text and skips malformed lines", () => {
-		const input = '  {"k":"café 🚀"}\r\n{bad json}\r\n\t{"k":"日本語"}\n  42  \n"hello \\"world\\""\ntrue\nfalse\nnull';
+		const input =
+			'  {"k":"café 🚀"}\r\n{bad json}\r\n\t{"k":"日本語"}\n  42  \n"hello \\"world\\""\ntrue\nfalse\nnull';
 		const spans: Array<{ value: unknown; slice: string }> = [];
 		let malformed = 0;
 		const result = parseJsonlLenient(input, {

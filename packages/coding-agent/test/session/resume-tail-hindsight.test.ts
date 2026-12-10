@@ -138,7 +138,13 @@ for (const [mode, config] of [
 			const memoryOffOpen = await openMemoryOffReads(session);
 			startClock();
 			const counter = new MemoryReadCounter();
-			const partial = await retainAfterResume(session, new MemoryWindowFileStorage(counter), "partial", config, counter);
+			const partial = await retainAfterResume(
+				session,
+				new MemoryWindowFileStorage(counter),
+				"partial",
+				config,
+				counter,
+			);
 			startClock();
 			const full = await retainAfterResume(session, new FullReadStorage(), "full", config);
 			expect(full.transcript).toContain("question not yet retained");
@@ -160,7 +166,13 @@ for (const [mode, config] of [
 			const memoryOffOpen = await openMemoryOffReads(session);
 			startClock();
 			const counter = new MemoryReadCounter();
-			const partial = await retainAfterResume(session, new MemoryWindowFileStorage(counter), "partial", config, counter);
+			const partial = await retainAfterResume(
+				session,
+				new MemoryWindowFileStorage(counter),
+				"partial",
+				config,
+				counter,
+			);
 			startClock();
 			const full = await retainAfterResume(session, new FullReadStorage(), "full", config);
 			expect(partial.loadHistoryCalls).toBe(0);

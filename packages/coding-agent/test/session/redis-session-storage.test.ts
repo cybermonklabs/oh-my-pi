@@ -1147,8 +1147,10 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 				const reply = await client.send(command, args);
 				const length = Array.isArray(reply) && reply.length > 1 ? Number(reply[2]) : 0;
 				if (args[0]?.startsWith("-- OMP_READ_WINDOW") && length > 0 && Array.isArray(reply)) {
+					// The window's first byte is its ARGV[1], after the key count and the keys: a client that may read
+					// the derived keys passes nine of them, one limited to the base keys four.
 					windows.push({
-						end: Number(args[6]) - Number(reply[5]) + length,
+						end: Number(args[2 + Number(args[1])]) - Number(reply[5]) + length,
 						whole: Buffer.byteLength(String(reply[4])) === length,
 					});
 				}
@@ -1191,7 +1193,8 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 					lead,
 					fromByte,
 					limit,
-					start: { title: undefined },
+					// The backend's start record (`SessionStorageChunksStart`): the title, the stored size and time.
+					start: { title: undefined, stored: { size: bytes.length, mtimeMs: expect.any(Number) } },
 					equal: true,
 					withinThreeBytes: true,
 					windowsWhole: true,

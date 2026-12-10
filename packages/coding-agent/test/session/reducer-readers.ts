@@ -15,10 +15,12 @@ import {
 	extractMessagesFrom,
 } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import {
-	findAppendState,
 	appendClaimOf,
+	appendDocumentEntities,
 	appendRequestText,
+	findAppendState,
 	nextAppendWindow,
+	unfinishedAppendOf,
 } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import { sliceLastTurnsByUserBoundary } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
@@ -30,6 +32,7 @@ import {
 	nextRetainWindow,
 	retainedPosition,
 	retainScopes,
+	unfinishedRetainOf,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import {
 	findConversationRecall,
@@ -490,6 +493,10 @@ const CASES: readonly ReducerCase[] = [
 			if (unfinished) {
 				const { index, lastIndex, ...record } = unfinished;
 				answer.unfinished = { ...record, entryId: all[index]!.id, lastEntryId: all[lastIndex]!.id };
+				// The window a retain sends again, as Hindsight's retain read it from the whole session before the
+				// reducer answered it.
+				if (unfinished.kind === "retain") answer.unfinishedRetain = unfinishedRetainOf(all, unfinished);
+				else answer.unfinishedAppend = unfinishedAppendOf(all, unfinished);
 			}
 			answer.newestPending = newestPendingRecord(all, scope);
 			if (kind === "retain") answer.retainWindow = nextRetainWindow(all, scope, RETAIN);
@@ -503,6 +510,7 @@ const CASES: readonly ReducerCase[] = [
 				const documentId = rest.join(":");
 				answer.appendState = findAppendState(all, scope, documentId);
 				answer.documentText = appendRequestText(all, scope, documentId, true, []);
+				answer.documentEntities = appendDocumentEntities(all, scope, documentId, []);
 			}
 			return answer;
 		},
