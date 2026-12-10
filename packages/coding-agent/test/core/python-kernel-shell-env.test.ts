@@ -14,7 +14,7 @@ import { $which, TempDir } from "@oh-my-pi/pi-utils";
 import { __resetShellConfigCacheForTests, refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 
 const PYTHON = Bun.env.PYTHON ?? $which("python3") ?? $which("python");
-const KEYS = ["DISPATCH_HOST", "DISPATCH_SESSION_ID", "DISPATCH_URL", "ENVOY_CONFIG_FILE"] as const;
+const KEYS = ["ALPHA_HOST", "ALPHA_SESSION_ID", "ALPHA_URL", "BETA_CONFIG_FILE"] as const;
 const SAVED_KEYS = [...KEYS, "PI_PYTHON_SKIP_CHECK"] as const;
 const READ_KEYS = `import json, os; print(json.dumps({key: os.environ.get(key) for key in ${JSON.stringify(KEYS)}}))`;
 
@@ -32,12 +32,12 @@ describe.skipIf(!PYTHON)("Python kernel environment from the shell config", () =
 		await Settings.init({
 			inMemory: true,
 			cwd: tempDir.path(),
-			overrides: { "eval.envPassthrough.prefixes": ["DISPATCH_", "ENVOY_"] },
+			overrides: { "eval.envPassthrough.prefixes": ["ALPHA_", "BETA_"] },
 		});
-		process.env.DISPATCH_HOST = "omp";
-		process.env.DISPATCH_SESSION_ID = "ses_first";
-		process.env.DISPATCH_URL = "https://dispatch.internal.example";
-		process.env.ENVOY_CONFIG_FILE = tempDir.join("envoy.json");
+		process.env.ALPHA_HOST = "omp";
+		process.env.ALPHA_SESSION_ID = "ses_first";
+		process.env.ALPHA_URL = "https://example.test";
+		process.env.BETA_CONFIG_FILE = tempDir.join("beta.json");
 		refreshShellConfigCache();
 	});
 
@@ -64,36 +64,36 @@ describe.skipIf(!PYTHON)("Python kernel environment from the shell config", () =
 		}
 	}
 
-	it("passes the Dispatch and Envoy variables the shell config carries", async () => {
+	it("passes the configured prefixed variables the shell config carries", async () => {
 		expect(await readKernelEnv()).toEqual({
-			DISPATCH_HOST: "omp",
-			DISPATCH_SESSION_ID: "ses_first",
-			DISPATCH_URL: "https://dispatch.internal.example",
-			ENVOY_CONFIG_FILE: tempDir.join("envoy.json"),
+			ALPHA_HOST: "omp",
+			ALPHA_SESSION_ID: "ses_first",
+			ALPHA_URL: "https://example.test",
+			BETA_CONFIG_FILE: tempDir.join("beta.json"),
 		});
 	}, 30_000);
 
 	it("gives a kernel started after a shell-config refresh the refreshed session id", async () => {
-		expect((await readKernelEnv()).DISPATCH_SESSION_ID).toBe("ses_first");
+		expect((await readKernelEnv()).ALPHA_SESSION_ID).toBe("ses_first");
 
 		// A session switch: the extension exports the new id and the runner refreshes the shell config.
-		process.env.DISPATCH_SESSION_ID = "ses_second";
+		process.env.ALPHA_SESSION_ID = "ses_second";
 		refreshShellConfigCache();
 
-		expect((await readKernelEnv()).DISPATCH_SESSION_ID).toBe("ses_second");
+		expect((await readKernelEnv()).ALPHA_SESSION_ID).toBe("ses_second");
 	}, 30_000);
 
 	it("uses refreshed session values when the shell config changes during availability probing", async () => {
 		const probeCandidates = probe.probeCandidates;
 		vi.spyOn(probe, "probeCandidates").mockImplementationOnce(async (candidates, options) => {
 			const result = await probeCandidates(candidates, options);
-			expect(candidates[0].env.DISPATCH_SESSION_ID).toBe("ses_first");
+			expect(candidates[0].env.ALPHA_SESSION_ID).toBe("ses_first");
 			// Refresh before the awaited probe returns, after it captured the old environment.
-			process.env.DISPATCH_SESSION_ID = "ses_second";
+			process.env.ALPHA_SESSION_ID = "ses_second";
 			refreshShellConfigCache();
 			return result;
 		});
 
-		expect((await readKernelEnv()).DISPATCH_SESSION_ID).toBe("ses_second");
+		expect((await readKernelEnv()).ALPHA_SESSION_ID).toBe("ses_second");
 	}, 30_000);
 });

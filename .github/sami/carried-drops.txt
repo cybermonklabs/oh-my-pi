@@ -8,9 +8,9 @@
 # That file adds disclosure to the notes; it authorizes none of these findings.
 
 # v18.13.3-sami.20261029-115123 -> v18.16.0-sami.20261103-165105
-a7bb3b28fcaa124994c9e72d61db7cd9d26d93f6  deliberate, 2026-10-31 no-fork-policy narrowing of the #17400 member: reverted by 0d9df66d0f7; repair notch 2026-10-31T17:06:56Z (ledger can1357/oh-my-pi/20261031T170656.706350665Z-3fd4.md): member brought to the PR design, narrowed to the upstream PR's content (no fork policy)
-a797c4eafdbb3eee6d030f73634f79ae7192bcae  deliberate, same 2026-10-31 no-fork-policy narrowing of the #17400 member: reverted by 8dd7585655d; same repair notch
-007f393e03b41b6e96fd09849c57fa40390763f4  superseded: the old #13416 backport member sami-member/feat-session-sql-storage was replaced by the #13416 PR head 0224ecf09563 (drop-sweep note, sami notch 2026-11-03)
+a7bb3b28fcaa124994c9e72d61db7cd9d26d93f6  deliberate, 2026-10-31 no-fork-policy narrowing of the #17400 member: reverted by 0d9df66d0f7; repair record 2026-10-31T17:06:56Z (ledger can1357/oh-my-pi/20261031T170656.706350665Z-3fd4.md): member brought to the PR design, narrowed to the upstream PR's content (no fork policy)
+a797c4eafdbb3eee6d030f73634f79ae7192bcae  deliberate, same 2026-10-31 no-fork-policy narrowing of the #17400 member: reverted by 8dd7585655d; same repair record
+007f393e03b41b6e96fd09849c57fa40390763f4  superseded: the old #13416 backport member sami-member/feat-session-sql-storage was replaced by the #13416 PR head 0224ecf09563 (drop-sweep note, sami release record 2026-11-03)
 
 # v18.16.0-sami.20261104-021732 -> first release on upstream main past the shell-engine swap 44711a78c1b
 1948777fe1d17f6ecd5c70220817e34728d4dbe8  deliberate, fixed upstream: the #17662 member (fix/shell-interp-loop-yield) patched vendored brush-core interp.rs, which upstream 44711a78c1b deleted when it replaced brush with pi-shell's own Bash 5.3 engine (step budget and per-op safepoint); historical verification on 2026-11-03T23:29Z at upstream ff0a986b with addon e0b028c6 found every previously failing case passing, and #17662 was closed as fixed upstream
