@@ -1482,7 +1482,10 @@ export async function createSessionManager(
 		if (continuation) options.onSessionContinuation?.(continuation);
 		if (parsed.resumeInCwd) {
 			return await claimOpenedSession(
-				await forkIfMovedAwayUnlessExclusive(await SessionManager.open(target.session.path, sessionDir), sessionDir),
+				await forkIfMovedAwayUnlessExclusive(
+					await SessionManager.open(target.session.path, sessionDir),
+					sessionDir,
+				),
 			);
 		}
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
