@@ -136,7 +136,10 @@ rust_test(
 
 rust_test(
     name = "vpid_ceiling_pty_test",
-    srcs = ["tests/vpid_ceiling_pty.rs", "tests/obash_support/executable.rs"] + glob(["tests/pty_support/**/*.rs"]),
+    srcs = ["tests/vpid_ceiling_pty.rs", "tests/obash_support/executable.rs"] + glob([
+        "tests/pty_support/**/*.rs",
+        "tests/zsh_oracle/**/*.rs",
+    ]),
     crate_root = "tests/vpid_ceiling_pty.rs",
     data = [":obash"],
     edition = "2024",

@@ -255,6 +255,10 @@ impl ExtProc for CountedExt {
 	fn cont(&mut self) -> io::Result<()> {
 		self.ext.cont()
 	}
+
+	fn release(&mut self) {
+		self.ext.release();
+	}
 }
 
 impl Drop for CountedExt {
@@ -310,6 +314,14 @@ pub struct FakeHost {
 	/// The login database [`Host::logins`](crate::bash::Host::logins)
 	/// reports (`None`: none, `Unsupported`).
 	pub logins:  Option<crate::bash::Logins>,
+	/// Signals whose disposition the host cannot change:
+	/// [`Host::set_signal_trap`](crate::bash::Host::set_signal_trap)
+	/// answers `false` for them, as for a signal ignored on entry.
+	pub fixed:   crate::bash::SigSet,
+	/// Every disposition the shell asked for
+	/// ([`Host::set_signal_trap`](crate::bash::Host::set_signal_trap)), in
+	/// order: the signal and the action (`None`: the default back).
+	pub asked:   Vec<(Signal, Option<BString>)>,
 }
 
 impl Default for FakeHost {
@@ -344,6 +356,8 @@ impl FakeHost {
 			pipe_tap:    None,
 			child_opens: false,
 			logins:      None,
+			fixed:       crate::bash::SigSet::EMPTY,
+			asked:       Vec::new(),
 		}
 	}
 
@@ -498,6 +512,13 @@ impl FakeHost {
 			w.wake();
 		}
 		true
+	}
+
+	/// Start the clock at `ns` instead of 0, as a host that has run for a
+	/// while (a start time moved back past 0 wraps on a fresh clock).
+	pub fn with_clock_at(self, ns: u64) -> Self {
+		self.clock.store(ns, Ordering::Relaxed);
+		self
 	}
 
 	/// Use `fs` as the filesystem.
@@ -744,6 +765,11 @@ impl crate::bash::Host for FakeHost {
 			.logins
 			.clone()
 			.ok_or_else(|| io::ErrorKind::Unsupported.into())
+	}
+
+	fn set_signal_trap(&mut self, signal: Signal, action: Option<&BStr>) -> io::Result<bool> {
+		self.asked.push((signal, action.map(BString::from)));
+		Ok(!self.fixed.contains(signal))
 	}
 
 	fn event(&mut self, ev: &Event<'_>) -> Verdict {
