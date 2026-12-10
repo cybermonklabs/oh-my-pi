@@ -45,6 +45,7 @@ import {
 	responsesTextAnswer,
 	responsesToolCallAnswer,
 } from "../helpers/openai-gateway";
+import { pinSnapshotHost } from "../helpers/snapshot-host";
 
 const MINUTE = 60_000;
 const GPT62 = "gpt-6.2-sol";
@@ -245,6 +246,7 @@ function inventory(
 			const setClock = (minutes: number) => clock.mockImplementation(() => realNow() + minutes * MINUTE);
 			const previousSecret = process.env.INVENTORY_SERVICE_API_KEY;
 			if (row.secret) process.env.INVENTORY_SERVICE_API_KEY = row.secret;
+			const restoreHost = pinSnapshotHost();
 			try {
 				const verify = async (fixture: SessionFixture) => {
 					expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
@@ -344,6 +346,7 @@ function inventory(
 				}
 				clock.mockRestore();
 				capture.restore();
+				restoreHost();
 			}
 		}, 60_000);
 	}
