@@ -63,7 +63,13 @@ import {
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
-import { type DispatchRefusalFence, dispatchWhenOpen, fenceDispatchRefusal } from "../utils/dispatch-hold";
+import {
+	type DispatchRefusalFence,
+	type DispatchRefusalRecord,
+	dispatchWhenOpen,
+	fenceDispatchRefusal,
+	recordDispatchRefusal,
+} from "../utils/dispatch-hold";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
@@ -737,6 +743,7 @@ interface CodexRequestContext {
 
 interface CodexRequestSetup {
 	requestSignal: AbortSignal;
+	dispatchRefusals: DispatchRefusalRecord;
 	/**
 	 * Wraps an opened SSE body in the stream watchdogs. `firstEventBudgetLeftMs`
 	 * is what the attempt's pre-response guard left at headers: headers do not
@@ -1251,6 +1258,7 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	return {
 		requestAbortController,
 		requestSignal,
+		dispatchRefusals: recordDispatchRefusal(options?.signal, options?.onDispatchRefusal),
 		wrapCodexSseStream,
 		firstEventTimeoutMs,
 		websocketIdleTimeoutMs,
@@ -1504,6 +1512,7 @@ async function openInitialCodexEventStream(
 					options ? event => options.onSseEvent?.(event, model) : undefined,
 				);
 			} catch (error) {
+				if (requestSetup.dispatchRefusals.refusal !== undefined) throw requestSetup.dispatchRefusals.outcome(error);
 				if (!(error instanceof CodexWebSocketTransportError)) throw error;
 				// Another request owns the shared socket: send this one over SSE and
 				// leave the socket and session state to that request.
@@ -1570,7 +1579,7 @@ export async function openCodexCompactionEventStream(
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	let fence: DispatchRefusalFence | undefined;
 	if (options.beforeDispatch) {
-		fence = fenceDispatchRefusal(options.signal);
+		fence = fenceDispatchRefusal(options.signal, options.onDispatchRefusal);
 		options = {
 			...options,
 			signal: fence.signal,
@@ -1591,7 +1600,7 @@ export async function openCodexCompactionEventStream(
 		initial = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 	} catch (error) {
 		requestSetup.requestAbortController.abort();
-		throw fence?.refusal ?? error;
+		throw fence ? fence.outcome(error) : error;
 	}
 
 	if (requestContext.websocketState) {
@@ -1612,7 +1621,7 @@ async function* failWithRefusal(
 	try {
 		yield* events;
 	} catch (error) {
-		throw fence.refusal ?? error;
+		throw fence.outcome(error);
 	}
 }
 
@@ -1639,6 +1648,7 @@ async function* streamCodexCompactionEvents(
 			try {
 				for await (const event of initial.eventStream) bufferedEvents.push(event);
 			} catch (error) {
+				if (requestSetup.dispatchRefusals.refusal !== undefined) throw requestSetup.dispatchRefusals.outcome(error);
 				if (options.signal?.aborted || !(error instanceof CodexWebSocketTransportError)) {
 					throw error;
 				}
@@ -1766,6 +1776,7 @@ async function openCodexWebSocketTransport(
 		requestSetup.requestSignal,
 		options?.beforeDispatch,
 		attest,
+		requestSetup.dispatchRefusals.refuse,
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
@@ -1838,6 +1849,7 @@ async function openCodexWebSocketTransport(
 					requestSetup.requestSignal,
 					options?.beforeDispatch,
 					attest,
+					requestSetup.dispatchRefusals.refuse,
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
@@ -1905,7 +1917,12 @@ async function openCodexWebSocketTransport(
 		// step as the frame, after its request dump.
 		assertModelCallAllowed(model);
 		const eventStream = websocketConnection.streamRequest(
-			{ send: websocketRequest, model, hold: options?.beforeDispatch },
+			{
+				send: websocketRequest,
+				model,
+				hold: options?.beforeDispatch,
+				onDispatchRefusal: requestSetup.dispatchRefusals.refuse,
+			},
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -2770,6 +2787,7 @@ class CodexStreamProcessor {
 		// again (replay, reconnect, another transport or program), since each copy adds a refusal to the
 		// organization's record. A dispatch hold's refusal of a send (the WebSocket connect or frame, or an SSE
 		// attempt) is the caller's answer, and none of them sends the request again either.
+		if (this.requestSetup.dispatchRefusals.refusal !== undefined) return false;
 		if (AIError.isCyberPolicyRefusal(error) || AIError.isDispatchRefusal(error)) return false;
 		if (
 			error instanceof CodexSteerCommitError &&
@@ -3223,6 +3241,9 @@ class CodexStreamProcessor {
 			this.runtime.transport = next.transport;
 			state.lastTransport = next.transport;
 		} catch (error) {
+			if (this.requestSetup.dispatchRefusals.refusal !== undefined) {
+				throw this.requestSetup.dispatchRefusals.outcome(error);
+			}
 			if (!(error instanceof CodexWebSocketTransportError)) throw error;
 			// Reopen failed at the websocket layer (handshake refused, connect timeout, etc.).
 			// Activate fallback so subsequent turns use SSE, and replay this turn over SSE
@@ -3836,7 +3857,12 @@ type CodexWebSocketExchange =
 	 * slip through — and immediately before the payload goes out, in the same step
 	 * as the read of `model`'s model-call guards.
 	 */
-	| { send: Record<string, unknown>; model: Model<Api>; hold?: DispatchHold }
+	| {
+			send: Record<string, unknown>;
+			model: Model<Api>;
+			hold?: DispatchHold;
+			onDispatchRefusal?: (error: unknown) => void;
+	  }
 	/**
 	 * Read the successor the server creates from accepted steering; nothing is
 	 * sent, so nothing is held: that response is already running and paid for.
@@ -4125,6 +4151,7 @@ async function getOrCreateCodexWebSocketConnection(
 	signal: AbortSignal | undefined,
 	hold: DispatchHold | undefined,
 	attest: () => Promise<string | undefined>,
+	onDispatchRefusal?: (error: unknown) => void,
 ): Promise<CodexWebSocketConnection> {
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
@@ -4210,6 +4237,7 @@ async function getOrCreateCodexWebSocketConnection(
 					? { ...headerRecord, [OPENAI_HEADERS.ATTESTATION]: attestation }
 					: headerRecord;
 			},
+			onDispatchRefusal,
 		);
 		if (opened) return opened;
 	}

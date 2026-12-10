@@ -3,6 +3,7 @@ import type { LimitsApi, OAuthAccess, OAuthApi, OAuthRequestIdentity } from "./a
 import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "./utils/retry-after";
+import type { DispatchRefusalRecord } from "./utils/dispatch-hold";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 
@@ -359,6 +360,11 @@ async function runOAuthAttempt<T>(
  * - A resolver that throws on the initial resolve surfaces its cause (a
  *   broker/OAuth/network failure) instead of reading as a missing key; only a
  *   resolver that resolves without a credential is a "No API key" case.
+ * - A dispatch hold's refusal of the operation's send is the caller's answer,
+ *   never an auth failure, whatever it reads like: it is rethrown as the hold
+ *   gave it, with no other key. `refusals` is the operation's record of its
+ *   holds' refusals ({@link recordDispatchRefusal}), which keeps any value; a
+ *   refusal with no record is known by its mark (`AIError.isDispatchRefusal`).
  *
  * Used by non-streaming consumers (image generation, web search, completion
  * helpers). The streaming driver in `stream.ts` implements the same policy with
@@ -367,9 +373,17 @@ async function runOAuthAttempt<T>(
 export async function withAuth<T>(
 	key: ApiKey | undefined,
 	attempt: (key: string) => Promise<T>,
-	opts?: { isAuthError?: (error: unknown) => boolean; signal?: AbortSignal; missingKeyMessage?: string },
+	opts?: {
+		isAuthError?: (error: unknown) => boolean;
+		signal?: AbortSignal;
+		missingKeyMessage?: string;
+		refusals?: Pick<DispatchRefusalRecord, "refusal">;
+	},
 ): Promise<T> {
 	const isAuthError = opts?.isAuthError ?? isAuthRetryableError;
+	// Read before any auth classification, of the value the attempt rejected with.
+	const refusalOf = (error: unknown): { readonly error: unknown } | undefined =>
+		opts?.refusals?.refusal ?? (AIError.isDispatchRefusal(error) ? { error } : undefined);
 	const missingKey = (): Error => new AIError.MissingApiKeyError(undefined, opts?.missingKeyMessage);
 
 	if (!isApiKeyResolver(key)) {
@@ -408,6 +422,8 @@ export async function withAuth<T>(
 	try {
 		return await attempt(initialKey);
 	} catch (error) {
+		const refusal = refusalOf(error);
+		if (refusal) throw refusal.error;
 		if (!isAuthError(error)) throw error;
 		lastError = error;
 		reportedError = error;
@@ -420,6 +436,8 @@ export async function withAuth<T>(
 		try {
 			return await attempt(nextKey);
 		} catch (error) {
+			const refusal = refusalOf(error);
+			if (refusal) throw refusal.error;
 			if (!isAuthError(error)) throw error;
 			lastError = error;
 			reportedError = preferAuthRetryError(reportedError, error);

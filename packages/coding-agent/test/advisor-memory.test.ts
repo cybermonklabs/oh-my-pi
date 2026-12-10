@@ -23,6 +23,7 @@ import {
 	saveLearnedLesson,
 } from "@oh-my-pi/pi-coding-agent/memories";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
+import * as publication from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -36,6 +37,7 @@ import { sharpshooterBackend } from "@oh-my-pi/pi-coding-agent/sharpshooter/back
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
 import { getAgentDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { flush } from "./helpers/fake-clock";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { outcomeOf } from "./helpers/rejection";
 
@@ -720,6 +722,79 @@ describe("advisor memory context", () => {
 			await advised.runEphemeralTurn({ promptText: "Recovered.", tools: false });
 			expect(requests).toHaveLength(1);
 			expect(requests[0]).not.toContain("PENDING-CLEAR-MEMORY");
+		},
+	);
+
+	// Failure mode: a side turn waiting out a memory clear, or the repair after one, outlives the session that asked for
+	// it: disposal leaves it parked until the wait ends, and its caller, which passed no signal of its own, waits on a
+	// session that is gone; or, once the wait ends, the turn sends for that session.
+	it.each(["clear", "repair"] as const)(
+		"ends a side turn waiting on a memory %s when its session is disposed, before the wait ends",
+		async wait => {
+			tempDir = TempDir.createSync("@pi-memory-side-dispose-");
+			const requests = captureMemoryRequests();
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "DISPOSED-SIDE-MEMORY");
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()));
+			session = advised;
+			const release = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			let clearing: Promise<void> = Promise.resolve();
+			if (wait === "clear") {
+				// The clear's removal waits for the test; the side turn enters the clear wait behind it.
+				const rm = fs.rm;
+				const root = path.dirname(summaryFile());
+				vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+					if (String(target) === root) await release.promise;
+					return rm(target, options);
+				});
+				const waitForClears = publication.waitForMemoryClears;
+				vi.spyOn(publication, "waitForMemoryClears").mockImplementation((owner, signal) => {
+					entered.resolve();
+					return waitForClears(owner, signal);
+				});
+				clearing = localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			} else {
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				// The repair the side turn asks for renders the memory, which waits for the test.
+				const build = localBackend.buildDeveloperInstructions;
+				vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+					entered.resolve();
+					await release.promise;
+					return build.apply(localBackend, args);
+				});
+			}
+			let side = "pending";
+			const sideSettled = advised
+				.runEphemeralTurn({ promptText: "Side question during the wait.", tools: false })
+				.then(
+					() => {
+						side = "answered";
+					},
+					() => {
+						side = "rejected";
+					},
+				);
+			let disposing: Promise<void> | undefined;
+			try {
+				await Promise.race([
+					entered.promise,
+					sideSettled.then(() => {
+						throw new Error(`The side turn was ${side} before its memory ${wait} wait`);
+					}),
+				]);
+				disposing = advised.dispose();
+				await flush();
+				// Settled while the wait it was parked on still holds.
+				expect(side).toBe("rejected");
+			} finally {
+				release.resolve();
+				await clearing;
+				await sideSettled;
+				await disposing;
+			}
+			// Nor does the end of the wait send anything for the disposed session.
+			expect(requests).toHaveLength(0);
 		},
 	);
 

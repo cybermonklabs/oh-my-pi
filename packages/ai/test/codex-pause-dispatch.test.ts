@@ -566,6 +566,103 @@ describe("Codex websocket connects under a dispatch hold", () => {
 	});
 });
 
+describe("Codex websocket dispatch refusals with a credential resolver", () => {
+	it.each([
+		["connect", "a string"],
+		["connect", "an Error"],
+		["frame", "a string"],
+		["frame", "an Error"],
+	] as const)(
+		"does not rotate credentials or fall back after its %s hold refuses with %s",
+		async (refusedAt, kind) => {
+			installSocket({
+				frame: (_frame, socket) => socket.emit(...completedFrames("resp_1", "must not be requested")),
+			});
+			const refusalText = "Request failed with status 401: held and refused";
+			const refusal = kind === "a string" ? refusalText : new Error(refusalText);
+			const resolved: unknown[] = [];
+			const refusedCall = refusedAt === "connect" ? 2 : 3;
+			let asked = 0;
+			let http = 0;
+			const result = await streamSimple(
+				createModel(),
+				{ systemPrompt: SYSTEM, messages: [user] },
+				{
+					...requestOptions(),
+					apiKey: async ctx => {
+						resolved.push(ctx.error);
+						return resolved.length <= 2 ? `${createToken()}-${resolved.length}` : undefined;
+					},
+					beforeDispatch: () => {
+						asked += 1;
+						if (asked === refusedCall) throw refusal;
+					},
+					fetch: async () => {
+						http += 1;
+						return new Response(sseBody(completedFrames("resp_http", "must not be requested")), {
+							headers: { "content-type": "text/event-stream" },
+						});
+					},
+				},
+			).result();
+
+			expect({
+				keys: resolved.length,
+				asked,
+				connects: FakeSocket.instances.length,
+				frames: FakeSocket.sent.length,
+				http,
+			}).toEqual({
+				keys: 1,
+				asked: refusedCall,
+				connects: refusedAt === "connect" ? 0 : 1,
+				frames: 0,
+				http: 0,
+			});
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain(refusalText);
+		},
+	);
+
+	it("rotates credentials after a real websocket provider 401 (control)", async () => {
+		installSocket({
+			frame: (_frame, socket) => {
+				if (FakeSocket.sent.length === 1) {
+					socket.emit({
+						type: "error",
+						status: "401",
+						error: { code: "invalid_api_key", message: "provider rejected the expired credential" },
+					});
+				} else {
+					socket.emit(...completedFrames("resp_2", "OK"));
+				}
+			},
+		});
+		const resolved: unknown[] = [];
+		const result = await streamSimple(
+			createModel(),
+			{ systemPrompt: SYSTEM, messages: [user] },
+			{
+				...requestOptions(),
+				apiKey: async ctx => {
+					resolved.push(ctx.error);
+					return resolved.length <= 2 ? `${createToken()}-${resolved.length}` : undefined;
+				},
+			},
+		).result();
+
+		expect({ keys: resolved.length, connects: FakeSocket.instances.length, frames: FakeSocket.sent.length }).toEqual({
+			keys: 2,
+			connects: 2,
+			frames: 2,
+		});
+		expect(resolved[0]).toBeUndefined();
+		expect(resolved[1]).toBeInstanceOf(Error);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "OK" })]);
+	});
+});
+
 function resetSessions(): void {
 	for (const state of sessions.values()) state.close?.();
 	sessions = new Map();

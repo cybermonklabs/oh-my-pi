@@ -445,13 +445,16 @@ describe("beforeDispatch", () => {
 	// Failure mode: a hold that answered at the chokepoint and then refused the request's send (memory cleared while
 	// the request was built) was taken for a network failure: the retry loop sent the refused request again, asking the
 	// hold again each time, and the request ended as a connection error instead of the refusal. The Anthropic client's
-	// and provider's loops spent about 50 s on that, hence the timeout.
+	// and provider's loops spent about 50 s on that, hence the timeout. A hold may refuse with any value: a string that
+	// reads like an outage is its refusal as an Error is, and the request ends with that string.
 	test.each([
-		["the Anthropic client's", "anthropic-messages", "anthropic", "https://api.anthropic.com"],
-		["fetchWithRetry's", "openai-completions", "test-refused-completions", "https://refused.invalid/v1"],
+		["the Anthropic client's", "an Error", "anthropic-messages", "anthropic", "https://api.anthropic.com"],
+		["the Anthropic client's", "a string", "anthropic-messages", "anthropic", "https://api.anthropic.com"],
+		["fetchWithRetry's", "an Error", "openai-completions", "test-refused-completions", "https://refused.invalid/v1"],
+		["fetchWithRetry's", "a string", "openai-completions", "test-refused-completions", "https://refused.invalid/v1"],
 	] as const)(
-		"ends a request with its hold's refusal at the send, unretried by %s loop",
-		async (_loop, api, provider, baseUrl) => {
+		"ends a request with its hold's refusal at the send, unretried by %s loop, when the hold refuses with %s",
+		async (_loop, kind, api, provider, baseUrl) => {
 			const refusedModel = buildModel({
 				id: "refused-at-send",
 				name: "Refused At Send",
@@ -467,7 +470,10 @@ describe("beforeDispatch", () => {
 			let closed = false;
 			let asked = 0;
 			let sends = 0;
-			const refusal = new RangeError("Memory changed before this request could be sent");
+			const refusal: unknown =
+				kind === "a string"
+					? "service unavailable"
+					: new RangeError("Memory changed before this request could be sent");
 			const hold = Object.assign(
 				() => {
 					asked += 1;
@@ -501,6 +507,121 @@ describe("beforeDispatch", () => {
 		},
 		120_000,
 	);
+
+	// Failure mode: a request the caller cancels while its send's hold is still pending ends as the hold's refusal
+	// when the hold rejects afterwards, instead of as the cancellation it is; or it is retried.
+	test.each(["an Error", "a string"] as const)(
+		"ends a request cancelled while its send's hold is pending as an abort, when the hold then refuses with %s",
+		async kind => {
+			const refusedModel = buildModel({
+				id: "cancelled-at-send",
+				name: "Cancelled At Send",
+				api: "openai-completions",
+				provider: "test-cancelled-completions",
+				baseUrl: "https://cancelled.invalid/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_000,
+				maxTokens: 16,
+			} satisfies ModelSpec<"openai-completions">);
+			const refusal: unknown =
+				kind === "a string" ? "service unavailable" : new RangeError("Memory changed while the send was held");
+			const abort = new AbortController();
+			const entered = Promise.withResolvers<void>();
+			const rejectHold = Promise.withResolvers<void>();
+			let built = false;
+			let asked = 0;
+			let sends = 0;
+			const hold = () => {
+				asked += 1;
+				if (!built) return;
+				entered.resolve();
+				return rejectHold.promise;
+			};
+
+			const TEST_KEY = "test-key";
+			const result = streamSimple(refusedModel, context(), {
+				apiKey: TEST_KEY,
+				signal: abort.signal,
+				maxHttpAttempts: 3,
+				maxRetryDelayMs: 1,
+				providerRetryWait: async () => {},
+				fetch: async () => {
+					sends += 1;
+					return new Response("{}", { status: 529 });
+				},
+				onPayload: () => {
+					built = true;
+				},
+				beforeDispatch: hold,
+			}).result();
+			await entered.promise;
+			abort.abort(new Error("cancelled while the send was held"));
+			rejectHold.reject(refusal);
+			const outcome = await result.then(
+				message => ({ stopReason: message.stopReason, errorMessage: message.errorMessage }),
+				(error: unknown) => ({ rejected: error }),
+			);
+
+			// An aborted turn: not a rejection with the refusal, nor an error turn that reads as the string refusal.
+			expect(outcome).toEqual({ stopReason: "aborted", errorMessage: expect.not.stringContaining("service") });
+			expect({ asked, sends }).toEqual({ asked: 2, sends: 0 });
+		},
+	);
+
+	// Failure mode: a hold may refuse with any value. A request whose key went out at the chokepoint and whose
+	// transport send its hold then refused with a string, which no mark on the value can carry, reading like a revoked
+	// credential, is taken for an auth failure: it is sent again with another key, asking the hold again, instead of
+	// failing with the refusal.
+	test("does not retry with another credential a transport send its hold refused with a string", async () => {
+		const refusedModel = buildModel({
+			id: "refused-at-send",
+			name: "Refused At Send",
+			api: "openai-completions",
+			provider: "test-refused-key-completions",
+			baseUrl: "https://refused-key.invalid/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000,
+			maxTokens: 16,
+		} satisfies ModelSpec<"openai-completions">);
+		const refusal = "Request failed with status 401: held and refused";
+		const resolved: unknown[] = [];
+		let closed = false;
+		let asked = 0;
+		let sends = 0;
+		const hold = Object.assign(
+			() => {
+				asked += 1;
+				if (closed) throw refusal;
+			},
+			{ isClosed: () => closed },
+		);
+
+		const outcome = await streamSimple(refusedModel, context(), {
+			apiKey: async ctx => {
+				resolved.push(ctx.error);
+				return `key-${resolved.length}`;
+			},
+			maxHttpAttempts: 1,
+			fetch: async () => {
+				sends += 1;
+				return new Response("{}", { status: 529 });
+			},
+			// Built and handed over after the chokepoint admitted it, and closed before its transport sends it.
+			onPayload: () => {
+				closed = true;
+			},
+			beforeDispatch: hold,
+		})
+			.result()
+			.catch((error: unknown) => error);
+
+		expect({ keys: resolved.length, asked, sends }).toEqual({ keys: 1, asked: 2, sends: 0 });
+		expect(outcome).toBe(refusal);
+	});
 
 	// The hold lives in the one transport wrapper, so re-entering it (the auth
 	// retry does, and `streamSimple` re-enters `stream`) must not add a second

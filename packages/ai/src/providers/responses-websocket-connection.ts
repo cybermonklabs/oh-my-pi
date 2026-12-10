@@ -55,7 +55,12 @@ export interface ResponsesWebSocketTimeouts {
  * model-call guards.
  */
 export type ResponsesWebSocketExchange =
-	| { send: Record<string, unknown>; model: Model<Api>; hold?: DispatchHold }
+	| {
+			send: Record<string, unknown>;
+			model: Model<Api>;
+			hold?: DispatchHold;
+			onDispatchRefusal?: (error: unknown) => void;
+	  }
 	| { receive: true };
 
 export interface ResponsesWebSocketControlFrames {
@@ -456,12 +461,18 @@ export class ResponsesWebSocketConnection {
 				// (`onOwned`), which the request whose frame does go out takes.
 				const frame = exchange.send;
 				const model = exchange.model;
-				await dispatchWhenOpen(exchange.hold, signal, () => {
-					assertModelCallAllowed(model);
-					onOwned?.();
-					this.sendControl(frame);
-					reportDispatch(exchange.hold);
-				});
+				await dispatchWhenOpen(
+					exchange.hold,
+					signal,
+					() => {
+						assertModelCallAllowed(model);
+						onOwned?.();
+						this.sendControl(frame);
+						reportDispatch(exchange.hold);
+					},
+					undefined,
+					exchange.onDispatchRefusal,
+				);
 			}
 			let sawFirstEvent = false;
 			let lastProgressAt = Date.now();

@@ -169,6 +169,285 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		expect(outcome).toBe(refusal);
 	});
 
+	/** A compaction of one long-history turn, sent by `method` alone or by it first. */
+	function refusalCompaction(method: "V2" | "V1" | "Anthropic native"): {
+		preparation: CompactionPreparation;
+		model: Model;
+	} {
+		const preparation: CompactionPreparation = {
+			firstKeptEntryId: "kept",
+			messagesToSummarize: [{ role: "user", content: "long history", timestamp: 1 }],
+			turnPrefixMessages: [],
+			recentMessages: [{ role: "user", content: "recent turn", timestamp: 2 }],
+			isSplitTurn: false,
+			tokensBefore: 100_000,
+			fileOps: createFileOps(),
+			settings: { ...DEFAULT_COMPACTION_SETTINGS, remoteStreamingV2Enabled: method === "V2" },
+		};
+		if (method === "Anthropic native") {
+			const model = buildModel({
+				id: "claude-fable-5",
+				name: "Claude Fable 5",
+				api: "anthropic-messages",
+				provider: "anthropic",
+				baseUrl: "https://api.anthropic.com",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+			}) as Model<"anthropic-messages">;
+			return { preparation, model };
+		}
+		const model = buildModel({
+			id: "gpt-5",
+			name: "GPT-5",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400_000,
+			maxTokens: 128_000,
+			remoteCompaction: { enabled: true, v2StreamingEnabled: method === "V2" },
+		}) as Model<"openai-responses">;
+		return { preparation, model };
+	}
+
+	// Failure mode: a hold may refuse with any value. A compaction whose hold refuses the first send of its method
+	// with a string, which no mark on the value can carry, takes the refusal for that method's failure: it falls back
+	// to the next method (V1, a local summary) or retries the summary, asking the hold again each time, instead of
+	// ending with the refusal. A local summary's retries back off for real, hence the timeout.
+	test.each(["V2", "V1", "Anthropic native"] as const)(
+		"compact() ends on a hold's string refusal of its %s send, with no fallback or retry",
+		async method => {
+			const { preparation, model } = refusalCompaction(method);
+			const refusal = "service unavailable";
+			const hold = vi.fn(() => {
+				throw refusal;
+			});
+			const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+
+			const outcome = await compact(preparation, model, "test-key", undefined, undefined, {
+				beforeDispatch: hold,
+				fetch,
+			}).catch((error: unknown) => error);
+
+			expect({ holdsAsked: hold.mock.calls.length, sends: fetch.mock.calls.length }).toEqual({
+				holdsAsked: 1,
+				sends: 0,
+			});
+			expect(outcome).toBe(refusal);
+		},
+		60_000,
+	);
+
+	// Failure mode: a hold's refusal of a compaction's send that reads like a revoked credential, an Error's message
+	// or a string alike, is taken for an auth failure: the compaction resolves another key and sends again, asking the
+	// hold again, instead of ending with the refusal.
+	test.each([
+		["an Error", new Error("Request failed with status 401: held and refused")],
+		["a string", "Request failed with status 401: held and refused"],
+	] as const)(
+		"compact() asks for no other key when its hold refuses its V2 send with %s reading like a 401",
+		async (_kind, refusal) => {
+			const { preparation, model } = refusalCompaction("V2");
+			const resolved: unknown[] = [];
+			const hold = vi.fn(() => {
+				throw refusal;
+			});
+			const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+
+			const outcome = await compact(
+				preparation,
+				model,
+				async ctx => {
+					resolved.push(ctx.error);
+					return `key-${resolved.length}`;
+				},
+				undefined,
+				undefined,
+				{ beforeDispatch: hold, fetch },
+			).catch((error: unknown) => error);
+
+			expect({ keys: resolved.length, holdsAsked: hold.mock.calls.length, sends: fetch.mock.calls.length }).toEqual({
+				keys: 1,
+				holdsAsked: 1,
+				sends: 0,
+			});
+			expect(outcome).toBe(refusal);
+		},
+	);
+
+	// A provider's own 401 is still an auth failure: the compaction sends again with the next key.
+	test("compact() sends its V2 compaction again with the next key after a provider 401", async () => {
+		const { preparation, model } = refusalCompaction("V2");
+		let resolved = 0;
+		const authorizations: string[] = [];
+		const fetch = vi.fn<FetchImpl>(async (_input, init) => {
+			authorizations.push(new Headers(init?.headers).get("authorization") ?? "");
+			if (authorizations.length === 1) {
+				return new Response(JSON.stringify({ error: { message: "Incorrect API key provided" } }), { status: 401 });
+			}
+			return sseResponse([
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { type: "compaction", encrypted_content: "enc_123" },
+				},
+				{ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+			]);
+		});
+
+		await compact(
+			preparation,
+			model,
+			async () => {
+				resolved += 1;
+				return `key-${resolved}`;
+			},
+			undefined,
+			undefined,
+			{ beforeDispatch: () => {}, fetch },
+		);
+
+		expect(authorizations).toEqual(["Bearer key-1", "Bearer key-2"]);
+	});
+
+	// Failure mode: a hold's refusal of a remote-endpoint summary that reads like a revoked credential, an Error's
+	// message or a string alike, is taken for an auth failure: the summary (the history's, or the short one of the
+	// kept turns) resolves another key and is sent again, asking the hold again, instead of ending on the refusal.
+	test.each([
+		["history", "an Error", new Error("Request failed with status 401: held and refused")],
+		["history", "a string", "Request failed with status 401: held and refused"],
+		["short", "an Error", new Error("Request failed with status 401: held and refused")],
+		["short", "a string", "Request failed with status 401: held and refused"],
+	] as const)(
+		"compact() asks for no other key when its hold refuses the %s remote-endpoint summary with %s reading like a 401",
+		async (summary, _kind, refusal) => {
+			const preparation: CompactionPreparation = {
+				firstKeptEntryId: "kept",
+				// With no history to summarize, the previous summary stands and only the short summary is sent.
+				messagesToSummarize: summary === "history" ? [{ role: "user", content: "long history", timestamp: 1 }] : [],
+				turnPrefixMessages: [],
+				recentMessages: [{ role: "user", content: "recent turn", timestamp: 2 }],
+				isSplitTurn: false,
+				tokensBefore: 20_000,
+				previousSummary: "earlier summary",
+				fileOps: createFileOps(),
+				settings: {
+					...DEFAULT_COMPACTION_SETTINGS,
+					reserveTokens: 10_000,
+					remoteEnabled: true,
+					remoteEndpoint: "https://compaction.example.test/summarize",
+				},
+			};
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+			const resolved: unknown[] = [];
+			const hold = vi.fn(() => {
+				throw refusal;
+			});
+			const fetch = vi.fn<FetchImpl>(async () => Response.json({ summary: "summary" }));
+
+			const outcome = await compact(
+				preparation,
+				model,
+				async ctx => {
+					resolved.push(ctx.error);
+					return `key-${resolved.length}`;
+				},
+				undefined,
+				undefined,
+				{ beforeDispatch: hold, fetch },
+			).catch((error: unknown) => error);
+
+			expect({ keys: resolved.length, holdsAsked: hold.mock.calls.length, sends: fetch.mock.calls.length }).toEqual({
+				keys: 1,
+				holdsAsked: 1,
+				sends: 0,
+			});
+			// The history's summary ends the compaction on the refusal; a short summary that is not sent is left out.
+			if (summary === "history") {
+				expect(outcome).toBe(refusal);
+			} else {
+				expect(outcome).toMatchObject({ summary: expect.stringContaining("earlier summary") });
+				expect(outcome).not.toHaveProperty("shortSummary");
+			}
+		},
+	);
+
+	// Failure mode: a hold's refusal of a compaction's send that reads like a context overflow, an Error's message or a
+	// string alike, is taken for the history overflowing the window: the compaction sends the history before its kept
+	// tail instead, asking the hold again, rather than ending with the refusal.
+	test.each([
+		["an Error", new Error("prompt is too long: held and refused")],
+		["a string", "prompt is too long: held and refused"],
+	] as const)(
+		"compact() sends no pre-tail history when its hold refuses its V2 send with %s reading like a context overflow",
+		async (_kind, refusal) => {
+			const { preparation, model } = refusalCompaction("V2");
+			const hold = vi.fn(() => {
+				throw refusal;
+			});
+			const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+
+			const outcome = await compact(
+				{ ...preparation, lastSummarizedEntryId: "summarized" },
+				model,
+				"test-key",
+				undefined,
+				undefined,
+				{ beforeDispatch: hold, fetch },
+			).catch((error: unknown) => error);
+
+			expect({ holdsAsked: hold.mock.calls.length, sends: fetch.mock.calls.length }).toEqual({
+				holdsAsked: 1,
+				sends: 0,
+			});
+			expect(outcome).toBe(refusal);
+		},
+	);
+
+	// A provider's own context overflow is still the history overflowing the window: the compaction sends the history
+	// before its kept tail instead.
+	test("compact() sends its V2 compaction again without the kept tail after a provider's context overflow", async () => {
+		const { preparation, model } = refusalCompaction("V2");
+		const bodies: string[] = [];
+		const fetch = vi.fn<FetchImpl>(async (_input, init) => {
+			bodies.push(String(init?.body));
+			if (bodies.length === 1) {
+				return new Response(
+					JSON.stringify({
+						error: {
+							message: "Your input exceeds the context window of this model.",
+							code: "context_length_exceeded",
+						},
+					}),
+					{ status: 400 },
+				);
+			}
+			return sseResponse([
+				{
+					type: "response.output_item.done",
+					output_index: 0,
+					item: { type: "compaction", encrypted_content: "enc_123" },
+				},
+				{ type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+			]);
+		});
+
+		await compact({ ...preparation, lastSummarizedEntryId: "summarized" }, model, "test-key", undefined, undefined, {
+			beforeDispatch: () => {},
+			fetch,
+		});
+
+		expect(bodies).toHaveLength(2);
+		expect(bodies[0]).toContain("recent turn");
+		expect(bodies[1]).not.toContain("recent turn");
+	});
+
 	test("requestRemoteCompaction holds before its fetch", async () => {
 		const { state, hold, open } = gate();
 		let sent = 0;
@@ -275,6 +554,45 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		expect(fetch).not.toHaveBeenCalled();
 		expect(outcome).toBe(refusal);
 	});
+
+	// Failure mode: a hold may reject with any value. One that refuses a native Codex compaction's send with a string
+	// reading like an outage, or with an object that is not an Error, is not taken for its refusal: the SSE loop and the
+	// compaction back off and send again, asking the hold each time, or the compaction fails with an Error made from the
+	// value instead of the value. Each transport, a WebSocket or another SSE attempt included, asks the hold at its send,
+	// so a hold asked only by the admitted attempt and the refused send proves none was tried.
+	test.each([
+		["a string", "service unavailable"],
+		["an object that is not an Error", { refused: "service unavailable" }],
+	] as const)(
+		"requestCompactionV2Streaming ends a native Codex compaction on its hold's refusal with %s, unretried",
+		async (_kind, refusal) => {
+			vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
+			const request = buildCompactionV2Request(codexModel, [userItem], "instructions", { sessionId: "session-1" });
+			const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+			// The attempt is admitted; its send's hold rejects.
+			let asked = 0;
+			const hold = vi.fn(async () => {
+				asked += 1;
+				if (asked > 1) throw refusal;
+			});
+			const retryWait = vi.fn(async () => {});
+
+			const outcome = await requestCompactionV2Streaming(codexModel, codexToken, request, undefined, {
+				fetch,
+				beforeDispatch: hold,
+				retryWait,
+			}).catch((error: unknown) => error);
+
+			expect({
+				backoffs: retryWait.mock.calls.length,
+				holdsAsked: hold.mock.calls.length,
+				sends: fetch.mock.calls.length,
+			}).toEqual({ backoffs: 0, holdsAsked: 2, sends: 0 });
+			expect(outcome).toBe(refusal);
+		},
+		// A regression's SSE loop backs off with real delays before the compaction's, hence the timeout.
+		60_000,
+	);
 
 	// The remote requests bound the provider with a timeout. Armed before the
 	// hold, a pause longer than it would fail the compaction instead of sending

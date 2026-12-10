@@ -23,7 +23,12 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
-import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
+import {
+	type DispatchRefusalRecord,
+	dispatchWhenOpen,
+	recordDispatchRefusal,
+	reportDispatch,
+} from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
@@ -409,6 +414,11 @@ export interface GitLabDuoWorkflowStreamState {
 	activeThinkingIndex?: number;
 	activeCheckpointMessageKey?: string;
 	started: boolean;
+	/**
+	 * The run's record of its dispatch hold's refusals of its sockets and frames: a refusal keeps its own text,
+	 * whatever value it is (a string, which no mark can carry, included).
+	 */
+	dispatchRefusals?: DispatchRefusalRecord;
 	checkpointAgentContentByKey?: Record<string, string>;
 	checkpointAgentContentSignatures?: Record<string, true>;
 	pauseRequested?: boolean;
@@ -466,7 +476,13 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	const stream = new AssistantMessageEventStream();
 	const output = createAssistantMessage(model);
 	stream.push({ type: "start", partial: output });
-	const state: GitLabDuoWorkflowStreamState = { stream, output, started: true, guardedModel: model };
+	const state: GitLabDuoWorkflowStreamState = {
+		stream,
+		output,
+		started: true,
+		guardedModel: model,
+		dispatchRefusals: recordDispatchRefusal(options.signal, options.onDispatchRefusal),
+	};
 
 	void runGitLabDuoWorkflow(model, context, options, state).catch(error => {
 		const errorText = gitLabDuoWorkflowErrorText(error);
@@ -478,7 +494,10 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 			// A held run (`ModelCallRefusedError`), a dispatch hold's refusal of a send and a `cyber_policy` refusal keep
 			// their own text: the hold sent nothing, and a refusal must stay a refusal, never become an overflow the
 			// session recovers from.
-			output.errorMessage = keepsOwnErrorText(error) ? errorText : (state.goalOverflowMessage ?? errorText);
+			output.errorMessage =
+				keepsOwnErrorText(error) || state.dispatchRefusals?.refusal !== undefined
+					? errorText
+					: (state.goalOverflowMessage ?? errorText);
 			pushGitLabDuoWorkflowError(state);
 		}
 	});
@@ -1480,6 +1499,7 @@ async function runGitLabDuoWorkflow(
 						options.signal,
 					);
 				},
+				state.dispatchRefusals?.refuse,
 			);
 			if (lastSocketResult === "approval") {
 				startPayload = buildGitLabDuoWorkflowApprovalStartRequest(startPayload);
@@ -2240,12 +2260,18 @@ export function runGitLabDuoWorkflowSocket(
 		}
 		dispatchHeld = true;
 		stopIdleTimer();
-		void dispatchWhenOpen(hold, options.signal, () => {
-			dispatchHeld = false;
-			if (settled) return;
-			startIdleTimer();
-			if (!settled) send();
-		}).catch((error: unknown) => {
+		void dispatchWhenOpen(
+			hold,
+			options.signal,
+			() => {
+				dispatchHeld = false;
+				if (settled) return;
+				startIdleTimer();
+				if (!settled) send();
+			},
+			undefined,
+			state.dispatchRefusals?.refuse,
+		).catch((error: unknown) => {
 			dispatchHeld = false;
 			if (settled) return;
 			close();

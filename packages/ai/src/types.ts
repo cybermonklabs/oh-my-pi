@@ -623,6 +623,16 @@ export interface StreamOptions {
 	 */
 	beforeDispatch?: DispatchHold;
 	/**
+	 * Told the value {@link beforeDispatch} refused one of the request's sends with, whatever it is, when the
+	 * request fails with that refusal: at any send the hold holds, whether the provider-dispatch chokepoint, a send of
+	 * the transport fetch, or a provider's own send (a Codex or Responses WebSocket connect or frame, the Cursor HTTP/2
+	 * request, a GitLab Duo workflow socket or frame). A caller that decides what a failed request means (a retry,
+	 * another credential, another method) reads this record before it reads the failure: a string, which no mark can
+	 * carry, is a refusal as an Error is. A hold that rejects once the request was cancelled refused nothing, and this
+	 * is not told.
+	 */
+	onDispatchRefusal?: (error: unknown) => void;
+	/**
 	 * Wraps the transport this layer builds for the request, outside everything
 	 * it does: the User-Agent default, the CA bundle, the proxy, the
 	 * `PI_REQ_DEBUG` dump and {@link beforeDispatch}, which stays the last step

@@ -19641,7 +19641,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Images, those of earlier side turns too, get a prompt's handling for the turn's route: normalized
 		// for it, and described by a vision model for a text-only one.
-		const memoryReady = await this.#memory.prepareMemoryRequest(args.signal);
+		const memoryReady = await this.#memory.prepareMemoryRequest(holdSignal);
 		const promptImages = await this.#normalizeImagesForModel(args.promptImages, model);
 		// `#normalizeImagesForModel` above already awaited, so the gate can have
 		// closed since the entry test; the description is itself a paid request.

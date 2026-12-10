@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
-import type { AssistantMessage, Usage } from "@oh-my-pi/pi-ai/types";
+import { completeSimple } from "@oh-my-pi/pi-ai/stream";
+import type { Api, AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai/types";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 
 /**
@@ -247,6 +249,59 @@ describe("retryTransientCompletion", () => {
 		const outcome = await attempt.catch((error: unknown) => error);
 		expect(asked).toBe(1);
 		expect(outcome).toBe(refusal);
+	});
+
+	// Failure mode: a hold may refuse with any value. A oneshot completion whose caller's hold refuses its send with a
+	// string, which no mark on the value can carry, reading like a dropped socket, is re-issued after each backoff,
+	// asking the hold again, instead of failing with the refusal; refused with `undefined`, it fails with an unrelated
+	// TypeError instead of the refusal.
+	it.each(["a string", "undefined"] as const)("preserves a hold refusal of %s without retrying", async kind => {
+		const api = "oneshot-refusal-test" as Api;
+		registerCustomApi(
+			api,
+			() => {
+				throw new Error("the transport must never be reached");
+			},
+			"oneshot-refusal-test",
+		);
+		try {
+			const model = {
+				id: "test-model",
+				name: "Test Model",
+				api,
+				provider: "test-provider",
+				contextWindow: 1000,
+				maxTokens: 100,
+			} as Model<Api>;
+			const refusal = kind === "a string" ? "socket hang up" : undefined;
+			let asked = 0;
+			const TEST_KEY = "test-key";
+			const attempt = retryTransientCompletion(
+				(_attempt, onDispatchRefusal) =>
+					completeSimple(
+						model,
+						{ systemPrompt: [], messages: [{ role: "user", content: "go", timestamp: 0 }] },
+						{
+							apiKey: TEST_KEY,
+							beforeDispatch: () => {
+								asked += 1;
+								throw refusal;
+							},
+							onDispatchRefusal,
+						},
+					),
+				fast,
+			);
+
+			const outcome = await attempt.then(
+				value => ({ resolved: value }),
+				(error: unknown) => ({ rejected: error }),
+			);
+			expect(asked).toBe(1);
+			expect(outcome).toEqual({ rejected: refusal });
+		} finally {
+			unregisterCustomApis("oneshot-refusal-test");
+		}
 	});
 
 	it("stops immediately when the caller aborts", async () => {

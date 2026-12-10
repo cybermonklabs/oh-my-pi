@@ -81,7 +81,7 @@ import type {
 	ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
-import { dispatchWhenOpen, fenceDispatchRefusal } from "./utils/dispatch-hold";
+import { dispatchWhenOpen, fenceDispatchRefusal, recordDispatchRefusal } from "./utils/dispatch-hold";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
@@ -722,7 +722,10 @@ function dispatchApiKey(options: { apiKey?: unknown } | undefined, fallback: str
 }
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "fetch">,
+	TOptions extends Pick<
+		StreamOptions,
+		"signal" | "maxInFlightRequests" | "beforeDispatch" | "onDispatchRefusal" | "fetch"
+	>,
 >(
 	model: Model<Api>,
 	options: TOptions | undefined,
@@ -748,8 +751,9 @@ function withProviderInFlightLimit<
 
 	// The hold gates every send the transport then makes as well (`withTransportFetch`). Fenced, its refusal at any
 	// of them ends the request with the refusal itself: no SDK, `fetchWithRetry` or provider retry loop takes the
-	// refused send for a transport failure and sends it again, and the request does not end as an abort.
-	const fence = hold ? fenceDispatchRefusal(options?.signal) : undefined;
+	// refused send for a transport failure and sends it again, and the request does not end as an abort. The caller's
+	// record hears of the refusal, whatever value it is.
+	const fence = hold ? fenceDispatchRefusal(options?.signal, options?.onDispatchRefusal) : undefined;
 	const fenced =
 		fence && options
 			? { ...options, signal: fence.signal, fetch: transportFetch(model, options.fetch, undefined, fence.wrap) }
@@ -826,6 +830,7 @@ function withProviderInFlightLimit<
 							await credential.refresh(options?.signal);
 						}
 					}),
+				fence?.refuse,
 			);
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
@@ -845,13 +850,13 @@ function withProviderInFlightLimit<
 			// still-live lease, which is particularly costly on Windows.
 			await releaseBestEffort();
 			if (!outer.done) {
-				if (fence?.refusal) outer.fail(fence.refusal);
+				if (fence?.refusal) outer.fail(fence.refusal.error);
 				else if (terminalEvent) outer.push(terminalEvent);
 				else outer.end(result);
 			}
 		} catch (error) {
 			await releaseBestEffort();
-			if (!outer.done) outer.fail(fence?.refusal ?? error);
+			if (!outer.done) outer.fail(fence ? fence.outcome(error) : error);
 		}
 	})();
 	return outer;
@@ -1424,12 +1429,16 @@ function streamSimpleRequest<TApi extends Api>(
 				bufferedEvents.length = 0;
 			};
 
+			// The attempt's record of its hold's refusals: a refusal is the caller's answer, whatever value it is, so
+			// it is not sent again with another credential.
+			const refusals = recordDispatchRefusal(signal, requestOptions.onDispatchRefusal);
 			try {
 				const attemptOptions = {
 					...requestOptions,
 					apiKey: credential?.apiKey,
 					credentialId: credential?.credentialId,
 					oauthIdentity: credential?.oauthIdentity,
+					onDispatchRefusal: refusals.refuse,
 					[RESOLVED_CREDENTIAL]: credential,
 				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
@@ -1448,6 +1457,7 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
+						refusals.refusal === undefined &&
 						isRetryableUpstreamError(
 							model,
 							event.error,
@@ -1476,6 +1486,7 @@ function streamSimpleRequest<TApi extends Api>(
 			} catch (error) {
 				if (
 					!emittedReplayUnsafeEvent &&
+					refusals.refusal === undefined &&
 					isRetryableUpstreamError(
 						model,
 						error,
@@ -2071,6 +2082,8 @@ function mapOptionsForApi<TApi extends Api>(
 		// so the caller's hold has to travel in it; without it every ordinary
 		// Anthropic/OpenAI/Google request dispatched with `undefined`.
 		beforeDispatch: options?.beforeDispatch,
+		// With the caller's record of the hold's refusals.
+		onDispatchRefusal: options?.onDispatchRefusal,
 		// And the key it was resolved with, which the chokepoint resolves again
 		// when the hold outlived it.
 		[RESOLVED_CREDENTIAL]: resolvedCredentialOf(options),

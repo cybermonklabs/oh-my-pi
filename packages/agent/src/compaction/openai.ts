@@ -55,7 +55,7 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
-import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { dispatchWhenOpen, fenceDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -935,6 +935,8 @@ export interface OpenAiRemoteCompactionOptions {
 	rewriteOutputs?: boolean;
 	/** Awaited immediately before the request goes out; see `SummaryOptions.beforeDispatch`. */
 	beforeDispatch?: DispatchHold;
+	/** Told the value the hold refused the compaction's send with, whatever it is; see `fenceDispatchRefusal`. */
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 async function sendOpenAiRemoteCompaction(
@@ -947,12 +949,14 @@ async function sendOpenAiRemoteCompaction(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
+	// The compaction's record of what its hold refused a send with, whatever value that is, told to the caller's.
+	const fence = opts?.beforeDispatch ? fenceDispatchRefusal(signal, opts.onDispatchRefusal) : undefined;
 	let fetchImpl: FetchImpl = vendorRequestFetch(opts?.fetch, isRedirectedOpenAIModel(model), fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so the send
 		// below is not one synchronous call: the hold rides into the transport
 		// too, which reads it again where the signed request leaves.
-		const heldFetch = transportFetch(model, opts?.fetch, opts?.beforeDispatch);
+		const heldFetch = transportFetch(model, opts?.fetch, opts?.beforeDispatch, fence?.wrap);
 		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
 	}
 	const endpoint = resolveOpenAiCompactEndpoint(model);
@@ -1103,6 +1107,7 @@ async function sendOpenAiRemoteCompaction(
 					wireHeaders = attestation ? { ...headers, [OPENAI_HEADERS.ATTESTATION]: attestation } : headers;
 				}
 			: undefined,
+		fence?.refuse,
 	);
 
 	if (!response.ok) {
@@ -1180,6 +1185,8 @@ export async function requestRemoteCompaction(
 		model: Model;
 		apiKey?: string;
 		beforeDispatch?: DispatchHold;
+		/** Told the value the hold refused the request's send with, whatever it is (`dispatchWhenOpen`'s `onRefusal`). */
+		onDispatchRefusal?: (error: unknown) => void;
 		onPayload?: SimpleStreamOptions["onPayload"];
 	},
 ): Promise<RemoteCompactionResponse> {
@@ -1232,15 +1239,21 @@ async function postRemoteCompaction(
 	// last read of the hold's probe, and timed by a pre-response guard a
 	// holding transport stops, like the Responses request above. The model-call
 	// guards are read in that step too.
-	const response = await dispatchWhenOpen(opts.beforeDispatch, signal, () => {
-		assertModelCallAllowed(model);
-		return (opts.fetch ?? fetch)(endpoint, {
-			method: "POST",
-			headers,
-			body: stringifyJson(body),
-			signal: armPreResponseTimeout(signal, opts.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
-		});
-	});
+	const response = await dispatchWhenOpen(
+		opts.beforeDispatch,
+		signal,
+		() => {
+			assertModelCallAllowed(model);
+			return (opts.fetch ?? fetch)(endpoint, {
+				method: "POST",
+				headers,
+				body: stringifyJson(body),
+				signal: armPreResponseTimeout(signal, opts.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS).signal,
+			});
+		},
+		undefined,
+		opts.onDispatchRefusal,
+	);
 
 	if (!response.ok) {
 		// The decoded body is the cause, so a `cyber_policy` refusal the endpoint relays reaches the guards

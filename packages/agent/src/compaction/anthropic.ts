@@ -237,6 +237,7 @@ export interface AnthropicNativeCompactionOptions
 			| "providerSessionState"
 			| "maxInFlightRequests"
 			| "beforeDispatch"
+			| "onDispatchRefusal"
 		>,
 		Pick<InstrumentedChatSpanOptions, "completeImpl" | "telemetry" | "retry"> {}
 
@@ -283,6 +284,7 @@ export async function requestAnthropicNativeCompaction(
 			providerSessionState: options.providerSessionState,
 			maxInFlightRequests: options.maxInFlightRequests,
 			beforeDispatch: options.beforeDispatch,
+			onDispatchRefusal: options.onDispatchRefusal,
 			anthropicCompaction: { instructions: request.instructions, filesDueBefore: request.filesDueBefore },
 		},
 		{

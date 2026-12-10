@@ -228,7 +228,7 @@ import {
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
-import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, recordDispatchRefusal, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
@@ -1342,6 +1342,9 @@ function streamCursorWithWireMode(
 		// reply). Pure keepalive heartbeats never set it, so a `not_found` that
 		// arrives after a heartbeat but before any real work still falls back.
 		let sawProgressOrSideEffect = false;
+		// The request's record of its dispatch hold's refusals: a refusal is the caller's answer, whatever value it is
+		// (a string reading like a failed HTTP/2 negotiation included), so no fallback below sends the turn again.
+		const refusals = recordDispatchRefusal(options?.signal, options?.onDispatchRefusal);
 		// Reachable from the catch: a stream that dies mid-turn must still close
 		// and pair the blocks it left open, and `state` itself is scoped to the
 		// try below.
@@ -1601,12 +1604,18 @@ function streamCursorWithWireMode(
 				// proxy tunnel and the hold. A held request fails like any other send error and ends with the
 				// output streamed so far.
 				runTransport = await stream.trackLocalWork(
-					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
-						assertModelCallAllowed(model);
-						const opened = wrapHttp2RunTransport(client.request(requestHeaders));
-						reportDispatch(options?.beforeDispatch);
-						return opened;
-					}),
+					dispatchWhenOpen(
+						options?.beforeDispatch,
+						options?.signal,
+						() => {
+							assertModelCallAllowed(model);
+							const opened = wrapHttp2RunTransport(client.request(requestHeaders));
+							reportDispatch(options?.beforeDispatch);
+							return opened;
+						},
+						undefined,
+						refusals.refuse,
+					),
 				);
 			} else {
 				// The model-call guards' read before the request is built (see the HTTP/2 branch above). The
@@ -2114,7 +2123,7 @@ function streamCursorWithWireMode(
 			let error = caughtError;
 			// A dispatch hold's refusal of the send is the caller's answer: no transport or wire-model fallback below
 			// sends the turn again, and neither does the stream retry (`AIError.isProviderRetryableError`).
-			const refused = AIError.isDispatchRefusal(error);
+			const refused = refusals.refusal !== undefined || AIError.isDispatchRefusal(error);
 			const h2Unavailable = !refused && transportMode === "http2" && isHttp2Unavailable(error);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
 			if (

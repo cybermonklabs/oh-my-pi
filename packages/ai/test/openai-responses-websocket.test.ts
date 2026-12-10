@@ -1571,6 +1571,83 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 });
 
 describe("standard OpenAI Responses WebSocket dispatch hold", () => {
+	it.each([
+		["handshake", "a string"],
+		["handshake", "an Error"],
+		["frame", "a string"],
+		["frame", "an Error"],
+	] as const)(
+		"does not rotate credentials or fall back after its %s hold refuses with %s",
+		async (refusedAt, kind) => {
+			const fixture = endpoint();
+			const refusalText = "Request failed with status 401: held and refused";
+			const refusal = kind === "a string" ? refusalText : new Error(refusalText);
+			const resolved: unknown[] = [];
+			const refusedCall = refusedAt === "handshake" ? 2 : 3;
+			let asked = 0;
+			const result = await streamSimple(fixture.model, fixture.context, {
+				...fixture.options,
+				preferWebsockets: true,
+				apiKey: async ctx => {
+					resolved.push(ctx.error);
+					return resolved.length <= 2 ? `key-${resolved.length}` : undefined;
+				},
+				beforeDispatch: () => {
+					asked += 1;
+					// The shared chokepoint is first; the handshake and frame follow it.
+					// Refuse once, so an erroneous credential retry can reach the server.
+					if (asked === refusedCall) throw refusal;
+				},
+			}).result();
+
+			expect({
+				keys: resolved.length,
+				asked,
+				upgrades: fixture.upgrades.length,
+				frames: fixture.requests.length,
+				http: fixture.httpRequests.length,
+			}).toEqual({
+				keys: 1,
+				asked: refusedCall,
+				upgrades: refusedAt === "handshake" ? 0 : 1,
+				frames: 0,
+				http: 0,
+			});
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain(refusalText);
+		},
+	);
+
+	it("rotates credentials after a real websocket upgrade 401 (control)", async () => {
+		const fixture = endpoint(undefined, {
+			rejectUpgrade: request =>
+				request.headers.get("authorization") === "Bearer key-1"
+					? new Response("provider rejected the expired credential", { status: 401 })
+					: undefined,
+		});
+		const resolved: unknown[] = [];
+		const result = await streamSimple(fixture.model, fixture.context, {
+			...fixture.options,
+			preferWebsockets: true,
+			apiKey: async ctx => {
+				resolved.push(ctx.error);
+				return resolved.length <= 2 ? `key-${resolved.length}` : undefined;
+			},
+			beforeDispatch: () => {},
+		}).result();
+
+		expect({
+			keys: resolved.length,
+			upgrades: fixture.upgrades.map(upgrade => upgrade.headers.get("authorization")),
+			frames: fixture.requests.length,
+			http: fixture.httpRequests.length,
+		}).toEqual({ keys: 2, upgrades: ["Bearer key-1", "Bearer key-2"], frames: 1, http: 0 });
+		expect(resolved[0]).toBeUndefined();
+		expect(resolved[1]).toBeInstanceOf(Error);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "WS" })]);
+	});
+
 	it("holds the handshake and each response.create frame, and no deadline counts the held time", async () => {
 		const fixture = endpoint();
 		// Date.now is mocked so the held time can cross the first-event budget

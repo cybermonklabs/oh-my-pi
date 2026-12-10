@@ -1607,6 +1607,115 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 
 		const startRequest = () => buildGitLabDuoWorkflowStartRequest("workflow-1", model, context);
 
+		it.each([
+			["socket", "a string"],
+			["socket", "an Error"],
+			["start frame", "a string"],
+			["start frame", "an Error"],
+		] as const)("does not retry with another credential a %s its hold refused with %s", async (refusedAt, kind) => {
+			const refusalText = "Request failed with status 401: held and refused";
+			const refusal = kind === "a string" ? refusalText : new Error(refusalText);
+			const resolved: unknown[] = [];
+			const sent: string[] = [];
+			let creates = 0;
+			let sockets = 0;
+			let readyToRefuse = false;
+			let refusals = 0;
+			const baseFetch = jitterZoneFetch(() => {
+				creates += 1;
+			});
+			const options = {
+				apiKey: async (ctx: { error?: unknown }) => {
+					resolved.push(ctx.error);
+					return resolved.length <= 2 ? `key-${resolved.length}` : undefined;
+				},
+				rootNamespaceId: "gid://gitlab/Group/1",
+				fetch: async (input: string | URL | Request, init?: RequestInit) => {
+					const response = await baseFetch(input, init);
+					// Available-model discovery is the last setup fetch, after workflow creation.
+					if (String(input).includes("/api/graphql") && creates > 0 && refusedAt === "socket") {
+						readyToRefuse = true;
+					}
+					return response;
+				},
+				webSocketFactory: () => {
+					sockets += 1;
+					if (refusedAt === "start frame") readyToRefuse = true;
+					const { socket } = socketDouble(data => {
+						sent.push(data);
+						queueMicrotask(() => deliver(socket, { status: "INPUT_REQUIRED" }));
+					});
+					queueMicrotask(() => socket.onopen?.(new Event("open")));
+					return socket;
+				},
+				beforeDispatch: () => {
+					// Setup REST calls and the shared chokepoint remain open. Refuse just
+					// this send, so a credential retry would start paid work on the fixture.
+					if (readyToRefuse && refusals === 0) {
+						refusals += 1;
+						throw refusal;
+					}
+				},
+			};
+			const result = await streamSimple(model, context, options).result();
+
+			expect({ keys: resolved.length, creates, sockets, frames: sent.length, refusals }).toEqual({
+				keys: 1,
+				creates: 1,
+				sockets: refusedAt === "socket" ? 0 : 1,
+				frames: 0,
+				refusals: 1,
+			});
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain(refusalText);
+		});
+
+		it("retries a real workflow socket 401 with the next credential (control)", async () => {
+			const resolved: unknown[] = [];
+			const sent: string[] = [];
+			let creates = 0;
+			let sockets = 0;
+			const options = {
+				apiKey: async (ctx: { error?: unknown }) => {
+					resolved.push(ctx.error);
+					return resolved.length <= 2 ? `key-${resolved.length}` : undefined;
+				},
+				rootNamespaceId: "gid://gitlab/Group/1",
+				fetch: jitterZoneFetch(() => {
+					creates += 1;
+				}),
+				webSocketFactory: () => {
+					const attempt = ++sockets;
+					const { socket } = socketDouble(data => {
+						sent.push(data);
+						queueMicrotask(() => {
+							if (attempt === 1) {
+								socket.onclose?.(
+									new CloseEvent("close", { code: 4401, reason: "provider rejected the expired credential" }),
+								);
+							} else {
+								deliver(socket, { status: "INPUT_REQUIRED" });
+							}
+						});
+					});
+					queueMicrotask(() => socket.onopen?.(new Event("open")));
+					return socket;
+				},
+				beforeDispatch: () => {},
+			};
+			const result = await streamSimple(model, context, options).result();
+
+			expect({ keys: resolved.length, creates, sockets, frames: sent.length }).toEqual({
+				keys: 2,
+				creates: 2,
+				sockets: 2,
+				frames: 2,
+			});
+			expect(resolved[0]).toBeUndefined();
+			expect(resolved[1]).toBeInstanceOf(Error);
+			expect(result.stopReason).toBe("stop");
+		});
+
 		// The `actionResponse` that continues a preserved workflow is paid work
 		// as much as `startRequest` is: it lets the server run the next model
 		// turn. Sent straight from the continuation, it reached the wire while
@@ -2698,6 +2807,57 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 		expect(result.errorMessage).toContain(refusal.message);
 		expect(isContextOverflow(result)).toBe(false);
 	});
+
+	// Failure mode: a hold may refuse with any value. A run whose goal is in the jitter zone and whose hold refuses its
+	// socket or its start frame with a string, which no mark on the value can carry, ends with a context overflow
+	// instead of its refusal, so the session compacts and sends again what was refused; or the run opens another
+	// socket, asking the hold again.
+	it.each(["socket", "start frame"] as const)(
+		"keeps a dispatch hold's string refusal of the %s on a goal in the jitter zone",
+		async refusedAt => {
+			const jitterGoal: Context = {
+				messages: [{ role: "user", content: "x".repeat(1_500_000), timestamp: Date.now() }],
+			};
+			const refusal = "Memory changed before this request could be sent.";
+			// The socket's hold is asked first, then the start frame's.
+			const refusedCall = refusedAt === "socket" ? 1 : 2;
+			let asked = 0;
+			const hold: DispatchHold = () => {
+				asked += 1;
+				if (asked >= refusedCall) throw refusal;
+			};
+			let sockets = 0;
+			let frames = 0;
+
+			const TEST_KEY = "not-a-secret";
+			const result = await streamGitLabDuoWorkflow(model, jitterGoal, {
+				apiKey: TEST_KEY,
+				rootNamespaceId: "gid://gitlab/Group/1",
+				fetch: jitterZoneFetch(() => {}),
+				webSocketFactory: () => {
+					sockets += 1;
+					const socket: GitLabDuoWorkflowWebSocketLike = {
+						onopen: null,
+						onmessage: null,
+						onerror: null,
+						onclose: null,
+						send() {
+							frames += 1;
+						},
+						close() {},
+					};
+					queueMicrotask(() => socket.onopen?.(new Event("open")));
+					return socket;
+				},
+				beforeDispatch: hold,
+			}).result();
+
+			expect({ sockets, frames, asked }).toEqual({ sockets: refusedCall - 1, frames: 0, asked: refusedCall });
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain(refusal);
+			expect(isContextOverflow(result)).toBe(false);
+		},
+	);
 
 	// A run that streamed text and then ends on an error closes its text block before the error, so every block a
 	// consumer saw start also ends: when a model-call hold holds the next run (the stream's `.catch`), when a

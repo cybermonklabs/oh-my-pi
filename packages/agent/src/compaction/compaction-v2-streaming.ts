@@ -30,7 +30,7 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
-import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { dispatchWhenOpen, fenceDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -295,6 +295,8 @@ export function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 		/** Awaited before each attempt goes out; see `SummaryOptions.beforeDispatch`. */
 		beforeDispatch?: DispatchHold;
+		/** Told the value the hold refused one of the compaction's sends with, whatever it is; see `fenceDispatchRefusal`. */
+		onDispatchRefusal?: (error: unknown) => void;
 	},
 ): Promise<CompactionV2Response> {
 	model = withOpenAIVendorBaseUrl(model);
@@ -310,12 +312,16 @@ async function sendCompactionV2Streaming(
 ): Promise<CompactionV2Response> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
+	// The compaction's record of what its hold refused a send with, whatever value that is: a send it refused ends the
+	// compaction with that value, which no classification of an Error made from it may take for a transient failure.
+	// The caller's own record hears of it too.
+	const fence = options?.beforeDispatch ? fenceDispatchRefusal(signal, options.onDispatchRefusal) : undefined;
 	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so an
 		// attempt's send is not one synchronous call: the hold rides into the
 		// transport too, which reads it again where the signed request leaves.
-		const heldFetch = transportFetch(model, options?.fetch, options?.beforeDispatch);
+		const heldFetch = transportFetch(model, options?.fetch, options?.beforeDispatch, fence?.wrap);
 		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, heldFetch, signal));
 	}
 	const endpoint = getCompactionV2Endpoint(model);
@@ -355,31 +361,45 @@ async function sendCompactionV2Streaming(
 			// stops its clock while it holds and starts it again when it leaves.
 			// The attempt reads the model-call guards in that same step, right
 			// before its fetch, so a refusal recorded during the hold holds it.
-			return await dispatchWhenOpen(options?.beforeDispatch, signal, () => {
-				sent = true;
-				const timeoutSignal = armPreResponseTimeout(signal, options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS).signal;
-				return attemptCompactionV2Streaming(
-					endpoint,
-					apiKey,
-					model,
-					guardedModel,
-					request,
-					fetchImpl,
-					timeoutSignal,
-					{
-						codexMetadata,
-						providerSessionState: options?.providerSessionState,
-						codexCompaction: options?.codexCompaction,
-						preferWebsockets: options?.preferWebsockets,
-						codexAccessPrograms: options?.codexAccessPrograms,
-						beforeDispatch: options?.beforeDispatch,
-					},
-				);
-			});
+			return await dispatchWhenOpen(
+				options?.beforeDispatch,
+				signal,
+				() => {
+					sent = true;
+					const timeoutSignal = armPreResponseTimeout(
+						signal,
+						options?.timeoutMs ?? V2_COMPACTION_TIMEOUT_MS,
+					).signal;
+					return attemptCompactionV2Streaming(
+						endpoint,
+						apiKey,
+						model,
+						guardedModel,
+						request,
+						fetchImpl,
+						timeoutSignal,
+						{
+							codexMetadata,
+							providerSessionState: options?.providerSessionState,
+							codexCompaction: options?.codexCompaction,
+							preferWebsockets: options?.preferWebsockets,
+							codexAccessPrograms: options?.codexAccessPrograms,
+							beforeDispatch: options?.beforeDispatch,
+							onDispatchRefusal: fence?.refuse,
+						},
+					);
+				},
+				undefined,
+				// The attempt's own hold, refusing before anything went out, is the compaction's refusal too.
+				fence?.refuse,
+			);
 		} catch (err) {
 			// A hold that failed or was cancelled fails the compaction as itself:
 			// nothing was sent, so there is nothing to retry.
 			if (!sent) throw err;
+			// A hold's refusal of the attempt's send, as the hold gave it: an Error made of a string can read like a
+			// transient failure, and one made of any other value is not the value.
+			if (fence?.refusal) throw fence.refusal.error;
 			const error = toError(err);
 			if (signal?.aborted) throw error;
 
@@ -423,6 +443,7 @@ async function attemptCompactionV2Streaming(
 		preferWebsockets?: boolean;
 		codexAccessPrograms?: boolean;
 		beforeDispatch?: DispatchHold;
+		onDispatchRefusal?: (error: unknown) => void;
 	},
 ): Promise<CompactionV2Response> {
 	// Faithful to Codex: append the compaction trigger as the final input item
@@ -453,6 +474,7 @@ async function attemptCompactionV2Streaming(
 			// its websocket after the hold above, so it holds again at each of
 			// those connect attempts and at the send.
 			beforeDispatch: options.beforeDispatch,
+			onDispatchRefusal: options.onDispatchRefusal,
 			responsesLite: model.useResponsesLite,
 			codexCompaction: createOpenAICodexCompactionRequestContext({
 				context: options.codexCompaction,

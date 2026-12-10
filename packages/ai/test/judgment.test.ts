@@ -348,6 +348,69 @@ describe("NativeJudge", () => {
 		expect(result.usage.totalTokens).toBe(6);
 	});
 
+	// Failure mode: a hold's refusal of a judgment's send that reads like a revoked credential, an Error's message or
+	// a string alike, is taken for an auth failure: the judge resolves another key and sends again, asking the hold
+	// again, instead of ending with the refusal.
+	it.each([
+		["an Error", new Error("Request failed with status 401: held and refused")],
+		["a string", "Request failed with status 401: held and refused"],
+	] as const)(
+		"asks for no other key when its hold refuses the send with %s reading like a 401",
+		async (_kind, refusal) => {
+			const resolved: unknown[] = [];
+			let asked = 0;
+			let sends = 0;
+			const judge = new NativeJudge({
+				apiKey: async ctx => {
+					resolved.push(ctx.error);
+					return `ts-key-${resolved.length}`;
+				},
+				baseUrl: "https://ts.example/",
+				model: "jev-test",
+				fetch: async () => {
+					sends += 1;
+					return answered();
+				},
+			});
+
+			const outcome = await judge
+				.judge(request, {
+					beforeDispatch: () => {
+						asked += 1;
+						throw refusal;
+					},
+				})
+				.catch((error: unknown) => error);
+
+			expect({ keys: resolved.length, asked, sends }).toEqual({ keys: 1, asked: 1, sends: 0 });
+			expect(outcome).toBe(refusal);
+		},
+	);
+
+	// A provider's own 401 is still an auth failure: the judge sends again with the next key.
+	it("sends again with the next key after a provider 401", async () => {
+		let resolved = 0;
+		const authorizations: string[] = [];
+		const judge = new NativeJudge({
+			apiKey: async () => {
+				resolved += 1;
+				return `ts-key-${resolved}`;
+			},
+			baseUrl: "https://ts.example/",
+			model: "jev-test",
+			fetch: async (_url, init) => {
+				authorizations.push(new Headers(init?.headers).get("authorization") ?? "");
+				if (authorizations.length === 1) return Response.json({ error: "invalid api key" }, { status: 401 });
+				return answered();
+			},
+		});
+
+		const result = await judge.judge(request, { beforeDispatch: () => {} });
+
+		expect(authorizations).toEqual(["Bearer ts-key-1", "Bearer ts-key-2"]);
+		expect(result.answers.urgent.noul).toBe(0.92);
+	});
+
 	it("redacts credentials from the state under an active redaction policy", async () => {
 		const token = `ghp_${"aB1".repeat(12)}`;
 		const state = { recent: [{ role: "user", text: `rotate ${token} for deploys` }] };
@@ -1892,6 +1955,52 @@ describe("chat judgment backend images", () => {
 			expect(error).toBeInstanceOf(ValidationError);
 			expect(String(error)).toMatch(/does not support image inputs$/);
 			expect(sends).toBe(1);
+		} finally {
+			fetchSpy.mockRestore();
+		}
+	});
+});
+
+describe("chat judgment backend refusals", () => {
+	// Failure mode: a hold may refuse with any value. A chat judgment whose caller's hold refuses its send with a
+	// string, which no mark on the value can carry, reading like a dropped socket, is re-issued after each backoff,
+	// asking the hold again, instead of failing with the refusal.
+	it("does not re-issue a judgment its caller's hold refused with a string", async () => {
+		const chatModel = buildModel({
+			id: "gpt-4o-mini",
+			name: "GPT-4o mini",
+			api: "openai-completions",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: null,
+		});
+		let sends = 0;
+		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async () => {
+			sends++;
+			return new Response("{}", { status: 500 });
+		}) as unknown as typeof fetch);
+		const refusal = "socket hang up";
+		let asked = 0;
+		const TEST_KEY = "test-key";
+		try {
+			const outcome = await chatTextBackend(chatModel, { apiKey: TEST_KEY })
+				.complete(
+					{ system: "Judge.", user: "Is this urgent?" },
+					{
+						beforeDispatch: () => {
+							asked++;
+							throw refusal;
+						},
+					},
+				)
+				.catch((error: unknown) => error);
+
+			expect({ asked, sends }).toEqual({ asked: 1, sends: 0 });
+			expect(outcome).toBe(refusal);
 		} finally {
 			fetchSpy.mockRestore();
 		}

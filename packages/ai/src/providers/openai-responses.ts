@@ -35,7 +35,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, recordDispatchRefusal } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -727,6 +727,7 @@ const streamOpenAIResponsesOnce = (
 		let lastSubmittedRequestWasFullReplay: boolean | undefined;
 		let webSocketLease: StandardResponsesWebSocketLease | undefined;
 		const abortTracker = createAbortSourceTracker(options?.signal);
+		const refusals = recordDispatchRefusal(options?.signal, options?.onDispatchRefusal);
 		const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE);
 		const { requestAbortController, requestSignal } = abortTracker;
 		const onSseEvent = options?.onSseEvent;
@@ -927,8 +928,12 @@ const streamOpenAIResponsesOnce = (
 				try {
 					// A fresh handshake is traffic of its own: the socket is constructed
 					// in the same synchronous step as the hold's last check.
-					await dispatchWhenOpen(freshHandshake ? webSocketHold : undefined, requestSignal, () =>
-						connection.connect(requestSignal),
+					await dispatchWhenOpen(
+						freshHandshake ? webSocketHold : undefined,
+						requestSignal,
+						() => connection.connect(requestSignal),
+						undefined,
+						refusals.refuse,
 					);
 					if (freshHandshake && connection.handshakeHeaders) {
 						await options?.onResponse?.(
@@ -941,6 +946,7 @@ const streamOpenAIResponsesOnce = (
 						);
 					}
 				} catch (error) {
+					if (refusals.refusal !== undefined) throw refusals.outcome(error);
 					const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 					try {
 						if (!isPreSendTransportFallback(error, requestSignal)) {
@@ -1032,6 +1038,7 @@ const streamOpenAIResponsesOnce = (
 						return lease.session.events(requestParams, {
 							signal: requestSignal,
 							hold: webSocketHold,
+							onDispatchRefusal: refusals.refuse,
 							model,
 							chain: isOpenAIResponsesWebSocketChainEnabled(options, model) && !lease.chainDisabled,
 							supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
@@ -1148,6 +1155,7 @@ const streamOpenAIResponsesOnce = (
 							}
 							break;
 						} catch (error) {
+							if (refusals.refusal !== undefined) throw refusals.outcome(error);
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
 								!heldPrefix && activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
@@ -1480,6 +1488,7 @@ const streamOpenAIResponsesOnce = (
 					}
 					const canRetry =
 						!useWebSocket &&
+						refusals.refusal === undefined &&
 						!sawReplayUnsafeOutput &&
 						!requestSignal.aborted &&
 						!abortTracker.wasCallerAbort() &&

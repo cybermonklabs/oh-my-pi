@@ -3,7 +3,7 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, reportDispatch } from "./dispatch-hold";
+import { dispatchWhenOpen, reportDispatch, splitDispatchRefusalRecorder } from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -154,17 +154,21 @@ export function heldFetch(
 ): FetchImpl {
 	if (isTransportFetch(fetchImpl)) return transportFetch(model, fetchImpl, hold, wrap);
 	const base = fetchImpl ?? globalThis.fetch;
-	const held: FetchImpl = (input, init) =>
-		dispatchAuthorizedWhenOpen(
+	const held: FetchImpl = (input, fencedInit) => {
+		// A send through a refusal fence carries its recorder, which hears what the hold refuses with; not sent on.
+		const [init, onRefusal] = splitDispatchRefusalRecorder(fencedInit);
+		return dispatchAuthorizedWhenOpen(
 			hold,
 			requestSignal(input, init),
 			init,
 			(init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION],
+			onRefusal,
 			wireInit => {
 				if (requestMethod(input, init) === "POST") reportDispatch(hold);
 				return base(input, wireInit);
 			},
 		);
+	};
 	if (base.preconnect) held.preconnect = base.preconnect;
 	// Marked outside `wrap`, where `fetchAuthorizedAtWire` meets it, as a transport is stamped outside its wrappers;
 	// the authorization it hands over rides the init through `wrap` to the send above.
@@ -287,13 +291,15 @@ export async function fetchAuthorizedAtWire(
  * {@link dispatchWhenOpen} for a request sent with a wire authorization ({@link fetchAuthorizedAtWire}): `authorize`
  * is the barrier's preparation, run on `prepared` after the holds have answered and again on every round a closed gate
  * sends the request back to wait, and `send` gets the init it last made, so what goes out was authorized for the
- * moment it goes out. Without one, `send` gets `prepared` as it is.
+ * moment it goes out. Without one, `send` gets `prepared` as it is. `onRefusal` is the request's record of its holds'
+ * refusals ({@link splitDispatchRefusalRecorder}).
  */
 function dispatchAuthorizedWhenOpen<T>(
 	hold: DispatchHold | readonly DispatchHold[],
 	signal: AbortSignal | null | undefined,
 	prepared: RequestInit | undefined,
 	authorize: WireAuthorization | undefined,
+	onRefusal: ((error: unknown) => void) | undefined,
 	send: (wireInit: RequestInit | undefined) => T | PromiseLike<T>,
 ): Promise<T> {
 	let wireInit = prepared;
@@ -305,6 +311,7 @@ function dispatchAuthorizedWhenOpen<T>(
 			(async () => {
 				wireInit = await authorize(prepared ?? {});
 			}),
+		onRefusal,
 	);
 }
 
@@ -318,6 +325,9 @@ function buildTransportFetch(
 	const proxyUrl = getProxyForProvider(model.provider);
 
 	const inner: FetchImpl = async (input, init) => {
+		// A send through a refusal fence carries its recorder, which hears what a hold refuses with; not sent on.
+		const [unfenced, onRefusal] = splitDispatchRefusalRecorder(init);
+		init = unfenced;
 		const method = requestMethod(input, init);
 		const signal = requestSignal(input, init);
 		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
@@ -338,7 +348,7 @@ function buildTransportFetch(
 		// below, so nothing in this callback may await before `base` runs:
 		// recording the origin and restarting the pre-response clock are both
 		// synchronous.
-		const response = await dispatchAuthorizedWhenOpen(holds, signal, init, authorize, wireInit => {
+		const response = await dispatchAuthorizedWhenOpen(holds, signal, init, authorize, onRefusal, wireInit => {
 			// A request that waited on a hold or on its wire authorization reads the
 			// model-call guards in the step of its send as well: either wait can
 			// outlast the provider's own read. A held request is not sent, and the

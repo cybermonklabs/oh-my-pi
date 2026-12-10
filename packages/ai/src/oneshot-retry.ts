@@ -1,5 +1,6 @@
 import * as AIError from "./error";
 import type { AssistantMessage } from "./types";
+import { recordDispatchRefusal } from "./utils/dispatch-hold";
 import {
 	extractProviderRetryHint,
 	getHeadersFromError,
@@ -154,9 +155,14 @@ function sleep(delayMs: number, signal?: AbortSignal): Promise<void> {
  * (what the raw HTTP helpers produce). A non-retryable failure is returned or
  * rethrown unchanged, so existing caller error handling keeps working — this
  * only removes the *first-blip* failure mode.
+ *
+ * `run` is handed the attempt's record of its dispatch hold's refusals: a caller
+ * whose request carries a hold passes it on as `onDispatchRefusal`, so an attempt
+ * the hold refused is never re-issued, whatever value the hold refused with (a
+ * string, which no mark on the value can carry, included).
  */
 export async function retryTransientCompletion(
-	run: (attempt: number) => Promise<AssistantMessage>,
+	run: (attempt: number, onDispatchRefusal: (error: unknown) => void) => Promise<AssistantMessage>,
 	options?: OneshotRetryOptions,
 ): Promise<AssistantMessage> {
 	const maxAttempts = Math.max(1, options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
@@ -167,40 +173,48 @@ export async function retryTransientCompletion(
 	for (let attempt = 1; ; attempt++) {
 		let message: AssistantMessage | undefined;
 		let thrown: unknown;
+		let didThrow = false;
+		const refusals = recordDispatchRefusal(signal);
 		try {
-			message = await run(attempt);
+			message = await run(attempt, refusals.refuse);
 			if (message.stopReason !== "error") return message;
 		} catch (error) {
 			thrown = error;
+			didThrow = true;
 		}
 		// A caller abort is never a transient failure — surface it immediately so
 		// cancellation stays responsive.
 		if (signal?.aborted) {
-			if (thrown !== undefined) throw thrown;
+			if (didThrow) throw thrown;
 			return message as AssistantMessage;
 		}
 
-		const errorId =
-			thrown !== undefined ? AIError.classify(thrown) : AIError.classifyMessage(message as AssistantMessage);
-		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) {
-			if (thrown !== undefined) throw thrown;
+		// A recorded refusal is final even when the hold rejected with undefined, before any error classification.
+		if (refusals.refusal !== undefined) {
+			if (didThrow) throw refusals.refusal.error;
 			return message as AssistantMessage;
 		}
-		const errorMessage =
-			thrown !== undefined
-				? thrown instanceof Error
-					? thrown.message
-					: String(thrown)
-				: ((message as AssistantMessage).errorMessage ?? "unknown error");
-		const errorStatus = thrown !== undefined ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
+
+		const errorId = didThrow ? AIError.classify(thrown) : AIError.classifyMessage(message as AssistantMessage);
+		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) {
+			if (didThrow) throw thrown;
+			return message as AssistantMessage;
+		}
+		const errorMessage = didThrow
+			? thrown instanceof Error
+				? thrown.message
+				: String(thrown)
+			: ((message as AssistantMessage).errorMessage ?? "unknown error");
+		const errorStatus = didThrow ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
 		const lastAttempt = attempt >= maxAttempts;
-		// A dispatch hold's refusal of a send is the caller's answer, whatever its message reads like: never re-issued.
+		// A dispatch hold's refusal of a send is the caller's answer, whatever its message reads like and whatever value
+		// it is: never re-issued.
 		if (
 			lastAttempt ||
 			AIError.isDispatchRefusal(thrown) ||
 			!isRetryableOneshotFailure(errorId, errorStatus, errorMessage)
 		) {
-			if (thrown !== undefined) throw thrown;
+			if (didThrow) throw thrown;
 			return message as AssistantMessage;
 		}
 
@@ -209,9 +223,9 @@ export async function retryTransientCompletion(
 		// their parsed delay as `errorRetryAfterMs`, and the caller may also
 		// supply the raw headers via `getResponseHeaders`. Thrown errors (e.g.
 		// AnthropicApiError) carry their own headers.
-		const headers: HeadersLike = thrown !== undefined ? getHeadersFromError(thrown) : options?.getResponseHeaders?.();
+		const headers: HeadersLike = didThrow ? getHeadersFromError(thrown) : options?.getResponseHeaders?.();
 		const suppliedHeaderHintMs = getRetryAfterMsFromHeaders(headers);
-		const storedHeaderHintMs = thrown === undefined ? (message as AssistantMessage).errorRetryAfterMs : undefined;
+		const storedHeaderHintMs = didThrow ? undefined : (message as AssistantMessage).errorRetryAfterMs;
 		const headerHintMs =
 			storedHeaderHintMs === undefined
 				? suppliedHeaderHintMs
@@ -234,7 +248,7 @@ export async function retryTransientCompletion(
 		// An over-cap hint means "come back much later"; parking a oneshot that
 		// long is worse than surfacing the failure to the caller.
 		if (hintMs !== undefined && hintMs > maxDelayMs) {
-			if (thrown !== undefined) throw thrown;
+			if (didThrow) throw thrown;
 			return message as AssistantMessage;
 		}
 		const backoff = backoffDelayMs(attempt, baseDelayMs);

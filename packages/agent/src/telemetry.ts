@@ -1969,11 +1969,20 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 			// oneshots. `getResponseHeaders` hands the failed attempt's headers to
 			// the retry layer — an AssistantMessage carries none, so this is what
 			// makes `retry-after` on a real 429/529 actually honored.
-			const runOnce = () => {
+			const runOnce = (_attempt?: number, onAttemptRefusal?: (error: unknown) => void) => {
 				// Clear first so a previous attempt's `retry-after` can never be
 				// reused for a later failure that arrived without headers.
 				capturedHeaders = undefined;
-				return complete(model, ctx, { ...options, apiKey, onResponse: captureOnResponse });
+				// The retry layer's record of the attempt's hold refusals hears of one beside the caller's own.
+				const callerRefusal = options.onDispatchRefusal;
+				const onDispatchRefusal =
+					onAttemptRefusal && callerRefusal
+						? (error: unknown) => {
+								onAttemptRefusal(error);
+								callerRefusal(error);
+							}
+						: (onAttemptRefusal ?? callerRefusal);
+				return complete(model, ctx, { ...options, apiKey, onResponse: captureOnResponse, onDispatchRefusal });
 			};
 			const message = span.retry
 				? await retryTransientCompletion(runOnce, {

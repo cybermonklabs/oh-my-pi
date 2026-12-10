@@ -21,7 +21,7 @@ export interface AdvisorMemoryBuild {
 interface MemoryClearState {
 	started: number;
 	running: number;
-	settled: { promise: Promise<void>; resolve(): void } | undefined;
+	settled: PromiseWithResolvers<void> | undefined;
 }
 
 const clearsByManager = new WeakMap<object, MemoryClearState>();

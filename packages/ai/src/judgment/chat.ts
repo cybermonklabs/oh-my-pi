@@ -55,7 +55,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 				);
 			}
 			const response = await retryTransientCompletion(
-				() =>
+				(_attempt, onDispatchRefusal) =>
 					completeSimple(
 						model,
 						{
@@ -81,6 +81,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
 							signal: judge.signal,
 							beforeDispatch: judge.beforeDispatch,
+							onDispatchRefusal,
 							onAttempt: options.onAttempt,
 						},
 					),

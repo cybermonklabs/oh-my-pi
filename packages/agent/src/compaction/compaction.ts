@@ -43,6 +43,7 @@ import {
 	stripOpenAIResponsesCreatedByForReplay,
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 } from "@oh-my-pi/pi-ai/utils";
+import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -1065,6 +1066,8 @@ async function summarizeConversationWindow(
 
 	if (options?.remoteEndpoint) {
 		const endpoint = options.remoteEndpoint;
+		// The summary's record of its hold's refusals: one is never sent again with another key, whatever value.
+		const refusals = recordDispatchRefusal(signal);
 		const remote = await withAuth(
 			apiKey,
 			key =>
@@ -1077,10 +1080,11 @@ async function summarizeConversationWindow(
 						model,
 						apiKey: key,
 						beforeDispatch: options.beforeDispatch,
+						onDispatchRefusal: refusals.refuse,
 						onPayload: options.onPayload,
 					},
 				),
-			{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+			{ signal, missingKeyMessage: "Remote compaction credentials unavailable", refusals },
 		);
 		return remote.summary;
 	}
@@ -1346,6 +1350,8 @@ async function generateShortSummary(
 	try {
 		if (options?.remoteEndpoint) {
 			const endpoint = options.remoteEndpoint;
+			// The summary's record of its hold's refusals: one is never sent again with another key, whatever value.
+			const refusals = recordDispatchRefusal(signal);
 			const remote = await withAuth(
 				apiKey,
 				key =>
@@ -1358,10 +1364,11 @@ async function generateShortSummary(
 							model,
 							apiKey: key,
 							beforeDispatch: options?.beforeDispatch,
+							onDispatchRefusal: refusals.refuse,
 							onPayload: options?.onPayload,
 						},
 					),
-				{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
+				{ signal, missingKeyMessage: "Remote compaction credentials unavailable", refusals },
 			);
 			outcome = { kind: "text", text: remote.summary };
 		} else {
@@ -1976,6 +1983,9 @@ export async function compact(
 	let usedRemoteCompaction = false;
 	let remoteReplayThroughEntryId: string | undefined;
 	let nativeCompactionError: unknown;
+	// The compaction's record of its hold's refusals, whatever value a refusal is: a refused send ends the
+	// compaction with the refusal, sent no other way (another key, another method or a local summary).
+	const refusals = recordDispatchRefusal(signal);
 	/**
 	 * Remote compaction replaces the whole history, so its request carries the
 	 * kept tail too. A turn can leave that history over the window (a large
@@ -1993,13 +2003,10 @@ export async function compact(
 		try {
 			await sendWhole();
 		} catch (err) {
-			if (
-				signal?.aborted ||
-				!canCompactBeforeTail ||
-				!AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)
-			) {
-				throw err;
-			}
+			if (signal?.aborted) throw err;
+			// A dispatch hold's refusal is no overflowing history, whatever it reads like: nothing is sent again.
+			if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
+			if (!canCompactBeforeTail || !AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)) throw err;
 			logger.info("Remote compaction history overflows the context window; compacting before the kept tail", {
 				model: model.id,
 				provider: model.provider,
@@ -2155,8 +2162,9 @@ export async function compact(
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
 						beforeDispatch: summaryOptions.beforeDispatch,
+						onDispatchRefusal: refusals.refuse,
 					}),
-				{ signal },
+				{ signal, refusals },
 			);
 			preserveData = { ...preserveData, ...storeCompactionV2PreserveData(remote, model) };
 		};
@@ -2179,7 +2187,7 @@ export async function compact(
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
 				// A dispatch hold's refusal is final: V1 or a local summary would send the refused compaction another way.
-				if (AIError.isDispatchRefusal(err)) throw err;
+				if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				// Claim the V1 fallback only when the V1 block below will run.
 				logger.warn(
@@ -2225,9 +2233,10 @@ export async function compact(
 							codexCompaction: summaryOptions.codexCompaction,
 							rewriteOutputs,
 							beforeDispatch: summaryOptions.beforeDispatch,
+							onDispatchRefusal: refusals.refuse,
 						},
 					),
-				{ signal },
+				{ signal, refusals },
 			);
 			preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 		};
@@ -2260,7 +2269,7 @@ export async function compact(
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
 				// A dispatch hold's refusal is final: a local summary would send the refused compaction another way.
-				if (AIError.isDispatchRefusal(err)) throw err;
+				if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				logger.warn("OpenAI remote compaction failed", {
 					error: err instanceof Error ? err.message : String(err),
@@ -2401,6 +2410,7 @@ export async function compact(
 					providerSessionState: summaryOptions.providerSessionState,
 					completeImpl: summaryOptions.completeImpl,
 					beforeDispatch: summaryOptions.beforeDispatch,
+					onDispatchRefusal: refusals.refuse,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),
 				},
@@ -2416,7 +2426,7 @@ export async function compact(
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
 			// A dispatch hold's refusal is final: a local summary would send the refused compaction another way.
-			if (AIError.isDispatchRefusal(err)) throw err;
+			if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
 			nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 			logger.warn("Anthropic server-side compaction failed", {
 				error: err instanceof Error ? err.message : String(err),

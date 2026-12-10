@@ -65,6 +65,7 @@ export class StandardResponsesWebSocketSession {
 			signal: AbortSignal;
 			/** The caller's dispatch hold, awaited before every `response.create` frame this exchange sends. */
 			hold?: DispatchHold;
+			onDispatchRefusal?: (error: unknown) => void;
 			/** The model the request calls: its model-call guards are read before each frame (the first and a resend). */
 			model: Model<Api>;
 			chain: boolean;
@@ -99,7 +100,12 @@ export class StandardResponsesWebSocketSession {
 				const closedError = this.connection.closedError;
 				if (closedError) throw closedError;
 				for await (const raw of this.connection.streamRequest(
-					{ send: wireRequest, model: options.model, hold: options.hold },
+					{
+						send: wireRequest,
+						model: options.model,
+						hold: options.hold,
+						onDispatchRefusal: options.onDispatchRefusal,
+					},
 					{},
 					options.signal,
 					options.onSseEvent,

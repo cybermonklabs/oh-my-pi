@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, DispatchHold, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -319,6 +320,102 @@ describe("Cursor discovered effort wire fallback", () => {
 		expect(asked).toBe(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("refused by the caller's dispatch hold");
+	});
+
+	// Failure mode: a hold may refuse with any value. A turn whose hold refuses its HTTP/2 open with a string, which no
+	// mark on the value can carry, reading like a failed HTTP/2 negotiation, takes the HTTP/1 fallback, which asks
+	// the hold again and sends the turn over HTTP/1.
+	it("does not take the HTTP/1 fallback for an HTTP/2 open its hold refused with a string", async () => {
+		responses = [{ kind: "success", text: "OK" }];
+		const baseUrl = await startServer();
+		let asked = 0;
+		const refusal = "Cursor run transport could not negotiate HTTP/2: refused by the caller's dispatch hold";
+		// Refuses the first send only: a fallback that asks again would be let through.
+		const beforeDispatch: DispatchHold = () => {
+			asked += 1;
+			if (asked === 1) throw refusal;
+		};
+		const TEST_KEY = "test-token";
+		const result = await streamCursor(makeModel(baseUrl), context, {
+			apiKey: TEST_KEY,
+			sessionId: crypto.randomUUID(),
+			wireModelId: "gpt-5.6-sol-medium",
+			beforeDispatch,
+		}).result();
+
+		expect({ requests: requests.length, asked }).toEqual({ requests: 0, asked: 1 });
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("refused by the caller's dispatch hold");
+	});
+
+	it.each(["a string", "an Error"] as const)(
+		"does not retry with another credential an HTTP/2 open its hold refused with %s",
+		async kind => {
+			responses = [{ kind: "success", text: "must not be requested" }];
+			const baseUrl = await startServer();
+			const refusalText = "Request failed with status 401: held and refused";
+			const refusal = kind === "a string" ? refusalText : new Error(refusalText);
+			const resolved: unknown[] = [];
+			let built = false;
+			let asked = 0;
+			let refused = false;
+			const beforeDispatch: DispatchHold = () => {
+				asked += 1;
+				// Admit the shared chokepoint, then refuse only the HTTP/2 open.
+				// An erroneous credential retry would be allowed through to the fixture.
+				if (built && !refused) {
+					refused = true;
+					throw refusal;
+				}
+			};
+			const result = await streamSimple(makeModel(baseUrl), context, {
+				apiKey: async ctx => {
+					resolved.push(ctx.error);
+					return resolved.length <= 2 ? `key-${resolved.length}` : undefined;
+				},
+				sessionId: crypto.randomUUID(),
+				onPayload: () => {
+					built = true;
+				},
+				beforeDispatch,
+			}).result();
+
+			expect({ keys: resolved.length, asked, requests: requests.length }).toEqual({
+				keys: 1,
+				asked: 2,
+				requests: 0,
+			});
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain(refusalText);
+		},
+	);
+
+	it("retries a real HTTP/2 provider 401 with the next credential (control)", async () => {
+		responses = [
+			{
+				kind: "error",
+				code: "unauthenticated",
+				message: "provider rejected the expired credential",
+				structuredError: CursorError.ERROR_BAD_API_KEY,
+			},
+			{ kind: "success", text: "OK" },
+		];
+		const baseUrl = await startServer();
+		const resolved: unknown[] = [];
+		const result = await streamSimple(makeModel(baseUrl), context, {
+			apiKey: async ctx => {
+				resolved.push(ctx.error);
+				return resolved.length <= 2 ? `key-${resolved.length}` : undefined;
+			},
+			sessionId: crypto.randomUUID(),
+			beforeDispatch: () => {},
+		}).result();
+
+		expect({ keys: resolved.length, requests: requests.length }).toEqual({ keys: 2, requests: 2 });
+		expect(resolved[0]).toBeUndefined();
+		expect(resolved[1]).toBeInstanceOf(Error);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "OK" })]);
 	});
 
 	it("still retries when a heartbeat precedes the not_found", async () => {

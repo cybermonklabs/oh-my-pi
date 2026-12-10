@@ -357,8 +357,8 @@ export function restoreLocalMemoryConversationTracking(
 	session: MemoryInstructionSession,
 	tracking: LocalMemoryConversationTracking,
 ): boolean {
-	// A session whose builds never read its local memory has none to put back, no read or candidate in flight, and no
-	// clear: a clear creates the state.
+	// A session with no local state has no entry or candidate to put back: its builds never read local memory, or a
+	// clear dropped the state. Whether a clear started since is still read from the clear generation.
 	const state = localMemoryBySessionManager.get(session.sessionManager);
 	if (!state) return isPublishedMemoryCurrent(session, tracking);
 	state.transcripts++;
