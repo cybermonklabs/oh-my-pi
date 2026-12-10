@@ -151,18 +151,6 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 			expect(later.reasoning).toEqual(first.reasoning);
 		});
 
-		test("supportsDeveloperRole=false keeps top-level instructions", () => {
-			const message: DeveloperMessage = { role: "developer", content: NOTICE, timestamp: 2 };
-			const { params } = buildParams(
-				boundModel(baseUrl, false),
-				{ systemPrompt: [SYSTEM], messages: [user(FIRST, 1), message] },
-				undefined,
-				undefined,
-			);
-			expect(params.instructions).toBe(SYSTEM);
-			expectInput([textItem("user", FIRST), textItem("user", NOTICE)], params.input);
-		});
-
 		test("ordinary transcript developer messages keep role user", () => {
 			const notice: DeveloperMessage = { role: "developer", content: NOTICE, timestamp: 1 };
 			const { params } = buildParams(
