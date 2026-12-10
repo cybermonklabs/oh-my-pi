@@ -162,7 +162,10 @@ function expectNoBlankTurns(session: AgentSession, journaled?: number): void {
 		expect(journal.slice(index + 1)).toContainEqual(
 			expect.objectContaining({
 				type: "branch_summary",
-				details: { kind: "discarded-entry-branch", discardedEntryId: journal[index]?.id },
+				details: expect.objectContaining({
+					kind: "discarded-entry-branch",
+					discardedEntryId: journal[index]?.id,
+				}),
 			}),
 		);
 	}
@@ -209,10 +212,14 @@ describe("AgentSession empty stop guard", () => {
 		expectNoBlankTurns(h.session, journaled);
 		// The marker durably selects the discarded turn's parent, so reload cannot reactivate it.
 		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject(discardMarker);
+		expect(h.session.sessionManager.getEntries().at(-1)).toMatchObject({
+			details: { errorMessage: h.retryEnds[0]?.finalError },
+		});
 		expect(h.session.getContextUsage()?.tokens).toBeLessThan(10_000);
 		expect(h.retryStarts).toEqual([]);
 		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
 		expect(h.retryEnds[0]?.finalError).toContain(finalError);
+		expect(h.retryEnds[0]?.finalError).toContain("after retry cap");
 		expect([h.session.isRetrying, h.session.retryAttempt]).toEqual([false, 0]);
 
 		h.mock.push(reply("fresh final answer"));

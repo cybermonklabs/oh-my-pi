@@ -150,7 +150,7 @@ import {
 	SKILLS_SECTION,
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
-import type { LivePromptBuild, SessionEntry } from "./session-entries";
+import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import {
 	type HeldSettingRecord,
@@ -4810,6 +4810,32 @@ export class SessionTools {
 			sources: built ? standIn.sources : this.#systemPromptSources,
 			pruneToolDescriptions: switches.pruneToolDescriptions,
 			intentTracing: switches.intentTracing,
+		};
+	}
+
+	/**
+	 * The held base and the values it was built with, beside the build a cold revive normally sends.
+	 * Do not record a credential's value. A copy, absent when no settings change moves the prompt.
+	 */
+	get withheldSettingsBase(): HeldChangeBase | undefined {
+		const build = this.withheldPromptBuild;
+		if (!build || sameItems(build, this.#baseSystemPrompt)) return undefined;
+		const held = this.#heldSettingsRebuild ?? this.#keptRestoredPrompt();
+		if (!held || held.before.size === 0) return undefined;
+		const settings: HeldChangeBase["settings"] = [];
+		for (const [setting, value] of held.before) {
+			if (setting.isCredential) return undefined;
+			settings.push(heldSettingRecord(setting, value));
+		}
+		const base = this.baseSystemPromptState;
+		return {
+			systemPrompt: [...base.systemPrompt],
+			systemPromptSources: base.sources?.sources,
+			systemPromptRequestSwitches: {
+				pruneToolDescriptions: base.pruneToolDescriptions,
+				intentTracing: base.intentTracing,
+			},
+			settings,
 		};
 	}
 

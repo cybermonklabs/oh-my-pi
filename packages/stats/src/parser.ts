@@ -332,7 +332,8 @@ export function resolveUsageTotal(usage: UsageBucketView | null | undefined): nu
  * returned here feeds a NOT NULL column in stats.db, so malformed entries are
  * coerced (missing `stopReason`, token counts, `timestamp`) or skipped
  * (missing `model`/`provider`/`api`/`usage`) instead of crashing the whole
- * sync with a constraint violation.
+ * sync with a constraint violation. Physical entry ids remain unchanged for request details and links;
+ * the database counts calls by their logical origin.
  */
 function extractStats(
 	sessionFile: string,
@@ -395,6 +396,7 @@ function extractStats(
 	return {
 		sessionFile,
 		entryId: entry.id,
+		origin: entry.copyOf ?? entry.id,
 		folder,
 		model: msg.model,
 		provider: msg.provider,
@@ -438,6 +440,7 @@ function extractModelUsageStats(
 			id: entry.id,
 			parentId: entry.parentId,
 			timestamp: entry.timestamp,
+			copyOf: entry.copyOf,
 			message: {
 				role: "assistant",
 				content: [],

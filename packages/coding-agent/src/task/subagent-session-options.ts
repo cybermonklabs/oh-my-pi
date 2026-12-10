@@ -10,6 +10,7 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
+import { lookup as lookupSetting, settingValuesEqual } from "../config/registry";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionPathEntry, PreparedExtension } from "../extensibility/extensions/types";
@@ -25,7 +26,7 @@ import { isLocalAgentSession } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { cfgWorkspaceAdditionalDirectories } from "../session/context-settings";
-import type { SessionEntry } from "../session/session-entries";
+import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
 import type { BaseSystemPromptState } from "../session/session-tools";
@@ -364,6 +365,22 @@ interface HeldBasePrompt {
 	state: BaseSystemPromptState | undefined;
 }
 
+/**
+ * The fixed prompt for a cold revive: keep the parked build unless every held setting has reverted.
+ * An unknown setting or a credential cannot establish that the held base matches the live settings.
+ */
+export function revivedSystemPrompt(init: PersistedSessionInit, settings: Settings): string[] {
+	const held = init.heldChangeBase;
+	if (!held || held.settings.length === 0) return init.systemPrompt;
+	for (const record of held.settings) {
+		const setting = lookupSetting(record.id);
+		if (!setting || setting.isCredential || !settingValuesEqual(record.value, setting.get(settings))) {
+			return init.systemPrompt;
+		}
+	}
+	return held.systemPrompt;
+}
+
 /** Session options of a subagent build before the session's own: its settings, manager, prompt and launch hooks. */
 type SubagentBaseOptions = Omit<
 	CreateAgentSessionOptions,
@@ -391,23 +408,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 	const settle = <T>(step: Promise<T>): Promise<T> => (launch ? launch.settle(step) : step);
 	if (live.parentArtifactManager) sessionManager.adoptArtifactManager(live.parentArtifactManager);
 	const heldInit = revive?.heldInit;
-	const held: HeldBasePrompt = {
-		state: heldInit?.systemPromptRequestSwitches
-			? {
-					systemPrompt: heldInit.systemPrompt,
-					sources: heldInit.systemPromptSources
-						? { blocks: heldInit.systemPrompt, sources: heldInit.systemPromptSources }
-						: undefined,
-					...heldInit.systemPromptRequestSwitches,
-				}
-			: undefined,
-	};
-	if (heldInit && !held.state) {
-		logger.debug("Kept freshly rendered revival prompt because stored request switches are unknown", {
-			id,
-			reason: "Missing or ambiguous original pruneToolDescriptions/intentTracing metadata",
-		});
-	}
+	const held: HeldBasePrompt = { state: undefined };
 	let settings: Settings;
 	let inputs: SubagentPromptInputs;
 	let mcpFollower: MCPToolFollower | undefined;
@@ -422,6 +423,25 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 				layers: revivedLayers(spec.settings.layers, revive?.cache?.settingsWrites),
 				rootThresholds: spec.settings.rootThresholds,
 			});
+		if (heldInit) {
+			const prompt = revive?.cache ? heldInit.systemPrompt : revivedSystemPrompt(heldInit, settings);
+			const base = heldInit.heldChangeBase;
+			const stored = base && prompt === base.systemPrompt ? base : heldInit;
+			if (stored.systemPromptRequestSwitches) {
+				held.state = {
+					systemPrompt: prompt,
+					sources: stored.systemPromptSources
+						? { blocks: prompt, sources: stored.systemPromptSources }
+						: undefined,
+					...stored.systemPromptRequestSwitches,
+				};
+			} else {
+				logger.debug("Kept freshly rendered revival prompt because stored request switches are unknown", {
+					id,
+					reason: "Missing or ambiguous original pruneToolDescriptions/intentTracing metadata",
+				});
+			}
+		}
 		// A revive of a record that holds a spawn spec (the warm revive too) writes its file header's workspace roots
 		// once, before the build, as the roots the build uses: the policy's (at a cold revive, the live parent's, or the
 		// root's where the parent is not live) and the live settings'. A cold spec whose policy part is missing or

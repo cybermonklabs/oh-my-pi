@@ -219,19 +219,21 @@ async function readPersistedAgentHistory(
 	const assistantById = new Map<string, AssistantMetrics>();
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
 	const contentBeforeTurn = new Map<string, EntryPatchContent>();
+	const usageOrigins = new Set<string>();
 	// Raw-record copy of `sessionEntryLeafId`/`resolveSessionLeafId` (session-entries.ts); keep them in sync.
 	let leafId: string | undefined;
 	let selfSelectedLeafId: string | undefined;
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
 	const directAiu: AiuTotals = { nano: 0, unknownCalls: 0 };
-	// Direct cost and credits mirror lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
+	// Direct cost and credits mirror lifetime SessionManager usage, each copied call counted once; legacy metrics stay leaf-scoped.
 	try {
 		await retryRacedRead(() => {
 			parents.clear();
 			assistantById.clear();
 			modelChangeById.clear();
 			contentBeforeTurn.clear();
+			usageOrigins.clear();
 			leafId = undefined;
 			selfSelectedLeafId = undefined;
 			leafTimestamp = undefined;
@@ -260,11 +262,15 @@ async function readPersistedAgentHistory(
 					}
 					const parsedTimestamp = timestampOf(record.timestamp);
 					if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+					const usageOrigin = typeof record.copyOf === "string" ? record.copyOf : id;
 					if (record.type === "model_usage") {
 						const usage = recordOf(record.usage);
 						const cost = recordOf(usage?.cost);
-						directCost += finiteNumber(cost?.total);
-						addCallAiu(directAiu, callAiu(record));
+						if (!usageOrigins.has(usageOrigin)) {
+							usageOrigins.add(usageOrigin);
+							directCost += finiteNumber(cost?.total);
+							addCallAiu(directAiu, callAiu(record));
+						}
 						return;
 					}
 					if (record.type === "model_change" && typeof record.model === "string") {
@@ -295,8 +301,11 @@ async function readPersistedAgentHistory(
 							setAssistantContent(assistant, patched);
 						}
 						assistantById.set(id, assistant);
-						directCost += assistant.cost;
-						addCallAiu(directAiu, callAiu(message));
+						if (!usageOrigins.has(usageOrigin)) {
+							usageOrigins.add(usageOrigin);
+							directCost += assistant.cost;
+							addCallAiu(directAiu, callAiu(message));
+						}
 					}
 				},
 				// Advisor transcripts are the one file that can grow pathologically large

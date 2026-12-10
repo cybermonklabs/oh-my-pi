@@ -72,6 +72,8 @@ export interface MessageStats {
  * decision of the ingest path, not something the parser or a caller supplies.
  */
 export interface MessageStatsInput extends Omit<MessageStats, "usage" | "costUnpriced"> {
+	/** Original entry of this model call (`copyOf ?? id`); older callers default to `entryId`. */
+	origin?: string;
 	usage: Omit<Usage, "cost"> & { cost?: Partial<Usage["cost"]> };
 }
 
@@ -111,6 +113,8 @@ export interface SessionMessageEntry {
 	parentId: string | null;
 	timestamp: string;
 	message: AssistantMessage | { role: "user" | "toolResult" };
+	/** Original entry id for a copy of the same logical model call. */
+	copyOf?: string;
 }
 
 export interface SessionServiceTierChangeEntry {
@@ -134,6 +138,8 @@ export interface SessionModelUsageEntry {
 	usage: Usage;
 	stopReason?: StopReason;
 	errorMessage?: string;
+	/** Original entry id for a copy of the same logical model call. */
+	copyOf?: string;
 	/** Wall time of the request in milliseconds; absent on older entries. */
 	duration?: number;
 	/** Milliseconds until the first token; absent on older entries. */

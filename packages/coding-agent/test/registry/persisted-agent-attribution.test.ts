@@ -53,6 +53,37 @@ async function historyFor(dir: string, id: string, records: string[]) {
 }
 
 describe("persisted agent model attribution", () => {
+	it("counts copied model calls once in lifetime cost while retaining the copied branch's metrics", async () => {
+		using tempDir = TempDir.createSync("@omp-history-copied-usage-");
+		const usageRecord = {
+			type: "model_usage",
+			id: "warm",
+			parentId: "a1",
+			timestamp: "2026-08-07T11:01:00.000Z",
+			purpose: "cache-warm",
+			usage: { cost: { total: 0.2 }, aiu: { nano: 100 } },
+		};
+		const replyRecord: Record<string, unknown> = JSON.parse(
+			assistant("a1", "si", SONNET, "stop", [{ type: "text", text: "answer" }], 0.5, {
+				input: 10,
+				output: 20,
+				totalTokens: 30,
+				aiu: { nano: 200 },
+			}),
+		);
+		const { history } = await historyFor(tempDir.path(), "Copied", [
+			JSON.stringify(replyRecord),
+			JSON.stringify(usageRecord),
+			JSON.stringify({ ...replyRecord, id: "a2", parentId: "si", copyOf: "a1" }),
+			JSON.stringify({ ...usageRecord, id: "warm2", parentId: "a2", copyOf: "warm" }),
+			JSON.stringify({ ...usageRecord, id: "warm3", parentId: "warm2", copyOf: "warm" }),
+		]);
+		expect(history?.directCost).toBeCloseTo(0.7);
+		expect(history?.directAiu).toEqual({ nano: 300, unknownCalls: 0 });
+		// The active copy still supplies the original context and model facts.
+		expect(history?.metrics).toMatchObject({ requests: 1, cost: 0.5, tokens: 30 });
+	});
+
 	it("reports the model that produced output, not a fallback that never served", async () => {
 		using tempDir = TempDir.createSync("@omp-attribution-incident-");
 		// The incident: sonnet does the work, a chain candidate errors instantly.

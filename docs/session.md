@@ -128,6 +128,44 @@ All non-header entries include:
 
 `parentId` can be `null` for a root entry (first append, or after `resetLeaf()`). Generated entry ids are normally eight hexadecimal characters, with a full Snowflake id as the collision-exhaustion fallback; consumers must not assume a fixed width.
 
+Recovery and checkpoint-rewind copies have optional `copyOf`, the original entry's id.
+A copy of a copy keeps that origin, its usage fields and its cache-refresh metadata.
+Whole-journal accounting counts the first entry for each `copyOf ?? id`; active-branch accounting
+still reads the active copy. Forks preserve the marker, so a fork without the original counts its
+first retained copy once. Older readers ignore the field and double-count original-plus-copy usage.
+
+An unpromoted `/btw` call is billed immediately as a `model_usage` row off the active path.
+It preserves the initiating leaf, so billing alone cannot invalidate the side answer's promotion.
+The promoted assistant is its first conversation row, but carries `copyOf` pointing to that
+specific usage row and the same call timestamp. The source keeps its billed usage; the promoted
+journal and `omp stats` count the call once, not once per representation.
+Intervening conversation or unrelated usage writes still fail the original session/leaf check.
+The returned answer names that row in a plain JSON field, `btwUsageOrigin`
+(`{ sessionId, entryId, parentId, timestamp }`), so the binding survives a reload of the same journal, a
+worker hop and a caller serializing the answer. `branchFromBtw` promotes a bound answer only when that id
+names a `btw` row at the captured leaf with the same timestamp, and the row billed the answer's own
+provider, model, usage and reply time; a binding that does not check refuses the branch. An answer with
+no binding is promoted as a first write. The field is stripped before the answer joins the conversation,
+so no journal or provider request carries it. Saved `/btw` history keeps only the answer text, never the
+paid message, so a topic restored from it (after a restart) cannot be promoted, and RPC has no promotion
+command.
+
+`omp stats` stores a call's logical `origin` (`copyOf ?? id`) beside its physical `entry_id`.
+Its fork guard counts `(origin, timestamp)` once across journals and within a journal.
+The first stored row owns the call; request details and reply links keep physical ids.
+Copied tails stay incremental.
+
+The origin-column migration fills existing rows with `origin = entry_id` and re-derives transcripts
+modified since `2026-12-06T07:53:12Z` once. No journal holds `copyOf` before the build that first writes
+it; this floor precedes that build. Marked copies cached by older readers yield to their call's first
+stored row. The nullable column lets older writers continue inserting rows. Each sync finds their
+NULL-origin rows through a partial index and re-derives only those sessions.
+
+Repair requires a readable journal. Unmarked copies written before `copyOf` cannot be distinguished
+from separate calls. A deleted journal's cached NULL-origin rows keep their usage and remain in the
+partial index. Later syncs revisit them without re-reading other journals, changing other cursors or
+logging warnings for them; other sessions still sync normally.
+
 ## Entry Taxonomy
 
 `SessionEntry` is the union of:
@@ -240,6 +278,8 @@ optional model `role`, `api`, `provider`, `model`, `usage`, `stopReason`, and
 optional `errorMessage`. These records contribute usage accounting, not model
 messages or transcript turns. `appendModelUsage()` attaches the record to the
 initiating session/branch and rejects stale session ownership.
+Its optional third argument accepts `preserveActiveLeaf` to retain the initiating leaf too,
+and `timestamp` to preserve a call's identity across an off-transcript record and its promotion.
 
 Optional fields describe the call without copying the static prompt, which is
 identified by `purpose`.
@@ -695,6 +735,14 @@ and when it parks or ends while its base prompt
 withholds a change (a held settings change, or a kept restored transcript prompt), with the prompt
 that goes out with that change: a cold revive holds nothing, so it sends that prompt rather than
 the held one, as a held settings change's hidden settings notice announced.
+When it parks holding a settings change, the session also records `heldChangeBase`: the prior
+`systemPrompt` and the held settings' prior values (`settings: { id, value? }[]`). A cold revive uses
+that base only when every held setting has reverted. An unknown setting or a credential keeps the
+parked build. New records include the base's own `systemPromptRequestSwitches` and
+`systemPromptSources`; without provable switches, revival renders a fresh prompt rather than
+combining old prompt blocks with different request decisions. A newer model-call record carries no
+held base. The session store mask treats it as free content, and `/share` removes this revival-only
+state.
 A session that parks or ends while its base prompt keeps other bytes in place of its live build (a
 kept restored transcript prompt, one a release kept as the base because its held settings were
 all set back, or a `/tan` clone's copy of its parent's prompt) appends one too, with

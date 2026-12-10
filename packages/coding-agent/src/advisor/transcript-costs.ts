@@ -89,12 +89,14 @@ export async function loadAdvisorTranscriptCosts(
 	for (const snapshot of snapshots) {
 		let total = 0;
 		const providers = new Set<string>();
+		const usageOrigins = new Set<string>();
 		let validHeader: boolean | undefined;
 		try {
 			// A full rewrite between two chunks fails the read: read it again from its start.
 			await retryRacedRead(() => {
 				total = 0;
 				providers.clear();
+				usageOrigins.clear();
 				validHeader = undefined;
 				return visitEntriesFromFileStream(
 					snapshot.file,
@@ -114,6 +116,9 @@ export async function loadAdvisorTranscriptCosts(
 						// whole transcript's total.
 						const total_ = message.usage?.cost?.total;
 						if (typeof total_ === "number" && Number.isFinite(total_)) {
+							const origin = entry.copyOf ?? entry.id;
+							if (origin !== undefined && usageOrigins.has(origin)) return;
+							if (origin !== undefined) usageOrigins.add(origin);
 							total += total_;
 							if (total_ > 0 && typeof message.provider === "string" && message.provider) {
 								providers.add(message.provider);
