@@ -6035,7 +6035,11 @@ function resolveFromCommonJsFile(specifier: string, importerPath: string, import
  * In a CommonJS graph file, a relative, `#imports`, absolute, `file:` or bare
  * specifier whose target is outside the graph resolves from that file's own
  * directory, as Bun's `import()` there resolves it, and imports that file by
- * its plain URL ({@link resolveFromCommonJsFile}).
+ * its plain URL ({@link resolveFromCommonJsFile}). Where it does not resolve
+ * there, the options are read once, in Bun's order
+ * ({@link importWithRuntimeOptions}): a value that a getter throws rejects the
+ * import as it is; else Bun checks the copy, refuses invalid options with its
+ * own TypeError, and leaves the resolution error for valid ones.
  * A TypeBox specifier, and a legacy `@(scope)/pi-*` specifier whose canonical
  * target is outside the graph, import the host's surface by the specifier that
  * a static import's rewrite gives it ({@link rewriteLegacyExtensionSource}):
@@ -6043,7 +6047,8 @@ function resolveFromCommonJsFile(specifier: string, importerPath: string, import
  * load tags or keys, so that both reaches get one module. Bun's resolve hook
  * does not see this `import()`. A legacy specifier with no host surface goes
  * to native import as written.
- * Native import validates the copied options and supplies unsupported errors.
+ * Native import validates the options, or the copy of them, and supplies
+ * unsupported errors.
  */
 function importComputed(
 	rank: string,
@@ -6105,18 +6110,27 @@ function importComputed(
 			try {
 				target = resolveFromCommonJsFile(text, importerPath, loadRecordKey(owner, importerPath));
 			} catch (error) {
-				// Bun checks an import's options before it resolves the specifier.
-				// Import a path below the CommonJS file, which cannot exist, with the
-				// same options: Bun reads them once, as it would have, and refuses
-				// invalid ones with its own TypeError, which wins; any other refusal
-				// leaves the resolution error.
-				return nativeImport(toImportSpecifier(path.join(importerPath, "options-check.mjs")), options).then(
-					() => {
-						throw error;
-					},
-					(optionsError: unknown) => {
-						throw optionsError instanceof TypeError ? optionsError : error;
-					},
+				// Bun reads and checks an import's options before it resolves the
+				// specifier. Read them once, in Bun's order (`importWithRuntimeOptions`):
+				// a value that a getter throws rejects the import as it is. Bun then
+				// checks the copy, for a path below the CommonJS file, which cannot
+				// exist: it refuses invalid options with its own TypeError, which
+				// wins; any other refusal leaves the resolution error.
+				const check = path.join(importerPath, "options-check.mjs");
+				return importWithRuntimeOptions(
+					toImportSpecifier(check),
+					check,
+					null,
+					(checked, copy) =>
+						nativeImport(checked, copy).then(
+							() => {
+								throw error;
+							},
+							(optionsError: unknown) => {
+								throw optionsError instanceof TypeError ? optionsError : error;
+							},
+						),
+					options,
 				);
 			}
 			physical = path.isAbsolute(target) ? realpathOrSelf(target) : null;
