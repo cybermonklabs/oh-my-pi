@@ -3907,7 +3907,7 @@ export class TurnRecovery {
 					!staleUsageLimit &&
 					!thinkingLoop &&
 					!sameModelSteerReplay &&
-					!waitForSiblingCredential &&
+					(!waitForSiblingCredential || billingCap) &&
 					!refusalWalkRepeats &&
 					!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)) ||
 					options?.fireworksFastFallback === true);
