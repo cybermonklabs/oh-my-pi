@@ -109,8 +109,14 @@ mod text {
 	/// Kind of text parsed at run time.
 	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 	pub enum TextKind {
-		/// Arithmetic text.
+		/// Arithmetic text (bash expands it as if double-quoted).
 		Arith,
+		/// Arithmetic text bash expands unquoted: an array subscript or an
+		/// associative key (`expand_subscript_string`).
+		ArithUnquoted,
+		/// A `[[ ]]` arithmetic operand with a subscript: bash expands it
+		/// with `Q_ARITH` and not as if double-quoted (`cond_expand_word`).
+		ArithOperand,
 		/// An unquoted here-document body.
 		HereDoc,
 		/// The inside of a compound array value given as a string
@@ -2741,8 +2747,8 @@ impl Shell {
 		let mut i = 0;
 		while i < self.procs.len() {
 			let p = &self.procs[i];
-			// A subshell vproc exits once its frames and diagnostics are done.
-			if p.transient && !p.has_work() && p.out.is_empty() {
+			// A subshell exits once its code is done and its diagnostics are out.
+			if p.transient && !p.has_work() {
 				let p = self.procs.remove(i);
 				self.k.trace_sources.remove(&p.vpid);
 				self.k.trace_unit_origins.remove(&p.vpid);
@@ -3342,12 +3348,12 @@ impl Shell {
 				self.procs[i].pending_break = None;
 				let key = crate::bash::store::TrapKey::Signal(sig);
 				let trapped = sig != Signal::Kill
-					&& self.procs[i].has_work()
+					&& self.procs[i].has_code()
 					&& exec::start_trap(&mut self.k, &mut self.procs[i], cx, key);
 				// bash runs the EXIT trap when a signal ends it: an untrapped
 				// TERM/INT/… ends the shell's own vprocs through it too.
 				let unwinds = trapped
-					|| (sig != Signal::Kill && self.procs[i].has_work() && !self.procs[i].transient);
+					|| (sig != Signal::Kill && self.procs[i].has_code() && !self.procs[i].transient);
 				if unwinds {
 					// A spawn still pending never starts: the cancelled command
 					// is not resumed (the trap is the last action).
@@ -5063,7 +5069,7 @@ impl Vproc {
 			pending_traps: crate::bash::signal::SigSet::EMPTY,
 			stopped: false,
 			transient,
-			exit_trap_run: false,
+			exit_trap_due: true,
 			jobs: proc::JobTable::default(),
 			last_bg: proc::LastBg::default(),
 			getopts: proc::GetoptsState { optind: None, next: None, at: None },
@@ -5078,6 +5084,8 @@ impl Vproc {
 			subshell: 0,
 			outer_loops: 0,
 			command: None,
+			command_name: None,
+			trap_saved: 0,
 			spare: Vec::new(),
 			calls: Vec::new(),
 			own_traps: proc::OwnTraps::EMPTY,
@@ -5192,6 +5200,8 @@ impl Vproc {
 		vp.last_bg = self.last_bg;
 		vp.getopts.clone_from(&self.getopts);
 		vp.command.clone_from(&self.command);
+		vp.command_name = self.command_name;
+		vp.trap_saved = self.trap_saved;
 		vp.rlimits.clone_from(&self.rlimits);
 		vp.lineage = self.lineage;
 		vp.source_snapshot.clone_from(&self.source_snapshot);
@@ -5251,10 +5261,10 @@ impl Vproc {
 		frame.ignore_errexit = self.frames.last().is_some_and(exec::errexit_ignored);
 		// bash's fork keeps `parse_and_execute_level`: a child started
 		// inside an `eval`, `.` or trap action (or a child of one) runs
-		// inside that level.
-		if self.frames.iter().any(exec::parse_and_execute) {
-			frame.flags.set_parse_level(proc::ParseLevel::Kept);
-		}
+		// inside that level; one started inside a substitution's text keeps
+		// the substitution's jump target, and one whose outermost level is
+		// an EXIT trap action keeps that trap's ([`exec::fork_level`]).
+		frame.flags.set_parse_level(exec::fork_level(store, self));
 		// Room for exactly this frame: a `Frame` is ~300 bytes and a first
 		// push reserves four (idle vproc ≤ 2 KiB); calls grow it.
 		vp.frames.reserve_exact(1);
@@ -5434,3 +5444,6 @@ mod file_substitution_identity {
 		}
 	}
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod ended_subshell_output;

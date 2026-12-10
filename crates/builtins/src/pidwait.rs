@@ -179,4 +179,141 @@ mod tests {
 			Ok(())
 		})
 	}
+
+	/// Only the re-executed helper may end its leader thread.
+	#[cfg(target_os = "linux")]
+	const HELPER: &str = "PI_BUILTINS_LEADER_EXIT_HELPER";
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run in a child process by LeaderGone::start"]
+	fn leader_exits_first() {
+		extern "C" fn end_this_thread(_: libc::c_int) {
+			// SAFETY: ends the calling thread alone; the process runs on.
+			unsafe { libc::syscall(libc::SYS_exit, 0) };
+		}
+		if std::env::var_os(HELPER).is_none() {
+			return;
+		}
+		// SAFETY: a handler for a signal only this process sends itself.
+		unsafe { libc::signal(libc::SIGUSR1, end_this_thread as *const () as libc::sighandler_t) };
+		let me = std::process::id() as i32;
+		// SAFETY: the process id is the leader's thread id.
+		unsafe { libc::syscall(libc::SYS_tgkill, me, me, libc::SIGUSR1) };
+		loop {
+			std::thread::park();
+		}
+	}
+
+	/// A live process with an exited leader; killed and reaped on drop.
+	#[cfg(target_os = "linux")]
+	struct LeaderGone(std::process::Child);
+
+	#[cfg(target_os = "linux")]
+	impl LeaderGone {
+		fn start() -> Self {
+			let child = ProcessCommand::new(std::env::current_exe().unwrap())
+				.args(["--ignored", "--exact", "pidwait::tests::leader_exits_first"])
+				.env(HELPER, "1")
+				.stdout(std::process::Stdio::null())
+				.stderr(std::process::Stdio::null())
+				.spawn()
+				.unwrap();
+			let gone = Self(child);
+			let deadline = std::time::Instant::now() + Duration::from_secs(30);
+			while std::fs::read_to_string(format!("/proc/{}/stat", gone.0.id()))
+				.ok()
+				.and_then(|stat| crate::proc_snapshot::sys::stat_fields(&stat)?.next().map(str::to_owned))
+				.as_deref()
+				!= Some("Z")
+			{
+				assert!(std::time::Instant::now() < deadline, "the helper's leader did not exit in 30 s");
+				std::thread::sleep(Duration::from_millis(1));
+			}
+			let status = std::fs::read_to_string(format!("/proc/{}/status", gone.0.id())).unwrap();
+			assert!(
+				status.lines().any(|l| l
+					.strip_prefix("Threads:")
+					.is_some_and(|n| n.trim().parse::<u32>().is_ok_and(|n| n > 1))),
+				"the helper kept no live thread (did --exact select leader_exits_first?): {status}"
+			);
+			gone
+		}
+
+		/// Wait until every thread exits, leaving the child unreaped.
+		fn kill_unreaped(&mut self) {
+			self.0.kill().unwrap();
+			// SAFETY: the unreaped child's pid still names it.
+			let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, self.0.id(), 0) } as libc::c_int;
+			assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+			let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+			// SAFETY: one valid pollfd; 30 s only bounds a hang.
+			let ready = unsafe { libc::poll(&raw mut poll, 1, 30_000) };
+			// SAFETY: this pidfd belongs to the test.
+			unsafe { libc::close(fd) };
+			assert_eq!(ready, 1, "the killed child's threads did not all exit in 30 s");
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for LeaderGone {
+		fn drop(&mut self) {
+			let _ = self.0.kill();
+			let _ = self.0.wait();
+		}
+	}
+
+	/// A `Z` leader must not make pidwait return while another thread runs.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn waits_for_a_process_whose_leader_has_exited() {
+		let mut gone = LeaderGone::start();
+		let pid = gone.0.id().to_string();
+		let argv = ["pidwait", "-p", &pid];
+		let wait = run_proc::<PidwaitCommand>(&argv, None);
+		tokio::pin!(wait);
+		tokio::select! {
+			(code, ..) = &mut wait => panic!("pidwait returned {code} while the process runs"),
+			() = tokio::time::sleep(Duration::from_secs(2)) => {},
+		}
+		gone.0.kill().unwrap();
+		let (code, ..) = tokio::time::timeout(Duration::from_secs(30), wait)
+			.await
+			.expect("pidwait returns once the process is killed");
+		assert_eq!(code, 0);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_process_with_only_its_exited_leader_left_has_exited() {
+		let mut child = ProcessCommand::new("/bin/sleep").arg("0.2").spawn().unwrap();
+		let process = crate::proc_snapshot::ProcInfo::all()
+			.into_iter()
+			.find(|process| process.pid() == child.id() as i32)
+			.expect("sleep is listed");
+		let deadline = std::time::Instant::now() + Duration::from_secs(30);
+		while std::fs::read_to_string(format!("/proc/{}/stat", child.id()))
+			.ok()
+			.and_then(|stat| crate::proc_snapshot::sys::stat_fields(&stat)?.next().map(str::to_owned))
+			.as_deref()
+			!= Some("Z")
+		{
+			assert!(std::time::Instant::now() < deadline, "sleep did not exit in 30 s");
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert_eq!(process.status(), crate::proc_snapshot::ProcessStatus::Exited);
+		assert!(child.wait().unwrap().success());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_killed_process_whose_leader_had_exited_has_exited() {
+		let mut gone = LeaderGone::start();
+		let process = crate::proc_snapshot::ProcInfo::all()
+			.into_iter()
+			.find(|process| process.pid() == gone.0.id() as i32)
+			.expect("the helper is listed");
+		gone.kill_unreaped();
+		assert_eq!(process.status(), crate::proc_snapshot::ProcessStatus::Exited);
+	}
 }

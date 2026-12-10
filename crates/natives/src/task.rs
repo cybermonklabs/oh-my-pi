@@ -474,17 +474,7 @@ where
 	let settlement_token = cancel_token.clone();
 	let promise = env.spawn_future_with_callback(
 		async move { Ok(run_filesystem_worker(tag, cancel_token, fs, work).await) },
-		move |env, result| {
-			if let Some(reason) = settlement_token.abort_reason() {
-				return Err(match reason {
-					AbortReason::Timeout => Error::from_reason("Aborted: Timeout"),
-					_ => abort_error(*env, reason),
-				});
-			}
-			// An elapsed deadline has no explicit abort flag. The worker was
-			// already cancelled, so the provider cannot hold up this Promise.
-			result.unwrap_or_else(|| Err(Error::from_reason("Aborted: Timeout")))
-		},
+		move |env, result| settle_walk(&settlement_token, result, |reason| abort_error(*env, reason)),
 	)?;
 	// `Settled` only adds settlement reporting; the Promise still resolves to
 	// `T`.
@@ -511,17 +501,25 @@ where
 	let settlement_token = cancel_token.clone();
 	let promise = env.spawn_future_with_callback(
 		async move { Ok(run_filesystem_future(tag, cancel_token, fs, work).await) },
-		move |env, result| {
-			if let Some(reason) = settlement_token.abort_reason() {
-				return Err(match reason {
-					AbortReason::Timeout => Error::from_reason("Aborted: Timeout"),
-					_ => abort_error(*env, reason),
-				});
-			}
-			result.unwrap_or_else(|| Err(Error::from_reason("Aborted: Timeout")))
-		},
+		move |env, result| settle_walk(&settlement_token, result, |reason| abort_error(*env, reason)),
 	)?;
 	Ok(PromiseRaw::new(env.raw(), promise.raw()))
+}
+
+/// Settle completed filesystem work without rechecking its elapsed deadline.
+/// An explicit abort still wins; no worker result means the deadline won.
+fn settle_walk<T>(
+	token: &CancelToken,
+	result: Option<Result<T>>,
+	abort: impl FnOnce(AbortReason) -> Error,
+) -> Result<T> {
+	if let Some(reason) = token.abort_reason() {
+		return Err(match reason {
+			AbortReason::Timeout => Error::from_reason("Aborted: Timeout"),
+			_ => abort(reason),
+		});
+	}
+	result.unwrap_or_else(|| Err(Error::from_reason("Aborted: Timeout")))
 }
 
 /// The runtime every filesystem walk runs on, and the shell's in-process
@@ -1303,5 +1301,36 @@ mod tests {
 		assert_eq!(task.compute().unwrap().into_inner(), 1);
 		let err = task.compute().unwrap_err();
 		assert!(err.reason.contains("work already consumed"), "reason = {}", err.reason);
+	}
+
+	#[test]
+	fn settle_walk_delivers_a_finished_walk_past_its_deadline() {
+		let expired = CancelToken::new(Some(0), None);
+		assert!(expired.heartbeat().is_err(), "the deadline has not elapsed");
+		let delivered = settle_walk(&expired, Some(Ok(7_u32)), |reason| {
+			panic!("an elapsed deadline settled as an abort ({reason:?})")
+		});
+		assert_eq!(delivered.unwrap(), 7);
+	}
+
+	#[test]
+	fn settle_walk_rejects_a_finished_walk_on_explicit_abort() {
+		let mut token = CancelToken::new(None, None);
+		token.emplace_abort_token().abort(AbortReason::Signal);
+		let rejected = settle_walk(&token, Some(Ok(7_u32)), |reason| {
+			Error::new(Status::Cancelled, format!("cancelled: {reason:?}"))
+		});
+		let error = rejected.unwrap_err();
+		assert_eq!(error.status, Status::Cancelled);
+		assert_eq!(error.reason, "cancelled: Signal");
+	}
+
+	#[test]
+	fn settle_walk_rejects_a_walk_the_deadline_beat_as_a_timeout() {
+		let expired = CancelToken::new(Some(0), None);
+		let rejected = settle_walk::<u32>(&expired, None, |reason| {
+			panic!("an elapsed deadline settled as an abort ({reason:?})")
+		});
+		assert_eq!(rejected.unwrap_err().reason, "Aborted: Timeout");
 	}
 }

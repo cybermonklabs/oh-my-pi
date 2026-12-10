@@ -604,10 +604,12 @@ impl<'s> Parser<'s> {
 	/// The quoted construct starting at `c` (`'`, `"` or a backquote).
 	/// `dq`: inside double quotes (single quotes are literal there).
 	fn quoted_part(&mut self, c: u8, dq: bool) -> PResult<Id<Part>> {
+		// parse_matched_pair takes line_number after reading the opening
+		// quote, which may itself be the first character of its line.
+		self.bump();
 		let line = self.bash_line();
 		match c {
 			b'\'' if !dq => {
-				self.bump();
 				let mut s = SmallBytes::new();
 				loop {
 					let buf: &'s [u8] = self.buf;
@@ -639,7 +641,6 @@ impl<'s> Parser<'s> {
 				}
 			},
 			b'"' => {
-				self.bump();
 				let parts = self.parts_until_line(Stop::DQuote { all: false }, line)?;
 				Ok(self.t.group_part(GroupPk::DQuote, parts))
 			},
@@ -664,11 +665,9 @@ impl<'s> Parser<'s> {
 		Span::new(at, at)
 	}
 
-	/// `` `…` ``: the raw text (bash keeps it verbatim) and its body, parsed
-	/// from the text with `\$`, `` \` ``, `\\` (and `\"` inside `"…"`)
-	/// unescaped.
+	/// `` `…` `` after its opening backquote: raw text and its parsed body,
+	/// with `\$`, `` \` ``, `\\` (and `\"` inside `"…"`) unescaped.
 	fn backquote(&mut self, line: u32, dq: bool) -> PResult<Id<Part>> {
-		self.bump();
 		let text_lo = self.off();
 		let mut text = Vec::new();
 		loop {
@@ -882,10 +881,16 @@ impl<'s> Parser<'s> {
 				{
 					acc.flush(&mut self.t);
 					if stop == Stop::Text(TextMode::Arith) {
-						// Arithmetic: double quotes are removed.
+						// Arithmetic: double quotes are removed. A
+						// `DroppedQuote` on each side keeps where they were:
+						// bash expands the inside as a string of its own.
 						self.bump();
+						let open = self.t.dropped_quote();
+						acc.push(&mut self.t, open);
 						let inner = self.parts_until_line(Stop::DQuote { all: false }, line)?;
 						self.t.kid_run(acc.mark, inner);
+						let close = self.t.dropped_quote();
+						acc.push(&mut self.t, close);
 					} else if matches!(stop, Stop::Brace { dq: true, pat: false, .. }) {
 						// `"${v:+x="\p"}"`: every backslash in these quotes quotes.
 						self.bump();

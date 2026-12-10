@@ -288,6 +288,11 @@ rust_test(
     rustc_env_files = _DARWIN_RUSTC_ENV_FILES,
 )
 
+# The gate's libtest-bound.py reports a test by name after its 240 s
+# no-progress bound. Bazel must leave that bound after a correct run and
+# allow at least twice that run. The longest of 11 correct gate runs on
+# 2026-11-26 took 193.5 s (run 45821320132):
+# max(2 x 193.5, 193.5 + 240) = 433.5 s, requiring "long" (900 s).
 rust_test(
     name = "pi_natives_test",
     timeout = "long",

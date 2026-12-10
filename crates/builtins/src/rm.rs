@@ -2494,6 +2494,11 @@ mod tests {
 	/// level, must be removed on a 256 KiB stack under an open-file limit of
 	/// 32. The limit belongs to the whole process, so the test runs in its
 	/// own process.
+	///
+	/// Before rm kept its walk on a stack of its own, recursion overflowed a
+	/// 256 KiB stack from 201 levels. Keep this chain shallow beyond that:
+	/// building and removing deep paths grows quadratically on macOS, and a
+	/// Bazel server removing a 1,215-level chain left in its sandbox died.
 	#[cfg(all(unix, not(target_os = "redox")))]
 	#[test]
 	fn removes_a_directory_chain_deeper_than_the_stack_with_32_descriptors() {
@@ -2644,6 +2649,7 @@ mod tests {
 			Some((code, capture.err()))
 		};
 		let Some((code, err)) = run("-rf") else {
+			eprintln!("skipped: this user writes into a directory of mode 555 (root), so nothing is unremovable");
 			return;
 		};
 

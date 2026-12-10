@@ -160,6 +160,15 @@ rust_library(
 # target's test binary, so the two cannot differ in what they build.
 _FOREIGN_OWNER_TESTS = "::foreign_owner::"
 
+# The gate's libtest-bound.py fails a test by name at its nextest bound:
+# 240 s normally, 300 s per cp probe-matrix piece and 60 s per symlink-swap
+# piece. Bazel must allow twice the longest correct run and leave the
+# longest per-test bound after it. When the matrix was one 1,200 s test,
+# the longest of three 2026-11-26 runs took 197.0 s:
+# max(2 x 197.0, 197.0 + 1,200) = 1,397 s, requiring "eternal" (3,600 s).
+# With the 300 s pieces, "long" would cover the longest later correct run
+# (312.6 s, run 46072839846): 625.2 s. "eternal" stays as a hang bound;
+# the per-test bounds fail first and name the test.
 rust_test(
     name = "builtins_test",
     timeout = "eternal",

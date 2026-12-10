@@ -28,16 +28,41 @@ rust_test(
 )
 
 # Integration tests: one rust_test per tests/*.rs, as cargo builds them.
+# The suite and the long-running target share their dependency lists.
+_INTEGRATION_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True)
+
+_INTEGRATION_DEPS = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [
+    ":vcs",
+    "//crates/iso",
+]
+
 rust_test_suite(
     name = "vcs_integration_tests",
-    srcs = glob(["tests/*.rs"]),
+    srcs = glob(["tests/*.rs"], exclude = ["tests/worktree_interrupt.rs"]),
     aliases = aliases(),
     edition = "2024",
-    proc_macro_deps = all_crate_deps(proc_macro = True) + all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal = True) + all_crate_deps(normal_dev = True) + [
-        ":vcs",
-        "//crates/iso",
-    ],
+    proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+    deps = _INTEGRATION_DEPS,
+)
+
+# Keep rust_test_suite's generated label and crate name for this test.
+# Its longest of eight correct gate runs on 2026-11-26 took 61.3 s
+# (45722788663). Leaving the 240 s no-progress bound after it requires
+# max(2 x 61.3, 61.3 + 240) = 301.3 s: "long" (900 s), not "medium".
+# The whole-target run budget stays 300 s to catch slowdowns while tests
+# keep reporting. No correct run crossed it in 28 runs on 2026-11-25..28;
+# the longest took 134.9 s (46072839846).
+rust_test(
+    name = "vcs_integration_tests_tests/worktree_interrupt_test",
+    timeout = "long",
+    srcs = ["tests/worktree_interrupt.rs"],
+    aliases = aliases(),
+    crate_name = "vcs_integration_tests_tests_worktree_interrupt_test",
+    crate_root = "tests/worktree_interrupt.rs",
+    edition = "2024",
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "300"},
+    proc_macro_deps = _INTEGRATION_PROC_MACRO_DEPS,
+    deps = _INTEGRATION_DEPS,
 )
 
 rust_doc_test(

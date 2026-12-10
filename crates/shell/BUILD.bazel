@@ -107,8 +107,18 @@ rust_binary(
 # Unit tests, including the engine, host and pi-host suites under
 # `src/**/suites`, which read their data at compile time (syntax goldens,
 # zsh glob tables) and at run time (testkit fixtures).
+# The gate's libtest-bound.py reports a test by name after its 240 s
+# no-progress bound. Bazel must leave that bound after a correct run and
+# allow twice that run. The longest of three runs on 2026-11-26 took
+# 158.6 s: max(2 x 158.6, 158.6 + 240) = 398.6 s, requiring "long" (900 s).
+# That timeout bounds hangs. LIBTEST_BOUND_RUN_BUDGET also bounds a whole
+# target slowdown when tests keep reporting: 400 s is 1.4 times the longest
+# correct run of 26 (285.7 s in 45981292826, then 280.8 s in 46118404752
+# and 280.0 s in 46036206702). The former 300 s budget left only 14 s
+# beyond the longest correct run.
 rust_test(
     name = "shell_test",
+    timeout = "long",
     compile_data = glob([
         "src/bash/syntax/suites/data/**",
         "src/bash/pattern/zsh/testdata/**",
@@ -118,6 +128,7 @@ rust_test(
     crate = ":shell",
     data = glob(["src/testkit/fixtures/**"]),
     edition = "2024",
+    env = {"LIBTEST_BOUND_RUN_BUDGET": "400"},
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     rustc_flags = select({
         # Cargo.toml `[profile.dev.package.omp-shell]`: the bash engine's

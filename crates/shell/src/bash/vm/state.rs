@@ -1749,20 +1749,29 @@ pub fn store_var_below(
 	}
 }
 
-/// `unset name` with bash's dynamic scoping: a variable local to the
-/// running function stays declared but unset (it keeps hiding outer ones);
-/// one local to a calling function is removed from that scope, revealing
-/// the next outer variable, unless `keep_outer_locals` (`shopt -s
-/// localvar_unset`) treats it like the running function's own.
+/// Which scoped bindings remain declared but unset, hiding outer variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsetKeeps {
+	/// bash: the running function's locals, never a prefix temporary.
+	OwnLocals,
+	/// bash with `localvar_unset`: every function's locals, never temporaries.
+	AllLocals,
+	/// zsh: every scoped binding, including temporaries.
+	AllScoped,
+}
+
+/// Unset a binding with dynamic scoping, revealing its outer variable unless
+/// `keeps` leaves it declared but unset. A function call's prefix temporary
+/// is removed from both the function scope and the call's temporary scope.
 pub fn unset_var(
 	root: &mut Root,
 	store: &mut dyn StateStore,
 	vp: &mut Vproc,
 	name: &[u8],
-	keep_outer_locals: bool,
+	keeps: UnsetKeeps,
 ) {
-	match unset_target(root, store, vp, name, keep_outer_locals) {
-		Ok(Some((at, true, var))) => {
+	match unset_target(root, store, vp, name, keeps) {
+		Ok(Unbind::Keep(at, var)) => {
 			// The local stays declared, unset, with its attributes
 			// (`local v=x; unset v; declare -p v` → `declare -- v`).
 			let kept = var.map(|v| {
@@ -1775,40 +1784,80 @@ pub fn unset_var(
 			});
 			put_scope(root, store, vp, at, name, kept);
 		},
-		Ok(Some((In::Vec(i), false, _))) => {
-			vp.scopes[i].vars.remove(name);
+		Ok(Unbind::Remove { at, call }) => {
+			for at in std::iter::once(at).chain(call) {
+				match at {
+					In::Vec(i) => {
+						vp.scopes[i].vars.remove(name);
+					},
+					In::Store(depth) => root.write(store, Change::Del(local_key(depth, name))),
+				}
+			}
 		},
-		Ok(Some((In::Store(depth), false, _))) => {
-			root.write(store, Change::Del(local_key(depth, name)));
-		},
-		Ok(None) => put_outer(root, store, vp, name, None),
+		Ok(Unbind::Outer) => put_outer(root, store, vp, name, None),
 		Err(err) => root.fail(err),
 	}
 }
 
-/// The scope [`unset_var`] acts on, whether the binding stays declared
-/// there, and its variable; `None`: no scope binds `name`.
+/// What [`unset_var`] does to a name.
+enum Unbind {
+	Keep(In, Option<Var>),
+	Remove { at: In, call: Option<In> },
+	Outer,
+}
+
 fn unset_target(
 	root: &Root,
 	store: &mut dyn StateStore,
 	vp: &Vproc,
 	name: &[u8],
-	keep_outer_locals: bool,
-) -> Result<Option<(In, bool, Option<Var>)>, StoreError> {
+	keeps: UnsetKeeps,
+) -> Result<Unbind, StoreError> {
 	let Some(at) = level_at(root, store, vp, name, Level::Dynamic)? else {
-		return Ok(None);
+		return Ok(Unbind::Outer);
 	};
-	let current_func = level_at(root, store, vp, name, Level::Local)?;
-	let temp = !scope_is_func(store, vp, at)?;
-	let keep = Some(at) == current_func || keep_outer_locals || temp;
-	let var = match at {
-		In::Vec(i) => vp.scopes[i].vars.get(name).cloned().flatten(),
-		In::Store(depth) => match store.get(local_key(depth, name))? {
-			Some(Record::Var(v)) => Some(v.clone()),
-			_ => None,
-		},
+	let keep = |store: &mut dyn StateStore| -> Result<Unbind, StoreError> {
+		Ok(Unbind::Keep(at, var_at(store, vp, name, At::Scope(at))?.cloned()))
 	};
-	Ok(Some((at, keep, var)))
+	if keeps == UnsetKeeps::AllScoped {
+		return keep(store);
+	}
+	if !scope_is_func(store, vp, at)? {
+		// BASH_TRAPSIG represents bash setting a trap's variable and
+		// restoring its old value afterward; it hides the old value until
+		// the trap ends. Other temporary-scope bindings are removed.
+		if name == b"BASH_TRAPSIG" {
+			return keep(store);
+		}
+		return Ok(Unbind::Remove { at, call: None });
+	}
+	if var_at(store, vp, name, At::Scope(at))?.is_some_and(|v| v.attrs.contains(Attrs::TEMP)) {
+		return Ok(Unbind::Remove { at, call: call_copy(store, vp, at, name)? });
+	}
+	if keeps == UnsetKeeps::AllLocals || Some(at) == level_at(root, store, vp, name, Level::Local)? {
+		return keep(store);
+	}
+	Ok(Unbind::Remove { at, call: None })
+}
+
+/// The call's temporary scope, directly below its function scope, if it
+/// binds this prefix-assignment variable too.
+fn call_copy(
+	store: &mut dyn StateStore,
+	vp: &Vproc,
+	at: In,
+	name: &[u8],
+) -> Result<Option<In>, StoreError> {
+	let below = match at {
+		In::Vec(0) | In::Store(0) => return Ok(None),
+		In::Vec(i) => In::Vec(i - 1),
+		In::Store(depth) => In::Store(depth - 1),
+	};
+	let binds = match below {
+		In::Vec(i) => vp.scopes[i].vars.contains_key(name),
+		In::Store(depth) => store.get(local_key(depth, name))?.is_some(),
+	};
+	Ok((binds && !scope_is_func(store, vp, below)?).then_some(below))
 }
 
 /// Store `var` (or unset with `None`) at `level` for `vp`.
@@ -3608,7 +3657,7 @@ mod tests {
 			Level::Local,
 		);
 		assert_eq!(get(&root, &mut store, &vp, "q"), Some(b"local".to_vec()));
-		unset_var(&mut root, &mut store, &mut vp, b"a", false);
+		unset_var(&mut root, &mut store, &mut vp, b"a", UnsetKeeps::OwnLocals);
 		assert_eq!(get(&root, &mut store, &vp, "a"), None);
 		assert!(
 			lookup_declared(&root, &mut store, &vp, b"a")
@@ -3678,7 +3727,7 @@ mod tests {
 		assert!(edit_var(&mut root, &mut store, &mut vp, b"LC_CTYPE", Level::Dynamic, edit).unwrap());
 		let t3 = locale_token(&root, &mut store, &vp, names).unwrap();
 		assert_ne!(t3, t2);
-		unset_var(&mut root, &mut store, &mut vp, b"LANG", false);
+		unset_var(&mut root, &mut store, &mut vp, b"LANG", UnsetKeeps::OwnLocals);
 		let t4 = locale_token(&root, &mut store, &vp, names).unwrap();
 		assert_ne!(t4, t3);
 		// Bound in a scope (temporary environment, `local`) or a subshell:
@@ -4034,6 +4083,114 @@ mod tests {
 		assert!(sub.scopes.is_empty());
 		assert_eq!(store.record(Key::Scope(0)), None);
 		assert_eq!(positional(&root, &mut store, &vp).unwrap(), Vec::<BString>::new());
+	}
+
+	/// Store-backed root scopes and a subshell's own scopes obey the same
+	/// temporary/local removal rules, including both copies of call bindings.
+	#[test]
+	fn unset_removes_temporaries_and_keeps_locals() {
+		use UnsetKeeps::{AllLocals, AllScoped, OwnLocals};
+		#[derive(Clone, Debug, PartialEq)]
+		enum After {
+			Shows(&'static str),
+			Hidden,
+		}
+		use After::{Hidden, Shows};
+		let bound = |func: Option<&str>, value: &str, attrs: Attrs| {
+			let mut vars = VarMap::default();
+			vars.insert(BString::from("x"), Some(Var::scalar(value, attrs)));
+			Scope { vars, func: func.map(BString::from), ..Scope::default() }
+		};
+		let temp = || bound(None, "3", Attrs::EXPORT);
+		let call = || bound(Some("f"), "3", Attrs::EXPORT.with(Attrs::TEMP));
+		let caller = || bound(Some("f"), "2", Attrs::NONE);
+		let callee = || func_scope_named("g");
+		let cases = [
+			("a builtin's temporary", vec![temp()], OwnLocals, Shows("1")),
+			("a builtin's temporary, localvar_unset", vec![temp()], AllLocals, Shows("1")),
+			("a builtin's temporary in zsh", vec![temp()], AllScoped, Hidden),
+			("a call's temporary", vec![temp(), call()], OwnLocals, Shows("1")),
+			("a call's temporary, localvar_unset", vec![temp(), call()], AllLocals, Shows("1")),
+			(
+				"a call's temporary from a callee",
+				vec![temp(), call(), callee()],
+				OwnLocals,
+				Shows("1"),
+			),
+			("a call's temporary in zsh", vec![temp(), call()], AllScoped, Hidden),
+			(
+				"a temporary made local",
+				vec![temp(), bound(Some("f"), "3", Attrs::EXPORT)],
+				OwnLocals,
+				Hidden,
+			),
+			("the function's local", vec![caller()], OwnLocals, Hidden),
+			("a caller's local", vec![caller(), callee()], OwnLocals, Shows("1")),
+			("a caller's local, localvar_unset", vec![caller(), callee()], AllLocals, Hidden),
+			("a temporary over a local", vec![caller(), temp()], OwnLocals, Shows("2")),
+		];
+		let read = |root: &Root, store: &mut crate::bash::MemStore, vp: &Vproc, name: &[u8]| {
+			let value = lookup(root, store, vp, name)
+				.unwrap()
+				.and_then(Var::as_scalar)
+				.map(<[u8]>::to_vec);
+			match value.as_deref() {
+				Some(b"1") => Some(Shows("1")),
+				Some(b"2") => Some(Shows("2")),
+				Some(b"3") => Some(Shows("3")),
+				Some(other) => panic!("{} is {:?}", BStr::new(name), BStr::new(other)),
+				None if lookup_declared(root, store, vp, name).unwrap().is_some() => Some(Hidden),
+				None => None,
+			}
+		};
+		let (mut store, mut root, mut vp) = shell();
+		let mut sub = subshell(&root, &mut store, &vp);
+		for v in [&mut vp, &mut sub] {
+			store_var(
+				&mut root,
+				&mut store,
+				v,
+				b"x",
+				Some(Var::scalar("1", Attrs::NONE)),
+				Level::Global,
+			);
+			for (what, scopes, keeps, after) in cases.clone() {
+				let n = scopes.len();
+				for s in scopes {
+					push_scope(&mut root, &mut store, v, s);
+				}
+				unset_var(&mut root, &mut store, v, b"x", keeps);
+				assert_eq!(read(&root, &mut store, v, b"x"), Some(after), "{what}");
+				for _ in 0..n {
+					assert!(drop_scope(&mut root, &mut store, v));
+				}
+				assert_eq!(read(&root, &mut store, v, b"x"), Some(Shows("1")), "{what}: the global");
+			}
+			push_scope(&mut root, &mut store, v, temp());
+			push_scope(&mut root, &mut store, v, call());
+			unset_var(&mut root, &mut store, v, b"x", OwnLocals);
+			unset_var(&mut root, &mut store, v, b"x", OwnLocals);
+			assert_eq!(read(&root, &mut store, v, b"x"), None, "unset twice");
+			assert!(drop_scope(&mut root, &mut store, v) && drop_scope(&mut root, &mut store, v));
+			assert_eq!(read(&root, &mut store, v, b"x"), None, "unset twice: no global");
+			let seven = Some(Var::scalar("7", Attrs::NONE));
+			store_var(&mut root, &mut store, v, b"BASH_TRAPSIG", seven, Level::Global);
+			let mut vars = VarMap::default();
+			vars.insert(BString::from("BASH_TRAPSIG"), Some(Var::scalar("10", Attrs::NONE)));
+			push_scope(&mut root, &mut store, v, Scope { vars, ..Scope::default() });
+			unset_var(&mut root, &mut store, v, b"BASH_TRAPSIG", OwnLocals);
+			assert_eq!(lookup(&root, &mut store, v, b"BASH_TRAPSIG").unwrap(), None, "the trap's");
+			assert!(
+				lookup_declared(&root, &mut store, v, b"BASH_TRAPSIG")
+					.unwrap()
+					.is_some()
+			);
+			assert!(drop_scope(&mut root, &mut store, v));
+			let before = lookup(&root, &mut store, v, b"BASH_TRAPSIG")
+				.unwrap()
+				.and_then(Var::as_scalar);
+			assert_eq!(before, Some(&b"7"[..]), "after the trap");
+		}
 	}
 
 	/// The root's scope masks and nameref flag answer as the store does:

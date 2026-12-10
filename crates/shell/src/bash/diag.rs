@@ -154,13 +154,6 @@ pub enum Diag {
 		/// The reference.
 		name: BString,
 	},
-	/// Several messages from one operation (a compound array assignment
-	/// reports each bad element); each is printed as its own line.
-	#[error("{}", .diags.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))]
-	Several {
-		/// The messages, in order.
-		diags: Vec<Self>,
-	},
 	/// `[[ s =~ re ]]` with a regex that does not compile (status 2).
 	#[error("invalid regular expression `{pattern}': {err}")]
 	InvalidRegex {
@@ -429,12 +422,35 @@ pub enum Diag {
 		/// Message.
 		msg:  BString,
 	},
+	/// A syntax error in a compound array value given as a string, rendered
+	/// as `NAME: array assign: line N: …`.
+	#[error("{diag}")]
+	ArrayAssign {
+		/// The line bash reports.
+		line: u32,
+		/// The parser's message or the offending source line.
+		diag: Box<Self>,
+	},
 	/// An arithmetic error inside an array subscript: bash reports it
 	/// without the command's name (`let 'a[1+]=1'` → `1+: arithmetic
 	/// syntax error…`), so [`Diag::by`] leaves it as it is.
 	#[error("{expr}: {msg} (error token is \"{token}\")")]
 	ArithSubscript {
 		/// Subscript expression.
+		expr:  BString,
+		/// What went wrong.
+		msg:   Cow<'static, str>,
+		/// Remaining text at the error.
+		token: BString,
+	},
+	/// An arithmetic error in a value assigned to an integer variable
+	/// (`declare -i x; x=1/0`): bash's `make_variable_value` runs
+	/// `top_level_cleanup`, then `jump_to_top_level (DISCARD)`. Unlike
+	/// [`Diag::ArithSubscript`], a builtin reports it under its own name
+	/// (`declare: 1/0: division by 0 …`).
+	#[error("{expr}: {msg} (error token is \"{token}\")")]
+	ArithValue {
+		/// The value's expression.
 		expr:  BString,
 		/// What went wrong.
 		msg:   Cow<'static, str>,
@@ -630,9 +646,6 @@ pub struct DiagSite<'a> {
 pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 	use std::io::Write;
 
-	if let Diag::Several { diags } = diag {
-		return diags.iter().flat_map(|d| render(d, site)).collect();
-	}
 	let syntax = matches!(diag, Diag::Syntax { .. } | Diag::SyntaxContext { .. });
 	let mut out = Vec::with_capacity(64);
 	out.extend_from_slice(site.shell_name);
@@ -647,6 +660,14 @@ pub fn render(diag: &Diag, site: DiagSite<'_>) -> Vec<u8> {
 	if let Diag::Eval { diag } = diag {
 		out.extend_from_slice(b": eval: line ");
 		out.extend_from_slice(site.line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
+		out.extend_from_slice(b": ");
+		write!(out, "{diag}").expect("writing to a Vec cannot fail");
+		out.push(b'\n');
+		return out;
+	}
+	if let Diag::ArrayAssign { line, diag } = diag {
+		out.extend_from_slice(b": array assign: line ");
+		out.extend_from_slice(line.format_into(&mut fmt::NumBuffer::new()).as_bytes());
 		out.extend_from_slice(b": ");
 		write!(out, "{diag}").expect("writing to a Vec cannot fail");
 		out.push(b'\n');
@@ -689,9 +710,6 @@ pub struct ZshSite<'a> {
 /// `zwarning`): `PREFIX:LINE: msg`, or `PREFIX:CMD:LINE: msg` for a
 /// builtin's ([`Diag::Prefixed`]); without a line, `PREFIX: msg`.
 pub fn render_zsh(diag: &Diag, site: ZshSite<'_>) -> Vec<u8> {
-	if let Diag::Several { diags } = diag {
-		return diags.iter().flat_map(|d| render_zsh(d, site)).collect();
-	}
 	let mut out = Vec::with_capacity(64);
 	let prefixed = matches!(diag, Diag::Prefixed { .. });
 	if !site.prefix.is_empty() {
