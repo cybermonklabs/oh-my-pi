@@ -29,9 +29,17 @@ import { raceWithSignal } from "./abort";
  * the caller's send, in which a gate can close. A site whose send is one
  * synchronous call is exact only through {@link dispatchWhenOpen}, which reads
  * the probe in the same step as the send.
+ *
+ * `onRefusal` is the request's record of its hold's refusals, told a refusal
+ * of this wait as {@link dispatchWhenOpen} tells one of a send: a wait the
+ * request makes before its sends belongs to the request as they do.
  */
-export async function holdBeforeDispatch(hold: DispatchHold | undefined, signal?: AbortSignal | null): Promise<void> {
-	if (hold) await dispatchWhenOpen(hold, signal, () => {});
+export async function holdBeforeDispatch(
+	hold: DispatchHold | undefined,
+	signal?: AbortSignal | null,
+	onRefusal?: (error: unknown) => void,
+): Promise<void> {
+	if (hold) await dispatchWhenOpen(hold, signal, () => {}, undefined, onRefusal);
 }
 
 /**
@@ -170,6 +178,20 @@ export function recordDispatchRefusal(
 			onRefusal?.(error);
 		},
 		outcome: error => (refusal ? refusal.error : error),
+	};
+}
+
+/**
+ * One `onRefusal` that tells each listener given a refusal, in order: `undefined` when none is given, and the
+ * listener itself when one is.
+ */
+export function tellRefusal(
+	...listeners: Array<((error: unknown) => void) | undefined>
+): ((error: unknown) => void) | undefined {
+	const told = listeners.filter(listener => listener !== undefined);
+	if (told.length <= 1) return told[0];
+	return error => {
+		for (const listener of told) listener(error);
 	};
 }
 

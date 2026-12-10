@@ -8,6 +8,7 @@ import { retryTransientCompletion } from "../oneshot-retry";
 import { sendsImageInputOnWire } from "../providers/vision-guard";
 import { completeSimple } from "../stream";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, Tool } from "../types";
+import { tellRefusal } from "../utils/dispatch-hold";
 import type { TextBackend, TextCompletion, TextPrompt } from "./text";
 import type { JudgeOptions } from "./types";
 
@@ -55,7 +56,7 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 				);
 			}
 			const response = await retryTransientCompletion(
-				(_attempt, onDispatchRefusal) =>
+				(_attempt, onAttemptRefusal) =>
 					completeSimple(
 						model,
 						{
@@ -81,7 +82,8 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
 							signal: judge.signal,
 							beforeDispatch: judge.beforeDispatch,
-							onDispatchRefusal,
+							// The attempt's record and the judgment's caller both hear of a refusal.
+							onDispatchRefusal: tellRefusal(onAttemptRefusal, judge.onDispatchRefusal),
 							onAttempt: options.onAttempt,
 						},
 					),

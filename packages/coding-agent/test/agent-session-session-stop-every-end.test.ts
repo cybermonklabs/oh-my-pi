@@ -13,6 +13,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { AgentEndEvent, SessionStopEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import { MemoryPublicationError } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import {
 	AgentSession,
 	type AgentSessionEvent,
@@ -696,6 +697,20 @@ const routes: Record<StopRoute, Case> = {
 		name: "maintenance failure refuses continuation and notifies once",
 		continuation: "refused",
 		drive: answer => withCompactionResult(answer, "failure"),
+	},
+	"request-refused": {
+		name: "memory-refused turn refuses continuation but notifies",
+		continuation: "refused",
+		async drive(answer) {
+			// The turn failed with the memory admission's refusal; with memory repaired, a continuation would be sent.
+			const f = await setup(
+				[{ content: [], stopReason: "error", errorMessage: new MemoryPublicationError().message }, reply(NEXT)],
+				answer,
+			);
+			f.arm("");
+			await prompt(f);
+			await verifyRefused(f, answer, 1, "");
+		},
 	},
 };
 

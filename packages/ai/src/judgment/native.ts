@@ -448,6 +448,7 @@ export class NativeJudge implements Judge {
 						signal,
 						imageAssets: chunkAssets,
 						beforeDispatch: options?.beforeDispatch,
+						onDispatchRefusal: options?.onDispatchRefusal,
 					});
 				} catch (error) {
 					failed.abort(error);
@@ -494,7 +495,8 @@ export class NativeJudge implements Judge {
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
 		const signal = options?.signal;
 		// The judgment's record of its hold's refusals: a refusal is never sent again with another key, whatever value.
-		const refusals = recordDispatchRefusal(signal);
+		// The caller's record hears of it too.
+		const refusals = recordDispatchRefusal(signal, options?.onDispatchRefusal);
 		const payload = await withAuth(
 			this.#apiKey,
 			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch, refusals.refuse),

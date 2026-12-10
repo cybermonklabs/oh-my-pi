@@ -13,14 +13,30 @@ import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
  * (`guardedRequestUrl`) comes before the wait, and a refusal recorded during
  * it (an OpenAI `cyber_policy` refusal another call met) must hold the send.
  * A held send is not made and rejects with `ModelCallRefusedError`.
+ *
+ * `onRefusal` is the request's record of its hold's refusals
+ * (`fenceDispatchRefusal`), told the value the hold refused an attempt with,
+ * whatever it is. It belongs to the request, above every attempt: the fence it
+ * trips aborts the signal the retry loop runs on, so no later attempt is made.
  */
-export function fetchBehindHold(fetchImpl: FetchImpl, hold: DispatchHold | undefined, model: Model<Api>): FetchImpl {
+export function fetchBehindHold(
+	fetchImpl: FetchImpl,
+	hold: DispatchHold | undefined,
+	model: Model<Api>,
+	onRefusal?: (error: unknown) => void,
+): FetchImpl {
 	if (!hold) return fetchImpl;
 	return (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-		return dispatchWhenOpen(hold, init?.signal, () => {
-			if (method === "POST") assertModelCallAllowed(model);
-			return fetchImpl(input, init);
-		});
+		return dispatchWhenOpen(
+			hold,
+			init?.signal,
+			() => {
+				if (method === "POST") assertModelCallAllowed(model);
+				return fetchImpl(input, init);
+			},
+			undefined,
+			onRefusal,
+		);
 	};
 }

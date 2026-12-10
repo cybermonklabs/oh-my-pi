@@ -8,9 +8,12 @@ import {
 	prepareCompaction,
 	type SessionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, DispatchHold, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+
+registerMockApi();
 
 function createAssistantMessage(text: string): AssistantMessage {
 	return {
@@ -44,6 +47,11 @@ function turn(index: number, tokens: number): AgentMessage[] {
 		{ role: "user", content: `turn ${index} ${"work ".repeat(tokens / 2)}`, timestamp: index },
 		createAssistantMessage(`did ${index}`),
 	];
+}
+
+/** Sixty turns of ~4k tokens each. */
+function longHistory(): AgentMessage[] {
+	return Array.from({ length: 60 }, (_, i) => turn(i, 4_000)).flat();
 }
 
 function promptTextOf(call: unknown[]): string {
@@ -110,7 +118,7 @@ describe("summarization input budget", () => {
 			return createAssistantMessage(`summary ${++call}`);
 		});
 		try {
-			const messages = Array.from({ length: 60 }, (_, i) => turn(i, 4_000)).flat();
+			const messages = longHistory();
 			const summary = await generateSummary(messages, getModel(400_000), 16_384, "test-key");
 
 			// The first plan trusted the catalog and was rejected; the fold halved
@@ -176,6 +184,109 @@ describe("summarization input budget", () => {
 		} finally {
 			spy.mockRestore();
 		}
+	});
+});
+
+/** Reads like a provider's context-overflow rejection, which the fold answers by halving its window and sending again. */
+const OVERFLOW = "400 prompt is too long: 250000 tokens > 200000 maximum";
+
+/** Refusals that read like an overflow: an Error, and a string, which no mark can carry. */
+const OVERFLOW_REFUSALS = [
+	["an Error", new Error(OVERFLOW)],
+	["a string", OVERFLOW],
+] as const;
+
+/** A hold that refuses its first ask with `refusal`, whatever value that is, and admits every later one. */
+function refuseOnce(refusal: unknown): { hold: DispatchHold; asked: () => number } {
+	let asked = 0;
+	const hold: DispatchHold = () => {
+		if (asked++ === 0) return Promise.reject(refusal);
+	};
+	return { hold, asked: () => asked };
+}
+
+/** How a summary call ended: what it resolved to, or what it rejected with. */
+function outcomeOf(summary: Promise<string>): Promise<{ resolved: string } | { rejected: unknown }> {
+	return summary.then(
+		resolved => ({ resolved }),
+		(rejected: unknown) => ({ rejected }),
+	);
+}
+
+// A hold's refusal of one window's summary ends the whole fold with the refusal: whatever the refused value reads like,
+// no window is replanned and nothing is sent again. A later summary is a new request. (A refusal with `undefined` reads
+// as no overflow, and the fold already ends with it.)
+describe("history summary fold under a dispatch hold", () => {
+	// Failure mode: the refusal reads like an overflow, so the fold halves the window and sends the history again.
+	test.each(OVERFLOW_REFUSALS)(
+		"ends a local summary refused once with %s, with that value",
+		async (_name, refusal) => {
+			const { hold, asked } = refuseOnce(refusal);
+			const model = createMockModel({ contextWindow: 400_000, handler: { content: ["summary"] } });
+			const messages = longHistory();
+			const summarize = () =>
+				generateSummary(messages, model, 16_384, "test-key", undefined, undefined, undefined, {
+					beforeDispatch: hold,
+				});
+
+			const refused = await outcomeOf(summarize());
+			expect({ refused, sent: model.calls.length, asked: asked() }).toStrictEqual({
+				refused: { rejected: refusal },
+				sent: 0,
+				asked: 1,
+			});
+
+			expect(await summarize()).toBe("summary");
+		},
+	);
+
+	test.each(OVERFLOW_REFUSALS)(
+		"ends a remote-endpoint summary refused once with %s, with that value",
+		async (_name, refusal) => {
+			const { hold, asked } = refuseOnce(refusal);
+			let sent = 0;
+			const messages = longHistory();
+			const summarize = () =>
+				generateSummary(messages, getModel(400_000), 16_384, "test-key", undefined, undefined, undefined, {
+					remoteEndpoint: "https://compaction.example.test/summarize",
+					beforeDispatch: hold,
+					fetch: async () => {
+						sent++;
+						return new Response(JSON.stringify({ summary: "summary" }));
+					},
+				});
+
+			const refused = await outcomeOf(summarize());
+			expect({ refused, sent, asked: asked() }).toStrictEqual({ refused: { rejected: refusal }, sent: 0, asked: 1 });
+
+			expect(await summarize()).toBe("summary");
+		},
+	);
+
+	// Failure mode: a hold that rejects once the fold was cancelled is taken for the fold's refusal.
+	test("keeps a fold cancelled while held a cancellation when its hold rejects afterwards", async () => {
+		const parked = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		const model = createMockModel({ contextWindow: 400_000, handler: { content: ["summary"] } });
+		const messages = longHistory();
+		const controller = new AbortController();
+		const cancelled = new Error("compaction cancelled");
+		const pending = outcomeOf(
+			generateSummary(messages, model, 16_384, "test-key", controller.signal, undefined, undefined, {
+				beforeDispatch: () => {
+					parked.resolve();
+					return late.promise;
+				},
+			}),
+		);
+		await parked.promise;
+		controller.abort(cancelled);
+		late.reject(OVERFLOW);
+
+		expect({ outcome: await pending, sent: model.calls.length }).toStrictEqual({
+			outcome: { rejected: cancelled },
+			sent: 0,
+		});
 	});
 });
 

@@ -17,7 +17,9 @@ export interface MnemopiLlmCompleteOptions {
 	 * The instance's {@link MnemopiRuntimeOptions.beforeDispatch}, for a
 	 * completion that puts its own request on the wire: await it before the
 	 * request's deadline starts, and give it to the request as its
-	 * `beforeDispatch` so every attempt waits on it too.
+	 * `beforeDispatch` so every attempt waits on it too. A rejection of any of
+	 * those waits refuses the completion: send it again by no automatic path (a
+	 * retry, another model), and return no completion.
 	 */
 	beforeDispatch?: DispatchHold;
 }
@@ -74,8 +76,11 @@ export interface MnemopiRuntimeOptions {
 	 * Awaited before every remote request the instance makes: each attempt at
 	 * a completion or embedding endpoint, and each pi-ai model request. A
 	 * custom completion receives it as {@link MnemopiLlmCompleteOptions.beforeDispatch}.
-	 * A host that gates its requests holds them here; a rejection fails the
-	 * request, which then degrades like any other failed remote call.
+	 * A host that gates its requests holds them here. A rejection, of any
+	 * value, refuses the request it was asked for: no automatic path (a retry,
+	 * another key, another attempt of the same call) sends that request again,
+	 * and the API keeps its result for a request that got no answer (`null`, or
+	 * no vector). A later call is a new request, and is held again.
 	 */
 	beforeDispatch?: DispatchHold;
 }

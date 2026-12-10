@@ -4,7 +4,7 @@ import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
-import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { fenceDispatchRefusal, holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	$env,
@@ -13,6 +13,7 @@ import {
 	fetchWithRetry,
 	getFastembedCacheDir,
 	logger,
+	ptree,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -441,43 +442,52 @@ async function embedApiBatch(
 	const model = configuredModel(modelName, baseUrl);
 	const url = guardedRequestUrl(model, `${baseUrl.replace(/\/+$/, "")}/embeddings`);
 	const hold = activeDispatchHold();
-	const fetchImpl = fetchBehindHold(fetch, hold, model);
+	// The batch is one request above all its attempts, each key's and each retry's: a hold's refusal of any of them, at
+	// the wait before its deadline or at its send, is recorded there whatever value it is, and trips the request's
+	// signal, so neither fetchWithRetry nor withAuth sends the batch again. The caller's cancellation stays its own.
+	const fence = hold ? fenceDispatchRefusal(signal) : undefined;
+	const requestSignal = fence?.signal ?? signal;
+	const fetchImpl = fetchBehindHold(fetch, hold, model, fence?.refuse);
 	try {
 		return await guardModelRequest(model, async () => {
 			// withAuth re-resolves the key on 401 (force-refresh, then sibling
 			// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
 			// the attempt via fetchWithRetry. An empty static key attempts without
 			// an Authorization header (local/proxy setups).
-			const response = await withAuth(apiKey, async key => {
-				// Held before the deadline is armed, like a remote completion; the
-				// send itself is gated by `fetchImpl`, in the same step as the fetch.
-				await holdBeforeDispatch(hold, signal);
-				const headers: Record<string, string> = {
-					"Content-Type": "application/json",
-					...getOpenRouterHeaders(),
-				};
-				if (key !== "") {
-					headers.Authorization = `Bearer ${key}`;
-				}
-				const res = await fetchWithRetry(url, {
-					method: "POST",
-					headers,
-					body,
-					signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
-					maxAttempts: 3,
-					defaultDelayMs: attempt => 2 ** attempt * 1000,
-					fetch: fetchImpl,
-					shouldRetryResponse: retryUnlessCyberPolicy,
-				});
-				if (res.status === 401) {
-					// Keep the provider's denial text: the log can only show what the error carries.
-					const detail = (await res.text().catch(() => "")).trim();
-					throw new ProviderHttpError(detail || "mnemopi embedding request unauthorized (401)", 401, {
-						headers: res.headers,
+			const response = await withAuth(
+				apiKey,
+				async key => {
+					// Held before the deadline is armed, like a remote completion; the
+					// send itself is gated by `fetchImpl`, in the same step as the fetch.
+					await holdBeforeDispatch(hold, requestSignal, fence?.refuse);
+					const headers: Record<string, string> = {
+						"Content-Type": "application/json",
+						...getOpenRouterHeaders(),
+					};
+					if (key !== "") {
+						headers.Authorization = `Bearer ${key}`;
+					}
+					const res = await fetchWithRetry(url, {
+						method: "POST",
+						headers,
+						body,
+						signal: ptree.combineSignals(requestSignal, 30_000),
+						maxAttempts: 3,
+						defaultDelayMs: attempt => 2 ** attempt * 1000,
+						fetch: fetchImpl,
+						shouldRetryResponse: retryUnlessCyberPolicy,
 					});
-				}
-				return res;
-			});
+					if (res.status === 401) {
+						// Keep the provider's denial text: the log can only show what the error carries.
+						const detail = (await res.text().catch(() => "")).trim();
+						throw new ProviderHttpError(detail || "mnemopi embedding request unauthorized (401)", 401, {
+							headers: res.headers,
+						});
+					}
+					return res;
+				},
+				{ refusals: fence },
+			);
 			if (!response.ok) {
 				// The body is the error's message, so the rejection log below shows it, as before.
 				throw await configuredRequestError("mnemopi embedding request failed", response);

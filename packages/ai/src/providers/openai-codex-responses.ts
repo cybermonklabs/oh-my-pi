@@ -2205,6 +2205,10 @@ class CodexStreamProcessor {
 					throw new CodexProviderStreamError("Codex stream ended before terminal completion event", true);
 				}
 				await this.#settleSteering(true);
+				// A steer the hold refused as the response ended still ends the request with the refusal.
+				if (this.requestSetup.dispatchRefusals.refusal !== undefined) {
+					throw this.requestSetup.dispatchRefusals.outcome(undefined);
+				}
 				return { firstTokenTime };
 			} catch (error) {
 				// The failed attempt's response no longer takes input; a retry
@@ -2222,7 +2226,8 @@ class CodexStreamProcessor {
 				}
 				if (!recovered) {
 					await this.#settleSteering(false);
-					throw error;
+					// A refusal of any of the request's sends, a steer's included, is what the request ends with.
+					throw this.requestSetup.dispatchRefusals.outcome(error);
 				}
 				stream.push({ type: "start", partial: output });
 			}
@@ -2486,7 +2491,18 @@ class CodexStreamProcessor {
 				modelCallHoldReason(this.model) === undefined
 					? toSteerInputItems(convertMessages(this.model, { messages: [...messages] }))
 					: undefined,
-			{ hold: this.options?.beforeDispatch, signal: this.requestSetup.requestSignal, model: this.model },
+			{
+				hold: this.options?.beforeDispatch,
+				signal: this.requestSetup.requestSignal,
+				model: this.model,
+				// A refusal of a steer refuses this request, as a refusal of any of its sends does: the request
+				// records it, and its own signal aborts, so the response in flight is read no further and no
+				// recovery sends the request again.
+				onDispatchRefusal: error => {
+					this.requestSetup.dispatchRefusals.refuse(error);
+					this.requestSetup.requestAbortController.abort(error);
+				},
+			},
 		);
 		this.#steerPump.start(responseId);
 	}

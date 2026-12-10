@@ -107,6 +107,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { type DispatchRefusalRecord, recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
@@ -228,6 +229,7 @@ import {
 	MEMORY_RECALL_MESSAGE_TYPE,
 } from "../memory-backend/recall-entry";
 import {
+	isMemoryPublicationRefusal,
 	isPublishedMemoryCurrent,
 	MemoryPublicationError,
 	type MemoryRequestHold,
@@ -1017,7 +1019,8 @@ export type StopRoute =
 	| "aborted"
 	| "trailing-tool-call"
 	| "compaction-blocked"
-	| "maintenance-failed";
+	| "maintenance-failed"
+	| "request-refused";
 
 export type StopContinuation = "allowed" | "refused";
 
@@ -1032,6 +1035,8 @@ const STOP_CONTINUATION: Record<StopRoute, StopContinuation> = {
 	"trailing-tool-call": "refused",
 	"compaction-blocked": "refused",
 	"maintenance-failed": "refused",
+	// A refusal ends its request: a stop hook hears of the stop, but no continuation sends the refused run again.
+	"request-refused": "refused",
 };
 
 type DeferredAgentEnd = {
@@ -1054,6 +1059,11 @@ type AgentRunStopState = {
 	hiddenContinuationEnd?: HiddenStopContinuationEnd;
 	/** The prompt sequence the run's own compaction continuation took when admitted; it is no newer prompt. */
 	ownContinuationSequence?: number;
+	/**
+	 * The run's record of the refusals dispatch holds gave its model calls, whatever value each was
+	 * ({@link AgentSession.recordPrimaryCallRefusal}): the first counts, and the run's request ends on it.
+	 */
+	dispatchRefusals?: DispatchRefusalRecord;
 };
 
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
@@ -7610,6 +7620,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outside the session transcript (issue #6177).
 			logProviderTurnError(msg);
 
+			// A dispatch hold refused one of the run's model calls, or memory refused the run: the refusal ends the
+			// run's request. It is no provider failure to recover from (no credential, cooldown, retry, fallback model
+			// or compaction remedy reads it), and a stop hook hears of the stop but sends nothing again. Input queued
+			// meanwhile waits for the next request, as after any ended turn.
+			if (
+				msg.stopReason === "error" &&
+				(stopState.dispatchRefusals?.refusal !== undefined || isMemoryPublicationRefusal(msg))
+			) {
+				maintenanceRoute("request-refused");
+				this.#lastSuccessfulYieldToolCallId = undefined;
+				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+				this.#recovery.resolveRetry();
+				await this.#recovery.recordDroppedTurn(msg);
+				await this.#recovery.onErrorSettledWithoutRetry(msg, COMPACTION_CHECK_NONE);
+				await stop("request-refused");
+				return;
+			}
+
 			// Invalidate GitHub Copilot credentials on a hard auth failure (401, or an
 			// expired/revoked token) so stale tokens aren't reused on the next request.
 			// Account usage caps and concurrency caps leave the credential valid: the
@@ -9307,6 +9335,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Marks the captured primary model call as sent by its transport. */
 	markPrimaryCallDispatched(): void {
 		this.#tools.markPrimaryCallDispatched();
+	}
+
+	/**
+	 * Records a dispatch hold's refusal of one of the current run's model calls, whatever value the hold refused
+	 * with: the session streamFn's record of its requests' refusals. The first counts, and the run's end reads it
+	 * before any recovery, so nothing automatic sends the refused run again; the next run is a new request.
+	 */
+	recordPrimaryCallRefusal(error: unknown): void {
+		(this.#agentRunStopState.dispatchRefusals ??= recordDispatchRefusal(undefined)).refuse(error);
 	}
 
 	/** Keeps the first system prompt dispatched on each append-only model. */

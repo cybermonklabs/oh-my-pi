@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, DispatchHold, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -19,6 +20,8 @@ import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { complete } from "@oh-my-pi/pi-mnemopi/core/local-llm";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
+
+registerMockApi();
 
 const MEMORY_HOST = "memory.test";
 const HINDSIGHT_HOST = "hindsight.test";
@@ -232,6 +235,44 @@ function memoryModelReply(model: Model<Api>): AssistantMessage {
 	};
 }
 
+/**
+ * A real Mnemopi backend on a real session, in the managed (`smol`) mode: the memory role is the first of `models`,
+ * which are the registry's available models; `settings` adds to the session's settings.
+ */
+async function startManagedMemory(
+	models: [Model<Api>, ...Model<Api>[]],
+	settings: Record<string, unknown>,
+	dirPrefix: string,
+): Promise<MnemopiSessionState> {
+	const [model] = models;
+	const dir = TempDir.createSync(dirPrefix);
+	cleanups.push(() => dir.removeSync());
+	const sessionSettings = Settings.isolated({
+		"memory.backend": "mnemopi",
+		"mnemopi.scoping": "global",
+		"mnemopi.dbPath": dir.join("memory.db"),
+		"mnemopi.noEmbeddings": true,
+		"mnemopi.autoRetain": false,
+		"mnemopi.llmMode": "smol",
+		modelRoles: { memory: `${model.provider}/${model.id}` },
+		...settings,
+	});
+	const { session, registry, auth } = await createSession(sessionSettings);
+	auth.keys.setRuntime(model.provider, "test-key");
+	vi.spyOn(registry, "getAvailable").mockReturnValue(models);
+	vi.spyOn(registry, "getApiKeyForProvider").mockResolvedValue(undefined);
+	await mnemopiBackend.start({
+		session,
+		settings: sessionSettings,
+		agentDir: dir.path(),
+		modelRegistry: registry,
+		taskDepth: 0,
+	});
+	const state = getMnemopiSessionState(session);
+	if (!state) throw new Error("Expected a Mnemopi session state");
+	return state;
+}
+
 // The managed completion waited out a pause with no lifetime at all, so a
 // memory closed while its completion was held still paid for it on resume.
 describe("Mnemopi managed completion under /pause", () => {
@@ -245,24 +286,7 @@ describe("Mnemopi managed completion under /pause", () => {
 			sent.push(agentPauseGate.paused);
 			return memoryModelReply(candidate);
 		});
-		const dir = TempDir.createSync("@memory-managed-pause-db-");
-		cleanups.push(() => dir.removeSync());
-		const settings = Settings.isolated({
-			"memory.backend": "mnemopi",
-			"mnemopi.scoping": "global",
-			"mnemopi.dbPath": dir.join("memory.db"),
-			"mnemopi.noEmbeddings": true,
-			"mnemopi.autoRetain": false,
-			"mnemopi.llmMode": "smol",
-			modelRoles: { memory: `${model.provider}/${model.id}` },
-		});
-		const { session, registry, auth } = await createSession(settings);
-		auth.keys.setRuntime(model.provider, "test-key");
-		vi.spyOn(registry, "getAvailable").mockReturnValue([model]);
-		vi.spyOn(registry, "getApiKeyForProvider").mockResolvedValue(undefined);
-		await mnemopiBackend.start({ session, settings, agentDir: dir.path(), modelRegistry: registry, taskDepth: 0 });
-		const state = getMnemopiSessionState(session);
-		if (!state) throw new Error("Expected a Mnemopi session state");
+		const state = await startManagedMemory([model], {}, "@memory-managed-pause-db-");
 		return { state, sent };
 	}
 
@@ -292,6 +316,72 @@ describe("Mnemopi managed completion under /pause", () => {
 		agentPauseGate.resume();
 		await untilSentOrIdle(sent);
 		expect(sent).toEqual([]);
+	});
+});
+
+// A host hands the instance's hold to its managed completion (`opts.beforeDispatch`), and the hold may refuse one of the
+// completion's sends with any value: the refusal ends the completion with no summary. Failure mode: the completion's
+// retry, or the next configured memory model, sends the refused completion again, and the same hold then admits it.
+describe("Mnemopi managed completion under a hold that refuses", () => {
+	const realCompleteSimple = ai.completeSimple;
+	const SUMMARY = "Sam works at Globex.";
+
+	/** The memory role's model and its configured fallback, each answered by a mock behind pi-ai's real stream layer. */
+	async function startCandidates(primaryResponses: MockResponse[] = []) {
+		const primary = getBundledModel("anthropic", "claude-sonnet-4-6");
+		const fallback = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!primary || !fallback) throw new Error("Expected bundled Anthropic memory models");
+		const wires = {
+			primary: createMockModel({ id: primary.id, responses: primaryResponses, handler: { content: [SUMMARY] } }),
+			fallback: createMockModel({ id: fallback.id, handler: { content: [SUMMARY] } }),
+		};
+		vi.spyOn(ai, "completeSimple").mockImplementation((candidate, context, options) =>
+			realCompleteSimple(candidate.id === primary.id ? wires.primary : wires.fallback, context, options),
+		);
+		const state = await startManagedMemory(
+			[primary, fallback],
+			{ "retry.fallbackChains": { memory: [`${fallback.provider}/${fallback.id}`] } },
+			"@memory-managed-refusal-db-",
+		);
+		return {
+			/** One completion through the instance's runtime options, with `hold` as its instance hold. */
+			run: (hold: DispatchHold) =>
+				withMnemopiRuntimeOptions({ ...state.memory.runtimeOptions, beforeDispatch: hold }, () =>
+					complete(SUMMARY),
+				),
+			sent: () => ({ primary: wires.primary.calls.length, fallback: wires.fallback.calls.length }),
+		};
+	}
+
+	test.each([
+		["an Error", new Error("socket hang up")],
+		["a string", "socket hang up"],
+		["undefined", undefined],
+	] as const)(
+		"ends a completion whose send the hold refuses once with %s, on no other model",
+		async (_name, refusal) => {
+			const { run, sent } = await startCandidates();
+			// The completion's own wait before its deadline is admitted; the hold refuses the send that follows.
+			let asked = 0;
+			const hold: DispatchHold = () => {
+				if (asked++ === 1) return Promise.reject(refusal);
+			};
+
+			const text = await run(hold);
+			expect({ text, sent: sent(), asked }).toEqual({ text: null, sent: { primary: 0, fallback: 0 }, asked: 2 });
+
+			expect(await run(hold)).toBe(SUMMARY);
+			expect(sent()).toEqual({ primary: 1, fallback: 0 });
+		},
+	);
+
+	test("moves a completion the primary model fails to the configured fallback (control)", async () => {
+		const { run, sent } = await startCandidates([
+			{ stopReason: "error", errorMessage: "400 Bad Request: invalid request parameters" },
+		]);
+
+		expect(await run(() => {})).toBe(SUMMARY);
+		expect(sent()).toEqual({ primary: 1, fallback: 1 });
 	});
 });
 

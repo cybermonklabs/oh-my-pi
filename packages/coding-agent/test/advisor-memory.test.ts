@@ -1,10 +1,10 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
-import { type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { type Context, type DispatchHold, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { dispatchWhenOpen, reportDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -40,6 +40,8 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { flush } from "./helpers/fake-clock";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 import { outcomeOf } from "./helpers/rejection";
+
+registerMockApi();
 
 const MEMORY_REFUSAL = "Memory changed before this request could be sent";
 
@@ -158,6 +160,17 @@ class CodexCompactionSocket {
 	close(): void {
 		this.readyState = CodexCompactionSocket.CLOSED;
 	}
+}
+
+/** Retries and a fallback chain on: a session that would send a failed run again, on its model or another. */
+function retryFallbackSettings(): Record<string, unknown> {
+	return {
+		"retry.enabled": true,
+		"retry.baseDelayMs": 1,
+		"retry.modelFallback": true,
+		"retry.fallbackOn": "any",
+		"retry.fallbackChains": { default: ["anthropic/claude-haiku-4-5"] },
+	};
 }
 
 /** A session whose published memory a clear made stale while the repair the next request asks for fails. */
@@ -352,18 +365,13 @@ describe("advisor memory context", () => {
 	async function createStaleMemorySession(
 		marker: string,
 		manager = SessionManager.inMemory(tempDir.path()),
+		extensions: ExtensionFactory[] = [],
 	): Promise<StaleMemorySession> {
 		const requests = captureMemoryRequests();
 		vi.spyOn(localBackend, "start").mockImplementation(() => {});
 		await Bun.write(summaryFile(), marker);
 		const repair = failingRepair("socket hang up");
-		const advised = await createAdvisedSession("local", manager, undefined, {
-			"retry.enabled": true,
-			"retry.baseDelayMs": 1,
-			"retry.modelFallback": true,
-			"retry.fallbackOn": "any",
-			"retry.fallbackChains": { default: ["anthropic/claude-haiku-4-5"] },
-		});
+		const advised = await createAdvisedSession("local", manager, undefined, retryFallbackSettings(), extensions);
 		session = advised;
 		advised.setAdvisorEnabled(false);
 		const events = { retryStarts: 0, agentStarts: 0, agentEnds: 0 };
@@ -1176,13 +1184,12 @@ describe("advisor memory context", () => {
 		});
 		vi.spyOn(localBackend, "start").mockImplementation(() => {});
 		await Bun.write(summaryFile(), "CLEARED-FALLBACK-MEMORY");
-		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
-			"retry.enabled": true,
-			"retry.baseDelayMs": 1,
-			"retry.modelFallback": true,
-			"retry.fallbackOn": "any",
-			"retry.fallbackChains": { default: ["anthropic/claude-haiku-4-5"] },
-		});
+		const advised = await createAdvisedSession(
+			"local",
+			SessionManager.inMemory(tempDir.path()),
+			undefined,
+			retryFallbackSettings(),
+		);
 		session = advised;
 		live.session = advised;
 		advised.setAdvisorEnabled(false);
@@ -1305,6 +1312,272 @@ describe("advisor memory context", () => {
 		expect(requests[0]).toContain("LATER-DELIVERY-RESULT");
 		expect(requests[0]).not.toContain("CLEARED-DELIVERY-MEMORY");
 		expect(advised.model?.id).toBe(model.id);
+	});
+
+	/** Text a session_stop hook asks a hidden continuation turn to carry. */
+	const HIDDEN_CONTINUATION = "STOP-HOOK-CONTINUATION";
+
+	/**
+	 * A session_stop hook that asks for a hidden continuation turn (`continue`, or Claude's `block`) at the first stop it
+	 * hears of, and observes every later one. `onStop` runs at each stop, before the hook answers.
+	 */
+	function stopHook(
+		answer: "continue" | "block",
+		onStop: () => void,
+	): { factory: ExtensionFactory; stops: () => number } {
+		let stops = 0;
+		const factory: ExtensionFactory = pi => {
+			pi.on("session_stop", () => {
+				stops++;
+				onStop();
+				if (stops > 1) return undefined;
+				return answer === "continue"
+					? { continue: true, additionalContext: HIDDEN_CONTINUATION }
+					: { decision: "block", reason: HIDDEN_CONTINUATION };
+			});
+		};
+		return { factory, stops: () => stops };
+	}
+
+	// A memory refusal ends its run. A session_stop hook still hears of the stop, but its `continue` or `block` answer
+	// starts no hidden turn, which would send the refused request again once memory repairs (as it now would: the hook's
+	// stop lets the next repair succeed). Failure mode: the refused run takes the normal stop route, and the hook's answer
+	// queues a hidden continuation turn before any new input.
+	it.each([
+		["tool loop", "continue"],
+		["tool loop", "block"],
+		["continue", "continue"],
+		["continue", "block"],
+	] as const)(
+		"starts no hidden turn when memory refuses a %s call and session_stop answers %s",
+		async (lane, answer) => {
+			tempDir = TempDir.createSync("@pi-memory-stop-hook-");
+			const marker = "CLEARED-STOP-HOOK-MEMORY";
+			let repair: { failing: boolean; refused: number } | undefined;
+			const hook = stopHook(answer, () => {
+				if (repair) repair.failing = false;
+			});
+			let advised: AgentSession;
+			let requests: string[];
+			let agentStarts = 0;
+			if (lane === "continue") {
+				// The transcript ends on a prompt no reply answered: `resume()` continues it.
+				const manager = SessionManager.inMemory(tempDir.path());
+				manager.appendMessage({ role: "user", content: "Interrupted task.", timestamp: Date.now() });
+				const stale = await createStaleMemorySession(marker, manager, [hook.factory]);
+				({ advised, requests, repair } = stale);
+				advised.subscribe(event => {
+					if (event.type === "agent_start") agentStarts++;
+				});
+				await outcomeOf(advised.resume());
+			} else {
+				const notes = tempDir.join("notes.txt");
+				await Bun.write(notes, "Tool output.");
+				const live: { session?: AgentSession; repair?: { failing: boolean; refused: number } } = {};
+				let clearOnSend = false;
+				requests = captureMemoryRequests({
+					respond: async () => {
+						if (!clearOnSend || !live.session || !live.repair) return undefined;
+						clearOnSend = false;
+						await localBackend.clear(tempDir.path(), tempDir.path(), live.session);
+						live.repair.failing = true;
+						return { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] };
+					},
+				});
+				repair = failingRepair();
+				live.repair = repair;
+				vi.spyOn(localBackend, "start").mockImplementation(() => {});
+				await Bun.write(summaryFile(), marker);
+				advised = await createAdvisedSession(
+					"local",
+					SessionManager.inMemory(tempDir.path()),
+					undefined,
+					{ "retry.enabled": false },
+					[hook.factory],
+				);
+				session = advised;
+				live.session = advised;
+				advised.setAdvisorEnabled(false);
+				advised.subscribe(event => {
+					if (event.type === "agent_start") agentStarts++;
+				});
+				clearOnSend = true;
+				await outcomeOf(advised.prompt("First attempt."));
+			}
+			await advised.waitForIdle();
+			const sentBeforeRefusal = lane === "tool loop" ? 1 : 0;
+			expect({ requests: requests.length, stops: hook.stops(), agentStarts }).toEqual({
+				requests: sentBeforeRefusal,
+				stops: 1,
+				agentStarts: 1,
+			});
+			expect(isMemoryRefusal(advised.messages.at(-1))).toBe(true);
+
+			await advised.prompt("Explicit request after the refusal.");
+			await advised.waitForIdle();
+			expect(requests).toHaveLength(sentBeforeRefusal + 1);
+			expect(requests.at(-1)).not.toContain(marker);
+			expect(requests.at(-1)).not.toContain(HIDDEN_CONTINUATION);
+		},
+	);
+
+	/**
+	 * Sends the SDK's primary requests through pi-ai's stream layer to a mock model, held by the request's own hold and
+	 * then by `gateway`, an admission of the transport's own: a refusal of either fails the request at its send and is
+	 * told to the request's record of its refusals, as a real transport's is. Returns each request the model received.
+	 */
+	function captureGatedRequests(gateway: DispatchHold, responses: MockResponse[] = []): string[] {
+		const requests: string[] = [];
+		const received = (context: Context): void => void requests.push(JSON.stringify(context));
+		const mock = createMockModel({
+			responses: responses.map(response => (context: Context) => {
+				received(context);
+				return response;
+			}),
+			handler: context => {
+				received(context);
+				return { content: ["ok"] };
+			},
+		});
+		const factory = settingsStream.createSettingsAwareStreamFn;
+		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
+			factory(
+				settings,
+				(_model, context, options) => {
+					const own = options?.beforeDispatch;
+					const held: DispatchHold = Object.assign(
+						async () => {
+							await own?.();
+							await gateway();
+						},
+						{ isClosed: () => own?.isClosed?.() === true, onDispatch: () => own?.onDispatch?.() },
+					);
+					return streamSimple(mock, context, { ...options, beforeDispatch: held });
+				},
+				slow,
+			),
+		);
+		return requests;
+	}
+
+	/** A session with retries and a fallback chain on, and what turn recovery announced. */
+	async function createRetryingSession(): Promise<{ advised: AgentSession; events: { retryStarts: number } }> {
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const advised = await createAdvisedSession(
+			"local",
+			SessionManager.inMemory(tempDir.path()),
+			undefined,
+			retryFallbackSettings(),
+		);
+		session = advised;
+		advised.setAdvisorEnabled(false);
+		const events = { retryStarts: 0 };
+		advised.subscribe(event => {
+			if (event.type === "auto_retry_start") events.retryStarts++;
+		});
+		return { advised, events };
+	}
+
+	// Turn recovery records what a failed request did to its credential (a transient failure can hold the key back for a
+	// while), so each of these tests runs on credentials of its own, and that record reaches no later test.
+	describe("a turn whose model call a hold refuses", () => {
+		let sharedAuthStorage: AuthStorage;
+		let sharedModelRegistry: ModelRegistry;
+		beforeEach(() => {
+			sharedAuthStorage = authStorage;
+			sharedModelRegistry = modelRegistry;
+			authStorage = createInMemoryAuthStorage();
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			modelRegistry = new ModelRegistry(authStorage);
+		});
+		afterEach(async () => {
+			try {
+				await session?.dispose();
+			} finally {
+				session = undefined;
+				authStorage.close();
+				authStorage = sharedAuthStorage;
+				modelRegistry = sharedModelRegistry;
+			}
+		});
+
+		// A hold's refusal of the turn's model call ends the turn, whatever the refused value reads like: turn recovery
+		// does not retry it, move it to the fallback chain's model, or send it again. Failure mode: the refusal reaches
+		// recovery as an error that reads transient, or as one it cannot place, and the turn is sent again, on the same
+		// model or the fallback chain's, which the hold then admits.
+		it.each([
+			["an Error", new Error("503 Service Unavailable: upstream connect error")],
+			["a string", "503 Service Unavailable: upstream connect error"],
+			["undefined", undefined],
+		] as const)("ends a turn whose model call a hold refuses once with %s", async (_name, refusal) => {
+			tempDir = TempDir.createSync("@pi-turn-refusal-");
+			let asked = 0;
+			const requests = captureGatedRequests(() => {
+				if (asked++ === 0) return Promise.reject(refusal);
+			});
+			const { advised, events } = await createRetryingSession();
+
+			await outcomeOf(advised.prompt("Refused turn."));
+			await advised.waitForIdle();
+			const last = advised.messages.at(-1);
+			expect({
+				requests: requests.length,
+				retryStarts: events.retryStarts,
+				model: advised.model?.id,
+				stopReason: last?.role === "assistant" ? last.stopReason : last?.role,
+			}).toEqual({ requests: 0, retryStarts: 0, model: model.id, stopReason: "error" });
+
+			await advised.prompt("Explicit request after the refusal.");
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).toContain("Refused turn.");
+			expect(advised.model?.id).toBe(model.id);
+		});
+
+		it("retries a turn the provider fails with a transient error (control)", async () => {
+			tempDir = TempDir.createSync("@pi-turn-transient-");
+			const requests = captureGatedRequests(() => {}, [
+				{ stopReason: "error", errorMessage: "503 Service Unavailable: upstream connect error" },
+			]);
+			const { advised, events } = await createRetryingSession();
+
+			await advised.prompt("Transient turn.");
+			await advised.waitForIdle();
+			expect({ requests: requests.length, retryStarts: events.retryStarts }).toEqual({
+				requests: 2,
+				retryStarts: 1,
+			});
+		});
+
+		// Failure mode: a hold that rejects once the turn was cancelled is taken for a refusal, or its value for a
+		// failure to recover from.
+		it("keeps a turn cancelled while its hold waits a cancellation when the hold rejects afterwards", async () => {
+			tempDir = TempDir.createSync("@pi-turn-cancel-");
+			const parked = Promise.withResolvers<void>();
+			const late = Promise.withResolvers<void>();
+			let asked = 0;
+			const requests = captureGatedRequests(() => {
+				if (asked++ > 0) return;
+				parked.resolve();
+				return late.promise;
+			});
+			const { advised, events } = await createRetryingSession();
+
+			const turn = outcomeOf(advised.prompt("Cancelled turn."));
+			await parked.promise;
+			await advised.abort();
+			late.reject("503 Service Unavailable: upstream connect error");
+			await turn;
+			await advised.waitForIdle();
+			const last = advised.messages.at(-1);
+			expect({
+				requests: requests.length,
+				retryStarts: events.retryStarts,
+				stopReason: last?.role === "assistant" ? last.stopReason : last?.role,
+			}).toEqual({ requests: 0, retryStarts: 0, stopReason: "aborted" });
+
+			await advised.prompt("Explicit request after the cancellation.");
+			expect(requests).toHaveLength(1);
+		});
 	});
 
 	// Failure mode: a background speculative compaction sends its summary request after a clear, past the barrier.

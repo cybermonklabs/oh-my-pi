@@ -43,6 +43,7 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import { tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { $otelEnv, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import {
@@ -1974,14 +1975,7 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 				// reused for a later failure that arrived without headers.
 				capturedHeaders = undefined;
 				// The retry layer's record of the attempt's hold refusals hears of one beside the caller's own.
-				const callerRefusal = options.onDispatchRefusal;
-				const onDispatchRefusal =
-					onAttemptRefusal && callerRefusal
-						? (error: unknown) => {
-								onAttemptRefusal(error);
-								callerRefusal(error);
-							}
-						: (onAttemptRefusal ?? callerRefusal);
+				const onDispatchRefusal = tellRefusal(onAttemptRefusal, options.onDispatchRefusal);
 				return complete(model, ctx, { ...options, apiKey, onResponse: captureOnResponse, onDispatchRefusal });
 			};
 			const message = span.retry

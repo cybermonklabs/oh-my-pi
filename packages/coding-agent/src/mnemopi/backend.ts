@@ -3,6 +3,7 @@ import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { recordDispatchRefusal, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
@@ -587,6 +588,10 @@ async function resolveMnemopiProviderOptions(
 				typeof opts?.timeout === "number" && Number.isFinite(opts.timeout) && opts.timeout > 0
 					? AbortSignal.timeout(opts.timeout)
 					: undefined;
+			// The completion's record of its hold's refusals, above every model and every attempt: `hold` is the
+			// caller's, which may refuse a send with any value, and a refusal ends the completion with none, sent
+			// again by no retry and on no other model.
+			const refusals = recordDispatchRefusal(signal);
 
 			for (const { model, thinkingLevel } of candidates) {
 				if (signal?.aborted) return null;
@@ -617,7 +622,7 @@ async function resolveMnemopiProviderOptions(
 					// `auto` has no per-request classifier here, so it sends no effort, like an omitted suffix.
 					const level = concreteThinkingLevel(thinkingLevel);
 					const message = await retryTransientCompletion(
-						() =>
+						(_attempt, onAttemptRefusal) =>
 							withLoopPhase("mnemopi.extract", () =>
 								completeSimple(
 									model,
@@ -635,6 +640,7 @@ async function resolveMnemopiProviderOptions(
 										signal,
 										// Each attempt holds at the provider boundary too.
 										beforeDispatch: hold,
+										onDispatchRefusal: tellRefusal(onAttemptRefusal, refusals.refuse),
 										onAttempt: message =>
 											onUsage?.({
 												purpose: "memory",
@@ -651,7 +657,7 @@ async function resolveMnemopiProviderOptions(
 							),
 						{ provider: model.provider, signal },
 					);
-					if (message.stopReason === "aborted" || signal?.aborted) return null;
+					if (message.stopReason === "aborted" || signal?.aborted || refusals.refusal) return null;
 					if (message.stopReason === "error") {
 						logger.warn("Mnemopi: memory completion model failed; trying the next configured fallback.", {
 							provider: model.provider,
@@ -669,7 +675,7 @@ async function resolveMnemopiProviderOptions(
 						.join("\n")
 						.trim();
 				} catch (error) {
-					if (signal?.aborted) return null;
+					if (signal?.aborted || refusals.refusal) return null;
 					logger.warn("Mnemopi: memory completion model threw; trying the next configured fallback.", {
 						provider: model.provider,
 						model: model.id,

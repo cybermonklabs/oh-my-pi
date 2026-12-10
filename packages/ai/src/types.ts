@@ -601,10 +601,21 @@ export interface StreamOptions {
 	 * request; each GitLab Duo workflow socket it opens, and each
 	 * `startRequest` and `actionResponse` frame it sends. A caller whose
 	 * requests are gated (omp's `/pause`) holds them there, where no await of
-	 * this layer's own can still follow. It cannot change the request, and a
-	 * throw from it refuses the send: the request fails with that error, and
-	 * no HTTP retry loop (the provider's, its SDK's or `fetchWithRetry`'s)
-	 * sends it again.
+	 * this layer's own can still follow. It cannot change the request.
+	 *
+	 * A throw or rejection from it, whatever the value (`undefined`, a string,
+	 * any object), refuses the send and ends the logical request the send
+	 * belongs to: the request fails with that value, and nothing automatic
+	 * retries it, falls back from it, replans after it or sends it again. The
+	 * logical request is the one this library owns for a call: its credential
+	 * attempts, thinking negotiation, protocol attempts and transport
+	 * fallbacks, completion retries, compaction windows and methods, model
+	 * candidates and automatic recovery all share its end, and no HTTP retry
+	 * loop (the provider's, its SDK's or `fetchWithRetry`'s) sends it again. A
+	 * later explicit request is a new request, which the hold is asked about
+	 * afresh. A refusal does not undo sends made before it, and cancels no
+	 * unrelated operation. A hold that rejects once {@link signal} has aborted
+	 * refused nothing: the request ends as cancelled.
 	 *
 	 * A hold that carries a probe ({@link DispatchHold.isClosed}) is also read
 	 * at each of those sites in the same synchronous step as its wire
@@ -625,11 +636,12 @@ export interface StreamOptions {
 	/**
 	 * Told the value {@link beforeDispatch} refused one of the request's sends with, whatever it is, when the
 	 * request fails with that refusal: at any send the hold holds, whether the provider-dispatch chokepoint, a send of
-	 * the transport fetch, or a provider's own send (a Codex or Responses WebSocket connect or frame, the Cursor HTTP/2
-	 * request, a GitLab Duo workflow socket or frame). A caller that decides what a failed request means (a retry,
-	 * another credential, another method) reads this record before it reads the failure: a string, which no mark can
-	 * carry, is a refusal as an Error is. A hold that rejects once the request was cancelled refused nothing, and this
-	 * is not told.
+	 * the transport fetch, or a provider's own send (a Codex or Responses WebSocket connect or frame, a Codex live
+	 * steer, the Cursor HTTP/2 request, a GitLab Duo workflow socket or frame). It is the caller's record of the
+	 * logical request's end: a caller that decides what a failed request means (a retry, another credential, another
+	 * model, window or method, a recovery) reads this record before it reads the failure, and makes no further
+	 * attempt of that request: a string, which no mark can carry, is a refusal as an Error is, and so is `undefined`.
+	 * A hold that rejects once the request was cancelled refused nothing, and this is not told.
 	 */
 	onDispatchRefusal?: (error: unknown) => void;
 	/**

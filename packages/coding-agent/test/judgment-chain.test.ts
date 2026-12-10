@@ -2,7 +2,15 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as path from "node:path";
 import type { ChatUsageEvent } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, ChoiceQuestion, ImageContent, Model, NoulQuestion } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	ChoiceQuestion,
+	DispatchHold,
+	ImageContent,
+	Model,
+	NoulQuestion,
+} from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
@@ -1365,5 +1373,88 @@ describe("ChainJudge", () => {
 			["judgment", { usd: 0.01, inputUsd: 0.01, outputUsd: 0 }],
 			["judgment", { usd: 0.01, inputUsd: 0.01, outputUsd: 0 }],
 		]);
+	});
+
+	describe("under the caller's dispatch hold", () => {
+		const request = { state: "redesign the scheduler", questions: { level: TIER_QUESTION } };
+
+		/** Two native judges, the second a configured fallback, whose every request is answered "high". */
+		function nativeChain(): { judge: ChainJudge; urls: string[] } {
+			const settings = Settings.isolated({
+				modelRoles: { judge: "typesafe/jev-preview" },
+				"retry.fallbackChains": { judge: [`${OPENROUTER_JEV.provider}/${OPENROUTER_JEV.id}`] },
+			});
+			const registry = makeRegistry([JEV_PREVIEW, OPENROUTER_JEV], { typesafe: "ts-key", openrouter: "or-key" });
+			const urls: string[] = [];
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(async url => {
+					urls.push(String(url));
+					return Response.json({
+						model: "jev-1.13.0",
+						answers: { level: { type: "choice", choice: "high" } },
+						usage: { input_tokens: 8, output_tokens: 2 },
+					});
+				}),
+			);
+			return { judge: new ChainJudge({ settings, registry, purpose: "test" }), urls };
+		}
+
+		/** How a judgment ended: the level it answered, or what it rejected with, `undefined` included. */
+		function settled(
+			judgment: Promise<{ answers: { level: { choice: string } } }>,
+		): Promise<{ resolved: string } | { rejected: unknown }> {
+			return judgment.then(
+				result => ({ resolved: result.answers.level.choice }),
+				(rejected: unknown) => ({ rejected }),
+			);
+		}
+
+		// Failure mode: the chain takes the hold's refusal of the first candidate's send for that candidate's failure and
+		// asks the next candidate, which the same hold then admits; or it fails with a text of its own instead of the
+		// refused value. A later judgment is a new request.
+		it.each([
+			["an Error", new Error("401 Unauthorized")],
+			["a string", "401 Unauthorized"],
+			["undefined", undefined],
+		] as const)(
+			"ends a judgment its hold refuses once with %s, asking no other candidate",
+			async (_name, refusal) => {
+				const { judge, urls } = nativeChain();
+				let asked = 0;
+				const beforeDispatch: DispatchHold = () => {
+					if (asked++ === 0) return Promise.reject(refusal);
+				};
+
+				const refused = await settled(judge.judge(request, { beforeDispatch }));
+				expect({ refused, urls }).toStrictEqual({ refused: { rejected: refusal }, urls: [] });
+
+				const later = await judge.judge(request, { beforeDispatch });
+				expect(later.answers.level.choice).toBe("high");
+				expect(urls).toEqual(["https://judge.example.test/v1/systemone"]);
+			},
+		);
+
+		// Failure mode: a hold that rejects once the judgment was cancelled is taken for a refusal.
+		it("keeps a judgment cancelled while held a cancellation when its hold rejects afterwards", async () => {
+			const { judge, urls } = nativeChain();
+			const parked = Promise.withResolvers<void>();
+			const late = Promise.withResolvers<void>();
+			const controller = new AbortController();
+			const cancelled = new Error("caller stopped");
+			const pending = settled(
+				judge.judge(request, {
+					signal: controller.signal,
+					beforeDispatch: () => {
+						parked.resolve();
+						return late.promise;
+					},
+				}),
+			);
+			await parked.promise;
+			controller.abort(cancelled);
+			late.reject("401 Unauthorized");
+
+			expect({ outcome: await pending, urls }).toStrictEqual({ outcome: { rejected: cancelled }, urls: [] });
+		});
 	});
 });

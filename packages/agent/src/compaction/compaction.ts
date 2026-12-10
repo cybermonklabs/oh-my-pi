@@ -43,7 +43,7 @@ import {
 	stripOpenAIResponsesCreatedByForReplay,
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 } from "@oh-my-pi/pi-ai/utils";
-import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { type DispatchRefusalRecord, recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -973,6 +973,9 @@ export async function generateSummary(
 				budgetTokens,
 			}));
 
+	// The fold's record of its hold's refusals, above every window and every attempt: a refusal of any window's summary,
+	// whatever value the hold refused with, ends the fold with that value. No window is replanned or sent again.
+	const refusals = recordDispatchRefusal(signal);
 	let carriedSummary = previousSummary;
 	while (pending.length > 0) {
 		// Cancellation ends the fold: no window starts on an aborted signal.
@@ -993,8 +996,11 @@ export async function generateSummary(
 				signal,
 				customInstructions,
 				options,
+				refusals,
 			);
 		} catch (error) {
+			// Read before the failure is: a refusal that reads like an overflow is no window the provider rejected.
+			if (refusals.refusal) throw refusals.outcome(error);
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1028,7 +1034,10 @@ export async function generateSummary(
 	return carriedSummary ?? "";
 }
 
-/** One summarization call over a single conversation window. */
+/**
+ * One summarization call over a single conversation window. `refusals` is the fold's record of its hold's refusals,
+ * which every send of this call reports to, and which the remote endpoint's key rotation reads before the failure.
+ */
 async function summarizeConversationWindow(
 	conversationText: string,
 	previousSummary: string | undefined,
@@ -1038,6 +1047,7 @@ async function summarizeConversationWindow(
 	signal: AbortSignal | undefined,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
+	refusals: DispatchRefusalRecord,
 ): Promise<string> {
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
@@ -1066,8 +1076,7 @@ async function summarizeConversationWindow(
 
 	if (options?.remoteEndpoint) {
 		const endpoint = options.remoteEndpoint;
-		// The summary's record of its hold's refusals: one is never sent again with another key, whatever value.
-		const refusals = recordDispatchRefusal(signal);
+		// A refusal is never sent again with another key, whatever value.
 		const remote = await withAuth(
 			apiKey,
 			key =>
@@ -1105,6 +1114,7 @@ async function summarizeConversationWindow(
 			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
 			beforeDispatch: options?.beforeDispatch,
+			onDispatchRefusal: refusals.refuse,
 		},
 		{
 			telemetry: options?.telemetry,

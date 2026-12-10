@@ -10,8 +10,8 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
-import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
-import { fetchWithRetry } from "@oh-my-pi/pi-utils";
+import { fenceDispatchRefusal, holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { fetchWithRetry, ptree } from "@oh-my-pi/pi-utils";
 import { configuredModel, configuredRequestError, retryUnlessCyberPolicy } from "./guard-model";
 import { type CompleteOptions, callHostLlm, getHostLlmBackend } from "./llm-backends";
 import { envFlag, envInt, envString } from "../util/env";
@@ -180,8 +180,10 @@ export async function callConfiguredCompletion(
 		return null;
 	}
 	try {
+		// Each attempt's record of its hold's refusals hears of one, so the retry re-issues no attempt the hold
+		// refused, whatever value it refused with; the completion then has no summary.
 		const message = await retryTransientCompletion(
-			() =>
+			(_attempt, onDispatchRefusal) =>
 				completeSimple(
 					model,
 					{
@@ -192,6 +194,7 @@ export async function callConfiguredCompletion(
 						maxTokens: opts.maxTokens ?? llmMaxTokens(),
 						temperature,
 						beforeDispatch: activeDispatchHold(),
+						onDispatchRefusal,
 					},
 				),
 			{ provider: model.provider },
@@ -350,38 +353,47 @@ export async function callRemoteLlm(
 	const model = configuredModel(modelName, baseUrl);
 	const url = guardedRequestUrl(model, `${baseUrl}/chat/completions`);
 	const hold = activeDispatchHold();
-	const fetchImpl = fetchBehindHold(options.fetch ?? fetch, hold, model);
+	// The completion is one request above all its attempts, each key's and each retry's: a hold's refusal of any of
+	// them, at the wait before its deadline or at its send, is recorded there whatever value it is, and trips the
+	// request's signal, so neither fetchWithRetry nor withAuth sends the completion again.
+	const fence = hold ? fenceDispatchRefusal(undefined) : undefined;
+	const requestSignal = fence?.signal;
+	const fetchImpl = fetchBehindHold(options.fetch ?? fetch, hold, model, fence?.refuse);
 	try {
 		return await guardModelRequest(model, async () => {
 			// withAuth re-resolves the key on 401 (force-refresh, then sibling
 			// rotation) when the configured key is a resolver. An empty static key
 			// attempts without an Authorization header (local/proxy setups).
-			const response = await withAuth(llmApiKey(), async key => {
-				// The deadline bounds the endpoint, not a wait the host imposes, so
-				// wait the hold out before arming it. This wait does not gate the
-				// send: `fetchImpl` does, reading the hold in the same step as each
-				// attempt's fetch. A hold that closes between retries still parks
-				// the next attempt there, and can expire the deadline.
-				await holdBeforeDispatch(hold);
-				const headers: Record<string, string> = { "Content-Type": "application/json" };
-				if (key !== "") {
-					headers.Authorization = `Bearer ${key}`;
-				}
-				const res = await fetchWithRetry(url, {
-					method: "POST",
-					headers,
-					body,
-					signal: AbortSignal.timeout(60000),
-					fetch: fetchImpl,
-					shouldRetryResponse: retryUnlessCyberPolicy,
-				});
-				if (res.status === 401) {
-					throw new ProviderHttpError("mnemopi remote LLM request unauthorized (401)", 401, {
-						headers: res.headers,
+			const response = await withAuth(
+				llmApiKey(),
+				async key => {
+					// The deadline bounds the endpoint, not a wait the host imposes, so
+					// wait the hold out before arming it. This wait does not gate the
+					// send: `fetchImpl` does, reading the hold in the same step as each
+					// attempt's fetch. A hold that closes between retries still parks
+					// the next attempt there, and can expire the deadline.
+					await holdBeforeDispatch(hold, requestSignal, fence?.refuse);
+					const headers: Record<string, string> = { "Content-Type": "application/json" };
+					if (key !== "") {
+						headers.Authorization = `Bearer ${key}`;
+					}
+					const res = await fetchWithRetry(url, {
+						method: "POST",
+						headers,
+						body,
+						signal: ptree.combineSignals(requestSignal, 60_000),
+						fetch: fetchImpl,
+						shouldRetryResponse: retryUnlessCyberPolicy,
 					});
-				}
-				return res;
-			});
+					if (res.status === 401) {
+						throw new ProviderHttpError("mnemopi remote LLM request unauthorized (401)", 401, {
+							headers: res.headers,
+						});
+					}
+					return res;
+				},
+				{ refusals: fence },
+			);
 			if (!response.ok) {
 				throw await configuredRequestError("mnemopi remote LLM request failed", response);
 			}

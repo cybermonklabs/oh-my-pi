@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { DispatchHold, FetchImpl } from "@oh-my-pi/pi-ai";
+import type { ApiKeyResolver, DispatchHold, FetchImpl } from "@oh-my-pi/pi-ai";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
@@ -317,5 +317,264 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 		} finally {
 			removeGuard();
 		}
+	});
+});
+
+/** One answer of a {@link scriptedHold}: let the ask through, or refuse it with `refuse`, whatever value that is. */
+type HoldAnswer = "admit" | { refuse: unknown };
+
+/**
+ * A hold that answers its asks in order from `answers`, then admits every later ask: a host's admission that refuses
+ * one send and would let a later one through, so an automatic second attempt after the refusal shows up as a send.
+ */
+function scriptedHold(answers: readonly HoldAnswer[]): { hold: DispatchHold; asked: () => number } {
+	let asked = 0;
+	const hold: DispatchHold = () => {
+		const answer = answers[asked++];
+		if (answer !== undefined && answer !== "admit") return Promise.reject(answer.refuse);
+	};
+	return { hold, asked: () => asked };
+}
+
+/** A resolver for two keys: the first, then the second once an auth failure asks for another. */
+function rotatingKey(): { apiKey: ApiKeyResolver; resolved: string[] } {
+	const resolved: string[] = [];
+	const apiKey: ApiKeyResolver = ctx => {
+		const key = ctx.error === undefined ? "sk-first" : "sk-second";
+		resolved.push(key);
+		return key;
+	};
+	return { apiKey, resolved };
+}
+
+/** The bearer a request carried, or "" without one. */
+function bearerOf(init: RequestInit | undefined): string {
+	return new Headers(init?.headers).get("authorization") ?? "";
+}
+
+/** An embedding endpoint that answers every request and records the bearer each one carried. */
+function embeddingServer(reply: (bearer: string) => Response | undefined = () => undefined): {
+	url: string;
+	sent: string[];
+} {
+	const sent: string[] = [];
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			const bearer = request.headers.get("authorization") ?? "";
+			sent.push(bearer);
+			const { input } = (await request.json()) as { input: string[] };
+			return reply(bearer) ?? Response.json({ data: input.map(() => ({ embedding: [1, 2, 3] })) });
+		},
+	});
+	servers.push(server);
+	return { url: server.url.href, sent };
+}
+
+/**
+ * Values a hold refuses a send with, each reading like a failure a retry loop sends the request again for: fetchWithRetry
+ * takes any rejection of a fetch for a network failure, `undefined` included.
+ */
+const TRANSIENT_REFUSALS = [
+	["an Error", new Error("HTTP 503 Service Unavailable")],
+	["a string", "HTTP 503 Service Unavailable"],
+	["undefined", undefined],
+] as const;
+
+/** Reads like a 401, which withAuth answers with another key. */
+const AUTH_REFUSAL = "HTTP 401 Unauthorized: invalid api key";
+
+// A hold's refusal ends its request: no retry loop (fetchWithRetry's, the completion retry's) and no key rotation
+// (withAuth's) sends the refused request again, whatever value the hold refused with, and the API keeps its null result.
+// A later call is a new request, which the same hold may admit.
+describe("a refusal of the instance's beforeDispatch ends the request", () => {
+	// Failure mode: the configured completion's retry, told nothing of the refusal, takes it for a transient failure and
+	// sends the completion again. A string carries no mark, so only the request's record can tell it is a refusal. (An
+	// Error is marked, and `undefined` reads as no failure the retry repeats: the retry already ends both.)
+	it("sends a pi-ai model completion refused once with a string no more", async () => {
+		const refusal = "HTTP 503 Service Unavailable";
+		const { hold, asked } = scriptedHold([{ refuse: refusal }]);
+		const model = createMockModel({ handler: { content: ["model summary"] } });
+		const memory = memoryWith({ llm: model, beforeDispatch: hold });
+
+		const refused = await withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize"));
+		expect({ refused, sent: model.calls.length, asked: asked() }).toEqual({ refused: null, sent: 0, asked: 1 });
+
+		expect(await withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize"))).toBe("model summary");
+		expect(model.calls.length).toBe(1);
+	});
+
+	it("retries a pi-ai model completion's transient failure (control)", async () => {
+		const model = createMockModel({
+			responses: [{ stopReason: "error", errorMessage: "503 Service Unavailable" }],
+			handler: { content: ["model summary"] },
+		});
+		const memory = memoryWith({ llm: model, beforeDispatch: () => {} });
+
+		expect(await withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize"))).toBe("model summary");
+		expect(model.calls.length).toBe(2);
+	});
+
+	// Failure mode: the refusal of a remote completion's send rejects its fetch, and fetchWithRetry takes it for a network
+	// error and sends the completion again.
+	it.each(TRANSIENT_REFUSALS)(
+		"sends a remote completion refused once at its send with %s no more",
+		async (_name, refusal) => {
+			const { hold, asked } = scriptedHold(["admit", { refuse: refusal }]);
+			const sent: string[] = [];
+			const fetchMock: FetchImpl = async (_input, init) => {
+				sent.push(bearerOf(init));
+				return completionReply("remote summary");
+			};
+			const memory = memoryWith({
+				llm: { baseUrl: "http://remote.test/v1", apiKey: "sk-test", model: "m" },
+				beforeDispatch: hold,
+			});
+			const run = () =>
+				withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize", 0.3, { fetch: fetchMock }));
+
+			const refused = await run();
+			expect({ refused, sent, asked: asked() }).toEqual({ refused: null, sent: [], asked: 2 });
+
+			expect(await run()).toBe("remote summary");
+			expect(sent).toEqual(["Bearer sk-test"]);
+		},
+	);
+
+	// Failure mode: the hold's refusal of the wait before a remote completion's deadline reads like a 401, and withAuth,
+	// told nothing of the refusal, sends the completion again with another key.
+	it("sends a remote completion refused at its preflight hold with a string reading as a 401 with no other key", async () => {
+		const { hold, asked } = scriptedHold([{ refuse: AUTH_REFUSAL }]);
+		const { apiKey, resolved } = rotatingKey();
+		const sent: string[] = [];
+		const fetchMock: FetchImpl = async (_input, init) => {
+			sent.push(bearerOf(init));
+			return completionReply("remote summary");
+		};
+		const memory = memoryWith({
+			llm: { baseUrl: "http://remote.test/v1", apiKey, model: "m" },
+			beforeDispatch: hold,
+		});
+		const run = () =>
+			withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize", 0.3, { fetch: fetchMock }));
+
+		const refused = await run();
+		expect({ refused, sent, asked: asked(), resolved }).toEqual({
+			refused: null,
+			sent: [],
+			asked: 1,
+			resolved: ["sk-first"],
+		});
+
+		expect(await run()).toBe("remote summary");
+		expect(sent).toEqual(["Bearer sk-first"]);
+	});
+
+	it("sends a remote completion again with another key after a real 401 (control)", async () => {
+		const { apiKey } = rotatingKey();
+		const sent: string[] = [];
+		const fetchMock: FetchImpl = async (_input, init) => {
+			const bearer = bearerOf(init);
+			sent.push(bearer);
+			return bearer === "Bearer sk-first"
+				? new Response("unauthorized", { status: 401 })
+				: completionReply("remote summary");
+		};
+		const memory = memoryWith({
+			llm: { baseUrl: "http://remote.test/v1", apiKey, model: "m" },
+			beforeDispatch: () => {},
+		});
+
+		expect(
+			await withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize", 0.3, { fetch: fetchMock })),
+		).toBe("remote summary");
+		expect(sent).toEqual(["Bearer sk-first", "Bearer sk-second"]);
+	});
+
+	// Failure mode: as for the completion, fetchWithRetry sends a remote embedding the hold refused again.
+	it.each(TRANSIENT_REFUSALS)(
+		"sends a remote embedding refused once at its send with %s no more",
+		async (_name, refusal) => {
+			const { hold, asked } = scriptedHold(["admit", { refuse: refusal }]);
+			const server = embeddingServer();
+			const memory = memoryWith({
+				embeddings: { model: "openai/text-embedding-3-small", apiUrl: server.url, apiKey: "sk-test" },
+				beforeDispatch: hold,
+			});
+
+			const refused = await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["refused memory"]));
+			expect({ refused, sent: server.sent, asked: asked() }).toEqual({ refused: null, sent: [], asked: 2 });
+
+			const rows = await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["later memory"]));
+			expect(rows?.map(row => Array.from(row))).toEqual([[1, 2, 3]]);
+			expect(server.sent).toEqual(["Bearer sk-test"]);
+		},
+	);
+
+	// Failure mode: as for the completion, withAuth sends a remote embedding whose preflight hold refused it again with
+	// another key.
+	it("sends a remote embedding refused at its preflight hold with a string reading as a 401 with no other key", async () => {
+		const { hold, asked } = scriptedHold([{ refuse: AUTH_REFUSAL }]);
+		const { apiKey, resolved } = rotatingKey();
+		const server = embeddingServer();
+		const memory = memoryWith({
+			embeddings: { model: "openai/text-embedding-3-small", apiUrl: server.url, apiKey },
+			beforeDispatch: hold,
+		});
+
+		const refused = await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["refused memory"]));
+		expect({ refused, sent: server.sent, asked: asked(), resolved }).toEqual({
+			refused: null,
+			sent: [],
+			asked: 1,
+			resolved: ["sk-first"],
+		});
+
+		const rows = await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["later memory"]));
+		expect(rows?.map(row => Array.from(row))).toEqual([[1, 2, 3]]);
+		expect(server.sent).toEqual(["Bearer sk-first"]);
+	});
+
+	it("sends a remote embedding again with another key after a real 401 (control)", async () => {
+		const { apiKey } = rotatingKey();
+		const server = embeddingServer(bearer =>
+			bearer === "Bearer sk-first" ? new Response("unauthorized", { status: 401 }) : undefined,
+		);
+		const memory = memoryWith({
+			embeddings: { model: "openai/text-embedding-3-small", apiUrl: server.url, apiKey },
+			beforeDispatch: () => {},
+		});
+
+		const rows = await withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["rotated memory"]));
+		expect(rows?.map(row => Array.from(row))).toEqual([[1, 2, 3]]);
+		expect(server.sent).toEqual(["Bearer sk-first", "Bearer sk-second"]);
+	});
+
+	// Failure mode: a hold that rejects once its request was cancelled is taken for a refusal, or its value for an auth
+	// failure that another key may fix. The cancellation stays the request's end: no key rotation, no send.
+	it("keeps an embedding cancelled while held a cancellation when its hold rejects afterwards", async () => {
+		const parked = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		const { apiKey, resolved } = rotatingKey();
+		const server = embeddingServer();
+		const memory = memoryWith({
+			embeddings: { model: "openai/text-embedding-3-small", apiUrl: server.url, apiKey },
+			beforeDispatch: () => {
+				parked.resolve();
+				return late.promise;
+			},
+		});
+		const turn = new AbortController();
+
+		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["cancelled memory"], turn.signal));
+		await parked.promise;
+		turn.abort(new Error("turn cancelled"));
+		late.reject(AUTH_REFUSAL);
+		expect({ result: await pending, sent: server.sent, resolved }).toEqual({
+			result: null,
+			sent: [],
+			resolved: ["sk-first"],
+		});
 	});
 });

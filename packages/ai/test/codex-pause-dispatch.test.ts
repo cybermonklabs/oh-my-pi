@@ -28,6 +28,7 @@ import type {
 	Model,
 	ProviderSessionState,
 	RawSseEvent,
+	SimpleStreamOptions,
 	UserMessage,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -265,8 +266,17 @@ function requestOptions(liveSteering?: LiveSteering) {
 	};
 }
 
-function request(messages: (UserMessage | AssistantMessage)[], liveSteering?: LiveSteering) {
-	return streamSimple(createModel(), { systemPrompt: SYSTEM, messages }, requestOptions(liveSteering)).result();
+/** One request through the Codex transport; `overrides` replace what {@link requestOptions} gives it. */
+function request(
+	messages: (UserMessage | AssistantMessage)[],
+	liveSteering?: LiveSteering,
+	overrides?: SimpleStreamOptions,
+) {
+	return streamSimple(
+		createModel(),
+		{ systemPrompt: SYSTEM, messages },
+		{ ...requestOptions(liveSteering), ...overrides },
+	).result();
 }
 
 /** A raw-stream observer (`onSseEvent`) that hands each outbound websocket frame it hears of to `heard`. */
@@ -370,6 +380,94 @@ describe("Codex live steering under a dispatch hold", () => {
 			{ event: "pause", paused: true, aborted: false },
 			{ event: "abort", paused: true, aborted: true },
 		]);
+	});
+
+	/**
+	 * A request whose response is streaming, with steering typed behind it: `hold` is its dispatch hold, and what the
+	 * request's record of its hold's refusals hears is in `told`.
+	 */
+	async function steerStreamingRequest(hold: () => Promise<void> | void) {
+		const created = Promise.withResolvers<void>();
+		scriptSteeredSocket(created);
+		const steering = typedSteering("use tabs", observe);
+		const told: unknown[] = [];
+		const result = request([user], steering.source, {
+			beforeDispatch: hold,
+			onDispatchRefusal: value => void told.push(value),
+		});
+		await created.promise;
+		await nextTurn();
+		return { result, steering, told };
+	}
+
+	/** What a steered request sent and how it ended. */
+	function steeredOutcome(message: AssistantMessage, steering: { claimed(): boolean }, told: unknown[]) {
+		return {
+			stopReason: message.stopReason,
+			told,
+			creates: FakeSocket.sent.filter(frame => frame.type === "response.create").length,
+			steers: FakeSocket.sent.filter(frame => frame.type === "response.steer").length,
+			claimed: steering.claimed(),
+		};
+	}
+
+	// A refusal of a steer's send ends the request it steers, with the refused value, as a refusal of any of its sends
+	// does: nothing more is sent for it, no recovery replays it, and the typed input stays with the caller for a later
+	// request. Failure mode: the pump swallows the refusal and the response runs on to a normal end, so the request, and
+	// every owner above it, never hears of the refusal.
+	it.each([
+		["an Error", new Error("socket hang up")],
+		["a string", "socket hang up"],
+		["undefined", undefined],
+	] as const)("ends the request when its hold refuses a steer once with %s", async (_name, refusal) => {
+		let refuseNext = false;
+		const { result, steering, told } = await steerStreamingRequest(() => {
+			if (!refuseNext) return;
+			refuseNext = false;
+			return Promise.reject(refusal);
+		});
+		refuseNext = true;
+		steering.queue();
+		await nextTurn();
+		// A response that ran on past the refusal ends here.
+		FakeSocket.instances[0]?.emit({
+			type: "response.completed",
+			response: { id: "resp_1", status: "completed", usage: USAGE },
+		});
+
+		expect(steeredOutcome(await result, steering, told)).toStrictEqual({
+			stopReason: "error",
+			told: [refusal],
+			creates: 1,
+			steers: 0,
+			claimed: false,
+		});
+	});
+
+	// Failure mode: a hold that rejects once the request was cancelled is taken for a refusal.
+	it("keeps a steer cancelled while held a cancellation when its hold rejects afterwards", async () => {
+		let parkNext = false;
+		const parked = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		const { result, steering, told } = await steerStreamingRequest(() => {
+			if (!parkNext) return;
+			parkNext = false;
+			parked.resolve();
+			return late.promise;
+		});
+		parkNext = true;
+		steering.queue();
+		await parked.promise;
+		controller.abort(new Error("cancelled while held"));
+		late.reject("socket hang up");
+
+		expect(steeredOutcome(await result, steering, told)).toStrictEqual({
+			stopReason: "aborted",
+			told: [],
+			creates: 1,
+			steers: 0,
+			claimed: false,
+		});
 	});
 });
 

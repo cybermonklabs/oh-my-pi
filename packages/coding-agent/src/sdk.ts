@@ -35,6 +35,7 @@ import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/opena
 import { filterAppendOnlyMessages } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import type { Component } from "@oh-my-pi/pi-tui";
 import { $env } from "@oh-my-pi/pi-utils/env";
@@ -5444,9 +5445,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					},
 				);
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
+				// The loop's caller and the run both hear of a refusal of this request's sends, whatever value it is: the
+				// run ends on it, and no recovery sends it again.
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
 					beforeDispatch,
+					onDispatchRefusal: tellRefusal(merged.onDispatchRefusal, error =>
+						session.recordPrimaryCallRefusal(error),
+					),
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 				});

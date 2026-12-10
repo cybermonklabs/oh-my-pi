@@ -135,9 +135,16 @@ export interface JudgeOptions {
 	 * Awaited immediately before each request the judgment puts on the wire,
 	 * retries and split chunks included, and ended by {@link signal}; see
 	 * `StreamOptions.beforeDispatch`. A cached answer sends nothing and waits
-	 * on nothing.
+	 * on nothing. A refusal, of any value, is final: no retry or other key
+	 * sends the judgment again, and {@link onDispatchRefusal} is told the value.
 	 */
 	beforeDispatch?: DispatchHold;
+	/**
+	 * Told the value {@link beforeDispatch} refused one of the judgment's sends with, whatever it is; see
+	 * `StreamOptions.onDispatchRefusal`. An owner that would ask another judge after a failure reads its record of
+	 * this before it reads the failure, so a refused judgment is asked of no other judge.
+	 */
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 /** Answers typed questions about a state. Implementations are stateless and safe to share. */

@@ -12,7 +12,9 @@
  * Steering is new input, so each submission passes the request's dispatch hold
  * (`StreamOptions.beforeDispatch`) like a request does: a steer the server
  * accepts can start a successor response on its own. Reading a successor the
- * server already started sends nothing and is not held.
+ * server already started sends nothing and is not held. A refusal of a
+ * submission is a refusal of the request it steers, and ends that request
+ * ({@link CodexSteerDispatch.onDispatchRefusal}).
  *
  * @example
  * ```ts ignore
@@ -42,6 +44,14 @@ export interface CodexSteerDispatch {
 	 * with the caller for its next request.
 	 */
 	model?: Model<Api>;
+	/**
+	 * Told the value the hold refused a submission with, whatever it is, before the pump stops: the
+	 * request's own end. The request records it and fails with it, as with a refusal of any of its
+	 * sends; the pump sends nothing more, and input it had not sent stays with the caller. A hold
+	 * that rejects once the request was cancelled or its response ended refused nothing, and this
+	 * is not told.
+	 */
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 /** Server acknowledgement of one `response.steer` submission. */
@@ -222,8 +232,9 @@ export class CodexSteerPump {
 	 * synchronous step as the hold's last check ({@link dispatchWhenOpen}), and
 	 * return what it returned. Undefined when the pump stops instead: the
 	 * response ended or the request was cancelled while held, or the hold
-	 * failed, which fails the submission like any other dispatch error. `send`
-	 * must not throw, or its failure would read as the hold's.
+	 * refused the submission, which the request is told of
+	 * ({@link CodexSteerDispatch.onDispatchRefusal}). `send` must not throw, or
+	 * its failure would read as the hold's.
 	 */
 	async #whenOpen<T>(
 		responseId: string,
@@ -231,7 +242,15 @@ export class CodexSteerPump {
 		send: () => T,
 	): Promise<{ value: Awaited<T> } | undefined> {
 		try {
-			return { value: await dispatchWhenOpen(this.#dispatch.hold, signal, send) };
+			return {
+				value: await dispatchWhenOpen(
+					this.#dispatch.hold,
+					signal,
+					send,
+					undefined,
+					this.#dispatch.onDispatchRefusal,
+				),
+			};
 		} catch (error) {
 			if (!signal.aborted) {
 				logger.debug("Codex steering hold failed", {

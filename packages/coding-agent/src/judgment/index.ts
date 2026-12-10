@@ -53,6 +53,7 @@ import {
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { recordDispatchRefusal, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { normalizeModelContextImages } from "../utils/image-loading";
@@ -439,7 +440,11 @@ export class ChainJudge implements Judge {
 		return this.#withCandidate((judge, kind) => run(judge, kind), options);
 	}
 
-	/** Run `run` against each candidate able to answer `request` (any candidate when omitted) until one succeeds. */
+	/**
+	 * Run `run` against each candidate able to answer `request` (any candidate when omitted) until one succeeds. The
+	 * judgment is one request above every candidate: a refusal by the caller's hold of any candidate's send, whatever
+	 * value it is, ends the judgment with that value, and no other candidate is asked.
+	 */
 	async #withCandidate<T>(
 		run: (judge: Judge, kind: JudgeKind, model: Model, prepared?: PreparedImages) => Promise<T>,
 		options: JudgeOptions,
@@ -449,6 +454,7 @@ export class ChainJudge implements Judge {
 		const requiresImages = (request?.images?.length ?? 0) > 0;
 		const signal = options.signal;
 		const timeoutMs = cfgJudgmentAttemptTimeoutMs.get(this.#deps.settings);
+		const refusals = recordDispatchRefusal(signal);
 		let lastFailure: string | undefined;
 		let lastUnavailable: string | undefined;
 		let compatibleCandidate = false;
@@ -491,7 +497,9 @@ export class ChainJudge implements Judge {
 				const prepared = prepare ? await untilAborted(signal, () => prepare(candidate.model, kind)) : undefined;
 				timeout = kind === "native" && configuredFallbackRemains ? AbortSignal.timeout(timeoutMs) : undefined;
 				const candidateSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
-				const judge = await untilAborted(candidateSignal, () => this.#createJudge(candidate, candidateSignal));
+				const judge = await untilAborted(candidateSignal, () =>
+					this.#createJudge(candidate, candidateSignal, refusals.refuse),
+				);
 				if (!judge) {
 					lastUnavailable = `no API key for ${candidate.model.provider}/${candidate.model.id}`;
 					continue;
@@ -507,6 +515,8 @@ export class ChainJudge implements Judge {
 				if (signal?.aborted) {
 					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 				}
+				// Read before the failure is: a refusal that reads like a candidate's failure is no failure of it.
+				if (refusals.refusal) throw refusals.outcome(error);
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 				if (!timedOut && isAbortOrTimeout(error)) throw error;
@@ -600,7 +610,12 @@ export class ChainJudge implements Judge {
 		return list;
 	}
 
-	async #createJudge(candidate: RoleChainCandidate, signal: AbortSignal | undefined): Promise<Judge | undefined> {
+	/** The candidate's judge, which tells `onRefusal` (the judgment's record) of its hold's refusals. */
+	async #createJudge(
+		candidate: RoleChainCandidate,
+		signal: AbortSignal | undefined,
+		onRefusal: (error: unknown) => void,
+	): Promise<Judge | undefined> {
 		const model = candidate.model;
 		if (model.api === "local-inference") return new TextJudge(new LocalTextBackend(model.id));
 		if (!(await probeModelApiKey(this.#deps.registry, model, this.#deps.sessionId, { signal }))) return undefined;
@@ -616,7 +631,10 @@ export class ChainJudge implements Judge {
 			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
 			const judge = createNativeJudge(model, { apiKey, headers });
 			return withCandidateSignal(
-				pauseHeld(nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt, authKind))),
+				pauseHeld(
+					nativeJudge(judge, model, this.#deps.cache, attempt => this.#report(attempt, authKind)),
+					onRefusal,
+				),
 				signal,
 			);
 		}
@@ -643,7 +661,7 @@ export class ChainJudge implements Judge {
 					authKind,
 				),
 		});
-		return pauseHeld(new TextJudge(backend));
+		return pauseHeld(new TextJudge(backend), onRefusal);
 	}
 }
 
@@ -652,7 +670,9 @@ export class ChainJudge implements Judge {
  * Judgments run beside the agent loop — turn recovery, prewalk, TTSR, auto
  * thinking — and callers hand their options straight to the candidate
  * (`withCandidate`), so the hold is bound to the candidate itself, on each
- * call's own signal, after any hold the caller brought.
+ * call's own signal, after any hold the caller brought. A refusal of one of
+ * its sends is told to the judgment's record (`onRefusal`) as well as
+ * to the call's own.
  *
  * Most callers bound a judgment with a deadline of their own (prewalk, auto
  * thinking, the unexpected-stop check, chart picks) and arm it before calling.
@@ -661,7 +681,7 @@ export class ChainJudge implements Judge {
  * no prewalk, the default effort, no retry nudge, the guessed chart. These are
  * best-effort classifiers, and each already treats a missed deadline that way.
  */
-function pauseHeld(judge: Judge): Judge {
+function pauseHeld(judge: Judge, onRefusal: (error: unknown) => void): Judge {
 	return {
 		label: judge.label,
 		...(judge.supportsImages === undefined ? {} : { supportsImages: judge.supportsImages }),
@@ -669,6 +689,7 @@ function pauseHeld(judge: Judge): Judge {
 			return judge.judge(request, {
 				...options,
 				beforeDispatch: agentPauseGate.dispatchHold(options?.signal, options?.beforeDispatch),
+				onDispatchRefusal: tellRefusal(onRefusal, options?.onDispatchRefusal),
 			});
 		},
 	};
@@ -789,6 +810,7 @@ function nativeJudge(
 						{
 							signal: options?.signal,
 							beforeDispatch: options?.beforeDispatch,
+							onDispatchRefusal: options?.onDispatchRefusal,
 							onPartialUsage: usage => {
 								partial = usage;
 							},
