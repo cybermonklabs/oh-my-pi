@@ -4045,55 +4045,59 @@ describe("openai-codex streaming", () => {
 		},
 	);
 
-	// Failure mode: a native Codex compaction over a caller's transport fetch minted its DeviceCheck attestation
-	// before the dispatch hold waited, and the request sent after a resume carried that stale attestation.
-	it("sends a native Codex SSE compaction with an attestation minted after the hold", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const probe = new ProbedGate();
-		const events: string[] = [];
-		let mints = 0;
-		// The first mint closes the gate: the pause lands once the request is built, so a request that minted before
-		// its hold carries that attestation through the whole pause.
-		vi.spyOn(codexAttestation, "getCodexAttestationHeader").mockImplementation(async () => {
-			mints += 1;
-			events.push(`mint:attestation-${mints}`);
-			if (mints === 1) probe.close();
-			return `attestation-${mints}`;
-		});
-		const sentWith: (string | null)[] = [];
-		const fetchMock = vi.fn<FetchImpl>(async (_input, init) => {
-			sentWith.push(new Headers(init?.headers).get("x-oai-attestation"));
-			return new Response(compactionEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-				headers: { "content-type": "text/event-stream" },
+	// Failure mode: a native Codex compaction minted its DeviceCheck attestation before the dispatch hold waited, over
+	// a caller's transport fetch or over the plain fetch the agent's compaction passes, and the request sent after a
+	// resume carried that stale attestation.
+	it.each(["plain", "transport"] as const)(
+		"sends a native Codex SSE compaction over a %s fetch with an attestation minted after the hold",
+		async kind => {
+			using tempDir = TempDir.createSync("@pi-codex-stream-");
+			setAgentDir(tempDir.path());
+			const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
+			const probe = new ProbedGate();
+			const events: string[] = [];
+			let mints = 0;
+			// The first mint closes the gate: the pause lands once the request is built, so a request that minted
+			// before its hold carries that attestation through the whole pause.
+			vi.spyOn(codexAttestation, "getCodexAttestationHeader").mockImplementation(async () => {
+				mints += 1;
+				events.push(`mint:attestation-${mints}`);
+				if (mints === 1) probe.close();
+				return `attestation-${mints}`;
 			});
-		});
-		const compaction = (async () =>
-			drainCompaction(
-				await openCodexCompactionEventStream(
-					model,
-					{ model: model.id, input: [{ type: "compaction_trigger" }] },
-					{
-						apiKey: createCodexTestToken(),
-						fetch: transportFetch(model, fetchMock, probe.hold),
-						sessionId: "compaction-attested-after-hold",
-						beforeDispatch: probe.hold,
-					},
-				),
-			))();
-		const drained = await resumeUntilSettled(
-			compaction,
-			probe,
-			() => true,
-			() => events.push("resume"),
-		);
+			const sentWith: (string | null)[] = [];
+			const fetchMock = vi.fn<FetchImpl>(async (_input, init) => {
+				sentWith.push(new Headers(init?.headers).get("x-oai-attestation"));
+				return new Response(compactionEvents.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+					headers: { "content-type": "text/event-stream" },
+				});
+			});
+			const compaction = (async () =>
+				drainCompaction(
+					await openCodexCompactionEventStream(
+						model,
+						{ model: model.id, input: [{ type: "compaction_trigger" }] },
+						{
+							apiKey: createCodexTestToken(),
+							fetch: kind === "plain" ? fetchMock : transportFetch(model, fetchMock, probe.hold),
+							sessionId: `compaction-${kind}-attested-after-hold`,
+							beforeDispatch: probe.hold,
+						},
+					),
+				))();
+			const drained = await resumeUntilSettled(
+				compaction,
+				probe,
+				() => true,
+				() => events.push("resume"),
+			);
 
-		expect(drained).toContainEqual(compactionEvents[0]);
-		expect(sentWith).toHaveLength(1);
-		expect(events).toContain("resume");
-		expect(events.indexOf(`mint:${sentWith[0]}`)).toBeGreaterThan(events.lastIndexOf("resume"));
-	});
+			expect(drained).toContainEqual(compactionEvents[0]);
+			expect(sentWith).toHaveLength(1);
+			expect(events).toContain("resume");
+			expect(events.indexOf(`mint:${sentWith[0]}`)).toBeGreaterThan(events.lastIndexOf("resume"));
+		},
+	);
 
 	it("carries fatal websocket fallback into isolated compaction transport", async () => {
 		using tempDir = TempDir.createSync("@pi-codex-stream-");

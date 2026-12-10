@@ -138,10 +138,13 @@ function requestSignal(input: string | URL | Request, init: RequestInit | undefi
  * transport of its own. A transport fetch takes `hold` as one of its holds ({@link transportFetch}); any other fetch,
  * plain or provider-built (a signed one), stays the transport it is, and `hold` is awaited and its probe read in the
  * same synchronous step that calls it ({@link dispatchWhenOpen}), so having a hold changes nothing else of the send.
+ * A wire authorization a request is sent with ({@link fetchAuthorizedAtWire}) runs in that barrier as it runs in a
+ * transport's: after the hold has answered, and again on every round a closed gate sends the request back to wait.
  *
- * `wrap` goes outside the hold either way: a transport fetch takes it as its outermost wrapper and stays a transport,
- * so a request sent through it is still authorized after its holds ({@link fetchAuthorizedAtWire}); any other fetch is
- * returned wrapped in it. Wrapping the returned fetch instead would hide a transport from that ordering.
+ * `wrap` goes outside the hold either way. A transport fetch takes it as its outermost wrapper and stays a transport;
+ * any other fetch is returned wrapped in it, and what is returned is marked as a fetch that authorizes at its send, so
+ * a request sent through either is still authorized after its holds. Wrapping the returned fetch instead would hide
+ * it from that ordering.
  */
 export function heldFetch(
 	model: Model<Api>,
@@ -152,12 +155,22 @@ export function heldFetch(
 	if (isTransportFetch(fetchImpl)) return transportFetch(model, fetchImpl, hold, wrap);
 	const base = fetchImpl ?? globalThis.fetch;
 	const held: FetchImpl = (input, init) =>
-		dispatchWhenOpen(hold, requestSignal(input, init), () => {
-			if (requestMethod(input, init) === "POST") reportDispatch(hold);
-			return base(input, init);
-		});
+		dispatchAuthorizedWhenOpen(
+			hold,
+			requestSignal(input, init),
+			init,
+			(init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION],
+			wireInit => {
+				if (requestMethod(input, init) === "POST") reportDispatch(hold);
+				return base(input, wireInit);
+			},
+		);
 	if (base.preconnect) held.preconnect = base.preconnect;
-	return wrap ? wrap(held) : held;
+	// Marked outside `wrap`, where `fetchAuthorizedAtWire` meets it, as a transport is stamped outside its wrappers;
+	// the authorization it hands over rides the init through `wrap` to the send above.
+	const fetch: HeldPlainFetch = wrap ? wrap(held) : held;
+	fetch[AUTHORIZES_AT_SEND] = true;
+	return fetch;
 }
 
 /**
@@ -233,18 +246,26 @@ type TransportRequestInit = RequestInit & {
 };
 
 /**
+ * Marks a fetch {@link heldFetch} held without making it a transport: it runs the wire authorization a request is sent
+ * with at its send ({@link fetchAuthorizedAtWire}), and does nothing else a transport does.
+ */
+const AUTHORIZES_AT_SEND = Symbol("omp.authorizesAtSend");
+
+type HeldPlainFetch = FetchImpl & { [AUTHORIZES_AT_SEND]?: true };
+
+/**
  * Send a request through `fetchImpl`, authorized for the moment it leaves
  * rather than the moment it was built.
  *
  * A dispatch hold that a human releases can outlast any authorization that
  * expires: AWS rejects a SigV4 signature more than five minutes old, and an
  * access token minted before a pause may be dead after it. Through a transport
- * fetch, `authorize` therefore runs inside the dispatch barrier, after the
- * holds have answered and before their probes are read, and again on every
- * round a closed gate sends the request back to wait ({@link dispatchWhenOpen}).
- * Through any other fetch there is no hold this layer can reach, so
- * `authorize` runs just before the call; a fetch that wraps a transport must
- * itself send through this helper to keep the ordering.
+ * fetch, or a fetch {@link heldFetch} held, `authorize` therefore runs inside
+ * the dispatch barrier, after the holds have answered and before their probes
+ * are read, and again on every round a closed gate sends the request back to
+ * wait ({@link dispatchWhenOpen}). Through any other fetch there is no hold
+ * this layer can reach, so `authorize` runs just before the call; a fetch that
+ * wraps a transport must itself send through this helper to keep the ordering.
  *
  * The step rides on the request's init, so a caller's `wrapTransport` must
  * pass on the init it was given, as it must for the body and the signal.
@@ -255,11 +276,36 @@ export async function fetchAuthorizedAtWire(
 	init: RequestInit,
 	authorize: WireAuthorization,
 ): Promise<Response> {
-	if (isTransportFetch(fetchImpl)) {
+	if (isTransportFetch(fetchImpl) || (fetchImpl as HeldPlainFetch)[AUTHORIZES_AT_SEND] === true) {
 		const deferred: TransportRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
 		return fetchImpl(input, deferred);
 	}
 	return fetchImpl(input, await authorize(init));
+}
+
+/**
+ * {@link dispatchWhenOpen} for a request sent with a wire authorization ({@link fetchAuthorizedAtWire}): `authorize`
+ * is the barrier's preparation, run on `prepared` after the holds have answered and again on every round a closed gate
+ * sends the request back to wait, and `send` gets the init it last made, so what goes out was authorized for the
+ * moment it goes out. Without one, `send` gets `prepared` as it is.
+ */
+function dispatchAuthorizedWhenOpen<T>(
+	hold: DispatchHold | readonly DispatchHold[],
+	signal: AbortSignal | null | undefined,
+	prepared: RequestInit | undefined,
+	authorize: WireAuthorization | undefined,
+	send: (wireInit: RequestInit | undefined) => T | PromiseLike<T>,
+): Promise<T> {
+	let wireInit = prepared;
+	return dispatchWhenOpen(
+		hold,
+		signal,
+		() => send(wireInit),
+		authorize &&
+			(async () => {
+				wireInit = await authorize(prepared ?? {});
+			}),
+	);
 }
 
 function buildTransportFetch(
@@ -288,42 +334,30 @@ function buildTransportFetch(
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl) init = withProxyInit(input, init, proxyUrl);
 		const debug = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
-		const prepared = init;
-		let wireInit = init;
 		// The holds' probes are read in the same synchronous step as the call
 		// below, so nothing in this callback may await before `base` runs:
 		// recording the origin and restarting the pre-response clock are both
 		// synchronous.
-		const response = await dispatchWhenOpen(
-			holds,
-			signal,
-			() => {
-				// A request that waited on a hold or on its wire authorization reads the
-				// model-call guards in the step of its send as well: either wait can
-				// outlast the provider's own read. A held request is not sent, and the
-				// fetch rejects with the hold's error. Unheld traffic (a workflow stop,
-				// a cancellation, a token mint) is built with no hold and no
-				// authorization, and goes out.
-				if (method === "POST" && (holds.length > 0 || authorize)) assertModelCallAllowed(model);
-				// Recorded for the request that is now going out, not for one a
-				// hold still gates or an abort cancelled.
-				if (method === "POST") recordDispatchOrigin(model, input);
-				deadline?.resume();
-				// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
-				// the step above stopped: nothing between this and the call can still stop it. Told as the
-				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
-				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
-				// after the send, not ours.
-				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
-				return base(input, wireInit);
-			},
-			// Authorized after the last wait, so what goes out was authorized
-			// for the moment it goes out (see `fetchAuthorizedAtWire`).
-			authorize &&
-				(async () => {
-					wireInit = await authorize(prepared ?? {});
-				}),
-		);
+		const response = await dispatchAuthorizedWhenOpen(holds, signal, init, authorize, wireInit => {
+			// A request that waited on a hold or on its wire authorization reads the
+			// model-call guards in the step of its send as well: either wait can
+			// outlast the provider's own read. A held request is not sent, and the
+			// fetch rejects with the hold's error. Unheld traffic (a workflow stop,
+			// a cancellation, a token mint) is built with no hold and no
+			// authorization, and goes out.
+			if (method === "POST" && (holds.length > 0 || authorize)) assertModelCallAllowed(model);
+			// Recorded for the request that is now going out, not for one a
+			// hold still gates or an abort cancelled.
+			if (method === "POST") recordDispatchOrigin(model, input);
+			deadline?.resume();
+			// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
+			// the step above stopped: nothing between this and the call can still stop it. Told as the
+			// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
+			// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
+			// after the send, not ours.
+			if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
+			return base(input, wireInit);
+		});
 		return debug ? debug.wrapResponse(response) : response;
 	};
 	// Outermost: an attempt the caller's wrapper declines never reaches the
