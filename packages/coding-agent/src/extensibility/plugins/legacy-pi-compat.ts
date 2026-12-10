@@ -5221,10 +5221,16 @@ interface CommonJsContext {
 	readonly modules: Map<string, CommonJsModuleMetadata>;
 	readonly cache: Map<string, NodeJS.Module>;
 	readonly evaluating: Set<string>;
+	/**
+	 * What the body of a file threw when an import ran it. Bun keeps the failed
+	 * evaluation of a module that an import reached: every later import or
+	 * `require` of the file throws that same value, and no body runs again.
+	 */
+	readonly rejected: Map<string, unknown>;
 }
 
 function createCommonJsContext(): CommonJsContext {
-	return { modules: new Map(), cache: new Map(), evaluating: new Set() };
+	return { modules: new Map(), cache: new Map(), evaluating: new Set(), rejected: new Map() };
 }
 
 /** Final, per-walk facts. No other context can replace a file's kind or class. */
@@ -5504,11 +5510,18 @@ function mintNativeImportMeta(contextKey: string, metaGraphRequire: NodeJS.Requi
  * One CommonJS evaluation per context. Cache before executing for partial
  * cycles; a throw removes only that context's failed attempt. Bun reports
  * loaded=true inside both bodies of a cycle, including require entry.
+ *
+ * A body that throws runs again on the next reach, as Bun's `require` runs
+ * it again. When an import ran it (`imported`), the context keeps what it
+ * threw ({@link CommonJsContext.rejected}) and every later reach throws that
+ * value. A failure before the body runs, in a rebuild's read or in compiling
+ * the body, is not kept: Bun reads and parses the file again on the next reach.
  */
-function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad): unknown {
+function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad, imported = false): unknown {
 	const context = owner.commonJs;
 	const cached = context.cache.get(modulePath);
 	if (cached) return cached.exports;
+	if (context.rejected.has(modulePath)) throw context.rejected.get(modulePath);
 	const metadata = context.modules.get(modulePath);
 	if (!metadata) throw new Error(`Missing graph-owned CommonJS definition: ${loadRecordKey(owner, modulePath)}`);
 	let { definition } = metadata;
@@ -5533,6 +5546,7 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad): unknown
 	module.loaded = true;
 	context.cache.set(modulePath, module);
 	context.evaluating.add(modulePath);
+	let bodyRuns = false;
 	try {
 		const execute = definition.hasImportMeta
 			? new Function(...COMMONJS_WRAPPER_PARAMETERS, COMMONJS_IMPORT_META_PARAMETER, definition.source)
@@ -5541,13 +5555,16 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad): unknown
 		if (definition.hasImportMeta) {
 			// The sixth argument, which Bun passes only to a file with `import.meta`.
 			const meta = mintNativeImportMeta(metadata.key, requireOfNativeLayout(nativeRequire, ownedRequire));
+			bodyRuns = true;
 			execute.call(module.exports, module.exports, graphRequire, module, filename, dirname, meta);
 		} else {
+			bodyRuns = true;
 			execute.call(module.exports, module.exports, graphRequire, module, filename, dirname);
 		}
 		return module.exports;
 	} catch (error) {
 		context.cache.delete(modulePath);
+		if (bodyRuns && imported) context.rejected.set(modulePath, error);
 		throw error;
 	} finally {
 		context.evaluating.delete(modulePath);
@@ -5632,10 +5649,14 @@ function graphRequireCall(
 			const moduleExports = evaluateGraphCommonJs(graphPath, load);
 			const key = load.commonJs.modules.get(graphPath)?.key ?? loadRecordKey(load, graphPath);
 			const module = load.commonJs.cache.get(graphPath);
-			if (module && !load.commonJs.evaluating.has(graphPath) && !bunRequireCacheOf()[key]) {
+			if (module && !load.commonJs.evaluating.has(graphPath)) {
 				// Publish a real CJS record, not a namespace which would invoke
-				// export getters during a require-only reach.
-				bunRequireCacheOf()[key] = module;
+				// export getters during a require-only reach. An import that came
+				// first left the namespace of its object module under the key: the
+				// record takes that place, as Bun's own key of the file holds the
+				// CommonJS record, and Bun's ES registry keeps the namespace.
+				const listed = bunRequireCacheOf()[key];
+				if (listed !== module && (!listed || isEsModuleRecord(listed))) bunRequireCacheOf()[key] = module;
 			}
 			return moduleExports;
 		}
@@ -6590,8 +6611,16 @@ function exportsDefault(modulePath: string, source: string): boolean {
 	return hasDefault;
 }
 
+/**
+ * The text of a graph source that the hook serves: the text its walk read, or,
+ * for a record that no walk holds, the file as it is now and as Bun reads a
+ * file, without the BOM that `fs.readFileSync` keeps. Bun parses a served body
+ * as it is given, and refuses an interpreter line after a BOM.
+ */
 function readGraphSourceSync(sourcePath: string, walk: ExtensionGraphSources | undefined): string {
-	return walk ? walk.readSync(sourcePath) : fs.readFileSync(sourcePath, "utf8");
+	if (walk) return walk.readSync(sourcePath);
+	const source = fs.readFileSync(sourcePath, "utf8");
+	return source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
 }
 
 /** Inspect this record's served shape, not another context's source or a later disk edit. */
@@ -6663,12 +6692,18 @@ function commonJsObjectModule(
 	return { exports: moduleNamespace, loader: "object" };
 }
 
-/** Keep CJS namespace recognition separate from the ES namespace cache guard. */
+/**
+ * Keep CJS namespace recognition separate from the ES namespace cache guard.
+ * A serve of the owner's own key answers an import of that record, so a body
+ * that throws there stays failed ({@link evaluateGraphCommonJs}). A plain or
+ * unknown key that borrows the owner's record keeps no failure: the hook
+ * cannot tell a host `require` of that key from an import of it.
+ */
 function serveGraphCommonJsModule(
 	served: ServedGraphModule,
 	owner: LegacyPiLoad,
 ): { exports: Record<string, unknown>; loader: "object" } {
-	const moduleExports = evaluateGraphCommonJs(served.sourcePath, owner);
+	const moduleExports = evaluateGraphCommonJs(served.sourcePath, owner, served.load === owner);
 	const realPath = realpathOrSelf(served.sourcePath);
 	if (isObjectValue(moduleExports)) {
 		let paths = servedCommonJsExports.get(moduleExports);
