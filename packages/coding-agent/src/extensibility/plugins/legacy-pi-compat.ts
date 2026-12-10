@@ -28,6 +28,7 @@ import {
 	openSqliteDatabaseSync,
 	stripWindowsExtendedLengthPathPrefix,
 } from "@oh-my-pi/pi-utils";
+import { JSONC } from "bun";
 import { registerPluginCacheInvalidator } from "../../discovery/helpers";
 import { assertBunCanImport } from "../module-path";
 import {
@@ -3206,13 +3207,30 @@ const SUPPORTED_PACKAGE_IMPORT_CONDITIONS = new Set(["bun", "node", "import", "d
 const SUPPORTED_PACKAGE_REQUIRE_CONDITIONS = new Set(["bun", "node", "require", "default"]);
 const packageRootCache = new Map<string, string | null>();
 const nodePackageRootCache = new Map<string, string | null>();
-const packageManifestCache = new Map<string, Record<string, unknown> | null>();
+const packageManifestCache = new Map<string, Record<string, unknown>>();
 const bareDependencyResolutionCache = new Map<string, string | null>();
 const bareRequireResolutionCache = new Map<string, string | null>();
 const realpathCache = new Map<string, string>();
 const nativeAddonResolutionCache = new Map<string, string | null>();
 const nativeAddonRequireScanCache = new Map<string, Promise<boolean>>();
 let canonicalHostRoots: ReadonlySet<string> | undefined;
+
+/**
+ * The advisory lookups that have failed in this process: a package manifest
+ * that could not be read or parsed as an object, a workspace scan that threw,
+ * and the realpath of a path that did not exist. No cache keeps a failed
+ * answer, nor an answer worked out while one failed ({@link cacheUnlessFailed}):
+ * a later lookup reads the input again and sees its repair.
+ */
+let failedAdvisoryLookups = 0;
+
+/** `compute()`, kept in `cache` under `key` only when no advisory lookup failed while it ran. */
+function cacheUnlessFailed<T>(cache: Map<string, T>, key: string, compute: () => T): T {
+	const failures = failedAdvisoryLookups;
+	const value = compute();
+	if (failedAdvisoryLookups === failures) cache.set(key, value);
+	return value;
+}
 
 function clearLegacyPiResolutionCaches(): void {
 	resolvedSpecifierFallbacks.clear();
@@ -3477,7 +3495,8 @@ const CONTEXT_LOAD_QUERY = "omp-context";
  * The query of a native asset key ({@link nativeAssetSpecifier}). No source
  * hook's filter takes it ({@link installExtensionGraphHook}), so Bun reads the
  * file as the import's `type` attribute says, as it reads a file that no hook
- * serves.
+ * serves. A graph source that the hook can no longer read re-exports its file
+ * under this query too, so that Bun's own read fails ({@link serveGraphSourceModule}).
  */
 const NATIVE_ASSET_QUERY = "omp-native-import";
 
@@ -4114,7 +4133,9 @@ function matchPackagePattern(
 /**
  * Resolve a package `imports` alias (`#src/*`) from the importer's package.
  * `conditions` picks the branch of a conditional entry: an import's by default,
- * {@link SUPPORTED_PACKAGE_REQUIRE_CONDITIONS} for a `require()`.
+ * {@link SUPPORTED_PACKAGE_REQUIRE_CONDITIONS} for a `require()`. The exact
+ * key, else the most specific pattern, decides: a `null` target there excludes
+ * the alias ({@link PACKAGE_IMPORT_EXCLUDED}), and no broader pattern applies.
  */
 function resolvePackageImportSpecifier(
 	specifier: string,
@@ -4145,11 +4166,14 @@ function resolvePackageImportSpecifier(
 	const target = selectPackageImportTarget(match.target, conditions);
 	return typeof target === "string" ? resolvePackageTarget(packageRoot, target, match.wildcard) : target;
 }
-function packageImportPath(specifier: string, resolution: PackageImportResolution): string | null {
-	if (resolution === PACKAGE_IMPORT_EXCLUDED) {
-		throw new Error(`Package import "${specifier}" is excluded by its package imports map`);
-	}
-	return resolution;
+
+/**
+ * The file of a package import. An alias that no entry matches and one that
+ * its map excludes both have none: the loader leaves either edge as written,
+ * for Bun to resolve and refuse when it runs, and resolves later edges as usual.
+ */
+function packageImportPath(resolution: PackageImportResolution): string | null {
+	return resolution === PACKAGE_IMPORT_EXCLUDED ? null : resolution;
 }
 
 function isBareExtensionDependencySpecifier(specifier: string): boolean {
@@ -4188,9 +4212,9 @@ function findNodePackageRoot(packageName: string, importerPath: string): string 
 	const cacheKey = `${packageName}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = nodePackageRootCache.get(cacheKey);
 	if (cached !== undefined) return cached;
-	const root = findNodePackageRootUncached(packageName, importerPath);
-	nodePackageRootCache.set(cacheKey, root);
-	return root;
+	return cacheUnlessFailed(nodePackageRootCache, cacheKey, () =>
+		findNodePackageRootUncached(packageName, importerPath),
+	);
 }
 
 function findNodePackageRootUncached(packageName: string, importerPath: string): string | null {
@@ -4243,8 +4267,16 @@ function findWorkspaceMemberPackageRoot(dir: string, packageName: string): strin
 		if (typeof pattern !== "string" || pattern.startsWith("!")) {
 			continue;
 		}
-		const glob = new Bun.Glob(path.join(pattern, "package.json"));
-		for (const match of glob.scanSync({ cwd: dir, onlyFiles: true })) {
+		let matches: string[];
+		try {
+			matches = [...new Bun.Glob(path.join(pattern, "package.json")).scanSync({ cwd: dir, onlyFiles: true })];
+		} catch {
+			// A pattern that Bun refuses to scan, such as one holding a NUL byte,
+			// names no member: the search goes on to the installed ancestors.
+			failedAdvisoryLookups++;
+			continue;
+		}
+		for (const match of matches) {
 			const memberRoot = path.dirname(path.join(dir, match));
 			const memberManifest = readPackageManifest(memberRoot);
 			if (memberManifest?.name === packageName) {
@@ -4255,18 +4287,27 @@ function findWorkspaceMemberPackageRoot(dir: string, packageName: string): strin
 	return null;
 }
 
+/**
+ * The `package.json` of `packageRoot` as Bun reads a manifest: JSON with
+ * comments, trailing commas and a leading BOM (`JSONC.parse`), taken only
+ * when it is an object. A file that cannot be read, or holds no object, gives
+ * none, which is not remembered: a later read sees its repair.
+ */
 function readPackageManifest(packageRoot: string): Record<string, unknown> | null {
 	const cached = packageManifestCache.get(packageRoot);
-	if (cached !== undefined) return cached;
-	let manifest: Record<string, unknown> | null = null;
+	if (cached) return cached;
+	let parsed: unknown;
 	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
-		manifest = isRecord(parsed) ? parsed : null;
+		parsed = JSONC.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
 	} catch {
-		// An unreadable or malformed package.json gives no manifest.
+		parsed = undefined;
 	}
-	packageManifestCache.set(packageRoot, manifest);
-	return manifest;
+	if (!isRecord(parsed)) {
+		failedAdvisoryLookups++;
+		return null;
+	}
+	packageManifestCache.set(packageRoot, parsed);
+	return parsed;
 }
 
 /**
@@ -4530,14 +4571,21 @@ function nativeModuleKind(
 }
 
 /**
- * The `type` of the `package.json` nearest `modulePath`, which need not name a
- * package: Bun reads it for the file's module kind, and for whether a
- * CommonJS file's `__esModule` marker counts ({@link commonJsObjectModule}).
+ * The `type` of the `package.json` nearest `modulePath` that parses as an
+ * object, which need not name a package: Bun reads it for the file's module
+ * kind, and for whether a CommonJS file's `__esModule` marker counts
+ * ({@link commonJsObjectModule}). A nearer manifest that cannot be read or
+ * parsed, or holds no object, is passed over; a parsed object with no `type`,
+ * or another value, is still the boundary and gives none.
  */
 function nearestPackageType(modulePath: string): "module" | "commonjs" | undefined {
-	const packageRoot = findPackageRoot(modulePath);
-	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
-	return manifest?.type === "module" || manifest?.type === "commonjs" ? manifest.type : undefined;
+	let root = findPackageRoot(modulePath);
+	while (root !== null) {
+		const manifest = readPackageManifest(root);
+		if (manifest) return manifest.type === "module" || manifest.type === "commonjs" ? manifest.type : undefined;
+		root = path.dirname(root) === root ? null : findPackageRoot(root);
+	}
+	return undefined;
 }
 
 /** A contextual source decision, with no runtime key or other load's record as an input. */
@@ -4716,9 +4764,9 @@ function resolveExtensionBareDependency(specifier: string, importerPath: string)
 	const cacheKey = `${specifier}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = bareDependencyResolutionCache.get(cacheKey);
 	if (cached !== undefined) return cached;
-	const resolved = resolveExtensionBareDependencyUncached(specifier, importerPath);
-	bareDependencyResolutionCache.set(cacheKey, resolved);
-	return resolved;
+	return cacheUnlessFailed(bareDependencyResolutionCache, cacheKey, () =>
+		resolveExtensionBareDependencyUncached(specifier, importerPath),
+	);
 }
 
 function resolveExtensionBareDependencyUncached(specifier: string, importerPath: string): string | null {
@@ -4757,9 +4805,9 @@ function resolveExtensionNativeAddon(specifier: string, importerPath: string): s
 	const cacheKey = `${specifier}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = nativeAddonResolutionCache.get(cacheKey);
 	if (cached !== undefined) return cached;
-	const resolved = resolveExtensionNativeAddonUncached(specifier, importerPath);
-	nativeAddonResolutionCache.set(cacheKey, resolved);
-	return resolved;
+	return cacheUnlessFailed(nativeAddonResolutionCache, cacheKey, () =>
+		resolveExtensionNativeAddonUncached(specifier, importerPath),
+	);
 }
 
 function resolveExtensionNativeAddonUncached(specifier: string, importerPath: string): string | null {
@@ -4791,9 +4839,9 @@ function resolveExtensionBareRequire(specifier: string, importerPath: string): s
 	const cacheKey = `${specifier}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = bareRequireResolutionCache.get(cacheKey);
 	if (cached !== undefined) return cached;
-	const resolved = resolveExtensionBareRequireUncached(specifier, importerPath);
-	bareRequireResolutionCache.set(cacheKey, resolved);
-	return resolved;
+	return cacheUnlessFailed(bareRequireResolutionCache, cacheKey, () =>
+		resolveExtensionBareRequireUncached(specifier, importerPath),
+	);
 }
 
 function resolveExtensionBareRequireUncached(specifier: string, importerPath: string): string | null {
@@ -4935,7 +4983,7 @@ function resolveGraphImport(specifier: string, importerPath: string): string | n
 		}
 	}
 	if (specifier.startsWith("#")) {
-		return packageImportPath(specifier, resolvePackageImportSpecifier(specifier, importerPath));
+		return packageImportPath(resolvePackageImportSpecifier(specifier, importerPath));
 	}
 	if (isAbsoluteOrFileUrlSpecifier(specifier)) {
 		return resolveAbsoluteOrFileUrlImport(specifier, importerPath);
@@ -5209,12 +5257,17 @@ async function moduleRequiresNativeAddonUncached(modulePath: string): Promise<bo
 	} catch {
 		return false;
 	}
+	const failures = failedAdvisoryLookups;
+	let requires = false;
 	for (const reference of getExtensionSourceAnalysis(source, modulePath).references) {
 		if (reference.kind === "require" && resolveExtensionNativeAddon(reference.specifier, modulePath)) {
-			return true;
+			requires = true;
+			break;
 		}
 	}
-	return false;
+	// An answer worked out while a lookup failed is not kept ({@link cacheUnlessFailed}).
+	if (failedAdvisoryLookups !== failures) nativeAddonRequireScanCache.delete(modulePath);
+	return requires;
 }
 
 // Hooks are permanent and contain no walk-local ownership. Every keyed serve
@@ -6012,15 +6065,20 @@ function selectUnownedLoad(modulePath: string): LegacyPiLoad | undefined {
 	return earliestLoadByPath.get(modulePath);
 }
 
-/** Resolve symlinks in a path, falling back to the input if realpath fails. */
+/**
+ * Resolve symlinks in a path, falling back to the input if realpath fails.
+ * Only a resolved path is remembered: a missing path, which keeps its own
+ * spelling, is resolved again next time, as it may exist then.
+ */
 function realpathOrSelf(p: string): string {
 	const cached = realpathCache.get(p);
 	if (cached !== undefined) return cached;
-	let resolved = p;
+	let resolved: string;
 	try {
 		resolved = fs.realpathSync.native(p);
 	} catch {
-		// A missing path keeps its own spelling.
+		failedAdvisoryLookups++;
+		return p;
 	}
 	realpathCache.set(p, resolved);
 	// A real path is its own real path.
@@ -6398,7 +6456,6 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				} else if (specifier.startsWith("#")) {
 					spelling = "imports";
 					candidate = packageImportPath(
-						specifier,
 						resolvePackageImportSpecifier(
 							specifier,
 							origin,
@@ -6419,7 +6476,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 					continue;
 				}
 			} catch {
-				// Unresolved and excluded specifiers keep Bun's runtime error.
+				// An unresolved specifier keeps Bun's runtime error.
 				continue;
 			}
 			if (!candidate || !hasSourceModuleExtension(candidate)) continue;
@@ -6497,12 +6554,14 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				}
 				throw error;
 			}
-			// The native exception for an ES file's require of a CommonJS package
-			// does not cover a non-package reach through another graph file's
-			// exported require: that exporter's target and child closure stay in
-			// the graph, as a package dependency unless an own path reaches it.
+			// An ES file's require of a CommonJS file stays native, as Bun's own,
+			// unless the file reaches a graph file ({@link commonJsFilesReachingGraph}).
+			// Two reaches are outside that exception: a relative require, which
+			// discovers an extension-own file, and a non-package reach through
+			// another graph file's exported require, whose target and child closure
+			// stay in the graph, as a package dependency unless an own path reaches it.
 			const ownsCommonJsTarget =
-				(sourceIsCommonJs || (reference.base !== undefined && spelling !== "package")) &&
+				(sourceIsCommonJs || spelling === "relative" || (reference.base !== undefined && spelling !== "package")) &&
 				(!ownsOnlyReachingCommonJs || isGraphModule(target));
 			const needsNativeAddonRewrite =
 				isRequired && targetIsCommonJs && !ownsCommonJsTarget && (await moduleRequiresNativeAddon(target));
@@ -6700,14 +6759,30 @@ function readGraphSourceSync(sourcePath: string, walk: ExtensionGraphSources | u
 	return walk ? walk.readSync(sourcePath) : readSourceSync(sourcePath);
 }
 
-/** Inspect this record's served shape, not another context's source or a later disk edit. */
-function recordExportsDefault(sourcePath: string, key: string): boolean {
+/**
+ * The default shape of the record `key` of `sourcePath`, from that record's
+ * own facts, never another context's source or a later disk edit: an ES
+ * record's namespace; a context's CommonJS record, which has the default that
+ * Bun gives a CommonJS module unless its body is native-empty
+ * ({@link serveGraphCommonJsModule}); another loaded CommonJS record; the
+ * shape saved when the key was served; else the source that the key will
+ * serve. Undefined when that source cannot be read or scanned: no valid shape
+ * exists, and the import of the record fails as Bun fails it.
+ */
+function recordExportsDefault(sourcePath: string, key: string): boolean | undefined {
 	const record = bunRequireCacheOf()[key];
 	if (record && isEsModuleRecord(record)) return "default" in record.exports;
+	const { rank } = splitLoadKey(key);
+	const commonJs = rank === null ? undefined : legacyPiLoads.get(rank)?.commonJs.modules.get(sourcePath);
+	if (commonJs) return !commonJs.nativeEmpty;
+	if (record && !isUnloadedRequireRecord(record)) return true;
 	const served = servedDefaultExports.get(key);
 	if (served !== undefined) return served;
-	const walk = pendingGraphSources.get(key);
-	return exportsDefault(sourcePath, readGraphSourceSync(sourcePath, walk));
+	try {
+		return exportsDefault(sourcePath, readGraphSourceSync(sourcePath, pendingGraphSources.get(key)));
+	} catch {
+		return undefined;
+	}
 }
 
 /** Re-export native live bindings and TLA state without evaluating another copy of the file. */
@@ -6717,7 +6792,9 @@ function serveReexport(
 	targetCacheKey = target,
 ): { contents: string; loader: "js" } {
 	const hasDefault = recordExportsDefault(served.sourcePath, targetCacheKey);
-	if (!servedDefaultExports.has(served.servedPath)) servedDefaultExports.set(served.servedPath, hasDefault);
+	if (hasDefault !== undefined && !servedDefaultExports.has(served.servedPath)) {
+		servedDefaultExports.set(served.servedPath, hasDefault);
+	}
 	const key = JSON.stringify(target);
 	return {
 		contents: `export * from ${key};${hasDefault ? `\nexport { default } from ${key};` : ""}`,
@@ -6725,13 +6802,37 @@ function serveReexport(
 	};
 }
 
-/** Consume only this record's snapshot. A settled, never-served lazy record reads disk. */
+/**
+ * Consume only this record's snapshot. A settled, never-served lazy record
+ * reads disk. A file that can no longer be read, or whose text no longer
+ * parses, has no shape: Bun reads or parses it itself, and its failure is the
+ * import's, as for a native import.
+ */
 function serveGraphSourceModule(served: ServedGraphModule) {
 	const walk = pendingGraphSources.get(served.servedPath);
 	pendingGraphSources.delete(served.servedPath);
-	const raw = readGraphSourceSync(served.sourcePath, walk);
+	let raw: string;
+	try {
+		raw = readGraphSourceSync(served.sourcePath, walk);
+	} catch {
+		// Re-export the file under a native key, which no code hook serves
+		// ({@link NATIVE_ASSET_QUERY}), with this record's own query: Bun reads
+		// the file itself and fails the import as it fails a native one.
+		const query = served.servedPath.slice(served.sourcePath.length + 1);
+		const native = `${stripWindowsExtendedLengthPathPrefix(served.sourcePath)}?${NATIVE_ASSET_QUERY}=source`;
+		const nativeKey = JSON.stringify(query ? `${native}&${query}` : native);
+		return { contents: `export * from ${nativeKey};`, loader: "js" as const };
+	}
+	const loader = getLoader(served.sourcePath);
 	const tags = served.load ? graphSpecifierTags(served.load, served.sourcePath) : OWNER_FREE_TAGS;
-	const contents = rewriteLegacyExtensionSource(raw, served.sourcePath, tags, walk);
+	let contents: string;
+	try {
+		contents = rewriteLegacyExtensionSource(raw, served.sourcePath, tags, walk);
+	} catch (error) {
+		// Text that does not parse is served as read: Bun parses it and reports its own error.
+		if (error instanceof Error && error.cause instanceof SyntaxError) return { contents: raw, loader };
+		throw error;
+	}
 	if (!servedDefaultExports.has(served.servedPath)) {
 		try {
 			servedDefaultExports.set(served.servedPath, exportsDefault(served.sourcePath, raw));
@@ -6739,7 +6840,7 @@ function serveGraphSourceModule(served: ServedGraphModule) {
 			// Bun reports the compilation error; no default shape is published.
 		}
 	}
-	return { contents, loader: getLoader(served.sourcePath) };
+	return { contents, loader };
 }
 
 /** Whether `value` is an object or a function: a value that a `WeakMap` can key. */
