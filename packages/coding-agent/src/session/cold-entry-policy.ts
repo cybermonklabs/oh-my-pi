@@ -320,6 +320,8 @@ function coreCarryCustomTypes(): ReadonlySet<string> {
 		"hindsight_append",
 		"hindsight_retain_pending",
 		"hindsight_append_pending",
+		// `core.memory-transcript` folds each Mnemopi retain cursor into its state (`mnemopiCursors`).
+		"mnemopi_retain_cursor",
 		MEMORY_RECALL_ENTRY_TYPE,
 		MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 		MEMORY_RECALL_MESSAGE_TYPE,

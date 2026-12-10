@@ -136,6 +136,12 @@ export const MNEMOPI_RETAIN_CURSOR_ENTRY_TYPE = "mnemopi_retain_cursor";
 export const MEMORY_TRANSCRIPT_RANGE_LIMIT = 16 * 1024 * 1024;
 /** Coalesce adjacent named lines only, not unrelated history between them. */
 export const MEMORY_TRANSCRIPT_RANGE_GAP = 0;
+/**
+ * Why a first append is refused when its window holds a call that a record's trimmed tool results cannot answer
+ * ({@link MemoryTranscriptState.toolResultsKept}). The operation then reads the whole transcript once, and the session
+ * manager counts that read under this refusal's message (`SessionManager.historyFallbacks`).
+ */
+export const FIRST_APPEND_PAST_KEPT_RESULTS = "a first append whose window reaches past the record's kept tool results";
 
 export interface MemoryTranscriptItem {
 	order: number;
@@ -181,8 +187,17 @@ export interface MemoryTranscriptState {
 	claimsTrimmed: boolean;
 	items: Record<string, MemoryTranscriptItem>;
 	mutations: MemoryMutation[];
+	/** Each tool call's newest result by its call id: what a first append reads for a call of its window. */
 	toolResults: Record<string, string>;
+	/** False once a bound ran with append mode off: the map is then empty, and every first append is refused. */
 	toolResultsComplete: boolean;
+	/**
+	 * Set once a bound dropped a tool result ({@link trimToolResults}). `toolResults` then answers, by a call's newest
+	 * result or by having none, only the calls of replies at file orders from `reach` (the first-append reach a bound
+	 * kept, the largest of them) up to `until` (the first file order the first trimming bound did not fold). A first
+	 * append whose window holds any other call with no result here is refused ({@link FIRST_APPEND_PAST_KEPT_RESULTS}).
+	 */
+	toolResultsKept?: { reach: number; until: number };
 	claims: MemoryClaim[];
 	/** Persisted cursors are metadata only; runtime reads still restore the authoritative bank cursor. */
 	mnemopiCursors: Record<string, number>;
@@ -358,8 +373,63 @@ export function memoryTranscriptBodyDigest(entry: SessionEntry): string {
 	return new Bun.CryptoHasher("sha256").update(serialized).digest("hex");
 }
 
-/** Keep body-free provenance for the bounded journal and for the claims/results its reads can name. */
-function boundTranscriptItems(source: MemoryTranscriptState, bounded: MemoryTranscriptState): MemoryTranscriptState {
+/** The tool call ids of a reply, whole or as a frame ({@link MessageFrameData.toolCalls}); none for any other entry. */
+function toolCallsOf(entry: SessionEntry): string[] {
+	const frame = messageFrameOf(entry);
+	if (frame) return frame.toolCalls ?? [];
+	return entry.type === "message" && entry.message.role === "assistant"
+		? entry.message.content.filter(block => block.type === "toolCall").map(block => block.id)
+		: [];
+}
+
+/**
+ * Bound `bounded.toolResults` to the results a first append can name from the record. The result of call `C` stays
+ * where it is a frame of the bounded journal (`framed`), or where a reply at or after `reach` calls `C`. `reach` is
+ * the first-append reach at this bound, the oldest of the last `everyNTurns` user turns: the same index for every
+ * scope without a position. Every other result is dropped, and the map is marked trimmed with the file orders whose
+ * calls it still answers ({@link MemoryTranscriptState.toolResultsKept}). A later bound narrows that range, never
+ * widens it: a result dropped before cannot come back.
+ */
+function trimToolResults(
+	source: MemoryTranscriptState,
+	bounded: MemoryTranscriptState,
+	reach: number,
+	framed: ReadonlySet<string>,
+): void {
+	const { journal, orders } = source;
+	const calls = new Set<string>();
+	for (let index = reach; index < journal.length; index++) {
+		for (const call of toolCallsOf(journal[index]!)) calls.add(call);
+	}
+	const kept: Record<string, string> = Object.create(null);
+	let dropped = false;
+	for (const [call, id] of Object.entries(source.toolResults)) {
+		if (!framed.has(id) && !calls.has(call)) {
+			dropped = true;
+			continue;
+		}
+		Object.defineProperty(kept, call, { value: id, enumerable: true, writable: true, configurable: true });
+	}
+	bounded.toolResults = kept;
+	if (!dropped) return;
+	const reachOrder = reach < journal.length ? orders[reach]! : source.nextOrder;
+	const prior = source.toolResultsKept;
+	bounded.toolResultsKept = {
+		reach: Math.max(prior?.reach ?? reachOrder, reachOrder),
+		until: prior?.until ?? source.nextOrder,
+	};
+}
+
+/**
+ * Keep body-free provenance for the bounded journal and for the claims/results its reads can name. With append mode
+ * on, the tool results are those of {@link trimToolResults} at the first-append reach `reach`; with it off, none.
+ * A prune or patch record stays only while it names a kept id.
+ */
+function boundTranscriptItems(
+	source: MemoryTranscriptState,
+	bounded: MemoryTranscriptState,
+	reach: number,
+): MemoryTranscriptState {
 	const bodyIds = new Set<string>();
 	for (const entry of bounded.journal) {
 		if (
@@ -370,9 +440,12 @@ function boundTranscriptItems(source: MemoryTranscriptState, bounded: MemoryTran
 		)
 			bodyIds.add(entry.id);
 	}
-	if (!memoryTranscriptSettings().appendEnabled) {
+	if (memoryTranscriptSettings().appendEnabled) {
+		trimToolResults(source, bounded, reach, bodyIds);
+	} else {
 		bounded.toolResults = Object.create(null);
 		bounded.toolResultsComplete = false;
+		delete bounded.toolResultsKept;
 	}
 	for (const id of Object.values(bounded.toolResults)) bodyIds.add(id);
 	for (const claim of bounded.claims) bodyIds.add(claim.id);
@@ -449,9 +522,12 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 	const lastTurns = settings.everyNTurns + settings.overlapTurns;
 	const userMessage = (index: number) => isUserMessageAt(journal, index);
 	const userTurn = (index: number) => countsAsUserTurn(journal[index]!);
+	// Where a first append's window starts: every scope without a position reads from here, so the tool results kept
+	// for such appends are bounded by it too ({@link trimToolResults}).
+	const reach = nthFromEnd(journal, settings.everyNTurns, userTurn);
 	let start = Math.min(
 		nthFromEnd(journal, lastTurns + 1, userMessage),
-		nthFromEnd(journal, settings.everyNTurns, userTurn),
+		reach,
 		nthFromEnd(journal, settings.recallTurns, userMessage),
 	);
 	if (settings.mnemopiEnabled) {
@@ -506,7 +582,7 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 		}
 	}
 	if (start === 0)
-		return boundTranscriptItems(state, { ...state, journal: journal.map(frameOf), frames: journal.length });
+		return boundTranscriptItems(state, { ...state, journal: journal.map(frameOf), frames: journal.length }, reach);
 	let userTurnsBefore = state.userTurnsBefore;
 	let documentTimeBefore = state.documentTimeBefore;
 	let claimsTrimmed = state.claimsTrimmed;
@@ -529,16 +605,20 @@ function boundMemoryTranscript(state: MemoryTranscriptState): MemoryTranscriptSt
 		if (entry.type === "custom" && entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE) claimsTrimmed = true;
 	});
 	const picked = kept.length - (journal.length - start);
-	return boundTranscriptItems(state, {
-		...state,
-		journal: kept,
-		orders: keptOrders,
-		frames: kept.length,
-		bound: picked,
-		userTurnsBefore,
-		...(documentTimeBefore !== undefined && { documentTimeBefore }),
-		claimsTrimmed,
-	});
+	return boundTranscriptItems(
+		state,
+		{
+			...state,
+			journal: kept,
+			orders: keptOrders,
+			frames: kept.length,
+			bound: picked,
+			userTurnsBefore,
+			...(documentTimeBefore !== undefined && { documentTimeBefore }),
+			claimsTrimmed,
+		},
+		reach,
+	);
 }
 
 /** Index of the newest pending record of `scope` whose last entry `journal` holds, as `newestPendingRecord` finds it. */
@@ -785,7 +865,13 @@ function transcriptBodyPlan(state: MemoryTranscriptState, query: MemoryTranscrip
 	return { needed, firstAppendFrom };
 }
 
-/** Ancillary bodies are selected from ids/flags captured in the record, never discovered by a storage scan. */
+/**
+ * Ancillary bodies are selected from ids/flags captured in the record, never discovered by a storage scan. A first
+ * append reads each call of its window's replies by `toolResults`. Where a bound trimmed that map, a call it holds no
+ * result for is answered (it has none) only in a reply whose file order the map still answers
+ * ({@link MemoryTranscriptState.toolResultsKept}); any other such call may have lost its result to the trim, and the
+ * read is refused ({@link FIRST_APPEND_PAST_KEPT_RESULTS}), so the operation answers from a whole read.
+ */
 function extraBodyIds(
 	state: MemoryTranscriptState,
 	query: MemoryTranscriptQuery,
@@ -795,17 +881,16 @@ function extraBodyIds(
 	if (query.resolveAppendResults && firstAppendFrom !== undefined) {
 		if (!state.toolResultsComplete)
 			throw pastReducerBound(memoryTranscriptReducer, "an append whose result index is incomplete");
+		const kept = state.toolResultsKept;
 		for (let index = firstAppendFrom; index < state.journal.length; index++) {
-			const entry = state.journal[index]!;
-			const frame = messageFrameOf(entry);
-			const calls =
-				frame?.toolCalls ??
-				(entry.type === "message" && entry.message.role === "assistant"
-					? entry.message.content.filter(block => block.type === "toolCall").map(block => block.id)
-					: []);
+			const calls = toolCallsOf(state.journal[index]!);
+			if (calls.length === 0) continue;
+			const order = state.orders[index]!;
+			const answered = kept === undefined || (order >= kept.reach && order < kept.until);
 			for (const call of calls) {
 				const id = state.toolResults[call];
 				if (typeof id === "string") ids.add(id);
+				else if (!answered) throw pastReducerBound(memoryTranscriptReducer, FIRST_APPEND_PAST_KEPT_RESULTS);
 			}
 		}
 	}
@@ -951,7 +1036,8 @@ export const memoryTranscriptReducer: SessionReducer<
 	MemoryTranscriptQuery
 > = {
 	id: "core.memory-transcript",
-	version: 4,
+	// 5: a bound trims the tool results to what a first append can name and marks the map (`toolResultsKept`).
+	version: 5,
 	scope: "file",
 	retains:
 		"by id and without their bodies, the messages and Hindsight records from each scope's retain position entry " +
@@ -1138,6 +1224,10 @@ export const memoryTranscriptReducer: SessionReducer<
 		isRecord(state.toolResults) &&
 		Object.values(state.toolResults).every(id => typeof id === "string") &&
 		typeof state.toolResultsComplete === "boolean" &&
+		(state.toolResultsKept === undefined ||
+			(isRecord(state.toolResultsKept) &&
+				Number.isSafeInteger(state.toolResultsKept.reach) &&
+				Number.isSafeInteger(state.toolResultsKept.until))) &&
 		Array.isArray(state.claims) &&
 		state.claims.every(
 			claim =>

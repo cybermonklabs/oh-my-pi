@@ -44,9 +44,21 @@ export const RESUME_RECORD_WINDOW_ENTRY_BYTES = 128;
  * an entry measured over that range), and `core.usage` stores each usage origin in at most `USAGE_ORIGIN_STORED_BYTES`
  * (session-usage.ts), about half the entries being replies or side calls. `core.turn-persistence`'s two fixed-size
  * filters grow as they fill, up to `TURN_PERSISTENCE_STORED_MAX_BYTES` (turn-persistence.ts): one fixed allowance for
- * the record, not a cost per entry.
+ * the record, not a cost per entry. Hindsight `append` claims are not counted here: they have their own figure,
+ * {@link RESUME_RECORD_APPEND_CLAIM_BYTES}.
  */
 export const RESUME_RECORD_PRE_CUT_ENTRY_BYTES = 6;
+
+/**
+ * Most bytes a record grows by for each Hindsight `append` claim before its cut. A replace of an append document
+ * sends the text of every claim of that document, so `core.memory-transcript` keeps every claim: its id, scope and
+ * document in the state's claim list, and an item of its file order, stored line range and 64-hex effective-body
+ * digest (`boundTranscriptItems`, hindsight/memory-transcript.ts). The digest is 32 bytes no compression removes, and
+ * the state is stored as base64. A session in `append` mode therefore grows by this much for each append it makes, on
+ * top of {@link RESUME_RECORD_PRE_CUT_ENTRY_BYTES} for each entry. Measured: about 82 bytes each, over the 643 appends
+ * from 1,000 to 10,000 entries before the cut.
+ */
+export const RESUME_RECORD_APPEND_CLAIM_BYTES = 96;
 
 /** What {@link buildResumeRecord} reads. */
 export interface ResumeRecordSource {

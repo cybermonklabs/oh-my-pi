@@ -692,8 +692,8 @@ describe("a resume record with Hindsight retaining every turn and no overlap tur
 		const now = Date.now();
 		const full = fullReadSessionReducer(memoryTranscriptReducer, s.getEntries(), s.getBranch(), now, query);
 		expect(full.retained).toEqual({ entryId: a1, start: false });
-		// Version 4 refuses the record: a resume from it gets the typed error, never an answer from its state, and the
-		// session manager, which holds every entry, answers from all of them.
+		// This version refuses the version 2 record: a resume from it gets the typed error, never an answer from its
+		// state, and the session manager, which holds every entry, answers from all of them.
 		expect(readResumeRecord(s.getEntry(second) as CompactionEntry, s.getSessionId())).toBeUndefined();
 		expect(() => resumedRead(s, second, query, entriesReader(s.getEntries()))).toThrow(SessionHistoryNotLoadedError);
 		expect(s.readReducer(memoryTranscriptReducer, query, now)).toEqual(full);

@@ -7,6 +7,7 @@ import {
 	persistAppendMarker,
 } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import {
+	FIRST_APPEND_PAST_KEPT_RESULTS,
 	MEMORY_TRANSCRIPT_RANGE_LIMIT,
 	memoryTranscriptReducer,
 	memoryTranscriptBodyDigest,
@@ -31,6 +32,7 @@ import {
 	decodeReducerState,
 	encodeReducerState,
 	fullReadSessionReducer,
+	pastReducerBound,
 	readSessionReducer,
 	registerSessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
@@ -277,7 +279,7 @@ async function fixture(engine: Engine, mutation?: Mutation): Promise<Fixture> {
 }
 
 async function pair(
-	data: Fixture,
+	data: Pick<Fixture, "dir" | "file" | "bytes">,
 	store: MemoryWindowStore,
 ): Promise<{ partial: SessionManager; full: SessionManager }> {
 	await installMemoryTranscript(store, data.bytes);
@@ -410,6 +412,120 @@ async function reader(engine: Engine, manager: SessionManager, data: Fixture) {
 		queries: () => query.mock.calls.map(([, text]) => text),
 		transcripts: () => bank.retains.map(request => request.transcript),
 	};
+}
+
+/**
+ * The global settings of the reused-call session: append mode, a first append's 2 turns, no overlap, and a recall
+ * query of 4 turns, which makes the record keep 2 turns before the first-append reach.
+ */
+const REUSED_CALL_SETTINGS = {
+	...settingsFor("hindsight-append"),
+	"hindsight.recallContextTurns": 4,
+	"mnemopi.recallContextTurns": 4,
+};
+
+interface ReusedCallFixture extends Pick<Fixture, "dir" | "file" | "bytes" | "compaction"> {
+	/** Turn 1's result of `call-a`, which names `out-a.ts`. */
+	resultA: string;
+	/** Turn 2's result of `call-b`, which names `out-b.ts`. */
+	resultB: string;
+}
+
+/**
+ * Seven turns under {@link REUSED_CALL_SETTINGS}, with no retain yet, and a compaction that keeps turn 7 on. Turns 1
+ * and 2 each `write` a file, under the call ids `call-a` and `call-b`, whose results name `out-a.ts` and `out-b.ts`.
+ * Turn 4 calls `call-b` again and turn 6 calls `call-a` again, neither with a result, as an interrupted call leaves
+ * it, so a whole read gives each of them its call's earlier result. The record keeps turns 3 on, and its first-append
+ * reach is turn 5: it keeps `call-a`'s result, which turn 6 names at the reach or after it, and drops `call-b`'s, which
+ * only turn 4, before the reach, names.
+ */
+async function reusedCallFixture(): Promise<ReusedCallFixture> {
+	resetSettingsForTest();
+	await Settings.init({ agentDir: directory().path(), inMemory: true, overrides: REUSED_CALL_SETTINGS });
+	const dir = directory();
+	const storage = new FileSessionStorage();
+	const manager = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
+	manager.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read", "write"] });
+	manager.appendModelChange("anthropic/claude-sonnet-4-6");
+	// These bytes precede every window: a whole read reads them, a range read never does.
+	for (let index = 0; index < 4; index++)
+		manager.appendCustomEntry("test.memory-window-padding", { value: "x".repeat(400_000) });
+	/**
+	 * Turn `number`: its question and a `write` of `target` under `callId`; with `resolvedPath`, the call's result,
+	 * which names that file, and the answer; without it neither, as an interrupted call leaves it. The result's id.
+	 */
+	const writeTurn = (number: number, callId: string, target: string, resolvedPath?: string) => {
+		manager.appendMessage({ role: "user", content: question(number), timestamp: Date.now() });
+		manager.appendMessage(
+			assistantMessage([{ type: "toolCall", id: callId, name: "write", arguments: { path: target } }], "toolUse"),
+		);
+		if (resolvedPath === undefined) return undefined;
+		const result = manager.appendMessage({
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "write",
+			content: [{ type: "text", text: "written" }],
+			details: { resolvedPath },
+			isError: false,
+			timestamp: Date.now(),
+		});
+		manager.appendMessage(assistantMessage([{ type: "text", text: `answer ${number}` }], "stop"));
+		return result;
+	};
+	const resultA = writeTurn(1, "call-a", "/work/first-a.ts", "/work/out-a.ts")!;
+	const resultB = writeTurn(2, "call-b", "/work/first-b.ts", "/work/out-b.ts")!;
+	turn(manager, 3);
+	writeTurn(4, "call-b", "/work/again-b.ts");
+	turn(manager, 5);
+	writeTurn(6, "call-a", "/work/again-a.ts");
+	const kept = turn(manager, 7);
+	await manager.flush();
+	const id = manager.appendCompaction("summary before turn seven", undefined, kept.user, 100);
+	await manager.flush();
+	const compaction = manager.getEntry(id);
+	const file = manager.getSessionFile();
+	if (compaction?.type !== "compaction" || !file) throw new Error("Expected the reused-call session");
+	const bytes = await Bun.file(file).bytes();
+	await manager.close();
+	return {
+		dir,
+		file,
+		bytes,
+		compaction: JSON.parse(JSON.stringify(compaction)) as CompactionEntry,
+		resultA,
+		resultB,
+	};
+}
+
+/** A Hindsight `append` state over `manager` that retains to bank `bankId`, a scope no record names, every `everyNTurns` turns. */
+function appendProcess(manager: SessionManager, bankId: string, everyNTurns: number) {
+	const bank = new FakeBank();
+	const omp = new Process(
+		manager,
+		bank,
+		{
+			retainMode: "append",
+			retainEveryNTurns: everyNTurns,
+			retainOverlapTurns: 0,
+			recallContextTurns: 4,
+			recallMaxQueryChars: 100_000,
+		},
+		{ bankId },
+	);
+	cleanup.push(() => omp.state.dispose());
+	return {
+		retain: () => omp.state.maybeRetainOnAgentEnd(),
+		transcripts: () => bank.retains.map(request => request.transcript),
+	};
+}
+
+/** The memory operations' whole reads since `before` ({@link SessionManager.historyFallbacks}), by reason. */
+function fallbacksSince(before: Readonly<Record<string, number>>): Record<string, number> {
+	const since: Record<string, number> = {};
+	for (const [reason, count] of Object.entries(SessionManager.historyFallbacks)) {
+		if (count !== (before[reason] ?? 0)) since[reason] = count - (before[reason] ?? 0);
+	}
+	return since;
 }
 
 for (const kind of MEMORY_STORES) {
@@ -796,6 +912,101 @@ for (const kind of MEMORY_STORES) {
 			expect(
 				answer.recallMessages!.find(message => message.role === "user" && message.content === "forward U5 target"),
 			).toBeDefined();
+		});
+
+		it("a new scope's first append after the trim reads the kept result by its range, with no whole read, and answers as a full open does", async () => {
+			const data = await reusedCallFixture();
+			expect(data.compaction.resume).toBeDefined();
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			// Another bank: a scope no record names, whose first append reads the last 2 turns, from turn 6.
+			const actual = appendProcess(partial, "bank-b", 2);
+			const reference = appendProcess(full, "bank-b", 2);
+			await reference.retain();
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const warn = vi.spyOn(logger, "warn");
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const load = vi.spyOn(partial, "loadHistory");
+			await actual.retain();
+			expect(actual.transcripts()).toHaveLength(1);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			// Turn 6's call takes its result from turn 1, as a whole read gives it.
+			expect(actual.transcripts()[0]).toContain("out-a.ts");
+			// No whole read: the exact ranges of the window's older entries and of the kept result, and nothing else.
+			expect(chunks).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(defectCount(warn.mock.calls)).toBe(0);
+			expect(fallbacksSince(fallbacks)).toEqual({});
+			expect(ranges.mock.calls.reduce((sum, [, , bytes]) => sum + bytes, 0)).toBeLessThan(100_000);
+			expect(partial.isHistoryLoaded()).toBe(false);
+			// The trim kept the result turn 6 names at the reach, and the window read it by its own range; it dropped the
+			// result that only turn 4, before the reach, names.
+			const state = decodeReducerState(
+				data.compaction.resume!.reducers,
+				memoryTranscriptReducer.id,
+			) as MemoryTranscriptState;
+			expect(state.toolResultsKept).toBeDefined();
+			expect(state.toolResults["call-a"]).toBe(data.resultA);
+			expect(state.toolResults["call-b"]).toBeUndefined();
+			expect(state.items[data.resultB]).toBeUndefined();
+			const kept = state.items[data.resultA]!.line!;
+			expect(
+				ranges.mock.calls.some(
+					([, start, bytes]) => start <= kept.start && kept.start + kept.bytes <= start + bytes,
+				),
+			).toBe(true);
+		});
+
+		it("a first append under a larger cadence than the record's, past its kept results, reads the whole transcript once, then its next append no byte before the cut", async () => {
+			const data = await reusedCallFixture();
+			const store = await newStore(kind);
+			const { partial, full } = await pair(data, store);
+			// Another bank under 4 turns, twice the record's 2: its first append reads from turn 4, whose call of `call-b`
+			// the record no longer answers.
+			const actual = appendProcess(partial, "bank-c", 4);
+			const reference = appendProcess(full, "bank-c", 4);
+			await reference.retain();
+			const reason = pastReducerBound(memoryTranscriptReducer, FIRST_APPEND_PAST_KEPT_RESULTS).message;
+			const fallbacks = { ...SessionManager.historyFallbacks };
+			const warn = vi.spyOn(logger, "warn");
+			const chunks = vi.spyOn(store.storage, "readChunks");
+			const load = vi.spyOn(partial, "loadHistory");
+			await actual.retain();
+			// Exactly one whole read, in this one append, reported under its own reason.
+			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
+			expect(fallbacksSince(fallbacks)).toEqual({ [reason]: 1 });
+			expect(
+				warn.mock.calls.flatMap(([, detail]) =>
+					isRecord(detail) && detail.reducer === memoryTranscriptReducer.id ? [detail.reason] : [],
+				),
+			).toEqual([reason]);
+			// The document a full open gives: turn 4's call takes its result from turn 2.
+			expect(actual.transcripts()).toHaveLength(1);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[0]).toContain("out-b.ts");
+			expect(load).not.toHaveBeenCalled();
+			expect(partial.isHistoryLoaded()).toBe(false);
+			// The append left the scope its position: the next append reads no byte before the cut.
+			for (const number of [8, 9, 10, 11]) {
+				turn(partial, number);
+				turn(full, number);
+			}
+			await partial.flush();
+			await full.flush();
+			await reference.retain();
+			chunks.mockClear();
+			const ranges = vi.spyOn(store.storage, "readBytesRange");
+			const before = { ...SessionManager.historyFallbacks };
+			await actual.retain();
+			expect(actual.transcripts()).toHaveLength(2);
+			expect(actual.transcripts()).toEqual(reference.transcripts());
+			expect(actual.transcripts()[1]).toContain("answer 11");
+			expect(chunks).not.toHaveBeenCalled();
+			expect(ranges).not.toHaveBeenCalled();
+			expect(load).not.toHaveBeenCalled();
+			expect(fallbacksSince(before)).toEqual({});
+			expect(partial.isHistoryLoaded()).toBe(false);
 		});
 	});
 }

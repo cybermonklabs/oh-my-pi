@@ -1959,7 +1959,10 @@ export class SessionManager {
 	 * attempted after the ordinary prefix disagreed with its record. For tests and measurements of resume reads.
 	 */
 	static readonly transcriptLoads = { partial: 0, full: 0, history: 0, recovery: 0 };
-	/** Full-history retries by the reason the bounded reader could not answer. */
+	/**
+	 * Full-history retries by the reason the bounded reader could not answer, and memory operations' operation-local
+	 * whole reads by the reason their window was refused ({@link readReducerWindow}).
+	 */
 	static readonly historyFallbacks: Record<string, number> = {};
 
 	/**
@@ -8518,8 +8521,11 @@ export class SessionManager {
 	/**
 	 * A reducer operation's captured answer with older bodies and named mutations read only by exact stored byte
 	 * ranges into an operation-local map. Never mutates `#entries`, branch, index or history load state. Storage
-	 * failures throw `SessionHistoryNotLoadedError`; a record/transcript disagreement runs one operation-local full
-	 * read and reports the defect so no valid memory operation is permanently refused.
+	 * failures throw `SessionHistoryNotLoadedError`. A refused plan or read runs one operation-local full read instead
+	 * ({@link #memoryReducerFallback}), so no valid memory operation is permanently refused. Besides the first Hindsight
+	 * full-session retain ({@link readFullRetentionMessages}), these are the memory operations' whole reads: a
+	 * record/transcript disagreement, reported as a defect, and a Hindsight first append whose window reaches past the
+	 * tool results the record kept (`FIRST_APPEND_PAST_KEPT_RESULTS` in hindsight/memory-transcript.ts).
 	 */
 	async readReducerWindow<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
@@ -8732,8 +8738,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * The first Hindsight full-session retain is the one exception to the memory-window byte bound: its upsert needs
-	 * every message. Read the prefix once into this operation's own map, never into the manager, then use its cache.
+	 * The first Hindsight full-session retain is a deliberate exception to the memory-window byte bound: its upsert needs
+	 * every message. The other whole reads are {@link readReducerWindow}'s. Read the prefix once into this operation's
+	 * own map, never into the manager, then use its cache.
 	 * With the messages come the entries the manager holds (`residentTail`, from a partial open's cut on), the file
 	 * order of the first of them (`residentFrom`: the count of entries before the cut, which the history load checks)
 	 * and their messages' estimate versions (`messageVersions`), all taken before the read awaits, for the cache to
@@ -8803,7 +8810,11 @@ export class SessionManager {
 		return entries;
 	}
 
-	/** Record/transcript disagreement is a defect, not a permanent refusal of a valid memory operation. */
+	/**
+	 * One operation-local full read for a memory operation whose window was refused: a record/transcript disagreement is
+	 * a defect, not a permanent refusal of a valid memory operation. Each read counts in
+	 * {@link SessionManager.historyFallbacks} under its `reason`, the refusal's message.
+	 */
 	async #memoryReducerFallback<State, Answer, Query>(
 		reducer: SessionReducer<State, Answer, Query>,
 		query: Query,
@@ -8814,6 +8825,7 @@ export class SessionManager {
 		reason: string,
 		cache?: SessionReducerWindowCache,
 	): Promise<Answer> {
+		SessionManager.historyFallbacks[reason] = (SessionManager.historyFallbacks[reason] ?? 0) + 1;
 		logger.warn("Session memory window disagrees with transcript", {
 			reducer: reducer.id,
 			compactionId: history.compactionId,
