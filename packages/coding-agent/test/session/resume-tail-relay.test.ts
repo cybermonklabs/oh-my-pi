@@ -9,7 +9,14 @@ import { registerSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { deterministic, FullReadStorage, openAgentSession, REOPEN_IDS, user } from "./resume-tail-fixture";
+import {
+	deterministic,
+	FullReadStorage,
+	openAgentSession,
+	REOPEN_IDS,
+	user,
+	withoutResumeRecords,
+} from "./resume-tail-fixture";
 import { BOUNDED, FREE, longSession } from "./resume-record-relay-fixture";
 import { HOUR, type RelayReads, relayReads } from "./resume-record-relay-kinds";
 
@@ -104,7 +111,7 @@ describe("neutral relay readers through SDK hooks and the first request", () => 
 				[new FileSessionStorage(), false],
 				[new FullReadStorage(), true],
 			] as const) {
-				await Bun.write(file, bytes);
+				await Bun.write(file, full ? withoutResumeRecords(bytes) : bytes);
 				const reset = deterministic(REOPEN_IDS);
 				setSystemTime(new Date(NOW));
 				fullHistory = full;

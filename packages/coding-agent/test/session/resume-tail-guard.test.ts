@@ -34,6 +34,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
 import { fsError, installFullDisk, nextTurn } from "../helpers/refusing-session-stores";
 import type { ResumeHistoryObservation } from "./resume-tail-observer";
+import { semanticSessionValue, watchFullHistoryReads } from "./reducer-readers";
 import {
 	assistant,
 	damageOlderLines,
@@ -42,6 +43,7 @@ import {
 	generateEveryKindSession,
 	type OpenedSession,
 	openAgentSession,
+	openFullReference,
 	pathSince,
 	REOPEN_IDS,
 	recordsWithOffsets,
@@ -89,14 +91,42 @@ async function onBothPaths<T>(f: Fixture, feature: (opened: OpenedSession) => Pr
 	] as const) {
 		await Bun.write(f.file, f.bytes);
 		const undo = deterministic(REOPEN_IDS);
-		const opened = await openAgentSession(f.file, f.dir, storage);
+		const manager =
+			expected === "full"
+				? await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true })
+				: undefined;
+		const semantic = manager ? watchFullHistoryReads(manager) : undefined;
+		const opened = await openAgentSession(f.file, f.dir, storage, manager ? { sessionManager: manager } : {});
 		try {
 			expect(opened.path).toBe(expected);
 			expect(opened.manager.isHistoryLoaded()).toBe(expected === "full");
 			identities.push(JSON.stringify({ id: opened.manager.getSessionId(), header: opened.manager.getHeader() }));
 			results.push(await feature(opened));
+			semantic?.check();
+			if (manager) {
+				await manager.flush();
+				const file = manager.getSessionFile()!;
+				const oracle = await openFullReference(file, f.dir, await Bun.file(file).text());
+				try {
+					const leaf = manager.getLeafId();
+					if (leaf === null) oracle.resetLeaf();
+					else oracle.branch(leaf);
+					expect(semanticSessionValue(manager.getTree())).toEqual(semanticSessionValue(oracle.getTree()));
+					expect(semanticSessionValue(manager.getBranch())).toEqual(semanticSessionValue(oracle.getBranch()));
+					expect(semanticSessionValue(manager.snapshotForReplication().entries)).toEqual(
+						semanticSessionValue(oracle.snapshotForReplication().entries),
+					);
+					expect(manager.buildSessionContext({ transcript: true })).toEqual(
+						oracle.buildSessionContext({ transcript: true }),
+					);
+				} finally {
+					await oracle.close();
+				}
+				semantic?.check();
+			}
 			leaves.push(opened.manager.getLeafId());
 		} finally {
+			semantic?.restore();
 			await opened.close();
 			undo();
 		}

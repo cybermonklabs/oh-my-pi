@@ -29,7 +29,7 @@ import {
 	encodeReducerState,
 	readSessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	entryUsage,
 	type PackedOrigins,
@@ -41,6 +41,7 @@ import {
 import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
 import { installMemoryTranscript, MEMORY_STORES, memoryWindowStore } from "../helpers/memory-window-store";
 import { recordTail } from "./reducer-readers";
+import { openFullReference } from "./resume-tail-fixture";
 
 /** Entries that precede every cut: a resume reads a session of 1 MiB or more from its newest cut on. */
 const PADDING = "test.usage-origins-padding";
@@ -431,18 +432,15 @@ const SESSIONS: ReadonlyArray<readonly [string, () => Promise<Written>]> = [
 	],
 ];
 
-/** `data` opened from `kind` by its record, and the same bytes read whole from memory storage, which claims nothing. */
+/** `data` opened from `kind` by its record, and a full open of the same bytes ({@link openFullReference}). */
 async function openBoth(data: Written, kind: (typeof STORES)[number], bytes = data.bytes) {
 	const store = await memoryWindowStore(kind.kind, kind.url);
 	cleanup.push(() => store.close());
 	await installMemoryTranscript(store, bytes);
 	const opened = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
 	cleanup.push(() => opened.close());
-	const reference = new MemorySessionStorage();
-	await reference.writeText(data.file, new TextDecoder().decode(bytes));
-	const full = await SessionManager.open(data.file, data.dir.path(), reference, { suppressBreadcrumb: true });
+	const full = await openFullReference(data.file, data.dir.path(), bytes);
 	cleanup.push(() => full.close());
-	await full.loadHistory();
 	return { opened, full };
 }
 

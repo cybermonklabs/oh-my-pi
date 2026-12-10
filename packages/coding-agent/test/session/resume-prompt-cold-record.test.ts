@@ -21,9 +21,11 @@ import {
 	FullReadStorage,
 	type OpenedSession,
 	openAgentSession,
+	openFullReference,
 	REOPEN_IDS,
 	rewriteCompaction,
 	user,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
 const ROLE = "You review the parser changes of this repository.";
@@ -250,7 +252,8 @@ async function seedPrompts(dir: TempDir, shape: PromptsShape) {
 /**
  * Runs `run` on the session `bytes` hold, written to `file` and opened from `storage` as a resume opens it (file
  * storage from its newest compaction on, {@link FullReadStorage} whole), on the clock it was written on, with the
- * fixture's prompt inputs and `inputs`.
+ * fixture's prompt inputs and `inputs`. The whole open is a full open: it reads the bytes without their resume records
+ * ({@link withoutResumeRecords}), so no reader starts from a record.
  */
 async function reopen(
 	dir: TempDir,
@@ -260,7 +263,7 @@ async function reopen(
 	run: (opened: OpenedSession) => Promise<void>,
 	inputs: Partial<CreateAgentSessionOptions> = {},
 ): Promise<void> {
-	await Bun.write(file, bytes);
+	await Bun.write(file, storage instanceof FullReadStorage ? withoutResumeRecords(bytes) : bytes);
 	const reset = deterministic(REOPEN_IDS);
 	try {
 		const opened = await openAgentSession(
@@ -286,7 +289,7 @@ function endsWithReply(manager: SessionManager): boolean {
 	return entry?.type === "message" && entry.message.role === "assistant";
 }
 
-/** What a session file stores of its prompts, read whole ({@link storedOutcome}). */
+/** What a session file stores of its prompts, read by a full open of the file ({@link storedOutcome}). */
 interface StoredOutcome {
 	/** The newest prompt digest the branch records. */
 	recorded: string | undefined;
@@ -297,7 +300,7 @@ interface StoredOutcome {
 }
 
 async function storedOutcome(dir: TempDir, file: string): Promise<StoredOutcome> {
-	const manager = await SessionManager.open(file, dir.path(), new FullReadStorage(), { suppressBreadcrumb: true });
+	const manager = await openFullReference(file, dir.path(), await Bun.file(file).bytes());
 	try {
 		const branch = manager.getBranchView();
 		const recorded = manager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest;

@@ -5,8 +5,9 @@
  * plus the entries from its cut on with the reference; a read past what the record retains throws
  * `SessionHistoryNotLoadedError`, which {@link reducerAnswers} reports as {@link Fenced}.
  */
-import { expect } from "bun:test";
+import { expect, vi } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
+import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isEvalActivity } from "@oh-my-pi/pi-coding-agent/eval/state";
 import {
@@ -89,6 +90,7 @@ import {
 	hasConversationalHistory,
 	lastModelChangeRole,
 	SessionEntryIndex,
+	type SessionManager,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type AnySessionReducer,
@@ -98,6 +100,7 @@ import {
 	reducerResumeBase,
 	type SessionEntryReader,
 	type SessionReducer,
+	type SessionReducerWindowCache,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
 	promptDigestOfEntry,
@@ -112,6 +115,7 @@ import {
 	getTodoHudVisibility,
 	todoReducer,
 } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { structuredCloneDeep } from "@oh-my-pi/pi-utils";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
 
 /** The scopes, texts, digests and banks the generators write, and one each that they never write. */
@@ -617,6 +621,78 @@ function withoutResume(entry: SessionEntry): SessionEntry {
 	if (entry.type !== "compaction" || !("resume" in entry)) return entry;
 	const { resume: _resume, ...plain } = entry;
 	return plain;
+}
+
+/** Raw entry comparisons can also check their semantic content without a compaction's storage-only resume payload. */
+export function semanticSessionValue(value: unknown): unknown {
+	const text = JSON.stringify(value, (_key, item) =>
+		item?.type === "compaction" ? withoutResumeRecord(item) : item,
+	);
+	return text === undefined ? undefined : JSON.parse(text);
+}
+
+export interface FullHistoryReadChecks {
+	check(): void;
+	restore(): void;
+}
+
+/**
+ * Check the semantic reads of an independently opened whole-history manager without changing their returned answers.
+ * Each oracle folds its complete parsed entries from init, with every resume base removed, at the actual query's
+ * branch and time. This also checks reads after the operation writes another compaction. Assertions are deferred so
+ * a hook's error handler cannot swallow them; the caller checks before restoring the spy.
+ */
+export function watchFullHistoryReads(manager: SessionManager): FullHistoryReadChecks {
+	const read = manager.readReducer.bind(manager);
+	const differences: Array<{ reducer: string; actual: unknown; expected: unknown }> = [];
+	const checked: typeof manager.readReducer = <State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query?: Query,
+		now = Date.now(),
+		cache?: SessionReducerWindowCache,
+	): Answer => {
+		const entries = manager.getEntries().map(entry => withoutResumeRecord(entry) as SessionEntry);
+		const byId = new Map(entries.map(entry => [entry.id, entry]));
+		const path = manager.getBranch().map(entry => byId.get(entry.id)!);
+		let expected: unknown;
+		let refused = false;
+		try {
+			expected = fullReadSessionReducer(reducer, entries, path, now, query as Query);
+		} catch (error) {
+			expected = error;
+			refused = true;
+		}
+		const actual = read(reducer, query as Query, now, cache);
+		if (refused || !Bun.deepEquals(actual, expected)) {
+			differences.push({
+				reducer: reducer.id,
+				actual: structuredCloneDeep(actual),
+				expected: structuredCloneDeep(expected),
+			});
+		}
+		return actual;
+	};
+	const spy = vi.spyOn(manager, "readReducer").mockImplementation(checked);
+	return {
+		check() {
+			expect(differences, "semantic reads against the record-free full fold").toEqual([]);
+			for (const entry of manager.getEntries()) {
+				if (entry.type === "compaction" && entry.resume) {
+					compareRecordReads(
+						{
+							getEntries: () => manager.getEntries(),
+							getBranch: () => manager.getBranch(entry.id),
+							getEntry: id => manager.getEntry(id),
+							getSessionId: () => manager.getSessionId(),
+						},
+						entry.id,
+						"stored record against whole-history readers",
+					);
+				}
+			}
+		},
+		restore: () => spy.mockRestore(),
+	};
 }
 
 /** Independent full-history comparisons and record outcomes, by reducer/query answer. */

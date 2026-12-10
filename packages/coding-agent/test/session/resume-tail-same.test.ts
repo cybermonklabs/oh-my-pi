@@ -22,6 +22,7 @@ import {
 	registerFoldedCards,
 	REOPEN_IDS,
 	type NewestCompaction,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
 
@@ -74,7 +75,7 @@ describe("full-history reader answers through the real resumed SDK", () => {
 				[new FileSessionStorage(), false],
 				[new FullReadStorage(), true],
 			] as const) {
-				await Bun.write(fixture.file, bytes);
+				await Bun.write(fixture.file, full ? withoutResumeRecords(bytes) : bytes);
 				const reset = deterministic(REOPEN_IDS);
 				hooks = 0;
 				const before = { ...SessionManager.transcriptLoads };

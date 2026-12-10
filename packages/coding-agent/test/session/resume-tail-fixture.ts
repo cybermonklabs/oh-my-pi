@@ -10,6 +10,7 @@ import { setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -18,7 +19,11 @@ import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-
 import type { CompactionEntry, FileEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { registerSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -150,6 +155,47 @@ export const REOPEN_IDS = 0x100000;
 /** File storage that cannot read from an offset, so a resume of it reads every session whole, as memory storage. */
 export class FullReadStorage extends FileSessionStorage {}
 Object.defineProperty(FullReadStorage.prototype, "readChunks", { value: undefined });
+
+/**
+ * The session stored as `stored` with each compaction's resume record left out of its line. Opened whole, it has no
+ * record a reducer can start from (`reducerResumeBase` passes over a compaction without a `resume`), so every reducer
+ * read folds every entry from `init()`, and no bound applies: a full open, the reference a resume's answers must equal.
+ * A whole open of the stored bytes themselves is not one: it starts each reducer from the newest record's bounded
+ * state, so it gives what that record gives, a defect the record carries included. A line that is not a JSON object
+ * stays as it is, since a full open skips it as malformed.
+ */
+export function withoutResumeRecords(stored: Uint8Array | string): string {
+	const text = typeof stored === "string" ? stored : new TextDecoder().decode(stored);
+	return text
+		.split("\n")
+		.map(line => {
+			if (!line.startsWith("{") || !line.includes('"resume":')) return line;
+			let entry: FileEntry;
+			try {
+				entry = JSON.parse(line) as FileEntry;
+			} catch {
+				return line;
+			}
+			if (entry.type !== "compaction") return line;
+			const plain = withoutResumeRecord(entry);
+			return plain === entry ? line : JSON.stringify(plain);
+		})
+		.join("\n");
+}
+
+/**
+ * A full open of the session stored as `stored`, at `file` on memory storage, which claims no session id
+ * ({@link withoutResumeRecords}): every entry read whole, no record admitted, no bound applied.
+ */
+export async function openFullReference(
+	file: string,
+	dir: string,
+	stored: Uint8Array | string,
+): Promise<SessionManager> {
+	const storage = new MemorySessionStorage();
+	await storage.writeText(file, withoutResumeRecords(stored));
+	return SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
+}
 
 /** Usage whose cost is a binary fraction, so sums in any grouping are exact. */
 export function usage(input: number, cost: number): Usage {

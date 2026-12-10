@@ -12,6 +12,7 @@ import {
 	openAgentSession,
 	REOPEN_IDS,
 	user,
+	withoutResumeRecords,
 } from "./resume-tail-fixture";
 
 describe("message persistence after a partial resume", () => {
@@ -64,7 +65,7 @@ describe("message persistence after a partial resume", () => {
 			[new FileSessionStorage(), false],
 			[new FullReadStorage(), true],
 		] as const) {
-			await Bun.write(file, bytes);
+			await Bun.write(file, full ? withoutResumeRecords(bytes) : bytes);
 			// Released newest first, also when the open itself fails: the session closes before the reopen's fixed ids
 			// and clock are restored, as the fixture's other tests order it.
 			await using reopened = new AsyncDisposableStack();

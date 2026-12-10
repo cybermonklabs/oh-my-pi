@@ -12,6 +12,7 @@ import {
 	memoryTranscriptReducer,
 	memoryTranscriptBodyDigest,
 	memoryTranscriptSettings,
+	memoryTranscriptWindow,
 	readMemoryTranscript,
 	type MemoryTranscriptState,
 } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
@@ -37,7 +38,7 @@ import {
 	registerSessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { loadSessionReducers } from "@oh-my-pi/pi-coding-agent/session/session-reducer-loaders";
-import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistantMessage,
@@ -55,7 +56,7 @@ import {
 	type MemoryWindowStore,
 } from "../helpers/memory-window-store";
 import { entriesReader, recordTail } from "./reducer-readers";
-import { openAgentSession } from "./resume-tail-fixture";
+import { openAgentSession, openFullReference } from "./resume-tail-fixture";
 
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 registerCarryRule("test.memory-window-padding", "none");
@@ -285,13 +286,10 @@ async function pair(
 	await installMemoryTranscript(store, data.bytes);
 	const partial = await SessionManager.open(store.target, undefined, store.storage, { suppressBreadcrumb: true });
 	cleanup.push(() => partial.close());
-	// File storage allows one writer per session id in a process, so a file-backed reference that writes first would
-	// move the partial session's next write to a sibling. Memory storage reads the same bytes whole and claims nothing.
-	const reference = new MemorySessionStorage();
-	await reference.writeText(data.file, await Bun.file(data.file).text());
-	const full = await SessionManager.open(data.file, data.dir.path(), reference, { suppressBreadcrumb: true });
+	// The reference is a full open: every entry, no record, no bound. On memory storage it claims no session id, so it
+	// does not move the partial session's next write to a sibling, as a file-backed writer of the same id would.
+	const full = await openFullReference(data.file, data.dir.path(), await Bun.file(data.file).text());
 	cleanup.push(() => full.close());
-	await full.loadHistory();
 	expect(partial.isHistoryLoaded()).toBe(false);
 	return { partial, full };
 }
@@ -302,8 +300,23 @@ async function newStore(kind: (typeof MEMORY_STORES)[number]): Promise<MemoryWin
 	return store;
 }
 
+/** The warning a memory operation's whole read logs where the record disagrees with the transcript: a defect. */
+const DISAGREEMENT = "Session memory window disagrees with transcript";
+/** What a memory operation's whole read logs at info where its window reached past the record's bound, as planned. */
+const PLANNED_WHOLE_READ = "Session memory window past the record's bound: planned whole read";
+
+/** The reasons of the memory-transcript whole reads that `calls`, a logger spy's, logged under `message`. */
+function memoryReadReasons(calls: readonly (readonly unknown[])[], message?: string): unknown[] {
+	return calls.flatMap(([logged, detail]) =>
+		(message === undefined || logged === message) && isRecord(detail) && detail.reducer === memoryTranscriptReducer.id
+			? [detail.reason]
+			: [],
+	);
+}
+
+/** The record/transcript disagreements `calls`, a `logger.warn` spy's, logged: defects only. */
 function defectCount(calls: readonly (readonly unknown[])[]): number {
-	return calls.filter(([, detail]) => isRecord(detail) && detail.reducer === memoryTranscriptReducer.id).length;
+	return memoryReadReasons(calls, DISAGREEMENT).length;
 }
 
 interface MnemopiProcess {
@@ -548,11 +561,8 @@ for (const kind of MEMORY_STORES) {
 					// No backend range read, so indexed storage exposes none: no memory window can read a range.
 					expect(store.storage.readBytesRange).toBeUndefined();
 					const actual = await reader(engine, opened, data);
-					const full = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
-						suppressBreadcrumb: true,
-					});
+					const full = await openFullReference(data.file, data.dir.path(), data.bytes);
 					cleanup.push(() => full.close());
-					await full.loadHistory();
 					const reference = await reader(engine, full, data);
 					await reference.recall(PROMPT);
 					await reference.retain();
@@ -589,11 +599,8 @@ for (const kind of MEMORY_STORES) {
 				cleanup.push(() => partial.close());
 				const actual = await reader(engine, partial, data);
 				expect(store.counter.stop()).toEqual(baselineReads);
-				const full = await SessionManager.open(data.file, data.dir.path(), new FileSessionStorage(), {
-					suppressBreadcrumb: true,
-				});
+				const full = await openFullReference(data.file, data.dir.path(), data.bytes);
 				cleanup.push(() => full.close());
-				await full.loadHistory();
 				const reference = await reader(engine, full, data);
 				await reference.recall(PROMPT);
 				const ranges = vi.spyOn(store.storage, "readBytesRange");
@@ -630,6 +637,7 @@ for (const kind of MEMORY_STORES) {
 				const load = vi.spyOn(partial, "loadHistory");
 				const warn = vi.spyOn(logger, "warn");
 				const ranges = vi.spyOn(store.storage, "readBytesRange");
+				const fallbacks = { ...SessionManager.historyFallbacks };
 				store.counter.start(true);
 				await actual.retain();
 				const reads = store.counter.stop();
@@ -641,6 +649,7 @@ for (const kind of MEMORY_STORES) {
 				expect(reads.bytes).toBeLessThan(data.bytes.byteLength);
 				expect(load).not.toHaveBeenCalled();
 				expect(defectCount(warn.mock.calls)).toBe(0);
+				expect(fallbacksSince(fallbacks)).toEqual({});
 				expect(partial.isHistoryLoaded()).toBe(false);
 			});
 		}
@@ -700,12 +709,14 @@ for (const kind of MEMORY_STORES) {
 				const load = vi.spyOn(partial, "loadHistory");
 				const warn = vi.spyOn(logger, "warn");
 				await reference.force();
+				const fallbacks = { ...SessionManager.historyFallbacks };
 				await actual.force();
 				expect(actual.transcripts()).toEqual(reference.transcripts());
 				expect(actual.transcripts().join("\n")).toContain("question 3:");
 				expect(actual.position()).toBe(5);
 				expect(load).not.toHaveBeenCalled();
 				expect(defectCount(warn.mock.calls)).toBe(0);
+				expect(fallbacksSince(fallbacks)).toEqual({});
 				expect(partial.isHistoryLoaded()).toBe(false);
 			});
 		}
@@ -970,17 +981,16 @@ for (const kind of MEMORY_STORES) {
 			const reason = pastReducerBound(memoryTranscriptReducer, FIRST_APPEND_PAST_KEPT_RESULTS).message;
 			const fallbacks = { ...SessionManager.historyFallbacks };
 			const warn = vi.spyOn(logger, "warn");
+			const info = vi.spyOn(logger, "info");
 			const chunks = vi.spyOn(store.storage, "readChunks");
 			const load = vi.spyOn(partial, "loadHistory");
 			await actual.retain();
 			// Exactly one whole read, in this one append, reported under its own reason.
 			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
 			expect(fallbacksSince(fallbacks)).toEqual({ [reason]: 1 });
-			expect(
-				warn.mock.calls.flatMap(([, detail]) =>
-					isRecord(detail) && detail.reducer === memoryTranscriptReducer.id ? [detail.reason] : [],
-				),
-			).toEqual([reason]);
+			// A refusal past the record's bound, as planned: logged at info with its reason, and no warning at all.
+			expect(memoryReadReasons(info.mock.calls, PLANNED_WHOLE_READ)).toEqual([reason]);
+			expect(memoryReadReasons(warn.mock.calls)).toEqual([]);
 			// The document a full open gives: turn 4's call takes its result from turn 2.
 			expect(actual.transcripts()).toHaveLength(1);
 			expect(actual.transcripts()).toEqual(reference.transcripts());
@@ -1166,13 +1176,69 @@ describe("memory refusal and later delivery", () => {
 				query,
 			);
 			const warn = vi.spyOn(logger, "warn");
+			const info = vi.spyOn(logger, "info");
 			const chunks = vi.spyOn(store.storage, "readChunks");
 			const before = await store.storage.readText(store.target);
 			const actual = await readMemoryTranscript(partial, query);
 			expect(actual.recallMessages).toEqual(expected.recallMessages);
+			// A defect: the disagreement warning, once, and no planned whole read at info.
 			expect(defectCount(warn.mock.calls)).toBe(1);
+			expect(memoryReadReasons(info.mock.calls, PLANNED_WHOLE_READ)).toEqual([]);
 			expect(chunks.mock.calls.filter(([, from, view]) => from === 0 && view === "stored")).toHaveLength(1);
 			expect(await store.storage.readText(store.target)).toBe(before);
+			expect(partial.isHistoryLoaded()).toBe(false);
+		});
+	}
+
+	for (const refusal of [
+		{
+			kind: "admission",
+			message: "Session memory record admission changed: whole read",
+			reason: "record admission changed",
+		},
+		{
+			kind: "capability",
+			message: "Session memory range reader unavailable: whole read",
+			reason: "storage lacks an exact range reader",
+		},
+		{
+			kind: "byte-limit",
+			message: "Session memory ranges exceed read-byte limit: whole read",
+			reason: "memory ranges exceed byte limit",
+		},
+	] as const) {
+		it(`${refusal.kind} refusal logs its whole-read reason at info without reporting a transcript defect`, async () => {
+			const data = await fixture("mnemopi");
+			const store = await newStore({ kind: "file" });
+			const { partial, full } = await pair(data, store);
+			if (refusal.kind === "capability") {
+				Object.defineProperty(store.storage, "readBytesRange", { value: undefined, configurable: true });
+			}
+			const now = refusal.kind === "admission" ? data.compaction.resume!.builtAt - 1 : Date.now();
+			const query = { recallTurns: 3 };
+			const expected = fullReadSessionReducer(
+				memoryTranscriptReducer,
+				full.getEntries(),
+				full.getBranch(),
+				now,
+				query,
+			);
+			const before = { ...SessionManager.historyFallbacks };
+			const info = vi.spyOn(logger, "info");
+			const warn = vi.spyOn(logger, "warn");
+			const actual = await partial.readReducerWindow(
+				memoryTranscriptReducer,
+				query,
+				(state, asked) => {
+					const plan = memoryTranscriptWindow(state, asked);
+					return refusal.kind === "byte-limit" ? { ...plan, byteLimit: 0 } : plan;
+				},
+				now,
+			);
+			expect(actual.recallMessages).toEqual(expected.recallMessages);
+			expect(memoryReadReasons(info.mock.calls, refusal.message)).toEqual([refusal.reason]);
+			expect(memoryReadReasons(warn.mock.calls)).toEqual([]);
+			expect(fallbacksSince(before)).toEqual({ [refusal.reason]: 1 });
 			expect(partial.isHistoryLoaded()).toBe(false);
 		});
 	}
@@ -1271,6 +1337,12 @@ describe("SDK memory readers and range admission", () => {
 		const capableBackend = await run();
 		expect(capableBackend.full).toBe(false);
 		expect(capableBackend.queries).toEqual(oldBackend.queries);
+		const full = await openFullReference(data.file, data.dir.path(), await Bun.file(data.file).text());
+		cleanup.push(() => full.close());
+		const reference = await reader("mnemopi", full, data);
+		await reference.recall(PROMPT);
+		expect(oldBackend.queries).toEqual(reference.queries());
+		expect(capableBackend.queries).toEqual(reference.queries());
 	});
 
 	it("refuses version 3 by version alone and opens the complete transcript for the new reader", async () => {

@@ -146,8 +146,21 @@ function canonical(value: unknown): string {
 	);
 }
 
-/** The error a read past what `reducer`'s stored state retains throws: `what` names what the read needed. */
+/**
+ * The error a read past what `reducer`'s stored state retains throws: `what` names what the read needed. It carries
+ * {@link SessionHistoryNotLoadedError.pastBound}: the bound left that history out by design.
+ */
 export function pastReducerBound(reducer: { readonly id: string }, what: string): SessionHistoryNotLoadedError {
+	return new SessionHistoryNotLoadedError(`read ${reducer.id} (${what})`, true);
+}
+
+/**
+ * The error a read throws where the caller's reader does not give a body `reducer`'s stored state names as the state
+ * names it (`what`): no reader, no entry or another kind of entry under its id, or a body whose digest disagrees. The
+ * state kept what the read needs, so it is not a read past its bound ({@link pastReducerBound}); where the reader holds
+ * every body the read's plan named, as a memory operation's window reader does, it is a record/transcript disagreement.
+ */
+export function unmatchedReducerBody(reducer: { readonly id: string }, what: string): SessionHistoryNotLoadedError {
 	return new SessionHistoryNotLoadedError(`read ${reducer.id} (${what})`);
 }
 

@@ -9,7 +9,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { appendConfig, cleanUp, FakeBank, Process, startClock, stopClock, tempDir } from "../hindsight-retain-harness";
 import { MemoryReadCounter, MemoryWindowFileStorage, type ReadCounts } from "../helpers/memory-window-store";
-import { assistant, FullReadStorage, KiB, pathSince, user } from "./resume-tail-fixture";
+import { assistant, FullReadStorage, KiB, pathSince, user, withoutResumeRecords } from "./resume-tail-fixture";
 
 /** Requests and replies of about 3.9 KB each, `label` and their number in their text, until the file holds `bytes` more. */
 function pad(manager: SessionManager, bytes: number, label: string): string[] {
@@ -73,7 +73,11 @@ async function writeSession(
 	return { file, dir: dir.path(), bytes: await Bun.file(file).bytes() };
 }
 
-/** What the next retain sends after a resume of `session` from `storage`, with Hindsight's `config`. */
+/**
+ * What the next retain sends after a resume of `session` from `storage`, with Hindsight's `config`. The full resume
+ * reads the stored bytes without their resume records ({@link withoutResumeRecords}): a full open, which starts no
+ * reader from the record.
+ */
 async function retainAfterResume(
 	session: { file: string; dir: string; bytes: Uint8Array },
 	storage: SessionStorage,
@@ -87,7 +91,7 @@ async function retainAfterResume(
 	openReads?: ReadCounts;
 	retainReads?: ReadCounts;
 }> {
-	await Bun.write(session.file, session.bytes);
+	await Bun.write(session.file, expected === "full" ? withoutResumeRecords(session.bytes) : session.bytes);
 	const before = { ...SessionManager.transcriptLoads };
 	counter?.start();
 	const manager = await SessionManager.open(session.file, `${session.dir}/sessions`, storage);
