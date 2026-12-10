@@ -570,6 +570,8 @@ export interface SessionAdvisorsHost {
 	extractQueuedAdvisorCards(): CustomMessage[];
 	dropPendingAdvisorCards(): void;
 	preserveAdvisorCard(card: CustomMessage): void;
+	/** Queued input that may start a turn, excluding steers held for the next run. */
+	hasDrainableQueuedMessages(): boolean;
 	hasPendingNextTurnMessages(): boolean;
 	convertToLlmForSideRequest(messages: AgentMessage[], reader: Model): Message[];
 	effectiveServiceTier(model: Model): ServiceTier | undefined;
@@ -1902,9 +1904,9 @@ export class SessionAdvisors {
 		return this.#advisors.length > 0;
 	}
 
-	/** Whether the primary's tail (past advisor cards) is a terminal text answer with nothing queued behind it. */
+	/** Whether the primary's tail (past advisor cards) is a terminal answer with no queued input that starts a turn. */
 	#hasTerminalTextAnswerWithoutQueuedWork(): boolean {
-		if (this.#host.agent.hasQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
+		if (this.#host.hasDrainableQueuedMessages() || this.#host.hasPendingNextTurnMessages()) return false;
 		const messages = this.#host.agent.state.messages;
 		let tail = messages.length - 1;
 		while (tail >= 0 && isAdvisorCard(messages[tail])) tail--;

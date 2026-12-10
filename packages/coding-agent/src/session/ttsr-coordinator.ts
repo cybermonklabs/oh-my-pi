@@ -84,6 +84,8 @@ export interface TtsrCoordinatorHost {
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>, options?: { delayMs?: number }): void;
 	scheduleAgentContinue(options: TtsrContinueOptions): void;
+	/** Queued input that may start a turn, excluding steers held for the next run. */
+	hasDrainableQueuedMessages(): boolean;
 	promptGeneration(): number;
 	/** Judge for `question` rules, or `undefined` while judged rules are off (`ttsr.judge`). */
 	ruleJudge(): Judge | undefined;
@@ -619,7 +621,7 @@ export class TtsrCoordinator {
 					this.resolveResume();
 					return false;
 				}
-				if (!this.#host.agent.hasQueuedMessages()) {
+				if (!this.#host.hasDrainableQueuedMessages()) {
 					releaseReservation();
 					return false;
 				}

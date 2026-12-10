@@ -264,35 +264,46 @@ export interface SettingsLayerWrites {
 }
 
 /**
- * Settings writes a subagent's runs made to its overlay's own layers beyond the layers its spawn spec stores. JSON
- * data, as the stored layers are; only a warm revive holds them (class `S+P` of the spawn input inventory).
+ * Settings writes a subagent's runs made to its overlay's own layers beyond the layers its spawn spec stores, the
+ * values JSON changes or cannot write among them; only a warm revive holds them (class `S+P` of the spawn input
+ * inventory).
  */
 export interface SubagentSettingsWrites {
 	readonly global?: SettingsLayerWrites;
 	readonly overrides?: SettingsLayerWrites;
 }
 
-/** The top-level keys whose value in `layer` differs from `baseline`'s; `undefined` when none does. */
+/** Sets `key` of `target` as an own data property: assigning an own `__proto__` key would set the prototype. */
+function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/**
+ * The top-level keys whose value in `layer` differs from `baseline`'s; `undefined` when none does. A key is removed
+ * only where `layer` holds no own key; an own key holding `undefined` is set. Values compare strictly, so a nested
+ * undefined member, a class or a sparse array JSON would flatten is a write.
+ */
 export function layerWrites(baseline: RawSettings, layer: RawSettings): SettingsLayerWrites | undefined {
 	let set: Record<string, unknown> | undefined;
 	let removed: string[] | undefined;
 	for (const key of new Set([...Object.keys(baseline), ...Object.keys(layer)])) {
-		if (Bun.deepEquals(baseline[key], layer[key])) continue;
-		if (layer[key] === undefined) (removed ??= []).push(key);
-		else (set ??= {})[key] = layer[key];
+		const present = Object.hasOwn(layer, key);
+		if (present === Object.hasOwn(baseline, key) && Bun.deepEquals(baseline[key], layer[key], true)) continue;
+		if (!present) (removed ??= []).push(key);
+		else defineOwn((set ??= {}), key, layer[key]);
 	}
 	return set || removed ? { set, removed } : undefined;
 }
 
-/** `layer` with `writes` applied. */
+/** `layer` with `writes` applied: each set key an own key of the result, an explicit `undefined` too. */
 export function withLayerWrites(layer: RawSettings, writes: SettingsLayerWrites | undefined): RawSettings {
 	if (!writes) return layer;
 	const set = writes.set ?? {};
 	const removed = new Set(writes.removed);
 	const written: RawSettings = {};
 	for (const key of new Set([...Object.keys(layer), ...Object.keys(set)])) {
-		const value = Object.hasOwn(set, key) ? set[key] : removed.has(key) ? undefined : layer[key];
-		if (value !== undefined) written[key] = value;
+		if (Object.hasOwn(set, key)) defineOwn(written, key, set[key]);
+		else if (!removed.has(key) && Object.hasOwn(layer, key)) defineOwn(written, key, layer[key]);
 	}
 	return written;
 }

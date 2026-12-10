@@ -186,3 +186,28 @@ it("continues once on a late nit at advisor.continueSeverity=nit without re-revi
 	// Only the user-started turn is reviewed; the advisor-started continuation is not.
 	expect(advisorMock.calls.filter(call => call.context.messages.at(-1)?.role === "user")).toHaveLength(1);
 });
+
+it("preserves a late concern below the terminal continuation threshold when only a next-run steer is queued", async () => {
+	const { session, agent, advise, contexts } = advisorSession({
+		settings: { "advisor.continueSeverity": "blocker" },
+		primary: { handler: { content: ["terminal answer"] } },
+		advisor: { handler: { content: ["advisor quiet"] } },
+		onTerminalTurnEnd: async () => {},
+	});
+	await session.prompt("finish the answer");
+	await session.waitForIdle();
+
+	await session.steer("Keep this for the next run.", undefined, {
+		holdUntilNextRun: true,
+		queueId: "held-next-run",
+	});
+	await advise.execute("late-held-concern", { note: "LATE_HELD_CONCERN", severity: "concern" });
+	await session.waitForIdle();
+
+	// A held steer is not work that will continue the terminal answer. The concern stays a visible card,
+	// and neither input starts a turn: whoever drives the next run still owns the held steer.
+	expect(contexts()).toHaveLength(1);
+	const cards = agent.state.messages.filter(message => message.role === "custom" && message.customType === "advisor");
+	expect(cards.map(card => JSON.stringify(card))).toEqual([expect.stringContaining("LATE_HELD_CONCERN")]);
+	expect(session.removeQueuedMessage({ queueId: "held-next-run" }, "steering")).toBe(true);
+});

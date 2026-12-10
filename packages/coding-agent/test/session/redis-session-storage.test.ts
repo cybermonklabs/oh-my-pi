@@ -175,7 +175,7 @@ function racedRewriteCases(open: () => Promise<{ storage: RedisSessionStorage }>
 				);
 
 				expect(["old body", "new body", "read conflict"]).toContain(outcome);
-			}, 30_000);
+			});
 		}
 	}
 
@@ -203,7 +203,7 @@ function racedRewriteCases(open: () => Promise<{ storage: RedisSessionStorage }>
 			);
 
 			expect(outcome).toBe("old body");
-		}, 30_000);
+		});
 
 		// If this regresses, a read of a session an earlier version wrote last, which that version
 		// rewrites meanwhile, yields its first windows from the old transcript and the rest from the
@@ -224,7 +224,7 @@ function racedRewriteCases(open: () => Promise<{ storage: RedisSessionStorage }>
 			);
 
 			expect(["old body", "new body", "read conflict"]).toContain(outcome);
-		}, 30_000);
+		});
 	}
 }
 
@@ -415,14 +415,14 @@ describe("RedisSessionStorage", () => {
 		expect(redis.calls.map(call => [call.method, String((call.args[1] as string[])[0]).split("\n")[0]])).toEqual(
 			Array.from({ length: 4 }, () => ["send", "-- OMP_READ_FROM"]),
 		);
-	}, 30_000);
+	});
 
 	it("readTextFrom rejects with ENOENT for a key another client deleted", async () => {
 		await storage.writeText("/sessions/p/gone.jsonl", "gone\n");
 		redis.strings.delete(fileKey("/sessions/p/gone.jsonl"));
 
 		await expect(storage.readTextFrom("/sessions/p/gone.jsonl", 0, 4)).rejects.toMatchObject({ code: "ENOENT" });
-	}, 30_000);
+	});
 
 	// If this regresses, resuming, scanning or checking a long session on Redis storage reads its
 	// whole transcript as one value, or splits a character between two chunks and corrupts it.
@@ -452,7 +452,7 @@ describe("RedisSessionStorage", () => {
 		expect(redis.calls.map(call => [call.method, String((call.args[1] as string[])[0]).split("\n")[0]])).toEqual(
 			Array.from({ length: 6 }, () => ["send", "-- OMP_READ_WINDOW"]),
 		);
-	}, 30_000);
+	});
 
 	// If this regresses, a title update the server never stored shows on this store (or its time does) until a
 	// refresh, or a later update after a failed one is lost on another store.
@@ -538,7 +538,7 @@ describe("RedisSessionStorage", () => {
 		// Each write staged under a key of its own, and none is left.
 		expect(new Set([...firstStaging, ...stagingKeys()]).size).toBe(2);
 		expect([...redis.strings.keys()].filter(key => key.includes(":staging:"))).toEqual([]);
-	}, 30_000);
+	});
 
 	// If this regresses, a full rewrite on Redis storage that another client's write made stale
 	// replaces that client's session anyway, or leaves its staging key behind.
@@ -555,7 +555,7 @@ describe("RedisSessionStorage", () => {
 
 		expect(redis.strings.get(fileKey(sessionPath))).toBe("theirs, longer\n");
 		expect([...redis.strings.keys()].filter(key => key.includes(":staging:"))).toEqual([]);
-	}, 30_000);
+	});
 
 	racedRewriteCases(async () => ({ storage: await RedisSessionStorage.create({ client: redis }) }), {
 		async write(path, body, mtimeMs) {
@@ -1290,7 +1290,7 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 			expect(await storage.readTextFrom("/s/w.jsonl", 9, 0)).toEqual({ text: "", size: bytes.length });
 			await client.send("DEL", [`${server.prefix}file:/s/w.jsonl`]);
 			await expect(storage.readTextFrom("/s/w.jsonl", 0, 4)).rejects.toMatchObject({ code: "ENOENT" });
-		}, 30_000);
+		});
 
 		// If this regresses, a full rewrite on a Redis server leaves its session expiring with the
 		// staging key's time to live, splits a character between parts, leaves staging keys behind, or
@@ -1321,7 +1321,7 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 				stored: await client.get(`${server.prefix}file:/s/r.jsonl`),
 				staging: await client.send("KEYS", [`${server.prefix}staging:*`]),
 			}).toEqual({ stored: "theirs\n", staging: [] });
-		}, 30_000);
+		});
 
 		// If this regresses, a long session's bytes on a Redis server come back with a character split
 		// between two chunks (the loaders then decode it wrong), or from the wrong offset.
@@ -1363,7 +1363,7 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 				}
 			}
 			expect(results).toEqual(expected);
-		}, 30_000);
+		});
 
 		it("rejects a chunked read with ENOENT for a key another client deleted", async () => {
 			const { client, storage } = await open();
@@ -1371,7 +1371,7 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 			await client.send("DEL", [`${server.prefix}file:/s/gone.jsonl`]);
 
 			await expect(Array.fromAsync(storage.readChunks("/s/gone.jsonl"))).rejects.toMatchObject({ code: "ENOENT" });
-		}, 30_000);
+		});
 
 		// If this regresses, a resume of a session another process keeps appending to fails as raced,
 		// or ends inside a line the read never finished.
@@ -1397,7 +1397,7 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 			);
 
 			expect(outcome).toBe("old body");
-		}, 30_000);
+		});
 
 		// The scripts of omp's writes before the generation hash.
 		const earlierScript = async (script: string, path: string, value: string, mtimeMs: string): Promise<void> => {
@@ -1450,6 +1450,6 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 			);
 
 			expect({ chunks: chunks.length, error }).toEqual({ chunks: 1, error: expect.any(SessionReadConflictError) });
-		}, 30_000);
+		});
 	});
 });
