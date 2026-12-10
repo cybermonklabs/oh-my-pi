@@ -1,5 +1,5 @@
 /**
- * A session at a new path writes its header at once (a subagent's transcript, a seance fork, a switch
+ * A session at a new path writes its header at once (a subagent's transcript, a fork, a switch
  * to a new path), and a session makes its directory when it starts. When the store refuses either (see
  * isSessionStoreWriteRefusal: a full, quota-exceeded, read-only or denied disk; a SQL store whose
  * connection is refused or whose transaction is read-only), the session still starts, as one started
@@ -110,7 +110,7 @@ describe("a new session file whose first write the store refuses", () => {
 		await manager.close();
 	});
 
-	it("a seance fork opens with its source's history while the store refuses, and writes it once the store accepts writes", async () => {
+	it("a fork opens with its source's history while the store refuses, and writes it once the store accepts writes", async () => {
 		const dir = tempDir();
 		const sourceDir = dir.join("source");
 		const source = SessionManager.create(dir.path(), sourceDir);
@@ -118,7 +118,7 @@ describe("a new session file whose first write the store refuses", () => {
 		source.appendMessage(assistant("the source's answer"));
 		await source.close();
 		const forkDir = dir.join("fork");
-		const forkFile = path.join(forkDir, "Seance.jsonl");
+		const forkFile = path.join(forkDir, "Fork.jsonl");
 		const disk = installFullDisk(fpath => fpath.startsWith(forkDir + path.sep));
 
 		const fork = await SessionManager.forkFrom(source.getSessionFile() as string, dir.path(), forkDir, undefined, {
@@ -130,20 +130,20 @@ describe("a new session file whose first write the store refuses", () => {
 		expect(fs.existsSync(forkFile)).toBe(false);
 
 		disk.full = false;
-		fork.appendMessage(assistant("the seance's answer"));
+		fork.appendMessage(assistant("the fork's answer"));
 		await fork.flush();
 		expect(storedIds(fs.readFileSync(forkFile, "utf8"))).toEqual(heldIds(fork));
 		await fork.close();
 	});
 
-	it("kept as before: a seance fork whose first write meets a held publish lock rejects", async () => {
+	it("kept as before: a fork whose first write meets a held publish lock rejects", async () => {
 		const dir = tempDir();
 		const source = SessionManager.create(dir.path(), dir.join("source"));
 		source.appendMessage(assistant("the source's answer"));
 		await source.close();
 		const forkDir = dir.join("fork");
 		fs.mkdirSync(forkDir, { recursive: true });
-		const forkFile = path.join(forkDir, "Seance.jsonl");
+		const forkFile = path.join(forkDir, "Fork.jsonl");
 		const disk = installFullDisk(fpath => fpath === forkFile);
 		disk.dirs = false;
 		disk.error = () => new SessionLockError(forkFile, "another writer holds the publish lock");
