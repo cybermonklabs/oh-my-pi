@@ -10,7 +10,8 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { guardedRequestUrl, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
-import { fenceDispatchRefusal, holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { holdBeforeDispatch, recordDispatchRefusal, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { fenceRequestHolds } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { fetchWithRetry, ptree } from "@oh-my-pi/pi-utils";
 import { configuredModel, configuredRequestError, retryUnlessCyberPolicy } from "./guard-model";
 import { type CompleteOptions, callHostLlm, getHostLlmBackend } from "./llm-backends";
@@ -157,6 +158,12 @@ export function buildPrompt(memories: readonly string[], source = ""): string {
 	return `/no_think\n${header}\n\n${memoryLines(memories)}\n\nSummary:`;
 }
 
+/**
+ * `opts.onDispatchRefusal` is told the value the instance's hold refused the completion with, whatever it is, for an
+ * operation the completion is one part of. The completion still returns `null` for it. A configured completion function
+ * gets the hold as it is and this listener beside it, as its own `onDispatchRefusal`, and tells it only if it keeps a
+ * record of its hold's refusals.
+ */
 export async function callConfiguredCompletion(
 	prompt: string,
 	temperature: number,
@@ -172,6 +179,7 @@ export async function callConfiguredCompletion(
 			model: opts.model,
 			task: opts.task,
 			beforeDispatch: activeDispatchHold(),
+			onDispatchRefusal: opts.onDispatchRefusal,
 		});
 		return typeof raw === "string" ? raw : null;
 	}
@@ -183,7 +191,7 @@ export async function callConfiguredCompletion(
 		// Each attempt's record of its hold's refusals hears of one, so the retry re-issues no attempt the hold
 		// refused, whatever value it refused with; the completion then has no summary.
 		const message = await retryTransientCompletion(
-			(_attempt, onDispatchRefusal) =>
+			(_attempt, onAttemptRefusal) =>
 				completeSimple(
 					model,
 					{
@@ -194,7 +202,7 @@ export async function callConfiguredCompletion(
 						maxTokens: opts.maxTokens ?? llmMaxTokens(),
 						temperature,
 						beforeDispatch: activeDispatchHold(),
-						onDispatchRefusal,
+						onDispatchRefusal: tellRefusal(onAttemptRefusal, opts.onDispatchRefusal),
 					},
 				),
 			{ provider: model.provider },
@@ -234,7 +242,12 @@ export function configuredLlmWillHandleCall(): boolean {
 	return llmEnabled() && (activeCustomCompletion() !== undefined || activePiAiModel() !== undefined);
 }
 
-async function tryHostLlm(prompt: string, maxTokens: number, temperature: number): Promise<[boolean, string | null]> {
+async function tryHostLlm(
+	prompt: string,
+	maxTokens: number,
+	temperature: number,
+	onDispatchRefusal?: (error: unknown) => void,
+): Promise<[boolean, string | null]> {
 	if (!hostBackendWillHandleCall()) {
 		return [false, null];
 	}
@@ -246,6 +259,7 @@ async function tryHostLlm(prompt: string, maxTokens: number, temperature: number
 		provider: envString("MNEMOPI_HOST_LLM_PROVIDER").trim() || null,
 		model: envString("MNEMOPI_HOST_LLM_MODEL").trim() || null,
 		beforeDispatch: activeDispatchHold(),
+		onDispatchRefusal,
 	});
 	const text = typeof raw === "string" ? raw.trim() : "";
 	return [true, text === "" ? null : text];
@@ -326,10 +340,15 @@ export function llmAvailable(): boolean {
 	return llmEnabled() && llmBaseUrl() !== "";
 }
 
+/**
+ * `onDispatchRefusal` is told the value a hold refused the completion with, whatever it is, for an operation the
+ * completion is one part of. The completion still returns `null` for it.
+ */
 export async function callRemoteLlm(
 	prompt: string,
 	temperature = 0.3,
 	options: RemoteLlmOptions = {},
+	onDispatchRefusal?: (error: unknown) => void,
 ): Promise<string | null> {
 	const baseUrl = llmBaseUrl();
 	if (baseUrl === "") {
@@ -355,10 +374,12 @@ export async function callRemoteLlm(
 	const hold = activeDispatchHold();
 	// The completion is one request above all its attempts, each key's and each retry's: a hold's refusal of any of
 	// them, at the wait before its deadline or at its send, is recorded there whatever value it is, and trips the
-	// request's signal, so neither fetchWithRetry nor withAuth sends the completion again.
-	const fence = hold ? fenceDispatchRefusal(undefined) : undefined;
+	// request's signal, so neither fetchWithRetry nor withAuth sends the completion again. The holds are the instance's
+	// and any a transport fetch the caller gave already carries (`retainsDispatchHold`), whose sends through the fence's
+	// wrap tell the fence what those holds refuse.
+	const { fence, fetch: callerFetch } = fenceRequestHolds(undefined, hold, options.fetch ?? fetch, onDispatchRefusal);
 	const requestSignal = fence?.signal;
-	const fetchImpl = fetchBehindHold(options.fetch ?? fetch, hold, model, fence?.refuse);
+	const fetchImpl = fetchBehindHold(callerFetch, hold, model, fence?.refuse);
 	try {
 		return await guardModelRequest(model, async () => {
 			// withAuth re-resolves the key on 401 (force-refresh, then sibling
@@ -420,18 +441,19 @@ async function summarizeChunk(
 	memories: readonly string[],
 	source = "",
 	options: RemoteLlmOptions = {},
+	onDispatchRefusal?: (error: unknown) => void,
 ): Promise<string | null> {
 	const hostPrompt = buildHostPrompt(memories, source);
 	const prompt = buildPrompt(memories, source);
 	if (configuredLlmWillHandleCall()) {
-		const raw = await callConfiguredCompletion(hostPrompt, 0.3, { maxTokens: llmMaxTokens() });
+		const raw = await callConfiguredCompletion(hostPrompt, 0.3, { maxTokens: llmMaxTokens(), onDispatchRefusal });
 		if (raw === null) {
 			return null;
 		}
 		const cleaned = cleanOutput(raw);
 		return cleaned === "" ? null : cleaned;
 	}
-	const [attempted, hostText] = await tryHostLlm(hostPrompt, llmMaxTokens(), 0.3);
+	const [attempted, hostText] = await tryHostLlm(hostPrompt, llmMaxTokens(), 0.3, onDispatchRefusal);
 	if (attempted) {
 		if (hostText !== null) {
 			return hostText;
@@ -445,7 +467,7 @@ async function summarizeChunk(
 	}
 
 	if (llmEnabled() && llmBaseUrl() !== "" && !envFlag("MNEMOPI_FORCE_LOCAL", false)) {
-		const raw = await callRemoteLlm(prompt, 0.3, options);
+		const raw = await callRemoteLlm(prompt, 0.3, options, onDispatchRefusal);
 		if (raw !== null) {
 			const cleaned = cleanOutput(raw);
 			return cleaned === "" ? null : cleaned;
@@ -469,10 +491,19 @@ export async function summarizeMemories(
 		return null;
 	}
 
+	// One call is one request above its chunks and the reduction of their summaries, whichever completion serves them.
+	// The remote endpoint and the pi-ai model tell this record what the instance's hold (or a transport's) refused them
+	// with, whatever value; a configured completion function and the host backend get the hold as it is and tell the
+	// record through `onDispatchRefusal`. A refusal ends the call with no summary: no later chunk and no reduction is
+	// sent. A chunk that fails for any other reason only goes without a summary of its own.
+	const refusals = recordDispatchRefusal(undefined);
 	const chunks = chunkMemoriesByBudget(memories, source);
 	const chunkSummaries: string[] = [];
 	for (const chunk of chunks) {
-		const summary = await summarizeChunk(chunk, source, options);
+		const summary = await summarizeChunk(chunk, source, options, refusals.refuse);
+		if (refusals.refusal) {
+			return null;
+		}
 		if (summary !== null) {
 			chunkSummaries.push(summary);
 		}
@@ -482,7 +513,15 @@ export async function summarizeMemories(
 		return null;
 	}
 	if (chunkSummaries.length > 1) {
-		const final = await summarizeChunk(chunkSummaries, `${source} [chunked ${chunks.length} parts]`, options);
+		const final = await summarizeChunk(
+			chunkSummaries,
+			`${source} [chunked ${chunks.length} parts]`,
+			options,
+			refusals.refuse,
+		);
+		if (refusals.refusal) {
+			return null;
+		}
 		return final ?? chunkSummaries[0] ?? null;
 	}
 	return chunkSummaries[0] ?? null;

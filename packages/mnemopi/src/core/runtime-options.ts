@@ -22,6 +22,15 @@ export interface MnemopiLlmCompleteOptions {
 	 * retry, another model), and return no completion.
 	 */
 	beforeDispatch?: DispatchHold;
+	/**
+	 * Given when the completion is one part of a larger operation (a chunk of
+	 * `summarizeMemories()`, or its reduction): tell it the value
+	 * {@link beforeDispatch} refused the completion with, whatever it is, before
+	 * returning no completion, so the operation sends no later part. A
+	 * completion that does not tell it ends with no completion all the same,
+	 * and the operation goes on as after any completion that returned none.
+	 */
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 export type MnemopiLlmCompletion = (
@@ -80,7 +89,10 @@ export interface MnemopiRuntimeOptions {
 	 * value, refuses the request it was asked for: no automatic path (a retry,
 	 * another key, another attempt of the same call) sends that request again,
 	 * and the API keeps its result for a request that got no answer (`null`, or
-	 * no vector). A later call is a new request, and is held again.
+	 * no vector). A call made of several requests is one request: a refusal of
+	 * one chunk of `summarizeMemories()` sends no later chunk and no reduction,
+	 * and the call returns `null`. A later call is a new request, and is held
+	 * again.
 	 */
 	beforeDispatch?: DispatchHold;
 }

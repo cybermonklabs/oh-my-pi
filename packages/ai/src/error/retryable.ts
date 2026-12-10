@@ -1,6 +1,5 @@
 import { isRetryableError, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils";
 import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-after";
-import { isDispatchRefusal } from "./dispatch-refusal";
 import {
 	ALIYUN_MM_GATEWAY_PATTERN,
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
@@ -49,12 +48,13 @@ function isTransientTransportMessage(message: string): boolean {
  * heuristics below: a server or gateway that already retried and answered
  * `false` must not be replayed by provider retry loops.
  * A `cyber_policy` refusal is never retryable, whatever a header says: it judges the request's
- * content, and each copy sent adds a refusal to the organization's record. Nor is a dispatch hold's
- * refusal of a send ({@link isDispatchRefusal}), whatever its message reads like: it is the caller's answer.
+ * content, and each copy sent adds a refusal to the organization's record. A dispatch hold's refusal
+ * of a send is no provider error at all: it is known only from the record of the request it refused,
+ * which a retry loop reads before it asks this.
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
-	if (isCyberPolicyRefusal(error) || isDispatchRefusal(error)) return false;
+	if (isCyberPolicyRefusal(error)) return false;
 	if (isUsageLimit(error)) return false;
 	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));
 	if (verdict !== undefined) return verdict;

@@ -322,9 +322,9 @@ describe("Cursor discovered effort wire fallback", () => {
 		expect(result.errorMessage).toContain("refused by the caller's dispatch hold");
 	});
 
-	// Failure mode: a hold may refuse with any value. A turn whose hold refuses its HTTP/2 open with a string, which no
-	// mark on the value can carry, reading like a failed HTTP/2 negotiation, takes the HTTP/1 fallback, which asks
-	// the hold again and sends the turn over HTTP/1.
+	// Failure mode: a hold may refuse with any value. A turn whose hold refuses its HTTP/2 open with a string, reading
+	// like a failed HTTP/2 negotiation, takes the HTTP/1 fallback, which asks the hold again and sends the turn over
+	// HTTP/1.
 	it("does not take the HTTP/1 fallback for an HTTP/2 open its hold refused with a string", async () => {
 		responses = [{ kind: "success", text: "OK" }];
 		const baseUrl = await startServer();

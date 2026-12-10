@@ -190,7 +190,7 @@ describe("summarization input budget", () => {
 /** Reads like a provider's context-overflow rejection, which the fold answers by halving its window and sending again. */
 const OVERFLOW = "400 prompt is too long: 250000 tokens > 200000 maximum";
 
-/** Refusals that read like an overflow: an Error, and a string, which no mark can carry. */
+/** Refusals that read like an overflow: an Error, and a string. */
 const OVERFLOW_REFUSALS = [
 	["an Error", new Error(OVERFLOW)],
 	["a string", OVERFLOW],

@@ -55,10 +55,10 @@ import {
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
-import { dispatchWhenOpen, fenceDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { fenceRequestHolds, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -949,9 +949,16 @@ async function sendOpenAiRemoteCompaction(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
-	// The compaction's record of what its hold refused a send with, whatever value that is, told to the caller's.
-	const fence = opts?.beforeDispatch ? fenceDispatchRefusal(signal, opts.onDispatchRefusal) : undefined;
-	let fetchImpl: FetchImpl = vendorRequestFetch(opts?.fetch, isRedirectedOpenAIModel(model), fetch);
+	// The compaction's record of what its holds refused a send with, whatever value that is, told to the caller's: the
+	// call's hold, and any a transport fetch it was given already carries (`retainsDispatchHold`), whose sends through
+	// the fence's wrap tell the fence what those holds refuse.
+	const { fence, fetch: callerFetch } = fenceRequestHolds(
+		signal,
+		opts?.beforeDispatch,
+		opts?.fetch,
+		opts?.onDispatchRefusal,
+	);
+	let fetchImpl: FetchImpl = vendorRequestFetch(callerFetch, isRedirectedOpenAIModel(model), fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so the send
 		// below is not one synchronous call: the hold rides into the transport
@@ -1238,13 +1245,18 @@ async function postRemoteCompaction(
 	// Held before the timeout is armed, sent in the same synchronous step as the
 	// last read of the hold's probe, and timed by a pre-response guard a
 	// holding transport stops, like the Responses request above. The model-call
-	// guards are read in that step too.
+	// guards are read in that step too. The caller's record hears each refusal of
+	// the request's holds: the call's from the wait itself, and any a transport
+	// fetch it was given already carries (`retainsDispatchHold`) through the fence
+	// its sends then go through.
+	const { fence, fetch: fencedFetch } = fenceRequestHolds(signal, undefined, opts.fetch, opts.onDispatchRefusal);
+	const fetchImpl = fencedFetch ?? fetch;
 	const response = await dispatchWhenOpen(
 		opts.beforeDispatch,
 		signal,
 		() => {
 			assertModelCallAllowed(model);
-			return (opts.fetch ?? fetch)(endpoint, {
+			return fetchImpl(endpoint, {
 				method: "POST",
 				headers,
 				body: stringifyJson(body),
@@ -1252,7 +1264,7 @@ async function postRemoteCompaction(
 			});
 		},
 		undefined,
-		opts.onDispatchRefusal,
+		fence?.refuse ?? opts.onDispatchRefusal,
 	);
 
 	if (!response.ok) {

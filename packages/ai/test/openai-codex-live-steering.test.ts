@@ -9,6 +9,7 @@ import {
 import type {
 	AssistantMessage,
 	Context,
+	DispatchHold,
 	FetchImpl,
 	LiveSteerClaim,
 	LiveSteering,
@@ -125,17 +126,19 @@ function messageFrames(itemId: string, text: string): Frame[] {
 	];
 }
 
+/** Settles once `signal` aborts: the wait of a steering source with nothing more to offer. */
+function idle(signal: AbortSignal): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	if (signal.aborted) resolve();
+	else signal.addEventListener("abort", () => resolve(), { once: true });
+	return promise;
+}
+
 /** A source holding one steering message; records its send and acknowledgment. */
 function oneShotSteering(text: string, marker: "working" | "missing" | "throwing" = "working") {
 	let claimed = false;
 	let sent = false;
 	let outcome: "accepted" | "rejected" | undefined;
-	const idle = (signal: AbortSignal) => {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		if (signal.aborted) resolve();
-		else signal.addEventListener("abort", () => resolve(), { once: true });
-		return promise;
-	};
 	const source: LiveSteering = {
 		wait: async signal => (claimed ? idle(signal) : undefined),
 		claim: async (): Promise<LiveSteerClaim | undefined> => {
@@ -762,6 +765,185 @@ describe("codex live steering", () => {
 			{ role: "user", content: [{ type: "input_text", text: "Hello" }] },
 			{ role: "user", content: [{ type: "input_text", text: "one more thing" }] },
 		]);
+	});
+});
+
+// A dispatch hold's refusal of a steer ends the request the steer was for (codex-pause-dispatch.test.ts). The pump
+// also tells the steering source that the hold refused the submission, which differs from a steer the server
+// declined: it settles a claim it took with `refuse()`, and it tells the source `refuse()` when the hold refused
+// before any claim. The source keeps that input, but must not send it again on its own. Failure mode: the pump hands a
+// refused claim back with `reject()`, or says nothing when the hold refused before the claim, so the caller takes the
+// input for a steer the server declined, and its automatic drain sends it again.
+describe("codex live steering refused by the request's dispatch hold", () => {
+	/** A source with one steering message queued from the start; records the claim and how the pump settled it. */
+	function refusableSteering(text: string) {
+		let claimed = false;
+		let settled: "accepted" | "rejected" | "refused" | undefined;
+		let refusedUnclaimed = 0;
+		const source: LiveSteering = {
+			wait: async signal => {
+				if (claimed || refusedUnclaimed > 0) await idle(signal);
+			},
+			claim: async (): Promise<LiveSteerClaim | undefined> => {
+				if (claimed) return undefined;
+				claimed = true;
+				return {
+					messages: [{ role: "user", content: text, timestamp: Date.now() }],
+					accept: () => {
+						settled ??= "accepted";
+					},
+					reject: () => {
+						settled ??= "rejected";
+					},
+					refuse: () => {
+						settled ??= "refused";
+					},
+				};
+			},
+			refuse: () => {
+				refusedUnclaimed++;
+			},
+		};
+		return { source, observed: () => ({ claimed, settled, refusedUnclaimed }) };
+	}
+
+	/**
+	 * The response streams "Plan" and stays open. A steer that reaches the socket is declined, and the response then
+	 * completes.
+	 */
+	function installDecliningLane(): void {
+		installSocket((frame, socket) => {
+			if (frame.type === "response.create") {
+				socket.emit({ type: "response.created", response: { id: "resp_1" } }, ...messageFrames("msg_1", "Plan"));
+				return;
+			}
+			if (frame.type !== "response.steer") return;
+			socket.emit(
+				{
+					type: "response.steer.failed",
+					steer: { previous_response_id: "resp_1", input: frame.input },
+					error: { type: "invalid_request_error", code: "response_already_completed", message: "done" },
+				},
+				{ type: "response.completed", response: { id: "resp_1", status: "completed", usage: USAGE } },
+			);
+		});
+	}
+
+	/**
+	 * The request's dispatch hold. It admits the socket's connect and the response's create. After them it answers its
+	 * `at`-th ask with `answer` (the first ask is the pump's before its claim, the second the one before its send), and
+	 * admits every other ask, so a second attempt would be admitted.
+	 */
+	function holdAnsweringOnce(at: 1 | 2, answer: () => Promise<void>): DispatchHold {
+		let asked = 0;
+		return () => {
+			if (creates().length === 0) return;
+			asked++;
+			if (asked === at) return answer();
+		};
+	}
+
+	async function steerHeldRequest(hold: DispatchHold, signal?: AbortSignal) {
+		const steering = refusableSteering("use tabs");
+		const told: unknown[] = [];
+		const user: UserMessage = { role: "user", content: "Draft a plan", timestamp: Date.now() };
+		const message = await streamOpenAICodexResponses(
+			createGpt6Model(),
+			{ systemPrompt: SYSTEM, messages: [user] },
+			{
+				...options(new Map(), steering.source),
+				signal,
+				beforeDispatch: hold,
+				onDispatchRefusal: value => void told.push(value),
+			},
+		).result();
+		return { stopReason: message.stopReason, told, steers: steers().length, ...steering.observed() };
+	}
+
+	it.each([
+		["an Error", new Error("held for review")],
+		["a string", "held for review"],
+		["undefined", undefined],
+	] as const)("tells the source the hold refused before the claim, with %s", async (_name, refusal) => {
+		installDecliningLane();
+		const outcome = await steerHeldRequest(holdAnsweringOnce(1, () => Promise.reject(refusal)));
+
+		expect(outcome).toStrictEqual({
+			stopReason: "error",
+			told: [refusal],
+			steers: 0,
+			claimed: false,
+			settled: undefined,
+			refusedUnclaimed: 1,
+		});
+	});
+
+	it.each([
+		["an Error", new Error("held for review")],
+		["a string", "held for review"],
+		["undefined", undefined],
+	] as const)("settles a claim the hold refused at its send as refused, with %s", async (_name, refusal) => {
+		installDecliningLane();
+		const outcome = await steerHeldRequest(holdAnsweringOnce(2, () => Promise.reject(refusal)));
+
+		expect(outcome).toStrictEqual({
+			stopReason: "error",
+			told: [refusal],
+			steers: 0,
+			claimed: true,
+			settled: "refused",
+			refusedUnclaimed: 0,
+		});
+	});
+
+	// Failure mode: a hold that rejects once the request was cancelled is taken for a refusal, so the caller withholds
+	// input that only a cancellation stopped.
+	it.each([
+		["before the claim", 1, false, undefined],
+		["at the send", 2, true, "rejected"],
+	] as const)(
+		"refuses nothing when the request is cancelled while the hold waits %s",
+		async (_name, at, claimed, settled) => {
+			installDecliningLane();
+			const controller = new AbortController();
+			const parked = Promise.withResolvers<void>();
+			const late = Promise.withResolvers<void>();
+			const outcome = steerHeldRequest(
+				holdAnsweringOnce(at, () => {
+					parked.resolve();
+					return late.promise;
+				}),
+				controller.signal,
+			);
+			await parked.promise;
+			controller.abort(new Error("cancelled while held"));
+			late.reject("held for review");
+
+			expect(await outcome).toStrictEqual({
+				stopReason: "aborted",
+				told: [],
+				steers: 0,
+				claimed,
+				settled,
+				refusedUnclaimed: 0,
+			});
+		},
+	);
+
+	// Control: the server declined a steer the hold admitted. The source hears `reject()`, not `refuse()`, and sends the
+	// input with its next request, as before.
+	it("settles a steer the server declined as rejected", async () => {
+		installDecliningLane();
+		const outcome = await steerHeldRequest(() => {});
+
+		expect(outcome).toStrictEqual({
+			stopReason: "stop",
+			told: [],
+			steers: 1,
+			claimed: true,
+			settled: "rejected",
+			refusedUnclaimed: 0,
+		});
 	});
 });
 

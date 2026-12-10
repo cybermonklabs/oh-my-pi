@@ -242,7 +242,8 @@ describe("retryTransientCompletion", () => {
 			throw refusal;
 		};
 		const attempt = retryTransientCompletion(
-			() => dispatchWhenOpen(hold, undefined, () => Promise.resolve(message())),
+			(_attempt, onDispatchRefusal) =>
+				dispatchWhenOpen(hold, undefined, () => Promise.resolve(message()), undefined, onDispatchRefusal),
 			fast,
 		);
 
@@ -252,9 +253,8 @@ describe("retryTransientCompletion", () => {
 	});
 
 	// Failure mode: a hold may refuse with any value. A oneshot completion whose caller's hold refuses its send with a
-	// string, which no mark on the value can carry, reading like a dropped socket, is re-issued after each backoff,
-	// asking the hold again, instead of failing with the refusal; refused with `undefined`, it fails with an unrelated
-	// TypeError instead of the refusal.
+	// string, reading like a dropped socket, is re-issued after each backoff, asking the hold again, instead of failing
+	// with the refusal; refused with `undefined`, it fails with an unrelated TypeError instead of the refusal.
 	it.each(["a string", "undefined"] as const)("preserves a hold refusal of %s without retrying", async kind => {
 		const api = "oneshot-refusal-test" as Api;
 		registerCustomApi(

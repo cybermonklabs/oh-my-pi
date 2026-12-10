@@ -1257,7 +1257,7 @@ async function runStage1Job(options: {
 		});
 
 		const response = await retryTransientCompletion(
-			() =>
+			(_attempt, onDispatchRefusal) =>
 				completeSimple(
 					model,
 					{
@@ -1276,6 +1276,8 @@ async function runStage1Job(options: {
 						// Memory work runs beside the agent loop, so `/pause` holds
 						// each request here, at the provider boundary.
 						beforeDispatch: agentPauseGate.dispatchHold(options.signal),
+						// The attempt's record of the hold's refusal: a refused attempt is not issued again.
+						onDispatchRefusal,
 					},
 				),
 			{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
@@ -1408,7 +1410,7 @@ async function runConsolidationModel(options: {
 	});
 
 	const response = await retryTransientCompletion(
-		() =>
+		(_attempt, onDispatchRefusal) =>
 			completeSimple(
 				model,
 				{
@@ -1423,6 +1425,8 @@ async function runConsolidationModel(options: {
 					reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
 					beforeDispatch: agentPauseGate.dispatchHold(options.signal),
+					// The attempt's record of the hold's refusal: a refused attempt is not issued again.
+					onDispatchRefusal,
 				},
 			),
 		{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },

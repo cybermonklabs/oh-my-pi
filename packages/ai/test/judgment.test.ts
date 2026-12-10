@@ -20,6 +20,7 @@ import {
 	TextJudge,
 } from "@oh-my-pi/pi-ai";
 import type { ImageContent } from "@oh-my-pi/pi-ai/types";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { ConfigurationError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv, withOfficialVendorEndpoints } from "./helpers";
@@ -410,6 +411,58 @@ describe("NativeJudge", () => {
 		expect(authorizations).toEqual(["Bearer ts-key-1", "Bearer ts-key-2"]);
 		expect(result.answers.urgent.noul).toBe(0.92);
 	});
+
+	// Failure mode: a judgment whose fetch is a transport stamped with a caller's hold, and which brings no hold of its
+	// own, has no fence: the retained hold's refusal of the send, whatever value it is, is taken for a failed send, and
+	// the judgment backs off and sends again, which the hold then admits.
+	it.each([
+		["an Error", new RangeError("Memory changed before this request could be sent")],
+		["a string", "service unavailable"],
+		["undefined", undefined],
+	] as const)(
+		"ends a judgment its stamped transport's retained hold refuses once with %s, unretried",
+		async (_kind, refusal) => {
+			let asked = 0;
+			let sends = 0;
+			const transportModel = buildModel({
+				id: "jev-test",
+				name: "Jev Test",
+				api: "openai-completions",
+				provider: "test-native-retained-hold",
+				baseUrl: "https://ts.example",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_000,
+				maxTokens: 16,
+			} satisfies ModelSpec<"openai-completions">);
+			const judge = new NativeJudge({
+				apiKey: "ts-key",
+				baseUrl: "https://ts.example/",
+				model: "jev-test",
+				fetch: transportFetch(
+					transportModel,
+					async () => {
+						sends += 1;
+						return answered();
+					},
+					() => {
+						asked += 1;
+						if (asked === 1) throw refusal;
+					},
+				),
+			});
+
+			const outcome = await judge.judge(request).then(
+				() => ({ via: "resolution" as const, value: undefined as unknown }),
+				(error: unknown) => ({ via: "rejection" as const, value: error }),
+			);
+
+			expect({ asked, sends }).toEqual({ asked: 1, sends: 0 });
+			expect(outcome.via).toBe("rejection");
+			expect(outcome.value).toBe(refusal);
+		},
+	);
 
 	it("redacts credentials from the state under an active redaction policy", async () => {
 		const token = `ghp_${"aB1".repeat(12)}`;
@@ -1414,6 +1467,234 @@ describe("NativeJudge", () => {
 		expect(aborted).toBe(2);
 	});
 
+	/**
+	 * A hold that parks every ask until the test answers it, so a split judgment's chunks can be coordinated: `asks`
+	 * keeps the parked asks in the order the chunks made them. Once `open` is called, every later ask admits at once.
+	 */
+	function parkedHold() {
+		const asks: PromiseWithResolvers<void>[] = [];
+		let open = false;
+		let asked = 0;
+		let arrived: (() => void) | undefined;
+		const hold = (): Promise<void> | undefined => {
+			asked++;
+			if (open) return undefined;
+			const ask = Promise.withResolvers<void>();
+			asks.push(ask);
+			arrived?.();
+			return ask.promise;
+		};
+		return {
+			hold,
+			asks,
+			get asked() {
+				return asked;
+			},
+			open() {
+				open = true;
+			},
+			/** Settles once `count` asks are parked. */
+			async parked(count: number): Promise<void> {
+				while (asks.length < count) {
+					const { promise, resolve } = Promise.withResolvers<void>();
+					arrived = resolve;
+					await promise;
+				}
+			},
+		};
+	}
+
+	/** A chunk's answer to every question it carries, with 10 input and 1 output tokens of usage. */
+	function chunkAnswer(init: RequestInit | undefined): Response {
+		const ids = Object.keys(JSON.parse(String(init?.body)).questions);
+		return Response.json({
+			model: "openjev-4b",
+			answers: Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.5 }])),
+			usage: { input_tokens: 10, output_tokens: 1 },
+		});
+	}
+
+	function chunkQuestions(count: number) {
+		return Object.fromEntries(
+			Array.from({ length: count }, (_, i) => [`q${i}`, { type: "noul", instructions: `Question ${i}?` }] as const),
+		);
+	}
+
+	// Failure mode: each chunk of a split judgment kept its own record of its hold's refusals, so a refusal stopped the
+	// other chunks only once the refused chunk had unwound into the chunk-failure abort. A sibling whose hold answered in
+	// the meantime sent its chunk, a free worker went on to the next chunk, their usage was billed with the failure, and
+	// that abort, not the refusal, ended the judgment: a refusal with `undefined` surfaced as an AbortError.
+	it.each([
+		["an Error", new Error("Memory changed before this request could be sent")],
+		["a string", "service unavailable"],
+		["undefined", undefined],
+	] as const)(
+		"ends a split judgment whose hold refuses one chunk once with %s, sending no other chunk",
+		async (_kind, refusal) => {
+			const gate = parkedHold();
+			const sent: string[] = [];
+			let rotated = 0;
+			const notified: unknown[] = [];
+			const partials: number[][] = [];
+			const judge = new NativeJudge({
+				apiKey: async ctx => {
+					if (ctx.error !== undefined) rotated++;
+					return "k";
+				},
+				maxQuestions: 1,
+				fetch: async (_url, init) => {
+					sent.push(...Object.keys(JSON.parse(String(init?.body)).questions));
+					return chunkAnswer(init);
+				},
+			});
+
+			const outcome = judge
+				.judge(
+					{ state: "s", questions: chunkQuestions(6) },
+					{
+						beforeDispatch: gate.hold,
+						// Once the refusal is out, the hold lets its other waiters through and admits every later ask.
+						onDispatchRefusal: error => {
+							notified.push(error);
+							gate.open();
+							for (const ask of gate.asks.slice(2)) ask.resolve();
+						},
+						onPartialUsage: usage => partials.push([usage.input, usage.output]),
+					},
+				)
+				.then(
+					() => ({ via: "resolution" as const, value: undefined as unknown }),
+					(error: unknown) => ({ via: "rejection" as const, value: error }),
+				);
+			// Four chunks wait on the hold. The first goes out and succeeds, and its worker's next chunk waits too.
+			await gate.parked(4);
+			gate.asks[0].resolve();
+			await gate.parked(5);
+			gate.asks[1].reject(refusal);
+			const result = await outcome;
+
+			expect({ sent, asked: gate.asked, rotated, notified: notified.length, partials }).toEqual({
+				sent: ["q0"],
+				asked: 5,
+				rotated: 0,
+				notified: 1,
+				partials: [[10, 1]],
+			});
+			expect(result.via).toBe("rejection");
+			expect(result.value).toBe(refusal);
+			expect(notified[0]).toBe(refusal);
+		},
+	);
+
+	// A hold that rejects once the caller cancelled the split judgment refused nothing: the cancellation stays its end.
+	it("keeps a split judgment cancelled while its chunks are held a cancellation when a hold rejects afterwards", async () => {
+		const gate = parkedHold();
+		const sent: string[] = [];
+		const notified: unknown[] = [];
+		const partials: number[][] = [];
+		const judge = new NativeJudge({
+			apiKey: "k",
+			maxQuestions: 1,
+			fetch: async (_url, init) => {
+				sent.push(...Object.keys(JSON.parse(String(init?.body)).questions));
+				return chunkAnswer(init);
+			},
+		});
+		const controller = new AbortController();
+		const cancelled = new Error("judgment cancelled");
+
+		const outcome = judge
+			.judge(
+				{ state: "s", questions: chunkQuestions(3) },
+				{
+					signal: controller.signal,
+					beforeDispatch: gate.hold,
+					onDispatchRefusal: error => notified.push(error),
+					onPartialUsage: usage => partials.push([usage.input, usage.output]),
+				},
+			)
+			.then(
+				() => ({ via: "resolution" as const, value: undefined as unknown }),
+				(error: unknown) => ({ via: "rejection" as const, value: error }),
+			);
+		await gate.parked(3);
+		controller.abort(cancelled);
+		gate.open();
+		gate.asks[0].reject("service unavailable");
+		gate.asks[1].resolve();
+		gate.asks[2].resolve();
+		const result = await outcome;
+
+		expect({ sent, notified, partials }).toEqual({ sent: [], notified: [], partials: [] });
+		expect(result.via).toBe("rejection");
+		expect(result.value).toBe(cancelled);
+	});
+
+	it("aborts the in-flight siblings of a held split judgment one chunk genuinely fails, with that failure (control)", async () => {
+		let aborted = 0;
+		const notified: unknown[] = [];
+		const judge = new NativeJudge({
+			apiKey: "k",
+			maxQuestions: 8,
+			fetch: async (_url, init) => {
+				if ("q0" in JSON.parse(String(init?.body)).questions) return new Response("bad", { status: 400 });
+				const { promise, reject } = Promise.withResolvers<Response>();
+				init?.signal?.addEventListener("abort", () => {
+					aborted++;
+					reject(init.signal?.reason);
+				});
+				return promise;
+			},
+		});
+
+		const outcome = await judge
+			.judge(
+				{ state: "s", questions: chunkQuestions(20) },
+				{ beforeDispatch: () => {}, onDispatchRefusal: error => notified.push(error) },
+			)
+			.catch((error: unknown) => error);
+
+		expect(outcome).toBeInstanceOf(JudgmentApiError);
+		expect({ aborted, notified }).toEqual({ aborted: 2, notified: [] });
+	});
+
+	it("sends a held split judgment's chunk again with the next key after a 401 and after a 503 backoff (control)", async () => {
+		const sent: Record<string, string[]> = {};
+		let asked = 0;
+		const notified: unknown[] = [];
+		const judge = new NativeJudge({
+			apiKey: (ctx: ApiKeyResolveContext) => (ctx.error === undefined ? "stale" : "fresh"),
+			maxQuestions: 1,
+			fetch: async (_url, init) => {
+				const [id] = Object.keys(JSON.parse(String(init?.body)).questions);
+				const sends = (sent[id] ??= []);
+				sends.push(new Headers(init?.headers).get("authorization") ?? "");
+				if (sends.length > 1) return chunkAnswer(init);
+				return id === "q0"
+					? Response.json({ error: "invalid api key" }, { status: 401 })
+					: new Response("busy", { status: 503, headers: { "retry-after-ms": "1" } });
+			},
+		});
+
+		const result = await judge.judge(
+			{ state: "s", questions: chunkQuestions(2) },
+			{
+				beforeDispatch: () => {
+					asked++;
+				},
+				onDispatchRefusal: error => notified.push(error),
+			},
+		);
+
+		expect(sent).toEqual({ q0: ["Bearer stale", "Bearer fresh"], q1: ["Bearer stale", "Bearer stale"] });
+		expect({ asked, notified, answered: Object.keys(result.answers).sort(), input: result.usage.input }).toEqual({
+			asked: 4,
+			notified: [],
+			answered: ["q0", "q1"],
+			input: 20,
+		});
+	});
+
 	it("keeps at most four chunks of one split judgment in flight", async () => {
 		const questions = Object.fromEntries(
 			Array.from({ length: 10 }, (_, i) => [`q${i}`, { type: "noul", instructions: `Question ${i}?` }] as const),
@@ -1963,8 +2244,8 @@ describe("chat judgment backend images", () => {
 
 describe("chat judgment backend refusals", () => {
 	// Failure mode: a hold may refuse with any value. A chat judgment whose caller's hold refuses its send with a
-	// string, which no mark on the value can carry, reading like a dropped socket, is re-issued after each backoff,
-	// asking the hold again, instead of failing with the refusal.
+	// string, reading like a dropped socket, is re-issued after each backoff, asking the hold again, instead of failing
+	// with the refusal.
 	it("does not re-issue a judgment its caller's hold refused with a string", async () => {
 		const chatModel = buildModel({
 			id: "gpt-4o-mini",

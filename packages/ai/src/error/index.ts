@@ -4,7 +4,6 @@ export * from "./auth-classify";
 export * from "./aws";
 export * from "./body-error";
 export * from "./classes";
-export * from "./dispatch-refusal";
 export * from "./error-text";
 export * from "./finalize";
 export * from "./flags";

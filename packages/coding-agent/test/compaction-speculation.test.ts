@@ -12,6 +12,7 @@ import { type CompactionMethod, resolveSpeculationMethod } from "@oh-my-pi/pi-co
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemoryPublicationError } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
@@ -85,6 +86,7 @@ describe("async speculative compaction", () => {
 				focus: string,
 				options?: { autoTriggered?: boolean; signal?: AbortSignal },
 			) => Promise<{ document: string } | undefined>;
+			settings?: Record<string, unknown>;
 		} = {},
 	): SessionMaintenance {
 		agent = new Agent({
@@ -98,6 +100,7 @@ describe("async speculative compaction", () => {
 			"compaction.keepRecentTokens": 1,
 			"compaction.autoContinue": false,
 			"compaction.experimentalContextManagement": options.experimental ?? false,
+			...options.settings,
 		});
 		maintenanceSettings = settings;
 		const host = {
@@ -978,6 +981,98 @@ describe("async speculative compaction", () => {
 		await maintenance.speculationCompletion;
 		expect(compactSpy).toHaveBeenCalledTimes(2);
 	});
+
+	/** A failure shaped like a memory admission's refusal, by its class or its text, that no admission made. */
+	const memoryLookalikes = [
+		["its class", () => new MemoryPublicationError()],
+		["its text", () => new Error(`${new MemoryPublicationError().message} (stop reason: length)`)],
+	] as const;
+
+	// This fixture's memory admission refuses nothing, so a failure only shaped like its refusal is the provider's own:
+	// it demotes native speculation as any lasting failure does. Failure mode: the class or the text is taken for a
+	// refusal, the failed native speculation is kept, and each later boundary sends it again.
+	it.each(memoryLookalikes)(
+		"demotes a native speculation whose lasting failure reads as a memory refusal by %s",
+		async (_name, cause) => {
+			useNativeCompactionModel();
+			const compactSpy = vi
+				.spyOn(compactionModule, "compact")
+				.mockRejectedValue(new compactionModule.NativeCompactionError(cause()));
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion;
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START + 500, CONTEXT_WINDOW);
+			expect(maintenance.speculationState).toBe("idle");
+			expect(compactSpy).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	// Failure mode: an automatic compaction's transient provider failure that carries the memory refusal's text is taken
+	// for a refusal, so the retry its 503 asks for never runs and the pass ends without a summary.
+	it("retries an automatic compaction whose transient failure carries the memory refusal's text", async () => {
+		maintenance = createMaintenance({
+			settings: { "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 },
+		});
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockRejectedValueOnce(new Error(`${new MemoryPublicationError().message} 503 Service Unavailable`))
+			.mockImplementation(async preparation => ({
+				summary: "retried summary",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+				details: {},
+			}));
+
+		await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD });
+		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
+		expect(entry?.type === "compaction" ? entry.summary : undefined).toBe("retried summary");
+		expect(compactSpy).toHaveBeenCalledTimes(2);
+	});
+
+	// Failure mode: an automatic compaction's native failure shaped like a memory refusal ends the pass, though no
+	// admission refused it, instead of moving it to the next configured method.
+	it.each(memoryLookalikes)(
+		"moves an automatic compaction to the next method after a native failure that reads as a memory refusal by %s",
+		async (_name, cause) => {
+			useNativeCompactionModel();
+			vi.spyOn(compactionModule, "compact").mockRejectedValue(new compactionModule.NativeCompactionError(cause()));
+			const snapSpy = vi.spyOn(snapcompactModule, "compact").mockImplementation(async preparation => ({
+				summary: "snapcompact archive",
+				firstKeptEntryId: preparation.firstKeptEntryId,
+				tokensBefore: preparation.tokensBefore,
+			}));
+
+			await maintenance.runAutoCompaction("threshold", false, { triggerContextTokens: THRESHOLD + 1_000 });
+			const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
+			expect(entry?.type === "compaction" ? entry.method : undefined).toBe("snapcompact");
+			expect(snapSpy).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	// Failure mode: a manual compaction's native failure shaped like a memory refusal ends the pass, though no admission
+	// refused it, instead of moving it to the next candidate or the next configured method.
+	it.each(memoryLookalikes)(
+		"moves a manual compaction past a native failure that reads as a memory refusal by %s",
+		async (_name, cause) => {
+			useNativeCompactionModel();
+			maintenance = createMaintenance({ methodOrder: ["remote", "soft"] });
+			vi.spyOn(compactionModule, "compact")
+				.mockRejectedValueOnce(new compactionModule.NativeCompactionError(cause()))
+				.mockImplementation(async preparation => ({
+					summary: "manual summary",
+					firstKeptEntryId: preparation.firstKeptEntryId,
+					tokensBefore: preparation.tokensBefore,
+					details: {},
+				}));
+
+			// Settled either way, so a pass that ends on the lookalike fails here with its rejection.
+			const outcome = await maintenance.compact().then(
+				result => ({ via: "resolution" as const, summary: result.summary }),
+				(error: unknown) => ({ via: "rejection" as const, error }),
+			);
+			expect(outcome).toEqual({ via: "resolution", summary: "manual summary" });
+		},
+	);
 
 	it("discards an armed summary when post-snapshot branch growth prevents recovery headroom", async () => {
 		let invocation = 0;

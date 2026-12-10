@@ -158,7 +158,7 @@ async function consolidateLocked(
 		});
 
 		const response = await retryTransientCompletion(
-			() =>
+			(_attempt, onDispatchRefusal) =>
 				completeSimple(
 					model,
 					{
@@ -175,6 +175,8 @@ async function consolidateLocked(
 						// The scheduler fires on a timer, outside any agent loop, so
 						// `/pause` holds the request here until the resume.
 						beforeDispatch: agentPauseGate.dispatchHold(),
+						// The attempt's record of the hold's refusal: a refused attempt is not issued again.
+						onDispatchRefusal,
 					},
 				),
 			{ provider: model.provider },

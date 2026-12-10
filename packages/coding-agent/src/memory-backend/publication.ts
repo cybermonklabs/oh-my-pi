@@ -102,9 +102,10 @@ export async function waitForMemoryClears(session: MemoryPublicationOwner, signa
 }
 
 /**
- * A request's memory admission, taken once its prompt is captured: calling it throws {@link MemoryPublicationError}
- * while the request's publication is stale, and `isClosed` reads the same without throwing, so a transport can probe
- * it in the same synchronous step as its send (`DispatchHold.isClosed`).
+ * A request's memory admission, taken once its prompt is captured: while the request's publication is stale, calling
+ * it records its refusal with the recorder its capture was given ({@link refuseMemoryRequest}) and throws it, and
+ * `isClosed` reads the same without throwing, so a transport can probe it in the same synchronous step as its send
+ * (`DispatchHold.isClosed`).
  */
 export interface MemoryRequestHold {
 	(): void;
@@ -122,18 +123,14 @@ export class MemoryPublicationError extends Error {
 }
 
 /**
- * Whether `failure` is a memory admission's refusal ({@link MemoryPublicationError}): the error, an error whose cause
- * chain holds it (a native compaction's), or a failed turn whose error text is the refusal's. Nothing was sent, and
- * the next request retries the refresh: no recovery sends it again, on this model or another, or another way.
+ * Makes a memory admission's refusal of a request: a new {@link MemoryPublicationError}, which the producer throws once
+ * `onRefusal`, the record of the operation it refuses, has it. Nothing was sent, and the next request retries the
+ * refresh. An owner tells the refusal from any other failure by that record alone, never by the error's class or text,
+ * which a provider's failure can carry too: no recovery sends a recorded refusal again, on this model or another, or
+ * another way.
  */
-export function isMemoryPublicationRefusal(failure: unknown): boolean {
-	let seen = failure;
-	// Bounded: a cause chain may be cyclic.
-	for (let depth = 0; depth < 8 && typeof seen === "object" && seen !== null; depth++) {
-		if (seen instanceof MemoryPublicationError) return true;
-		const text = "errorMessage" in seen ? seen.errorMessage : "message" in seen ? seen.message : undefined;
-		if (typeof text === "string" && text.startsWith(MEMORY_PUBLICATION_REFUSAL)) return true;
-		seen = "cause" in seen ? seen.cause : undefined;
-	}
-	return false;
+export function refuseMemoryRequest(onRefusal: ((error: unknown) => void) | undefined): MemoryPublicationError {
+	const refusal = new MemoryPublicationError();
+	onRefusal?.(refusal);
+	return refusal;
 }

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -1421,6 +1421,158 @@ describe("advisor memory context", () => {
 		},
 	);
 
+	/** Error text that reads as a transient provider failure: turn recovery retries a turn that ends with it. */
+	const TRANSIENT_TEXT = "503 Service Unavailable: upstream connect error";
+
+	/**
+	 * Rewrites the error text of each failed turn as `text` once its message ends, as a host that sanitizes what a failed
+	 * turn shows would, and calls `onFailedTurn` then.
+	 */
+	function rewriteFailedTurnText(advised: AgentSession, text: string, onFailedTurn?: () => void): void {
+		advised.agent.subscribe(event => {
+			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			if (event.message.stopReason !== "error") return;
+			event.message.errorMessage = text;
+			onFailedTurn?.();
+		});
+	}
+
+	/**
+	 * Puts the calling test on credentials and a model registry of its own, as the describe "a turn whose model call a
+	 * hold refuses" does for each of its tests. A turn that recovery retries cools its model on the registry (and may
+	 * hold its key back), so a test whose failure is that retry must keep that record from every later test of this
+	 * describe, which would wait on the cooling model. The shared ones come back once the test's `afterEach` hooks have
+	 * disposed its session, whether it passed or failed.
+	 */
+	function useOwnCredentials(): void {
+		const shared = { authStorage, modelRegistry };
+		authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		modelRegistry = new ModelRegistry(authStorage);
+		onTestFinished(() => {
+			authStorage.close();
+			authStorage = shared.authStorage;
+			modelRegistry = shared.modelRegistry;
+		});
+	}
+
+	// A memory refusal ends its run on the run's record of it, not on the text its turn shows: with that text sanitized
+	// into one that reads transient, the run still ends at once, a session_stop hook's `continue` starts no hidden turn,
+	// and the next explicit request sends the retained prompt with the repaired memory. Failure mode: the run's end reads
+	// the text, takes the turn for a transient failure and retries it, which the repaired memory now admits.
+	it("ends a run memory refuses before any stream on its record, whatever text its turn shows", async () => {
+		tempDir = TempDir.createSync("@pi-memory-refusal-record-");
+		useOwnCredentials();
+		const marker = "CLEARED-RECORDED-REFUSAL-MEMORY";
+		const hook = stopHook("continue", () => {});
+		// The transcript ends on a prompt no reply answered: `resume()` continues it, and its first call is refused.
+		const manager = SessionManager.inMemory(tempDir.path());
+		manager.appendMessage({ role: "user", content: "Interrupted task.", timestamp: Date.now() });
+		const stale = await createStaleMemorySession(marker, manager, [hook.factory]);
+		const { advised, requests, repair } = stale;
+		// Memory refuses once: the repair a retry would ask for succeeds.
+		rewriteFailedTurnText(advised, TRANSIENT_TEXT, () => {
+			repair.failing = false;
+		});
+		await outcomeOf(advised.resume());
+		await advised.waitForIdle();
+		expectRefusedOnce(stale);
+		expect({ stops: hook.stops(), starts: stale.events.agentStarts, ends: stale.events.agentEnds }).toEqual({
+			stops: 1,
+			starts: 1,
+			ends: 1,
+		});
+
+		await advised.resume();
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toContain("Interrupted task.");
+		expect(requests[0]).not.toContain(marker);
+		expect(requests[0]).not.toContain(HIDDEN_CONTINUATION);
+		expect(advised.model?.id).toBe(model.id);
+	});
+
+	// A request whose memory goes stale after the memory hook admitted its call, while the call's later hooks run, is
+	// refused where the SDK captures it, before the stream that hears of a send's refusal exists. That refusal ends the
+	// run on the run's record, whatever text its turn shows, and the next explicit request sends the retained prompt with
+	// the republished memory. Failure mode: nothing records the capture's refusal, so the run's end reads the turn's text,
+	// takes it for a transient failure and retries it, which the republished memory admits.
+	it("ends a run whose request memory refuses at capture on the run's record, whatever text its turn shows", async () => {
+		tempDir = TempDir.createSync("@pi-memory-capture-refusal-");
+		useOwnCredentials();
+		const requests = captureMemoryRequests();
+		await Bun.write(summaryFile(), "CLEARED-CAPTURE-MEMORY");
+		const { advised, events } = await createRetryingSession();
+		let clearOnce = true;
+		advised.agent.addBeforeModelCall(async () => {
+			if (!clearOnce) return;
+			clearOnce = false;
+			// The memory hook admitted the call; the clear lands before its request captures the prompt.
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		});
+		rewriteFailedTurnText(advised, TRANSIENT_TEXT);
+		await outcomeOf(advised.prompt("Refused at capture."));
+		await advised.waitForIdle();
+		expect({ requests: requests.length, retryStarts: events.retryStarts, model: advised.model?.id }).toEqual({
+			requests: 0,
+			retryStarts: 0,
+			model: model.id,
+		});
+
+		await advised.prompt("Explicit request after the refusal.");
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toContain("Refused at capture.");
+		expect(requests[0]).not.toContain("CLEARED-CAPTURE-MEMORY");
+	});
+
+	// Failure mode: a run cancelled while its memory repair waits is taken for a refused one, or for a failure to recover
+	// from, once the repair fails after the cancellation.
+	it("keeps a run cancelled while its memory repair waits a cancellation when the repair fails afterwards", async () => {
+		tempDir = TempDir.createSync("@pi-memory-cancelled-repair-");
+		useOwnCredentials();
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-CANCELLED-REPAIR-MEMORY");
+		const manager = SessionManager.inMemory(tempDir.path());
+		manager.appendMessage({ role: "user", content: "Interrupted task.", timestamp: Date.now() });
+		const advised = await createAdvisedSession("local", manager, undefined, retryFallbackSettings());
+		session = advised;
+		advised.setAdvisorEnabled(false);
+		let retryStarts = 0;
+		advised.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStarts++;
+		});
+		await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+		const parked = Promise.withResolvers<void>();
+		const late = Promise.withResolvers<void>();
+		let park = true;
+		const build = localBackend.buildDeveloperInstructions;
+		vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			if (!park) return build.apply(localBackend, args);
+			park = false;
+			parked.resolve();
+			await late.promise;
+			throw new Error("socket hang up");
+		});
+
+		const run = outcomeOf(advised.resume());
+		await parked.promise;
+		await advised.abort();
+		late.resolve();
+		await run;
+		await advised.waitForIdle();
+		expect({
+			requests: requests.length,
+			retryStarts,
+			errorTurns: advised.messages.filter(message => message.role === "assistant" && message.stopReason === "error")
+				.length,
+		}).toEqual({ requests: 0, retryStarts: 0, errorTurns: 0 });
+
+		await advised.resume();
+		expect(requests).toHaveLength(1);
+		expect(requests[0]).toContain("Interrupted task.");
+		expect(requests[0]).not.toContain("CLEARED-CANCELLED-REPAIR-MEMORY");
+	});
+
 	/**
 	 * Sends the SDK's primary requests through pi-ai's stream layer to a mock model, held by the request's own hold and
 	 * then by `gateway`, an admission of the transport's own: a refusal of either fails the request at its send and is
@@ -1577,6 +1729,44 @@ describe("advisor memory context", () => {
 
 			await advised.prompt("Explicit request after the cancellation.");
 			expect(requests).toHaveLength(1);
+		});
+
+		// A refusal's listeners are told independently: the session's run record hears of a hold's refusal of the turn's
+		// model call even when a listener told before it (one the loop's caller hands the call) throws. Failure mode: the
+		// listener's exception stops the telling, the run's record stays empty, and turn recovery takes the refusal,
+		// which reads transient, for a failure to retry: the turn is sent again, which the hold then admits.
+		it("ends a turn a hold refuses once when a listener told before the run's record throws", async () => {
+			tempDir = TempDir.createSync("@pi-turn-refusal-listener-");
+			let asked = 0;
+			const requests = captureGatedRequests(() => {
+				if (asked++ === 0) return Promise.reject(new Error("503 Service Unavailable: upstream connect error"));
+			});
+			const { advised, events } = await createRetryingSession();
+			const sessionStreamFn = advised.agent.streamFn;
+			let told = 0;
+			advised.agent.streamFn = (streamModel, context, streamOptions) =>
+				sessionStreamFn(streamModel, context, {
+					...streamOptions,
+					onDispatchRefusal: () => {
+						told++;
+						throw new Error("listener failure");
+					},
+				});
+
+			await outcomeOf(advised.prompt("Refused turn."));
+			await advised.waitForIdle();
+			const last = advised.messages.at(-1);
+			expect({
+				requests: requests.length,
+				retryStarts: events.retryStarts,
+				model: advised.model?.id,
+				stopReason: last?.role === "assistant" ? last.stopReason : last?.role,
+				told,
+			}).toEqual({ requests: 0, retryStarts: 0, model: model.id, stopReason: "error", told: 1 });
+
+			await advised.prompt("Explicit request after the refusal.");
+			expect(requests).toHaveLength(1);
+			expect(requests[0]).toContain("Refused turn.");
 		});
 	});
 

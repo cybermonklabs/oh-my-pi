@@ -14,7 +14,10 @@
  * accepts can start a successor response on its own. Reading a successor the
  * server already started sends nothing and is not held. A refusal of a
  * submission is a refusal of the request it steers, and ends that request
- * ({@link CodexSteerDispatch.onDispatchRefusal}).
+ * ({@link CodexSteerDispatch.onDispatchRefusal}). The source hears of it too
+ * ({@link LiveSteerClaim.refuse}, {@link LiveSteering.refuse}): the input the
+ * refused submission was for stays with the caller, but not for an automatic
+ * resend.
  *
  * @example
  * ```ts ignore
@@ -47,7 +50,8 @@ export interface CodexSteerDispatch {
 	/**
 	 * Told the value the hold refused a submission with, whatever it is, before the pump stops: the
 	 * request's own end. The request records it and fails with it, as with a refusal of any of its
-	 * sends; the pump sends nothing more, and input it had not sent stays with the caller. A hold
+	 * sends; the pump sends nothing more, and input it had not sent stays with the caller, told after
+	 * this that the hold refused it ({@link LiveSteerClaim.refuse}, {@link LiveSteering.refuse}). A hold
 	 * that rejects once the request was cancelled or its response ended refused nothing, and this
 	 * is not told.
 	 */
@@ -108,6 +112,8 @@ export class CodexSteerPump {
 	#run: Promise<void> | undefined;
 	#uncertain = false;
 	#submitted = false;
+	/** The hold refused a submission ({@link #refuse}); the pump has stopped. */
+	#refused = false;
 
 	constructor(
 		source: LiveSteering,
@@ -154,8 +160,12 @@ export class CodexSteerPump {
 				if (signal.aborted) return;
 				// Held before the claim, the input stays queued with the caller for
 				// as long as a pause lasts; a response that ends meanwhile leaves it
-				// there for the caller's next request.
-				if (!(await this.#whenOpen(responseId, signal, () => {}))) return;
+				// there for the caller's next request. Refused here, it stays queued
+				// for a later explicit request only.
+				if (!(await this.#whenOpen(responseId, signal, () => {}))) {
+					if (this.#refused) this.#source.refuse?.();
+					return;
+				}
 				const claimedAt = performance.now();
 				const claim = await this.#source.claim(signal);
 				if (!claim) {
@@ -196,7 +206,8 @@ export class CodexSteerPump {
 					});
 				});
 				if (!submitted || held) {
-					claim.reject();
+					if (this.#refused && claim.refuse) claim.refuse();
+					else claim.reject();
 					return;
 				}
 				const ack = submitted.value;
@@ -232,9 +243,8 @@ export class CodexSteerPump {
 	 * synchronous step as the hold's last check ({@link dispatchWhenOpen}), and
 	 * return what it returned. Undefined when the pump stops instead: the
 	 * response ended or the request was cancelled while held, or the hold
-	 * refused the submission, which the request is told of
-	 * ({@link CodexSteerDispatch.onDispatchRefusal}). `send` must not throw, or
-	 * its failure would read as the hold's.
+	 * refused the submission ({@link #refuse}). `send` must not throw, or its
+	 * failure would read as the hold's.
 	 */
 	async #whenOpen<T>(
 		responseId: string,
@@ -243,13 +253,7 @@ export class CodexSteerPump {
 	): Promise<{ value: Awaited<T> } | undefined> {
 		try {
 			return {
-				value: await dispatchWhenOpen(
-					this.#dispatch.hold,
-					signal,
-					send,
-					undefined,
-					this.#dispatch.onDispatchRefusal,
-				),
+				value: await dispatchWhenOpen(this.#dispatch.hold, signal, send, undefined, error => this.#refuse(error)),
 			};
 		} catch (error) {
 			if (!signal.aborted) {
@@ -260,6 +264,17 @@ export class CodexSteerPump {
 			}
 			return undefined;
 		}
+	}
+
+	/**
+	 * The hold refused a submission, with `error`, whatever value it is: the pump records that, then tells the request
+	 * ({@link CodexSteerDispatch.onDispatchRefusal}). The loop then tells the source, which keeps the input for a later
+	 * explicit request ({@link LiveSteerClaim.refuse}, {@link LiveSteering.refuse}). {@link dispatchWhenOpen} calls this
+	 * only while the request is live, so a hold that rejects after a cancellation refused nothing.
+	 */
+	#refuse(error: unknown): void {
+		this.#refused = true;
+		this.#dispatch.onDispatchRefusal?.(error);
 	}
 
 	/**

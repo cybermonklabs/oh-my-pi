@@ -30,10 +30,10 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
-import { dispatchWhenOpen, fenceDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import { fenceRequestHolds, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
@@ -312,11 +312,19 @@ async function sendCompactionV2Streaming(
 ): Promise<CompactionV2Response> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
-	// The compaction's record of what its hold refused a send with, whatever value that is: a send it refused ends the
+	// The compaction's record of what its holds refused a send with, whatever value that is: a send they refused ends the
 	// compaction with that value, which no classification of an Error made from it may take for a transient failure.
-	// The caller's own record hears of it too.
-	const fence = options?.beforeDispatch ? fenceDispatchRefusal(signal, options.onDispatchRefusal) : undefined;
-	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
+	// The holds are the call's and any a transport fetch it was given already carries (`retainsDispatchHold`), whose
+	// sends through the fence's wrap tell the fence what those holds refuse; the Codex transport fences that fetch
+	// itself and tells this fence. The caller's own record hears of it too.
+	const { fence, fetch: fencedFetch } = fenceRequestHolds(
+		signal,
+		options?.beforeDispatch,
+		options?.fetch,
+		options?.onDispatchRefusal,
+	);
+	const callerFetch = shouldUseCodexProviderTransport(model) ? options?.fetch : fencedFetch;
+	let fetchImpl: FetchImpl = vendorRequestFetch(callerFetch, isRedirectedOpenAIModel(model), globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so an
 		// attempt's send is not one synchronous call: the hold rides into the
@@ -780,8 +788,8 @@ function formatCompactionV2Failure(event: Record<string, unknown>, type: string)
 
 function isRetryableCompactionError(error: Error): boolean {
 	// OpenAI judged the request's content: a resend adds a refusal to the organization's record. A dispatch hold's
-	// refusal of a send is the caller's answer, whatever its message reads like.
-	if (AIError.isCyberPolicyRefusal(error) || AIError.isDispatchRefusal(error)) return false;
+	// refusal of a send is no error to classify: the caller reads the compaction's fence before this.
+	if (AIError.isCyberPolicyRefusal(error)) return false;
 	// The gateway's synthetic auth_unavailable is an HTTP 503, but the
 	// captured response cause classifies it as auth. Let provider fallback run
 	// immediately instead of spending the transient retry budget.

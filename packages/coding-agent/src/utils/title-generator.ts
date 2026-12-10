@@ -16,6 +16,7 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { recordDispatchRefusal, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { getActiveTerminal, writeTerminalSequence } from "@oh-my-pi/pi-tui";
 import { isNativeRendering, onNativeRenderingChange } from "@oh-my-pi/pi-tui/native/state";
@@ -362,6 +363,9 @@ async function generateTitleOnlineWithModels(
 	// markers work uniformly everywhere.
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
+	// The title is one request above every model: a hold's refusal of any model's send, whatever value it is, ends it
+	// with no title, and no fallback model is asked. A genuine failure still moves to the next one.
+	const refusals = recordDispatchRefusal(signal);
 
 	for (const model of models) {
 		const modelName = `${model.provider}/${model.id}`;
@@ -420,7 +424,7 @@ async function generateTitleOnlineWithModels(
 			if (model.supportsAssistantPrefill) messages.push(titlePrefill(model));
 
 			const response = await retryTransientCompletion(
-				async () => {
+				async (_attempt, onDispatchRefusal) => {
 					// The provider boundary, re-tested per attempt: the credential
 					// resolution above and this wrapper's backoff both await, so a
 					// `/pause` entered after the check at the top of this loop would
@@ -448,6 +452,8 @@ async function generateTitleOnlineWithModels(
 							// rotated credential — holds here, immediately before the
 							// transport, where no credential or header await follows.
 							beforeDispatch: agentPauseGate.dispatchHold(signal),
+							// The attempt's record and the title's both hear of the hold's refusal.
+							onDispatchRefusal: tellRefusal(onDispatchRefusal, refusals.refuse),
 							signal,
 						},
 					);
@@ -475,6 +481,8 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+
+			if (refusals.refusal) return refusedTitle(modelContext);
 
 			if (response.stopReason === "error") {
 				logger.warn("title-generator: response error", {
@@ -515,6 +523,7 @@ async function generateTitleOnlineWithModels(
 				});
 				return null;
 			}
+			if (refusals.refusal) return refusedTitle(modelContext);
 			logger.warn("title-generator: error", {
 				...modelContext,
 				reason: "exception",
@@ -522,6 +531,12 @@ async function generateTitleOnlineWithModels(
 			});
 		}
 	}
+	return null;
+}
+
+/** The no-title result of a generation a hold refused: no fallback model is asked. */
+function refusedTitle(modelContext: Record<string, unknown>): null {
+	logger.debug("title-generator: refused", { ...modelContext, reason: "refused" });
 	return null;
 }
 

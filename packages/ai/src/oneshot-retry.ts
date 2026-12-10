@@ -158,8 +158,9 @@ function sleep(delayMs: number, signal?: AbortSignal): Promise<void> {
  *
  * `run` is handed the attempt's record of its dispatch hold's refusals: a caller
  * whose request carries a hold passes it on as `onDispatchRefusal`, so an attempt
- * the hold refused is never re-issued, whatever value the hold refused with (a
- * string, which no mark on the value can carry, included).
+ * the hold refused is never re-issued, whatever value the hold refused with. That
+ * record is the only place a refusal is known from: a run that does not pass it
+ * on leaves its hold's refusals unknown here.
  */
 export async function retryTransientCompletion(
 	run: (attempt: number, onDispatchRefusal: (error: unknown) => void) => Promise<AssistantMessage>,
@@ -207,13 +208,7 @@ export async function retryTransientCompletion(
 			: ((message as AssistantMessage).errorMessage ?? "unknown error");
 		const errorStatus = didThrow ? AIError.status(thrown) : (message as AssistantMessage).errorStatus;
 		const lastAttempt = attempt >= maxAttempts;
-		// A dispatch hold's refusal of a send is the caller's answer, whatever its message reads like and whatever value
-		// it is: never re-issued.
-		if (
-			lastAttempt ||
-			AIError.isDispatchRefusal(thrown) ||
-			!isRetryableOneshotFailure(errorId, errorStatus, errorMessage)
-		) {
+		if (lastAttempt || !isRetryableOneshotFailure(errorId, errorStatus, errorMessage)) {
 			if (didThrow) throw thrown;
 			return message as AssistantMessage;
 		}

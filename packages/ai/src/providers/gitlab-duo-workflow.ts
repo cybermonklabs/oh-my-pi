@@ -416,7 +416,7 @@ export interface GitLabDuoWorkflowStreamState {
 	started: boolean;
 	/**
 	 * The run's record of its dispatch hold's refusals of its sockets and frames: a refusal keeps its own text,
-	 * whatever value it is (a string, which no mark can carry, included).
+	 * whatever value it is, a string included.
 	 */
 	dispatchRefusals?: DispatchRefusalRecord;
 	checkpointAgentContentByKey?: Record<string, string>;
@@ -505,11 +505,12 @@ export const streamGitLabDuoWorkflow: StreamFunction<"gitlab-duo-agent"> = (
 	return stream;
 };
 
-/** A model-call hold, a dispatch hold's refusal or a `cyber_policy` refusal: its own text survives the goal-overflow rewrite. */
+/**
+ * A model-call hold or a `cyber_policy` refusal: its own text survives the goal-overflow rewrite. A dispatch hold's
+ * refusal keeps its text too, known from the workflow's record of it (`dispatchRefusals`), not from the error.
+ */
 function keepsOwnErrorText(error: unknown): boolean {
-	return (
-		error instanceof ModelCallRefusedError || AIError.isDispatchRefusal(error) || AIError.isCyberPolicyRefusal(error)
-	);
+	return error instanceof ModelCallRefusedError || AIError.isCyberPolicyRefusal(error);
 }
 
 export function buildGitLabDuoWorkflowDirectAccessBody(

@@ -2121,9 +2121,9 @@ function streamCursorWithWireMode(
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
 			let error = caughtError;
-			// A dispatch hold's refusal of the send is the caller's answer: no transport or wire-model fallback below
-			// sends the turn again, and neither does the stream retry (`AIError.isProviderRetryableError`).
-			const refused = refusals.refusal !== undefined || AIError.isDispatchRefusal(error);
+			// A dispatch hold's refusal of the send, as the request's record has it, is the caller's answer: no transport
+			// or wire-model fallback below sends the turn again, and neither does the checkpoint retry.
+			const refused = refusals.refusal !== undefined;
 			const h2Unavailable = !refused && transportMode === "http2" && isHttp2Unavailable(error);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
 			if (
@@ -2238,6 +2238,7 @@ function streamCursorWithWireMode(
 			const repeatedCheckpoint = checkpointHash !== undefined && checkpointHash === retryContext?.checkpointHash;
 			const noProgressResumes = repeatedCheckpoint ? (retryContext?.noProgressResumes ?? 0) + 1 : 0;
 			const canRetryFromCheckpoint =
+				!refused &&
 				replaySafe &&
 				!options?.signal?.aborted &&
 				retryAttempt < CURSOR_MAX_STREAM_RETRIES &&

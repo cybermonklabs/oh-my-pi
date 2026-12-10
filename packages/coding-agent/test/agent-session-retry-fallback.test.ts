@@ -11821,5 +11821,98 @@ describe("AgentSession retry fallback", () => {
 			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toHaveLength(1);
 			expect(agent.peekFollowUpQueue()).toHaveLength(1);
 		});
+
+		/** Error text that reads as a transient provider failure: turn recovery retries a turn that ends with it. */
+		const TRANSIENT_TEXT = "503 Service Unavailable: upstream connect error";
+
+		// The usage check's denial of a model call ends its run on the run's record of it, not on the text its turn
+		// shows: with that text sanitized into one that reads transient, nothing retries the denied turn. Failure mode:
+		// recovery reads the text, takes the turn for a transient failure and retries it, which the next check admits.
+		it("ends a run whose model call the usage check denied on the run's record, whatever text its turn shows", async () => {
+			// Once armed: reserve for the drain's first check (it only holds), healthy for the run's route choice,
+			// reserve at the model call, healthy for every check after it.
+			let armed = false;
+			let reads = 0;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+				if (!armed) return usageHealthReport(false);
+				reads++;
+				return usageHealthReport(reads === 1 || reads === 3);
+			});
+			const sessionManager = SessionManager.inMemory();
+			const extensionRunner = await guideExtension(sessionManager, []);
+			const { session, requested, agent } = fallback({
+				settings: FAIL_CLOSED,
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			agent.subscribe(event => {
+				if (event.type !== "message_end" || event.message.role !== "assistant") return;
+				if (event.message.stopReason === "error") event.message.errorMessage = TRANSIENT_TEXT;
+			});
+			armed = true;
+
+			await session.followUp("A user follow-up");
+			await session.waitForIdle();
+
+			expect({ requested, trace: seen.trace }).toEqual({ requested: [SONNET], trace: ["agent_start"] });
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([
+				["assistant", "error", TRANSIENT_TEXT],
+			]);
+		});
+
+		// A provider failure that only reads as a usage check's denial is the provider's own: nothing recorded a denial
+		// for its run. Failure mode: recovery reads the text as the check's denial, and the retry its 503 asks for never
+		// runs.
+		it("retries a provider failure that carries the usage check's denial text", async () => {
+			const { session, sessionManager, requested } = fallback({
+				respond: {
+					[SONNET]: [
+						{ stopReason: "error", errorMessage: "Usage preflight blocked: upstream 503 Service Unavailable" },
+					],
+				},
+			});
+			const seen = observe(session, sessionManager);
+
+			await turn(session, "Answer once");
+
+			expect({ requested, trace: seen.trace }).toEqual({
+				requested: [SONNET, SONNET],
+				trace: ["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"],
+			});
+			expect(session.getLastAssistantMessage()).toMatchObject({ stopReason: "stop" });
+		});
+
+		// A check that only holds (its answer neither refuses the run nor marks the route checked) denies nothing: the
+		// run's later provider failure is retried as any transient failure. Failure mode: the hold's reserve answer is
+		// recorded as the run's denial, and the transient failure is ended instead of retried.
+		it("retries a transient failure of a run whose first check only held on a reserve (control)", async () => {
+			let armed = false;
+			let reads = 0;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+				if (!armed) return usageHealthReport(false);
+				reads++;
+				return usageHealthReport(reads === 1);
+			});
+			const sessionManager = SessionManager.inMemory();
+			const extensionRunner = await guideExtension(sessionManager, []);
+			const { session, requested } = fallback({
+				settings: FAIL_CLOSED,
+				session: { sessionManager, extensionRunner },
+				respond: { [SONNET]: [{ content: ["ok"] }, { stopReason: "error", errorMessage: TRANSIENT_TEXT }] },
+			});
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			armed = true;
+
+			await session.followUp("A user follow-up");
+			await session.waitForIdle();
+
+			expect({ requested, trace: seen.trace }).toEqual({
+				requested: [SONNET, SONNET, SONNET],
+				trace: ["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"],
+			});
+			expect(session.getLastAssistantMessage()).toMatchObject({ stopReason: "stop" });
+		});
 	});
 });

@@ -5372,10 +5372,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequest = undefined;
 				options.assertDispatchModel?.(streamModel);
+				// The run's record of this call's refusals, taken as the call starts: memory's refusal at the capture
+				// below, before any stream exists to hear of a send's refusal, ends the run's request as that one does.
+				const onRefusal = session.primaryRunRefusalRecorder();
 				// A request whose memory went stale after its model call captured the prompt is refused as the cap's is.
 				let memoryReady: MemoryRequestHold;
 				try {
-					memoryReady = session.capturePublishedMemoryRequest(streamOptions?.signal);
+					memoryReady = session.capturePublishedMemoryRequest(streamOptions?.signal, onRefusal);
 				} catch (error) {
 					return Promise.reject(error);
 				}
@@ -5450,9 +5453,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
 					beforeDispatch,
-					onDispatchRefusal: tellRefusal(merged.onDispatchRefusal, error =>
-						session.recordPrimaryCallRefusal(error),
-					),
+					onDispatchRefusal: tellRefusal(merged.onDispatchRefusal, onRefusal),
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 				});

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessage, DispatchHold, Model } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Context, DispatchHold, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -17,7 +17,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
-import { complete } from "@oh-my-pi/pi-mnemopi/core/local-llm";
+import { complete, summarizeMemories } from "@oh-my-pi/pi-mnemopi/core/local-llm";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -383,6 +383,67 @@ describe("Mnemopi managed completion under a hold that refuses", () => {
 		expect(await run(() => {})).toBe(SUMMARY);
 		expect(sent()).toEqual({ primary: 1, fallback: 1 });
 	});
+});
+
+// summarizeMemories() is one request above its chunks and their reduction, and the host's managed completion serves each
+// of them with the instance's hold as its own. The completion keeps its record of that hold's refusals, at its wait
+// before the deadline and at each send, and tells the summary's (`opts.onDispatchRefusal`). Failure mode: the
+// completion returned no summary for a refused chunk, as for a failed one, and the summary went on to its later chunks
+// and the reduction, which the hold then admitted.
+describe("Mnemopi summary through the managed completion under a hold that refuses", () => {
+	const realCompleteSimple = ai.completeSimple;
+	/** Three memories too long to share a chunk: the summary asks for each alone, then for the reduction of the three. */
+	const CHUNKED = ["alpha", "beta", "gamma"].map(tag => `${tag}: ${"a remembered detail ".repeat(120)}`);
+
+	/** The part of the summary a model call asks for: a memory's tag, or "reduction". */
+	function partOf(context: Context): string {
+		const prompt = context.messages
+			.map(message => (message.role === "user" && typeof message.content === "string" ? message.content : ""))
+			.join("\n");
+		if (prompt.includes("[chunked")) return "reduction";
+		return /\b(alpha|beta|gamma):/.exec(prompt)?.[1] ?? "unknown";
+	}
+
+	// The completion asks the hold twice per chunk: its wait before the deadline, then the send. Asks 3 and 4 are the
+	// middle chunk's.
+	test.each([
+		["its wait before the deadline", 3],
+		["its send", 4],
+	] as const)(
+		"sends no later chunk or reduction after the hold refuses the middle chunk at %s once",
+		async (_at, ask) => {
+			const primary = getBundledModel("anthropic", "claude-sonnet-4-6");
+			if (!primary) throw new Error("Expected bundled anthropic/claude-sonnet-4-6");
+			const wire = createMockModel({
+				id: primary.id,
+				handler: context => {
+					const part = partOf(context);
+					return { content: [part === "reduction" ? "final summary" : `summary of ${part}`] };
+				},
+			});
+			vi.spyOn(ai, "completeSimple").mockImplementation((_candidate, context, options) =>
+				realCompleteSimple(wire, context, options),
+			);
+			const state = await startManagedMemory([primary], {}, "@memory-managed-summary-db-");
+			let asked = 0;
+			const hold: DispatchHold = () => {
+				if (++asked === ask) return Promise.reject("socket hang up");
+			};
+			const run = () =>
+				withMnemopiRuntimeOptions({ ...state.memory.runtimeOptions, beforeDispatch: hold }, () =>
+					summarizeMemories(CHUNKED),
+				);
+			const sent = () => wire.calls.map(call => partOf(call.context));
+
+			expect({ summary: await run(), sent: sent() }).toEqual({ summary: null, sent: ["alpha"] });
+
+			wire.reset();
+			expect({ summary: await run(), sent: sent() }).toEqual({
+				summary: "final summary",
+				sent: ["alpha", "beta", "gamma", "reduction"],
+			});
+		},
+	);
 });
 
 function hindsightState(client: HindsightApi): HindsightSessionState {

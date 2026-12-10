@@ -13,7 +13,10 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { AgentEndEvent, SessionStopEvent } from "@oh-my-pi/pi-coding-agent/extensibility/shared-events";
 import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
-import { MemoryPublicationError } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
+import {
+	invalidateMemoryPublication,
+	MemoryPublicationError,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import {
 	AgentSession,
 	type AgentSessionEvent,
@@ -24,6 +27,7 @@ import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -594,6 +598,42 @@ async function withProviderAbort(answer: Answer, withToolCall: boolean): Promise
 	await verifyRefused(f, answer, 1);
 }
 
+/**
+ * Fails the next memory repair a model call's memory admission asks for, as a broken repair does, once: the repairs
+ * after it run.
+ */
+function failNextMemoryRepair(): void {
+	const refresh = SessionTools.prototype.refreshBaseSystemPrompt;
+	let failing = true;
+	vi.spyOn(SessionTools.prototype, "refreshBaseSystemPrompt").mockImplementation(
+		function (this: SessionTools, commitIf, options) {
+			if (!options?.memoryRepair || !failing) return refresh.call(this, commitIf, options);
+			failing = false;
+			return Promise.reject(new Error("socket hang up"));
+		},
+	);
+}
+
+const forgetCall = { type: "toolCall", id: "forget-call", name: "forget", arguments: {} } as const;
+
+/**
+ * A tool that makes the session's published memory stale, as a clear does, and fails the repair the run's next model
+ * call asks for, once: memory refuses that call before any request, and a later request repairs it and goes out.
+ */
+function forgetTool(live: { session?: AgentSession }): AgentTool {
+	return {
+		name: "forget",
+		label: "Forget",
+		description: "Clear the published memory.",
+		parameters: type({}),
+		async execute() {
+			if (live.session) invalidateMemoryPublication(live.session);
+			failNextMemoryRepair();
+			return { content: [{ type: "text", text: "Memory cleared." }], details: {} };
+		},
+	};
+}
+
 const routes: Record<StopRoute, Case> = {
 	normal: {
 		name: "normal stop notifies once before agent_end",
@@ -702,11 +742,13 @@ const routes: Record<StopRoute, Case> = {
 		name: "memory-refused turn refuses continuation but notifies",
 		continuation: "refused",
 		async drive(answer) {
-			// The turn failed with the memory admission's refusal; with memory repaired, a continuation would be sent.
-			const f = await setup(
-				[{ content: [], stopReason: "error", errorMessage: new MemoryPublicationError().message }, reply(NEXT)],
-				answer,
-			);
+			// Memory refuses the run's second model call before its request; with memory repaired, a continuation
+			// would be sent.
+			const live: { session?: AgentSession } = {};
+			const f = await setup([{ content: [forgetCall], stopReason: "toolUse" }, reply(NEXT)], answer, {
+				tools: [forgetTool(live)],
+			});
+			live.session = f.session;
 			f.arm("");
 			await prompt(f);
 			await verifyRefused(f, answer, 1, "");
@@ -1004,6 +1046,31 @@ register(
 		},
 	},
 	true,
+);
+
+// A provider failure that reads as a memory refusal is no refusal: nothing recorded one for its run. Turn recovery
+// retries it, as the 503 in its text asks, and the stop handler then answers the retried reply as any other. Failure
+// mode: the run takes the refused route on the error's text, so the retry and the handler's continuation never come.
+it.each(["observe", "continue"] as const)(
+	"retries a provider failure that carries the memory refusal's text and lets the stop handler answer (%s)",
+	async answer => {
+		const f = await setup(
+			[
+				{
+					content: [],
+					stopReason: "error",
+					errorMessage: `${new MemoryPublicationError().message} 503 Service Unavailable`,
+				},
+				reply(TARGET),
+				reply(FOLLOW_UP),
+			],
+			answer,
+			{ settings: { "retry.enabled": true, "retry.baseDelayMs": 1, "retry.maxRetries": 1 } },
+		);
+		await prompt(f);
+		expect(f.events[0]).toMatchObject({ kind: "end", willContinue: true });
+		verify(f, answer, "allowed", 2, TARGET, f.events.slice(0, 1));
+	},
 );
 
 it("passes the compacted history to stop handlers when compaction blocks continuation", async () => {

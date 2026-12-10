@@ -875,6 +875,11 @@ export class TurnRecovery {
 	#keptTurns: AssistantMessage[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
 	/**
+	 * The error turns a usage check's recorded denial ended ({@link markUsagePreflightDenial}): no retry and no other
+	 * model takes them. A turn whose error only reads like such a denial is a provider's failure.
+	 */
+	readonly #usagePreflightDenials = new WeakSet<AssistantMessage>();
+	/**
 	 * Credential rows that failed with a usage limit in the current retry saga.
 	 * A claimed credential switch is trusted only when the failure came from a
 	 * row not in this set. Cleared when a saga starts, when a new prompt starts,
@@ -1447,10 +1452,23 @@ export class TurnRecovery {
 
 	/**
 	 * Applies model fallback policy from live usage health before a model call: a spent route is cooled
-	 * (no switch), so the guard holds the call and the next run's route hook serves on the fallback.
+	 * (no switch), so the guard holds the call and the next run's route hook serves on the fallback. A `fail-closed`
+	 * denial of the call is recorded with `onDenial`, its caller's record, before it is thrown.
 	 */
-	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
+	maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		onDenial?: (denial: unknown) => void,
+	): Promise<boolean> {
+		return this.#maybeApplyUsageAwareFallback(signal, confirmer, onDenial);
+	}
+
+	/**
+	 * Marks `message`, a run's error turn, as the usage check's denial its run recorded: the check refused the call
+	 * locally, so the turn is neither retried nor moved to another model, whatever its text reads.
+	 */
+	markUsagePreflightDenial(message: AssistantMessage): void {
+		this.#usagePreflightDenials.add(message);
 	}
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
@@ -2288,7 +2306,7 @@ export class TurnRecovery {
 	}
 
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
-		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
+		return this.#usagePreflightDenials.has(message);
 	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
@@ -3280,7 +3298,11 @@ export class TurnRecovery {
 		);
 	}
 
-	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
+	async #maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		onDenial?: (denial: unknown) => void,
+	): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -3328,12 +3350,14 @@ export class TurnRecovery {
 			// Before a run, the session hands this `no_route` stop to the run, whose route hook ends it with the stop;
 			// inside a run, the refused call ends the run.
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
-			throw new ModelCooldownError(
+			const denial = new ModelCooldownError(
 				noRouteStop(
 					this.#host.requestedModel() ?? currentModel,
 					`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
 				),
 			);
+			onDenial?.(denial);
+			throw denial;
 		}
 		if (
 			reservePolicy === "confirm" &&

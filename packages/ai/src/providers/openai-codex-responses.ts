@@ -84,7 +84,13 @@ import {
 import { getProxyForUrl } from "../utils/proxy";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
-import { fetchAuthorizedAtWire, heldFetch, type WireAuthorization } from "../utils/transport-fetch";
+import {
+	fetchAuthorizedAtWire,
+	heldFetch,
+	retainsDispatchHold,
+	transportFetch,
+	type WireAuthorization,
+} from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { compactGrammarDefinition } from "./grammar";
 import {
@@ -1566,11 +1572,13 @@ function toCodexRequestBody(body: OpenAICodexCompactionBody): RequestBody {
  *
  * This entry bypasses `stream`, whose transport fetch holds every HTTP attempt, so the caller's `beforeDispatch`
  * gates each SSE send here as it gates each WebSocket connect and frame: the first send, every retry and every
- * resend. The request is fenced ({@link fenceDispatchRefusal}): the hold's refusal of any send ends the request
- * unsent, so neither the SSE retry loop nor a transport fallback sends it again, and the stream fails with the
- * refusal itself. The fetch keeps the transport it is ({@link heldFetch}): a transport fetch takes the hold as one of
- * its holds and the fence as its outermost wrapper, and keeps its stamp, so the attestation is still minted after
- * the hold (see `withCodexAttestationAtWire`); a plain fetch stays plain, held and wrapped in the fence.
+ * resend. The request is fenced ({@link fenceDispatchRefusal}) whenever a hold can refuse one of its sends: the call's
+ * `beforeDispatch`, or one a transport fetch it was given already carries (`retainsDispatchHold`). A hold's refusal of
+ * any send ends the request unsent, so neither the SSE retry loop nor a transport fallback sends it again, and the
+ * stream fails with the refusal itself. The fetch keeps the transport it is ({@link heldFetch}): a transport fetch
+ * takes the call's hold as one of its holds and the fence as its outermost wrapper, and keeps its stamp, so the
+ * attestation is still minted after the hold (see `withCodexAttestationAtWire`); a plain fetch stays plain, held and
+ * wrapped in the fence.
  */
 export async function openCodexCompactionEventStream(
 	model: Model<"openai-codex-responses">,
@@ -1578,12 +1586,15 @@ export async function openCodexCompactionEventStream(
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	let fence: DispatchRefusalFence | undefined;
-	if (options.beforeDispatch) {
+	const hold = options.beforeDispatch;
+	if (hold || retainsDispatchHold(options.fetch)) {
 		fence = fenceDispatchRefusal(options.signal, options.onDispatchRefusal);
 		options = {
 			...options,
 			signal: fence.signal,
-			fetch: heldFetch(model, options.fetch, options.beforeDispatch, fence.wrap),
+			fetch: hold
+				? heldFetch(model, options.fetch, hold, fence.wrap)
+				: transportFetch(model, options.fetch, undefined, fence.wrap),
 		};
 	}
 	const requestSetup = createRequestSetup(options);
@@ -2802,9 +2813,10 @@ class CodexStreamProcessor {
 		// An OpenAI `cyber_policy` refusal judges the request's content: no recovery below may send it
 		// again (replay, reconnect, another transport or program), since each copy adds a refusal to the
 		// organization's record. A dispatch hold's refusal of a send (the WebSocket connect or frame, or an SSE
-		// attempt) is the caller's answer, and none of them sends the request again either.
+		// attempt), known from the request's record of it, is the caller's answer, and none of them sends the
+		// request again either.
 		if (this.requestSetup.dispatchRefusals.refusal !== undefined) return false;
-		if (AIError.isCyberPolicyRefusal(error) || AIError.isDispatchRefusal(error)) return false;
+		if (AIError.isCyberPolicyRefusal(error)) return false;
 		if (
 			error instanceof CodexSteerCommitError &&
 			this.runtime.websocketState &&

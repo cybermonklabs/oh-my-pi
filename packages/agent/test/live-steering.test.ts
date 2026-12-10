@@ -13,10 +13,11 @@ import type {
 } from "@oh-my-pi/pi-agent-core/types";
 import type { LiveSteering, Message } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { createUserMessage } from "./helpers";
+import { createAssistantMessage, createUserMessage } from "./helpers";
 
 /** Marks user text so tests can see the provider received the converted view. */
 function convertToLlm(messages: AgentMessage[]): Message[] {
@@ -519,4 +520,120 @@ describe("agent loop live steering", () => {
 			}
 		},
 	);
+});
+
+/**
+ * The Codex provider's live steering in small: one response streams and stays open while the Codex steering pump
+ * (`CodexSteerPump`) submits the call's live steering to it under the request's dispatch hold. The hold refuses its
+ * `refuseAt`-th ask once (the pump's ask before its claim is the first, the one before its send the second) and
+ * admits every other ask. A refusal ends the request, as the Codex provider ends a request whose send its hold
+ * refused, and the response fails. With no refusal the server declines the steer, and the response fails with a
+ * provider error.
+ */
+function steeredCodexResponse(refuseAt: 1 | 2 | undefined): StreamFn {
+	return async (_model, _context, options) => {
+		const live = options?.liveSteering;
+		if (!live) throw new Error("live steering was not offered");
+		const request = new AbortController();
+		const ended = Promise.withResolvers<string>();
+		let asked = 0;
+		const pump = new CodexSteerPump(
+			live,
+			{
+				steer: async (_previousResponseId, _input, onSent) => {
+					onSent();
+					ended.resolve("the server declined the steer, then the response failed");
+					return { accepted: false };
+				},
+			},
+			messages => messages.map(message => ({ role: "user", content: message.content })),
+			{
+				hold: () => {
+					if (++asked === refuseAt) return Promise.reject(new Error("held for review"));
+				},
+				signal: options?.signal ? AbortSignal.any([options.signal, request.signal]) : request.signal,
+				onDispatchRefusal: error => {
+					request.abort(error);
+					ended.resolve("held for review");
+				},
+			},
+		);
+		const stream = new AssistantMessageEventStream();
+		const partial = createAssistantMessage([]);
+		options?.signal?.addEventListener("abort", () => stream.fail(new Error("aborted")), { once: true });
+		stream.push({ type: "start", partial });
+		pump.start("resp_1");
+		void ended.promise.then(async errorMessage => {
+			await pump.finish();
+			stream.push({ type: "error", reason: "error", error: { ...partial, stopReason: "error", errorMessage } });
+		});
+		return stream;
+	};
+}
+
+/**
+ * Runs an `Agent` whose first provider call is {@link steeredCodexResponse} with a steer typed while it streams, until
+ * that run ends. Later calls answer from a mock. Reports the steering the agent told its host a refusal reached.
+ */
+async function runSteeredCodexResponse(refuseAt: 1 | 2 | undefined) {
+	const mock = createMockModel({ responses: [{ content: ["answered"] }] });
+	const steered = steeredCodexResponse(refuseAt);
+	const contexts: string[][] = [];
+	const opened = Promise.withResolvers<void>();
+	const agent = new Agent({
+		initialState: { model: mock.model },
+		convertToLlm,
+		streamFn: (model, context, options) => {
+			contexts.push(context.messages.map(textOf));
+			if (contexts.length > 1) return mock.stream(model, context, options);
+			opened.resolve();
+			return steered(model, context, options);
+		},
+	});
+	const refused: AgentMessage[] = [];
+	agent.onSteeringRefused = messages => {
+		refused.push(...messages);
+	};
+	const running = agent.prompt("start");
+	await opened.promise;
+	const steer = createUserMessage("use tabs");
+	agent.steer(steer);
+	await running;
+	return { agent, steer, contexts, refused };
+}
+
+describe("agent live steering a dispatch hold refused", () => {
+	// The refusal by the request's dispatch hold of a steer's live submission ends that request. The agent keeps the
+	// steer (a claimed one is requeued as the run ends) and tells its host that the refusal reached it, so the host does
+	// not send it again on its own; a later prompt's request takes it once. Failure mode: the agent requeues a refused
+	// steer as it requeues a declined one, without a word, and its host's automatic drain sends it again.
+	it.each([
+		["before the provider claimed it", 1],
+		["after the provider claimed it", 2],
+	] as const)("keeps a steer the hold refused %s and tells the host", async (_name, refuseAt) => {
+		const { agent, steer, contexts, refused } = await runSteeredCodexResponse(refuseAt);
+
+		expect({ refused, queued: agent.peekSteeringQueue(), calls: contexts.length }).toEqual({
+			refused: [steer],
+			queued: [steer],
+			calls: 1,
+		});
+
+		await agent.prompt("next");
+		expect(contexts[1].filter(text => text === "<user>use tabs</user>")).toHaveLength(1);
+		expect(agent.state.messages.filter(message => message === steer)).toHaveLength(1);
+		expect(agent.peekSteeringQueue()).toEqual([]);
+	});
+
+	// Control: the server declined a steer no hold refused, and the response then failed. The agent requeues it as
+	// before and tells the host nothing, so the host still delivers it at its next boundary.
+	it("requeues a steer the server declined without telling the host of a refusal", async () => {
+		const { agent, steer, contexts, refused } = await runSteeredCodexResponse(undefined);
+
+		expect({ refused, queued: agent.peekSteeringQueue(), calls: contexts.length }).toEqual({
+			refused: [],
+			queued: [steer],
+			calls: 1,
+		});
+	});
 });

@@ -12,12 +12,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, DispatchHold, StopReason } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -398,5 +401,399 @@ describe("AgentSession queue_update events", () => {
 			releaseSecondCall.resolve();
 			await running.catch(() => {});
 		}
+	});
+
+	describe("live steering a dispatch hold refused", () => {
+		/** The user text of each user message, in order. */
+		function userTexts(messages: readonly AgentMessage[]): string[] {
+			const texts: string[] = [];
+			for (const message of messages) {
+				if (message.role !== "user") continue;
+				const { content } = message;
+				texts.push(
+					typeof content === "string"
+						? content
+						: content.map(part => (part.type === "text" ? part.text : "")).join(""),
+				);
+			}
+			return texts;
+		}
+
+		const occurrences = (texts: readonly string[], text: string) => texts.filter(each => each.includes(text)).length;
+
+		function assistantMessage(content: AssistantMessage["content"]): AssistantMessage {
+			return {
+				role: "assistant",
+				content,
+				timestamp: Date.now(),
+				provider: "mock",
+				model: "mock",
+				api: "anthropic-messages",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+			};
+		}
+
+		/** A dispatch hold that refuses its `at`-th ask once with `refusal` and admits every other ask. */
+		function refusingOnce(at: 1 | 2, refusal: unknown): DispatchHold {
+			let asked = 0;
+			return () => {
+				if (++asked === at) return Promise.reject(refusal);
+			};
+		}
+
+		/**
+		 * A session whose `steeredCall`-th provider call is the Codex provider's live steering in small: its response
+		 * stays open while the Codex steering pump (`CodexSteerPump`) submits the call's live steering under `hold`, the
+		 * request's dispatch hold. The pump's first ask of the hold comes before its claim, the second before its send. A
+		 * refusal ends the request with the refused value, which the run records as its own refusal (`sdk.ts` hands the
+		 * stream the run's recorder), and the response fails. The server declines a submission the hold admits, and the
+		 * response then fails with a provider error, or with `declined: "stop"` ends normally. The other calls answer from
+		 * a mock: first `later`, in order, then "answered". `calls` holds each call's user texts; `ends` the stop reason of
+		 * each assistant turn the session ended.
+		 */
+		function steeredSession(options: {
+			hold: DispatchHold;
+			steeredCall?: number;
+			declined?: "error" | "stop";
+			later?: MockResponse[];
+		}) {
+			const mock = createMockModel({ responses: options.later ?? [], handler: { content: ["answered"] } });
+			const calls: string[][] = [];
+			const opened = Promise.withResolvers<void>();
+			const streamFn: StreamFn = async (model, context, streamOptions) => {
+				calls.push(userTexts(context.messages));
+				if (calls.length !== (options.steeredCall ?? 1)) return mock.stream(model, context, streamOptions);
+				const live = streamOptions?.liveSteering;
+				if (!live) throw new Error("live steering was not offered");
+				const onRefusal = target.primaryRunRefusalRecorder();
+				const request = new AbortController();
+				const ended = Promise.withResolvers<{ reason: StopReason; errorMessage?: string }>();
+				const pump = new CodexSteerPump(
+					live,
+					{
+						steer: async (_previousResponseId, _input, onSent) => {
+							onSent();
+							ended.resolve(
+								options.declined === "stop"
+									? { reason: "stop" }
+									: {
+											reason: "error",
+											errorMessage: "the server declined the steer, then the response failed",
+										},
+							);
+							return { accepted: false };
+						},
+					},
+					messages => messages.map(message => ({ role: "user", content: message.content })),
+					{
+						hold: options.hold,
+						signal: streamOptions?.signal
+							? AbortSignal.any([streamOptions.signal, request.signal])
+							: request.signal,
+						onDispatchRefusal: error => {
+							onRefusal(error);
+							request.abort(error);
+							ended.resolve({
+								reason: "error",
+								errorMessage: error instanceof Error ? error.message : String(error),
+							});
+						},
+					},
+				);
+				streamOptions?.signal?.addEventListener("abort", () => ended.resolve({ reason: "aborted" }), {
+					once: true,
+				});
+				const stream = new AssistantMessageEventStream();
+				const partial = assistantMessage([]);
+				stream.push({ type: "start", partial });
+				pump.start("resp_1");
+				void ended.promise.then(async ({ reason, errorMessage }) => {
+					await pump.finish();
+					if (reason === "error" || reason === "aborted") {
+						stream.push({ type: "error", reason, error: { ...partial, stopReason: reason, errorMessage } });
+					} else {
+						stream.push({
+							type: "done",
+							reason: "stop",
+							message: assistantMessage([{ type: "text", text: "ok" }]),
+						});
+					}
+				});
+				opened.resolve();
+				return stream;
+			};
+			const target = createSession([], "one-at-a-time", streamFn);
+			const ends: StopReason[] = [];
+			target.subscribe(event => {
+				if (event.type === "message_end" && event.message.role === "assistant") ends.push(event.message.stopReason);
+			});
+			return { target, calls, ends, opened: opened.promise };
+		}
+
+		/** A background job's completion (a daemon that exited), which the session delivers in a turn of its own. */
+		function queueLaunchCompletion(target: AgentSession): Promise<void> {
+			const owner = target.sessionManager.getSessionId();
+			return target.queueLaunchCompletion({
+				event: "daemon-completed",
+				completionId: "job-completion",
+				owner,
+				daemon: {
+					name: "worker",
+					id: "daemon-id",
+					state: "exited",
+					createdAt: 1,
+					startedAt: 1,
+					exitedAt: 2,
+					exitCode: 0,
+					restartCount: 0,
+					outputBytes: 0,
+					owner,
+					persist: false,
+					detached: false,
+				},
+			});
+		}
+
+		/** The steering the session still holds, and its record of the steer: queued, and in the transcript. */
+		function steerState(target: AgentSession) {
+			return {
+				queued: target.getQueuedMessages().steering,
+				recorded: occurrences(userTexts(target.agent.state.messages), "use tabs"),
+			};
+		}
+
+		// A refusal by the request's dispatch hold of a steer's live submission ends that request. The steer stays queued,
+		// but nothing the session does on its own (the settle drain, a queue notification, a drain scheduled earlier)
+		// sends it again: only a later explicit request takes it, once. Failure mode: the agent requeues the refused steer
+		// as it does a declined one, and the session's settle drain starts a run for it at once.
+		it.each([
+			["before the claim, with an Error", 1, new Error("held for review")],
+			["before the claim, with a string", 1, "held for review"],
+			["before the claim, with undefined", 1, undefined],
+			["at the send, with an Error", 2, new Error("held for review")],
+			["at the send, with a string", 2, "held for review"],
+			["at the send, with undefined", 2, undefined],
+		] as const)("keeps a steer the hold refused %s for the next explicit request", async (_name, at, refusal) => {
+			const { target, calls, ends, opened } = steeredSession({ hold: refusingOnce(at, refusal) });
+			const running = target.prompt("start");
+			await opened;
+			await target.steer("use tabs");
+			await running;
+			await target.waitForIdle();
+
+			expect({ calls: calls.length, ends, ...steerState(target) }).toEqual({
+				calls: 1,
+				ends: ["error"],
+				queued: ["use tabs"],
+				recorded: 0,
+			});
+
+			await target.prompt("next");
+			await target.waitForIdle();
+			expect(calls).toHaveLength(2);
+			expect(occurrences(calls[1], "use tabs")).toBe(1);
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		// The same, where a queued-message drain was scheduled first and the refused response is the one its run sent:
+		// the drain that ends with that run starts no run for the refused steer either.
+		it.each([
+			["before the claim", 1],
+			["at the send", 2],
+		] as const)(
+			"keeps a steer the hold refused %s in a queued-message drain's run for the next explicit request",
+			async (_name, at) => {
+				const { target, calls, ends, opened } = steeredSession({
+					hold: refusingOnce(at, new Error("held for review")),
+					steeredCall: 2,
+				});
+				await target.prompt("start");
+				await target.followUp("check the tests");
+				await opened;
+				await target.steer("use tabs");
+				await target.waitForIdle();
+
+				expect({ calls: calls.length, ends, ...steerState(target) }).toEqual({
+					calls: 2,
+					ends: ["stop", "error"],
+					queued: ["use tabs"],
+					recorded: 0,
+				});
+
+				await target.prompt("next");
+				await target.waitForIdle();
+				expect(calls).toHaveLength(3);
+				expect(occurrences(calls[2], "use tabs")).toBe(1);
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			},
+		);
+
+		// Control: new input after the refusal is a request of its own and still starts a run without a prompt; the
+		// refused steer goes with that explicit input, once. The last request carries the whole transcript.
+		it("still starts a run for a new steer typed after the refusal", async () => {
+			const { target, calls, opened } = steeredSession({ hold: refusingOnce(2, new Error("held for review")) });
+			const running = target.prompt("start");
+			await opened;
+			await target.steer("use tabs");
+			await running;
+			await target.waitForIdle();
+
+			await target.steer("also lint");
+			await target.waitForIdle();
+			const last = calls.at(-1) ?? [];
+			expect({
+				calls: calls.length > 1,
+				tabs: occurrences(last, "use tabs"),
+				lint: occurrences(last, "also lint"),
+			}).toEqual({ calls: true, tabs: 1, lint: 1 });
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		// Retained steering goes only to an explicit request. A run the session starts on its own after the refusal, for
+		// a peer's IRC message or a finished background job, or the automatic retry of such a run's failed request,
+		// does not carry it; it stays queued, and a later explicit prompt still delivers it once. Failure mode: the refused
+		// steer is an ordinary next-run steer, and the first automatic run's steering poll takes it.
+		it.each([
+			[
+				"a peer's IRC message wakes it",
+				[],
+				2,
+				(target: AgentSession) =>
+					target.deliverIrcMessage({ id: "m1", from: "peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() }),
+			],
+			["a finished background job wakes it", [], 2, (target: AgentSession) => queueLaunchCompletion(target)],
+			[
+				"it retries the failed request of an IRC wake",
+				[{ stopReason: "error", errorMessage: "503 service unavailable: overloaded_error retry-after-ms=50" }],
+				3,
+				(target: AgentSession) =>
+					target.deliverIrcMessage({ id: "m1", from: "peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() }),
+			],
+		] as const)(
+			"withholds a refused steer from the run the session starts when %s",
+			async (_name, later, runs, wake) => {
+				const { target, calls, opened } = steeredSession({
+					hold: refusingOnce(2, new Error("held for review")),
+					later: [...later],
+				});
+				const running = target.prompt("start");
+				await opened;
+				await target.steer("use tabs");
+				await running;
+				await target.waitForIdle();
+
+				await wake(target);
+				await target.waitForIdle();
+				expect({
+					calls: calls.length,
+					carried: occurrences(calls.slice(1).flat(), "use tabs"),
+					...steerState(target),
+				}).toEqual({ calls: runs, carried: 0, queued: ["use tabs"], recorded: 0 });
+
+				await target.prompt("next");
+				await target.waitForIdle();
+				expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+				expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+			},
+		);
+
+		// A withheld steer changes no delivery decision. Follow-ups the user holds (they ended a wait, so follow-ups start
+		// no turn of their own until the next prompt) stay parked across an IRC wake while a refused steer is withheld,
+		// as they do once that steer is taken back, so the wake's run takes neither. Failure mode: the wake's parking
+		// check counts the withheld steer as queued steering, parks nothing, and the wake's run delivers the follow-up.
+		it.each([
+			["while the refused steer is withheld", false],
+			["once the refused steer is taken back (control)", true],
+		] as const)("keeps held follow-ups parked across an IRC wake %s", async (_name, takeBack) => {
+			const parked = Promise.withResolvers<void>();
+			const refusal = Promise.withResolvers<void>();
+			let asked = 0;
+			const { target, calls, opened } = steeredSession({
+				hold: () => {
+					if (++asked !== 2) return;
+					parked.resolve();
+					return refusal.promise;
+				},
+			});
+			const running = target.prompt("start");
+			await opened;
+			await target.followUp("check the tests");
+			await target.steer("use tabs");
+			await parked.promise;
+			target.suppressAutoResumeUntilPrompt();
+			refusal.reject(new Error("held for review"));
+			await running;
+			await target.waitForIdle();
+			if (takeBack) expect(target.removeQueuedMessage("use tabs", "steering")).toBe(true);
+
+			await target.deliverIrcMessage({ id: "m1", from: "peer", to: MAIN_AGENT_ID, body: "ping", ts: Date.now() });
+			await target.waitForIdle();
+			// The wake puts a parked follow-up back once its turn settles; parked or queued, it is still pending.
+			expect({
+				calls: calls.length,
+				carried: occurrences(calls.slice(1).flat(), "check the tests"),
+				steering: target.getQueuedMessages().steering,
+				pendingFollowUps: userTexts([...target.agent.peekFollowUpQueue(), ...target.heldQueuedMessages]),
+			}).toEqual({
+				calls: 2,
+				carried: 0,
+				steering: takeBack ? [] : ["use tabs"],
+				pendingFollowUps: ["check the tests"],
+			});
+		});
+
+		// Controls: no hold refused the steer. The server declined it, and the response then failed with a provider error
+		// or ended normally: the steer is delivered as before, without a prompt, once.
+		it.each([
+			["failed", "error"],
+			["ended normally", "stop"],
+		] as const)("delivers a steer the server declined on its own when the response %s", async (_name, declined) => {
+			const { target, calls, opened } = steeredSession({ hold: () => {}, declined });
+			const running = target.prompt("start");
+			await opened;
+			await target.steer("use tabs");
+			await running;
+			await target.waitForIdle();
+
+			expect(calls.length).toBeGreaterThan(1);
+			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
+
+		// Cancellation twin: the session is aborted while the hold waits at the send, and the hold rejects afterwards.
+		// That is a cancellation, not a refusal: the steer goes back to the queue as on any abort and is delivered as
+		// before. Failure mode: the late rejection is taken for a refusal, and the steer is withheld.
+		it("delivers a steer as before when the session is aborted while the hold waits", async () => {
+			const parked = Promise.withResolvers<void>();
+			const late = Promise.withResolvers<void>();
+			let asked = 0;
+			const { target, calls, opened } = steeredSession({
+				hold: () => {
+					if (++asked !== 2) return;
+					parked.resolve();
+					return late.promise;
+				},
+			});
+			const running = target.prompt("start");
+			await opened;
+			await target.steer("use tabs");
+			await parked.promise;
+			await target.abort();
+			late.reject("held for review");
+			await running;
+			await target.waitForIdle();
+
+			expect(calls.length).toBeGreaterThan(1);
+			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
+			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
+		});
 	});
 });

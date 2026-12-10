@@ -9,6 +9,8 @@ export interface CompleteOptions {
 	fetch?: FetchImpl;
 	/** The calling instance's dispatch hold, for a backend that sends a remote request; see `MnemopiLlmCompleteOptions.beforeDispatch`. */
 	beforeDispatch?: DispatchHold;
+	/** Told the value `beforeDispatch` refused the completion with; see `MnemopiLlmCompleteOptions.onDispatchRefusal`. */
+	onDispatchRefusal?: (error: unknown) => void;
 }
 
 export interface LlmBackend {

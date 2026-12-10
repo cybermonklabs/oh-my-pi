@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { formatModelStringWithRouting, resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
@@ -618,6 +619,80 @@ describe("title generator", () => {
 		expect(title).toBeNull();
 		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
 		expect(apiKeyCalls).toBe(1);
+	});
+
+	describe("a title request a hold refuses", () => {
+		const primary = getModelOrThrow("claude-haiku-4-5");
+		const fallback = getModelOrThrow("claude-sonnet-4-5");
+		const settings = () =>
+			Settings.isolated({
+				modelRoles: {
+					tiny: `${primary.provider}/${primary.id}`,
+					smol: `${fallback.provider}/${fallback.id}`,
+				},
+				"retry.modelFallback": true,
+				"retry.fallbackChains": {
+					[`${primary.provider}/${primary.id}`]: [`${fallback.provider}/${fallback.id}`],
+				},
+			});
+		const registry = () => createRegistry(primary, [primary, fallback]);
+
+		/**
+		 * `completeSimple` as a provider runs it: the request's hold at its send, told to the request's record of its
+		 * refusals, then `answer`'s reply for the model. `sent` names each model a request reached.
+		 */
+		function provider(answer: (model: Model<Api>) => ai.AssistantMessage): string[] {
+			const sent: string[] = [];
+			vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context, options) => {
+				await holdBeforeDispatch(options?.beforeDispatch, options?.signal, options?.onDispatchRefusal);
+				sent.push(model.id);
+				return answer(model);
+			});
+			return sent;
+		}
+
+		const titled = {
+			stopReason: "stop",
+			content: [{ type: "text", text: "<title>Fallback Title</title>" }],
+		} as never;
+
+		// Failure mode: the fallback traversal takes the hold's refusal of the first model's request for that model's
+		// failure and sends the request to the next model, which the hold then admits, instead of ending with no title.
+		it.each([
+			["an Error", new RangeError("Memory changed before this request could be sent")],
+			["a string", "service unavailable"],
+			["undefined", undefined],
+		] as const)("sends no fallback model the request its hold refused once with %s", async (_kind, refusal) => {
+			let asked = 0;
+			const hold: ai.DispatchHold = () => {
+				asked += 1;
+				if (asked === 1) throw refusal;
+			};
+			vi.spyOn(agentPauseGate, "dispatchHold").mockReturnValue(hold);
+			const sent = provider(() => titled);
+
+			const title = await generateSessionTitle("Investigate the resolver", registry(), settings());
+
+			expect({ title, sent, asked }).toEqual({ title: null, sent: [], asked: 1 });
+		});
+
+		// Control: a genuine failure of the first model still moves to the fallback.
+		it("moves to the fallback model after the first one's error turn (control)", async () => {
+			const sent = provider(model =>
+				model.id === primary.id
+					? ({
+							stopReason: "error",
+							errorMessage: "400 invalid_request_error",
+							errorStatus: 400,
+							content: [],
+						} as never)
+					: titled,
+			);
+
+			const title = await generateSessionTitle("Investigate the resolver", registry(), settings());
+
+			expect({ title, sent }).toEqual({ title: "Fallback Title", sent: [primary.id, fallback.id] });
+		});
 	});
 
 	it("uses a reasoning-safe output budget for reasoning models", async () => {

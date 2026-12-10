@@ -238,7 +238,7 @@ async function runSharpshooterExtraction(
 
 	const input = prompt.render(extractInputTemplate, { ...envelope });
 	const response = await retryTransientCompletion(
-		() =>
+		(_attempt, onDispatchRefusal) =>
 			completeSimple(
 				model,
 				{
@@ -258,6 +258,8 @@ async function runSharpshooterExtraction(
 					beforeDispatch: agentPauseGate.dispatchHold(undefined, () => {
 						if (session.isDisposed) throw new Error("Session disposed before sharpshooter extraction was sent.");
 					}),
+					// The attempt's record of the hold's refusal: a refused attempt is not issued again.
+					onDispatchRefusal,
 				},
 			),
 		{ provider: model.provider },

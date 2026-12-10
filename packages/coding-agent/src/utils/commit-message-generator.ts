@@ -5,6 +5,7 @@
 import { agentPauseGate, type ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { recordDispatchRefusal, tellRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 
@@ -99,6 +100,9 @@ export async function generateCommitMessage(
 		return null;
 	}
 	const userMessage = `<diff>\n${truncatedDiff}\n</diff>`;
+	// The message is one request above every candidate: a hold's refusal of any candidate's send, whatever value it is,
+	// ends it with no message, and no other candidate is asked. A genuine failure still moves to the next one.
+	const refusals = recordDispatchRefusal(undefined);
 
 	for (const candidate of candidates) {
 		const apiKey = await registry.getApiKey(candidate.model, sessionId);
@@ -107,7 +111,7 @@ export async function generateCommitMessage(
 		try {
 			const maxTokens = COMMIT_MAX_TOKENS;
 			const response = await retryTransientCompletion(
-				() =>
+				(_attempt, onAttemptRefusal) =>
 					completeSimple(
 						candidate.model,
 						{
@@ -122,11 +126,14 @@ export async function generateCommitMessage(
 							// An isolated task commits from beside the agent loop, so
 							// `/pause` holds the request here.
 							beforeDispatch: agentPauseGate.dispatchHold(),
+							// The attempt's record and the message's both hear of the hold's refusal.
+							onDispatchRefusal: tellRefusal(onAttemptRefusal, refusals.refuse),
 						},
 					),
 				{ provider: candidate.model.provider },
 			);
 
+			if (refusals.refusal) return refusedMessage(candidate.model);
 			if (response.stopReason === "error") {
 				logger.debug("commit-msg-generator: error", { model: candidate.model.id, error: response.errorMessage });
 				continue;
@@ -145,6 +152,7 @@ export async function generateCommitMessage(
 			logger.debug("commit-msg-generator: generated", { model: candidate.model.id, msg });
 			return msg;
 		} catch (err) {
+			if (refusals.refusal) return refusedMessage(candidate.model);
 			logger.debug("commit-msg-generator: error", {
 				model: candidate.model.id,
 				error: err instanceof Error ? err.message : String(err),
@@ -152,5 +160,11 @@ export async function generateCommitMessage(
 		}
 	}
 
+	return null;
+}
+
+/** The no-message result of a generation a hold refused: no other candidate is asked. */
+function refusedMessage(model: Model<Api>): null {
+	logger.debug("commit-msg-generator: refused", { model: model.id });
 	return null;
 }

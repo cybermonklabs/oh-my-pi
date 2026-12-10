@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { completeSimple, type DispatchHold, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
 	CallableLlmBackend,
 	resetHostLlmBackendForTests,
@@ -18,6 +21,7 @@ import {
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { CHUNKED_MEMORIES, summaryPart } from "./chunked-memories";
 
 const OLD_ENV = { ...process.env };
 
@@ -52,6 +56,91 @@ afterEach(() => {
 });
 
 registerMockApi();
+
+/** A host backend whose context fits one of {@link CHUNKED_MEMORIES} per prompt. */
+function enableChunkingHostBackend(): void {
+	process.env.MNEMOPI_LLM_ENABLED = "true";
+	process.env.MNEMOPI_HOST_LLM_ENABLED = "true";
+	process.env.MNEMOPI_HOST_LLM_N_CTX = "2048";
+}
+
+/** An OpenAI Completions model a host's own completion sends through. */
+const HOST_WIRE_MODEL = buildModel({
+	id: "host-summary",
+	name: "Host Summary",
+	api: "openai-completions",
+	provider: "test-mnemopi-host-transport",
+	baseUrl: "https://host.invalid/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 1024,
+} satisfies ModelSpec<"openai-completions">);
+
+/** A streamed OpenAI Completions answer of `text`. */
+function completionStream(text: string): Response {
+	const chunk = (choice: Record<string, unknown>) =>
+		`data: ${JSON.stringify({ id: "host", object: "chat.completion.chunk", created: 0, model: HOST_WIRE_MODEL.id, choices: [choice] })}\n\n`;
+	return new Response(
+		`${chunk({ index: 0, delta: { role: "assistant", content: text } })}${chunk({ index: 0, delta: {}, finish_reason: "stop" })}data: [DONE]\n\n`,
+		{ headers: { "content-type": "text/event-stream" } },
+	);
+}
+
+/**
+ * A host whose own transport already holds every send on `hold`, the hold it also gives the instance, and whose
+ * `completion` sends a summary prompt through pi-ai on that transport, with the hold and the refusal channel mnemopi
+ * hands it. `host.sent` names each part of the summary that went out, and `host.dispatched` counts the requests `hold`
+ * was told went out. The hold refuses once, at its first ask after one part went out, and admits every other ask.
+ */
+function hostOnHeldTransport() {
+	const host = { sent: [] as string[], dispatched: 0 };
+	let refused = false;
+	const hold: DispatchHold = Object.assign(
+		() => {
+			if (refused || host.sent.length !== 1) return;
+			refused = true;
+			return Promise.reject("HTTP 503 Service Unavailable");
+		},
+		{
+			onDispatch: () => {
+				host.dispatched++;
+			},
+		},
+	);
+	const transport = transportFetch(
+		HOST_WIRE_MODEL,
+		async (_input, init) => {
+			const part = summaryPart(String(init?.body));
+			host.sent.push(part);
+			return completionStream(part === "reduction" ? "final summary" : `summary of ${part}`);
+		},
+		hold,
+	);
+	const completion = async (
+		prompt: string,
+		opts?: { beforeDispatch?: DispatchHold; onDispatchRefusal?: (error: unknown) => void },
+	): Promise<string | null> => {
+		try {
+			const message = await completeSimple(
+				HOST_WIRE_MODEL,
+				{ messages: [{ role: "user", content: prompt, timestamp: 0 }] },
+				{
+					apiKey: "k",
+					fetch: transport,
+					beforeDispatch: opts?.beforeDispatch,
+					onDispatchRefusal: opts?.onDispatchRefusal,
+				},
+			);
+			if (message.stopReason !== "stop") return null;
+			return message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+		} catch {
+			return null;
+		}
+	};
+	return { host, hold, completion };
+}
 
 describe("local LLM TypeScript port", () => {
 	it("reports remote availability and calls OpenAI-compatible HTTP", async () => {
@@ -197,4 +286,91 @@ describe("local LLM TypeScript port", () => {
 			memory.close();
 		}
 	});
+
+	// Failure mode: the host backend is handed the instance's hold and a channel for the refusals it meets
+	// (`opts.onDispatchRefusal`). It reports the refusal there and returns null, and summarizeMemories() went on to its
+	// later chunks and to the reduction, which the hold then admitted. A later call is a new request.
+	it("sends the host backend no later chunk or reduction of a summary whose first chunk its hold refused once", async () => {
+		enableChunkingHostBackend();
+		const sent: string[] = [];
+		setHostLlmBackend(
+			new CallableLlmBackend("host", async (prompt, opts) => {
+				try {
+					await opts?.beforeDispatch?.();
+				} catch (error) {
+					opts?.onDispatchRefusal?.(error);
+					return null;
+				}
+				const part = summaryPart(prompt);
+				sent.push(part);
+				return part === "reduction" ? "final summary" : `summary of ${part}`;
+			}),
+		);
+		let refused = false;
+		const hold: DispatchHold = () => {
+			if (refused) return;
+			refused = true;
+			return Promise.reject("HTTP 503 Service Unavailable");
+		};
+		const run = () => withMnemopiRuntimeOptions({ beforeDispatch: hold }, () => summarizeMemories(CHUNKED_MEMORIES));
+
+		expect({ summary: await run(), sent }).toEqual({ summary: null, sent: [] });
+
+		sent.length = 0;
+		expect({ summary: await run(), sent }).toEqual({
+			summary: "final summary",
+			sent: ["alpha", "beta", "gamma", "reduction"],
+		});
+	});
+
+	// The host backend's genuine miss on one chunk leaves that chunk without a summary; the others are still summarized
+	// and reduced.
+	it("summarizes and reduces the other chunks when the host backend misses one (control)", async () => {
+		enableChunkingHostBackend();
+		const sent: string[] = [];
+		setHostLlmBackend(
+			new CallableLlmBackend("host", async (prompt, opts) => {
+				await opts?.beforeDispatch?.();
+				const part = summaryPart(prompt);
+				sent.push(part);
+				if (part === "alpha") return null;
+				return part === "reduction" ? "final summary" : `summary of ${part}`;
+			}),
+		);
+
+		const summary = await withMnemopiRuntimeOptions({ beforeDispatch: () => {} }, () =>
+			summarizeMemories(CHUNKED_MEMORIES),
+		);
+		expect({ summary, sent }).toEqual({ summary: "final summary", sent: ["alpha", "beta", "gamma", "reduction"] });
+	});
+
+	// Failure mode: a host completion handed the instance's hold got another hold in its place. A request it sent
+	// through its own transport, which already holds on the instance's hold, then carried two holds for one gate: the
+	// gate was asked twice for each send and told twice that each request went out. The refusal that request meets
+	// reaches the summary through `opts.onDispatchRefusal` and ends it; a later call is a new request.
+	it.each(["a configured completion", "the host backend"] as const)(
+		"keeps the instance's hold one hold when %s sends a summary through a transport already holding on it",
+		async path => {
+			const { host, hold, completion } = hostOnHeldTransport();
+			if (path === "the host backend") {
+				enableChunkingHostBackend();
+				setHostLlmBackend(new CallableLlmBackend("host", completion));
+			}
+			const scope =
+				path === "the host backend"
+					? { beforeDispatch: hold }
+					: { llm: { complete: completion }, beforeDispatch: hold };
+			const run = () => withMnemopiRuntimeOptions(scope, () => summarizeMemories(CHUNKED_MEMORIES));
+
+			expect({ summary: await run(), ...host }).toEqual({ summary: null, sent: ["alpha"], dispatched: 1 });
+
+			host.sent.length = 0;
+			host.dispatched = 0;
+			expect({ summary: await run(), ...host }).toEqual({
+				summary: "final summary",
+				sent: ["alpha", "beta", "gamma", "reduction"],
+				dispatched: 4,
+			});
+		},
+	);
 });

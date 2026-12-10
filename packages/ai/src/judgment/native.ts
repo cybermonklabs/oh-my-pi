@@ -33,8 +33,14 @@ import { withInferenceUserAgent } from "../providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "../providers/openai-vendor-model";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
-import { dispatchWhenOpen, recordDispatchRefusal } from "../utils/dispatch-hold";
+import {
+	type DispatchRefusalRecord,
+	dispatchWhenOpen,
+	fenceDispatchRefusal,
+	recordDispatchRefusal,
+} from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
+import { fenceRequestHolds, retainsDispatchHold } from "../utils/transport-fetch";
 import { openaiDecisionsWire } from "./openai-decisions";
 import { openrouterDecisionsWire, referencedImageAssets, typesafeWire, workersAiWire } from "./systemone";
 import {
@@ -235,6 +241,16 @@ const BACKOFF_MAX_MS = 5_000;
 /** Chunks of one split judgment in flight at once, so a split never bursts the endpoint unboundedly. */
 const CHUNK_PARALLEL = 4;
 
+/**
+ * What one judgment's sends share: the signal that ends them, the record their holds' refusals go to, and the fetch
+ * they go out through. Every chunk of a split judgment, and every key attempt of each, shares its judgment's.
+ */
+interface JudgmentSends {
+	readonly signal: AbortSignal | undefined;
+	readonly refusals: DispatchRefusalRecord;
+	readonly fetch: FetchImpl;
+}
+
 /** Server hint wins (capped); otherwise exponential backoff from {@link BACKOFF_BASE_MS}. */
 function backoffMs(attempt: number, headers: Headers | undefined): number {
 	const hinted = headers === undefined ? undefined : getRetryAfterMsFromHeaders(headers);
@@ -406,7 +422,21 @@ export class NativeJudge implements Judge {
 		const ids = Object.keys(request.questions);
 		const cap = this.#maxQuestions;
 		if (cap !== undefined && ids.length > cap) return this.#judgeChunked(request, ids, cap, options);
-		return this.#judgeOnce(request, options);
+		return this.#judgeOnce(request, options, this.#wholeSends(options));
+	}
+
+	/**
+	 * The sends of a judgment that goes out whole. Its record of its holds' refusals: a refusal is never sent again
+	 * with another key, whatever value. The caller's record hears of it too. A transport fetch that already holds its
+	 * sends on a hold of its own (`retainsDispatchHold`) refuses at the send, after the attempt's own hold admitted it:
+	 * the record is then the judgment's fence, whose wrap tells it what those holds refuse and whose signal ends the
+	 * attempt's retries.
+	 */
+	#wholeSends(options: NativeJudgeCallOptions | undefined): JudgmentSends {
+		const signal = options?.signal;
+		const { fence, fetch } = fenceRequestHolds(signal, undefined, this.#fetch, options?.onDispatchRefusal);
+		if (!fence) return { signal, refusals: recordDispatchRefusal(signal, options?.onDispatchRefusal), fetch };
+		return { signal: fence.signal, refusals: fence, fetch };
 	}
 
 	/** Effective image detail for cache identity after applying this wire's forwarding behavior. */
@@ -416,9 +446,11 @@ export class NativeJudge implements Judge {
 
 	/**
 	 * Answer `request` in requests of at most `cap` questions each, {@link CHUNK_PARALLEL} at a time;
-	 * answers merge and usage sums. The first failing chunk aborts its in-flight siblings and stops
-	 * dispatch, so a doomed judgment stops spending; once every chunk settles, the usage of those that
-	 * succeeded goes to `onPartialUsage` before the judgment rejects.
+	 * answers merge and usage sums. The split is one judgment above every chunk and every key attempt: one record of
+	 * its holds' refusals and one private fence, which the first refusal of any chunk's send trips, ending every
+	 * sibling's wait and send at once. The first failing chunk likewise aborts its in-flight siblings and stops
+	 * dispatch, so a doomed judgment stops spending; once every chunk settles, the usage of those that succeeded goes
+	 * to `onPartialUsage` before the judgment rejects, with the refusal as the hold gave it once there was one.
 	 */
 	async #judgeChunked<Q extends Questions>(
 		request: JudgmentRequest<Q>,
@@ -432,8 +464,17 @@ export class NativeJudge implements Judge {
 			for (const id of ids.slice(start, start + cap)) questions[id] = request.questions[id];
 			chunks.push(questions);
 		}
+		// A transport fetch that holds its sends on a hold of its own reports what that hold refuses through the fence's
+		// wrap.
+		const fence = fenceDispatchRefusal(options?.signal, options?.onDispatchRefusal);
+		// A chunk's genuine failure aborts its in-flight siblings and stops dispatch on a controller of its own.
 		const failed = new AbortController();
-		const signal = options?.signal ? AbortSignal.any([options.signal, failed.signal]) : failed.signal;
+		const signal = AbortSignal.any([fence.signal, failed.signal]);
+		const sends: JudgmentSends = {
+			signal,
+			refusals: fence,
+			fetch: retainsDispatchHold(this.#fetch) ? fence.wrap(this.#fetch) : this.#fetch,
+		};
 		const imageAssets = options?.imageAssets;
 		const results: JudgmentResult[] = [];
 		let next = 0;
@@ -444,12 +485,11 @@ export class NativeJudge implements Judge {
 				// TypeSafe refuses unreferenced assets: a chunk carries only those its own questions or the state use.
 				const chunkAssets = imageAssets === undefined ? undefined : referencedImageAssets(chunk, imageAssets);
 				try {
-					results[index] = await this.#judgeOnce(chunk, {
-						signal,
-						imageAssets: chunkAssets,
-						beforeDispatch: options?.beforeDispatch,
-						onDispatchRefusal: options?.onDispatchRefusal,
-					});
+					results[index] = await this.#judgeOnce(
+						chunk,
+						{ signal, imageAssets: chunkAssets, beforeDispatch: options?.beforeDispatch },
+						sends,
+					);
 				} catch (error) {
 					failed.abort(error);
 					throw error;
@@ -471,10 +511,12 @@ export class NativeJudge implements Judge {
 			output += result.usage.output;
 			cost += result.usage.cost.total;
 		}
-		// Every chunk failure aborts `failed`, so `signal` carries the first failure or the caller's abort.
+		// `signal` aborts with the first of the caller's abort, a hold's refusal (the fence) and a chunk's failure.
 		if (signal.aborted) {
 			if (settled > 0) options?.onPartialUsage?.(tokenUsage(input, output, cost));
-			throw signal.reason;
+			// A refusal ends the judgment as the hold gave it, from the fence's record: the abort that carried it reads as
+			// an AbortError for a refusal with `undefined`.
+			throw fence.outcome(signal.reason);
 		}
 		return {
 			api: this.api,
@@ -488,19 +530,16 @@ export class NativeJudge implements Judge {
 	async #judgeOnce<Q extends Questions>(
 		request: JudgmentRequest<Q>,
 		options: NativeJudgeCallOptions | undefined,
+		sends: JudgmentSends,
 	): Promise<JudgmentResult<Q>> {
 		const encoded = this.#wire.encode(request, this.model, options?.imageAssets);
 		const body = JSON.stringify(this.#extraBody ? { ...encoded, ...this.#extraBody } : encoded);
 		const hasImages = (request.images?.length ?? 0) > 0 || Object.keys(options?.imageAssets ?? {}).length > 0;
 		const requestHeaders = hasImages ? this.#wire.imageHeaders : undefined;
-		const signal = options?.signal;
-		// The judgment's record of its hold's refusals: a refusal is never sent again with another key, whatever value.
-		// The caller's record hears of it too.
-		const refusals = recordDispatchRefusal(signal, options?.onDispatchRefusal);
 		const payload = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch, refusals.refuse),
-			{ signal, refusals },
+			key => this.#attempt(body, key, requestHeaders, options?.beforeDispatch, sends),
+			{ signal: options?.signal, refusals: sends.refusals },
 		);
 		const decoded = this.#wire.decode(payload);
 		if (!decoded) {
@@ -540,11 +579,11 @@ export class NativeJudge implements Judge {
 	async #attempt(
 		body: string,
 		key: string,
-		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 		hold: JudgeOptions["beforeDispatch"],
-		onRefusal: (error: unknown) => void,
+		sends: JudgmentSends,
 	): Promise<unknown> {
+		const { signal, refusals, fetch: fetchImpl } = sends;
 		const target = this.#wire.target(this.baseUrl, this.model, key);
 		const headers: Record<string, string> = {
 			...this.#headers,
@@ -574,7 +613,7 @@ export class NativeJudge implements Judge {
 						if (catalogModel) assertModelCallAllowed(catalogModel);
 						sent = true;
 						const timeout = AbortSignal.timeout(this.#timeoutMs);
-						return this.#fetch(
+						return fetchImpl(
 							target.url,
 							withInferenceUserAgent(target.url, {
 								method: "POST",
@@ -585,7 +624,7 @@ export class NativeJudge implements Judge {
 						);
 					},
 					undefined,
-					onRefusal,
+					refusals.refuse,
 				);
 			} catch (error) {
 				// A hold that failed or was cancelled fails the judgment as itself:

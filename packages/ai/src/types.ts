@@ -637,11 +637,14 @@ export interface StreamOptions {
 	 * Told the value {@link beforeDispatch} refused one of the request's sends with, whatever it is, when the
 	 * request fails with that refusal: at any send the hold holds, whether the provider-dispatch chokepoint, a send of
 	 * the transport fetch, or a provider's own send (a Codex or Responses WebSocket connect or frame, a Codex live
-	 * steer, the Cursor HTTP/2 request, a GitLab Duo workflow socket or frame). It is the caller's record of the
-	 * logical request's end: a caller that decides what a failed request means (a retry, another credential, another
-	 * model, window or method, a recovery) reads this record before it reads the failure, and makes no further
-	 * attempt of that request: a string, which no mark can carry, is a refusal as an Error is, and so is `undefined`.
-	 * A hold that rejects once the request was cancelled refused nothing, and this is not told.
+	 * steer, the Cursor HTTP/2 request, a GitLab Duo workflow socket or frame). A hold that a transport fetch passed as
+	 * {@link fetch} already carries refuses the request's sends as {@link beforeDispatch} does, and is told here the same
+	 * way. It is the caller's record of the logical request's end: a caller that decides what a failed request means
+	 * (a retry, another credential, another model, window or method, a recovery) reads this record before it reads the
+	 * failure, and makes no further attempt of that request. The record, not the value, says the request was refused:
+	 * a string is a refusal as an Error is, and so is `undefined`, and another request that meets the same value is not
+	 * refused by it. A hold that rejects once the request was cancelled refused nothing, and this is not told. A
+	 * listener that throws is logged: the request still fails with the refusal, and its other listeners are still told.
 	 */
 	onDispatchRefusal?: (error: unknown) => void;
 	/**
@@ -812,7 +815,9 @@ export interface StreamOptions {
 	 * Source of user steering a provider may deliver into the response it is
 	 * streaming (OpenAI Responses `response.steer` over the Codex WebSocket).
 	 * Providers without mid-response input ignore it; unclaimed steering stays
-	 * with the caller for its next request.
+	 * with the caller for its next request. Steering whose submission the
+	 * request's dispatch hold refused stays with the caller too, but only for a
+	 * later explicit request ({@link LiveSteering.refuse}, {@link LiveSteerClaim.refuse}).
 	 */
 	liveSteering?: LiveSteering;
 	/** Canonical Codex compaction classification; ignored by other providers. */
@@ -953,6 +958,13 @@ export interface LiveSteering {
 	wait(signal: AbortSignal): Promise<void>;
 	/** Takes the queued steering as provider messages; `undefined` when none is deliverable now. */
 	claim(signal: AbortSignal): Promise<LiveSteerClaim | undefined>;
+	/**
+	 * The request's dispatch hold refused to let the provider submit the steering it woke for, before the provider
+	 * claimed any of it. The refusal ends the request. The steering stays queued with the caller, which must not send
+	 * it again on its own: only a later explicit request takes it. A hold that rejects once the request was cancelled
+	 * or its response ended refused nothing, and this is not called.
+	 */
+	refuse?(): void;
 }
 
 /**
@@ -967,6 +979,12 @@ export interface LiveSteerClaim {
 	accept(): void;
 	/** Not delivered: the caller sends the input with its next request. */
 	reject(): void;
+	/**
+	 * Not delivered, because the request's dispatch hold refused its submission: the refusal ends the request. The
+	 * caller keeps the input but must not send it again on its own: only a later explicit request takes it. A claim
+	 * without this method hears {@link reject} instead.
+	 */
+	refuse?(): void;
 }
 
 // Unified options with reasoning passed to streamSimple() and completeSimple()

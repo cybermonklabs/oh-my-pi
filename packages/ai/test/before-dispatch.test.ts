@@ -36,7 +36,12 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import * as requestDebug from "@oh-my-pi/pi-ai/utils/request-debug";
-import { MAX_DISPATCH_HOLD_PASSES } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import {
+	holdBeforeDispatch,
+	MAX_DISPATCH_HOLD_PASSES,
+	recordDispatchRefusal,
+	tellRefusal,
+} from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { transportFetch, withoutDispatchHold } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 const SOURCE_ID = "before-dispatch-test";
@@ -571,9 +576,8 @@ describe("beforeDispatch", () => {
 	);
 
 	// Failure mode: a hold may refuse with any value. A request whose key went out at the chokepoint and whose
-	// transport send its hold then refused with a string, which no mark on the value can carry, reading like a revoked
-	// credential, is taken for an auth failure: it is sent again with another key, asking the hold again, instead of
-	// failing with the refusal.
+	// transport send its hold then refused with a string, reading like a revoked credential, is taken for an auth
+	// failure: it is sent again with another key, asking the hold again, instead of failing with the refusal.
 	test("does not retry with another credential a transport send its hold refused with a string", async () => {
 		const refusedModel = buildModel({
 			id: "refused-at-send",
@@ -1376,5 +1380,143 @@ describe("beforeDispatch", () => {
 		calls.length = 0;
 		await observed("https://example.invalid/v1/messages", { method: "POST" });
 		expect(calls).toEqual(["wrap", "hold", "request"]);
+	});
+
+	describe("a listener that throws when told of a refusal", () => {
+		const refusals = [
+			["an Error", new RangeError("Memory changed before this request could be sent")],
+			["a string", "service unavailable"],
+			["undefined", undefined],
+		] as const;
+
+		/** A listener told first, which throws; it counts how often it was told. */
+		function throwingListener(): { told: number; listener: (error: unknown) => void } {
+			const observer = {
+				told: 0,
+				listener: (_error: unknown) => {
+					observer.told += 1;
+					throw new Error("listener failure");
+				},
+			};
+			return observer;
+		}
+
+		function refusalModel(provider: string) {
+			return buildModel({
+				id: "refused-observer",
+				name: "Refused Observer",
+				api: "openai-completions",
+				provider,
+				baseUrl: "https://refused-observer.invalid/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 1_000,
+				maxTokens: 16,
+			} satisfies ModelSpec<"openai-completions">);
+		}
+
+		// Failure mode: the listener's own exception escapes the record it was told from, so the hold helper rejects
+		// with that exception instead of the hold's value, and the owner told after the listener never hears of the
+		// refusal.
+		test.each(refusals)(
+			"rejects a direct hold with the hold's %s and still tells the later owner",
+			async (_kind, refusal) => {
+				const first = throwingListener();
+				const later = recordDispatchRefusal(undefined);
+				let asked = 0;
+
+				const outcome = await holdBeforeDispatch(
+					() => {
+						asked += 1;
+						throw refusal;
+					},
+					undefined,
+					tellRefusal(first.listener, later.refuse),
+				).then(
+					() => ({ via: "resolution" as const, value: undefined }),
+					(error: unknown) => ({ via: "rejection" as const, value: error }),
+				);
+
+				expect(outcome.via).toBe("rejection");
+				expect(outcome.value).toBe(refusal);
+				expect({ asked, firstTold: first.told, later: later.refusal }).toEqual({
+					asked: 1,
+					firstTold: 1,
+					later: { error: refusal },
+				});
+			},
+		);
+
+		// Failure mode: a request whose transport send its hold refuses once tells a listener that throws before the
+		// request's other owner (the session's run record, a retry layer's attempt record): that owner never hears of
+		// the refusal, so it may take the failure for one to retry, which the hold would then admit.
+		test.each(refusals)(
+			"ends a request its hold refuses once with %s, telling every owner when an earlier listener throws",
+			async (_kind, refusal) => {
+				const first = throwingListener();
+				const later = recordDispatchRefusal(undefined);
+				let asked = 0;
+				let sends = 0;
+
+				const outcome = await streamSimple(refusalModel("test-refused-observer"), context(), {
+					apiKey: "test-key",
+					maxHttpAttempts: 3,
+					maxRetryDelayMs: 1,
+					providerRetryWait: async () => {},
+					fetch: async () => {
+						sends += 1;
+						return new Response("{}", { status: 400 });
+					},
+					// The chokepoint's ask admits; the transport's refuses its send; any later ask would admit.
+					beforeDispatch: () => {
+						asked += 1;
+						if (asked === 2) throw refusal;
+					},
+					onDispatchRefusal: tellRefusal(first.listener, later.refuse),
+				})
+					.result()
+					.then(
+						message => ({ via: "resolution" as const, value: message.stopReason as unknown }),
+						(error: unknown) => ({ via: "rejection" as const, value: error }),
+					);
+
+				expect(outcome.via).toBe("rejection");
+				expect(outcome.value).toBe(refusal);
+				expect({ asked, sends, firstTold: first.told, later: later.refusal }).toEqual({
+					asked: 2,
+					sends: 0,
+					firstTold: 1,
+					later: { error: refusal },
+				});
+			},
+		);
+
+		// Control: a genuine provider failure is no refusal, whatever a listener of the request does. The 503 is retried,
+		// and no listener is told.
+		test("retries a genuine 503 and tells no listener (control)", async () => {
+			const first = throwingListener();
+			const later = recordDispatchRefusal(undefined);
+			let sends = 0;
+
+			await streamSimple(refusalModel("test-refused-observer-genuine"), context(), {
+				apiKey: "test-key",
+				maxHttpAttempts: 3,
+				maxRetryDelayMs: 1,
+				providerRetryWait: async () => {},
+				fetch: async () => {
+					sends += 1;
+					return new Response("{}", { status: sends === 1 ? 503 : 400 });
+				},
+				beforeDispatch: () => {},
+				onDispatchRefusal: tellRefusal(first.listener, later.refuse),
+			}).result();
+
+			expect({ sends, firstTold: first.told, later: later.refusal }).toEqual({
+				sends: 2,
+				firstTold: 0,
+				later: undefined,
+			});
+		});
 	});
 });

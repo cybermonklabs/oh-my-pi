@@ -3,7 +3,13 @@ import { assertModelCallAllowed } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
-import { dispatchWhenOpen, reportDispatch, splitDispatchRefusalRecorder } from "./dispatch-hold";
+import {
+	type DispatchRefusalFence,
+	dispatchWhenOpen,
+	fenceDispatchRefusal,
+	reportDispatch,
+	splitDispatchRefusalRecorder,
+} from "./dispatch-hold";
 import { preResponseGuard } from "./idle-iterator";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -121,6 +127,33 @@ export function transportFetch(
 /** Whether `fetchImpl` is a transport {@link transportFetch} built, rather than a plain or provider-built fetch. */
 function isTransportFetch(fetchImpl: FetchImpl | undefined): boolean {
 	return (fetchImpl as TransportFetch | undefined)?.[TRANSPORT_FETCH] !== undefined;
+}
+
+/**
+ * Whether `fetchImpl` is a transport {@link transportFetch} built that already holds its requests on a caller's hold:
+ * one given to it before this request, which every send through it awaits whether or not the request brings a hold
+ * of its own.
+ */
+export function retainsDispatchHold(fetchImpl: FetchImpl | undefined): boolean {
+	return ((fetchImpl as TransportFetch | undefined)?.[TRANSPORT_FETCH]?.holds.length ?? 0) > 0;
+}
+
+/**
+ * One request's fence against its dispatch holds' refusals ({@link fenceDispatchRefusal}), told to `onRefusal`: the
+ * request's own `hold` and any `fetchImpl` already carries ({@link retainsDispatchHold}). With neither there is no
+ * fence and `fetchImpl` is returned as it is. `fetchImpl` is wrapped in the fence's wrap only when it carries a hold,
+ * so that a send through it tells the fence what that hold refuses.
+ */
+export function fenceRequestHolds<F extends FetchImpl | undefined>(
+	signal: AbortSignal | null | undefined,
+	hold: DispatchHold | undefined,
+	fetchImpl: F,
+	onRefusal?: (error: unknown) => void,
+): { fence: DispatchRefusalFence | undefined; fetch: F } {
+	const retained = retainsDispatchHold(fetchImpl);
+	if (!hold && !retained) return { fence: undefined, fetch: fetchImpl };
+	const fence = fenceDispatchRefusal(signal, onRefusal);
+	return { fence, fetch: retained && fetchImpl ? (fence.wrap(fetchImpl) as F) : fetchImpl };
 }
 
 /** The method `input` goes out with. */

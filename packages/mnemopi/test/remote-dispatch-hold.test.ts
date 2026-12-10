@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { ApiKeyResolver, DispatchHold, FetchImpl } from "@oh-my-pi/pi-ai";
+import type { ApiKeyResolver, Context, DispatchHold, FetchImpl } from "@oh-my-pi/pi-ai";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
-import { complete } from "@oh-my-pi/pi-mnemopi/core/local-llm";
+import { complete, summarizeMemories } from "@oh-my-pi/pi-mnemopi/core/local-llm";
 import { Mnemopi, type MnemopiOptions } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { type MnemopiLlmCompleteOptions, withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { CHUNKED_MEMORIES, summaryPart } from "./chunked-memories";
 
 registerMockApi();
 
@@ -390,8 +392,7 @@ const AUTH_REFUSAL = "HTTP 401 Unauthorized: invalid api key";
 // A later call is a new request, which the same hold may admit.
 describe("a refusal of the instance's beforeDispatch ends the request", () => {
 	// Failure mode: the configured completion's retry, told nothing of the refusal, takes it for a transient failure and
-	// sends the completion again. A string carries no mark, so only the request's record can tell it is a refusal. (An
-	// Error is marked, and `undefined` reads as no failure the retry repeats: the retry already ends both.)
+	// sends the completion again. Only the request's record, which keeps any value, can tell a string is a refusal.
 	it("sends a pi-ai model completion refused once with a string no more", async () => {
 		const refusal = "HTTP 503 Service Unavailable";
 		const { hold, asked } = scriptedHold([{ refuse: refusal }]);
@@ -436,6 +437,31 @@ describe("a refusal of the instance's beforeDispatch ends the request", () => {
 
 			const refused = await run();
 			expect({ refused, sent, asked: asked() }).toEqual({ refused: null, sent: [], asked: 2 });
+
+			expect(await run()).toBe("remote summary");
+			expect(sent).toEqual(["Bearer sk-test"]);
+		},
+	);
+
+	// Failure mode: a remote completion whose fetch is a transport stamped with a caller's hold, on an instance with no
+	// hold of its own, has no fence: the retained hold's refusal of the send rejects the fetch, and fetchWithRetry takes it
+	// for a network error and sends the completion again, which the hold then admits.
+	it.each(TRANSIENT_REFUSALS)(
+		"sends a remote completion its stamped transport's retained hold refused once with %s no more",
+		async (_name, refusal) => {
+			const { hold, asked } = scriptedHold([{ refuse: refusal }]);
+			const sent: string[] = [];
+			const fetchMock: FetchImpl = async (_input, init) => {
+				sent.push(bearerOf(init));
+				return completionReply("remote summary");
+			};
+			const transport = transportFetch(createMockModel({}), fetchMock, hold);
+			const memory = memoryWith({ llm: { baseUrl: "http://remote.test/v1", apiKey: "sk-test", model: "m" } });
+			const run = () =>
+				withMnemopiRuntimeOptions(memory.runtimeOptions, () => complete("summarize", 0.3, { fetch: transport }));
+
+			const refused = await run();
+			expect({ refused, sent, asked: asked() }).toEqual({ refused: null, sent: [], asked: 1 });
 
 			expect(await run()).toBe("remote summary");
 			expect(sent).toEqual(["Bearer sk-test"]);
@@ -575,6 +601,173 @@ describe("a refusal of the instance's beforeDispatch ends the request", () => {
 			result: null,
 			sent: [],
 			resolved: ["sk-first"],
+		});
+	});
+});
+
+/** The completion a summary prompt gets: its chunk's summary, or the final one. */
+function summaryReply(prompt: string): string {
+	const part = summaryPart(prompt);
+	return part === "reduction" ? "final summary" : `summary of ${part}`;
+}
+
+/** The prompt of a pi-ai model call. */
+function promptOf(context: Context): string {
+	const [message] = context.messages;
+	return message?.role === "user" && typeof message.content === "string" ? message.content : "";
+}
+
+/** The prompt of a remote completion request. */
+function requestPrompt(init: RequestInit | undefined): string {
+	const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+	return body.messages[0]?.content ?? "";
+}
+
+/**
+ * A hold that refuses once, at its first ask after `at` requests went out (`sent`), and admits every other ask: a host's
+ * admission that refuses one chunk of a summary and would let any later chunk, or the reduction, through.
+ */
+function refusingAfter(sent: () => number, at: number, refusal: unknown): DispatchHold {
+	let refused = false;
+	return () => {
+		if (refused || sent() !== at) return;
+		refused = true;
+		return Promise.reject(refusal);
+	};
+}
+
+/** Each chunk position a refusal can meet, with each value it can refuse with. */
+const CHUNK_REFUSALS = (["first", "middle"] as const).flatMap(position =>
+	TRANSIENT_REFUSALS.map(([name, refusal]) => [position, name, refusal] as const),
+);
+
+/** The requests a summary sends before its refused chunk: none before the first, the first chunk before the middle. */
+function sentBefore(position: "first" | "middle"): string[] {
+	return position === "first" ? [] : ["alpha"];
+}
+
+// summarizeMemories() is one request above all its chunks and the reduction of their summaries. A hold's refusal of any
+// chunk's completion ends it with no summary: no later chunk and no reduction is sent, whatever value the hold refused
+// with. A later call is a new request, which the same hold may admit.
+describe("a refusal of one chunk ends summarizeMemories()", () => {
+	// Failure mode: a refused chunk's remote completion returned null like a failed one, and the summary went on to its
+	// later chunks and to the reduction of the chunks it had, which the hold then admitted.
+	it.each(CHUNK_REFUSALS)(
+		"sends no later chunk or reduction of a remote summary after its %s chunk is refused once with %s",
+		async (position, _name, refusal) => {
+			const sent: string[] = [];
+			const fetchMock: FetchImpl = async (_input, init) => {
+				const prompt = requestPrompt(init);
+				sent.push(summaryPart(prompt));
+				return completionReply(summaryReply(prompt));
+			};
+			const memory = memoryWith({
+				llm: { baseUrl: "http://remote.test/v1", apiKey: "sk-test", model: "m" },
+				beforeDispatch: refusingAfter(() => sent.length, sentBefore(position).length, refusal),
+			});
+			const run = () =>
+				withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
+					summarizeMemories(CHUNKED_MEMORIES, "", { fetch: fetchMock }),
+				);
+
+			expect({ summary: await run(), sent }).toEqual({ summary: null, sent: sentBefore(position) });
+
+			sent.length = 0;
+			expect({ summary: await run(), sent }).toEqual({
+				summary: "final summary",
+				sent: ["alpha", "beta", "gamma", "reduction"],
+			});
+		},
+	);
+
+	// Failure mode: as for the remote completion, the configured pi-ai model's completion of a refused chunk returned
+	// null, and the summary went on.
+	it.each(CHUNK_REFUSALS)(
+		"sends no later chunk or reduction of a pi-ai model summary after its %s chunk is refused once with %s",
+		async (position, _name, refusal) => {
+			const model = createMockModel({ handler: context => ({ content: [summaryReply(promptOf(context))] }) });
+			const sent = () => model.calls.map(call => summaryPart(promptOf(call.context)));
+			const memory = memoryWith({
+				llm: model,
+				beforeDispatch: refusingAfter(() => model.calls.length, sentBefore(position).length, refusal),
+			});
+			const run = () => withMnemopiRuntimeOptions(memory.runtimeOptions, () => summarizeMemories(CHUNKED_MEMORIES));
+
+			expect({ summary: await run(), sent: sent() }).toEqual({ summary: null, sent: sentBefore(position) });
+
+			model.reset();
+			expect({ summary: await run(), sent: sent() }).toEqual({
+				summary: "final summary",
+				sent: ["alpha", "beta", "gamma", "reduction"],
+			});
+		},
+	);
+
+	// Failure mode: a configured completion function (the host's own) is handed the instance's hold and a channel for
+	// the refusals it meets (`opts.onDispatchRefusal`); it reports the refusal there and returns null, and the summary
+	// went on.
+	it("sends no later chunk or reduction of a configured completion's summary after its middle chunk is refused once with undefined", async () => {
+		const sent: string[] = [];
+		const memory = memoryWith({
+			llm: async (prompt, opts) => {
+				try {
+					await opts?.beforeDispatch?.();
+				} catch (error) {
+					opts?.onDispatchRefusal?.(error);
+					return null;
+				}
+				sent.push(summaryPart(prompt));
+				return summaryReply(prompt);
+			},
+			beforeDispatch: refusingAfter(() => sent.length, 1, undefined),
+		});
+		const run = () => withMnemopiRuntimeOptions(memory.runtimeOptions, () => summarizeMemories(CHUNKED_MEMORIES));
+
+		expect({ summary: await run(), sent }).toEqual({ summary: null, sent: ["alpha"] });
+
+		sent.length = 0;
+		expect({ summary: await run(), sent }).toEqual({
+			summary: "final summary",
+			sent: ["alpha", "beta", "gamma", "reduction"],
+		});
+	});
+
+	// A chunk whose completion genuinely fails has no summary, and the others are still summarized and reduced: the
+	// summary stays best-effort. Only a hold's refusal ends it.
+	it("summarizes and reduces the other chunks of a remote summary whose middle chunk genuinely fails (control)", async () => {
+		const sent: string[] = [];
+		const fetchMock: FetchImpl = async (_input, init) => {
+			const prompt = requestPrompt(init);
+			const part = summaryPart(prompt);
+			sent.push(part);
+			return part === "beta" ? new Response("bad request", { status: 400 }) : completionReply(summaryReply(prompt));
+		};
+		const memory = memoryWith({
+			llm: { baseUrl: "http://remote.test/v1", apiKey: "sk-test", model: "m" },
+			beforeDispatch: () => {},
+		});
+
+		const summary = await withMnemopiRuntimeOptions(memory.runtimeOptions, () =>
+			summarizeMemories(CHUNKED_MEMORIES, "", { fetch: fetchMock }),
+		);
+		expect({ summary, sent }).toEqual({ summary: "final summary", sent: ["alpha", "beta", "gamma", "reduction"] });
+	});
+
+	it("summarizes and reduces the other chunks of a pi-ai model summary whose middle chunk genuinely fails (control)", async () => {
+		const model = createMockModel({
+			handler: context => {
+				const prompt = promptOf(context);
+				return summaryPart(prompt) === "beta"
+					? { stopReason: "error", errorMessage: "400 Bad Request: invalid request" }
+					: { content: [summaryReply(prompt)] };
+			},
+		});
+		const memory = memoryWith({ llm: model, beforeDispatch: () => {} });
+
+		const summary = await withMnemopiRuntimeOptions(memory.runtimeOptions, () => summarizeMemories(CHUNKED_MEMORIES));
+		expect({ summary, sent: model.calls.map(call => summaryPart(promptOf(call.context))) }).toEqual({
+			summary: "final summary",
+			sent: ["alpha", "beta", "gamma", "reduction"],
 		});
 	});
 });

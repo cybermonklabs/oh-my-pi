@@ -637,6 +637,34 @@ describe("Agent", () => {
 		expect(dequeueSignals.every(signal => signal?.aborted === true)).toBe(true);
 	});
 
+	it("delivers a steering message queued twice once per queued copy in one-at-a-time mode", async () => {
+		const mock = createMockModel({
+			responses: [{ content: ["Processed 1"] }, { content: ["Processed 2"] }],
+		});
+		const agent = new Agent({ streamFn: mock.stream });
+		agent.replaceMessages([
+			{
+				role: "user",
+				content: [{ type: "text", text: "Initial" }],
+				timestamp: Date.now() - 10,
+			},
+			createAssistantMessage([{ type: "text", text: "Initial response" }]),
+		]);
+
+		const steering = createUserMessage("Steering twice");
+		agent.steer(steering);
+		agent.steer(steering);
+
+		await expect(agent.continue()).resolves.toBeUndefined();
+
+		const delivered = agent.state.messages.filter(
+			message => message.role === "user" && message.content === "Steering twice",
+		);
+		expect(delivered).toHaveLength(2);
+		expect(mock.calls.length).toBe(2);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
 	it("delivers a steer that lands at the yield boundary instead of stranding it", async () => {
 		// Regression: a steering message queued after the stop-boundary dequeue
 		// (e.g. while onBeforeYield runs) was silently stranded in the queue until

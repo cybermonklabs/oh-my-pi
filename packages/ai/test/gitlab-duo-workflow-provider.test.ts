@@ -2809,9 +2809,8 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 	});
 
 	// Failure mode: a hold may refuse with any value. A run whose goal is in the jitter zone and whose hold refuses its
-	// socket or its start frame with a string, which no mark on the value can carry, ends with a context overflow
-	// instead of its refusal, so the session compacts and sends again what was refused; or the run opens another
-	// socket, asking the hold again.
+	// socket or its start frame with a string ends with a context overflow instead of its refusal, so the session
+	// compacts and sends again what was refused; or the run opens another socket, asking the hold again.
 	it.each(["socket", "start frame"] as const)(
 		"keeps a dispatch hold's string refusal of the %s on a goal in the jitter zone",
 		async refusedAt => {

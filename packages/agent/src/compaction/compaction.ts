@@ -2015,7 +2015,7 @@ export async function compact(
 		} catch (err) {
 			if (signal?.aborted) throw err;
 			// A dispatch hold's refusal is no overflowing history, whatever it reads like: nothing is sent again.
-			if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
+			if (refusals.refusal) throw refusals.outcome(err);
 			if (!canCompactBeforeTail || !AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)) throw err;
 			logger.info("Remote compaction history overflows the context window; compacting before the kept tail", {
 				model: model.id,
@@ -2197,7 +2197,7 @@ export async function compact(
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
 				// A dispatch hold's refusal is final: V1 or a local summary would send the refused compaction another way.
-				if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
+				if (refusals.refusal) throw refusals.outcome(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				// Claim the V1 fallback only when the V1 block below will run.
 				logger.warn(
@@ -2279,7 +2279,7 @@ export async function compact(
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
 				// A dispatch hold's refusal is final: a local summary would send the refused compaction another way.
-				if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
+				if (refusals.refusal) throw refusals.outcome(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				logger.warn("OpenAI remote compaction failed", {
 					error: err instanceof Error ? err.message : String(err),
@@ -2436,7 +2436,7 @@ export async function compact(
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
 			// A dispatch hold's refusal is final: a local summary would send the refused compaction another way.
-			if (refusals.refusal || AIError.isDispatchRefusal(err)) throw refusals.outcome(err);
+			if (refusals.refusal) throw refusals.outcome(err);
 			nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 			logger.warn("Anthropic server-side compaction failed", {
 				error: err instanceof Error ? err.message : String(err),

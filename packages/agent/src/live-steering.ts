@@ -5,7 +5,10 @@
  * Responses `response.steer`) pulls queued steering through a
  * {@link LiveSteeringChannel}. The loop records what the provider accepted right
  * after that response, so the transcript matches what the model saw; anything
- * it declined is injected at the next boundary like ordinary steering.
+ * it declined is injected at the next boundary like ordinary steering. Steering
+ * whose submission the request's dispatch hold refused stays queued too, and
+ * the queue is told of it ({@link LiveSteeringQueue.onRefused}): the refusal
+ * ended the request, and only a later explicit request may take that steering.
  */
 import type { LiveSteerClaim, LiveSteering, UserMessage } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -24,6 +27,12 @@ export interface LiveSteeringQueue {
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
 	/** Marks the original messages sent, independently of acknowledgment. */
 	onSent?(messages: readonly AgentMessage[]): void;
+	/**
+	 * Told that the request's dispatch hold refused the submission of steering: `claimed` holds the originals the
+	 * provider had claimed for it, and is empty when the hold refused before any claim, while the steering still waited
+	 * in the queue. The refusal ended the request.
+	 */
+	onRefused?(claimed: readonly AgentMessage[]): void;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
 	 * `undefined` when that view is not purely user messages.
@@ -55,6 +64,10 @@ export class LiveSteeringChannel implements LiveSteering {
 		return promise;
 	}
 
+	refuse(): void {
+		this.#queue.onRefused?.([]);
+	}
+
 	async claim(signal: AbortSignal): Promise<LiveSteerClaim | undefined> {
 		if (this.deferred.length > 0 || signal.aborted) return undefined;
 		let messages: AgentMessage[];
@@ -81,6 +94,11 @@ export class LiveSteeringChannel implements LiveSteering {
 			return undefined;
 		}
 		let settled = false;
+		const reject = (): void => {
+			if (settled) return;
+			settled = true;
+			this.deferred.push(...messages);
+		};
 		return {
 			messages: provider.messages,
 			markSent: () => this.#queue.onSent?.(messages),
@@ -93,10 +111,11 @@ export class LiveSteeringChannel implements LiveSteering {
 					for (const [original, replacement] of provider.replacements) accepted.set(original, replacement);
 				}
 			},
-			reject: () => {
+			reject,
+			refuse: () => {
 				if (settled) return;
-				settled = true;
-				this.deferred.push(...messages);
+				reject();
+				this.#queue.onRefused?.(messages);
 			},
 		};
 	}

@@ -38,8 +38,11 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
-	/** Admits the handoff against the prompt it sends: the installed one, a per-turn override included. */
-	prepareMemoryRequest(signal?: AbortSignal): Promise<MemoryRequestHold>;
+	/**
+	 * Admits the handoff against the prompt it sends: the installed one, a per-turn override included. A refusal, at
+	 * admission or at the send, is recorded with `onRefusal` before it is thrown.
+	 */
+	prepareMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<MemoryRequestHold>;
 	/**
 	 * The route a side request of the session's conversation goes to: the router's choice from the session's
 	 * requested model (not the route that served the last run), made before the request is built (it waits within
@@ -92,12 +95,15 @@ export class SessionHandoff {
 	 *
 	 * @param customInstructions Optional focus for the handoff document
 	 * @param options Handoff execution options
+	 * @param onMemoryRefusal Records memory's refusal of the handoff's request, for the operation that owns it (an
+	 *   automatic compaction tries no later method after it)
 	 * @returns The handoff document text, or undefined when an auto-triggered
 	 *   generation produced no content (manual generation throws instead)
 	 */
 	async generateDocument(
 		customInstructions?: string,
 		options?: SessionHandoffOptions,
+		onMemoryRefusal?: (error: unknown) => void,
 	): Promise<HandoffResult | undefined> {
 		this.#host.setSkipPostTurnMaintenance(undefined);
 
@@ -146,7 +152,7 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const memoryReady = await this.#host.prepareMemoryRequest(handoffSignal);
+			const memoryReady = await this.#host.prepareMemoryRequest(handoffSignal, onMemoryRefusal);
 			const history = this.#host.agent.state.messages;
 			const handoffSnapshot: AgentMessage[] = [
 				...history,

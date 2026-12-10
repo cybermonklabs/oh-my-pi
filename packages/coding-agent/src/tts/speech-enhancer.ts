@@ -89,7 +89,7 @@ export class SpeechEnhancer {
 			// its deadline, so the resume still rewrites it.
 			await agentPauseGate.dispatchHold(signal)();
 			const response = await retryTransientCompletion(
-				() => {
+				(_attempt, onDispatchRefusal) => {
 					const timeout = AbortSignal.timeout(REWRITE_TIMEOUT_MS);
 					const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 					return completeSimple(
@@ -110,6 +110,8 @@ export class SpeechEnhancer {
 							// that block falls back to the mechanical cleanup, as any
 							// slow rewrite does.
 							beforeDispatch: agentPauseGate.dispatchHold(requestSignal),
+							// The attempt's record of the hold's refusal: a refused attempt is not issued again.
+							onDispatchRefusal,
 						},
 					);
 				},

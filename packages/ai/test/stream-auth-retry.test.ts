@@ -1,10 +1,18 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
-import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
-import { OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import {
+	registerCustomApi,
+	resolveApiKeyOnce,
+	retryTransientCompletion,
+	seedApiKeyResolver,
+	unregisterCustomApis,
+	withAuth,
+} from "@oh-my-pi/pi-ai";
+import { isProviderRetryableError, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify } from "@oh-my-pi/pi-ai/error/flags";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai/types";
+import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 
 const SOURCE_ID = "stream-auth-retry-test";
@@ -1064,5 +1072,115 @@ describe("streamSimple resolver auth retry", () => {
 
 		expect((caught as Error).message).toMatch(/No API key for provider/);
 		expect(attempts).toBe(0);
+	});
+});
+
+// Failure mode: a dispatch hold's refusal was told apart by a process-wide mark on the refused object. Request A's
+// hold refuses with an Error; an unrelated request B later meets that same object as a genuine retryable provider
+// failure (a client that reuses its error objects), and B's retry layer takes it for refused: B fails at once and its
+// normal retry never runs, although B's own record of refusals is empty. A stays refused either way.
+describe("a hold's refusal belongs to its own request", () => {
+	afterEach(() => {
+		unregisterCustomApis(SOURCE_ID);
+	});
+
+	/** Keys the custom API was called with; a call with `failKey` fails with `failure`, any other answers "ok". */
+	function registerProvider(failKey: string, failure: Error): unknown[] {
+		const keys: unknown[] = [];
+		registerCustomApi(
+			API,
+			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+				pushKey(keys, options);
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => (options?.apiKey === failKey ? stream.fail(failure) : ok(stream)));
+				return stream;
+			},
+			SOURCE_ID,
+		);
+		return keys;
+	}
+
+	/** Request A: its hold refuses its send once with `refusal` (a later ask would admit), and A ends on it. */
+	async function refuseHeldRequest(refusal: Error, keys: unknown[]): Promise<void> {
+		let asked = 0;
+		const outcome = await streamSimple(model(), context, {
+			apiKey: async (ctx: ApiKeyResolveContext) => (ctx.error === undefined ? "a-key" : "a-other-key"),
+			beforeDispatch: () => {
+				asked += 1;
+				if (asked === 1) throw refusal;
+			},
+		})
+			.result()
+			.catch((error: unknown) => error);
+		expect({ asked, keys: [...keys] }).toEqual({ asked: 1, keys: [] });
+		expect(outcome).toBe(refusal);
+	}
+
+	it("retries B's genuine 401 with another credential when A's hold refused with the same Error", async () => {
+		const shared = authError();
+		const keys = registerProvider("b-old", shared);
+		await refuseHeldRequest(shared, keys);
+
+		const told: unknown[] = [];
+		const message = await streamSimple(model(), context, {
+			apiKey: async ctx => (ctx.error === undefined ? "b-old" : "b-refresh"),
+			onDispatchRefusal: error => told.push(error),
+		})
+			.result()
+			.catch((error: unknown) => error);
+
+		expect(keys).toEqual(["b-old", "b-refresh"]);
+		expect({ content: (message as AssistantMessage).content, told }).toEqual({
+			content: [{ type: "text", text: "ok" }],
+			told: [],
+		});
+	});
+
+	it("retries B's genuine 401 through withAuth when A's hold refused with the same Error", async () => {
+		const shared = authError();
+		const keys = registerProvider("unused", shared);
+		await refuseHeldRequest(shared, keys);
+
+		const refusals = recordDispatchRefusal(undefined);
+		const attempts: string[] = [];
+		const result = await withAuth(
+			async (ctx: ApiKeyResolveContext) => (ctx.error === undefined ? "b-old" : "b-refresh"),
+			async key => {
+				attempts.push(key);
+				if (key === "b-old") throw shared;
+				return "answered";
+			},
+			{ refusals },
+		).catch((error: unknown) => error);
+
+		expect(attempts).toEqual(["b-old", "b-refresh"]);
+		expect({ result, refusal: refusals.refusal }).toEqual({ result: "answered", refusal: undefined });
+	});
+
+	it("retries B's genuine transient failure through retryTransientCompletion when A's hold refused with it", async () => {
+		const shared = Object.assign(new Error("529 overloaded_error: Overloaded"), { status: 529 });
+		const keys = registerProvider("unused", shared);
+		await refuseHeldRequest(shared, keys);
+
+		let calls = 0;
+		const message = await retryTransientCompletion(
+			async () => {
+				calls += 1;
+				if (calls === 1) throw shared;
+				return assistant(["ok"]);
+			},
+			{ baseDelayMs: 1, maxAttempts: 3 },
+		).catch((error: unknown) => error);
+
+		expect(calls).toBe(2);
+		expect((message as AssistantMessage).content).toEqual([{ type: "text", text: "ok" }]);
+	});
+
+	it("keeps B's genuine transient failure retryable for a provider retry loop when A's hold refused with it", async () => {
+		const shared = Object.assign(new Error("529 overloaded_error: Overloaded"), { status: 529 });
+		const keys = registerProvider("unused", shared);
+		await refuseHeldRequest(shared, keys);
+
+		expect(isProviderRetryableError(shared)).toBe(true);
 	});
 });

@@ -1,6 +1,7 @@
 /** Session memory backend lifecycle and transcript resets. */
 
 import type { Agent, AgentTool } from "@oh-my-pi/pi-agent-core";
+import { recordDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { logger, once, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -30,9 +31,9 @@ import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendId, MemoryBackendStartOptions } from "../memory-backend/types";
 import {
 	isPublishedMemoryCurrent,
-	MemoryPublicationError,
 	type MemoryPublicationStamp,
 	type MemoryRequestHold,
+	refuseMemoryRequest,
 	waitForMemoryClears,
 } from "../memory-backend/publication";
 import { loadMnemopiBankConfig } from "../mnemopi/config";
@@ -135,8 +136,11 @@ export interface SessionMemoryHost {
 	 * older memory (`SessionTools.requestMemoryPublication`).
 	 */
 	requestMemoryPublication(): MemoryPublicationStamp | undefined;
-	/** Republishes the base prompt after a clear (`SessionTools.refreshBaseSystemPrompt` with `memoryRepair`). */
-	repairMemoryPublication(): Promise<void>;
+	/**
+	 * Republishes the base prompt after a clear (`SessionTools.refreshBaseSystemPrompt` with `memoryRepair`); a per-turn
+	 * override it cannot rebase onto the new base is refused there, and recorded with `onRefusal`.
+	 */
+	repairMemoryPublication(onRefusal: (error: unknown) => void): Promise<void>;
 	/** Swaps the memory tools; with `settingsChange` a bound prompt holds the swap (`SessionTools.replaceMemoryTools`). */
 	replaceMemoryTools(tools: AgentTool[], options?: SettingsChangeOptions): Promise<void>;
 }
@@ -300,35 +304,47 @@ export class SessionMemory {
 	/**
 	 * Admit every prompt consumer against the canonical publication, not a refresh promise's completion.
 	 * Clear waits happen here, outside both lifecycle queues. A render gets one attempt, never a stale fallback.
+	 * A refusal is recorded with `onRefusal`, the record of the operation it refuses, before it is thrown; a request
+	 * cancelled first is cancelled, and nothing is recorded.
 	 */
-	async ensurePublishedMemory(signal?: AbortSignal): Promise<void> {
+	async ensurePublishedMemory(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<void> {
 		await untilAborted(signal, this.transition);
 		const session = this.#host.memoryBackendSession();
 		if (isPublishedMemoryCurrent(session, this.#host.requestMemoryPublication())) return;
 		await waitForMemoryClears(session, signal);
+		// The repair's own refusal (an override its rebase cannot carry) is this request's, recorded where it is made.
+		const repair = recordDispatchRefusal(signal, onRefusal);
 		try {
-			await untilAborted(signal, () => this.#host.repairMemoryPublication());
+			await untilAborted(signal, () => this.#host.repairMemoryPublication(repair.refuse));
 		} catch (error) {
 			signal?.throwIfAborted();
+			if (repair.refusal) throw repair.refusal.error;
 			// Logged, not chained: a refusal is final, and a cause an error classifier walks (a repair failure that
 			// reads transient, an auth or a usage-limit error) would make a consumer retry or route it elsewhere.
 			logger.warn("Memory lifecycle: memory refresh after a clear failed", { error: String(error) });
-			throw new MemoryPublicationError();
+			throw refuseMemoryRequest(onRefusal);
 		}
-		if (!isPublishedMemoryCurrent(session, this.#host.requestMemoryPublication())) throw new MemoryPublicationError();
+		signal?.throwIfAborted();
+		if (!isPublishedMemoryCurrent(session, this.#host.requestMemoryPublication())) {
+			throw refuseMemoryRequest(onRefusal);
+		}
 	}
 
-	/** Capture admission before reading an installed prompt, then reject clears during asynchronous request building. */
-	async prepareMemoryRequest(signal?: AbortSignal): Promise<MemoryRequestHold> {
-		await this.ensurePublishedMemory(signal);
-		return this.capturePublishedMemoryRequest(signal);
+	/**
+	 * Capture admission before reading an installed prompt, then reject clears during asynchronous request building.
+	 * Every refusal of the request, here or at its send, is recorded with `onRefusal`.
+	 */
+	async prepareMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<MemoryRequestHold> {
+		await this.ensurePublishedMemory(signal, onRefusal);
+		return this.capturePublishedMemoryRequest(signal, onRefusal);
 	}
 
 	/**
 	 * Synchronous final check for a request whose prompt has already been captured. The hold's probe reads the same
-	 * check without throwing, so a transport refuses the send in its own synchronous send step.
+	 * check without throwing, so a transport refuses the send in its own synchronous send step. A refusal, here or at
+	 * the send, is recorded with `onRefusal` before it is thrown.
 	 */
-	capturePublishedMemoryRequest(signal?: AbortSignal): MemoryRequestHold {
+	capturePublishedMemoryRequest(signal?: AbortSignal, onRefusal?: (error: unknown) => void): MemoryRequestHold {
 		const session = this.#host.memoryBackendSession();
 		const stamp = this.#host.requestMemoryPublication();
 		const isClosed = () =>
@@ -336,7 +352,7 @@ export class SessionMemory {
 			!isPublishedMemoryCurrent(session, stamp);
 		const ready = () => {
 			signal?.throwIfAborted();
-			if (isClosed()) throw new MemoryPublicationError();
+			if (isClosed()) throw refuseMemoryRequest(onRefusal);
 		};
 		ready();
 		return Object.assign(ready, { isClosed });

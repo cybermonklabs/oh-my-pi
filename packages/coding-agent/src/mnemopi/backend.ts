@@ -580,8 +580,10 @@ async function resolveMnemopiProviderOptions(
 			const hold = opts?.beforeDispatch ?? agentPauseGate.dispatchHold();
 			try {
 				await hold();
-			} catch {
-				// The memory or its session went away while the call was held.
+			} catch (error) {
+				// The memory or its session went away while the call was held, or the hold refused the call: a
+				// refusal all the same, which the operation that asked hears of (`opts.onDispatchRefusal`).
+				recordDispatchRefusal(undefined, opts?.onDispatchRefusal).refuse(error);
 				return null;
 			}
 			const signal =
@@ -590,8 +592,8 @@ async function resolveMnemopiProviderOptions(
 					: undefined;
 			// The completion's record of its hold's refusals, above every model and every attempt: `hold` is the
 			// caller's, which may refuse a send with any value, and a refusal ends the completion with none, sent
-			// again by no retry and on no other model.
-			const refusals = recordDispatchRefusal(signal);
+			// again by no retry and on no other model. The operation that asked hears of the first.
+			const refusals = recordDispatchRefusal(signal, opts?.onDispatchRefusal);
 
 			for (const { model, thinkingLevel } of candidates) {
 				if (signal?.aborted) return null;

@@ -87,9 +87,9 @@ export async function holdBeforeDispatch(
  * `onRefusal` is told each value a hold throws or rejects with, whatever that
  * value is, before it is rethrown: the hold's refusal of this send. A hold that
  * rejects once the request was cancelled refused nothing, and is not told. It
- * is the request's own record of its refusals ({@link fenceDispatchRefusal}),
- * which a mark on the value cannot keep for a string or survive a conversion
- * to an Error.
+ * is the request's own record of its refusals ({@link fenceDispatchRefusal}):
+ * the only place a refusal is known from, whatever value it is. One that throws
+ * is logged, and the hold's value is rethrown all the same.
  */
 export async function dispatchWhenOpen<T>(
 	hold: DispatchHold | readonly DispatchHold[] | undefined,
@@ -158,10 +158,11 @@ export interface DispatchRefusalRecord {
 /**
  * A record of one request's dispatch holds' refusals, for an owner that decides what a failure of the request means
  * (a retry, another credential, another method or transport): a refusal is final, whatever value the hold refused
- * with. The record is the request's own, so it keeps any value: a string, which no mark on the value can carry
- * (`AIError.markDispatchRefusal`), and an object that an Error made of it would lose. Hand `refuse` to each of the
- * request's holds, and consult `refusal` before reading the failure. `onRefusal` is told the first refusal, for an
- * owner further up that keeps a record of its own.
+ * with. The record is the request's own, and the only place its refusal is known from: it keeps any value, a string
+ * and an object that an Error made of it would lose, and an unrelated request that meets the same value has a record
+ * of its own, which stays empty. Hand `refuse` to each of the request's holds, and consult `refusal` before reading
+ * the failure. `onRefusal` is told the first refusal once it is recorded, for an owner further up that keeps a record
+ * of its own; one that throws is logged and changes nothing here.
  */
 export function recordDispatchRefusal(
 	signal: AbortSignal | null | undefined,
@@ -175,7 +176,7 @@ export function recordDispatchRefusal(
 		refuse: error => {
 			if (refusal || signal?.aborted) return;
 			refusal = { error };
-			onRefusal?.(error);
+			tellListener(onRefusal, error);
 		},
 		outcome: error => (refusal ? refusal.error : error),
 	};
@@ -183,7 +184,8 @@ export function recordDispatchRefusal(
 
 /**
  * One `onRefusal` that tells each listener given a refusal, in order: `undefined` when none is given, and the
- * listener itself when one is.
+ * listener itself when one is. Each listener is told on its own: one that throws is logged, and the ones after it are
+ * still told.
  */
 export function tellRefusal(
 	...listeners: Array<((error: unknown) => void) | undefined>
@@ -191,8 +193,23 @@ export function tellRefusal(
 	const told = listeners.filter(listener => listener !== undefined);
 	if (told.length <= 1) return told[0];
 	return error => {
-		for (const listener of told) listener(error);
+		for (const listener of told) tellListener(listener, error);
 	};
+}
+
+/**
+ * Tells `listener` of `error`, a refusal the caller has already recorded. A listener that throws is logged, never
+ * rethrown: its failure neither replaces the refusal nor keeps it from another owner.
+ */
+function tellListener(listener: ((error: unknown) => void) | undefined, error: unknown): void {
+	if (!listener) return;
+	try {
+		listener(error);
+	} catch (listenerError) {
+		logger.warn("Dispatch refusal listener threw", {
+			error: listenerError instanceof Error ? listenerError.message : String(listenerError),
+		});
+	}
 }
 
 /** One request's fence against its dispatch holds' refusals ({@link fenceDispatchRefusal}). */
@@ -231,12 +248,7 @@ export function fenceDispatchRefusal(
 		wrap: fetch => {
 			const fenced: FetchImpl = (input, init) => {
 				const recording: RefusalRecordingInit = { ...init, [REFUSAL_RECORDER]: refuse };
-				return fetch(input, recording).catch((error: unknown) => {
-					// A refusal that reached here without the transport telling the fence (a wrapper inside it passed
-					// on an init of its own) is still marked when it is an object.
-					if (AIError.isDispatchRefusal(error)) refuse(error);
-					throw error;
-				});
+				return fetch(input, recording);
 			};
 			if (fetch.preconnect) fenced.preconnect = fetch.preconnect;
 			return fenced;
@@ -324,18 +336,16 @@ async function awaitHolds(
 }
 
 /**
- * `error`, a hold's rejection, unless the request was cancelled marked as a refusal (`AIError.markDispatchRefusal`)
- * and told to the request's record of its refusals (`onRefusal`), which keeps any value the mark cannot.
+ * `error`, a hold's rejection, told first, unless the request was cancelled, to the request's record of its refusals
+ * (`onRefusal`), which keeps any value. A record that throws is logged: the hold's value is what the request fails
+ * with.
  */
-function markRefusal(
+function tellHoldRefusal(
 	error: unknown,
 	signal: AbortSignal | null | undefined,
 	onRefusal: ((error: unknown) => void) | undefined,
 ): unknown {
-	if (!signal?.aborted) {
-		AIError.markDispatchRefusal(error);
-		onRefusal?.(error);
-	}
+	if (!signal?.aborted) tellListener(onRefusal, error);
 	return error;
 }
 
@@ -360,13 +370,13 @@ async function askHold(
 		try {
 			pending = hold();
 		} catch (error) {
-			throw markRefusal(error, signal, onRefusal);
+			throw tellHoldRefusal(error, signal, onRefusal);
 		}
 		const late = observe && pending !== undefined && Bun.peek.status(pending) === "pending";
 		if (pending) {
 			await raceWithSignal(
 				pending.catch((error: unknown) => {
-					throw markRefusal(error, signal, onRefusal);
+					throw tellHoldRefusal(error, signal, onRefusal);
 				}),
 				signal ?? undefined,
 			);

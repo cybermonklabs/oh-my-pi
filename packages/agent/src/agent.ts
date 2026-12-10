@@ -743,6 +743,21 @@ export class Agent {
 	 */
 	queuedMessageGate?: QueuedMessageGate;
 	/**
+	 * Told the steering a refusal by the request's dispatch hold reached: the hold refused the live submission of
+	 * steering, before the provider claimed any (every message then queued for steering waited for that request) or
+	 * after (the claimed messages, and every message queued behind them). The refusal ended the request. The messages
+	 * stay queued, a claimed one requeued as the run ends, but the host must not deliver them again on its own: it
+	 * withholds them from every run ({@link withholdsSteering}) until an explicit request may take them.
+	 */
+	onSteeringRefused?: (messages: readonly AgentMessage[]) => void;
+	/**
+	 * Queued steering the host holds back from delivery for now, such as steering a refusal reached
+	 * ({@link onSteeringRefused}) until the next explicit input. A message it answers `true` for stays in its place in
+	 * the steering queue, shown and withdrawable as before, but no dequeue takes it, no live-steering claim offers it,
+	 * and it neither wakes a steering waiter nor interrupts a tool batch. Unset, all queued steering is deliverable.
+	 */
+	withholdsSteering?: (message: AgentMessage) => boolean;
+	/**
 	 * Hook invoked after tool arguments are validated and before execution.
 	 * Reassign at any time to swap the implementation (e.g. on extension reload).
 	 */
@@ -1525,8 +1540,8 @@ export class Agent {
 		signal: AbortSignal,
 		accept?: (batch: readonly AgentMessage[]) => boolean,
 	): Promise<AgentMessage[]> {
-		const queueList = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
-		if (signal.aborted || queueList.length === 0) return [];
+		const empty = queue === "steering" ? !this.#hasDeliverableSteering() : this.#followUpQueue.length === 0;
+		if (signal.aborted || empty) return [];
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);
 		if (signal.aborted) {
 			this.onEmptyQueuedMessageDequeue?.();
@@ -1723,6 +1738,16 @@ export class Agent {
 		for (const entry of this.#liveSteered) {
 			if (!entry.sent && (sent ? sent.has(entry.message) : originals[0] === entry.message)) entry.sent = true;
 		}
+	}
+
+	/**
+	 * The request's dispatch hold refused the live submission of steering: tells the host
+	 * ({@link onSteeringRefused}) the claimed originals, which the run's end requeues, and every message still queued
+	 * for steering, which waited for the same request.
+	 */
+	#refuseLiveSteering(claimed: readonly AgentMessage[]): void {
+		const refused = [...claimed, ...this.peekSteeringQueue()];
+		if (refused.length > 0) this.onSteeringRefused?.(refused);
 	}
 
 	/**
@@ -2379,9 +2404,13 @@ export class Agent {
 		this.#emitQueueChanged();
 	}
 
+	/**
+	 * Whether queued input waits for a run to take it: steering, follow-ups, or a batch still in preparation. Steering
+	 * the host withholds ({@link withholdsSteering}) does not count, since no run takes it.
+	 */
 	hasQueuedMessages(): boolean {
 		return (
-			this.#steeringQueue.length > 0 ||
+			this.#hasDeliverableSteering() ||
 			this.#followUpQueue.length > 0 ||
 			this.#queuedMessageClaims.steering !== undefined ||
 			this.#queuedMessageClaims.followUp !== undefined
@@ -2469,11 +2498,15 @@ export class Agent {
 
 	/**
 	 * Non-consuming view of the batch the next dequeue of `queue` takes in its delivery mode (one-at-a-time grouping
-	 * included), before any {@link queuedMessageGate} veto.
+	 * included), before any {@link queuedMessageGate} veto. Steering the host withholds ({@link withholdsSteering}) is
+	 * passed over, as the dequeue passes over it; empty when no deliverable message is queued.
 	 */
 	peekNextQueuedBatch(queue: QueuedMessageQueue): AgentMessage[] {
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		return this.#dequeueMessages(queue === "steering" ? this.peekSteeringQueue() : this.peekFollowUpQueue(), mode);
+		return this.#dequeueMessages(
+			queue === "steering" ? this.#deliverableSteering(this.peekSteeringQueue()) : this.peekFollowUpQueue(),
+			mode,
+		);
 	}
 
 	/** Preview the next follow-up delivery unit without claiming it or running the queue gate. */
@@ -2509,6 +2542,20 @@ export class Agent {
 		return queue.slice(0, count);
 	}
 
+	/** `queue` (the steering queue by default) without the steering the host withholds ({@link withholdsSteering}). */
+	#deliverableSteering(queue: readonly AgentMessage[] = this.#steeringQueue): readonly AgentMessage[] {
+		const withholds = this.withholdsSteering;
+		return withholds && queue.some(message => withholds(message))
+			? queue.filter(message => !withholds(message))
+			: queue;
+	}
+
+	/** Whether the steering queue holds a message the host does not withhold ({@link withholdsSteering}). */
+	#hasDeliverableSteering(): boolean {
+		const withholds = this.withholdsSteering;
+		return withholds ? this.#steeringQueue.some(message => !withholds(message)) : this.#steeringQueue.length > 0;
+	}
+
 	/**
 	 * The next delivery batch of `queue`. With a {@link queuedMessageGate}, the
 	 * gate sees each candidate batch first; what it vetoes leaves the queue and
@@ -2517,7 +2564,7 @@ export class Agent {
 	 */
 	#nextDeliveryBatch(queue: QueuedMessageQueue, accept?: (batch: readonly AgentMessage[]) => boolean): AgentMessage[] {
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
+		let batch = this.#dequeueMessages(queue === "steering" ? this.#deliverableSteering() : this.#followUpQueue, mode);
 		const gate = this.queuedMessageGate;
 		if (!accept && !gate) return batch;
 		let claimedEarlier: AgentMessage[] | undefined;
@@ -2538,7 +2585,7 @@ export class Agent {
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
 			dropped = true;
-			batch = this.#dequeueMessages(kept, mode);
+			batch = this.#dequeueMessages(queue === "steering" ? this.#deliverableSteering(kept) : kept, mode);
 		}
 		if (claimedEarlier) {
 			const final = new Set(batch);
@@ -2551,7 +2598,16 @@ export class Agent {
 
 	#dequeueSteeringMessages(): AgentMessage[] {
 		const messages = this.#nextDeliveryBatch("steering");
-		this.#steeringQueue = this.#steeringQueue.slice(messages.length);
+		// One queued copy leaves per message taken, the earliest: withheld steering the batch passed over keeps its place
+		// in the queue, and so does a later copy of a message steered more than once.
+		const taken = new Map<AgentMessage, number>();
+		for (const message of messages) taken.set(message, (taken.get(message) ?? 0) + 1);
+		this.#steeringQueue = this.#steeringQueue.filter(message => {
+			const count = taken.get(message);
+			if (!count) return true;
+			taken.set(message, count - 1);
+			return false;
+		});
 		return messages;
 	}
 
@@ -2602,7 +2658,7 @@ export class Agent {
 	 * tool watcher never survives the tool batch that owns it.
 	 */
 	#waitForSteeringMessages(signal?: AbortSignal): Promise<void> {
-		if (this.#steeringQueue.length > 0 || signal?.aborted) return Promise.resolve();
+		if (this.#hasDeliverableSteering() || signal?.aborted) return Promise.resolve();
 		const { promise, resolve } = Promise.withResolvers<void>();
 		const onAbort = (): void => resolve();
 		this.#steeringWaiters.add(resolve);
@@ -3199,16 +3255,17 @@ export class Agent {
 				this.onInputMessagesEmitted?.(emitted, replacements, forProvider);
 				if (omitted && this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
 			},
-			hasSteeringMessages: () =>
-				steeringQueueState(
-					this.#steeringQueue,
-					this.#steeringMode === "one-at-a-time"
-						? Math.min(1, this.#steeringQueue.length)
-						: this.#steeringQueue.length,
-				),
+			hasSteeringMessages: () => {
+				const steering = this.#deliverableSteering();
+				return steeringQueueState(
+					steering,
+					this.#steeringMode === "one-at-a-time" ? Math.min(1, steering.length) : steering.length,
+				);
+			},
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
 			onLiveSteeringSent: messages => this.#markLiveSteeringSent(messages),
+			onLiveSteeringRefused: claimed => this.#refuseLiveSteering(claimed),
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,

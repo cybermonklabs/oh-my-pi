@@ -88,6 +88,7 @@ import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
 import { withThinkingLoopGuard } from "./utils/thinking-loop";
 import {
 	fetchAuthorizedAtWire,
+	retainsDispatchHold,
 	transportFetch,
 	type WireAuthorization,
 	withoutDispatchHold,
@@ -741,19 +742,23 @@ function withProviderInFlightLimit<
 	// resolved credential, a command-backed header, an in-flight slot — can
 	// have been awaited after it.
 	const hold = options?.beforeDispatch;
+	// A transport fetch the caller built may already hold every send on a hold of its own, which it keeps
+	// (`transportFetch`) whether or not this call brings one: such a request is held as much as one that does.
+	const isHeld = hold !== undefined || retainsDispatchHold(options?.fetch);
 	const credential = resolvedCredentialOf(options);
-	if (limit === undefined && !hold && !credential) {
+	if (limit === undefined && !isHeld && !credential) {
 		// The guards' second read: a hold that began while this call waited (a key, its headers) holds it.
 		const held = heldModelCall(model);
 		if (held) return held;
 		return healLeakedThinking(model, dispatch(false, options));
 	}
 
-	// The hold gates every send the transport then makes as well (`withTransportFetch`). Fenced, its refusal at any
-	// of them ends the request with the refusal itself: no SDK, `fetchWithRetry` or provider retry loop takes the
-	// refused send for a transport failure and sends it again, and the request does not end as an abort. The caller's
-	// record hears of the refusal, whatever value it is.
-	const fence = hold ? fenceDispatchRefusal(options?.signal, options?.onDispatchRefusal) : undefined;
+	// Every hold of the request gates every send the transport then makes as well (`withTransportFetch`): the call's,
+	// and any the transport fetch it was given already carries. Fenced, a refusal of any of them at any of those sends
+	// ends the request with the refusal itself: no SDK, `fetchWithRetry` or provider retry loop takes the refused send
+	// for a transport failure and sends it again, and the request does not end as an abort. The caller's record hears
+	// of the refusal, whatever value it is.
+	const fence = isHeld ? fenceDispatchRefusal(options?.signal, options?.onDispatchRefusal) : undefined;
 	const fenced =
 		fence && options
 			? { ...options, signal: fence.signal, fetch: transportFetch(model, options.fetch, undefined, fence.wrap) }
@@ -1256,8 +1261,8 @@ function isRetryableUpstreamError(
 	message: string | undefined,
 	headerRetryAfterMs: number | undefined,
 ): boolean {
-	// A dispatch hold's refusal of a send is the caller's answer, whatever its message reads like: no credential retry.
-	if (AIError.isDispatchRefusal(error)) return false;
+	// A dispatch hold's refusal of a send is no upstream error: the attempt's record of it, read before this, ends the
+	// request with no credential retry, whatever the refused value reads like.
 	if (AIError.isAuthRetryableError(error)) return true;
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may

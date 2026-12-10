@@ -59,7 +59,7 @@ export async function generateChangelogEntries({
 		diff,
 	});
 	const response = await retryTransientCompletion(
-		() =>
+		(_attempt, onDispatchRefusal) =>
 			completeSimple(
 				model,
 				{
@@ -74,6 +74,8 @@ export async function generateChangelogEntries({
 					reasoning: toReasoningEffort(thinkingLevel),
 					// Like the commit message itself: held in a paused session, free otherwise.
 					beforeDispatch: agentPauseGate.dispatchHold(),
+					// The attempt's record of the hold's refusal: a refused attempt is not issued again.
+					onDispatchRefusal,
 				},
 			),
 		{ provider: model.provider },

@@ -60,9 +60,9 @@ import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-brid
 import {
 	type AdvisorMemoryBuild,
 	isPublishedMemoryCurrent,
-	MemoryPublicationError,
 	type MemoryPublicationStamp,
 	memoryPublicationStamp,
+	refuseMemoryRequest,
 } from "../memory-backend/publication";
 import {
 	appendRecallBlock,
@@ -325,6 +325,11 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	 * publishes the live clear generation.
 	 */
 	memoryRepair?: boolean;
+	/**
+	 * With `memoryRepair`: records the repair's refusal of an override it cannot rebase onto the new base, made by the
+	 * rebase itself, before the rebase throws it (the record of the request the repair admits).
+	 */
+	onMemoryRefusal?: (error: unknown) => void;
 }
 
 /**
@@ -2342,21 +2347,25 @@ export class SessionTools {
 	 * of `replaced` as exactly one contiguous run (a hook that adds blocks before or after the base), that run gives
 	 * way to the new base's blocks. Ordinary rebuilds leave opaque overrides as the extension returned them until
 	 * the next run's preparation. A dirty-memory repair supplies a new base with `strict: true` and refuses an
-	 * override it cannot safely rebase. Handlers are not run again here, which would change their contract.
+	 * override it cannot safely rebase, recording the refusal with `onRefusal` before it throws it. Handlers are not
+	 * run again here, which would change their contract.
 	 */
-	#rebaseTurnOverride(replaced: readonly string[] | undefined, options?: { base?: string[]; strict?: boolean }): void {
+	#rebaseTurnOverride(
+		replaced: readonly string[] | undefined,
+		options?: { base?: string[]; strict?: boolean; onRefusal?: (error: unknown) => void },
+	): void {
 		const override = this.#turnSystemPromptOverride;
 		const last = this.#lastTurnSystemPromptOverride;
 		const base = options?.base ?? this.#baseSystemPrompt;
 		if (!override) return;
 		if (!last || last.prompt !== override || !replaced || !sameItems(last.base, replaced)) {
-			if (options?.strict) throw new MemoryPublicationError();
+			if (options?.strict) throw refuseMemoryRequest(options.onRefusal);
 			return;
 		}
 		if (sameItems(base, replaced)) return;
 		const start = blockRunIndex(override, replaced);
 		if (start < 0 || blockRunIndex(override, replaced, start + 1) >= 0) {
-			if (options?.strict) throw new MemoryPublicationError();
+			if (options?.strict) throw refuseMemoryRequest(options.onRefusal);
 			return;
 		}
 		this.setTurnSystemPromptOverride(
@@ -6434,6 +6443,7 @@ export class SessionTools {
 				preserveHeldSettings,
 				onPublished,
 				memoryRepair: options?.memoryRepair,
+				onMemoryRefusal: options?.onMemoryRefusal,
 			});
 			if (commitIf?.() === false) return;
 			if (
@@ -6446,6 +6456,7 @@ export class SessionTools {
 				prepared = await this.#prepareBaseSystemPrompt(commitIf, {
 					onPublished,
 					memoryRepair: options?.memoryRepair,
+					onMemoryRefusal: options?.onMemoryRefusal,
 				});
 			}
 			if (commitIf && !commitIf()) return;
@@ -7376,11 +7387,13 @@ export class SessionTools {
 			preserveHeldSettings = false,
 			onPublished,
 			memoryRepair = false,
+			onMemoryRefusal,
 		}: {
 			keepsToldSections?: boolean;
 			preserveHeldSettings?: boolean;
 			onPublished?: () => void;
 			memoryRepair?: boolean;
+			onMemoryRefusal?: (error: unknown) => void;
 		} = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || isCurrent?.() === false) return;
@@ -7395,7 +7408,11 @@ export class SessionTools {
 					if (this.#host.isDisposed() || isCurrent?.() === false) return false;
 					if (this.#baseSystemPrompt !== base) return true;
 					if (!isPublishedMemoryCurrent(this.#host, liveStamp)) return false;
-					this.#rebaseTurnOverride(this.#lastTurnSystemPromptOverride?.base, { base, strict: true });
+					this.#rebaseTurnOverride(this.#lastTurnSystemPromptOverride?.base, {
+						base,
+						strict: true,
+						onRefusal: onMemoryRefusal,
+					});
 					this.#memoryPublication = liveStamp;
 					this.#turnMemoryPublication = liveStamp;
 					return true;
@@ -7513,6 +7530,7 @@ export class SessionTools {
 					this.#rebaseTurnOverride(this.#lastTurnSystemPromptOverride?.base, {
 						base: built.systemPrompt,
 						strict: true,
+						onRefusal: onMemoryRefusal,
 					});
 				}
 				this.#baseSystemPrompt = memoryRepair

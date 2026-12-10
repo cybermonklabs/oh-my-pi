@@ -384,7 +384,7 @@ export async function attemptEditAutoRepair(options: {
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 	const complete = async (builtPrompt: string): Promise<string> => {
 		const response = await retryTransientCompletion(
-			async () => {
+			async (_attempt, onDispatchRefusal) => {
 				session.costGate?.admit();
 				const attempt = await completeSimple(
 					model,
@@ -400,6 +400,8 @@ export async function attemptEditAutoRepair(options: {
 						// pause that outlasts the budget skips the repair, leaving
 						// the edit with its parse warning, as any slow repair does.
 						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						// The attempt's record of the hold's refusal: a refused attempt is not issued again.
+						onDispatchRefusal,
 					},
 				);
 				session.costGate?.record(attempt.usage.cost.total);
