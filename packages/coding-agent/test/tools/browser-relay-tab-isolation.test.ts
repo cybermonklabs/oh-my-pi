@@ -1015,6 +1015,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
 					{ cause: error },
 				);
 			}
+			console.log("X-DT-B12-DIAG", JSON.stringify({ type: typeof inFirst.tab.targetId, value: Bun.inspect(inFirst.tab.targetId), state: inFirst.tab.state }));
 			expect(browserOf(inSecond.tab.targetId)).not.toBe(browserOf(inFirst.tab.targetId));
 			let owned: AcquireTabResult;
 			try {
