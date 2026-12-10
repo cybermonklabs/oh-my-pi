@@ -3061,7 +3061,7 @@ export class TurnRecovery {
 		}
 		this.#lastFailureCause = failedTurnFallbackCause(message);
 		await this.#dropRefusedTurn(message);
-		this.#scheduleRetryContinue(message, generation);
+		this.#scheduleRetryContinue(message, generation, retryAbortController);
 		return true;
 	}
 
@@ -4734,7 +4734,7 @@ export class TurnRecovery {
 			}
 		}
 
-		this.#scheduleRetryContinue(message, generation);
+		this.#scheduleRetryContinue(message, generation, retryAbortController);
 		return true;
 	}
 
@@ -4743,8 +4743,11 @@ export class TurnRecovery {
 	 * continuation that still fails locally must close the retry saga —
 	 * otherwise auto_retry_end never fires, retryPromise stays pending, and
 	 * the in-flight prompt() (and the TUI retry indicator) hang forever.
+	 * `retryAbortController` is the attempt's own controller, which stays
+	 * registered until the continuation runs: an abort before `continue()`
+	 * skips the continuation and closes the saga as cancelled.
 	 */
-	#scheduleRetryContinue(message: AssistantMessage, generation: number): void {
+	#scheduleRetryContinue(message: AssistantMessage, generation: number, retryAbortController: AbortController): void {
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
 			delayMs: 1,

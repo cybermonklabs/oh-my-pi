@@ -4,9 +4,6 @@ import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { withOfficialVendorEndpoints } from "./helpers";
 import { type Gateway, startGateway } from "./helpers/tai7";
-import { withOfficialVendorEndpoints } from "./helpers";
-
-withOfficialVendorEndpoints();
 
 withOfficialVendorEndpoints();
 

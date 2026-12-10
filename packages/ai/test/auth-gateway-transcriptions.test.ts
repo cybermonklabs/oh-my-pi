@@ -3,9 +3,6 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { withOfficialVendorEndpoints } from "./helpers";
 import { type Gateway, GW_TOKEN, startGateway } from "./helpers/tai7";
-import { withOfficialVendorEndpoints } from "./helpers";
-
-withOfficialVendorEndpoints();
 
 withOfficialVendorEndpoints();
 
