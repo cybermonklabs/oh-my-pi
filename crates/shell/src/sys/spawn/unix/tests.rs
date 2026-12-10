@@ -382,6 +382,135 @@ fn parked_waiters_report_each_external_its_own_exit() {
 	assert!(s.leftovers().unwrap().is_empty());
 }
 
+/// For test `name` (its path below this module): its OOM adjustment in a
+/// process of its own ([`alone`]), lowered there below 1000
+/// ([`lowered_score`]); `None` in the process that ran it there, which
+/// returns, and where the value stays at 1000, where the test skips. A test
+/// that a tool process of this build runs (a bash tool command) starts at
+/// 1000 already, so a child reading 1000 would not show that its own spawn
+/// set it; the value of the test runner itself never changes.
+#[cfg(target_os = "linux")]
+fn below_tool_score(name: &str) -> Option<String> {
+	if !alone(name) {
+		return None;
+	}
+	lowered_score(std::path::Path::new("/proc/self/oom_score_adj"))
+}
+
+/// The OOM adjustment in `score`, lowered from 1000 to 999 where it was
+/// 1000, as read back; `None`, saying the test skips, where it stays at
+/// 1000 (the kernel refuses 999 below a minimum a privileged writer set):
+/// a test reading 1000 in a child could not tell then whether the child's
+/// spawn set it.
+#[cfg(target_os = "linux")]
+fn lowered_score(score: &std::path::Path) -> Option<String> {
+	if std::fs::read_to_string(score).ok()?.trim() == "1000" {
+		let _ = std::fs::write(score, "999");
+	}
+	let baseline = std::fs::read_to_string(score).ok()?;
+	if baseline.trim() == "1000" {
+		eprintln!(
+			"skipping: the baseline OOM adjustment in {score:?} stays at 1000, so a child reading \
+			 1000 would not show that its spawn set it"
+		);
+		return None;
+	}
+	Some(baseline)
+}
+
+/// Failure mode: an OOM adjustment that cannot be lowered from 1000 passes
+/// as a baseline, and the score tests then pass where a child only inherits
+/// the 1000 its host has. A read-only file stands for the refused write.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_score_that_stays_at_1000_is_no_baseline() {
+	use std::os::unix::fs::PermissionsExt;
+
+	// SAFETY: no arguments.
+	if unsafe { libc::geteuid() } == 0 {
+		eprintln!("skipping: root writes a read-only file");
+		return;
+	}
+	let dir = tempfile::tempdir().unwrap();
+	let score = dir.path().join("oom_score_adj");
+	std::fs::write(&score, "1000\n").unwrap();
+	std::fs::set_permissions(&score, std::fs::Permissions::from_mode(0o444)).unwrap();
+	assert_eq!(lowered_score(&score), None, "a baseline of 1000 was taken");
+}
+
+/// Test `name`'s check that a spawn (with `redirs`) gives the program and
+/// its child the OOM adjustment of tool processes, and leaves the host's.
+#[cfg(target_os = "linux")]
+fn check_tool_oom_score(name: &str, redirs: Option<ChildRedirs>) {
+	let Some(before) = below_tool_score(name) else {
+		return;
+	};
+	let score = "/proc/self/oom_score_adj";
+	let env = EnvView::default();
+	let a = sh("read -r score < /proc/self/oom_score_adj; printf '%s\\n' \"$score\"; /bin/cat \
+	            /proc/self/oom_score_adj; :");
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let out = MemFile::default();
+	let mut sp = spec(&a, &env, NEW);
+	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	sp.redirs = redirs;
+	let mut p = s.spawn(sp).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	assert_eq!(std::fs::read_to_string(score).unwrap(), before);
+	assert_eq!(out.captured(), b"1000\n1000\n");
+}
+
+/// Failure mode: a program the shell starts, its child included, keeps Oh
+/// My Pi's OOM adjustment, so the kernel, picking one process to kill for
+/// lack of memory, may kill Oh My Pi in its place; or the spawn changes Oh
+/// My Pi's own value.
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_spawn_sets_tool_oom_score() {
+	check_tool_oom_score("ordinary_spawn_sets_tool_oom_score", None);
+}
+
+/// Failure mode: as for [`ordinary_spawn_sets_tool_oom_score`], for a
+/// program whose redirections its child installs (the fork path).
+#[cfg(target_os = "linux")]
+#[test]
+fn redirected_spawn_sets_tool_oom_score() {
+	check_tool_oom_score(
+		"redirected_spawn_sets_tool_oom_score",
+		Some(ChildRedirs {
+			list:      vec![ChildRedir::Close { fd: 9 }],
+			exec_diag: BString::from("test: /bin/sh: "),
+		}),
+	);
+}
+
+/// Failure mode: a program under a low open-files limit (`ulimit -n 3`)
+/// starts without the OOM adjustment of tool processes: its child set the
+/// limit before it opened `/proc/self/oom_score_adj`, and the open failed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_low_open_files_limit_keeps_the_tool_oom_score() {
+	if below_tool_score("a_low_open_files_limit_keeps_the_tool_oom_score").is_none() {
+		return;
+	}
+	let env = EnvView::default();
+	let s = NativeSpawner::default();
+	let (_, hard) = crate::sys::rlimit::get(Rlimit::Nofile).unwrap();
+	// Fds 0, 1 and 2 are open: no other fd fits under the limit.
+	let limits = [(Rlimit::Nofile, Some(3), hard)];
+	let a = argv(&["/usr/bin/true"]);
+	let mut sp = spec(&a, &env, NEW);
+	sp.rlimits = &limits;
+	let mut p = s.spawn(sp).unwrap();
+	// The spawn returns once the program exec'd, and the process stays
+	// unreaped while `p` lives: its value is final, whether or not its loader
+	// then fails for want of an fd.
+	let path = format!("/proc/{}/oom_score_adj", p.pid());
+	let score = std::fs::read_to_string(path).unwrap();
+	wait(&mut p);
+	assert_eq!(score, "1000\n");
+}
+
 /// A measured spawn (`time`; on Linux the program runs under a helper)
 /// ends as the program did, takes group signals as it would, reports a
 /// usage, and fails like a plain spawn when the program is missing.
@@ -627,6 +756,85 @@ fn thread_mask() -> u64 {
 	}
 }
 
+/// The environment variable that has this test binary report the mask it
+/// started with ([`report_start_mask`]), and the status it exits with once
+/// it did.
+#[cfg(target_os = "linux")]
+const MASK_PROBE: &std::ffi::CStr = c"PI_SHELL_SPAWN_MASK_PROBE";
+#[cfg(target_os = "linux")]
+const MASK_PROBE_RAN: i32 = 70;
+
+/// [`report_start_mask`], run by the loader before `main` in each process
+/// of this test binary.
+#[cfg(target_os = "linux")]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static REPORT_START_MASK: extern "C" fn() = report_start_mask;
+
+/// The probe a test spawns through the route it tests ([`program_mask`]):
+/// where [`MASK_PROBE`] is set, write the mask this process started with to
+/// fd 1, as 16 hex digits, and exit with [`MASK_PROBE_RAN`]; elsewhere
+/// return. It reads the kernel's mask ([`read_mask`]), so it answers where
+/// `/proc` has no `SigBlk` line. It reads it before `main`, on the main
+/// thread, because the mask `execve` left does not last until a test runs:
+/// the process's first `pthread_create` (libtest starts the thread a test
+/// runs on) unblocks 32 and 33 on the creating thread with the raw call,
+/// once (`late_init` in glibc 2.36 and 2.39 `nptl/pthread_create.c`), and a
+/// new thread starts with its creator's mask less 32; 33 stays blocked
+/// where the creator had it. The read relies on no mask call coming before
+/// it: glibc 2.34 and later make none between `execve` and `.init_array`.
+/// Before 2.34, libpthread's initializer unblocked 32 and 33 there, so on
+/// such a glibc the probe cannot see a block of them the program inherited.
+/// Before `main` it calls only the C library: no allocation, no `std` I/O.
+#[cfg(target_os = "linux")]
+extern "C" fn report_start_mask() {
+	// SAFETY: a NUL-terminated name; nothing changes the environment before
+	// `main`.
+	if unsafe { libc::getenv(MASK_PROBE.as_ptr()) }.is_null() {
+		return;
+	}
+	let mask = read_mask();
+	let bits = mask.unwrap_or_default();
+	let mut line = *b"0000000000000000\n";
+	for (n, digit) in line[..16].iter_mut().enumerate() {
+		*digit = b"0123456789abcdef"[((bits >> (60 - 4 * n)) & 0xf) as usize];
+	}
+	let status = mask.map_or(MASK_PROBE_RAN + 1, |_| MASK_PROBE_RAN);
+	// SAFETY: writes the initialized line to fd 1, then ends the process
+	// without running `main`.
+	unsafe {
+		libc::write(1, line.as_ptr().cast(), line.len());
+		libc::_exit(status);
+	}
+}
+
+/// The mask a program `s` spawns starts with: this test binary as the probe
+/// [`report_start_mask`], with the test process's environment.
+#[cfg(target_os = "linux")]
+fn program_mask(s: &NativeSpawner) -> u64 {
+	let me = std::env::current_exe().unwrap();
+	// A filter that names no test: where the probe did not run, libtest
+	// runs nothing and exits 0, rather than every test again.
+	let a = [
+		BString::from(me.as_os_str().as_encoded_bytes()),
+		BString::from("--exact"),
+		BString::from("the mask probe did not run"),
+	];
+	let mut pairs: Vec<(BString, BString)> = std::env::vars_os()
+		.map(|(k, v)| (BString::from(k.as_encoded_bytes()), BString::from(v.as_encoded_bytes())))
+		.collect();
+	pairs.push((BString::from(MASK_PROBE.to_bytes()), BString::from("1")));
+	let env = EnvView::new(pairs);
+	let out = MemFile::default();
+	let mut sp = spec(&a, &env, NEW);
+	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	let status = wait(&mut s.spawn(sp).unwrap());
+	let said = String::from_utf8(out.captured()).unwrap();
+	assert_eq!(status, ExitStatus::Exited(MASK_PROBE_RAN), "the probe said {said:?}");
+	let mask = u64::from_str_radix(said.trim_end(), 16);
+	mask.unwrap_or_else(|_| panic!("the probe said {said:?}"))
+}
+
 /// Failure mode: the program starts with the signals its spawning thread
 /// blocks still blocked (a TERM would not end it), or the spawn leaves the
 /// spawning thread with another mask than it had.
@@ -677,13 +885,30 @@ fn change_mask(how: libc::c_int, set: u64) {
 	assert_eq!(rc, 0, "{}", io::Error::last_os_error());
 }
 
+/// Failure mode: the program starts with glibc's own signals 32 and 33
+/// blocked, which its spawning thread blocks through the raw call
+/// (`pthread_sigmask` leaves them out), or the spawn changes that thread's
+/// mask. The program is this binary's probe ([`report_start_mask`]).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_child_starts_with_signals_32_and_33_unblocked() {
+	let (program, thread) = thread::spawn(|| {
+		change_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+		assert_eq!(thread_mask() & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		(program_mask(&NativeSpawner::default()), thread_mask())
+	})
+	.join()
+	.unwrap();
+	assert_eq!(program, 0, "the program's mask: {program:#x}");
+	assert_eq!(thread & GLIBC_SIGNALS, GLIBC_SIGNALS, "the spawning thread's mask");
+}
+
 /// Failure mode: a spawn puts its thread's mask back through glibc's
 /// `pthread_sigmask`, which leaves glibc's own signals 32 and 33 out of a
 /// set it sets: a spawning thread that blocks them through the raw call has
-/// them unblocked after the spawn. Each route: a spawn without
-/// redirections, the bare `fork` of a spawn with redirections, and a
-/// foreground job on each, whose terminal the spawning thread hands over
-/// with `SIGTTOU` blocked.
+/// them unblocked after the spawn. Each route: the vfork child, the bare
+/// `fork` of a spawn with redirections, and a foreground job on each,
+/// whose terminal the spawning thread hands over with `SIGTTOU` blocked.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_spawn_keeps_the_spawning_threads_block_on_signals_32_and_33() {
@@ -708,8 +933,8 @@ fn a_spawn_keeps_the_spawning_threads_block_on_signals_32_and_33() {
 		let s = spawner(Sessions::Share, Duration::from_millis(100));
 		let mut changed = Vec::new();
 		for (route, pgroup, redirs) in [
-			("no redirections", NEW, None),
-			("no redirections, foreground job", job, None),
+			("vfork", NEW, None),
+			("vfork, foreground job", job, None),
 			("fork with redirections", NEW, Some(redirs.clone())),
 			("fork with redirections, foreground job", job, Some(redirs)),
 		] {
@@ -2835,7 +3060,11 @@ fn ignored_signals_reach_the_child_through_the_fork_path() {
 	let env = EnvView::default();
 	let s = NativeSpawner::default();
 	let a = sh("kill -USR1 $$; exit 7");
-	assert!(!super::host_ignores(Signal::Usr1));
+	// Query without the macOS-only `posix_spawn` disposition cache.
+	let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+	// SAFETY: a null new action only queries; `action` is writable.
+	assert_eq!(unsafe { libc::sigaction(libc::SIGUSR1, std::ptr::null(), &raw mut action) }, 0);
+	assert_ne!(action.sa_sigaction, libc::SIG_IGN);
 	let mut sp = spec(&a, &env, NEW);
 	sp.sigmask_ign = SigSet::EMPTY.with(Signal::Usr1);
 	let mut p = s.spawn(sp).unwrap();
@@ -2863,6 +3092,1167 @@ fn signal_the_host_ignores_after_a_spawn_is_reset_in_later_children() {
 		ExitStatus::Signaled(Signal::Usr2),
 		"the host's new SIG_IGN leaked into the child"
 	);
+}
+
+/// glibc's own signals, 32 and 33 (`super::internal`): an external gets
+/// them as bash's fork and exec leaves them, on each of its paths.
+/// Each test changes them for its whole process, so it runs again in
+/// processes of its own ([`glibc_signals::isolated`]).
+#[cfg(all(
+	target_os = "linux",
+	target_env = "gnu",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod glibc_signals {
+	use std::{ffi::CStr, io, os::unix::process::CommandExt as _, ptr, sync::atomic::Ordering};
+
+	use super::{
+		super::internal::{self, IGNORED_AT_LOAD, READ, SIGNALS},
+		GLIBC_SIGNALS, NEW, change_mask, sh, spec, thread_mask, wait,
+	};
+	use crate::{
+		bash::{ChildRedirs, EnvView, ExitStatus},
+		sys::spawn::NativeSpawner,
+	};
+
+	/// Set in the processes [`isolated`] starts.
+	const CHILD: &str = "PI_SHELL_GLIBC_SIGNALS_CHILD";
+
+	/// Run test `name` of this module again, alone, in a process of its own
+	/// that starts with both signals' handler `entry`: once as the host
+	/// starts processes, and once under a seccomp filter that answers
+	/// `clone3` with `ENOSYS` ([`refuse_clone3`]), where glibc's
+	/// `posix_spawn` child would set both to `SIG_IGN`: no path may start an
+	/// external that way. True in those processes: the caller runs its body
+	/// there.
+	fn isolated(name: &str, entry: libc::sighandler_t) -> bool {
+		if let Some(how) = std::env::var_os(CHILD) {
+			assert!(how != "refused" || clone3_refused(), "clone3 is not refused");
+			return true;
+		}
+		let entry = internal::with_handler(entry);
+		for refused in [false, true] {
+			let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+			cmd.arg("--exact")
+				.arg(format!("sys::spawn::unix::tests::glibc_signals::{name}"))
+				.env(CHILD, if refused { "refused" } else { "host" });
+			// SAFETY: this runs after fork, before exec, and makes only
+			// system calls on data prepared before the fork.
+			unsafe {
+				cmd.pre_exec(move || {
+					for sig in SIGNALS {
+						internal::action(sig, Some(&entry))?;
+					}
+					if refused {
+						refuse_clone3()?;
+					}
+					Ok(())
+				});
+			}
+			let output = cmd.output().unwrap();
+			let out = String::from_utf8_lossy(&output.stdout);
+			let err = String::from_utf8_lossy(&output.stderr);
+			assert!(output.status.success(), "clone3 refused: {refused}\n{out}{err}");
+			assert!(out.contains("1 passed"), "the process ran no test: {out}");
+		}
+		false
+	}
+
+	/// Install a seccomp filter that answers `clone3` with `ENOSYS` and
+	/// lets every other call through. Async-signal-safe.
+	fn refuse_clone3() -> io::Result<()> {
+		#[cfg(target_arch = "x86_64")]
+		const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+		#[cfg(target_arch = "aarch64")]
+		const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+		const CLONE3: u32 = 435;
+		// Classic BPF (linux/filter.h): load a word of `seccomp_data`, jump
+		// when equal, return; and the seccomp actions.
+		const LOAD: u16 = 0x20;
+		const JEQ: u16 = 0x15;
+		const RET: u16 = 0x06;
+		const ALLOW: u32 = 0x7fff_0000;
+		const ERRNO: u32 = 0x0005_0000;
+		let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+		let mut filter = [
+			op(LOAD, 0, 0, 4), // the architecture
+			op(JEQ, 1, 0, ARCH),
+			op(RET, 0, 0, ALLOW),
+			op(LOAD, 0, 0, 0), // the call's number
+			op(JEQ, 0, 1, CLONE3),
+			op(RET, 0, 0, ERRNO | libc::ENOSYS as u32),
+			op(RET, 0, 0, ALLOW),
+		];
+		let prog = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+		// SAFETY: plain prctl calls; `prog` points at `filter`, which the
+		// kernel copies during the call.
+		let rc = unsafe {
+			if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 {
+				libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const prog)
+			} else {
+				-1
+			}
+		};
+		if rc == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// Whether this process's `clone3` is refused with `ENOSYS` (a seccomp
+	/// filter, or a kernel without the call).
+	fn clone3_refused() -> bool {
+		// SAFETY: with no arguments and size 0 the kernel refuses the call
+		// (EINVAL) before it creates anything; a seccomp filter or a kernel
+		// without the call answers ENOSYS.
+		unsafe {
+			libc::syscall(libc::SYS_clone3, ptr::null::<libc::c_void>(), 0usize) == -1
+				&& io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+		}
+	}
+
+	/// Whether the running glibc is at least `major.minor` (`false` when its
+	/// version string does not parse).
+	fn glibc_at_least(major: u32, minor: u32) -> bool {
+		// SAFETY: glibc returns a static NUL-terminated string.
+		let version = unsafe { CStr::from_ptr(libc::gnu_get_libc_version()) };
+		let mut parts = version.to_bytes().split(|&b| b == b'.').map(|p| {
+			std::str::from_utf8(p)
+				.ok()
+				.and_then(|p| p.parse::<u32>().ok())
+		});
+		match (parts.next().flatten(), parts.next().flatten()) {
+			(Some(have_major), Some(have_minor)) => (have_major, have_minor) >= (major, minor),
+			_ => false,
+		}
+	}
+
+	/// Set both signals' handler to `handler` in this process (with the
+	/// system call: glibc refuses).
+	fn set_actions(handler: libc::sighandler_t) {
+		for sig in SIGNALS {
+			internal::action(sig, Some(&internal::with_handler(handler))).unwrap();
+		}
+		crate::sys::dispositions_changed();
+	}
+
+	/// The ways an external starts, each forced but the first.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Path {
+		/// The spec as given: the vfork child.
+		Given,
+		/// A umask the process does not have, which the vfork child sets too.
+		Fork,
+		/// The bare fork: redirections left to the process.
+		BareFork,
+	}
+
+	const PATHS: [Path; 3] = [Path::Given, Path::Fork, Path::BareFork];
+
+	/// `sh -c "kill -s SIG $$; exit 7"` started by `path`: its status.
+	fn kill_self(s: &NativeSpawner, path: Path, sig: i32) -> ExitStatus {
+		kill_self_after(s, path, sig, || {})
+	}
+
+	/// [`kill_self`], running `before` between the making of the spec and
+	/// the spawn.
+	fn kill_self_after(
+		s: &NativeSpawner,
+		path: Path,
+		sig: i32,
+		before: impl FnOnce(),
+	) -> ExitStatus {
+		let env = EnvView::default();
+		let a = sh(&format!("kill -s {sig} $$; exit 7"));
+		let mut sp = spec(&a, &env, NEW);
+		match path {
+			Path::Given => {},
+			Path::Fork => sp.umask = if sp.umask == 0o077 { 0o022 } else { 0o077 },
+			Path::BareFork => {
+				sp.redirs = Some(ChildRedirs { list: Vec::new(), exec_diag: "test: sh: ".into() });
+			},
+		}
+		before();
+		wait(&mut s.spawn(sp).unwrap())
+	}
+
+	/// Each path and signal with `status(path, signal)`.
+	fn rows(mut status: impl FnMut(Path, i32) -> ExitStatus) -> Vec<(Path, i32, ExitStatus)> {
+		PATHS
+			.into_iter()
+			.flat_map(|path| SIGNALS.map(|sig| (path, sig)))
+			.map(|(path, sig)| (path, sig, status(path, sig)))
+			.collect()
+	}
+
+	/// A glibc `posix_spawn` child that does not use `clone3` (glibc before
+	/// 2.38, or `clone3` refused) set both signals to `SIG_IGN` before the
+	/// exec, so `sh` outlived `kill -s 33 $$`. Each path leaves them at
+	/// their default when this process does not ignore them.
+	#[test]
+	fn a_child_gets_glibc_signals_at_their_default() {
+		if !isolated("a_child_gets_glibc_signals_at_their_default", libc::SIG_DFL) {
+			return;
+		}
+		let s = NativeSpawner::default();
+		let got = rows(|path, sig| kill_self(&s, path, sig));
+		assert_eq!(got, rows(|_, sig| ExitStatus::SignaledRaw(sig)));
+	}
+
+	/// Ones this process ignores stay ignored, as bash passes on a signal
+	/// ignored on entry.
+	#[test]
+	fn glibc_signals_the_process_ignores_stay_ignored() {
+		if !isolated("glibc_signals_the_process_ignores_stay_ignored", libc::SIG_DFL) {
+			return;
+		}
+		set_actions(libc::SIG_IGN);
+		let s = NativeSpawner::default();
+		let got = rows(|path, sig| kill_self(&s, path, sig));
+		assert_eq!(got, rows(|_, _| ExitStatus::Exited(7)));
+	}
+
+	/// Entered with both signals ignored, as glibc's `posix_spawn` hands
+	/// them on where it does not use `clone3`. On glibc 2.34 or later the
+	/// reading at load sees them ignored, and every child still gets them
+	/// ignored after glibc gave `SIGSETXID` a handler of its own at this
+	/// process's first thread. On glibc 2.33 and older, libpthread's preinit
+	/// installs both handlers before the reading, so it sees nothing and the
+	/// children get both at the default (the stated limit).
+	#[test]
+	fn glibc_signals_ignored_when_the_process_started_stay_ignored() {
+		if !isolated("glibc_signals_ignored_when_the_process_started_stay_ignored", libc::SIG_IGN) {
+			return;
+		}
+		let seen = glibc_at_least(2, 34);
+		let at_load = if seen { READ | 0b11 } else { READ };
+		assert_eq!(IGNORED_AT_LOAD.load(Ordering::Relaxed), at_load, "the reading at load");
+		std::thread::spawn(|| {}).join().unwrap();
+		let s = NativeSpawner::default();
+		let got = rows(|path, sig| kill_self(&s, path, sig));
+		let want = if seen {
+			rows(|_, _| ExitStatus::Exited(7))
+		} else {
+			rows(|_, sig| ExitStatus::SignaledRaw(sig))
+		};
+		assert_eq!(got, want);
+	}
+
+	/// One with a handler stays ignored in a child when the process ignored
+	/// it at load (each path sets it, where glibc's `posix_spawn` would reset
+	/// it), and goes to its default when the process did not.
+	#[test]
+	fn a_glibc_signal_under_a_handler_stays_ignored_only_if_ignored_at_load() {
+		/// Stands in for glibc's handler.
+		extern "C" fn stand_in(_: libc::c_int) {}
+		if !isolated(
+			"a_glibc_signal_under_a_handler_stays_ignored_only_if_ignored_at_load",
+			libc::SIG_DFL,
+		) {
+			return;
+		}
+		let stand_in: extern "C" fn(libc::c_int) = stand_in;
+		set_actions(stand_in as libc::sighandler_t);
+		let s = NativeSpawner::default();
+		let run = |ignored_at_load: bool| {
+			IGNORED_AT_LOAD.store(if ignored_at_load { READ | 0b11 } else { READ }, Ordering::Relaxed);
+			crate::sys::dispositions_changed();
+			rows(|path, sig| kill_self(&s, path, sig))
+		};
+		assert_eq!(run(true), rows(|_, _| ExitStatus::Exited(7)), "ignored at load");
+		assert_eq!(run(false), rows(|_, sig| ExitStatus::SignaledRaw(sig)), "not ignored at load");
+	}
+
+	/// The bits set are the ones glibc's own `sigismember` reads as 32 and
+	/// 33, and no other: glibc's `sigset_t` starts with the kernel's set,
+	/// which the vfork child reads.
+	#[test]
+	fn glibc_signal_bits_are_the_ones_glibc_reads() {
+		// glibc's `sigset_t` is `unsigned long[1024 / 64]`: signal n is bit
+		// (n - 1) % 64 of word (n - 1) / 64.
+		const _: () = assert!(
+			size_of::<libc::sigset_t>() == 16 * size_of::<u64>()
+				&& align_of::<libc::sigset_t>() == align_of::<u64>()
+		);
+		if !isolated("glibc_signal_bits_are_the_ones_glibc_reads", libc::SIG_DFL) {
+			return;
+		}
+		set_actions(libc::SIG_IGN);
+		// SAFETY: sigset_t is plain data, initialized by sigemptyset.
+		let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+		// SAFETY: `set` is a valid, writable sigset_t.
+		unsafe { libc::sigemptyset(&raw mut set) };
+		// SAFETY: the set's first word (layout asserted above).
+		unsafe { *ptr::from_mut(&mut set).cast::<u64>() = internal::ignored_bits() };
+		let members: Vec<i32> = (1..65)
+			// SAFETY: `set` is initialized.
+			.filter(|&n| unsafe { libc::sigismember(&raw const set, n) } == 1)
+			.collect();
+		assert_eq!(members, SIGNALS);
+	}
+
+	/// Blocked by the spawning thread (with the system call: glibc's
+	/// `sigprocmask` cannot block them), both signals start unblocked in an
+	/// external on each path, as bash's fork and exec leaves them: `sh` dies
+	/// of the one it sends itself, where a blocked one would stay pending
+	/// and `sh` would exit 7.
+	#[test]
+	fn a_child_of_a_thread_that_blocks_glibc_signals_starts_with_them_unblocked() {
+		if !isolated(
+			"a_child_of_a_thread_that_blocks_glibc_signals_starts_with_them_unblocked",
+			libc::SIG_DFL,
+		) {
+			return;
+		}
+		let got = std::thread::spawn(|| {
+			change_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+			let s = NativeSpawner::default();
+			rows(|path, sig| {
+				kill_self_after(&s, path, sig, || {
+					// Right before each spawn, after `spec`: the block is
+					// the thread's still, as the umask reading and each
+					// spawn before put its mask back exactly
+					// (`crate::sys::restore_mask`).
+					assert_eq!(thread_mask() & GLIBC_SIGNALS, GLIBC_SIGNALS, "the thread blocks both");
+				})
+			})
+		})
+		.join()
+		.unwrap();
+		assert_eq!(
+			got,
+			rows(|_, sig| ExitStatus::SignaledRaw(sig)),
+			"the thread blocked {GLIBC_SIGNALS:#x}"
+		);
+	}
+}
+/// System calls a seccomp filter refuses, as a container's or a sandbox's
+/// syscall filter may. The vfork child shares the host's memory: the spawn
+/// must not clone while its launcher's signals stay deliverable, nor start
+/// a program whose signal state or limits the child could not set, nor
+/// leave a launcher that keeps every signal blocked to start more children,
+/// nor change the spawning thread's mask, nor enter a libc's thread
+/// machinery in the child. Each spawn runs on a thread of its own, under a
+/// filter only that thread, its launcher and its child have, and each test
+/// runs alone in a process of its own ([`alone`]).
+#[cfg(all(
+	target_os = "linux",
+	target_endian = "little",
+	any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod refused_calls {
+	use std::{
+		ffi::c_int,
+		io,
+		ops::Range,
+		ptr,
+		sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+		thread,
+		time::{Duration, Instant},
+	};
+
+	use super::super::vfork;
+
+	/// The errno of a refused call.
+	const REFUSED: c_int = libc::EPERM;
+
+	// Classic BPF (`linux/filter.h`) over `seccomp_data` (`linux/seccomp.h`):
+	// load the word at an offset; jump where it is equal, greater, greater
+	// or equal; return. The filter's two answers; the architecture it reads.
+	const LOAD: u16 = 0x20;
+	const JEQ: u16 = 0x15;
+	const JGT: u16 = 0x25;
+	const JGE: u16 = 0x35;
+	const RET: u16 = 0x06;
+	const ALLOW: u32 = 0x7fff_0000;
+	const ERRNO: u32 = 0x0005_0000;
+	#[cfg(target_arch = "x86_64")]
+	const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+	#[cfg(target_arch = "aarch64")]
+	const ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+
+	/// Where an instruction jumps: to the next one, over `n` more, past the
+	/// condition it checks (which holds), or past its rule (the call does
+	/// not match it).
+	#[derive(Clone, Copy)]
+	enum To {
+		Next,
+		Skip(u8),
+		Holds,
+		Miss,
+	}
+
+	/// An instruction: its code, its operand and its two jumps.
+	type Op = (u16, u32, To, To);
+
+	/// The offset of argument `n`'s low word in `seccomp_data`; its high
+	/// word follows.
+	const fn arg(n: usize) -> u32 {
+		16 + 8 * n as u32
+	}
+
+	/// A condition on a call: its number, or one of its arguments, which the
+	/// kernel passes as 64 bits.
+	enum Cond {
+		Nr(libc::c_long),
+		/// The argument's low 32 bits are this value.
+		Is(usize, u32),
+		/// The argument lies in the range.
+		In(usize, Range<u64>),
+		/// The argument lies outside the range.
+		Out(usize, Range<u64>),
+	}
+
+	impl Cond {
+		/// The instructions that check the condition: on past them where it
+		/// holds, past the rule (`To::Miss`) where it does not.
+		fn compile(&self) -> Vec<Op> {
+			use To::{Holds, Miss, Next, Skip};
+			let mut ops = match self {
+				Self::Nr(nr) => vec![(LOAD, 0, Next, Next), (JEQ, *nr as u32, Holds, Miss)],
+				Self::Is(n, value) => vec![(LOAD, arg(*n), Next, Next), (JEQ, *value, Holds, Miss)],
+				Self::In(n, range) => within(*n, range, Miss, Holds),
+				Self::Out(n, range) => within(*n, range, Holds, Miss),
+			};
+			let len = ops.len();
+			for (i, op) in ops.iter_mut().enumerate() {
+				for to in [&mut op.2, &mut op.3] {
+					if matches!(to, Holds) {
+						*to = Skip((len - i - 1) as u8);
+					}
+				}
+			}
+			ops
+		}
+	}
+
+	/// The instructions that check whether argument `n` lies in `range`: on
+	/// to `inside` or to `outside`.
+	fn within(n: usize, range: &Range<u64>, outside: To, inside: To) -> Vec<Op> {
+		use To::{Next, Skip};
+		let (start, end) = (range.start, range.end);
+		vec![
+			// At or above the start: the high words decide, or else the low.
+			(LOAD, arg(n) + 4, Next, Next),
+			(JGT, (start >> 32) as u32, Skip(3), Next),
+			(JEQ, (start >> 32) as u32, Next, outside),
+			(LOAD, arg(n), Next, Next),
+			(JGE, start as u32, Next, outside),
+			// Below the end, likewise.
+			(LOAD, arg(n) + 4, Next, Next),
+			(JGT, (end >> 32) as u32, outside, Next),
+			(JEQ, (end >> 32) as u32, Next, inside),
+			(LOAD, arg(n), Next, Next),
+			(JGE, end as u32, outside, inside),
+		]
+	}
+
+	/// A seccomp filter: a call that matches one of its rules fails with
+	/// the rule's errno; every other call runs.
+	#[derive(Default)]
+	struct Filter(Vec<libc::sock_filter>);
+
+	impl Filter {
+		/// Refuse call `nr` with `errno` where every condition holds.
+		fn refuse(mut self, nr: libc::c_long, conds: &[Cond], errno: c_int) -> Self {
+			let mut rule = Cond::Nr(nr).compile();
+			for cond in conds {
+				rule.extend(cond.compile());
+			}
+			rule.push((RET, ERRNO | errno as u32, To::Next, To::Next));
+			let len = rule.len();
+			for (i, (code, k, jt, jf)) in rule.into_iter().enumerate() {
+				let offset = |to: To| match to {
+					To::Next => 0,
+					To::Skip(n) => n,
+					// The instruction after the rule's return.
+					To::Miss => (len - i - 1) as u8,
+					To::Holds => unreachable!("`Cond::compile` resolves it"),
+				};
+				let op = libc::sock_filter { code, jt: offset(jt), jf: offset(jf), k };
+				self.0.push(op);
+			}
+			self
+		}
+
+		/// Install the filter on the calling thread; the children it starts
+		/// inherit it.
+		fn install(self) -> io::Result<()> {
+			let rules = u8::try_from(self.0.len()).unwrap();
+			// Another architecture's calls run: their numbers differ.
+			let load = libc::sock_filter { code: LOAD, jt: 0, jf: 0, k: 4 };
+			let arch = libc::sock_filter { code: JEQ, jt: 0, jf: rules, k: ARCH };
+			let allow = libc::sock_filter { code: RET, jt: 0, jf: 0, k: ALLOW };
+			let mut program = vec![load, arch];
+			program.extend(self.0);
+			program.push(allow);
+			let prog = libc::sock_fprog {
+				len:    u16::try_from(program.len()).unwrap(),
+				filter: program.as_mut_ptr(),
+			};
+			// SAFETY: plain prctl calls; `prog` points at `program`, which the
+			// kernel copies during the call.
+			let rc = unsafe {
+				if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 {
+					libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const prog)
+				} else {
+					-1
+				}
+			};
+			if rc == 0 {
+				Ok(())
+			} else {
+				Err(io::Error::last_os_error())
+			}
+		}
+	}
+
+	/// The calling thread's stack.
+	fn this_thread_stack() -> Range<u64> {
+		// SAFETY: `attr` is plain data, filled by `pthread_getattr_np` before
+		// it is read and destroyed; the other pointers are writable.
+		unsafe {
+			let mut attr = std::mem::zeroed::<libc::pthread_attr_t>();
+			assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr), 0);
+			let (mut low, mut size) = (ptr::null_mut(), 0);
+			assert_eq!(libc::pthread_attr_getstack(&raw const attr, &raw mut low, &raw mut size), 0);
+			libc::pthread_attr_destroy(&raw mut attr);
+			let low = low as u64;
+			low..low + size as u64
+		}
+	}
+
+	/// The signals the spawning thread of [`under`] blocks: `SIGUSR1` and
+	/// `SIGTERM`, bit `n - 1` for signal `n`.
+	const THREAD_MASK: u64 = (1 << (libc::SIGUSR1 - 1)) | (1 << (libc::SIGTERM - 1));
+
+	/// How long a test waits for a launcher to end, a child to be reaped or a
+	/// program's output.
+	const SETTLE: Duration = Duration::from_secs(10);
+
+	/// What ran on the thread of [`under`]: its result, that thread's mask
+	/// after it, and whether every launcher it started ended.
+	struct Under<R> {
+		result:         R,
+		mask:           u64,
+		launcher_ended: bool,
+	}
+
+	/// A spawn of `/bin/sh -c :` under a filter ([`spawn_under`]).
+	type Spawned = Under<Result<c_int, vfork::Failure>>;
+
+	impl Spawned {
+		/// The errno the spawn failed with; `None` where it spawned.
+		fn errno(&self) -> Option<c_int> {
+			self.result.as_ref().err().map(vfork::Failure::errno)
+		}
+
+		/// Where the spawn failed; `None` where it spawned.
+		fn stage(&self) -> Option<vfork::Stage> {
+			self.result.as_ref().err().map(vfork::Failure::stage)
+		}
+	}
+
+	/// The launchers of this process: its threads named `omp-spawn`.
+	fn launchers() -> usize {
+		std::fs::read_dir("/proc/self/task")
+			.unwrap()
+			.filter_map(Result::ok)
+			.filter(|task| {
+				std::fs::read_to_string(task.path().join("comm"))
+					.is_ok_and(|comm| comm.trim_end() == "omp-spawn")
+			})
+			.count()
+	}
+
+	/// Whether the launchers of this process number `n` at most, within
+	/// [`SETTLE`].
+	fn launchers_down_to(n: usize) -> bool {
+		let deadline = Instant::now() + SETTLE;
+		loop {
+			if launchers() <= n {
+				return true;
+			}
+			if Instant::now() >= deadline {
+				return false;
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	/// Run `run` on a thread of its own, which blocks [`THREAD_MASK`], under
+	/// the filter `refuse` builds from that thread's stack. Where `retires`,
+	/// the thread then waits ([`SETTLE`] at most), before it ends and its
+	/// launcher with it, for the launchers `run` started to end.
+	fn under<R: Send>(
+		retires: bool,
+		refuse: impl FnOnce(Range<u64>) -> Filter + Send,
+		run: impl FnOnce() -> R + Send,
+	) -> Under<R> {
+		thread::scope(|scope| {
+			let spawning = scope.spawn(move || {
+				let mask = THREAD_MASK;
+				// SAFETY: the kernel's 64-signal set, valid for the call; no old
+				// set wanted.
+				let rc = unsafe {
+					libc::syscall(
+						libc::SYS_rt_sigprocmask,
+						libc::SIG_SETMASK,
+						&raw const mask,
+						ptr::null_mut::<u64>(),
+						size_of::<u64>(),
+					)
+				};
+				assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+				let filter = refuse(this_thread_stack());
+				filter.install().expect("the filter installs");
+				// The launchers start with the spawns: they have this thread's
+				// filter.
+				let before = launchers();
+				let result = run();
+				let mask = super::thread_mask();
+				let launcher_ended = retires && launchers_down_to(before);
+				Under { result, mask, launcher_ended }
+			});
+			spawning.join().unwrap()
+		})
+	}
+
+	/// The spawn of `/bin/sh -c :` with `rlimits` on the calling thread's
+	/// launcher.
+	fn spawn_sh(rlimits: &[(vfork::Resource, libc::rlimit)]) -> Result<c_int, vfork::Failure> {
+		let argv = [c"/bin/sh".as_ptr(), c"-c".as_ptr(), c":".as_ptr(), ptr::null()];
+		let envp = [ptr::null()];
+		let child = vfork::Child {
+			path:    argv[0],
+			argv:    argv.as_ptr(),
+			envp:    envp.as_ptr(),
+			cwd:     c"/".as_ptr(),
+			session: false,
+			group:   None,
+			tty:     None,
+			umask:   0o022,
+			fds:     &[],
+			closed:  &[],
+			ignored: 0,
+			limits:  rlimits,
+		};
+		// SAFETY: `child`'s strings and arrays outlive the spawn.
+		unsafe { vfork::spawn(&child) }
+	}
+
+	/// The spawn of `/bin/sh -c :` with `rlimits` ([`under`]).
+	fn spawn_under(
+		rlimits: &[(vfork::Resource, libc::rlimit)],
+		retires: bool,
+		refuse: impl FnOnce(Range<u64>) -> Filter + Send,
+	) -> Spawned {
+		under(retires, refuse, || spawn_sh(rlimits))
+	}
+
+	/// [`super::alone`] for test `name` of this module.
+	fn alone(name: &str) -> bool {
+		super::alone(&format!("refused_calls::{name}"))
+	}
+
+	/// That this process has no child: the test runs alone in it.
+	fn assert_no_child() {
+		// SAFETY: plain syscall; `WNOHANG` does not wait.
+		let rc = unsafe { libc::waitpid(-1, ptr::null_mut(), libc::WNOHANG) };
+		assert_eq!(
+			(rc, io::Error::last_os_error().raw_os_error()),
+			(-1, Some(libc::ECHILD)),
+			"the failed spawn left a child"
+		);
+	}
+
+	/// Whether this process has no child within [`SETTLE`], without reaping
+	/// one (another thread is to).
+	fn childless_within_settle() -> bool {
+		let deadline = Instant::now() + SETTLE;
+		loop {
+			// SAFETY: siginfo_t is plain data, valid zeroed; `WNOWAIT` leaves
+			// the child unreaped and `WNOHANG` does not wait.
+			let rc = unsafe {
+				let mut info = std::mem::zeroed::<libc::siginfo_t>();
+				let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+				libc::waitid(libc::P_ALL, 0, &raw mut info, options)
+			};
+			if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+				return true;
+			}
+			if Instant::now() >= deadline {
+				return false;
+			}
+			thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	/// Whether `pid` is a child of ours that exits and stays unreaped: waits
+	/// for its exit, and leaves it a zombie.
+	fn exits_unreaped(pid: c_int) -> bool {
+		// SAFETY: siginfo_t is plain data, valid zeroed; `info` is writable,
+		// and waitid filled it where it returned 0.
+		unsafe {
+			let mut info = std::mem::zeroed::<libc::siginfo_t>();
+			let options = libc::WEXITED | libc::WNOWAIT;
+			let rc = libc::waitid(libc::P_PID, pid as libc::id_t, &raw mut info, options);
+			rc == 0 && info.si_pid() == pid
+		}
+	}
+
+	/// Refuse the launcher's unblock of its signals after the clone, and with
+	/// `kill` its kill of the program it started.
+	fn refuse_unblock(kill: bool) -> Filter {
+		let unblock = [Cond::Is(0, libc::SIG_UNBLOCK as u32)];
+		let filter = Filter::default().refuse(libc::SYS_rt_sigprocmask, &unblock, REFUSED);
+		if kill {
+			let sigkill = [Cond::Is(1, libc::SIGKILL as u32)];
+			filter.refuse(libc::SYS_kill, &sigkill, REFUSED)
+		} else {
+			filter
+		}
+	}
+
+	/// The lines a program wrote to `runs`, once one did ([`SETTLE`] at
+	/// most) and a second, which a second start would write, had a second to.
+	fn runs_of(runs: &std::path::Path) -> String {
+		let deadline = Instant::now() + SETTLE;
+		while std::fs::read_to_string(runs).unwrap_or_default().is_empty()
+			&& Instant::now() < deadline
+		{
+			thread::sleep(Duration::from_millis(5));
+		}
+		thread::sleep(Duration::from_secs(1));
+		std::fs::read_to_string(runs).unwrap_or_default()
+	}
+
+	/// Failure mode: the spawn clones although its launcher's signals stay
+	/// deliverable, so one can run a host handler in the child, on the
+	/// host's memory. The filter refuses the launcher's block alone (glibc
+	/// blocks every signal to start a thread, with a set of its own), and
+	/// the vfork clone too, with `ENOTSUP`: a spawn that clones fails with
+	/// that errno instead.
+	#[test]
+	fn a_refused_block_of_the_launchers_signals_fails_the_spawn_before_the_clone() {
+		if !alone("a_refused_block_of_the_launchers_signals_fails_the_spawn_before_the_clone") {
+			return;
+		}
+		let spawned = spawn_under(&[], false, |_| {
+			let all = (&raw const vfork::ALL_SIGNALS) as u64;
+			let block = [Cond::Is(0, libc::SIG_BLOCK as u32), Cond::In(1, all..all + 8)];
+			let clone = [Cond::Is(0, (libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD) as u32)];
+			Filter::default()
+				.refuse(libc::SYS_rt_sigprocmask, &block, REFUSED)
+				.refuse(libc::SYS_clone, &clone, libc::ENOTSUP)
+		});
+		assert_eq!(spawned.errno(), Some(REFUSED), "{:?}", spawned.result);
+		assert_eq!(spawned.stage(), Some(vfork::Stage::Launcher));
+		assert_eq!(spawned.mask, THREAD_MASK, "the spawning thread's mask");
+		assert_no_child();
+	}
+
+	/// Failure mode: the program starts with a disposition its child could
+	/// not reset: here `SIGPIPE`, which the test harness ignores, so a
+	/// program whose reader is gone fails its writes instead of dying.
+	#[test]
+	fn a_refused_disposition_reset_in_the_child_fails_the_spawn() {
+		if !alone("a_refused_disposition_reset_in_the_child_fails_the_spawn") {
+			return;
+		}
+		let spawned = spawn_under(&[], false, |_| {
+			let pipe = [Cond::Is(0, libc::SIGPIPE as u32)];
+			Filter::default().refuse(libc::SYS_rt_sigaction, &pipe, REFUSED)
+		});
+		assert_eq!(spawned.errno(), Some(REFUSED), "{:?}", spawned.result);
+		assert_eq!(spawned.stage(), Some(vfork::Stage::Child(vfork::Step::Dispositions)));
+		assert_eq!(spawned.mask, THREAD_MASK, "the spawning thread's mask");
+		assert_no_child();
+	}
+
+	/// Failure mode: the program starts with every signal blocked (a `TERM`
+	/// would not end it), its child's change of the mask the clone left it
+	/// refused. The child's set lies on its own stack, off the spawning
+	/// thread's, whose own changes of its mask run, and off the launcher's
+	/// idle set ([`vfork::IDLE_SIGNALS`]), whose block runs.
+	#[test]
+	fn a_refused_mask_change_in_the_child_fails_the_spawn() {
+		if !alone("a_refused_mask_change_in_the_child_fails_the_spawn") {
+			return;
+		}
+		let idle = ptr::from_ref::<u64>(&vfork::IDLE_SIGNALS) as u64;
+		let spawned = spawn_under(&[], false, |stack| {
+			let childs = [
+				Cond::Is(0, libc::SIG_SETMASK as u32),
+				Cond::Out(1, stack),
+				Cond::Out(1, idle..idle + 8),
+			];
+			Filter::default().refuse(libc::SYS_rt_sigprocmask, &childs, REFUSED)
+		});
+		assert_eq!(spawned.errno(), Some(REFUSED), "{:?}", spawned.result);
+		assert_eq!(spawned.stage(), Some(vfork::Stage::Child(vfork::Step::Mask)));
+		assert_eq!(spawned.mask, THREAD_MASK, "the spawning thread's mask");
+		assert_no_child();
+	}
+
+	/// Failure mode: the spawn returns the program while its launcher, its
+	/// unblock refused, keeps every signal blocked and goes on to clone more
+	/// children, or the spawning thread is left with every signal blocked;
+	/// or it fails and leaves the program running with nothing to wait for
+	/// it. Only the launcher's unblock is refused: the launcher alone
+	/// unblocks.
+	#[test]
+	fn a_refused_unblock_of_the_launchers_signals_fails_the_spawn_and_ends_both() {
+		if !alone("a_refused_unblock_of_the_launchers_signals_fails_the_spawn_and_ends_both") {
+			return;
+		}
+		let spawned = spawn_under(&[], true, |_| refuse_unblock(false));
+		assert_eq!(spawned.errno(), Some(REFUSED), "{:?}", spawned.result);
+		assert_eq!(spawned.stage(), Some(vfork::Stage::Ran { unended: None }));
+		assert_eq!(spawned.mask, THREAD_MASK, "the spawning thread's mask");
+		assert!(spawned.launcher_ended, "the launcher whose signals stayed blocked goes on");
+		assert_no_child();
+	}
+
+	/// Failure mode: a spawn whose program cannot be killed (its launcher's
+	/// unblock and kill refused) returns it as spawned, or fails and leaves
+	/// it with nothing to wait for it: here the program ends by itself, and
+	/// its launcher reaps it, then ends.
+	#[test]
+	fn a_refused_kill_of_the_program_fails_the_spawn_and_the_launcher_reaps_it() {
+		if !alone("a_refused_kill_of_the_program_fails_the_spawn_and_the_launcher_reaps_it") {
+			return;
+		}
+		let spawned = spawn_under(&[], true, |_| refuse_unblock(true));
+		assert!(
+			matches!(spawned.stage(), Some(vfork::Stage::Ran { unended: Some(_) })),
+			"{:?}",
+			spawned.result
+		);
+		let Under { result, mask, launcher_ended } = spawned;
+		let err = io::Error::from(result.expect_err("spawned"));
+		assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+		assert!(err.to_string().contains("could not be ended"), "{err}");
+		assert!(vfork::program_ran(&err), "{err}");
+		assert_eq!(mask, THREAD_MASK, "the spawning thread's mask");
+		assert!(launcher_ended, "the launcher did not reap the program and end");
+		assert_no_child();
+	}
+
+	/// Failure mode: a spawn that joins a group fails after its program
+	/// exec'd (its launcher's unblock and kill refused, with the `EPERM` of a
+	/// refused `setpgid`), and is retried as the leader of a group of its
+	/// own: the program runs twice. Through the production path
+	/// (`vfork_exec`), a program that records each start.
+	#[test]
+	fn a_join_that_failed_after_the_exec_is_not_retried() {
+		use std::{os::unix::process::CommandExt, process::Stdio};
+
+		use bstr::BString;
+
+		/// The group's leader, killed and reaped when dropped, a failed
+		/// assertion's unwind included.
+		struct Leader(std::process::Child);
+
+		impl Drop for Leader {
+			fn drop(&mut self) {
+				let _ = self.0.kill();
+				let _ = self.0.wait();
+			}
+		}
+
+		if !alone("a_join_that_failed_after_the_exec_is_not_retried") {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let runs = dir.path().join("runs");
+		// A group in this session to join. Its stdio is not the test
+		// process's pipes, which `alone` reads to their end: a leader left
+		// running would hold them, and hide how the test failed.
+		let mut leader = std::process::Command::new("/bin/sleep");
+		leader.arg("30").process_group(0);
+		leader
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		let leader = Leader(leader.spawn().unwrap());
+		let pgid = leader.0.id() as c_int;
+		let script = format!("echo ran >> '{}'", runs.display());
+		let argv = [BString::from("/bin/sh"), BString::from("-c"), BString::from(script)];
+		let env = super::EnvView::default();
+		let launched = under(
+			true,
+			|_| refuse_unblock(true),
+			|| {
+				let prog = super::super::Program {
+					path:    b"/bin/sh",
+					argv:    &argv,
+					env:     &env,
+					cwd:     b"/",
+					umask:   0o022,
+					ign:     super::SigSet::EMPTY,
+					rlimits: &[],
+					tty:     None,
+					closed:  &[],
+				};
+				super::super::vfork_exec(&prog, &[], super::super::Place::Group(pgid))
+					.map(|(pid, _)| pid)
+			},
+		);
+		let started = runs_of(&runs);
+		drop(leader);
+		let err = launched.result.expect_err("spawned");
+		assert!(vfork::program_ran(&err), "{err}");
+		assert!(launched.launcher_ended, "the launcher did not reap the program and end");
+		assert_eq!(started, "ran\n", "the program started again");
+		assert_no_child();
+	}
+
+	/// Failure mode: a launcher that cannot wait for the child it was to end
+	/// (a filter refuses its waits) keeps waiting, never ends, and leaves the
+	/// child a zombie. The process's reaper, started with the process's
+	/// first launcher here, before the filter, can wait.
+	#[test]
+	fn a_launcher_whose_waits_are_refused_hands_its_child_to_the_reaper() {
+		if !alone("a_launcher_whose_waits_are_refused_hands_its_child_to_the_reaper") {
+			return;
+		}
+		vfork::prepare().unwrap();
+		let spawned = spawn_under(&[], true, |_| {
+			refuse_unblock(false)
+				.refuse(libc::SYS_wait4, &[], REFUSED)
+				.refuse(libc::SYS_waitid, &[], REFUSED)
+		});
+		assert!(
+			matches!(spawned.stage(), Some(vfork::Stage::Ran { unended: Some(_) })),
+			"{:?}",
+			spawned.result
+		);
+		assert!(spawned.launcher_ended, "the launcher whose waits are refused never ends");
+		assert!(childless_within_settle(), "the reaper did not collect the child");
+	}
+
+	/// The launcher [`record_reach`] watches for.
+	static WATCHED: AtomicI32 = AtomicI32::new(0);
+
+	/// The signals [`WATCHED`] took: bit `n - 1` for signal `n`.
+	static REACHED: AtomicU64 = AtomicU64::new(0);
+
+	/// A handler that records a signal [`WATCHED`] took.
+	extern "C" fn record_reach(sig: c_int) {
+		// SAFETY: plain syscall without arguments.
+		let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+		if tid == WATCHED.load(Ordering::Relaxed) {
+			REACHED.fetch_or(1 << (sig - 1), Ordering::Relaxed);
+		}
+	}
+
+	/// The kernel's `struct sigaction` on x86-64 and 64-bit Arm: the
+	/// handler, the flags, `sa_restorer` and the mask.
+	#[derive(Clone, Copy, Default)]
+	#[repr(C)]
+	struct Action {
+		handler:  usize,
+		flags:    u64,
+		restorer: usize,
+		mask:     u64,
+	}
+
+	/// Set the action of `sig` to `new` through the system call, which takes
+	/// glibc's own signals too (its `sigaction` refuses them), or only read
+	/// it; the action it had.
+	fn action(sig: c_int, new: Option<&Action>) -> Action {
+		let mut old = Action::default();
+		// SAFETY: actions of the kernel's layout, valid for the call, and the
+		// kernel's set size.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigaction,
+				sig,
+				new.map_or(ptr::null(), ptr::from_ref),
+				&raw mut old,
+				size_of::<u64>(),
+			)
+		};
+		assert_eq!(rc, 0, "signal {sig}: {}", io::Error::last_os_error());
+		old
+	}
+
+	/// Failure mode: an idle launcher leaves an application signal
+	/// unblocked (glibc keeps only 32 and 33, so 34 is `SIGRTMIN`): a host
+	/// that blocks it on every thread to take it with `sigwait` gets it on
+	/// the launcher instead, whose default action ends the process. Or it
+	/// blocks its libc's own signals, which glibc's `setuid` waits for each
+	/// thread to take. The kernel answers, where `/proc` has no `SigBlk`
+	/// line too: every signal is sent to the launcher alone, under a handler
+	/// that records the ones it takes.
+	#[test]
+	fn an_idle_launcher_blocks_every_signal_but_its_libcs() {
+		if !alone("an_idle_launcher_blocks_every_signal_but_its_libcs") {
+			return;
+		}
+		// A spawn first: between spawns the launcher has the mask that its
+		// unblock after the clone left.
+		assert_eq!(vfork::reap(spawn_sh(&[]).unwrap()), Ok(()));
+		let launcher = std::fs::read_dir("/proc/self/task")
+			.unwrap()
+			.filter_map(Result::ok)
+			.find(|task| {
+				std::fs::read_to_string(task.path().join("comm"))
+					.is_ok_and(|comm| comm.trim_end() == "omp-spawn")
+			})
+			.and_then(|task| task.file_name().to_str()?.parse::<c_int>().ok())
+			.expect("a launcher");
+		WATCHED.store(launcher, Ordering::Relaxed);
+		// The flags and `sa_restorer` with which glibc's `sigaction` has a
+		// handler return (x86-64), and every signal blocked while the handler
+		// runs, so the launcher's small stack takes one frame at a time.
+		let usr1 = action(libc::SIGUSR1, None);
+		// SAFETY: a handler that only records; the old action comes back
+		// below.
+		unsafe { libc::signal(libc::SIGUSR1, record_reach as libc::sighandler_t) };
+		let handler = Action { mask: !0, ..action(libc::SIGUSR1, None) };
+		let mut kept = Vec::new();
+		for n in 1..=64 {
+			if n != libc::SIGKILL && n != libc::SIGSTOP {
+				kept.push((n, action(n, Some(&handler))));
+			}
+		}
+		let pid = std::process::id() as c_int;
+		for &(n, _) in &kept {
+			// SAFETY: a signal to this process's launcher alone, which takes
+			// it with the handler or keeps it pending.
+			let rc = unsafe { libc::syscall(libc::SYS_tgkill, pid, launcher, n) };
+			assert_eq!(rc, 0, "signal {n}: {}", io::Error::last_os_error());
+		}
+		// Another spawn: the launcher wakes for it, and takes each signal it
+		// does not block before it serves the spawn.
+		assert_eq!(vfork::reap(spawn_sh(&[]).unwrap()), Ok(()));
+		let reached = REACHED.load(Ordering::Relaxed);
+		for (n, old) in &kept {
+			action(*n, Some(old));
+		}
+		action(libc::SIGUSR1, Some(&usr1));
+		let libcs = (32..libc::SIGRTMIN()).fold(0u64, |set, n| set | (1 << (n - 1)));
+		assert_eq!(reached & (1 << (libc::SIGRTMIN() - 1)), 0, "SIGRTMIN reaches the launcher");
+		assert_eq!(reached, libcs, "the signals the idle launcher took: {reached:#x}");
+	}
+
+	/// Failure mode: a launcher whose block of the host's signals is refused
+	/// starts anyway, and the host's signals reach it between spawns.
+	#[test]
+	fn a_launcher_that_cannot_block_the_hosts_signals_does_not_start() {
+		if !alone("a_launcher_that_cannot_block_the_hosts_signals_does_not_start") {
+			return;
+		}
+		let idle = ptr::from_ref::<u64>(&vfork::IDLE_SIGNALS) as u64;
+		let started = under(
+			true,
+			|_| {
+				let setmask = [Cond::Is(0, libc::SIG_SETMASK as u32), Cond::In(1, idle..idle + 8)];
+				Filter::default().refuse(libc::SYS_rt_sigprocmask, &setmask, REFUSED)
+			},
+			vfork::prepare,
+		);
+		assert_eq!(
+			started
+				.result
+				.as_ref()
+				.err()
+				.and_then(io::Error::raw_os_error),
+			Some(REFUSED),
+			"{:?}",
+			started.result
+		);
+		assert!(started.launcher_ended, "the launcher that could not start runs on");
+	}
+
+	/// Failure mode: the program starts without a limit its child could not
+	/// set, or the child sets it through musl's `setrlimit`, which answers
+	/// `prlimit64`'s `ENOSYS` with `__synccall`: the threads' lock, taken in
+	/// a child that shares the host's memory.
+	#[test]
+	fn a_refused_limit_fails_the_spawn() {
+		if !alone("a_refused_limit_fails_the_spawn") {
+			return;
+		}
+		let no_core = [(libc::RLIMIT_CORE, libc::rlimit { rlim_cur: 0, rlim_max: 0 })];
+		let filter = Filter::default().refuse(libc::SYS_prlimit64, &[], libc::ENOSYS);
+		let spawned = spawn_under(&no_core, false, |_| filter);
+		assert_eq!(spawned.errno(), Some(libc::ENOSYS), "{:?}", spawned.result);
+		assert_eq!(spawned.stage(), Some(vfork::Stage::Child(vfork::Step::Limits)));
+		assert_eq!(spawned.mask, THREAD_MASK, "the spawning thread's mask");
+		assert_no_child();
+	}
+
+	/// Signals [`interrupted`] took.
+	static INTERRUPTIONS: AtomicUsize = AtomicUsize::new(0);
+
+	/// A handler that counts its signals.
+	extern "C" fn interrupted(_: c_int) {
+		INTERRUPTIONS.fetch_add(1, Ordering::Relaxed);
+	}
+
+	/// Failure mode: a reap that a signal interrupts gives the child up
+	/// unreaped (a zombie per failed spawn), a reap whose wait fails
+	/// otherwise counts the child as reaped and drops it, or the reap of a
+	/// child another waiter took fails.
+	#[test]
+	fn a_reap_waits_through_signals_and_keeps_a_child_its_refused_wait_left() {
+		if !alone("a_reap_waits_through_signals_and_keeps_a_child_its_refused_wait_left") {
+			return;
+		}
+		// Without `SA_RESTART`: the signal interrupts the wait.
+		// SAFETY: sigaction is plain data, valid zeroed; the handler only
+		// counts.
+		unsafe {
+			let mut action = std::mem::zeroed::<libc::sigaction>();
+			action.sa_sigaction = interrupted as usize;
+			libc::sigemptyset(&raw mut action.sa_mask);
+			assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const action, ptr::null_mut()), 0);
+		}
+		let mut sleeper = std::process::Command::new("/bin/sleep");
+		let sleeper = sleeper.arg("0.5").spawn().unwrap();
+		let pid = sleeper.id() as c_int;
+		// SAFETY: no arguments.
+		let waiting = unsafe { libc::pthread_self() };
+		let done = AtomicBool::new(false);
+		let reaped = thread::scope(|scope| {
+			scope.spawn(|| {
+				while !done.load(Ordering::Acquire) {
+					// SAFETY: a signal to a thread that outlives this scope.
+					unsafe { libc::pthread_kill(waiting, libc::SIGUSR1) };
+					thread::sleep(Duration::from_millis(20));
+				}
+			});
+			let reaped = vfork::reap(pid);
+			done.store(true, Ordering::Release);
+			reaped
+		});
+		assert_eq!(reaped, Ok(()));
+		assert!(INTERRUPTIONS.load(Ordering::Relaxed) > 0, "no signal interrupted the wait");
+		assert_no_child();
+		assert_eq!(vfork::reap(pid), Ok(()), "the reap of a child another waiter took");
+		drop(sleeper);
+		let ran = std::process::Command::new("/bin/true").spawn().unwrap();
+		let pid = ran.id() as c_int;
+		let refused = thread::scope(|scope| {
+			scope
+				.spawn(|| {
+					let filter = Filter::default().refuse(libc::SYS_wait4, &[], REFUSED);
+					filter.install().expect("the filter installs");
+					vfork::reap(pid)
+				})
+				.join()
+				.unwrap()
+		});
+		assert_eq!(refused, Err(REFUSED));
+		assert!(exits_unreaped(pid), "the refused reap gave the child up");
+		assert_eq!(vfork::reap(pid), Ok(()));
+		assert_no_child();
+		drop(ran);
+	}
 }
 
 #[test]
@@ -2959,7 +4349,7 @@ fn umask_reaches_the_child_on_both_paths() {
 	let host = process_umask().unwrap();
 	let a = sh("umask");
 	for mask in [host, 0o027] {
-		assert_eq!(state.posix_eligible(mask, SigSet::EMPTY), mask == host);
+		assert_eq!(state.umask() == Some(mask), mask == host);
 		let out = MemFile::default();
 		let mut sp = spec(&a, &env, NEW);
 		sp.umask = mask;
@@ -3066,9 +4456,10 @@ fn cwd_env_and_argv0_reach_the_child() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
-fn missing_spawn_chdir_uses_fork_with_the_requested_cwd() {
-	let mut s = NativeSpawner::default();
-	Arc::get_mut(&mut s.shared).unwrap().state.add_chdir = None;
+fn missing_spawn_chdir_uses_the_linux_path_with_the_requested_cwd() {
+	// Linux no longer needs glibc's optional addchdir extension: the vfork child
+	// changes cwd itself.
+	let s = NativeSpawner::default();
 	let env = EnvView::default();
 	let a = argv(&["/bin/pwd"]);
 	let out = MemFile::default();

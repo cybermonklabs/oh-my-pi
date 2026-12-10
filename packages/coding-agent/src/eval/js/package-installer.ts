@@ -154,6 +154,8 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 					signal: options.signal,
 					allowNonZero: true,
 					stderr: "full",
+					// The installer and what it starts are tool processes.
+					toolOomScore: true,
 				})
 				.catch((error: unknown) => {
 					tracker.fail(error);

@@ -728,11 +728,11 @@ pub(crate) fn normalize_shell_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 /// The calling process's file-creation mask, probed without changing it and
 /// cached for the life of the process.
 ///
-/// Linux and Android read `/proc/self/status` when available. Other Unix
-/// systems (and an unavailable `/proc`) need a forked probe, which in a large
-/// multithreaded host copies the address space and takes every allocator
-/// lock: hence one successful probe per process (a failed one is retried on
-/// the next call; `None` until one succeeds). The cache relies on nothing in
+/// Linux and Android read `/proc/self/status` when it has a mask. Otherwise a
+/// `CLONE_VM | CLONE_FILES | CLONE_VFORK` child reads its own copy without
+/// copying the host's address space or descriptor table. Other Unix systems,
+/// and Linux where that clone is refused, use a forked probe instead. One
+/// successful probe is cached (a failed one is retried). The cache relies on nothing in
 /// the process changing its mask once threads run: the shell applies its
 /// `umask` only to the files it creates and to its children (after fork), the
 /// standalone shell host reads and restores its mask while still
@@ -762,7 +762,137 @@ fn read_umask_uncached() -> Option<u32> {
 	{
 		return Some(mask);
 	}
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	if let Some(mask) = umask_without_fork() {
+		return Some(mask);
+	}
 	probe_process_umask()
+}
+
+/// The entry the clone child runs: it reads the inherited mask (`umask(0)`
+/// returns the previous value and leaves the child's mask at 0, which dies
+/// with the child) and stores it through the shared pointer, then exits
+/// without returning up the shared stack. Async-signal-safe throughout.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+extern "C" fn clone_read_umask(arg: *mut libc::c_void) -> libc::c_int {
+	// SAFETY: arg is the `&mut u32` the parent passed; the child shares the
+	// parent's address space (CLONE_VM), so the write reaches it. umask is
+	// async-signal-safe and changes only this child's own mask.
+	unsafe {
+		*(arg as *mut u32) = u32::from(libc::umask(0)) & 0o7777;
+		libc::syscall(libc::SYS_exit, 0);
+	}
+	0
+}
+
+/// Read the caller's mask with a child that shares this process's memory and
+/// descriptor table (`CLONE_VM | CLONE_FILES`) but has a file-creation mask of
+/// its own, and that this thread waits out (`CLONE_VFORK`). The child copies
+/// neither the address space nor the descriptor table, so it holds no copy of
+/// any descriptor and leaves no window a concurrent spawn could catch. `None`
+/// when the stack cannot be mapped or the clone is refused (a seccomp filter).
+///
+/// Every signal, glibc's internal 32 and 33 included, is blocked for the
+/// calling thread across the clone and the wait, and the thread's mask is put
+/// back exactly afterwards. The child shares this process's handlers and,
+/// under `CLONE_VM`, its memory: a signal that reached the child would run a
+/// handler of this process on the child's small stack, against the calling
+/// thread's thread-local state. glibc's `spawni.c` and musl's
+/// `posix_spawn.c` block every signal across the same clone for the same
+/// reason. The child inherits the blocked mask and never unblocks it, so
+/// nothing is delivered to it; a signal sent meanwhile stays pending for this
+/// thread and arrives once the mask is back.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn umask_without_fork() -> Option<u32> {
+	const STACK: usize = 64 << 10;
+	// SAFETY: a fresh anonymous mapping for the child's stack; its size and
+	// flags are constants and the result is checked against MAP_FAILED.
+	let stack = unsafe {
+		libc::mmap(
+			std::ptr::null_mut(),
+			STACK,
+			libc::PROT_READ | libc::PROT_WRITE,
+			libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
+			-1,
+			0,
+		)
+	};
+	if stack == libc::MAP_FAILED {
+		return None;
+	}
+	let mut mask = u32::MAX;
+	let flags = libc::CLONE_VM | libc::CLONE_FILES | libc::CLONE_VFORK | libc::SIGCHLD;
+	let blocked = block_every_signal();
+	// SAFETY: the child runs clone_read_umask on the top of the mapping above,
+	// reads the mask through &mut mask (shared by CLONE_VM) and exits without
+	// returning; CLONE_VFORK suspends this thread until it has, so mask is set
+	// and the stack is unused before either is touched again.
+	let pid = unsafe {
+		libc::clone(
+			clone_read_umask,
+			(stack as *mut u8).add(STACK).cast(),
+			flags,
+			(&raw mut mask).cast(),
+		)
+	};
+	if pid > 0 {
+		loop {
+			// SAFETY: pid is this thread's child; a null status discards it.
+			if unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } >= 0 {
+				break;
+			}
+			if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+				break;
+			}
+		}
+	}
+	restore_signal_mask(blocked);
+	// SAFETY: the mapping is this function's, and the child no longer runs.
+	unsafe { libc::munmap(stack, STACK) };
+	(pid > 0 && mask != u32::MAX).then_some(mask)
+}
+
+/// Blocks every signal for the calling thread, glibc's internal 32 and 33
+/// included, and returns the mask it had, for [`restore_signal_mask`]: with
+/// the system call on the kernel's 64-signal set, as glibc's `sigprocmask`
+/// and `pthread_sigmask` leave those two out of a set they set. `None` when
+/// the mask could not be set, in which case nothing was changed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn block_every_signal() -> Option<u64> {
+	let full = u64::MAX;
+	let mut before = 0u64;
+	// SAFETY: both sets are the kernel's 64-signal sets, locals that live
+	// until the call returns; the kernel only reads `full` and writes `before`.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_SETMASK,
+			&raw const full,
+			&raw mut before,
+			size_of::<u64>(),
+		)
+	};
+	(rc == 0).then_some(before)
+}
+
+/// Puts back exactly the mask [`block_every_signal`] returned, glibc's
+/// internal signals included; does nothing when it changed none. Any signal
+/// that arrived meanwhile is delivered here.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn restore_signal_mask(before: Option<u64>) {
+	if let Some(before) = before {
+		// SAFETY: `before` is the kernel's 64-signal set the block above read
+		// from this thread; the kernel only reads it, and no old set is wanted.
+		unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigprocmask,
+				libc::SIG_SETMASK,
+				&raw const before,
+				std::ptr::null_mut::<u64>(),
+				size_of::<u64>(),
+			)
+		};
+	}
 }
 
 /// Fork a short-lived child that can inspect its inherited mask without
@@ -811,6 +941,245 @@ fn probe_process_umask() -> Option<u32> {
 #[cfg(unix)]
 pub(crate) fn process_umask() -> u32 {
 	read_process_umask().unwrap_or(0o022)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod umask_tests {
+	use std::cell::Cell;
+
+	thread_local! {
+		/// The processes this thread forked while [`forks_while`] watched it.
+		static FORKS: Cell<Option<usize>> = const { Cell::new(None) };
+	}
+
+	/// `pthread_atfork` prepare handler, run by `fork(3)` in the forking
+	/// thread: counts a fork of a watched thread.
+	unsafe extern "C" fn count_fork() {
+		FORKS.with(|forks| {
+			if let Some(n) = forks.get() {
+				forks.set(Some(n + 1));
+			}
+		});
+	}
+
+	/// Runs `f` and counts the processes the current thread forks meanwhile.
+	/// Forks of other threads, other tests' among them, are not counted.
+	fn forks_while<T>(f: impl FnOnce() -> T) -> (T, usize) {
+		static REGISTERED: std::sync::Once = std::sync::Once::new();
+		REGISTERED.call_once(|| {
+			// SAFETY: the handler only reads and writes a thread-local.
+			assert_eq!(unsafe { libc::pthread_atfork(Some(count_fork), None, None) }, 0);
+		});
+		FORKS.with(|forks| forks.set(Some(0)));
+		let out = f();
+		(out, FORKS.with(Cell::take).unwrap_or(0))
+	}
+
+	/// The mask read without a fork is the one the caller has right then, and
+	/// the read makes no fork and leaves the mask as it was. The mask is set in
+	/// an isolated re-exec of this test binary (as the spawner's own umask
+	/// tests do), so no concurrent test sees the change: the child sets `umask
+	/// 027` before `exec` and runs only this test, which then reads it back.
+	#[test]
+	fn the_mask_is_read_right_after_umask_027_without_a_fork() {
+		use std::os::unix::process::CommandExt as _;
+
+		const MARKER: &str = "PI_UMASK_CLONE_ISOLATED";
+		if std::env::var_os(MARKER).is_none() {
+			let exe = std::env::current_exe().expect("test binary path");
+			let mut cmd = std::process::Command::new(exe);
+			cmd.args([
+				"--exact",
+				"host::umask_tests::the_mask_is_read_right_after_umask_027_without_a_fork",
+				"--nocapture",
+				"--test-threads=1",
+			])
+			.env(MARKER, "1");
+			// SAFETY: runs after fork, before exec, and changes only the
+			// isolated child process's own mask.
+			unsafe {
+				cmd.pre_exec(|| {
+					libc::umask(0o027);
+					Ok(())
+				});
+			}
+			let out = cmd.output().expect("run the isolated umask test");
+			assert!(
+				out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+				"isolated umask test: {}{}",
+				String::from_utf8_lossy(&out.stdout),
+				String::from_utf8_lossy(&out.stderr),
+			);
+			return;
+		}
+		let (mask, forks) = forks_while(super::umask_without_fork);
+		// SAFETY: umask cannot fail; this isolated process's mask is its own.
+		let after = unsafe { libc::umask(0o027) };
+		assert_eq!(mask, Some(0o027), "the mask read");
+		assert_eq!(forks, 0, "the read forked a process");
+		assert_eq!(after, 0o027, "the read changed the mask");
+	}
+
+	/// Reading the process's mask makes no fork: it comes from
+	/// `/proc/self/status` where that has it, else (gVisor) from a child that
+	/// copies nothing (`umask_without_fork`), never the address-space-copying
+	/// fork. `forks_while` counts `fork(3)` through a `pthread_atfork` handler,
+	/// which the clone route does not trigger and the fork fallback does.
+	#[test]
+	fn reading_the_process_mask_forks_no_process() {
+		let (mask, forks) = forks_while(super::read_process_umask);
+		assert_eq!(forks, 0, "the read forked a process");
+		assert!(mask.is_some(), "no mask read");
+		assert_eq!(mask, super::umask_without_fork(), "the read and the clone route disagree");
+	}
+
+	/// glibc's own signals 32 and 33: bit `n - 1` for signal `n`.
+	const GLIBC_SIGNALS: u64 = (1 << (32 - 1)) | (1 << (33 - 1));
+
+	/// Change the calling thread's mask by `how` with `set` through the system
+	/// call, which takes glibc's signals 32 and 33 too (`pthread_sigmask`
+	/// leaves them out); the mask it had, as the kernel holds it. `SIG_BLOCK`
+	/// with an empty set only reads it.
+	fn raw_mask(how: libc::c_int, set: u64) -> u64 {
+		let mut old = 0u64;
+		// SAFETY: the kernel's 64-signal sets, valid for the call.
+		let rc = unsafe {
+			libc::syscall(libc::SYS_rt_sigprocmask, how, &raw const set, &raw mut old, size_of::<u64>())
+		};
+		assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+		old
+	}
+
+	/// Failure mode: the clone read of the mask puts the thread's signal mask
+	/// back through glibc's `pthread_sigmask`, which leaves glibc's own
+	/// signals 32 and 33 out of a set it sets: a thread that blocked them with
+	/// the system call has them unblocked after the read. The test calls the
+	/// clone route itself, so it runs where `/proc/self/status` has a `Umask:`
+	/// line and `read_process_umask` would never clone.
+	#[test]
+	fn the_clone_read_keeps_the_threads_block_on_signals_32_and_33() {
+		let (held, read, after) = std::thread::spawn(|| {
+			raw_mask(libc::SIG_BLOCK, GLIBC_SIGNALS);
+			let held = raw_mask(libc::SIG_BLOCK, 0);
+			let read = super::umask_without_fork();
+			(held, read, raw_mask(libc::SIG_BLOCK, 0))
+		})
+		.join()
+		.unwrap();
+		assert_eq!(held & GLIBC_SIGNALS, GLIBC_SIGNALS, "the raw block took");
+		assert!(read.is_some(), "the clone route read no mask, so it put no mask back");
+		assert_eq!(after, held, "the thread's mask {held:#x} became {after:#x}");
+	}
+
+	use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+	/// This process's pid, for [`count_if_in_child`] to tell the clone child
+	/// (its own pid) from the parent.
+	static MAIN_PID: AtomicI32 = AtomicI32::new(0);
+	/// How many times a SIGUSR1 handler ran in the clone child.
+	static HANDLER_IN_CHILD: AtomicUsize = AtomicUsize::new(0);
+
+	/// SIGUSR1 handler: counts a run whose pid is not the main process's, i.e.
+	/// a run in the clone child (which shares this process's handlers but has a
+	/// pid of its own). Async-signal-safe: `getpid` and an atomic add.
+	extern "C" fn count_if_in_child(_sig: libc::c_int) {
+		// SAFETY: getpid has no preconditions and is async-signal-safe.
+		if unsafe { libc::getpid() } != MAIN_PID.load(Ordering::Relaxed) {
+			HANDLER_IN_CHILD.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	/// A signal arriving while the clone child lives must not run this
+	/// process's handler in the child: under `CLONE_VM` it would run on the
+	/// child's small stack against the calling thread's thread-local state.
+	/// SIGUSR1 is sent to the process group without pause (the clone child
+	/// shares the group) while the mask is read many times; the handler never
+	/// runs in the child, because the read blocks every signal across the
+	/// clone. Without that block it runs there often.
+	///
+	/// Run in an isolated re-exec of the test binary, so the only processes in
+	/// the group the signal reaches are this one and its clone children, not
+	/// another test's.
+	#[test]
+	fn a_signal_does_not_run_a_handler_in_the_clone_child() {
+		use std::sync::{
+			Arc,
+			atomic::AtomicBool,
+		};
+
+		const MARKER: &str = "PI_UMASK_SIGNAL_ISOLATED";
+		if std::env::var_os(MARKER).is_none() {
+			let exe = std::env::current_exe().expect("test binary path");
+			let out = std::process::Command::new(exe)
+				.args([
+					"--exact",
+					"host::umask_tests::a_signal_does_not_run_a_handler_in_the_clone_child",
+					"--nocapture",
+					"--test-threads=1",
+				])
+				.env(MARKER, "1")
+				.output()
+				.expect("run the isolated signal test");
+			assert!(
+				out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+				"isolated signal test ({}): {}{}",
+				out.status,
+				String::from_utf8_lossy(&out.stdout),
+				String::from_utf8_lossy(&out.stderr),
+			);
+			return;
+		}
+
+		// SAFETY: getpid has no preconditions.
+		MAIN_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+		HANDLER_IN_CHILD.store(0, Ordering::Relaxed);
+		// A group of this process's own, so the group signal below reaches
+		// only it and its clone children.
+		// SAFETY: setpgid(0, 0) makes this process its group's leader, or
+		// fails harmlessly when it already is one.
+		unsafe { libc::setpgid(0, 0) };
+		// SAFETY: sigaction installs a handler that only reads a pid and adds
+		// to an atomic; sa_mask is empty and flags are 0, both set here.
+		unsafe {
+			let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed().assume_init();
+			let handler: extern "C" fn(libc::c_int) = count_if_in_child;
+			action.sa_sigaction = handler as libc::sighandler_t;
+			libc::sigemptyset(&raw mut action.sa_mask);
+			assert_eq!(libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()), 0);
+		}
+		let stop = Arc::new(AtomicBool::new(false));
+		let sending = Arc::clone(&stop);
+		let sender = std::thread::spawn(move || {
+			while !sending.load(Ordering::Relaxed) {
+				// SAFETY: sends SIGUSR1 to every process in this group, the
+				// clone child among them; all have the handler. The clone child
+				// lives only microseconds, so this sends without pause to land
+				// one while a child is alive.
+				unsafe { libc::kill(0, libc::SIGUSR1) };
+			}
+		});
+		for _ in 0..20_000 {
+			super::umask_without_fork();
+		}
+		stop.store(true, Ordering::Relaxed);
+		sender.join().unwrap();
+		// SIGUSR1 is ignored from here, rather than put back to SIG_DFL: the
+		// sender's last SIGUSR1 can still be queued for the process, waiting
+		// for a thread that can take it to run, and the default action would
+		// then end this process at that moment, before libtest reports the
+		// result. Setting SIG_IGN discards a pending SIGUSR1 as well, which
+		// putting the default back does not (Linux `do_sigaction` flushes a
+		// pending signal only for an ignoring action, and gVisor's
+		// `SetSigAction` the same). Nothing later sees the disposition: this
+		// isolated process runs only this test.
+		// SAFETY: changes only this isolated process's own disposition.
+		unsafe { libc::signal(libc::SIGUSR1, libc::SIG_IGN) };
+		assert_eq!(
+			HANDLER_IN_CHILD.load(Ordering::Relaxed),
+			0,
+			"a SIGUSR1 handler ran in the clone child: the read did not block signals across the clone",
+		);
+	}
 }
 
 impl Host {

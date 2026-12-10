@@ -112,6 +112,8 @@
 - Context counts follow image omission settings, invalidate incompatible provider-usage anchors, and count the latest answer as the next request replays it; fallback models are judged by their own token counts.
 - Prune and shake leave pre-`/clear` history alone unless a later compaction still sends it, and release cached prefix calls when the conversation ends.
 - Branch-summary budgets include the rendered transcript's framing, app messages and image descriptions.
+- On Linux, bash commands, PTY shell workers, shell snapshots, eval subprocesses, availability probes and package installers now raise their OOM adjustment so the kernel prefers to kill them before the host. Their children inherit the adjustment; non-tool workers keep the host's value. This is best effort and does not protect the host from a whole-cgroup OOM kill.
+- Cancelling an interpreter availability probe while its launcher starts now reports an aborted probe instead of a failed interpreter candidate.
 - `/tan` report files served through `agent://` now mask secrets when the owner's `secrets.maskSessionStore` setting is enabled, while the live result keeps the original values.
 - Secret obfuscation no longer fails every model request when a `secrets.yml` entry or a secret environment variable is very long
 - Timed-out or cancelled in-process browser runs now release the shared JavaScript realm and discard unfinished runtimes. Late code cannot use another run's helpers, tools or tab, and its stdout writes are dropped.

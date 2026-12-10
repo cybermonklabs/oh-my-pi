@@ -230,7 +230,10 @@ async function allowedFile(
 	return found?.allowed === 0 && typeof found.path === "string" && path.isAbsolute(found.path) ? found.path : null;
 }
 
-/** Load a project environment with omp-shell's native direnv builtin. */
+/**
+ * Load a project environment with omp-shell's native direnv builtin. Evaluation stays in the host's
+ * virtual shell; external commands it starts receive the tool OOM adjustment from the native spawner.
+ */
 export async function loadDirenvEnv(
 	cwd: string,
 	opts?: { timeoutMs?: number; signal?: AbortSignal },

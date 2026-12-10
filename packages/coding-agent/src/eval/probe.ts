@@ -15,11 +15,13 @@
  *
  * {@link runBoundedProbe} spawns with stdin/stdout/stderr detached, enforces a
  * wall-clock timeout, and honors an optional AbortSignal so a turn abort tears
- * the probe down instead of leaking the subprocess.
+ * the probe down instead of leaking the subprocess. It runs as a tool process:
+ * on Linux, its OOM adjustment is set before the interpreter's first instruction.
  */
 
 import { Process } from "@oh-my-pi/pi-natives";
-import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, logger, ptree } from "@oh-my-pi/pi-utils";
+import type { Subprocess } from "bun";
 
 /** Wall-clock ceiling for a runtime-availability probe when no smaller bound is supplied. */
 export const DEFAULT_PROBE_TIMEOUT_MS = 10_000;
@@ -80,19 +82,14 @@ export async function runBoundedProbe(
 	const ceiling = Math.max(timeoutCeilingMs ?? 0, DEFAULT_PROBE_TIMEOUT_MS);
 	const bound = Math.min(timeoutMs && timeoutMs > 0 ? timeoutMs : ceiling, ceiling);
 	const detached = process.platform !== "win32";
-	const proc = Bun.spawn(command, {
-		cwd,
-		env,
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "ignore",
-		windowsHide: true,
-		detached,
-	});
-	const root = detached ? null : Process.fromPid(proc.pid);
+	const starting = new AbortController();
+	let proc: Subprocess<"ignore", "ignore", "ignore"> | undefined;
+	let root: Process | null = null;
 	let timedOut = false;
 	let aborted = false;
 	const forceKill = (): void => {
+		starting.abort();
+		if (!proc) return;
 		if (detached) {
 			// Bun makes the spawned PID the group ID. Signal it even if the
 			// leader has exited, because its interpreter can still be in the group.
@@ -128,6 +125,25 @@ export async function runBoundedProbe(
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
+		try {
+			proc = await ptree.spawnToolProcess(command, {
+				cwd,
+				env,
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "ignore",
+				windowsHide: true,
+				detached,
+				signal: starting.signal,
+				killSignal: "SIGKILL",
+			});
+		} catch (error) {
+			if (timedOut || aborted) return { exitCode: null, timedOut, aborted };
+			throw error;
+		}
+		root = detached ? null : Process.fromPid(proc.pid);
+		// The bound or the abort may have arrived while the launcher started.
+		if (timedOut || aborted) forceKill();
 		const exitCode = await proc.exited;
 		return { exitCode: timedOut || aborted ? null : exitCode, timedOut, aborted };
 	} finally {

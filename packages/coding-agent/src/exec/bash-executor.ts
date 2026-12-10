@@ -25,6 +25,7 @@ import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/deta
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
@@ -747,10 +748,12 @@ async function executeUserShellPty(run: {
 	// ConPTY answers its own session-start cursor handshake (crates/natives/src/pty.rs),
 	// so that one query stays unanswered on Windows.
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
+	// The user's rc files run first; the command and its children are tool processes.
+	const command = toolShellScript(run.command, shellBasename(run.shell).includes("fish") ? "fish" : "posix");
 	const result = await session.startArgv(
 		{
 			application: run.shell,
-			args: [...ensureInteractiveShellArgs(run.shell, run.args), run.command],
+			args: [...ensureInteractiveShellArgs(run.shell, run.args), command],
 			cwd: run.cwd,
 			env: run.env,
 			timeoutMs: run.timeoutMs,
