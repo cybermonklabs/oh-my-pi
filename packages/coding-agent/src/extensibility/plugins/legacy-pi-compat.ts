@@ -5173,6 +5173,33 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
 	return commonJsRequireCache;
 }
 
+/**
+ * The prototype of every graph CommonJS file's `require`, made once: an object
+ * over Bun's own `require` prototype that holds only a `cache` accessor. Its
+ * getter gives the view of {@link getCommonJsRequireCache}. Its setter is Bun's
+ * own, which gives the assigned function an own `cache`, as Bun does for its
+ * own `require`; deleting that property shows the view again. Bun's getters of
+ * `extensions` and `main`, on the prototype below, give the same values for
+ * any receiver.
+ */
+let commonJsRequirePrototype: object | undefined;
+
+function getCommonJsRequirePrototype(nativeRequire: NodeJS.Require): object {
+	if (commonJsRequirePrototype) return commonJsRequirePrototype;
+	const nativePrototype: object = Object.getPrototypeOf(nativeRequire);
+	const cache = getCommonJsRequireCache(nativeRequire.cache);
+	const prototype: object = Object.create(nativePrototype, {
+		cache: {
+			get: () => cache,
+			set: Reflect.getOwnPropertyDescriptor(nativePrototype, "cache")?.set,
+			enumerable: true,
+			configurable: true,
+		},
+	});
+	commonJsRequirePrototype = prototype;
+	return prototype;
+}
+
 // Captured once, when this module initializes, so that no later change of
 // these globals reaches `mintNativeImportMeta` or `setNativeImportMetaRequire`.
 const promiseThen = Promise.prototype.then;
@@ -5191,11 +5218,16 @@ const importMetaRequireSetter: unknown = Reflect.apply(Reflect.get(Object.protot
 /**
  * A function that serves each call through `call`, laid out as Bun lays out
  * `import.meta.require`: a bound function named `bound require`, of length 1,
- * which ignores its receiver, with the own members and the prototype of
- * `nativeRequire`, Bun's own require function of the same file. Its identity
- * is its own, apart from that of the CommonJS wrapper's `require`.
+ * which ignores its receiver, with the own members of `nativeRequire`, Bun's
+ * own require function of the same file, and its prototype unless `prototype`
+ * is given. Each call makes a new function: the `require` of a CommonJS file's
+ * `import.meta` is not its wrapper's `require`.
  */
-function requireOfNativeLayout(nativeRequire: NodeJS.Require, call: (specifier: string) => unknown): NodeJS.Require {
+function requireOfNativeLayout(
+	nativeRequire: NodeJS.Require,
+	call: (specifier: string) => unknown,
+	prototype: object = Object.getPrototypeOf(nativeRequire),
+): NodeJS.Require {
 	// A method takes the name of its key. Read through `layout`, it keeps the
 	// name `require`, so the bound function is named `bound require`.
 	const layout = {
@@ -5209,7 +5241,7 @@ function requireOfNativeLayout(nativeRequire: NodeJS.Require, call: (specifier: 
 		const descriptor = Reflect.getOwnPropertyDescriptor(nativeRequire, key);
 		if (descriptor) Reflect.defineProperty(owned, key, descriptor);
 	}
-	Object.setPrototypeOf(owned, Object.getPrototypeOf(nativeRequire));
+	Object.setPrototypeOf(owned, prototype);
 	return owned as NodeJS.Require;
 }
 
@@ -5282,12 +5314,7 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad): unknown
 	}
 	const nativeRequire = createRequire(definition.filename);
 	const ownedRequire = graphRequireCall(nativeRequire, owner, undefined, metadata.key);
-	const graphRequire: NodeJS.Require = Object.assign(ownedRequire, {
-		resolve: nativeRequire.resolve,
-		cache: getCommonJsRequireCache(nativeRequire.cache),
-		extensions: nativeRequire.extensions,
-		main: nativeRequire.main,
-	});
+	const graphRequire = requireOfNativeLayout(nativeRequire, ownedRequire, getCommonJsRequirePrototype(nativeRequire));
 	const module = new NativeNodeModule(metadata.key);
 	module.filename = definition.filename;
 	module.id = definition.filename;
@@ -5303,7 +5330,7 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad): unknown
 		const { filename, dirname } = definition;
 		if (definition.hasImportMeta) {
 			// The sixth argument, which Bun passes only to a file with `import.meta`.
-			const meta = mintNativeImportMeta(metadata.key, requireOfNativeLayout(nativeRequire, graphRequire));
+			const meta = mintNativeImportMeta(metadata.key, requireOfNativeLayout(nativeRequire, ownedRequire));
 			execute.call(module.exports, module.exports, graphRequire, module, filename, dirname, meta);
 		} else {
 			execute.call(module.exports, module.exports, graphRequire, module, filename, dirname);
