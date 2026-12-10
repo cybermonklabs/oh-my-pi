@@ -1,10 +1,12 @@
 //! `MemStore`: the reference [`StateStore`], in memory.
 //!
 //! Used by `obash`, the testkit and the store conformance suite. Its maps are
-//! the shell's state (the engine keeps no copy): variables by name, the root
-//! shell's scopes as a stack of maps, every other record by key. Lookups
-//! borrow the key, so a hit allocates nothing, and [`Change::SetScalar`]
-//! reuses the value's buffer.
+//! the shell's state (the engine keeps no copy): global variables and every
+//! other record in an [`Image`] of persistent maps, the root shell's scopes
+//! as a stack of maps. Lookups borrow the key, so a hit allocates nothing,
+//! and [`Change::SetScalar`] reuses the value's buffer. Cloning the store,
+//! and [`StateStore::snapshot`], cost O(1): the copies share every record
+//! until one side writes it.
 //!
 //! Its image ([`MemStore::to_bytes`]) stands in for a heap snapshot: the
 //! fault injector serializes it, drops the shell, and restores into a fresh
@@ -13,27 +15,32 @@
 //! images force them into ordinary variable records, so snapshots contain
 //! values rather than process-local initializer functions.
 
-use std::sync::{Arc, OnceLock};
-
 use bstr::{BStr, BString};
-use hashbrown::{HashMap, hash_map::EntryRef};
+use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::bash::store::{
-	Attrs, BlobSlot, Change, Elem, Key, KeyBuf, Record, StateStore, StoreError, Table, Var, VarValue,
+use crate::bash::{
+	cow_map::CowMap,
+	image::Image,
+	store::{
+		Attrs, BlobSlot, Change, Elem, Key, KeyBuf, Record, StateStore, StoreError, Table, VarValue,
+	},
 };
 
 /// One root scope: its [`Record::Scope`] and its locals by name.
 type ScopeEntry = (Record, HashMap<BString, Record>);
 
-/// In-memory [`StateStore`].
+/// In-memory [`StateStore`]. Cloning it costs O(1) in its records and
+/// blobs: the clones share them until one writes ([`Image`]).
 #[derive(Clone, Debug, Default)]
 pub struct MemStore {
-	/// Global variables ([`Key::Var`]).
-	vars:        HashMap<BString, Record>,
-	/// Host defaults not yet observed. Resolved records use the ordinary
-	/// representation, including in images and scans.
-	deferred:    HashMap<BString, Arc<DeferredScalar>>,
+	/// The root's process records ([`Key::forked`]): global variables,
+	/// functions, options, …, shared with the forks that cloned them.
+	image:       Image,
+	/// The records outside the image: kernel state and the root vproc's
+	/// own fields (job table, process table, `$?`, counters, …), one map
+	/// per table. Written often while forks live, and never part of one.
+	other:       Tables,
 	/// The root shell's scopes, outermost first ([`Key::Scope`],
 	/// [`Key::Local`]).
 	scopes:      Vec<ScopeEntry>,
@@ -42,67 +49,83 @@ pub struct MemStore {
 	/// local leaves its bits until its scope pops: a false positive (a scope
 	/// walk), never a false negative.
 	local_bloom: Vec<[u64; 5]>,
-	/// Every other record.
-	records:     HashMap<KeyBuf, Record>,
-	blobs:       HashMap<BlobSlot, Vec<u8>>,
+	blobs:       CowMap<BlobSlot, Vec<u8>>,
 	epoch:       u64,
 }
 
 /// The serialized form of a [`MemStore`]: records sorted by key (scopes
 /// before their locals), blobs sorted by slot.
 #[derive(Serialize, Deserialize)]
-struct Image {
+struct StoreImage {
 	records: Vec<(KeyBuf, Record)>,
 	blobs:   Vec<(BlobSlot, Vec<u8>)>,
 	epoch:   u64,
 }
 
-/// The shape error of `key`'s table.
-const fn shape(key: Key<'_>) -> StoreError {
-	StoreError::Shape { table: key.table() }
-}
+/// [`MemStore`]'s other records, one map per table ([`Key::table`]): a scan
+/// reads its table's records alone, not the thousands of job records a
+/// `lastpipe` loop keeps with them (an external's environment scans the
+/// functions, [`Table::Func`]). A map left empty goes, so equal contents
+/// compare equal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Tables(HashMap<Table, HashMap<KeyBuf, Record>>);
 
-#[derive(Debug)]
-struct DeferredScalar {
-	initializer: fn() -> Option<BString>,
-	attrs:       Attrs,
-	record:      OnceLock<Option<Record>>,
-}
+impl Tables {
+	fn get(&self, key: &Key<'_>) -> Option<&Record> {
+		self.0.get(&key.table())?.get(key)
+	}
 
-impl DeferredScalar {
-	fn record(&self) -> Option<&Record> {
-		self
-			.record
-			.get_or_init(|| {
-				(self.initializer)()
-					.map(|value| Record::Var(Var { attrs: self.attrs, value: VarValue::Str(value) }))
-			})
-			.as_ref()
+	fn put(&mut self, key: Key<'_>, record: Record) {
+		let map = self.0.entry(key.table()).or_default();
+		match map.get_mut(&key) {
+			Some(slot) => *slot = record,
+			None => {
+				map.insert(key.to_buf(), record);
+			},
+		}
+	}
+
+	fn remove(&mut self, key: &Key<'_>) {
+		let table = key.table();
+		if let Some(map) = self.0.get_mut(&table) {
+			map.remove(key);
+			if map.is_empty() {
+				self.0.remove(&table);
+			}
+		}
+	}
+
+	fn len(&self) -> usize {
+		self.0.values().map(HashMap::len).sum()
+	}
+
+	fn iter(&self) -> impl Iterator<Item = (&KeyBuf, &Record)> {
+		self.0.values().flatten()
+	}
+
+	fn table(&self, table: Table) -> impl Iterator<Item = (&KeyBuf, &Record)> {
+		self.0.get(&table).into_iter().flatten()
 	}
 }
 
+/// Equal stores hold the same records, blobs and epoch; the local-name
+/// bloom is an index (a deleted local leaves its bits) and does not count.
 impl PartialEq for MemStore {
 	fn eq(&self, other: &Self) -> bool {
-		if self.scopes != other.scopes
-			|| self.records != other.records
-			|| self.blobs != other.blobs
-			|| self.epoch != other.epoch
-			|| self.len() != other.len()
-		{
-			return false;
-		}
-		self
-			.vars
-			.iter()
-			.all(|(name, record)| other.record(Key::Var(BStr::new(name))) == Some(record))
-			&& self
-				.deferred
-				.iter()
-				.all(|(name, value)| other.record(Key::Var(BStr::new(name))) == value.record())
+		self.image == other.image
+			&& self.other == other.other
+			&& self.scopes == other.scopes
+			&& self.blobs == other.blobs
+			&& self.epoch == other.epoch
 	}
 }
 
 impl Eq for MemStore {}
+
+/// The shape error of `key`'s table.
+const fn shape(key: Key<'_>) -> StoreError {
+	StoreError::Shape { table: key.table() }
+}
 
 impl MemStore {
 	/// Empty store.
@@ -119,7 +142,7 @@ impl MemStore {
 		let mut blobs: Vec<(BlobSlot, Vec<u8>)> =
 			self.blobs.iter().map(|(s, b)| (*s, b.clone())).collect();
 		blobs.sort_unstable_by_key(|(s, _)| *s);
-		postcard::to_stdvec(&Image { records, blobs, epoch: self.epoch })
+		postcard::to_stdvec(&StoreImage { records, blobs, epoch: self.epoch })
 			.expect("MemStore serialization is infallible")
 	}
 
@@ -129,7 +152,7 @@ impl MemStore {
 	/// [`StoreError::Image`] when the bytes do not decode,
 	/// [`StoreError::Shape`] when a record does not fit its key.
 	pub fn from_bytes(bytes: &[u8]) -> Result<Self, StoreError> {
-		let image: Image = postcard::from_bytes(bytes).map_err(StoreError::Image)?;
+		let image: StoreImage = postcard::from_bytes(bytes).map_err(StoreError::Image)?;
 		let mut store = Self::new();
 		for (key, record) in image.records {
 			store.put(key.as_key(), record)?;
@@ -166,30 +189,20 @@ impl MemStore {
 	#[inline]
 	pub fn record(&self, key: Key<'_>) -> Option<&Record> {
 		match key {
-			Key::Var(name) => self.vars.get(bytes(name)).or_else(|| {
-				self
-					.deferred
-					.get(bytes(name))
-					.and_then(|value| value.record())
-			}),
 			Key::Scope(depth) => self.scopes.get(depth as usize).map(|(r, _)| r),
 			Key::Local { depth, name } => self
 				.scopes
 				.get(depth as usize)
 				.and_then(|(_, vars)| vars.get(bytes(name))),
-			_ => self.records.get(&key),
+			_ if key.forked() => self.image.get(key),
+			_ => self.other.get(&key),
 		}
 	}
 
 	/// Number of records.
 	pub fn len(&self) -> usize {
-		self.vars.len()
-			+ self
-				.deferred
-				.values()
-				.filter(|value| value.record().is_some())
-				.count()
-			+ self.records.len()
+		self.image.len()
+			+ self.other.len()
 			+ self
 				.scopes
 				.iter()
@@ -204,26 +217,16 @@ impl MemStore {
 
 	/// Visit every record.
 	fn each(&self, f: &mut dyn FnMut(Key<'_>, &Record)) {
-		for (name, r) in &self.vars {
-			f(Key::Var(BStr::new(name)), r);
-		}
-		self.each_deferred(f);
+		self.image.each_var(&mut |name, r| f(Key::Var(name), r));
 		for (depth, (scope, vars)) in (0_u32..).zip(&self.scopes) {
 			f(Key::Scope(depth), scope);
 			for (name, r) in vars {
 				f(Key::Local { depth, name: BStr::new(name) }, r);
 			}
 		}
-		for (k, r) in &self.records {
+		self.image.each_other(f);
+		for (k, r) in self.other.iter() {
 			f(k.as_key(), r);
-		}
-	}
-
-	fn each_deferred(&self, f: &mut dyn FnMut(Key<'_>, &Record)) {
-		for (name, value) in &self.deferred {
-			if let Some(record) = value.record() {
-				f(Key::Var(BStr::new(name)), record);
-			}
 		}
 	}
 
@@ -236,22 +239,17 @@ impl MemStore {
 			// The env options live in `Table::Opt` only (`ZshOpt::env_twin`).
 			Key::ZshOpt(opt) => matches!(record, Record::Opt(_)) && opt.env_twin().is_none(),
 			Key::ZshAlias { .. } => matches!(record, Record::Alias(_)),
-			_ => !matches!(record, Record::Var(_) | Record::Unset | Record::Scope { .. }),
+			Key::JobFacts(_) => matches!(record, Record::JobFacts(_)),
+			_ => !matches!(
+				record,
+				Record::Var(_) | Record::Unset | Record::Scope { .. } | Record::JobFacts(_)
+			),
 		};
 		if !fits {
 			return Err(shape(key));
 		}
 		match key {
-			Key::Var(name) => {
-				let name: &[u8] = name;
-				self.deferred.remove(name);
-				match self.vars.get_mut(name) {
-					Some(slot) => *slot = record,
-					None => {
-						self.vars.insert(BString::from(name), record);
-					},
-				}
-			},
+			Key::Var(name) => self.image.put_var(name, record),
 			Key::Scope(depth) => {
 				let depth = depth as usize;
 				if depth == self.scopes.len() {
@@ -280,12 +278,8 @@ impl MemStore {
 					}
 				}
 			},
-			_ => match self.records.get_mut(&key) {
-				Some(slot) => *slot = record,
-				None => {
-					self.records.insert(key.to_buf(), record);
-				},
-			},
+			_ if key.forked() => self.image.put(key, record),
+			_ => self.other.put(key, record),
 		}
 		Ok(())
 	}
@@ -294,8 +288,7 @@ impl MemStore {
 	fn del(&mut self, key: Key<'_>) {
 		match key {
 			Key::Var(name) => {
-				self.vars.remove(bytes(name));
-				self.deferred.remove(bytes(name));
+				self.image.del_var(name);
 			},
 			Key::Scope(depth) => {
 				self.scopes.truncate(depth as usize);
@@ -306,9 +299,10 @@ impl MemStore {
 					vars.remove(bytes(name));
 				}
 			},
-			_ => {
-				self.records.remove(&key);
+			_ if key.forked() => {
+				self.image.del(key);
 			},
+			_ => self.other.remove(&key),
 		}
 	}
 
@@ -317,13 +311,7 @@ impl MemStore {
 	#[inline]
 	fn var_mut(&mut self, key: Key<'_>) -> Option<&mut VarValue> {
 		let record = match key {
-			Key::Var(name) => match self.vars.entry_ref(name) {
-				EntryRef::Occupied(slot) => Some(slot.into_mut()),
-				EntryRef::Vacant(slot) => {
-					let record = self.deferred.remove(bytes(name))?.record()?.clone();
-					Some(slot.insert(record))
-				},
-			},
+			Key::Var(name) => self.image.var_mut(name),
 			Key::Local { depth, name } => self
 				.scopes
 				.get_mut(depth as usize)
@@ -385,11 +373,7 @@ impl StateStore for MemStore {
 		attrs: Attrs,
 		initializer: fn() -> Option<BString>,
 	) -> Result<bool, StoreError> {
-		self.vars.remove(name);
-		self.deferred.insert(
-			BString::from(name),
-			Arc::new(DeferredScalar { initializer, attrs, record: OnceLock::new() }),
-		);
+		self.image.defer_var(name, attrs, initializer);
 		Ok(true)
 	}
 
@@ -399,12 +383,7 @@ impl StateStore for MemStore {
 
 	fn scan(&mut self, table: Table, f: &mut dyn FnMut(Key<'_>, &Record)) -> Result<(), StoreError> {
 		match table {
-			Table::Var => {
-				for (name, r) in &self.vars {
-					f(Key::Var(BStr::new(name)), r);
-				}
-				self.each_deferred(f);
-			},
+			Table::Var => self.image.each_var(&mut |name, r| f(Key::Var(name), r)),
 			Table::Scope => {
 				for (depth, (scope, _)) in (0_u32..).zip(&self.scopes) {
 					f(Key::Scope(depth), scope);
@@ -418,11 +397,8 @@ impl StateStore for MemStore {
 				}
 			},
 			_ => {
-				for (k, r) in self
-					.records
-					.iter()
-					.filter(|(k, _)| k.as_key().table() == table)
-				{
+				self.image.each_record(table, f);
+				for (k, r) in self.other.table(table) {
 					f(k.as_key(), r);
 				}
 			},
@@ -511,6 +487,10 @@ impl StateStore for MemStore {
 	fn epoch(&self) -> u64 {
 		self.epoch
 	}
+
+	fn snapshot(&mut self) -> Result<Image, StoreError> {
+		Ok(self.image.clone())
+	}
 }
 
 #[cfg(test)]
@@ -518,6 +498,7 @@ mod tests {
 	use std::sync::atomic::{AtomicUsize, Ordering};
 
 	use super::*;
+	use crate::bash::store::{MiscKey, Var};
 
 	#[test]
 	fn deferred_scalars_observe_and_snapshot_as_ordinary_records() {
@@ -589,5 +570,41 @@ mod tests {
 			restored.record(Key::Var(BStr::new(b"DEFAULT"))),
 			Some(&Record::Var(Var { attrs: Attrs::READONLY, value: VarValue::Str("saved".into()) }))
 		);
+	}
+
+	/// A scan of one table visits that table's records alone, beside many
+	/// records of another, and deleting a table's last record leaves the
+	/// store equal to one that never held it.
+	#[test]
+	fn a_scan_reads_its_own_table_only() {
+		let mut store = MemStore::new();
+		let empty = store.clone();
+		for n in 0..100_u32 {
+			let name = format!("v{n}");
+			store
+				.apply(Change::Put(Key::Misc(MiscKey::Cwd), Record::Misc(name.clone().into())))
+				.unwrap();
+			store
+				.apply(Change::Put(
+					Key::CmdHash(BStr::new(name.as_bytes())),
+					Record::Misc(BString::from(name.as_bytes())),
+				))
+				.unwrap();
+		}
+		let mut seen = 0;
+		store.scan(Table::Misc, &mut |_, _| seen += 1).unwrap();
+		assert_eq!(seen, 1);
+		let mut hashed = 0;
+		store.scan(Table::CmdHash, &mut |_, _| hashed += 1).unwrap();
+		assert_eq!(hashed, 100);
+		assert_eq!(store.len(), 101);
+		store.apply(Change::Del(Key::Misc(MiscKey::Cwd))).unwrap();
+		for n in 0..100_u32 {
+			store
+				.apply(Change::Del(Key::CmdHash(BStr::new(format!("v{n}").as_bytes()))))
+				.unwrap();
+		}
+		assert_eq!(store, empty);
+		assert_eq!(MemStore::from_bytes(&store.to_bytes()).unwrap(), empty);
 	}
 }
