@@ -219,7 +219,14 @@ async function launchRelayFixture(
 			userDataDir,
 			enableExtensions: true,
 			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "omp") },
-			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain", ...RENDERER_PRIORITY_ARGS],
+			args: [
+				"--no-sandbox",
+				"--disable-setuid-sandbox",
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--use-mock-keychain",
+				...RENDERER_PRIORITY_ARGS,
+			],
 		});
 		browsers.push(browser);
 		// Puppeteer's `enableExtensions` list does not wait for its installs, so a page could load before a stand-in
