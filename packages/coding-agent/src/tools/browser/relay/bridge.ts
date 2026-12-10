@@ -2225,46 +2225,58 @@ export class RelayBridge {
 				}
 				const current = this.#tabs.get(createdKey);
 				const live = current !== undefined && !current.discarded && this.#eligible(current);
-				if (outcome.attached && live) {
+				const departed = this.#conns.get(conn.id) !== conn;
+				if (outcome.attached && live && !departed) {
 					// The created target, or a live same-run replacement that an old successful attach may return.
 					this.#reply(conn, msg, { targetId: pageTargetIdFromKey(createdKey) });
 					return;
 				}
-				const cause = outcome.attached ? undefined : outcome.cause;
-				if (current && current !== created) {
-					// A replacement owns the key: one error, and nothing done on the old object's behalf.
-					this.#replyError(
-						conn,
-						msg,
-						`Cannot attach to the new tab ${createdKey}: it was replaced during the attach`,
-					);
-					return;
-				}
-				if (current && live && !outcome.sendFailed) {
-					// An older attempt's failure after the tab navigated: the target stays eligible, and usable later.
-					this.#replyError(
-						conn,
-						msg,
-						`Cannot attach to the new tab ${createdKey}: ${cause ?? "the attach failed"}`,
-					);
-					return;
-				}
-				// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its attach
-				// frame's send threw, which Chrome never saw and so never refused; its late unheld attachment is released
-				// once this command has decided.
-				reason =
-					current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
-						? `Chrome refused to attach to the new tab: ${current.refusal}`
-						: `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`;
-				if (current) {
-					this.#detachIfUnheld(current);
+				if (outcome.attached && live) {
+					// The client left during the attach, so nobody learns this tab's id.
+					if (current !== created) return; // a live replacement owns the key
+					// Decide before the awaited close, so the key's cleanup and its detach do not wait for the close.
+					this.#decide(consumer);
+					reason = `The client that opened the new tab ${createdKey} left during the attach`;
 					closeAuth = { ...createdAuth, tab: current };
 					closeUrl = current.url;
+				} else {
+					const cause = outcome.attached ? undefined : outcome.cause;
+					if (current && current !== created) {
+						// A replacement owns the key: one error, and nothing done on the old object's behalf.
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to the new tab ${createdKey}: it was replaced during the attach`,
+						);
+						return;
+					}
+					if (current && live && !outcome.sendFailed) {
+						// An older attempt's failure after the tab navigated: the target stays eligible, and usable later.
+						this.#replyError(
+							conn,
+							msg,
+							`Cannot attach to the new tab ${createdKey}: ${cause ?? "the attach failed"}`,
+						);
+						return;
+					}
+					// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its
+					// attach frame's send threw, which Chrome never saw and so never refused; its late unheld attachment is
+					// released once this command has decided.
+					reason =
+						current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
+							? `Chrome refused to attach to the new tab: ${current.refusal}`
+							: `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`;
+					if (current) {
+						this.#detachIfUnheld(current);
+						closeAuth = { ...createdAuth, tab: current };
+						closeUrl = current.url;
+					}
 				}
 			}
-			// Nobody learns the unreturned tab's id: close it by its own key and URL, before its one error.
+			// Nobody learns the unreturned tab's id: close it by its own key and URL, before its one error. A client that
+			// left gets no reply.
 			await this.#closeTab(createdKey, snap.tabId, closeAuth, closeUrl).catch(() => undefined);
-			this.#replyError(conn, msg, reason);
+			if (this.#conns.get(conn.id) === conn) this.#replyError(conn, msg, reason);
 		} finally {
 			this.#decide(consumer);
 		}
