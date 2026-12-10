@@ -8,19 +8,22 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveThresholdTokens, shouldCompact } from "@oh-my-pi/pi-agent-core/compaction";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
+import * as accountPoolsModule from "@oh-my-pi/pi-coding-agent/config/account-pools";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { cfgCompaction, cfgContextPromotionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-subagents";
 import type { RpcSubagentFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, qualifyPersistedAgentId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -28,7 +31,7 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import {
 	findRetryFallbackCandidates,
@@ -39,25 +42,40 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import type { SubagentSpawnSpec } from "@oh-my-pi/pi-coding-agent/task/spawn-spec";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
+import { descriptorsUnder, HAS_PROC_FD } from "../helpers/open-descriptors";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 
 const tempDirs: TempDir[] = [];
+/** Session id of the live root session the revives join. */
+const ROOT_SESSION_ID = "root-session";
+
+/** Matches `DEFAULT_SPAWN_AGENT` — the agent an unqualified `task` spawn resolves to. */
+const TASK_AGENT: AgentDefinition = {
+	name: "task",
+	description: "Default spawn agent",
+	systemPrompt: "Do the assigned work.",
+	source: "bundled",
+};
 
 function makeTempDir(prefix: string): string {
 	const dir = TempDir.createSync(prefix);
@@ -65,12 +83,14 @@ function makeTempDir(prefix: string): string {
 	return dir.path();
 }
 
-/** Inert shared manager exposing the members a revived subagent reads: its tools and change feed. */
+/** Inert shared manager exposing the members a revived subagent reads: its tools, change feed and view. */
 function fakeMcpManager(getTools: () => Array<{ name: string; label: string }>): MCPManager {
 	return {
 		getTools,
 		addToolsChangedListener: () => () => {},
-		openToolScope: () => {},
+		openToolScope: () => true,
+		closeToolScope: () => [],
+		grantToolScope: () => {},
 	} as unknown as MCPManager;
 }
 
@@ -126,6 +146,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 	const trackedReplies: Promise<void>[] = [];
 	const session = {
 		...createSessionDefaults(),
+		getAgentId: () => "persisted-restricted",
 		getMountedXdevToolNames: () => [],
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
@@ -139,6 +160,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		},
 		subscribeRunState: () => () => {},
 		getLastAssistantMessage: () => lastAssistant,
+		discoverStartupSkillPaths: async () => {},
 		extensionRunner,
 	} as unknown as AgentSession;
 	return {
@@ -229,13 +251,17 @@ interface ReviveOwnerOptions {
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
 	sessionAgents?: readonly AgentDefinition[];
+	rootAgentId?: string;
+	mcpManager?: () => MCPManager | undefined;
 }
 
 function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptions = {}) {
+	const { rootAgentId } = owner;
 	const parentSession = {
 		sessionManager: {
 			getCwd: () => cwd,
 			getArtifactManager: () => undefined,
+			getSessionId: () => ROOT_SESSION_ID,
 		},
 		get sessionFile() {
 			return path.join(cwd, "parent.jsonl");
@@ -254,14 +280,24 @@ function createFactory(cwd: string, eventBus?: EventBus, owner: ReviveOwnerOptio
 			return owner.preparedExtensions;
 		},
 		getSessionAgents: () => owner.sessionAgents ?? [],
+		...(rootAgentId !== undefined ? { getAgentId: () => rootAgentId } : undefined),
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
 		authStorage: owner.authStorage ?? ({} as never),
-		modelRegistry: owner.modelRegistry ?? ({ authStorage: {} } as ModelRegistry),
+		// A registry that holds no model and whose discovery finds none: a revive resolves a spawn spec's model there.
+		modelRegistry:
+			owner.modelRegistry ??
+			({
+				authStorage: {},
+				getAll: () => [],
+				refreshInBackground: () => {},
+				awaitBackgroundRefresh: async () => {},
+			} as unknown as ModelRegistry),
 		settings: owner.settings ?? Settings.isolated(),
 		enableLsp: true,
 		eventBus,
+		...(owner.mcpManager ? { mcpManager: owner.mcpManager } : undefined),
 	});
 }
 
@@ -280,7 +316,13 @@ describe("persisted subagent revival", () => {
 		const onError = vi.fn();
 		const emit = vi.fn(async () => undefined);
 		const emitBeforeAgentStart = vi.fn(async () => undefined);
-		const extensionRunner = { initialize, onError, emit, emitBeforeAgentStart };
+		const extensionRunner = {
+			initialize,
+			onError,
+			emit,
+			emitBeforeAgentStart,
+			sends: new ExtensionSendQueue(),
+		};
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(
 			async () => ({ session: createRevivedSession([], extensionRunner).session }) as CreateAgentSessionResult,
 		);
@@ -361,6 +403,7 @@ describe("persisted subagent revival", () => {
 		const preparedExtensions: PreparedExtension[] = [
 			{
 				path: "<owner-policy>",
+				scope: "inline",
 				resolvedPath: "<owner-policy>",
 				factory: pi => {
 					pi.registerTool({
@@ -453,6 +496,44 @@ describe("persisted subagent revival", () => {
 		expect(capturedArtifactsDir).toBe(path.dirname(sessionFile));
 		expect(capturedArtifactsDir).not.toBe(path.join(cwd, "parent"));
 		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("merges discovered startup skill paths on cold revival (regression: PR #9379 review, persisted-revive.ts mergeDiscoveredSkillPaths)", async () => {
+		const cwd = makeTempDir("@pi-revive-skill-discovery-");
+		const sessionFile = await createPersistedSession(cwd);
+		MCPManager.setInstance(fakeMcpManager(() => []));
+		const extensionRunner = {
+			initialize: vi.fn(),
+			onError: vi.fn(),
+			emit: vi.fn(async () => undefined),
+			// The cold-revive path replays `before_agent_start` on the rebuilt
+			// runtime (`replayRevivedAgentStart`), so the double must carry it.
+			emitBeforeAgentStart: vi.fn(async () => undefined),
+			sends: new ExtensionSendQueue(),
+		};
+		const revived = createRevivedSession([], extensionRunner);
+		const discoverStartupSkillPaths = vi.fn(async () => {});
+		// `createRevivedSession`'s stub is a plain test double with a known
+		// shape (not external/unchecked input), so a one-line assertion is the
+		// narrowest way to replace its no-op discovery method with a spy.
+		const revivedSession = revived.session as AgentSession & { discoverStartupSkillPaths: () => Promise<void> };
+		revivedSession.discoverStartupSkillPaths = discoverStartupSkillPaths;
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: revivedSession } as CreateAgentSessionResult;
+		});
+
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd)(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+
+		// A revived subagent re-runs its own resources_discover on session_start;
+		// without mergeDiscoveredSkillPaths the merge is a no-op even though
+		// discoverStartupSkillPaths itself is called.
+		expect(capturedOptions?.mergeDiscoveredSkillPaths).toBe(true);
+		expect(discoverStartupSkillPaths).toHaveBeenCalledTimes(1);
 	});
 
 	it("cold-revives a restricted contract without loading hostile same-name capabilities", async () => {
@@ -558,6 +639,70 @@ describe("persisted subagent revival", () => {
 		expect(capturedOptions?.customTools).toBeUndefined();
 	});
 
+	it("binds a session-owned MCP manager instead of the process-global one and never discovers workspace MCP config", async () => {
+		const cwd = makeTempDir("@pi-owned-mcp-revive-");
+		const sessionFile = await createPersistedSession(cwd);
+		// A host that owns MCP per session (ACP: servers come from the client,
+		// never from `.mcp.json`) must not have a revived agent fall back to
+		// whatever manager the process holds globally, or to file discovery
+		// when it holds none.
+		MCPManager.setInstance(fakeMcpManager(() => [{ name: "mcp__global_read", label: "global/read" }]));
+		const capturedOptions: CreateAgentSessionOptions[] = [];
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (options) capturedOptions.push(options);
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+		// Read live on every revive: the host connects its servers after the
+		// reviver factory already exists.
+		const owner: { mcp?: MCPManager } = {};
+		const factory = createFactory(cwd, undefined, { mcpManager: () => owner.mcp });
+		const ref = createRef(sessionFile);
+
+		const withoutServers = await factory(ref);
+		if (!withoutServers) throw new Error("Expected a persisted reviver");
+		await withoutServers(ref);
+		expect(capturedOptions[0]?.enableMCP).toBe(false);
+		expect(capturedOptions[0]?.mcpManager).toBeUndefined();
+		expect(capturedOptions[0]?.mcpTools).toBeUndefined();
+
+		owner.mcp = fakeMcpManager(() => [{ name: "mcp__client_read", label: "client/read" }]);
+		const withServers = await factory(ref);
+		if (!withServers) throw new Error("Expected a persisted reviver");
+		await withServers(ref);
+		expect(capturedOptions[1]?.enableMCP).toBe(false);
+		expect(capturedOptions[1]?.mcpManager).toBe(owner.mcp);
+		expect(capturedOptions[1]?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__client_read"]);
+	});
+
+	it("counts every ancestor toward a revived subagent's task depth, also a parent that ended", async () => {
+		// If this regresses, a subagent whose parent subagent has ended (unregistered) revives one level too shallow:
+		// the task depth limit lets it spawn subagents its real depth forbids.
+		AgentRegistry.resetGlobalForTests();
+		const registry = AgentRegistry.global();
+		try {
+			const cwd = makeTempDir("@pi-revive-task-depth-");
+			const sessionFile = await createPersistedSession(cwd);
+			MCPManager.setInstance(fakeMcpManager(() => []));
+			let capturedOptions: CreateAgentSessionOptions | undefined;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				capturedOptions = options;
+				return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+			});
+			registry.register({ id: "Lead", displayName: "task", kind: "sub", parentId: "Main", session: null });
+			registry.register({ id: "Lead.Helper", displayName: "task", kind: "sub", parentId: "Lead", session: null });
+			const ref = registry.register({ ...createRef(sessionFile), parentId: "Lead.Helper" });
+			registry.unregister("Lead.Helper");
+
+			const reviver = await createFactory(cwd)(ref);
+			if (!reviver) throw new Error("Expected a persisted reviver");
+			await reviver(ref);
+
+			expect(capturedOptions?.taskDepth).toBe(3);
+		} finally {
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("leaves isolated sessions transcript-only even when the workspace still exists", async () => {
 		// Isolated runs are never resumable: the worktree is merged + cleaned,
 		// and the parent is told messaging is impossible. A retained workspace
@@ -650,10 +795,11 @@ describe("persisted subagent revival", () => {
 			maxTokens: 8192,
 		});
 
-	/** A warm registry stub holding exactly `models`. */
+	/** A warm registry stub holding exactly `models`, whose discovery finds no other. */
 	const stubRegistry = (models: Model[]) =>
 		({
 			authStorage: {},
+			refreshInBackground: () => {},
 			awaitBackgroundRefresh: async () => {},
 			getAvailable: () => models,
 			getAll: () => models,
@@ -1219,7 +1365,11 @@ describe("persisted subagent revival", () => {
 			const ref = { ...createRef(sessionFile), parentId: parent };
 			const factory = createPersistedSubagentReviverFactory({
 				session: {
-					sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+					sessionManager: {
+						getCwd: () => cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "root-session",
+					},
 					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 					getSessionAgents: () => [],
 					model: rootModel,
@@ -1481,6 +1631,63 @@ describe("persisted subagent revival", () => {
 		expect(findRetryFallbackCandidates(context, chainKey, live, grok).map(candidate => candidate.raw)).toEqual([
 			"openai/gpt-4o-mini",
 		]);
+	});
+
+	it("keeps a named model held to its own chain after cold revival", async () => {
+		const cwd = makeTempDir("@pi-revive-named-model-");
+		const named = "anthropic/claude-opus-4";
+		const sessionFile = await createPersistedSession(cwd, false, undefined, undefined, {
+			resolvedModel: named,
+			retryFallback: { primary: named, chain: [], exclusive: true },
+		});
+		const parentSettings = Settings.isolated({ "retry.fallbackChains": { [named]: ["google/gemini-2.5-pro"] } });
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		const ref = createRef(sessionFile);
+		const reviver = await createFactory(cwd, undefined, { settings: parentSettings })(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+
+		const revivedSettings = capturedOptions?.settings;
+		if (!revivedSettings) throw new Error("Expected revived child settings");
+		const opus = buildModel({
+			provider: "anthropic",
+			id: "claude-opus-4",
+			name: "claude-opus-4",
+			api: "anthropic-messages",
+			baseUrl: "https://anthropic.example.test",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 8192,
+		});
+		const recovery = new TurnRecovery(
+			{
+				model: () => opus,
+				thinkingLevel: () => undefined,
+				sessionManager: {},
+				settings: revivedSettings,
+				modelRegistry: {
+					find: (provider: string, id: string) =>
+						provider === opus.provider && id === opus.id ? opus : undefined,
+					hasProvider: () => true,
+				},
+				configWarnings: [],
+			} as unknown as TurnRecoveryHost,
+			{
+				exclusiveRetryFallbackRole: capturedOptions?.exclusiveRetryFallbackRole,
+				deferFallbackChainValidation: true,
+			},
+		);
+		const candidates = recovery
+			.retryFallbackChainKeys(named)
+			.flatMap(role => recovery.findRetryFallbackCandidates(role, named).map(candidate => candidate.raw));
+		expect(candidates).toEqual([]);
 	});
 
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
@@ -1967,12 +2174,15 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				getAvailable: () => [],
 				find: () => agent.state.model,
 				hasConfiguredAuth: () => true,
+				// No route cools: the session's router and model-call guard read cooldowns from the registry.
+				selectorSuppression: () => undefined,
 			} as never,
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			extensionRunner: {
 				initialize: () => {},
 				onError: () => () => {},
 				hasHandlers: () => false,
+				emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
 				emit: async (event: { type: string }) => {
 					if (event.type === "session_start") hooks.sessionStart?.();
 				},
@@ -1980,6 +2190,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 					const override = await hooks.beforeAgentStart?.(session, systemPrompt);
 					return override ? { systemPrompt: override } : undefined;
 				},
+				sends: new ExtensionSendQueue(),
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async toolNames => ({ systemPrompt: buildPrompt(toolNames) }),
 		});
@@ -2002,6 +2213,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		responses: MockResponseSource,
 		hooks?: ExtensionHooks,
 		toolNames?: string[],
+		keepAlive?: boolean,
+		charter = "charter",
 	): Promise<RecordingSession> {
 		let spawned: RecordingSession | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementationOnce(async options => {
@@ -2025,37 +2238,67 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		});
 		const result = await executorModule.runSubprocess({
 			cwd,
-			agent: { name: "task", description: "test", systemPrompt: "charter", source: "bundled" },
+			agent: { name: "task", description: "test", systemPrompt: charter, source: "bundled" },
 			task: "do work",
 			index: 0,
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			// Holds no catalog: a park asks it for the model its session ran on, which this registry never held.
+			// Nor any cooldown, which the model-call guard reads from it before each request.
+			modelRegistry: {
+				refresh: async () => {},
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as unknown as ModelRegistry,
 			enableLsp: false,
 			artifactsDir: cwd,
+			keepAlive,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, result.error).toBe(0);
 		if (!spawned) throw new Error("Expected the spawn to create a session");
 		return spawned;
 	}
 
-	/** Cold-revives the parked transcript the way the Agent Hub does and returns the follow-up's request. */
-	async function reviveAndFollowUp(cwd: string, hooks?: ExtensionHooks): Promise<{ system: string[]; tools: string }> {
-		let revived: RecordingSession | undefined;
+	/** What the next cold revive created: its recording session and the working directory it was given. */
+	interface ColdRevive {
+		recording?: RecordingSession;
+		cwd?: string;
+	}
+
+	/**
+	 * Stubs the next `createAgentSession` call as a cold revive: a recording session whose prompt is the SDK's
+	 * subagent prompt builder over a fresh default block. Read the result after the revive.
+	 */
+	function stubColdRevive(hooks?: ExtensionHooks): ColdRevive {
+		const revive: ColdRevive = {};
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementationOnce(async options => {
+			revive.cwd = options!.cwd;
 			const build = options!.systemPrompt;
 			if (typeof build !== "function") throw new Error("Expected a system prompt builder");
 			// The SDK hands every rebuild's fresh default prompt to this builder.
 			const buildPrompt = (toolNames: string[]) => [build([`fresh default: ${toolNames.join(",")}`])].flat();
-			revived = createRecordingSession(options!.sessionManager!, buildPrompt, [{ content: ["follow-up"] }], hooks);
-			return { session: revived.session } as CreateAgentSessionResult;
+			const recording = createRecordingSession(
+				options!.sessionManager!,
+				buildPrompt,
+				[{ content: ["follow-up"] }],
+				hooks,
+			);
+			revive.recording = recording;
+			return { session: recording.session } as CreateAgentSessionResult;
 		});
+		return revive;
+	}
+
+	/** Cold-revives the parked transcript the way the Agent Hub does and returns the follow-up's request. */
+	async function reviveAndFollowUp(cwd: string, hooks?: ExtensionHooks): Promise<{ system: string[]; tools: string }> {
+		const revive = stubColdRevive(hooks);
 		const ref = { ...createRef(path.join(cwd, "prompt-blocks.jsonl")), id: "prompt-blocks" };
 		const reviver = await createFactory(cwd)(ref);
 		if (!reviver) throw new Error("Expected a persisted reviver");
 		const session = localSession(await reviver(ref));
 		await session.prompt("follow-up");
 		await session.waitForIdle();
+		const revived = revive.recording;
 		if (!revived) throw new Error("Expected the revive to create a session");
 		return { system: revived.requests[0]!, tools: revived.toolRequests[0]! };
 	}
@@ -2253,6 +2496,369 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		expect(warm.requests[0]).toEqual(spawned.requests.at(-1)!);
 	});
 
+	/** Count of the peer roster records `sessionManager`'s transcript holds. */
+	function rosterRecords(sessionManager: SessionManager): number {
+		return sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "custom" && entry.customType === "subagent-irc-roster").length;
+	}
+
+	// If this regresses, a subagent's transcript gains another copy of its peer roster on every prompt rebuild, or a
+	// warm revive finds no record of the roster a block showed.
+	it("records each rendered roster block in the transcript once", async () => {
+		const cwd = makeTempDir("@pi-revive-roster-records-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		const manager = spawned.session.sessionManager;
+		expect(rosterRecords(manager)).toBe(1);
+		// A rebuild that leaves the rest of the prompt unchanged keeps the roster, so it renders the same block.
+		registerPeer();
+		await spawned.session.refreshBaseSystemPrompt();
+		expect(rosterRecords(manager)).toBe(1);
+		// A rebuild whose default blocks changed catches the roster up: a new block.
+		await spawned.session.setActiveToolsByName(["read"]);
+		expect(spawned.session.systemPrompt.join("\n")).toContain("`Peer`");
+		expect(rosterRecords(manager)).toBe(2);
+		await spawned.session.refreshBaseSystemPrompt();
+		expect(rosterRecords(manager)).toBe(2);
+		// The warm revive renders a block the transcript already records.
+		const { live } = await parkAndRevive(() => {});
+		expect(rosterRecords(live.sessionManager)).toBe(2);
+	});
+
+	// If this regresses, every one-shot subagent's transcript carries a copy of each peer roster its prompt showed,
+	// which no revive ever reads.
+	it("records no roster in the transcript of a one-shot subagent", async () => {
+		const cwd = makeTempDir("@pi-one-shot-roster-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses(), undefined, undefined, false);
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		const entries = Bun.JSONL.parse(await Bun.file(path.join(cwd, "prompt-blocks.jsonl")).text());
+		expect(entries.some(entry => isRecord(entry) && entry.type === "message")).toBe(true);
+		expect(
+			entries.filter(
+				entry => isRecord(entry) && entry.type === "custom" && entry.customType === "subagent-irc-roster",
+			),
+		).toEqual([]);
+	});
+
+	// If this regresses, a subagent parked by a version that recorded no roster in its transcript comes back unable to
+	// render its prompt, or without the peers that are live now.
+	it("warm-revives a transcript that records no roster with the live registry's roster", async () => {
+		const cwd = makeTempDir("@pi-revive-unrecorded-roster-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
+		await AgentLifecycleManager.global().park("prompt-blocks");
+		// Rename the records rather than drop them, so the transcript's entry tree stays whole.
+		const sessionFile = path.join(cwd, "prompt-blocks.jsonl");
+		const recorded = await Bun.file(sessionFile).text();
+		const unrecorded = recorded.replaceAll('"customType":"subagent-irc-roster"', '"customType":"older-version"');
+		expect(unrecorded).not.toBe(recorded);
+		await Bun.write(sessionFile, unrecorded);
+
+		const { warm } = await parkAndRevive(registerPeer);
+		expect(warm.requests[0]!.join("\n")).toContain("`Peer`");
+	});
+
+	/** The spawn spec of each `session_init` the parked subagent's transcript file holds, oldest first. */
+	async function reviveRecords(cwd: string): Promise<unknown[]> {
+		const entries = Bun.JSONL.parse(await Bun.file(path.join(cwd, "prompt-blocks.jsonl")).text());
+		return entries.flatMap(entry =>
+			isRecord(entry) && entry.type === "session_init" && entry.spawnSpec !== undefined ? [entry.spawnSpec] : [],
+		);
+	}
+
+	/** The newest `session_init` the transcript at `cwd` holds. */
+	async function latestSessionInit(cwd: string): Promise<Record<string, unknown>> {
+		const entries = Bun.JSONL.parse(await Bun.file(path.join(cwd, "prompt-blocks.jsonl")).text());
+		const init = entries.findLast(entry => isRecord(entry) && entry.type === "session_init");
+		if (!isRecord(init)) throw new Error(`The transcript at ${cwd} holds no session_init`);
+		return init;
+	}
+
+	/** Rewrites the transcript at `cwd`: `edit` changes an entry in place and answers whether it changed it. */
+	async function rewriteTranscript(cwd: string, edit: (entry: Record<string, unknown>) => boolean): Promise<void> {
+		const sessionFile = path.join(cwd, "prompt-blocks.jsonl");
+		let edited = 0;
+		const lines = (await Bun.file(sessionFile).text()).split("\n").map(line => {
+			if (!line.startsWith("{")) return line;
+			const entry: unknown = JSON.parse(line);
+			if (!isRecord(entry) || !edit(entry)) return line;
+			edited++;
+			return JSON.stringify(entry);
+		});
+		expect(edited).toBeGreaterThan(0);
+		await Bun.write(sessionFile, lines.join("\n"));
+	}
+
+	/** Strips the spawn spec from the transcript at `cwd`, as a build before spawn specs wrote its transcript. */
+	async function dropSpawnSpecs(cwd: string): Promise<void> {
+		await rewriteTranscript(cwd, entry => {
+			if (entry.type !== "session_init" || entry.spawnSpec === undefined) return false;
+			delete entry.spawnSpec;
+			return true;
+		});
+	}
+
+	/**
+	 * Installs `cwd`'s persisted reviver factory as `lifecycle`'s cold-revive factory, counting the revivers asked of
+	 * it: `count` is how many cold revives the lifecycle began.
+	 */
+	function countColdRevivers(lifecycle: AgentLifecycleApi, cwd: string): { count: number } {
+		const factory = createFactory(cwd);
+		const coldRevivers = { count: 0 };
+		lifecycle.setPersistedSubagentReviverFactory(
+			async ref => {
+				coldRevivers.count++;
+				return factory(ref);
+			},
+			() => 0,
+		);
+		return coldRevivers;
+	}
+
+	/** Edits the spawn spec the transcript at `cwd` holds, as an edit to the session file would. */
+	async function editSpawnSpecs(cwd: string): Promise<void> {
+		await rewriteTranscript(cwd, entry => {
+			if (entry.type !== "session_init" || !isRecord(entry.spawnSpec)) return false;
+			const prompt = entry.spawnSpec.prompt;
+			if (!isRecord(prompt)) return false;
+			prompt.planReferencePath = "edited";
+			return true;
+		});
+	}
+
+	/**
+	 * Checks that `live`, the session the lifecycle revived, is the one `revive` stubbed, sends it a follow-up and
+	 * expects that request to replay the system prompt of `spawned`'s last request.
+	 */
+	async function expectColdReplay(revive: ColdRevive, live: AgentSession, spawned: RecordingSession): Promise<void> {
+		const cold = revive.recording;
+		if (!cold || live !== cold.session) throw new Error("Expected a revive through the lifecycle");
+		await live.prompt("follow-up");
+		await live.waitForIdle();
+		// A cold revive replays the system prompt the parked session's last request sent.
+		expect(cold.requests[0]).toEqual(spawned.requests.at(-1)!);
+	}
+
+	// If this regresses, a parked subagent keeps the inputs of its finished run in memory for as long as it stays
+	// parked, or comes back from its transcript with a prompt other than the one it was sent with, and the provider
+	// writes the whole conversation to its prompt cache again; or its transcript gains another copy of its spawn
+	// inputs every time it parks.
+	it("parks with its spawn spec in its transcript and warm-revives from it to the request it sent", async () => {
+		const cwd = makeTempDir("@pi-revive-recorded-inputs-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		await AgentLifecycleManager.global().park("prompt-blocks");
+		expect(await reviveRecords(cwd)).toHaveLength(1);
+
+		const { live, warm } = await parkAndRevive(() => {});
+		expect(warm.requests[0]).toEqual(spawned.requests.at(-1)!);
+		expect(warm.toolRequests[0]).toBe(spawned.toolRequests.at(-1)!);
+		// The spawn wrote the spec; a park writes none of its own, and the next revive reads the same one.
+		await AgentLifecycleManager.global().park("prompt-blocks");
+		expect(live.isDisposed).toBe(true);
+		expect(await reviveRecords(cwd)).toHaveLength(1);
+		const { warm: again } = await parkAndRevive(() => {});
+		expect(again.requests[0]).toEqual(spawned.requests.at(-1)!);
+		expect(again.toolRequests[0]).toBe(spawned.toolRequests.at(-1)!);
+	});
+
+	// If this regresses, a parked subagent whose run changed its settings comes back under the settings of its spawn,
+	// or that run's writes are written to its transcript, where the spawn spec deliberately keeps a credential out.
+	it("revives under the settings its run wrote, which its transcript never holds", async () => {
+		const cwd = makeTempDir("@pi-revive-changed-inputs-");
+		await spawn(cwd, subagentPrompt, spawnResponses());
+		await AgentLifecycleManager.global().park("prompt-blocks");
+		const { live } = await parkAndRevive(() => {});
+		const written = !cfgContextPromotionEnabled.get(live);
+		cfgContextPromotionEnabled.set(live, written);
+		await AgentLifecycleManager.global().park("prompt-blocks");
+		// The run's own writes live in the parked subagent's cache, not in the transcript: the spawn's spec is all it holds.
+		expect(await reviveRecords(cwd)).toHaveLength(1);
+
+		let revivedSettings: Settings | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementationOnce(async options => {
+			revivedSettings = options!.settings;
+			const revived = createRecordingSession(options!.sessionManager!, names => subagentPrompt(names, options), [
+				{ content: ["next"] },
+			]);
+			return { session: revived.session } as CreateAgentSessionResult;
+		});
+		await AgentLifecycleManager.global().ensureLive("prompt-blocks");
+		if (!revivedSettings) throw new Error("Expected a warm revive through the lifecycle");
+		expect(cfgContextPromotionEnabled.get(revivedSettings)).toBe(written);
+	});
+
+	// If this regresses, a parked subagent whose transcript holds no spawn spec (written before spawn specs, or by a
+	// seance consult) can no longer be messaged: its revive fails instead of going cold.
+	it("revives cold when its transcript holds no spawn spec", async () => {
+		const cwd = makeTempDir("@pi-revive-unrecorded-inputs-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		const lifecycle = AgentLifecycleManager.global();
+		lifecycle.setPersistedSubagentReviverFactory(createFactory(cwd), () => 0);
+		await lifecycle.park("prompt-blocks");
+		// Strip the spec rather than the whole entry, so the transcript's entry tree stays whole.
+		await dropSpawnSpecs(cwd);
+
+		const revive = stubColdRevive();
+		const live = localSession(await lifecycle.ensureLive("prompt-blocks"));
+		await expectColdReplay(revive, live, spawned);
+	});
+
+	// If this regresses, a host that hands each call its own cold reviver instead of installing one for the process
+	// (ACP) can no longer message a parked subagent whose transcript holds no spawn spec: the cold revive after
+	// the warm one finds "no reviver registered".
+	it("revives cold through the caller's reviver when its transcript holds no spawn spec", async () => {
+		const cwd = makeTempDir("@pi-revive-unrecorded-inputs-per-call-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		const lifecycle = AgentLifecycleManager.global();
+		await lifecycle.park("prompt-blocks");
+		await dropSpawnSpecs(cwd);
+
+		const revive = stubColdRevive();
+		// No factory for the process, as under ACP: the call brings its own.
+		const live = localSession(await lifecycle.ensureLive("prompt-blocks", { reviverFactory: createFactory(cwd) }));
+		await expectColdReplay(revive, live, spawned);
+	});
+
+	// If this regresses, a subagent parked by a build before spawn specs — its revive inputs in a
+	// `subagent-revive-state` custom entry, its `session_init` without a spawn spec — can no longer be woken by
+	// the build that reads spawn specs: its warm revive asks for a spec the transcript does not hold, and the
+	// cold revive that answers it must rebuild the subagent from the `session_init` the older build wrote.
+	it("revives a transcript an older build wrote, warm then cold, from its session_init", async () => {
+		const cwd = makeTempDir("@pi-revive-older-build-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		const lifecycle = AgentLifecycleManager.global();
+		const coldRevivers = countColdRevivers(lifecycle, cwd);
+		// The record as the older build left it: its revive inputs in a custom entry no reader of this build has.
+		spawned.session.sessionManager.appendCustomEntry("subagent-revive-state", {
+			options: { modelRole: "default" },
+			prompt: { id: "prompt-blocks", agentSystemPrompt: "charter" },
+			wake: { id: "prompt-blocks" },
+			generation: 1,
+		});
+		await lifecycle.park("prompt-blocks");
+		await dropSpawnSpecs(cwd);
+		expect(await reviveRecords(cwd)).toEqual([]);
+
+		// Woken: the warm revive finds no spec of its park and the lifecycle revives it cold, from the session_init.
+		const warm = stubColdRevive();
+		const revived = localSession(await lifecycle.ensureLive("prompt-blocks"));
+		await expectColdReplay(warm, revived, spawned);
+		expect(coldRevivers.count).toBe(1);
+
+		// And the same transcript revives cold on its own, as the Agent Hub revives a transcript of an ended process.
+		await lifecycle.park("prompt-blocks");
+		expect((await reviveAndFollowUp(cwd)).system).toEqual(spawned.requests.at(-1)!);
+		expect(await reviveRecords(cwd)).toEqual([]);
+	});
+
+	// If this regresses, a warm revive that fails before it builds the session (a `task.agentAccountPools` that does
+	// not validate, a roster scan or an MCP follow that throws) leaves the transcript it reopened open: the store of
+	// its older entries keeps a descriptor and its disk under the temporary directory until a collection, so a host
+	// whose revives keep failing runs out of descriptors or disk.
+	it.skipIf(!HAS_PROC_FD)(
+		"closes the transcript it reopened when a warm revive fails before building the session",
+		async () => {
+			const cwd = makeTempDir("@pi-revive-early-failure-");
+			const tmp = fs.realpathSync(makeTempDir("@pi-revive-early-failure-tmp-"));
+			const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+			// A compaction past two large turns: reopening the transcript puts those turns in a store under os.tmpdir().
+			const body = "x".repeat(4096);
+			const manager = spawned.session.sessionManager;
+			manager.appendMessage({ role: "user", content: [{ type: "text", text: `older ${body}` }], timestamp: 1 });
+			manager.appendMessage({ role: "user", content: [{ type: "text", text: `old ${body}` }], timestamp: 2 });
+			const keep = manager.appendMessage({ role: "user", content: [{ type: "text", text: "keep" }], timestamp: 3 });
+			manager.appendCompaction(`summary ${body}`, undefined, keep, 1000);
+			const lifecycle = AgentLifecycleManager.global();
+			await lifecycle.park("prompt-blocks");
+
+			vi.spyOn(os, "tmpdir").mockReturnValue(tmp);
+			const open = SessionManager.open.bind(SessionManager);
+			const reopened: { manager: SessionManager; descriptors: string[] }[] = [];
+			vi.spyOn(SessionManager, "open").mockImplementation(async (...args) => {
+				const opened = await open(...args);
+				// Held here, so a collection cannot close what the revive leaves open.
+				reopened.push({ manager: opened, descriptors: descriptorsUnder(tmp) });
+				return opened;
+			});
+			vi.spyOn(accountPoolsModule, "validateAgentAccountPools").mockImplementation(() => {
+				throw new Error("task.agentAccountPools does not validate");
+			});
+			await expect(lifecycle.ensureLive("prompt-blocks")).rejects.toThrow(
+				"task.agentAccountPools does not validate",
+			);
+			expect({
+				reopened: reopened.length,
+				storeOpenAtReopen: (reopened[0]?.descriptors.length ?? 0) > 0,
+				descriptorsAfterFailure: descriptorsUnder(tmp),
+			}).toEqual({ reopened: 1, storeOpenAtReopen: true, descriptorsAfterFailure: [] });
+		},
+	);
+
+	// If this regresses, a parked subagent whose transcript no longer holds the spawn spec its park knows (an edit of
+	// the session file, a transcript rolled back to an older copy) comes back warm on a spec its park never saw,
+	// paired with the model and the settings writes that park kept.
+	it("revives cold when its transcript's spawn spec is not the one its park wrote", async () => {
+		const cwd = makeTempDir("@pi-revive-dropped-inputs-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		const lifecycle = AgentLifecycleManager.global();
+		const coldRevivers = countColdRevivers(lifecycle, cwd);
+		const { live } = await parkAndRevive(() => {});
+		cfgContextPromotionEnabled.set(live, !cfgContextPromotionEnabled.get(live));
+		await lifecycle.park("prompt-blocks");
+		await editSpawnSpecs(cwd);
+		expect(await reviveRecords(cwd)).toHaveLength(1);
+
+		const revive = stubColdRevive();
+		const revived = localSession(await lifecycle.ensureLive("prompt-blocks"));
+		await expectColdReplay(revive, revived, spawned);
+		expect(coldRevivers.count).toBe(1);
+	});
+
+	// If this regresses, a subagent whose transcript holds another subagent's spawn spec comes back as that other
+	// subagent: on its spec, with its prompt and its tools. A transcript holds one only before its own newest
+	// session_init: a seance fork keeps its source's session_init only as an inert `source_session_init` entry
+	// (`SessionManager.forkFrom`), a `/tan` clone's plain fork keeps its source's and appends its own after it, the
+	// own one a consult or a clone writes holds no spawn spec, and every later session_init copies the newest. So a
+	// revive reads the newest session_init, never an older one's spec.
+	it("revives as itself, never from another subagent's spawn spec its transcript holds", async () => {
+		const sourceCwd = makeTempDir("@pi-revive-foreign-source-");
+		await spawn(sourceCwd, subagentPrompt, spawnResponses(), undefined, undefined, undefined, "source charter");
+		await AgentLifecycleManager.global().park("prompt-blocks");
+		const sourceInit = await latestSessionInit(sourceCwd);
+		const sourceSpec = sourceInit.spawnSpec;
+		if (!isRecord(sourceSpec)) throw new Error("Expected the source subagent's spawn spec");
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.global().unregister("prompt-blocks");
+
+		const cwd = makeTempDir("@pi-revive-foreign-inputs-");
+		const spawned = await spawn(cwd, subagentPrompt, spawnResponses());
+		const lifecycle = AgentLifecycleManager.global();
+		const coldRevivers = countColdRevivers(lifecycle, cwd);
+		const manager = spawned.session.sessionManager;
+		const own = extractSessionInit(manager.getEntries());
+		if (!own) throw new Error("Expected the subagent's own session_init");
+		// The source's session_init as a plain fork keeps it, and as a seance fork keeps it inert.
+		manager.appendSessionInit({
+			systemPrompt: sourceInit.systemPrompt as string[],
+			task: sourceInit.task as string,
+			tools: sourceInit.tools as string[],
+			spawnSpec: sourceSpec as unknown as SubagentSpawnSpec,
+		});
+		manager.appendCustomEntry("source_session_init", sourceInit);
+		// Then its own, newest and without a spawn spec, as a seance consult's or a `/tan` clone's spawn writes it.
+		manager.appendSessionInit({ ...own, spawnSpec: undefined });
+		await lifecycle.park("prompt-blocks");
+		// The newest spec the transcript holds is the source's: a revive that took it would come back as the source.
+		expect((await reviveRecords(cwd)).at(-1)).toEqual(sourceSpec);
+
+		// The newest session_init holds no spec, so the warm revive goes cold, and the cold revive replays its own prompt.
+		const revive = stubColdRevive();
+		const revived = localSession(await lifecycle.ensureLive("prompt-blocks"));
+		await expectColdReplay(revive, revived, spawned);
+		expect(revive.cwd).toBe(cwd);
+		expect(coldRevivers.count).toBe(1);
+	});
+
 	it("replays the base a before_agent_start override was built from when the base rebuilds in the request window", async () => {
 		const cwd = makeTempDir("@pi-revive-override-window-");
 		let batch = 1;
@@ -2336,12 +2942,18 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			index: 0,
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			// Holds no catalog: a park asks it for the model its session ran on, which this registry never held.
+			// Nor any cooldown, which the model-call guard reads from it before each request.
+			modelRegistry: {
+				refresh: async () => {},
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as unknown as ModelRegistry,
 			enableLsp: false,
 			sessionFile: parentFile,
 			artifactsDir: childrenDir,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, result.error).toBe(0);
 
 		const restored = new AgentRegistry();
 		await registerPersistedSubagents(restored, parentFile);
@@ -2477,5 +3089,171 @@ describe("buildWakeRelayBody", () => {
 			await expect(reviver(ref)).rejects.toThrow(/no persisted session contract/);
 			expect(await Bun.file(sessionFile).text()).toBe(withoutInit);
 		});
+	});
+
+	it("stops the depth walk at any unregistered family root, not just the literal MAIN_AGENT_ID", async () => {
+		AgentRegistry.resetGlobalForTests();
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TASK_AGENT], projectAgentsDir: null });
+		const cwd = makeTempDir("@pi-revive-acp-depth-");
+		const mainChildFile = await createPersistedSession(cwd);
+		const acpChildFile = await createPersistedSession(cwd);
+		const acpGrandchildFile = await createPersistedSession(cwd);
+		const capturedDepths: Record<string, number> = {};
+		const revivedSessions: Record<string, ToolSession> = {};
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const agentId = options?.agentId ?? "?";
+			capturedDepths[agentId] = options?.taskDepth ?? -1;
+			// A full `ToolSession`, not just the constructor args the mock
+			// received: `resolveEffectiveSubagentPolicy` below reads the
+			// revived session's OWN `taskDepth` field, exactly like the real
+			// spawn-preflight path does, so this proves the depth cold revival
+			// computed actually gates that agent's own descendant spawns —
+			// not merely that some number was passed to `createAgentSession`.
+			const session = {
+				...createRevivedSession([]).session,
+				cwd,
+				hasUI: false,
+				taskDepth: options?.taskDepth ?? 0,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: Settings.isolated({ "task.maxRecursionDepth": 2 }),
+			} as unknown as AgentSession;
+			revivedSessions[agentId] = session as unknown as ToolSession;
+			return { session } as CreateAgentSessionResult;
+		});
+
+		// Direct child of the literal "Main" root (`createRef` defaults `parentId` to `MAIN_AGENT_ID`).
+		const mainRef = createRef(mainChildFile);
+		const mainReviver = await createFactory(cwd)(mainRef);
+		if (!mainReviver) throw new Error("Expected a persisted reviver");
+		await mainReviver(mainRef);
+
+		// Direct child of an ACP top-level session id — never itself an AgentRef
+		// (only subagents/advisors are registered), matching main.ts's `acp:<session-id>`.
+		const acpRootId = "acp:test-session";
+		const acpChildRef: AgentRef = { ...createRef(acpChildFile), id: "AcpChild", parentId: acpRootId };
+		AgentRegistry.global().register({
+			id: acpChildRef.id,
+			displayName: acpChildRef.displayName,
+			kind: "sub",
+			parentId: acpRootId,
+			session: null,
+			sessionFile: acpChildFile,
+			status: "parked",
+		});
+		const acpFactory = createFactory(cwd, undefined, { rootAgentId: acpRootId });
+		const acpChildReviver = await acpFactory(acpChildRef);
+		if (!acpChildReviver) throw new Error("Expected a persisted reviver");
+		await acpChildReviver(acpChildRef);
+
+		// Grandchild: parented to the ACP-rooted direct child, not to the ACP
+		// root itself — must land one level deeper than its parent, exactly
+		// like a MAIN_AGENT_ID-rooted grandchild would.
+		const acpGrandchildRef: AgentRef = {
+			...createRef(acpGrandchildFile),
+			id: "AcpGrandchild",
+			parentId: acpChildRef.id,
+		};
+		const acpGrandchildReviver = await acpFactory(acpGrandchildRef);
+		if (!acpGrandchildReviver) throw new Error("Expected a persisted reviver");
+		await acpGrandchildReviver(acpGrandchildRef);
+
+		expect(capturedDepths["persisted-restricted"]).toBe(1);
+		expect(capturedDepths.AcpChild).toBe(1);
+		expect(capturedDepths.AcpGrandchild).toBe(2);
+
+		// The consumer-visible contract these depths exist to protect: a direct
+		// ACP child (depth 1, below the default max of 2) can still spawn its
+		// own child through the SAME effective-policy path a real `task` tool
+		// call resolves against, while THAT child's own child (depth 2, at the
+		// max) is refused. Asserting on `capturedDepths` alone would keep
+		// passing even if this wiring broke — the depth computed at revival
+		// time never actually reached the gate a real spawn checks.
+		await expect(
+			resolveEffectiveSubagentPolicy({
+				session: revivedSessions.AcpChild,
+				invocationKind: "task",
+				assignment: "spawn a further child",
+			}),
+		).resolves.toMatchObject({ agentName: "task" });
+		await expect(
+			resolveEffectiveSubagentPolicy({
+				session: revivedSessions.AcpGrandchild,
+				invocationKind: "task",
+				assignment: "spawn a further child",
+			}),
+		).rejects.toThrow("Cannot spawn another agent at task depth 2; maximum depth is 2.");
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("counts an unregistered intermediate parent toward revive depth instead of treating it as the root", async () => {
+		// A parent whose own persisted scan skipped registering it (an
+		// incomplete mid-spawn stub the scan recurses past without adding to
+		// the registry — see registerPersistedSubagentsFromDir's
+		// `metadata.incomplete` branch) still occupied a real generation in
+		// the family tree. `registry.get(parentId)` returning nothing for
+		// that id must not be conflated with reaching the family root the
+		// way an ACP top-level id correctly is: the walk has to count that
+		// gap before giving up, or a descendant beneath a never-registered
+		// stub silently skips a depth level and can out-spawn
+		// `task.maxRecursionDepth`.
+		AgentRegistry.resetGlobalForTests();
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TASK_AGENT], projectAgentsDir: null });
+		const cwd = makeTempDir("@pi-revive-missing-parent-depth-");
+		const grandchildFile = await createPersistedSession(cwd);
+		const capturedDepths: Record<string, number> = {};
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedDepths[options?.agentId ?? "?"] = options?.taskDepth ?? -1;
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		const rootId = "acp:missing-parent-root";
+		// "UnregisteredStub" is never registered: it stands in for the
+		// incomplete session file the scan skipped, unlike the sibling test's
+		// `acpChildRef`, which IS registered.
+		const grandchildRef: AgentRef = { ...createRef(grandchildFile), id: "Grandchild", parentId: "UnregisteredStub" };
+		const factory = createFactory(cwd, undefined, { rootAgentId: rootId });
+		const reviver = await factory(grandchildRef);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+		await reviver(grandchildRef);
+
+		// 1 (self) + 1 for the unregistered stub the walk must still count,
+		// not 1: the old depth-1 result is exactly what let a revived agent
+		// below a mid-spawn stub spawn one level deeper than its real
+		// position in the persisted tree allows.
+		expect(capturedDepths.Grandchild).toBe(2);
+		AgentRegistry.resetGlobalForTests();
+	});
+
+	it("strips the collision-disambiguating owner qualifier from parentTaskPrefix while keeping the registry key qualified", async () => {
+		const cwd = makeTempDir("@pi-revive-qualified-prefix-");
+		const sessionFile = await createPersistedSession(cwd);
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+		});
+
+		// Mirrors `registerPersistedSubagentsFromDir`'s collision handling: two
+		// unrelated ACP sessions each persisted a child named "Worker", so the
+		// second one's registry key is `qualifyPersistedAgentId(owner, "Worker")`.
+		const ownerId = "AcpSessionB";
+		const bareId = "Worker";
+		const ref: AgentRef = {
+			...createRef(sessionFile),
+			id: qualifyPersistedAgentId(ownerId, bareId),
+			parentId: ownerId,
+		};
+		const reviver = await createFactory(cwd)(ref);
+		if (!reviver) throw new Error("Expected a persisted reviver");
+		await reviver(ref);
+
+		// The registry key stays qualified (needed for lookup/CAS on `ref.id`),
+		// but the naming basis handed to `AgentOutputManager` for any FUTURE
+		// descendant this revived agent spawns must be the bare id — otherwise
+		// `runSubprocess` writes descendants under an `${ownerId}/`-prefixed
+		// directory the persisted-agent scan never looks inside.
+		expect(capturedOptions?.agentId).toBe(qualifyPersistedAgentId(ownerId, bareId));
+		expect(capturedOptions?.parentTaskPrefix).toBe(bareId);
 	});
 });

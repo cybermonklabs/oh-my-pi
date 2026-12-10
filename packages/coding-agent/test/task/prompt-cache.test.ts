@@ -706,8 +706,8 @@ describe("task sibling prompt-cache routing", () => {
 			// unopted, and both siblings must land on the same family key.
 			const childA = childFor(requests[0]?.sessionId);
 			const childB = childFor(requests[1]?.sessionId);
-			childA.agent.setModel(optedModel);
-			childB.agent.setModel(optedModel);
+			await childA.setModelTemporary(optedModel);
+			await childB.setModelTemporary(optedModel);
 			await childA.agent.prompt("Continue on the fallback lane.");
 			await childB.agent.prompt("Continue on the fallback lane.");
 			expect(requests).toHaveLength(4);
@@ -744,7 +744,7 @@ describe("task sibling prompt-cache routing", () => {
 			expect(requests[5]?.wireKey).toBe(requests[5]?.sessionId);
 			expect(requests[5]?.sessionId).not.toBe("parent-lineage-empty");
 			const childC = childFor(requests[5]?.sessionId);
-			childC.agent.setModel(optedModel);
+			await childC.setModelTemporary(optedModel);
 			await childC.agent.prompt("Continue on the fallback lane.");
 			expect(requests).toHaveLength(7);
 			expect(requests[6]?.cacheKey).toBeUndefined();
@@ -886,16 +886,16 @@ describe("task sibling prompt-cache routing", () => {
 			});
 			sessions.push(session);
 			await session.agent.prompt("Review first.");
-			session.agent.setModel(luna);
+			await session.setModelTemporary(luna);
 			await session.agent.prompt("Review second.");
 			session.agent.promptCacheKey = undefined;
 			await session.agent.prompt("Review third.");
-			session.agent.setModel(muse);
+			await session.setModelTemporary(muse);
 			await session.agent.prompt("Review fourth.");
 			const fallback = await session.agent.streamFn(luna, { messages: [] }, { sessionId: "fallback-conversation" });
 			await fallback.result();
 			session.agent.promptCacheKey = "explicit-child";
-			session.agent.setModel(luna);
+			await session.setModelTemporary(luna);
 			await session.agent.prompt("Review fifth.");
 			const explicit = await session.agent.streamFn(
 				luna,
@@ -978,7 +978,7 @@ describe("task sibling prompt-cache routing", () => {
 			// still reads the stash (the header copy was never seeded for the
 			// unopted initial model), so this guard passes before and after the
 			// fix and proves the family key reaches the wire at all.
-			child.agent.setModel(optedModel);
+			await child.setModelTemporary(optedModel);
 			await child.prompt("Continue on the fallback lane.");
 			expect(requests).toHaveLength(2);
 			expect(requests[1]?.cacheKey).toBe("parent-lineage:task");
@@ -1093,7 +1093,7 @@ describe("task sibling prompt-cache routing", () => {
 			// still finds it — the child's header copy was never seeded, so this
 			// guard reads the stash itself.
 			expect(await child.switchSession(childFile)).toBe(true);
-			child.agent.setModel(optedModel);
+			await child.setModelTemporary(optedModel);
 			await child.prompt("Continue after the reload.");
 			expect(requests.at(-1)?.cacheKey).toBe("parent-lineage:task");
 			expect(requests.at(-1)?.wireKey).toBe("parent-lineage:task");
@@ -1103,7 +1103,7 @@ describe("task sibling prompt-cache routing", () => {
 			// reach the wire on this still-opted request.
 			expect(await child.switchSession(altFile, { onCwdChange: async () => true })).toBe(true);
 			expect(child.sessionManager.getSessionFile()).toBe(altFile);
-			child.agent.setModel(optedModel);
+			await child.setModelTemporary(optedModel);
 			expect(child.agent.state.model?.id).toBe("gpt-6-luna");
 			await child.prompt("Review the alternate session.");
 			expect(requests.at(-1)?.cacheKey).toBeUndefined();
@@ -1148,7 +1148,7 @@ describe("task sibling prompt-cache routing", () => {
 			await movedChild.sessionManager.moveTo(movedCwd, directory.join("moved-sessions"));
 			expect(movedChild.sessionManager.getSessionFile()).not.toBe(movedFile);
 			expect(fs.existsSync(movedFile)).toBe(false);
-			movedChild.agent.setModel(optedModel);
+			await movedChild.setModelTemporary(optedModel);
 			await movedChild.prompt("Continue after the move.");
 			expect(requests.at(-1)?.cacheKey).toBeUndefined();
 			expect(requests.at(-1)?.wireKey).toBe(requests.at(-1)?.sessionId);
@@ -1182,7 +1182,7 @@ describe("task sibling prompt-cache routing", () => {
 			}
 			expect(rolledChild.sessionManager.getSessionFile()).toBe(rolledFile);
 			expect(rolledChild.sessionManager.getTaskSiblingCandidate()).toBe("parent-lineage:task");
-			rolledChild.agent.setModel(optedModel);
+			await rolledChild.setModelTemporary(optedModel);
 			await rolledChild.prompt("Continue after the rolled-back move.");
 			expect(requests.at(-1)?.cacheKey).toBe("parent-lineage:task");
 			expect(requests.at(-1)?.wireKey).toBe("parent-lineage:task");
@@ -1231,7 +1231,7 @@ describe("task sibling prompt-cache routing", () => {
 			// The conversation never moved: the stash must come back with the
 			// restored snapshot and still feed the first eligible request.
 			expect(child.sessionManager.getTaskSiblingCandidate()).toBe("parent-lineage:task");
-			child.agent.setModel(optedModel);
+			await child.setModelTemporary(optedModel);
 			await child.prompt("Continue after the rolled-back move.");
 			expect(requests.at(-1)?.cacheKey).toBe("parent-lineage:task");
 			expect(requests.at(-1)?.wireKey).toBe("parent-lineage:task");
@@ -1281,7 +1281,7 @@ describe("task sibling prompt-cache routing", () => {
 			// The runtime fallback walk onto the opted Go lane after revival:
 			// this first eligible request must find the pending candidate and
 			// promote it into the persisted header.
-			revived.agent.setModel(optedModel);
+			await revived.setModelTemporary(optedModel);
 			await revived.prompt("Continue on the fallback lane after revival.");
 			expect(requests).toHaveLength(2);
 			expect(requests[1]?.cacheKey).toBe("parent-lineage:task");

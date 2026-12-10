@@ -84,6 +84,7 @@ import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer
 import type { CodeReviewAnnotation, TextReviewAnnotation } from "@oh-my-pi/pi-tui/overlays/annotation-types";
 export type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
 import type { ModelRegistry } from "../../config/model-registry";
+import type { BlockedKind } from "../../utils/run-status";
 import type { EditToolDetails } from "@oh-my-pi/pi-tui/tools/edit";
 import type { PythonResult } from "../../eval/py/executor";
 import type { BashResult } from "../../exec/bash-executor";
@@ -97,7 +98,7 @@ import type { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
-import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
+import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
@@ -221,6 +222,18 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	timeout?: number;
+	/**
+	 * How a surface that reports run state classifies the wait this dialog opens. A dialog's method
+	 * only implies it — an approval a host without an approval dialog raises as a `select` reads as
+	 * a question — so a caller that knows it asks to approve an operation says so here.
+	 */
+	waitKind?: BlockedKind;
+	/**
+	 * The tool call this dialog was raised for, if any. It travels with the wait the dialog opens,
+	 * so a surface tracking that call knows when its own dialog settles instead of inferring it
+	 * from another dialog's words; a host may also use it to place the dialog beside the call.
+	 */
+	toolCallId?: string;
 	/** Invoked when the UI times out while waiting for a selection/input */
 	onTimeout?: () => void;
 	/** Invoked when the UI-managed timeout countdown starts */
@@ -280,6 +293,12 @@ export interface ExtensionCustomOptions {
 	onHandle?: (handle: OverlayHandle) => void;
 	/** Abort the custom UI and reject its promise. */
 	signal?: AbortSignal;
+	/**
+	 * How a surface that reports run state classifies the wait this dialog opens, as on
+	 * {@link ExtensionUIDialogOptions.waitKind}. A custom component carries no title and no method
+	 * that implies one, so a component asking to approve an operation says so here.
+	 */
+	waitKind?: BlockedKind;
 }
 
 /** Wrap the current autocomplete provider with additional behavior (pi-compatible). */
@@ -541,6 +560,12 @@ export interface CompactOptions {
 	 * skipped, so the switch does not land on a placeholder summary.
 	 */
 	readerModel?: Model;
+	/**
+	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction; unset for
+	 * compactions the session starts. It changes no behaviour: no input of either origin ends the session's
+	 * cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 */
+	origin?: InputOrigin;
 }
 
 /**
@@ -560,7 +585,7 @@ export interface CompactOptions {
 export interface ExtensionModelQuery {
 	/** Authenticated models available this session (the same set `--model` selection sees). */
 	list(): Model[];
-	/** The current session model, if one is set. */
+	/** The route serving the session now (it can differ from the requested model while that model cools). */
 	current(): Model | undefined;
 	/**
 	 * Resolve a model string (`provider/id`, bare id) or role alias (`@slow`, a
@@ -575,6 +600,33 @@ export interface ExtensionModelQuery {
 	 * identity. Compare it; do not persist it (the vocabulary tracks new releases).
 	 */
 	family(model: Model): string;
+	/**
+	 * Records a failure of `model` that Oh My Pi did not classify itself (for example a content filter
+	 * that ended a reply after it sent text), and makes no switch: the model's route (its
+	 * `provider/id` with its `@upstream`) cools until `options.untilMs`, else for the backoff
+	 * `options.reason` reads as (5 minutes when it names no known limit), and a longer cooldown the
+	 * route already has stands. The session's next run chooses its route by the one rule: the next
+	 * model of its chain that is not cooling, and its own model again once that cooldown ends. The
+	 * record is the session's (shared with its subagents and written to its transcript), so an
+	 * extension keeps no clock of its own. Returns the cooldown's end (epoch ms).
+	 */
+	recordFailure(model: Model, options: ExtensionModelFailure): number;
+	/**
+	 * When the cooldown of `model` ends (epoch ms), or undefined while none runs: the cooldown its
+	 * route has, and for an OpenAI model (or one whose family the catalog cannot tell) the session
+	 * tree's `cyber_policy` hold, whichever ends later. No run sends a request to `model` before then.
+	 * A walk-only cooldown (a usage limit of a model that has no other candidate) is not one: a session
+	 * that asks for the model still sends to it.
+	 */
+	cooldownUntil(model: Model): number | undefined;
+}
+
+/** What {@link ExtensionModelQuery.recordFailure} records beyond the model that failed. */
+export interface ExtensionModelFailure {
+	/** Why the model failed: its error text, or the extension's own classification of the reply. */
+	reason: string;
+	/** When the cooldown ends (epoch ms); without it, the backoff `reason` reads as. */
+	untilMs?: number;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */
@@ -770,8 +822,8 @@ export interface ExtensionLiveStartOptions {
 export interface ExtensionLiveSession {
 	/** SDP answer to apply to the extension's peer. */
 	sdpAnswer: string;
-	/** Voice in use. */
-	voice: string;
+	/** Voice in use; none on GPT-Live's API (`live.provider: openai`), which gets no voice from omp. */
+	voice?: string;
 	/**
 	 * Ends the session; resolves once it has stopped. Safe to call repeatedly. The host has no media
 	 * peer, so it never sees the extension's peer go away: call this when that peer disconnects
@@ -779,6 +831,22 @@ export interface ExtensionLiveSession {
 	 * call stays open and the TUI keeps its live visualizer up.
 	 */
 	stop(): Promise<void>;
+}
+
+export interface WithdrawnQueuedInput {
+	readonly tag: string;
+	readonly queue: "steering" | "followUp" | "aside";
+	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
+	/** Absent when the input was still being admitted. */
+	readonly message?: AgentMessage;
+	readonly companions: readonly AgentMessage[];
+}
+
+export interface WithdrawQueuedResult {
+	/** Removed inputs in queue order. */
+	readonly withdrawn: readonly WithdrawnQueuedInput[];
+	/** Matching tags held by a run. Opening inputs and live steering already sent are taken with either option. */
+	readonly taken: readonly string[];
 }
 
 export interface ExtensionContext {
@@ -812,6 +880,8 @@ export interface ExtensionContext {
 	abort(): void;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
+	/** Remove tagged inputs still waiting. With `forInterrupt`, call `abort()` in the same synchronous turn. */
+	withdrawQueued?: (tags: readonly string[], options?: { readonly forInterrupt?: boolean }) => WithdrawQueuedResult;
 	/** Gracefully shutdown and exit. */
 	shutdown(): void;
 	/**
@@ -823,11 +893,19 @@ export interface ExtensionContext {
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
+	 * Pass `input.origin: "outside"` only when the answer relays a person's pick; an extension's own answer
+	 * leaves it unset. The approval or refinement the answer starts carries it, and it changes no behaviour:
+	 * no input of either origin ends the session's `cyber_policy` hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
 	 * False when that review is not open, the choice is disabled or missing its feedback,
 	 * `input.role` names no selectable tier or accompanies a non-approval choice, or the
 	 * mode has no plan review.
 	 */
-	resolvePlanReview(reviewId: string, choice: PlanReviewChoice, input?: { feedback?: string; role?: string }): boolean;
+	resolvePlanReview(
+		reviewId: string,
+		choice: PlanReviewChoice,
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
+	): boolean;
 	/**
 	 * The open interactive plan review still awaiting an answer, as `plan_review_requested` reported it,
 	 * or `undefined`. Lets an extension that loaded or reconnected after the event answer the review.
@@ -1196,12 +1274,16 @@ export interface AfterProviderResponseEvent extends ProviderResponseMetadata {
 
 /**
  * Fired before an ordinary prompt or an actually dequeued user-containing batch reaches the provider
- * (`reason: "prompt"`), and once with an empty `prompt` when a parked subagent is revived
- * (`reason: "revive"`, result discarded).
+ * (`reason: "prompt"`); once with an empty `prompt` when a parked subagent is revived
+ * (`reason: "revive"`, result discarded); and with an empty `prompt` before a run that a message starts
+ * rather than a prompt: an agent-attributed custom message that triggers a turn, an IRC wake, a background
+ * result, or agent messages alone that start a run, and before a run that goes on with the conversation after
+ * the turn that prepared it ended, such as a manual retry (`reason: "wake"`: `systemPrompt` governs that run,
+ * `message` is ignored).
  */
 export interface BeforeAgentStartEvent {
 	type: "before_agent_start";
-	reason: "prompt" | "revive";
+	reason: "prompt" | "revive" | "wake";
 	/** Already-transformed text; queued batches join user messages with two newlines, excluding agent companions. */
 	prompt: string;
 	/** Already-normalized user images in delivery order. */
@@ -1409,7 +1491,10 @@ export interface UserPythonEvent {
 // Input Events
 // ============================================================================
 
-/** Fired when the user submits input (interactive mode only). */
+/**
+ * Fired when input is submitted: typed into the interactive TUI (`interactive`), sent as an RPC prompt
+ * (`rpc`), or run by an extension through `sendUserInput` (`extension`).
+ */
 export interface InputEvent {
 	type: "input";
 	text: string;
@@ -1825,6 +1910,56 @@ export type ExtensionServiceTier<Family extends ServiceTierFamily> = Family exte
 		? "flex" | "priority"
 		: ServiceTier;
 
+/** An agent registry entry visible to an extension. */
+export interface ExtensionAgentInfo {
+	/**
+	 * Registry id. Usually the agent's name; when that name is already
+	 * registered to another agent (another session's in this process, or this
+	 * session's own from an earlier transcript), the agent is registered under
+	 * a qualified id (`<parent id>/<name>`) instead.
+	 */
+	id: string;
+	status: "running" | "idle" | "parked" | "aborted";
+	kind: "main" | "sub" | "advisor";
+	sessionFile?: string;
+}
+
+/**
+ * Named registry agents available to an extension, scoped to the calling
+ * session: its own agent and that agent's registry descendants, including
+ * persisted children of the session's earlier transcripts (after `/new` or
+ * `ctx.switchSession()`). Agents of other sessions in the same process (ACP
+ * hosts several) are never visible, whatever id is passed.
+ */
+export interface ExtensionAgentsApi {
+	/** Snapshot of the agents visible to this session. */
+	list(): ExtensionAgentInfo[];
+	/**
+	 * Look up a visible agent by registry id or by name. A name resolves to
+	 * this session's own agent even when it is registered under a qualified
+	 * id, preferring the one backed by the session's current transcript over a
+	 * same-named agent from an earlier transcript. Returns `undefined` when no
+	 * visible agent matches.
+	 */
+	get(id: string): ExtensionAgentInfo | undefined;
+	/**
+	 * Revive a parked, idle or killed (`aborted`) agent to a live session, resolving `id` as {@link get}
+	 * does (preferring agents under `parentSessionFile` when that is this
+	 * session's own transcript). When `parentSessionFile` is this session's own
+	 * current transcript and `id` resolves to no visible agent, or only to one
+	 * from an earlier transcript, first rescan the persisted subagent
+	 * transcripts under it. Another session's transcript is never scanned.
+	 * Resolves when the agent is live; rejects when the agent is not visible to
+	 * this session, or with the underlying error if no ref or reviver exists.
+	 */
+	ensureLive(id: string, options?: { parentSessionFile?: string }): Promise<ExtensionAgentInfo>;
+	/**
+	 * Deliver a follow-up turn to a visible live/revivable agent, resolved as
+	 * {@link get} does, without going through the hub UI.
+	 */
+	prompt(id: string, text: string, options?: { deliverAs?: "steer" | "followUp" }): Promise<void>;
+}
+
 /**
  * What holds a keyboard chord, as reported by {@link ExtensionAPI.getShortcutConflict}.
  *
@@ -1863,6 +1998,9 @@ export interface ExtensionAPI {
 
 	/** Injected pi-coding-agent exports for accessing SDK utilities */
 	pi: typeof PiCodingAgent;
+
+	/** Named registry agents visible to this session. */
+	agents: ExtensionAgentsApi;
 
 	// =========================================================================
 	// Event Subscription
@@ -2131,19 +2269,51 @@ export interface ExtensionAPI {
 	 * an internal continuation that consumes the message on the next turn.
 	 *
 	 * `deliverAs: "aside"` injects the message at the next agent step boundary without interrupting
-	 * the in-flight tool batch; when the session is idle it starts a turn regardless of `triggerTurn`
-	 * (plan mode folds it into context instead).
+	 * the in-flight tool batch; when the session is idle it starts a turn (plan mode, or a user
+	 * interrupt's auto-resume suppression, folds it into context instead). With `triggerTurn: true`,
+	 * an aside no running turn consumes still starts a turn in plan mode and under that suppression;
+	 * only a user interrupt after the send folds it.
+	 *
+	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
+	 * harness on their behalf). Unset, the message counts as made inside the session. It changes no
+	 * behaviour: no message of either origin ends the session's cyber-policy hold, which ends only at its
+	 * deadline (`retry.cyberPolicyCooldownMs`). An omp without the option ignores it.
+	 *
+	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
+	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every
+	 * model cooling past `retry.maxDelayMs`, no model it may use, or the `fail-closed` usage reserve policy refusing
+	 * it before it starts), with a `ModelCooldownError` (`session/model-router`) whose `stop` has `code`, `retryable`,
+	 * `route`, `reason` and, for a cooldown, `retryAtMs`. The message then stays in the
+	 * session for the next turn. A stop that ended another run while this send was prepared is not its result.
+	 * The host reports a failed send too, so a caller that does not await loses nothing. A send made while
+	 * startup or `/reload-plugins` discovery runs (from a `session_start` or `resources_discover` handler) is
+	 * held until those handlers return, so it resolves once accepted; only the host reports how it ends.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
-	): void;
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+			origin?: InputOrigin;
+		},
+	): Promise<void>;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
+	 *  `origin: "outside"` marks input relayed from outside the session (see {@link sendMessage}).
 	 *  Rejects with `PromptDroppedError` if the message was not admitted (e.g. abort or cost cap). */
 	sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
+
+	/**
+	 * Run text as typed input, the way the RPC and ACP modes run a prompt: extension `input` handlers see it
+	 * first (with `source: "extension"`), then `/skill:<name>`, built-in slash commands that run headless,
+	 * extension and custom commands, file slash commands and prompt templates are handled as commands; anything
+	 * else is sent as a user prompt. Resolves once the input is handled or submitted, with how it was handled.
+	 * `tag` is recorded on the message the input submits, so a bridge can match it on
+	 * `message_start`/`message_end`. See {@link SendUserInputResult}.
+	 */
+	sendUserInput(text: string, options?: SendUserInputOptions): Promise<SendUserInputResult>;
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
@@ -2366,6 +2536,10 @@ export interface ExtensionShortcut {
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
+/**
+ * A host's {@link ExtensionAPI.sendMessage}: returns the send, which settles as that method says (the TUI, RPC,
+ * print and ACP hosts do). A handler that returns nothing gives the extension a promise that resolves at once.
+ */
 export type SendMessageHandler = <T = unknown>(
 	message: CustomMessagePayload<T>,
 	/**
@@ -2373,10 +2547,11 @@ export type SendMessageHandler = <T = unknown>(
 	 * When paired with `triggerTurn: true` during prompt teardown, the session schedules
 	 * an internal continuation without surfacing the message in the editable pending queue.
 	 * `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight
-	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn regardless of `triggerTurn` (plan mode folds into context).
+	 * tool batch, except that it ends a running interruptible `wait`; idle starts a turn (plan mode or
+	 * interrupt suppression folds into context unless `triggerTurn` is set and no user interrupt came after the send).
 	 */
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
-) => void;
+	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
+) => Promise<void> | void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
  *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn. */
@@ -2385,7 +2560,60 @@ export type SendUserMessageHandler = (
 	options?: SendUserMessageOptions,
 ) => Promise<void>;
 
+/** Options for {@link ExtensionAPI.sendUserInput}. */
+export interface SendUserInputOptions {
+	/** How input that submits a message queues while the agent is streaming (default: steer, like Enter). An idle session starts a turn either way. */
+	deliverAs?: "steer" | "followUp" | "aside";
+	/** Caller correlation id recorded as `tag` on the message the input submits. */
+	tag?: string;
+	/**
+	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
+	 * the extension's own input leaves it unset. The prompt, skill or command the text submits carries it.
+	 * It changes no behaviour: no input of either origin ends the session's cyber-policy hold, which ends
+	 * only at its deadline (`retry.cyberPolicyCooldownMs`).
+	 */
+	origin?: InputOrigin;
+}
+
+/**
+ * How {@link ExtensionAPI.sendUserInput} handled text:
+ * - `prompt`: submitted as a user message (plain text, including slash text that names no command, or a
+ *   template, file slash command, custom command or built-in that produced prompt text); the message carries
+ *   the caller's `tag`.
+ * - `command`: handled locally and submitted nothing itself: a command ran (`output` is what a built-in
+ *   printed), an extension `input` handler consumed the text, or no text was left to send.
+ * - `skill`: `/skill:<name>` was submitted as the user's skill prompt message, carrying the caller's `tag`.
+ * - `withdrawn`: the host withdrew the tagged input while it was being prepared for a queue.
+ * - `terminal-only`: a built-in only the interactive terminal runs (e.g. `/new`, `/resume`); nothing was sent.
+ * - `unavailable`: the host mode does not wire `sendUserInput`, or the interactive session is joined to a collab
+ *   session as a guest, where extension-initiated turns are host-only; nothing was sent or run.
+ */
+export interface SendUserInputResult {
+	handled: "prompt" | "command" | "skill" | "terminal-only" | "unavailable" | "withdrawn";
+	/** Text a built-in command printed, when it printed any. */
+	output?: string;
+	/** True when a `command` started an agent turn without submitting a message, as `/retry` does. */
+	agentInvoked?: boolean;
+}
+
+export type SendUserInputHandler = (text: string, options?: SendUserInputOptions) => Promise<SendUserInputResult>;
+
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
+
+export type AgentsListHandler = () => ExtensionAgentInfo[];
+
+export type AgentsGetHandler = (id: string) => ExtensionAgentInfo | undefined;
+
+export type AgentsEnsureLiveHandler = (
+	id: string,
+	options?: { parentSessionFile?: string },
+) => Promise<ExtensionAgentInfo>;
+
+export type AgentsPromptHandler = (
+	id: string,
+	text: string,
+	options?: { deliverAs?: "steer" | "followUp" },
+) => Promise<void>;
 
 export type GetActiveToolsHandler = () => string[];
 
@@ -2422,7 +2650,13 @@ export interface ExtensionRuntimeState {
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
+	/** Optional so SDK embedders that build their own actions keep compiling; unwired, the API answers `unavailable`. */
+	sendUserInput?: SendUserInputHandler;
 	appendEntry: AppendEntryHandler;
+	agentsList?: AgentsListHandler;
+	agentsGet?: AgentsGetHandler;
+	agentsEnsureLive?: AgentsEnsureLiveHandler;
+	agentsPrompt?: AgentsPromptHandler;
 	setLabel: (targetId: string, label: string | undefined) => void;
 	getActiveTools: GetActiveToolsHandler;
 	getAllTools: GetAllToolsHandler;
@@ -2443,11 +2677,12 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	withdrawQueued?: ExtensionContext["withdrawQueued"];
 	shutdown: () => void;
 	resolvePlanReview?: (
 		reviewId: string,
 		choice: PlanReviewChoice,
-		input?: { feedback?: string; role?: string },
+		input?: { feedback?: string; role?: string; origin?: InputOrigin },
 	) => boolean;
 	getPendingPlanReview?: () => PlanReviewRequestedEvent | undefined;
 	openPlanReview?: () => Promise<boolean>;
@@ -2476,9 +2711,14 @@ export interface ExtensionCommandContextActions {
 	reload: () => Promise<void>;
 }
 
-/** Full runtime = state + actions, including host-compatible service-tier fallbacks. */
+/** Full runtime = state + actions, including host-compatible fallbacks for optional actions. */
 export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
+	sendUserInput: SendUserInputHandler;
 	getServiceTiers: GetServiceTiersHandler;
+	agentsList: AgentsListHandler;
+	agentsGet: AgentsGetHandler;
+	agentsEnsureLive: AgentsEnsureLiveHandler;
+	agentsPrompt: AgentsPromptHandler;
 	setServiceTier: SetServiceTierHandler;
 }
 
@@ -2508,15 +2748,45 @@ export interface Extension {
 }
 
 /**
+ * Where discovery found an extension: a project's own (its native module or hook, a plugin of project scope), the
+ * user's (the agent directory's module or hook, a plugin of user scope), an explicit or configured path or a hook of
+ * such a package root (`--extension`, `additionalExtensionPaths`, the `extensions` setting), or a host's inline
+ * factory. A file found at project level and at another level is not a project's own.
+ */
+export type ExtensionScope = "project" | "user" | "explicit" | "inline";
+
+/** An extension source path with the scope discovery found it at, as sessions forward it to their children. */
+export interface ExtensionPathEntry {
+	path: string;
+	scope: ExtensionScope;
+}
+
+/**
  * Imported extension factory detached from any session runtime. The same
  * prepared module may be rebound to multiple session-scoped ExtensionAPI
- * instances without evaluating its module graph again.
+ * instances without evaluating its module graph again. It keeps the scope of
+ * the entry it was imported from.
  */
-export interface PreparedExtension {
-	path: string;
+export interface PreparedExtension extends ExtensionPathEntry {
 	resolvedPath: string;
 	factory: ExtensionFactory | null;
 	error: string | null;
+}
+
+/** A prepared extension as a host may build it: one with no `scope` is read as `explicit`. */
+export type PreparedExtensionInput = Omit<PreparedExtension, "scope"> & { scope?: ExtensionScope };
+
+/**
+ * The entry of an extension source a caller passed. A bare path, or a host-built prepared extension with no
+ * `scope`, is the caller's own file: `explicit`. A value with a scope is returned as is.
+ */
+export function toExtensionPathEntry(input: PreparedExtensionInput): PreparedExtension;
+export function toExtensionPathEntry(input: string | ExtensionPathEntry): ExtensionPathEntry;
+export function toExtensionPathEntry(
+	input: string | ExtensionPathEntry | PreparedExtensionInput,
+): ExtensionPathEntry | PreparedExtensionInput {
+	if (typeof input === "string") return { path: input, scope: "explicit" };
+	return input.scope === undefined ? { ...input, scope: "explicit" } : input;
 }
 
 /** Result of loading extensions. */
