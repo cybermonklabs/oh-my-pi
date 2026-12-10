@@ -3,7 +3,7 @@ import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browse
 import { registerSemanticQueryHandlers } from "@oh-my-pi/pi-coding-agent/tools/browser/query-handlers";
 import { TERN_KIT_SOURCE } from "@oh-my-pi/pi-coding-agent/tools/browser/tern/page-kit";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
-import { chromiumAvailable } from "./chromium-probe";
+import { chromiumAvailable, TEST_CHROMIUM_ARGS } from "./chromium-probe";
 
 const available = await chromiumAvailable();
 
@@ -65,7 +65,12 @@ describe.skipIf(!available)("browser implicit role selectors", () => {
 	let browser: Browser;
 	beforeAll(async () => {
 		registerSemanticQueryHandlers(puppeteer);
-		browser = await puppeteer.launch({ executablePath: await ensureChromiumExecutable(), headless: true });
+		browser = await puppeteer.launch({
+			executablePath: await ensureChromiumExecutable(),
+			headless: true,
+			timeout: 0,
+			args: TEST_CHROMIUM_ARGS,
+		});
 	});
 	afterAll(() => browser?.close());
 

@@ -175,7 +175,7 @@ describe("BashTool ACP terminal routing", () => {
 	});
 
 	it("resolves using the last polled output when final output retrieval fails", async () => {
-		shortenAcpWaits();
+		// Keep the real deadline so the terminal's exit wins after its first output poll.
 		const pendingExit = Promise.withResolvers<Exit>();
 		let currentOutputCalls = 0;
 		const { tool, releaseSpy } = acpTerminal({

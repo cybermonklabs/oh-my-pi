@@ -47,23 +47,19 @@
 		"AWS_BEDROCK_FORCE_CACHE",
 		"AWS_BEDROCK_SKIP_AUTH"
 	],
+	"packages/ai/src/providers/anthropic-beta-kill-switch.ts": [
+		"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"
+	],
 	"packages/ai/src/providers/anthropic-headers.ts": [
 		"ANTHROPIC_CUSTOM_HEADERS"
 	],
 	"packages/ai/src/providers/anthropic-http-options.ts": [
-		"CLAUDE_CODE_CLIENT_CERT",
-		"CLAUDE_CODE_CLIENT_KEY",
 		"NODE_EXTRA_CA_CERTS"
-	],
-	"packages/ai/src/providers/anthropic-state.ts": [
-		"ANTHROPIC_BASE_URL",
-		"FOUNDRY_BASE_URL"
 	],
 	"packages/ai/src/providers/anthropic-threads.ts": [
 		"PI_ANTHROPIC_MESSAGE_THREADS"
 	],
 	"packages/ai/src/providers/anthropic.ts": [
-		"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
 		"UMANS_WEBSEARCH_PROVIDER"
 	],
 	"packages/ai/src/providers/antigravity-cli/binary.ts": [
@@ -149,10 +145,9 @@
 		"FUGU_BASE_URL",
 		"MOONSHOT_BASE_URL",
 		"OPENAI_API_KEY",
-		"OPENAI_BASE_URL",
 		"SAKANA_BASE_URL"
 	],
-	"packages/ai/src/providers/vision-guard.ts": [
+	"packages/ai/src/providers/openai-tool-strict.ts": [
 		"PI_OPENROUTER_RESPONSES"
 	],
 	"packages/ai/src/providers/xai-base-url.ts": [
@@ -193,9 +188,6 @@
 	"packages/ai/src/utils/aws-profile.ts": [
 		"AWS_DEFAULT_REGION",
 		"AWS_REGION"
-	],
-	"packages/ai/src/utils/foundry.ts": [
-		"CLAUDE_CODE_USE_FOUNDRY"
 	],
 	"packages/ai/src/utils/harmony-leak.ts": [
 		"OMP_HARMONY_DEBUG"
@@ -546,6 +538,14 @@
 	"packages/catalog/src/compat/rules/providers/zhipu-coding-plan.kdl": [
 		"ZHIPU_API_KEY"
 	],
+	"packages/catalog/src/compat/vendor-base-url.ts": [
+		"ANTHROPIC_BASE_URL",
+		"CLAUDE_CODE_CLIENT_CERT",
+		"CLAUDE_CODE_CLIENT_KEY",
+		"CLAUDE_CODE_USE_FOUNDRY",
+		"FOUNDRY_BASE_URL",
+		"OPENAI_BASE_URL"
+	],
 	"packages/catalog/src/provider-models/cache-provider-id.ts": [
 		"BIFROST_BASE_URL",
 		"LITELLM_BASE_URL"
@@ -725,6 +725,7 @@
 	"packages/coding-agent/src/hindsight/settings.ts": [
 		"HINDSIGHT_MENTAL_MODEL_MAX_TOKENS",
 		"HINDSIGHT_RECALL_CONTEXT_TURNS",
+		"HINDSIGHT_RECALL_COOLDOWN_MS",
 		"HINDSIGHT_RECALL_MAX_QUERY_CHARS",
 		"HINDSIGHT_RECALL_MAX_TOKENS",
 		"HINDSIGHT_RECALL_TIMEOUT_MS",
@@ -779,6 +780,7 @@
 		"PI_CODING_AGENT_DIR"
 	],
 	"packages/coding-agent/src/session/session-manager.ts": [
+		"OMP_SESSION_EXCLUSIVE",
 		"PI_SESSION_ORIGIN"
 	],
 	"packages/coding-agent/src/spotlight/settings.ts": [
@@ -932,6 +934,7 @@
 		"SEARXNG_TOKEN"
 	],
 	"packages/metaharness/src/runner.ts": [
+		"HARBOR_TELEMETRY",
 		"OMP_BENCH_AGENT_ARGS",
 		"OMP_BENCH_BINARY_ARM64",
 		"OMP_BENCH_BINARY_X64",

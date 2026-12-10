@@ -14,8 +14,8 @@ import {
 	executePythonWithKernel,
 	type PythonExecutorOptions,
 } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
-import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
-import { filterEnv, resolvePythonRuntime } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
+import { checkPythonKernelAvailability, PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
+import type { PythonRuntime } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
 import { setSupersededKernelGraceMs } from "@oh-my-pi/pi-coding-agent/eval/superseded-reclaim";
 import {
@@ -29,11 +29,17 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const SHOULD_RUN = Bun.env.PI_PYTHON_INTEGRATION === "1";
 const PROJECT_CWD = process.cwd();
 
+/** Select the first interpreter that runs, not merely the first executable found. */
+async function workingPythonRuntime(cwd: string): Promise<PythonRuntime> {
+	const availability = await checkPythonKernelAvailability(cwd, undefined, { forceProbe: true });
+	if (!availability.ok || !availability.runtime) throw new Error(availability.reason ?? "no working Python");
+	return availability.runtime;
+}
+
 async function hasModule(module: string): Promise<boolean> {
 	if (!SHOULD_RUN) return false;
 	try {
-		const { env } = (await Settings.init()).getShellConfig();
-		const runtime = resolvePythonRuntime(PROJECT_CWD, filterEnv(env));
+		const runtime = await workingPythonRuntime(PROJECT_CWD);
 		const spawnEnv: Record<string, string> = {};
 		for (const key in runtime.env) {
 			const value = runtime.env[key];
@@ -69,8 +75,7 @@ interface PiplessFakes {
 }
 
 async function startPipless(dir: string, fakes: PiplessFakes) {
-	const { env: shellEnv } = (await Settings.init()).getShellConfig();
-	const base = resolvePythonRuntime(dir, filterEnv(shellEnv)).pythonPath;
+	const base = (await workingPythonRuntime(dir)).pythonPath;
 	const venv = path.join(dir, "venv");
 	const created = Bun.spawnSync([base, "-m", "venv", "--without-pip", venv], { stdout: "ignore", stderr: "pipe" });
 	if (created.exitCode !== 0) throw new Error(`venv creation failed: ${created.stderr.toString()}`);

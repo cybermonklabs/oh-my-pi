@@ -15,6 +15,7 @@ import {
 	type ResponsesSocket,
 } from "../../ai/test/fixtures/openai-responses-server";
 import { RpcClient } from "../src/modes/rpc/rpc-client";
+import type { RpcPromptResultFrame } from "../src/modes/rpc/rpc-types";
 import type { AgentSessionEvent } from "../src/session/agent-session";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -28,7 +29,7 @@ function endpoint(behavior?: EndpointBehavior, setup?: EndpointSetup) {
 }
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
-const promptTimeout = 25_000;
+// The runner's per-test timeout bounds each case; per-turn deadlines would measure startup CPU.
 const testTimeout = 60_000;
 
 /** Launch the real source CLI, never RpcClient's ambient-env-merging default spawn. */
@@ -42,7 +43,7 @@ async function withCli(
 		events: AgentEvent[];
 		sessionEvents: AgentSessionEvent[];
 	}) => Promise<void>,
-	options: { idle?: number; websockets?: boolean | "default"; modelPreference?: boolean } = {},
+	options: { first?: number; idle?: number; websockets?: boolean | "default"; modelPreference?: boolean } = {},
 ): Promise<void> {
 	using tempDir = TempDir.createSync("@omp-responses-rpc-");
 	const home = tempDir.join("home");
@@ -83,8 +84,9 @@ async function withCli(
 			retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, maxDelayMs: 1000, modelFallback: false },
 			providers: {
 				openaiResponsesWebsockets: options.websockets === "default" ? undefined : (options.websockets ?? true),
-				streamFirstEventTimeoutSeconds: 1,
-				streamIdleTimeoutSeconds: options.idle ?? 1,
+				// Watchdogs are enabled only by the cases that test them, not during a cold CLI start.
+				streamFirstEventTimeoutSeconds: options.first ?? 0,
+				streamIdleTimeoutSeconds: options.idle ?? 0,
 				cacheWarming: "off",
 			},
 			compaction: { enabled: false },
@@ -123,9 +125,11 @@ async function withCli(
 	const detachSessionEvents = client.onSessionEvent(event => sessionEvents.push(event));
 	try {
 		await client.start();
+		// Wait for the startup model refresh before a WebSocket handshake competes with it.
+		await client.getAvailableModels();
 		await run({
 			client,
-			prompt: text => client.promptAndWait(text, undefined, promptTimeout),
+			prompt: text => promptToResult(client, text),
 			project,
 			effect: path.join(project, "effect"),
 			events,
@@ -138,18 +142,41 @@ async function withCli(
 	}
 }
 
-/** Subscribe before triggering the action; timeout rejection still unwinds every finally. */
+/** Subscribe before the action; fail when the turn ends without the expected event, not on a clock. */
 function waitForEvent(client: RpcClient, matches: (event: AgentEvent) => boolean): Promise<AgentEvent> {
 	const { promise, resolve, reject } = Promise.withResolvers<AgentEvent>();
-	// Failure bound only, never a scheduling delay: the real child-process event must win.
-	const timer = setTimeout(() => reject(new Error("Missing expected real CLI event")), promptTimeout);
 	const unsubscribe = client.onEvent(event => {
 		if (matches(event)) resolve(event);
+		else if (event.type === "agent_end")
+			reject(new Error("Missing expected real CLI event: the turn ended without it"));
 	});
-	return promise.finally(() => {
-		clearTimeout(timer);
-		unsubscribe();
+	return promise.finally(unsubscribe);
+}
+
+/** Wait for this prompt's own result without adding a second deadline to the test runner's. */
+async function promptToResult(client: RpcClient, message: string): Promise<AgentEvent[]> {
+	const events: AgentEvent[] = [];
+	const results = new Map<string, RpcPromptResultFrame>();
+	let arrived = Promise.withResolvers<void>();
+	const offEvents = client.onEvent(event => events.push(event));
+	const offResults = client.onPromptResult(result => {
+		if (result.id !== undefined) results.set(result.id, result);
+		arrived.resolve();
 	});
+	try {
+		const id = await client.prompt(message);
+		let result = results.get(id);
+		while (!result) {
+			await arrived.promise;
+			arrived = Promise.withResolvers<void>();
+			result = results.get(id);
+		}
+		if (result.status === "error") throw new Error(result.error?.message ?? "Prompt failed");
+		return events;
+	} finally {
+		offEvents();
+		offResults();
+	}
 }
 
 function assistantMessages(messages: AgentMessage[]): AssistantMessage[] {
@@ -442,7 +469,13 @@ describe("real CLI Responses WebSocket recovery", () => {
 				await partial;
 				await client.abort();
 				await result;
-				await client.waitForSettled(promptTimeout);
+				const settled = Promise.withResolvers<void>();
+				const offSettled = client.onSessionSettled(settled.resolve);
+				try {
+					if (!(await client.getState()).isSettled) await settled.promise;
+				} finally {
+					offSettled();
+				}
 				if (socket) send(socket, textEvents("LATE_SHOULD_NOT_APPEAR", "resp_late"));
 				await client.getState();
 				expect(fixture.httpRequests).toHaveLength(0);
@@ -504,9 +537,8 @@ describe("real CLI Responses WebSocket recovery", () => {
 						expect(fixture.requests).toHaveLength(1);
 						expect(fixture.httpRequests).toHaveLength(2);
 					},
-					// A first-event deadline shorter than ~1 s can expire during the WebSocket
-					// handshake on a loaded machine, before the request reaches the socket.
-					{ idle: phase === "idle" ? 0.2 : 1 },
+					// Only the watchdog under test is on; the first-event budget also bounds the handshake.
+					{ first: phase === "idle" ? 0 : 1, idle: phase === "idle" ? 0.2 : 0 },
 				);
 			},
 			testTimeout,

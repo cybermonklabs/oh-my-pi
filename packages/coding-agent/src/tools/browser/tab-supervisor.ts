@@ -1718,17 +1718,18 @@ async function dispatchRun(
 				);
 			}
 			if (error instanceof RendererCrashedError) {
+				let notReattached = "";
 				const reattached = await recoverWorkerTab(
 					tab,
 					name,
 					opts.timeoutMs,
 					"Browser tab's renderer crashed; tab killed",
-					{ signal: cancellation.signal },
+					{ signal: cancellation.signal, onNotReattached: why => (notReattached = why) },
 				).catch(heldOutWith(error.message));
 				throw new RendererCrashedError(
 					reattached
 						? `${error.message}. The tab was reattached to a new worker and its page reloaded. ${RECYCLE_RESETS}`
-						: `${error.message}; the tab could not be reattached and was closed.`,
+						: `${error.message}; the tab could not be reattached and was closed${notReattached ? ` (${notReattached})` : ""}.`,
 				);
 			}
 			if (error instanceof DebuggerDetachedError) {
@@ -1900,6 +1901,8 @@ async function recoverWorkerTab(
 		recover?: boolean;
 		/** Kill reason when the recycle fails; defaults to a generic recovery failure. */
 		failedReason?: string;
+		/** Explain why the tab could not be reattached. */
+		onNotReattached?: (why: string) => void;
 		signal?: AbortSignal;
 	} = {},
 ): Promise<boolean> {
@@ -1909,16 +1912,21 @@ async function recoverWorkerTab(
 		return false;
 	};
 	try {
-		if (tab.worker.mode === "inline") return await killTab(reason);
+		if (tab.worker.mode === "inline") {
+			opts.onNotReattached?.("the tab ran on the inline worker, which shares this process and cannot be reattached");
+			return await killTab(reason);
+		}
 		const reattached = await recycleTimedOutWorkerTab(tab, timeoutMs + GRACE_MS, {
 			recover: opts.recover,
 			signal: opts.signal,
 		});
 		if (reattached) tab.heldOut = undefined;
+		else opts.onNotReattached?.("the tab was closed while its new worker started");
 		return reattached;
 	} catch (recycleError) {
 		const errors = [recycleError, recycleError instanceof Error ? recycleError.cause : undefined];
 		const message = recycleError instanceof Error ? recycleError.message : String(recycleError);
+		opts.onNotReattached?.(message);
 		// Chrome keeps omp out over what the tab shows (its PDF viewer, another extension's page or frame): the tab is
 		// still there, and the user's. Keep it, with no worker, for the next call to re-adopt.
 		const withheld = errors.find(error => error instanceof TabWithheldError)?.page;

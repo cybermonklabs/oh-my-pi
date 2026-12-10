@@ -32,6 +32,7 @@ import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
 
@@ -680,12 +681,18 @@ describe("executeBash", () => {
 	);
 
 	itUnix("returns a real PID for background external commands", async () => {
+		// A session of its own: the shell reports the killed job at its next command, which must be no other test's.
+		const sessionKey = crypto.randomUUID();
 		// Redirected so the job does not hold the output pipe open.
-		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`);
+		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`, { sessionKey });
 		const pid = Number.parseInt(result.output.trim(), 10);
-		expect(pid).toBeGreaterThan(0);
-		expect(isAlive(pid)).toBe(true);
-		killPid(pid);
+		try {
+			expect(pid).toBeGreaterThan(0);
+			expect(isAlive(pid)).toBe(true);
+		} finally {
+			killPid(pid);
+			releaseShellSessions(sessionKey);
+		}
 	});
 
 	itUnix("does not arm a deadline when timeout is zero", async () => {
@@ -1105,7 +1112,7 @@ describe("executeBash", () => {
 				].join("\n"),
 			);
 			// A login shell must read no profile from the developer's home.
-			mockShellConfig(snapshotBash, { HOME: tempDir });
+			mockShellConfig(snapshotBash, createProductionChildEnv({ PATH: Bun.env.PATH }));
 			vi.spyOn(shellSnapshot, "getOrCreateSnapshot").mockResolvedValue(snapshotPath);
 			await run("true", { sessionKey: "snapshot-test" });
 			const result = await run("shout\necho $PI_SNAPSHOT_TEST", { sessionKey: "snapshot-test" });
@@ -1122,11 +1129,9 @@ describe("executeBash", () => {
 			const body = Array.from({ length: 200 }, (_, index) => `    echo "snapshot ${index}"`).join("\n");
 			fs.writeFileSync(path.join(tempDir, ".bashrc"), `pi_snapshot_large_function ()\n{\n${body}\n}\n`);
 			vi.spyOn(os, "homedir").mockReturnValue(tempDir);
-			mockShellConfig(bashPath, { HOME: tempDir });
-			const snapshotPath = await shellSnapshot.getOrCreateSnapshot(bashPath, {
-				PATH: Bun.env.PATH ?? "",
-				HOME: tempDir,
-			});
+			const env = { ...createProductionChildEnv({ PATH: Bun.env.PATH }), HOME: tempDir };
+			mockShellConfig(bashPath, env);
+			const snapshotPath = await shellSnapshot.getOrCreateSnapshot(bashPath, env);
 			const snapshot = fs.readFileSync(snapshotPath!, "utf8");
 			expect(snapshot).toContain("pi_snapshot_large_function");
 			expect(snapshot).not.toContain("base64 -d");

@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { __resetProfileSnapshotForTests, getAgentDir, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetProfileSnapshotForTests, __saveDirsForTests, logger, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../src/config/auxiliary-model-policy";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resolveRoleChain, resolveRoleSelection } from "../src/config/model-resolver";
@@ -14,6 +14,7 @@ import { Settings } from "../src/config/settings";
 import { type DownloadActivity, onDownloadActivity } from "../src/downloads/activity";
 import {
 	createSkillDescriptionCompressor,
+	openOnFirstUse,
 	previewSkillDescription,
 	RoutingHintCatalog,
 	type RoutingHintRequest,
@@ -24,7 +25,13 @@ import type { AuthStorage } from "../src/session/auth-storage";
 import { CostCapError, type CostGateApi } from "../src/session/cost-gate";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-const ENV_KEYS = ["PI_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_DATA_HOME"] as const;
+const ENV_KEYS = [
+	"PI_CONFIG_DIR",
+	"PI_CODING_AGENT_DIR",
+	"XDG_DATA_HOME",
+	"OMP_CONFIG_ROOT",
+	"OMP_DOWNLOAD_ROOT",
+] as const;
 
 describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"skill description cache under XDG",
@@ -32,11 +39,11 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 		let tempRoot = "";
 		let agentDir = "";
 		let xdgData = "";
-		let originalAgentDir = "";
+		let restoreDirs: () => void;
 		let originalEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
 
 		beforeEach(async () => {
-			originalAgentDir = getAgentDir();
+			restoreDirs = __saveDirsForTests();
 			originalEnv = {};
 			for (const key of ENV_KEYS) originalEnv[key] = process.env[key];
 			tempRoot = path.join(os.tmpdir(), "omp-skill-descriptions-xdg", Snowflake.next());
@@ -50,6 +57,9 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			await fs.promises.mkdir(agentDir, { recursive: true });
 			process.env.PI_CONFIG_DIR = ".omp";
 			delete process.env.PI_CODING_AGENT_DIR;
+			// Resolve the fixture's default agent directory from its home, not the preload's root.
+			delete process.env.OMP_CONFIG_ROOT;
+			delete process.env.OMP_DOWNLOAD_ROOT;
 			__resetProfileSnapshotForTests();
 		});
 
@@ -60,7 +70,7 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 				if (value === undefined) delete process.env[key];
 				else process.env[key] = value;
 			}
-			setAgentDir(originalAgentDir);
+			restoreDirs();
 			await fs.promises.rm(tempRoot, { recursive: true, force: true });
 		});
 
@@ -401,12 +411,15 @@ describe("routing hint failure caching and shutdown", () => {
 			compress: fast(async () => compressed),
 		});
 		try {
+			expect(opens).toBe(0);
 			expect(catalog.hints([])).toEqual([]);
 			catalog.startCompression();
 			await catalog.waitForPending();
 			expect(fs.existsSync(dbPath)).toBe(false);
+			expect(opens).toBe(0);
 
 			catalog.hints([request()]);
+			await catalog.waitForPending();
 			catalog.hints([request("other")]);
 			await catalog.waitForPending();
 			expect(opens).toBe(1);
@@ -414,6 +427,51 @@ describe("routing hint failure caching and shutdown", () => {
 		} finally {
 			await opened?.close();
 		}
+	});
+
+	it("opens nothing when a session is disposed before it renders a hint", async () => {
+		const open = vi.fn(() => SkillDescriptionStore.open(path.join(tempDir, "cache.db")));
+		const catalog = new RoutingHintCatalog({
+			store: open,
+			compress: fast(async () => compressed),
+			deferCompression: true,
+		});
+		catalog.startCompression();
+		await catalog.waitForPending();
+		expect(open).toHaveBeenCalledTimes(0);
+		expect(fs.existsSync(path.join(tempDir, "cache.db"))).toBe(false);
+	});
+
+	it("opens a shared store once when two sessions first render hints in the same turn", async () => {
+		const open = vi.fn(() => SkillDescriptionStore.open(path.join(tempDir, "cache.db")));
+		const shared = openOnFirstUse(open);
+		const first = new RoutingHintCatalog({ store: shared, compress: fast(async () => compressed) });
+		const second = new RoutingHintCatalog({ store: shared, compress: fast(async () => compressed) });
+		try {
+			first.hints([request("first")]);
+			second.hints([request("second")]);
+			await Promise.all([first.waitForPending(), second.waitForPending()]);
+			expect(open).toHaveBeenCalledTimes(1);
+			expect(storedDescriptions(path.join(tempDir, "cache.db"))).toEqual([compressed, compressed]);
+		} finally {
+			await shared()?.close();
+		}
+	});
+
+	it("logs a store that cannot be opened at the first hint and keeps the previews", () => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const open = vi.fn((): SkillDescriptionStore => {
+			throw new Error("disk full");
+		});
+		const shared = openOnFirstUse(open);
+		const catalog = new RoutingHintCatalog({ store: shared, compress: fast(async () => compressed) });
+		expect(warn).toHaveBeenCalledTimes(0);
+		const entry = request();
+		expect(catalog.hints([entry])[0]).toBe(previewSkillDescription(entry.description));
+		expect(warn).toHaveBeenCalledWith("Skill description cache unavailable", { error: "Error: disk full" });
+		new RoutingHintCatalog({ store: shared }).hints([entry]);
+		expect(open).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledTimes(1);
 	});
 });
 

@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 import { __internalsForTesting, acquireFileLock, withFileLock, withFileLockSync } from "../src/file-lock";
 import { removeWithRetries } from "../src/temp";
 import { waitForReadyFile } from "./helpers/Uutils2";
@@ -29,7 +30,7 @@ async function startHolder(root: string, target: string): Promise<Bun.Subprocess
 		[process.execPath, path.join(import.meta.dir, "fixtures/file-lock-holder.ts"), target, readyPath],
 		{
 			cwd: path.resolve(import.meta.dir, "../../.."),
-			env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+			env: createProductionChildEnv({ PATH: process.env.PATH }),
 			stdin: "ignore",
 			stdout: "ignore",
 			stderr: "pipe",
@@ -88,7 +89,7 @@ describe("native file-lock ownership", () => {
 			[process.execPath, path.join(import.meta.dir, "fixtures/file-lock-holder.ts"), target, readyPath],
 			{
 				cwd: path.resolve(import.meta.dir, "../../.."),
-				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+				env: createProductionChildEnv({ PATH: process.env.PATH }),
 				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "pipe",

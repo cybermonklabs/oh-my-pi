@@ -1,17 +1,34 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
-import { $ } from "bun";
+import * as os from "node:os";
+import { createProductionChildEnv } from "../../../scripts/test-env";
 
 const fixture = path.join(import.meta.dir, "fixtures/cost-gate-skill-description.ts");
 
 async function run(mode: "supplied" | "root" | "metered" | "queued"): Promise<{ calls: number; spent: number }> {
-	// The fixture must run outside the test runtime, which the CI runner marks on every child via PI_TEST_RUNTIME.
-	const result = await $`${process.execPath} ${fixture} ${mode}`
-		.env({ ...process.env, PI_TEST_RUNTIME: undefined })
-		.quiet()
-		.nothrow();
-	if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-	return JSON.parse(result.stdout.toString());
+	// Production fixtures get a private home and no machine credentials or test-runtime marker.
+	const child = Bun.spawn([process.execPath, fixture, mode], {
+		env: {
+			...createProductionChildEnv(),
+			// Share only Bun's transpiler cache, not the developer's configuration or state.
+			BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(os.homedir(), ".bun", "install", "cache", "@t@"),
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	try {
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		if (exitCode !== 0) throw new Error(stderr);
+		return JSON.parse(stdout);
+	} finally {
+		child.kill();
+		await child.exited;
+	}
 }
 
 it.each([

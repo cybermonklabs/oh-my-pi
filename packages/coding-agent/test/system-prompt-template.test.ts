@@ -36,10 +36,14 @@ async function withDiscoveryHome<T>(fn: (paths: DiscoveryPaths) => Promise<T>): 
 		HOME: process.env.HOME,
 		USERPROFILE: process.env.USERPROFILE,
 		PI: process.env.PI_CODING_AGENT_DIR,
+		OMP_CONFIG_ROOT: process.env.OMP_CONFIG_ROOT,
+		OMP_DOWNLOAD_ROOT: process.env.OMP_DOWNLOAD_ROOT,
 	};
 	process.env.HOME = home;
 	process.env.USERPROFILE = home;
 	restoreEnvValue("PI_CODING_AGENT_DIR", undefined);
+	restoreEnvValue("OMP_CONFIG_ROOT", undefined);
+	restoreEnvValue("OMP_DOWNLOAD_ROOT", undefined);
 	__resetDirsFromEnvForTests();
 	try {
 		const cwd = tempDir.join("project");
@@ -49,6 +53,8 @@ async function withDiscoveryHome<T>(fn: (paths: DiscoveryPaths) => Promise<T>): 
 		restoreEnvValue("HOME", previous.HOME);
 		restoreEnvValue("USERPROFILE", previous.USERPROFILE);
 		restoreEnvValue("PI_CODING_AGENT_DIR", previous.PI);
+		restoreEnvValue("OMP_CONFIG_ROOT", previous.OMP_CONFIG_ROOT);
+		restoreEnvValue("OMP_DOWNLOAD_ROOT", previous.OMP_DOWNLOAD_ROOT);
 		__resetDirsFromEnvForTests();
 	}
 }

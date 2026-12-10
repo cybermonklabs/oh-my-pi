@@ -4,7 +4,7 @@
 
 ### Changed
 
-- `claimTerminal(driver, restoreOwner)` now requires a synchronous restore callback so hard exits, signals, and fatal errors cannot overtake terminal restoration ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- `claimTerminal(driver, restoreOwner, stdinListeners, fatalHandBack)` requires a synchronous restore callback, used for hard exits, signals and a fatal error on a terminal without TSP, so none can overtake terminal restoration; a fatal error on a TSP terminal first gets the asynchronous `fatalHandBack` (DA1 exit fence, pending acknowledgements read) and falls back to the synchronous drain ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - The status line's event-triggered git reads now back off when `git status` stays slow across consecutive calls, instead of using a fixed minimum interval regardless of cost ([#13405](https://github.com/can1357/oh-my-pi/pull/13405) by [@sjawhar](https://github.com/sjawhar)).
 - A tmux pane whose session has no attached client now animates at most once a second; a keystroke, a resize or an attach restores the full rate, and a terminal whose audience cannot be established keeps it. `TerminalDriver.hasAudience` reports the state ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
 

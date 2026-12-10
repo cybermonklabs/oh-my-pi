@@ -17,7 +17,7 @@ import {
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import puppeteer, { type Browser, type Page, type WebWorker } from "puppeteer-core";
 import { type FixtureRelayExtension, prepareRelayExtension } from "./browser-relay-fixture";
-import { chromiumAvailable } from "./chromium-probe";
+import { chromiumAvailable, TEST_CHROMIUM_ARGS } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
@@ -135,11 +135,12 @@ async function withRelay(run: (fixture: RelayFixture) => Promise<void>): Promise
 		browser = await puppeteer.launch({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
+			timeout: 0,
 			pipe: true,
 			enableExtensions: true,
 			userDataDir,
 			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "omp") },
-			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
+			args: [...TEST_CHROMIUM_ARGS, "--no-first-run", "--no-default-browser-check", "--use-mock-keychain"],
 		});
 		await browser.installExtension(install.dir);
 		const workerUrl = `chrome-extension://${install.id}/background.js`;
@@ -224,7 +225,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("background tab input", () => {
 		const browser = await puppeteer.launch({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
+			timeout: 0,
 			args: [
+				...TEST_CHROMIUM_ARGS,
 				"--no-first-run",
 				"--no-default-browser-check",
 				"--use-mock-keychain",

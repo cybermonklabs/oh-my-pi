@@ -7,6 +7,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createProductionChildEnv } from "../../../../scripts/test-env";
 import { UnleasedSessionStorage } from "../helpers/unleased-session-storage";
 
 const MODEL = "hai-proxy/anthropic--claude-4.6-opus";
@@ -133,7 +134,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			[process.execPath, path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"), file, attemptPath],
 			{
 				cwd: path.resolve(import.meta.dir, "../../../.."),
-				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+				env: createProductionChildEnv({ PATH: process.env.PATH }),
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "ignore",

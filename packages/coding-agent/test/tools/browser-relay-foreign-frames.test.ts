@@ -8,7 +8,7 @@ import { type HiddenFrame, isHiddenFrame } from "@oh-my-pi/pi-coding-agent/tools
 import puppeteer from "puppeteer-core";
 import { onForeignFramesHidden, pastForeignFrames } from "../../../browser-relay/extension/foreign-frames";
 import { rejectionOf } from "../helpers/rejection";
-import { chromiumAvailable } from "./chromium-probe";
+import { chromiumAvailable, TEST_CHROMIUM_ARGS } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
@@ -83,7 +83,8 @@ async function launchBrowser() {
 	return puppeteer.launch({
 		executablePath: await ensureChromiumExecutable(),
 		headless: true,
-		args: ["--no-first-run", ...RENDERER_PRIORITY_ARGS],
+		timeout: 0,
+		args: [...TEST_CHROMIUM_ARGS, "--no-first-run", ...RENDERER_PRIORITY_ARGS],
 	});
 }
 

@@ -452,33 +452,39 @@ export function createTerminalDriver(
 					try {
 						await terminal.drainInput(flush);
 						if (!flushed && !restoredNow && !dead && !handoffStalled) {
-							if (stream?.pending) {
-								let lastPending = stream.pending();
-								let lastProgressAt = performance.now();
-								while (!flushed && !restoredNow && !dead) {
-									await waitBounded(200, flushPromise);
-									if (flushed || restoredNow) break;
-									const currentPending = stream.pending();
-									if (currentPending < lastPending) {
-										lastPending = currentPending;
-										lastProgressAt = performance.now();
-									} else if (performance.now() - lastProgressAt >= 3000) {
-										break;
+							if (emergency) {
+								// A crash hand-back keeps every accepted byte: once the fence had its turn, the rest
+								// drains synchronously, as on any other exit.
+								driver.restoreNow();
+							} else {
+								if (stream?.pending) {
+									let lastPending = stream.pending();
+									let lastProgressAt = performance.now();
+									while (!flushed && !restoredNow && !dead) {
+										await waitBounded(200, flushPromise);
+										if (flushed || restoredNow) break;
+										const currentPending = stream.pending();
+										if (currentPending < lastPending) {
+											lastPending = currentPending;
+											lastProgressAt = performance.now();
+										} else if (performance.now() - lastProgressAt >= 3000) {
+											break;
+										}
 									}
+								} else if (flushPromise) {
+									await waitBounded(1000, flushPromise);
 								}
-							} else if (flushPromise) {
-								await waitBounded(1000, flushPromise);
-							}
-							if (!flushed && !restoredNow && !dead) {
-								// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
-								const nativeClose = pendingNativeClose;
-								const outcome = dropBacklog();
-								if (outcome === "dropped" || outcome === "in-flight") {
-									reemitPostStopRestore(outcome === "in-flight", nativeClose);
-								}
-								// A kept tail still drains asynchronously; give it the same bounded wait.
-								if (outcome !== undefined && stream?.dropQueued) {
-									await waitBounded(250, sink.flush());
+								if (!flushed && !restoredNow && !dead) {
+									// Dropping the queue resolves its drain callbacks, which would forget the undelivered close.
+									const nativeClose = pendingNativeClose;
+									const outcome = dropBacklog();
+									if (outcome === "dropped" || outcome === "in-flight") {
+										reemitPostStopRestore(outcome === "in-flight", nativeClose);
+									}
+									// A kept tail still drains asynchronously; give it the same bounded wait.
+									if (outcome !== undefined && stream?.dropQueued) {
+										await waitBounded(250, sink.flush());
+									}
 								}
 							}
 						}
@@ -511,6 +517,22 @@ export function createTerminalDriver(
 		return stopping;
 	};
 
+	/**
+	 * A fatal error's hand-back on a terminal that answers the exit fence (TSP): the renderer closes its
+	 * surface, then {@link handBack} keeps raw mode until the terminal's reply consumed its pending acks.
+	 * Undefined on any other terminal, or once a stop is under way: the caller then restores synchronously.
+	 */
+	const handBackAfterFatal = (reason: postmortem.Reason): Promise<void> | undefined => {
+		if (!running || dead || !(terminal.capabilities.tsp || terminal.tspExpected)) return undefined;
+		return (async () => {
+			try {
+				stopRenderer?.(reason);
+			} finally {
+				await stop(true);
+			}
+		})();
+	};
+
 	const driver: ProcessTerminalDriver = {
 		get columns() {
 			return terminal.columns;
@@ -533,7 +555,12 @@ export function createTerminalDriver(
 			stopping = undefined;
 			running = true;
 			released = false;
-			claimTerminal(driver, driver.restoreNow, ownsProcessTerminal ? terminal.stdinListeners?.() : undefined);
+			claimTerminal(
+				driver,
+				driver.restoreNow,
+				ownsProcessTerminal ? terminal.stdinListeners?.() : undefined,
+				handBackAfterFatal,
+			);
 			dead = false;
 			restoredNow = false;
 			handoffStalled = false;
