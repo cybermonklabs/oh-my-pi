@@ -4688,15 +4688,51 @@ function resolveNodePackageFallback(
 	return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, "index"));
 }
 
-function resolveNodePackageDependency(specifier: string, importerPath: string): string | null {
+/**
+ * Which target an import of a package root with no `exports` map takes. A
+ * static import or a literal `import()` in a graph file takes `module` first
+ * (`"module-first"`, {@link resolveNodePackageFallback}), a deliberate
+ * difference from Bun that upstream keeps. A computed `import()` takes the
+ * target Bun itself takes at run time (`"native"`,
+ * {@link resolveNativePackageRoot}).
+ */
+type PackageRootTarget = "module-first" | "native";
+
+/**
+ * The target that Bun gives an import of a package root with no `exports`
+ * map at run time, where its resolver has `prefer_module_field = false`
+ * (runtime/jsc_hooks.rs:462). Where `module` resolves, Bun gives `main` if
+ * that resolves, `index` if the manifest has no `main`, and `module` only
+ * when neither does; else `main`, then `index`
+ * (resolver/resolver.rs:5714-5853).
+ */
+function resolveNativePackageRoot(packageRoot: string, manifest: Record<string, unknown>): string | null {
+	const fieldTarget = (field: string): string | null => {
+		const target = manifest[field];
+		return typeof target === "string" && target !== ""
+			? resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, target))
+			: null;
+	};
+	const indexTarget = (): string | null => resolvePackageSourceTarget(packageRoot, path.join(packageRoot, "index"));
+	const moduleTarget = fieldTarget("module");
+	if (moduleTarget === null) return fieldTarget("main") ?? indexTarget();
+	return (typeof manifest.main === "string" ? fieldTarget("main") : indexTarget()) ?? moduleTarget;
+}
+
+function resolveNodePackageDependency(
+	specifier: string,
+	importerPath: string,
+	rootTarget: PackageRootTarget,
+): string | null {
 	const parsed = splitBarePackageSpecifier(specifier);
 	if (!parsed) return null;
 	const packageRoot = findNodePackageRoot(parsed.name, importerPath);
 	if (!packageRoot) return null;
 	const manifest = readPackageManifest(packageRoot);
 	if (!manifest) return null;
-	return Object.hasOwn(manifest, "exports")
-		? resolveNodePackageExport(packageRoot, parsed.subpath, manifest)
+	if (Object.hasOwn(manifest, "exports")) return resolveNodePackageExport(packageRoot, parsed.subpath, manifest);
+	return rootTarget === "native" && !parsed.subpath
+		? resolveNativePackageRoot(packageRoot, manifest)
 		: resolveNodePackageFallback(packageRoot, parsed.subpath, manifest);
 }
 
@@ -4756,24 +4792,34 @@ function isSelectedNoTypeEsmPackageBranch(specifier: string, importerPath: strin
 	);
 }
 
-function resolveExtensionBareDependency(specifier: string, importerPath: string): string | null {
+function resolveExtensionBareDependency(
+	specifier: string,
+	importerPath: string,
+	rootTarget: PackageRootTarget = "module-first",
+): string | null {
 	if (!isBareExtensionDependencySpecifier(specifier)) {
 		return null;
 	}
 
-	const cacheKey = `${specifier}\0${path.resolve(path.dirname(importerPath))}`;
+	// Each root target keeps its own answer: a computed import() must not get
+	// the `module` target that a static import of the same package cached.
+	const cacheKey = `${rootTarget}\0${specifier}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = bareDependencyResolutionCache.get(cacheKey);
 	if (cached !== undefined) return cached;
 	return cacheUnlessFailed(bareDependencyResolutionCache, cacheKey, () =>
-		resolveExtensionBareDependencyUncached(specifier, importerPath),
+		resolveExtensionBareDependencyUncached(specifier, importerPath, rootTarget),
 	);
 }
 
-function resolveExtensionBareDependencyUncached(specifier: string, importerPath: string): string | null {
+function resolveExtensionBareDependencyUncached(
+	specifier: string,
+	importerPath: string,
+	rootTarget: PackageRootTarget,
+): string | null {
 	// Resolve against the runtime package manifest first. Besides working in a
 	// compiled binary, this preserves the package's ESM `import` condition when
 	// the absolute target is later loaded outside normal package resolution.
-	const packageResolved = resolveNodePackageDependency(specifier, importerPath);
+	const packageResolved = resolveNodePackageDependency(specifier, importerPath, rootTarget);
 	if (packageResolved) {
 		return packageResolved;
 	}
@@ -4972,8 +5018,16 @@ function resolveAbsoluteOrFileUrlImport(specifier: string, importerPath: string)
 	}
 }
 
-/** The source file that an import of `importerPath` resolves to, as the graph's imports resolve. */
-function resolveGraphImport(specifier: string, importerPath: string): string | null {
+/**
+ * The source file that an import of `importerPath` resolves to, as the graph's
+ * imports resolve; `rootTarget` picks the target of a package root with no
+ * `exports` map ({@link PackageRootTarget}).
+ */
+function resolveGraphImport(
+	specifier: string,
+	importerPath: string,
+	rootTarget: PackageRootTarget = "module-first",
+): string | null {
 	if (specifier.startsWith(".")) {
 		try {
 			const candidate = Bun.resolveSync(specifier, path.dirname(importerPath));
@@ -4988,7 +5042,7 @@ function resolveGraphImport(specifier: string, importerPath: string): string | n
 	if (isAbsoluteOrFileUrlSpecifier(specifier)) {
 		return resolveAbsoluteOrFileUrlImport(specifier, importerPath);
 	}
-	return resolveExtensionBareDependency(specifier, importerPath);
+	return resolveExtensionBareDependency(specifier, importerPath, rootTarget);
 }
 
 /** The graph file whose own `require` an export is, and the files that re-export it on the way there. */
@@ -5931,6 +5985,9 @@ function importWithRuntimeOptions(
 /**
  * Evaluate the original specifier and options once. A computed reach adds no
  * graph edge, but a known target still uses the originating context's key.
+ * A package root with no `exports` map resolves as Bun resolves it at run
+ * time, `main` before `module` ({@link resolveNativePackageRoot}), where a
+ * static import or a literal `import()` takes `module` first.
  * Native import validates the copied options and supplies unsupported errors.
  */
 function importComputed(
@@ -5956,7 +6013,7 @@ function importComputed(
 			if (remapped) {
 				resolved = resolveCanonicalPiSpecifier(remapped);
 			} else {
-				resolved = resolveGraphImport(text, importerPath);
+				resolved = resolveGraphImport(text, importerPath, "native");
 				resolved ??= nativeAssetTarget(text, importerPath, resolved);
 			}
 		} catch {
