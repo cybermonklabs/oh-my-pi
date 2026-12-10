@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
@@ -109,14 +109,19 @@ describe("sdk edit-store session reset", () => {
 			const session = await createSession();
 			await Bun.write(file, "on disk\n");
 			const toolSession = toolSessionOf(session.getToolByName("read"));
+			session.settings.setModelRole("advisor", ADVISOR_MODEL);
+			expect(session.setAdvisorEnabled(true)).toBe(true);
+			const advisorSession = toolSessionOf(advisorRead(session));
 			const stores: Array<[string, () => EditStore]> = [
 				["tool session's store", () => getEditStore(toolSession)],
+				["advisor tool session's store", () => getEditStore(advisorSession)],
 				["session's own store", () => (session.editStore ??= new EditStore())],
 			];
 			if (recordedBeforeDispose) {
 				for (const [, store] of stores) store().recordSnapshot(file, "recorded before dispose\n", undefined);
 			} else {
 				expect(toolSession.state?.editStore).toBeUndefined();
+				expect(advisorSession.state?.editStore).toBeUndefined();
 				expect(session.editStore).toBeUndefined();
 			}
 
@@ -136,9 +141,51 @@ describe("sdk edit-store session reset", () => {
 		const closed = { lateTag: hashlineFileHash(late), keptLate: null, lateFileTag: null };
 		expect(seen).toEqual({
 			"tool session's store, recorded before dispose": { keptAtDispose: null, ...closed },
+			"advisor tool session's store, recorded before dispose": { keptAtDispose: null, ...closed },
 			"session's own store, recorded before dispose": { keptAtDispose: null, ...closed },
 			"tool session's store, not made before dispose": closed,
+			"advisor tool session's store, not made before dispose": closed,
 			"session's own store, not made before dispose": closed,
+		});
+	}, 60_000);
+
+	it("closes native stores after transcript-close failure with either transcript-retention policy", async () => {
+		const seen: Record<string, { kept: string | null; keptLate: string | null }> = {};
+		for (const keepTranscriptAfterFailedClose of [false, true]) {
+			const session = await createSession();
+			const primary = toolSessionOf(session.getToolByName("read"));
+			const advisor = startAdvisor(session);
+			const stores: Array<[string, EditStore]> = [
+				["tool", getEditStore(primary)],
+				["advisor", advisor.store],
+				["session", (session.editStore ??= new EditStore())],
+			];
+			for (const [, store] of stores) store.recordSnapshot(file, "before failed close\n");
+			const failure = new Error("injected transcript close failure");
+			const close = vi.spyOn(session.sessionManager, "close").mockRejectedValue(failure);
+			try {
+				// Transcript-retention support reads the extra field. Without it, a failed close
+				// keeps the transcript either way; neither policy may retain native snapshots.
+				const options = { drainTimeoutMs: 5_000, keepTranscriptAfterFailedClose };
+				await expect(session.dispose(options)).rejects.toBe(failure);
+			} finally {
+				close.mockRestore();
+			}
+			expect(session.isDisposed).toBe(true);
+			for (const [name, store] of stores) {
+				const kept = store.headText(file);
+				store.recordSnapshot(file, "late after failed close\n");
+				seen[`${name}/${keepTranscriptAfterFailedClose}`] = { kept, keptLate: store.headText(file) };
+			}
+		}
+		const closed = { kept: null, keptLate: null };
+		expect(seen).toEqual({
+			"tool/false": closed,
+			"advisor/false": closed,
+			"session/false": closed,
+			"tool/true": closed,
+			"advisor/true": closed,
+			"session/true": closed,
 		});
 	}, 60_000);
 });

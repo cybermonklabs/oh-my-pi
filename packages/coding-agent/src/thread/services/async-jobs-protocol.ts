@@ -58,6 +58,8 @@ export interface AsyncJobWire {
 	readonly process?: { readonly command: string; readonly cwd: string; readonly pids: readonly number[] };
 	/** Whether the job offers widget inputs on the root's thread. */
 	readonly hasWidgetInputs: boolean;
+	/** Identity of this worker registration on main; no later row carries the same identity. */
+	readonly registrationId?: number;
 }
 
 /** New text of one widget source since the previous delta. */
@@ -97,6 +99,8 @@ export interface WireRegisterOptions {
 	readonly foreground?: boolean;
 	readonly intent?: string;
 	readonly feed?: WireJobFeed;
+	/** Main discarded this released foreground row; never called after promotion. */
+	readonly onDiscard?: WireCallback<[jobId: string, registrationId: number]>;
 }
 
 /** The run context main hands a worker job body. */
@@ -124,7 +128,7 @@ export type AsyncJobManagerProtocol = {
 	onJobsChanged: RpcMethod<[listener: WireCallback<[]>, ids: readonly string[] | undefined], WireUnsubscribe>;
 	register: RpcMethod<
 		[type: AsyncJobType, label: string, run: WireJobRun, options: WireRegisterOptions | undefined],
-		string
+		{ id: string; registrationId: number }
 	>;
 	publishCompleted: RpcMethod<
 		[

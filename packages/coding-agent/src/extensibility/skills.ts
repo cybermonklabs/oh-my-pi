@@ -270,6 +270,59 @@ export function resetActiveSkillsForTests(): void {
 	activeSkills = [];
 }
 
+const NO_SKILLS: readonly Skill[] = Object.freeze([]);
+/** Weak keys do not retain parents; siblings and their revivers share one immutable list snapshot. */
+const spawnedSkillCopies = new WeakMap<readonly Skill[], readonly Skill[]>();
+const spawnedHiddenSkillCopies = new WeakMap<readonly Skill[], readonly Skill[]>();
+
+/** A parent's current list, isolated from later list edits, with its session-hidden skills still hidden in children. */
+export function spawnedSubagentSkills(
+	skills: readonly Skill[] | undefined,
+	hidden?: ReadonlySet<string>,
+): readonly Skill[] {
+	if (skills === undefined) return NO_SKILLS;
+	if (skills.length === 0) {
+		spawnedSkillCopies.delete(skills);
+		return NO_SKILLS;
+	}
+	let copy = spawnedSkillCopies.get(skills);
+	if (copy?.length !== skills.length || !copy.every((skill, index) => skill === skills[index])) {
+		copy = Object.freeze([...skills]);
+		spawnedSkillCopies.set(skills, copy);
+	}
+	if (!hidden?.size || !copy.some(skill => hidden.has(skill.name) && skill.hide !== true)) return copy;
+	const cached = spawnedHiddenSkillCopies.get(copy);
+	if (
+		cached?.every((skill, index) => {
+			const current = copy[index];
+			if (!hidden.has(current.name) || current.hide === true) return skill === current;
+			if (skill.hide !== true) return false;
+			// SDK skill records stay mutable. A hidden copy must follow edits to any spread field, including
+			// deletion, rather than reuse metadata from the parent's earlier spawn.
+			for (const key in current) {
+				if (
+					key !== "hide" &&
+					Object.hasOwn(current, key) &&
+					Reflect.get(skill, key) !== Reflect.get(current, key)
+				) {
+					return false;
+				}
+			}
+			for (const key in skill) {
+				if (key !== "hide" && Object.hasOwn(skill, key) && !Object.hasOwn(current, key)) return false;
+			}
+			return true;
+		})
+	) {
+		return cached;
+	}
+	const overlay = Object.freeze(
+		copy.map(skill => (hidden.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill)),
+	);
+	spawnedHiddenSkillCopies.set(copy, overlay);
+	return overlay;
+}
+
 /**
  * Whether `name` is already claimed by an active authored (non-managed) skill.
  *
@@ -302,7 +355,7 @@ export async function loadSkillPath(skillPath: string, cwd: string): Promise<Loa
 }
 
 /** `skills` plus the explicit `--skill` ones, which replace a discovered skill of the same name. */
-export function withExplicitSkills(skills: Skill[], explicit: readonly Skill[]): Skill[] {
+export function withExplicitSkills<T extends readonly Skill[]>(skills: T, explicit: readonly Skill[]): T | Skill[] {
 	if (explicit.length === 0) return skills;
 	const names = new Set(explicit.map(skill => skill.name));
 	return [...skills.filter(skill => !names.has(skill.name)), ...explicit];

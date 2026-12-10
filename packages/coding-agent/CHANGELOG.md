@@ -14,6 +14,7 @@
 
 ### Changed
 
+- In-thread task and vibe subagents share immutable snapshots of inherited skill lists instead of keeping one full list per parked child; agent allowlists still apply. Vibe workers now keep session-hidden skills hidden, as task subagents do, and later spawns see metadata edits to those skills ([#20857](https://github.com/can1357/oh-my-pi/pull/20857) by [@sjawhar](https://github.com/sjawhar)).
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - `read` now refuses `offset`, `limit`, `start_line`, `end_line`, `view_range` and `range` arguments with an error naming the `path:A-B` selector to use, instead of ignoring them and returning the whole file
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
@@ -22,6 +23,10 @@
 
 ### Fixed
 
+- The next model request after an MCP loader call now offers the tools it loaded, including a first call from cached definitions, in the owning session, subagents, and `/tan` clones. Cold-revived subagents keep the tools their calls loaded. Abort or session disposal ends a held refresh wait.
+- Disposed sessions release native file snapshots even when closing the transcript fails.
+- Watched worker subagents share equal message bodies between their message and transcript-entry mirrors without mixing restored secrets into model history ([#20831](https://github.com/can1357/oh-my-pi/pull/20831) by [@sjawhar](https://github.com/sjawhar)).
+- Released foreground worker jobs drop their output when their row is discarded; promoted background jobs keep their output, late progress cannot change settled rows, and later registrations cannot inherit old inputs ([#20831](https://github.com/can1357/oh-my-pi/pull/20831) by [@sjawhar](https://github.com/sjawhar)).
 - Added `lazy: true` for MCP servers in `mcp.json`: the server is not started at session startup; its tools come from the MCP host's cache, and the first tool call, `/mcp reconnect`, or a successful `/mcp test` connects it. Useful for servers whose launch has side effects, such as credential prompts or approval flows. ([#9793](https://github.com/can1357/oh-my-pi/pull/9793) by [@sjawhar](https://github.com/sjawhar))
 - Lazy MCP servers retain cached tools across upgrades from `agent.db` and cold starts with `!command` credentials, without running helpers or starting servers at boot. Cached tools reach the first prompt; first use verifies live discovery before invoking a tool-only snapshot.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.

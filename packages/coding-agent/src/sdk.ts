@@ -929,7 +929,7 @@ export interface CreateAgentSessionOptions {
 	subagentEventBus?: EventBus;
 
 	/** Skills. Default: discovered from multiple locations */
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
 	skillPaths?: string[];
 	/** Rules. Default: discovered from multiple locations */
@@ -2635,7 +2635,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		);
 	};
 
-	let skills: Skill[];
+	let skills: readonly Skill[];
 	let skillWarnings: SkillWarning[];
 	if (options.skills !== undefined) {
 		skills = options.skills;

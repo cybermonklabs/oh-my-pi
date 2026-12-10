@@ -624,7 +624,7 @@ export interface ExecutorOptions {
 	subagentEventBus?: EventBus;
 	contextFiles?: ContextFileEntry[];
 	noContextFiles?: boolean;
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	promptTemplates?: PromptTemplate[];
 	workspaceTree?: WorkspaceTree;
 	/** Parent-discovered rules, forwarded to skip rule discovery in the subagent. */
@@ -1144,8 +1144,15 @@ function getUsageTokens(usage: unknown): number {
  * always honored. The source transport owns the configured MCP deadline,
  * including timeout=0; a second Task deadline would silently cap longer calls.
  * The proxy only races caller cancellation around source execution.
+ *
+ * A follower's proxy waits for its latest session rebind after a grant, so the next provider request offers
+ * the loaded tools. Caller abort or session disposal ends that wait without changing a completed result.
  */
-export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolScope): CustomTool[] {
+export function createMCPProxyTools(
+	mcpManager: MCPManagerApi,
+	scope: MCPToolScope,
+	rebinding?: () => Promise<void> | undefined,
+): CustomTool[] {
 	return mcpManager.getTools(scope).map(tool => {
 		const serverName = tool.mcpServerName ?? "";
 		const mcpToolName = tool.mcpToolName ?? "";
@@ -1180,7 +1187,11 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 				const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
 				const release = mcpManager.trackToolCall(scope, invocationId);
 				try {
-					return await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
+					const result = await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
+					// The grant notified the follower before returning; its session must offer the loaded tools next.
+					const rebind = rebinding?.();
+					if (rebind) await untilAborted(signal, rebind).catch(() => {});
+					return result;
 				} catch (error) {
 					if (error instanceof ToolAbortError) {
 						throw error;
@@ -1216,7 +1227,7 @@ export interface MCPToolFollower {
 	proxyTools(): CustomTool[];
 	/**
 	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
-	 * The session's dispose drops a rebind still queued, closes the view, and hands its grants to
+	 * The session's dispose drops a queued rebind, releases its waiters, closes the view, and hands its grants to
 	 * {@link MCPToolView.onClose}.
 	 */
 	bind(session: MCPToolFollowerSession): void;
@@ -1295,41 +1306,49 @@ export function followMCPTools(
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
+	const stopped = new AbortController();
+	/** Latest rebind: disposal wakes its waiters even if the tool-registry queue is held. */
+	let rebind: Promise<void> | undefined;
+	const rebinding = (): Promise<void> | undefined => rebind;
 	const refresh = (target: MCPToolFollowerSession): Promise<void> => {
 		pending = false;
-		const proxies = createMCPProxyTools(mcpManager, scope);
+		const proxies = createMCPProxyTools(mcpManager, scope, rebinding);
 		return target.refreshMCPTools(
 			reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies,
 		);
 	};
-	const flush = (): void => {
+	const flush = async (): Promise<void> => {
 		scheduled = false;
-		if (!session || !pending) return;
-		refresh(session).catch(error => {
-			logger.warn("Subagent MCP tool refresh failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
+		if (session && pending) await refresh(session);
 	};
 	const schedule = (): void => {
 		if (scheduled) return;
 		scheduled = true;
-		queueMicrotask(flush);
+		rebind = untilAborted(stopped.signal, Promise.resolve().then(flush)).catch(error => {
+			if (!stopped.signal.aborted) {
+				logger.warn("Subagent MCP tool refresh failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		});
 	};
 	const unsubscribe = mcpManager.addToolsChangedListener(() => {
 		pending = true;
 		if (session) schedule();
 	});
+	const stop = (): void => {
+		unsubscribe();
+		session = undefined;
+		pending = false;
+		stopped.abort();
+	};
 	return {
 		scope,
-		proxyTools: () => createMCPProxyTools(mcpManager, scope),
+		proxyTools: () => createMCPProxyTools(mcpManager, scope, rebinding),
 		bind(next) {
 			session = next;
 			next.addDisposer(() => {
-				// A rebind already queued finds no session, so it fetches no tools for the closed view.
-				session = undefined;
-				pending = false;
-				unsubscribe();
+				stop();
 				if (!opened) return;
 				const closed = mcpManager.closeToolScope(scope);
 				onClose?.(closed);
@@ -1337,10 +1356,13 @@ export function followMCPTools(
 			if (pending) schedule();
 		},
 		async sync() {
-			if (session) await refresh(session);
+			if (session) {
+				rebind = untilAborted(stopped.signal, refresh(session));
+				await rebind;
+			}
 		},
 		dispose() {
-			unsubscribe();
+			stop();
 			if (opened) mcpManager.closeToolScope(scope);
 		},
 	};
