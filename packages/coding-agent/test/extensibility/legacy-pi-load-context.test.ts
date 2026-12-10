@@ -5279,9 +5279,20 @@ describe("H2 package module field", () => {
 		readonly expected: { readonly outcome: string; readonly code: string | null };
 		/** Whether the error's message and stack name `sub/c.cjs`, plain in native's copy and keyed in a load. */
 		readonly namesImporter?: boolean;
+		/** Native's default export type and value, which the setup guard requires; a load must give both. */
+		readonly loadedDefault?: { readonly type: string; readonly value: unknown };
+		/**
+		 * Native's reads of the options, which the setup guard requires. With it, `sub/c.cjs` builds its options
+		 * behind logging Proxies, as `assetValue` does, and a load must read them as native does.
+		 */
+		readonly reads?: readonly string[];
 	}
 	const typeError = { outcome: "throws TypeError", code: null };
 	const notFound = { outcome: "throws ResolveMessage", code: "ERR_MODULE_NOT_FOUND" };
+	/** A module file whose text differs from what an import of it as a module gives. */
+	const optSource = 'export const marker = "sub/opt.mjs";\n';
+	/** Native's reads of `{ with: { type } }`: `with` once, then its keys, and the descriptor and value of `type`. */
+	const attributeReads = ["options.get:with", "attributes.keys", "attributes.descriptor:type", "attributes.get:type"];
 	const cjsErrorCells: Readonly<Record<string, CjsErrorCell>> = {
 		"cjs-options-invalid-missing": {
 			title: "a computed import() with invalid options of a package that does not resolve from a nested CommonJS file gives native's TypeError",
@@ -5319,12 +5330,80 @@ describe("H2 package module field", () => {
 			expected: notFound,
 			namesImporter: true,
 		},
+		// Valid options must reach the import of an existing file outside the graph: a text import of a module file
+		// gives its source, not its exports, and a json import of it gives Bun's SyntaxError. These two cells and one
+		// with invalid options build their options behind logging Proxies inside sub/c.cjs, as `assetValue` does, so
+		// the reads are those of the CommonJS file's computed import(), which reads each option once.
+		"cjs-options-text-existing": {
+			title: "a computed import() with text options of an existing module file outside the graph from a nested CommonJS file gives the file's text and reads each option once, as native",
+			specifier: "./opt.mjs",
+			options: { with: { type: "text" } },
+			files: { "sub/opt.mjs": optSource },
+			expected: { outcome: "loaded without a marker", code: null },
+			loadedDefault: { type: "string", value: optSource },
+			reads: attributeReads,
+		},
+		"cjs-options-json-existing": {
+			title: "a computed import() with json options of an existing module file outside the graph from a nested CommonJS file gives native's SyntaxError and reads each option once, as native",
+			specifier: "./opt.mjs",
+			options: { with: { type: "json" } },
+			files: { "sub/opt.mjs": optSource },
+			expected: { outcome: "throws SyntaxError", code: null },
+			reads: attributeReads,
+		},
+		"cjs-options-reads-invalid-missing": {
+			title: "a computed import() with invalid options of a package that does not resolve from a nested CommonJS file reads its options as native and gives native's TypeError",
+			specifier: "nopkg",
+			options: { with: 5 },
+			files: {},
+			expected: typeError,
+			reads: ["options.get:with"],
+		},
 	};
-	/** The extension and its nested CommonJS file, which records its computed import()'s outcome and error. */
+	/** The logging Proxies of `assetValue`, in `sub/c.cjs`: each read of the options or their `with` joins `reads`. */
+	const loggedOptionsLines = [
+		"\tconst reads = [];",
+		"\tconst logged = (name, value) =>",
+		"\t\tnew Proxy(value, {",
+		"\t\t\tget(target, key, receiver) {",
+		'\t\t\t\treads.push(name + ".get:" + String(key));',
+		"\t\t\t\treturn Reflect.get(target, key, receiver);",
+		"\t\t\t},",
+		"\t\t\townKeys(target) {",
+		'\t\t\t\treads.push(name + ".keys");',
+		"\t\t\t\treturn Reflect.ownKeys(target);",
+		"\t\t\t},",
+		"\t\t\tgetOwnPropertyDescriptor(target, key) {",
+		'\t\t\t\treads.push(name + ".descriptor:" + String(key));',
+		"\t\t\t\treturn Reflect.getOwnPropertyDescriptor(target, key);",
+		"\t\t\t},",
+		"\t\t});",
+	];
+	/**
+	 * The options argument that `sub/c.cjs` builds when the import runs: parsed data, or, for a cell that records
+	 * reads, the same data behind a logging Proxy over the options and one over their `with` object.
+	 */
+	function cjsErrorOptions(cell: CjsErrorCell): string {
+		const parsed = (value: unknown) => `JSON.parse(${JSON.stringify(JSON.stringify(value))})`;
+		if (!cell.reads) return parsed(cell.options);
+		const attributes = isRecord(cell.options) ? cell.options.with : undefined;
+		return isRecord(attributes)
+			? `logged("options", { with: logged("attributes", ${parsed(attributes)}) })`
+			: `logged("options", ${parsed(cell.options)})`;
+	}
+	/**
+	 * The extension and its nested CommonJS file, which records its computed import()'s outcome and error, and the
+	 * facts its cell asks for.
+	 */
 	function cjsErrorFiles(name: string, cell: CjsErrorCell): Record<string, string> {
 		// The specifier and the options, built when the import runs.
 		const computed = `${JSON.stringify(cell.specifier.split("/"))}.join("/")`;
-		const options = cell.options === undefined ? "" : `, JSON.parse(${JSON.stringify(JSON.stringify(cell.options))})`;
+		const options = cell.options === undefined ? "" : `, ${cjsErrorOptions(cell)}`;
+		// A load's facts beside its outcome: the default's type and value, and the reads of the options.
+		const loadedFacts = [
+			...(cell.loadedDefault ? ["defaultType: typeof loaded.default", "defaultValue: loaded.default"] : []),
+			...(cell.reads ? ["reads"] : []),
+		].map(fact => `, ${fact}`);
 		return {
 			"package.json": pkg(name),
 			"e.mjs": [
@@ -5336,15 +5415,17 @@ describe("H2 package module field", () => {
 			].join("\n"),
 			"sub/c.cjs": [
 				"module.exports = async () => {",
+				...(cell.reads ? loggedOptionsLines : []),
 				"\ttry {",
 				`\t\tconst loaded = await import(${computed}${options});`,
-				'\t\treturn { outcome: typeof loaded.marker === "string" ? loaded.marker : "loaded without a marker", code: null };',
+				`\t\treturn { outcome: typeof loaded.marker === "string" ? loaded.marker : "loaded without a marker", code: null${loadedFacts.join("")} };`,
 				"\t} catch (error) {",
 				"\t\treturn {",
 				'\t\t\toutcome: "throws " + (error?.constructor?.name ?? typeof error),',
 				"\t\t\tcode: error?.code ?? null,",
 				"\t\t\tmessage: String(error?.message),",
 				"\t\t\tstack: String(error?.stack),",
+				...(cell.reads ? ["\t\t\treads,"] : []),
 				"\t\t};",
 				"\t}",
 				"};",
@@ -5360,6 +5441,7 @@ describe("H2 package module field", () => {
 				const nativeId = `${id}.native`;
 				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
 				const outcomeOf = (facts: Mod) => ({ outcome: facts.outcome, code: facts.code });
+				const defaultOf = (facts: Mod) => ({ type: facts.defaultType, value: facts.defaultValue });
 				// The path of `sub/c.cjs` alone in native's copy, and followed by the load's key in the loader's.
 				const plainImporter = (base: string) => new RegExp(`${RegExp.escape(path.join(base, "sub/c.cjs"))}(?!\\?)`);
 				const keyedImporter = (base: string) =>
@@ -5377,6 +5459,12 @@ describe("H2 package module field", () => {
 				const [nativeFacts] = loggedFacts(nativeId, "reaches");
 				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
 				expect(outcomeOf(nativeFacts), `${id}: setup: native's outcome and error code`).toEqual(cell.expected);
+				if (cell.loadedDefault)
+					expect(defaultOf(nativeFacts), `${id}: setup: native's default type and value`).toEqual(
+						cell.loadedDefault,
+					);
+				if (cell.reads)
+					expect(nativeFacts.reads, `${id}: setup: native's reads of the options`).toEqual(cell.reads);
 				if (cell.namesImporter) {
 					expect(String(nativeFacts.message), `${id}: setup: native's message names sub/c.cjs`).toMatch(
 						plainImporter(nativeRoot),
@@ -5393,6 +5481,14 @@ describe("H2 package module field", () => {
 				expect(outcomeOf(loaderFacts), `${id}: the outcome and error code are native's`).toEqual(
 					outcomeOf(nativeFacts),
 				);
+				if (cell.loadedDefault)
+					expect(defaultOf(loaderFacts), `${id}: the default's type and value are native's`).toEqual(
+						defaultOf(nativeFacts),
+					);
+				if (cell.reads)
+					expect(loaderFacts.reads, `${id}: the import reads each option as native does`).toEqual(
+						nativeFacts.reads,
+					);
 				if (cell.namesImporter) {
 					expect(String(loaderFacts.message), `${id}: the message names sub/c.cjs with the load's key`).toMatch(
 						keyedImporter(root),
