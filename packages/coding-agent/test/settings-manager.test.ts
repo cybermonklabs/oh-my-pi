@@ -12,8 +12,9 @@ import {
 	__physicalTargetSegmentsForTesting,
 	resetSettingsForTest,
 	Settings,
+	settings as globalSettings,
 } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { bindEffects, effectsSettings } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -176,6 +177,99 @@ describe("Settings", () => {
 
 			expect(settings.revision).toBeGreaterThan(before);
 			expect(cfgEnabledModels.get(settings)).toEqual(["openai/second"]);
+		});
+	});
+
+	describe("global initialization", () => {
+		interface HeldProjectLoad {
+			started: Promise<void>;
+			release(): void;
+		}
+
+		/** Holds the next project-settings discovery, a real step of every load, until `release` is called. */
+		function holdNextProjectLoad(): HeldProjectLoad {
+			const loadCapability = discovery.loadCapability;
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			vi.spyOn(discovery, "loadCapability").mockImplementationOnce(async (id, options) => {
+				started.resolve();
+				await release.promise;
+				return await loadCapability(id, options);
+			});
+			return { started: started.promise, release: () => release.resolve() };
+		}
+
+		it("gives a caller that joins an in-flight load the instance that load publishes", async () => {
+			const held = holdNextProjectLoad();
+			const first = Settings.init({ cwd: projectDir, agentDir, inMemory: true });
+			const pending: Promise<unknown>[] = [first];
+			try {
+				await held.started;
+				const joined = Settings.init({ cwd: tempDir.join("other-project"), agentDir, inMemory: true });
+				pending.push(joined);
+				held.release();
+				const instance = await first;
+
+				expect(await joined).toBe(instance);
+				expect(Settings.instance).toBe(instance);
+				expect(effectsSettings()).toBe(instance);
+			} finally {
+				held.release();
+				await Promise.allSettled(pending);
+			}
+		});
+
+		it.each([
+			["resolve after replacement settles", false, false],
+			["reject after replacement settles", true, false],
+			["resolve while replacement loads", false, true],
+			["reject while replacement loads", true, true],
+		] as const)("ignores a stale load's %s after reset", async (_outcome, invalid, replacementPending) => {
+			const staleProject = tempDir.join("stale-project");
+			fs.mkdirSync(getProjectAgentDir(staleProject), { recursive: true });
+			if (invalid) {
+				await Bun.write(
+					path.join(getProjectAgentDir(staleProject), "settings.json"),
+					JSON.stringify({ providers: { maxInFlightRequests: { anthropic: 0 } } }),
+				);
+			}
+			const held = holdNextProjectLoad();
+			const stale = Settings.init({ cwd: staleProject, agentDir, inMemory: true }).then(
+				instance => instance.getCwd(),
+				(error: Error) => error.message,
+			);
+			const pending: Promise<unknown>[] = [stale];
+			let replacementHold: HeldProjectLoad | undefined;
+			try {
+				await held.started;
+				resetSettingsForTest();
+				// The old load already captured the real loader. Restore the spy before holding the new load.
+				vi.restoreAllMocks();
+				if (replacementPending) replacementHold = holdNextProjectLoad();
+				const replacement = Settings.init({ cwd: projectDir, agentDir, inMemory: true });
+				pending.push(replacement);
+				if (replacementHold) await replacementHold.started;
+				else await replacement;
+				const currentPromise = Settings.current;
+
+				held.release();
+				// The replaced load settles for its own caller, with its own result or its original error.
+				expect(await stale).toBe(
+					invalid ? "Provider request limits must be positive numbers: anthropic" : staleProject,
+				);
+				expect(Settings.current).toBe(currentPromise);
+				replacementHold?.release();
+				const current = await replacement;
+				expect(Settings.instance).toBe(current);
+				expect(await Settings.current).toBe(current);
+				expect(effectsSettings()).toBe(current);
+				expect(globalSettings.getCwd()).toBe(projectDir);
+				expect(await Settings.init({ cwd: staleProject, agentDir, inMemory: true })).toBe(current);
+			} finally {
+				held.release();
+				replacementHold?.release();
+				await Promise.allSettled(pending);
+			}
 		});
 	});
 

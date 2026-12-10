@@ -146,7 +146,7 @@ function gatedRedis(client: RedisSessionStorageClient, gate: Gate): RedisSession
 
 /** A store that reads in chunks: SQL or Redis storage. */
 interface ChunkedStorage extends SessionStorage {
-	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	readChunks: NonNullable<SessionStorage["readChunks"]>;
 }
 
 /** The writer and the reader (opened before the race, its statements through `gate`). */
@@ -280,6 +280,10 @@ async function redisStores(raw: () => RedisSessionStorageClient, prefix: string)
 	const file = `/sessions/-project-/2026-11-27T00-00-00-000Z_${ID}.jsonl`;
 	await writer.writeText(file, bodyOf(FIRST));
 	const reader = await RedisSessionStorage.create({ client: gatedRedis(raw(), gate), prefix });
+	// The reader loads the session's key before the race, as the SQL reader loads its rows when it opens. A reader
+	// that has not loaded the key reads it by that key (one more script) on its first read only, so the ungated read
+	// would count a script that no raced read sends.
+	await reader.load({ paths: [file] });
 	return { writer, reader, gate, file };
 }
 

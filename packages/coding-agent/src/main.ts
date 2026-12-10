@@ -112,7 +112,7 @@ import {
 import type { AgentSession } from "./session/agent-session";
 import { createAuthStorageSettingsSync, describeAuthBrokerStartupError } from "./session/auth-broker-config";
 import type { AuthStorage } from "./session/auth-storage";
-import { describePendingToolCalls } from "./session/exit-diagnostics";
+import { turnTailReducer } from "./session/exit-diagnostics";
 import {
 	createForeignSessionStore,
 	foreignSessionInfoToSessionInfo,
@@ -140,7 +140,8 @@ import {
 } from "./session/session-manager";
 import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
-import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
+import { forkIfMovedAway } from "./session/session-transfer";
+import { sessionFactsReducer } from "./session/open-facts";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {
@@ -1313,20 +1314,27 @@ async function openResumeTarget(
 	askToMoveSession: SessionPrompt,
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
 	resumeInCwd = false,
+	deferTransferChecks = false,
 ): Promise<SessionManager | undefined> {
 	const { session, continuation } = target;
 	if (continuation) onSessionContinuation?.(continuation);
 	if (!resumeInCwd) {
 		const moveResult = await moveMissingCwdSessionIfNeeded(sessionArg, session, cwd, sessionDir, askToMoveSession);
 		if (moveResult.status === "moved") {
-			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(moveResult.manager, sessionDir));
+			return await claimOpenedSession(
+				await forkIfMovedAwayUnlessExclusive(moveResult.manager, sessionDir, deferTransferChecks),
+			);
 		}
 		if (moveResult.status === "declined") {
 			return undefined;
 		}
 	}
 	return await claimOpenedSession(
-		await forkIfMovedAwayUnlessExclusive(await SessionManager.open(session.path, sessionDir), sessionDir),
+		await forkIfMovedAwayUnlessExclusive(
+			await SessionManager.open(session.path, sessionDir),
+			sessionDir,
+			deferTransferChecks,
+		),
 	);
 }
 
@@ -1354,6 +1362,7 @@ async function openOrCreateSessionById(
 	sessionDir: string | undefined,
 	askToMoveSession: SessionPrompt,
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
+	deferTransferChecks = false,
 ): Promise<SessionManager | undefined> {
 	// The session `--resume <id>` opens for a whole id: exactly that session, in the same scopes and
 	// storage, with no continuation followed; else a file named for the id that no longer holds it,
@@ -1402,6 +1411,8 @@ async function openOrCreateSessionById(
 			sessionDir,
 			askToMoveSession,
 			onSessionContinuation,
+			false,
+			deferTransferChecks,
 		);
 		// The manager takes its own claim before this one is released, so the session stays this process's.
 		if (manager?.isOwnedElsewhere()) {
@@ -1439,8 +1450,27 @@ export async function createSessionManager(
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
+		/** The CLI checks transfers after binding the destination's extension declarations. */
+		deferTransferChecks?: boolean;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	const storage = defaultSessionStorage();
+	// `--resume <whole id>` on a store that refreshes a directory and reads its id table in one operation
+	// (`refreshAndFindPathsById`, Redis storage): the lookup refreshes the role's own directory in that operation,
+	// so it reads the store's state once, and nothing loads the directory here.
+	const lookupRefreshes =
+		parsed.sessionId === undefined &&
+		!parsed.fork &&
+		typeof parsed.resume === "string" &&
+		WHOLE_SESSION_ID_RE.test(parsed.resume) &&
+		storage.refreshAndFindPathsById !== undefined;
+	// A key-indexed store (`session.storage: sql`) loads no session when it opens: the role's own session directory
+	// (`--session-dir`, or the cwd's), with everything under it, is loaded once here, before any lookup reads it.
+	if (!parsed.noSession && !lookupRefreshes) {
+		await storage.refresh?.({
+			dirs: [parsed.sessionDir ?? SessionManager.getDefaultSessionDir(cwd)],
+		});
+	}
 	if (parsed.sessionId !== undefined) {
 		return await openOrCreateSessionById(
 			parsed.sessionId,
@@ -1448,6 +1478,7 @@ export async function createSessionManager(
 			parsed.sessionDir,
 			askToMoveSession,
 			options.onSessionContinuation,
+			options.deferTransferChecks,
 		);
 	}
 	if (parsed.fork) {
@@ -1519,14 +1550,17 @@ export async function createSessionManager(
 				}
 				throw err;
 			}
-			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(manager, parsed.sessionDir));
+			return await claimOpenedSession(
+				await forkIfMovedAwayUnlessExclusive(manager, parsed.sessionDir, options.deferTransferChecks),
+			);
 		}
-		// As for `--fork`, a whole id is looked up in the index the store loaded when it opened.
+		// As for `--fork`, a whole id is looked up in the index the store loaded when it opened, unless the lookup
+		// refreshes the role's own directory itself (`lookupRefreshes`).
 		const target =
 			followContinuation && !WHOLE_SESSION_ID_RE.test(sessionArg)
 				? await resolveResumeTarget(sessionArg, cwd, parsed.sessionDir)
-				: await resolveResumableSession(sessionArg, cwd, parsed.sessionDir, defaultSessionStorage(), {
-						refresh: false,
+				: await resolveResumableSession(sessionArg, cwd, parsed.sessionDir, storage, {
+						refresh: lookupRefreshes,
 					});
 		if (!target) {
 			throw new SessionResolutionError(`Session "${sessionArg}" not found.`, SESSION_NOT_FOUND_HINT);
@@ -1539,6 +1573,7 @@ export async function createSessionManager(
 			askToMoveSession,
 			options.onSessionContinuation,
 			parsed.resumeInCwd,
+			options.deferTransferChecks,
 		);
 	}
 	if (parsed.continue) {
@@ -1548,6 +1583,7 @@ export async function createSessionManager(
 					onSessionContinuation: options.onSessionContinuation,
 				}),
 				parsed.sessionDir,
+				options.deferTransferChecks,
 			),
 		);
 	}
@@ -1570,10 +1606,11 @@ export async function createSessionManager(
 					onSessionContinuation: options.onSessionContinuation,
 				}),
 				parsed.sessionDir,
+				options.deferTransferChecks,
 			),
 			{ wait: false },
 		);
-		if (manager.getEntries().length > 0) {
+		if (!manager.isHistoryLoaded() || manager.getEntries().length > 0) {
 			parsed.continue = true;
 		}
 		return manager;
@@ -1588,9 +1625,14 @@ export async function createSessionManager(
  * never moves the launcher's recorded id. The start logs the entry, naming
  * it, and opens the session itself, which it writes its next turn to.
  */
-async function forkIfMovedAwayUnlessExclusive(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
+async function forkIfMovedAwayUnlessExclusive(
+	manager: SessionManager,
+	sessionDir?: string,
+	deferTransferChecks = false,
+): Promise<SessionManager> {
+	if (deferTransferChecks) return manager;
 	if (!isSessionExclusive()) return forkIfMovedAway(manager, sessionDir);
-	const marker = lastSessionTransfer(manager.getEntries());
+	const marker = await manager.withHistory(() => manager.readReducer(sessionFactsReducer).transfer);
 	if (marker?.kind !== "departed") return manager;
 	logger.warn("Session holds a departed entry; OMP_SESSION_EXCLUSIVE=1 opens it anyway", {
 		sessionId: manager.getSessionId(),
@@ -2484,6 +2526,7 @@ export async function runRootCommand(
 					{
 						nativeFlagOwnership: "preliminary",
 						onSessionContinuation: continuation => resumedContinuations.push(continuation),
+						deferTransferChecks: mode !== "acp",
 					},
 				);
 			}
@@ -2613,6 +2656,7 @@ export async function runRootCommand(
 								? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
 								: await SessionManager.open(chosen.path),
 							parsedArgs.sessionDir,
+							true,
 						),
 					);
 				} catch (error: unknown) {
@@ -2644,13 +2688,16 @@ export async function runRootCommand(
 			if (isInteractive) notifs.push({ kind: "warn", message: notice });
 			else process.stderr.write(`${chalk.yellow(notice)}\n`);
 		}
-		if (sessionManager && (parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource)) {
-			// A pending call is always in the interrupted tail, after the cut: older bodies stay unread.
-			const pendingToolWarning = describePendingToolCalls(sessionManager.getBranchFromCut());
+		const warnPendingTools = async (): Promise<void> => {
+			const manager = sessionManager;
+			if (!manager || !(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource)) return;
+			const pendingToolWarning = await manager.withHistory(
+				() => manager.readReducer(turnTailReducer, undefined).pendingWarning,
+			);
 			if (pendingToolWarning) {
 				logger.warn("Resumed session has pending tool calls", {
-					sessionId: sessionManager.getSessionId(),
-					sessionFile: sessionManager.getSessionFile(),
+					sessionId: manager.getSessionId(),
+					sessionFile: manager.getSessionFile(),
 				});
 				if (isInteractive) {
 					notifs.push({ kind: "warn", message: pendingToolWarning });
@@ -2658,7 +2705,8 @@ export async function runRootCommand(
 					process.stderr.write(`${chalk.yellow(`${pendingToolWarning}\n`)}`);
 				}
 			}
-		}
+		};
+		if (mode === "acp") await warnPendingTools();
 		await pluginPreloadPromise;
 		// Pure file I/O: overlap it with session-option building, but land it before
 		// extensions load or the session can start project daemons.
@@ -2818,12 +2866,22 @@ export async function runRootCommand(
 				isInteractive &&
 				parsedArgs.unrecognizedFlags.length === 0 &&
 				!parsedArgs.tools?.length &&
+				sessionManager?.getLeafEntry() === undefined &&
 				!(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || parsedArgs.restore || foreignSource);
 			const extensionsResult = parsedArgs.trustedExtensions?.length
 				? { ...(await loadTrustedSessionExtensions(sessionOptions, cwd, eventBus)), deferredPaths: [] }
 				: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
 						deferStartupSafe: deferStartupSafeExtensions,
 					});
+			if (sessionManager) {
+				await sessionManager.admitHistory();
+				const resumed = await forkIfMovedAwayUnlessExclusive(sessionManager, parsedArgs.sessionDir);
+				if (resumed !== sessionManager) {
+					sessionManager = await claimOpenedSession(resumed);
+					sessionOptions = await buildStartupSessionOptions(sessionManager);
+				}
+			}
+			await warnPendingTools();
 			const extensionFlagSink: ExtensionFlagSink = {
 				getFlags: () => ExtensionRunner.aggregateFlags(extensionsResult.extensions),
 				setFlagValue: (name, value) => {

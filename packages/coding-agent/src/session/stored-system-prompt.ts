@@ -69,18 +69,23 @@ export function isHeldSettingRecords(value: unknown): value is HeldSettingRecord
 }
 
 /**
- * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one: one without the
- * devices and skills it lists cannot tell the `xd://` and skill notices what the model holds. A record whose
- * {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is
- * read without it.
+ * The prompt a branch entry stores, or `undefined` when it is no such record or a malformed one
+ * ({@link storedPromptOfData}).
  */
 export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
-	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
-		return undefined;
-	}
-	const { digest, blocks, toolNames, xdevNames, skills, operatorDigest, operatorFrameDigest, settingsRead } =
-		entry.data;
-	if (entry.data.modelKey !== undefined) return undefined;
+	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE) return undefined;
+	return storedPromptOfData(entry.data);
+}
+
+/**
+ * The prompt the `data` of a {@link SYSTEM_PROMPT_CUSTOM_TYPE} record stores, or `undefined` for a malformed one: one
+ * without the devices and skills it lists cannot tell the `xd://` and skill notices what the model holds, and an
+ * append-only model's record (`modelKey`) stores none. A record whose {@link StoredSystemPrompt.settingsRead} or
+ * {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is read without it.
+ */
+export function storedPromptOfData(data: unknown): StoredSystemPrompt | undefined {
+	if (!isRecord(data) || data.modelKey !== undefined) return undefined;
+	const { digest, blocks, toolNames, xdevNames, skills, operatorDigest, operatorFrameDigest, settingsRead } = data;
 	if (typeof digest !== "string" || typeof operatorDigest !== "string" || !isListedSkills(skills)) return undefined;
 	if (!isStringList(blocks) || !isStringList(toolNames) || !isStringList(xdevNames)) return undefined;
 	const stored: StoredSystemPrompt = { digest, blocks, toolNames, xdevNames, skills, operatorDigest };

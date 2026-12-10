@@ -151,12 +151,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				// Every read of Worker's transcript meets a full rewrite after its first chunk.
 				const readChunks = reader.readChunks.bind(reader);
 				let rewrites = 0;
-				spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+				spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 					(async function* () {
 						let first = true;
-						for await (const chunk of readChunks(chunkPath, fromByte)) {
+						for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
 							yield chunk;
-							if (!first || chunkPath !== workerFile) continue;
+							// After the first chunk of bytes: a stored read's start record holds none.
+							if (!(chunk instanceof Uint8Array) || !first || chunkPath !== workerFile) continue;
 							first = false;
 							rewrites++;
 							await rewrite(body(rewrites % 2 === 0 ? "a" : "b"));

@@ -209,7 +209,7 @@ export async function storedSqlContent(client: RefusingSqlClient, sessionFile: s
 	client.refusal = undefined;
 	try {
 		const reader = await SqlSessionStorage.create({ client });
-		return reader.existsSync(sessionFile) ? await reader.readText(sessionFile) : "";
+		return (await reader.exists(sessionFile)) ? await reader.readText(sessionFile) : "";
 	} finally {
 		client.refusal = refusal;
 	}

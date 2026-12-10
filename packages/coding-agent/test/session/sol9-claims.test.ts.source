@@ -1,0 +1,65 @@
+import { expect,it } from 'bun:test';
+import * as path from 'node:path';
+import { TempDir } from '@oh-my-pi/pi-utils';
+import { SessionManager } from '@oh-my-pi/pi-coding-agent/session/session-manager';
+import type { SessionStorage } from '@oh-my-pi/pi-coding-agent/session/session-storage';
+import { useAgentDir } from '../helpers/settings-test-state';
+import { openLeaseDb,STILL } from './sql-session-lease-fixture';
+import { configs,transcript,turn,X,Y } from './sol8-fixture';
+const Z='08c8fd00-8888-7000-8000-000000000008';
+async function append(storage:SessionStorage,key:string,text:string){const w=storage.openWriter(key);try{await w.append(turn(text));await w.flush();}finally{await w.close();}await storage.drain();}
+for(const[kind,url]of configs){
+ if(kind==='file'||kind==='redis')continue;
+ for(const mode of ['release-retake','two-spellings','move-distinct','move-resolved-alias','takeover']){
+  if(mode==='takeover'&&kind==='sqlite')continue;
+  it.skipIf(!url)(`SOL9 CLAIM ${kind} ${mode}: exact stored keys remain independent`,async()=>{
+   await using scope=new AsyncDisposableStack();const tmp=scope.adopt(TempDir.createSync('@sol9-claim-'),t=>t.remove());useAgentDir(scope,tmp.join('agent'));
+   const prior=process.cwd();scope.defer(()=>process.chdir(prior));process.chdir(tmp.path());
+   const db=scope.use(await openLeaseDb(kind==='postgres C'?'postgres':kind as 'sqlite'|'postgres'|'mysql',url!));
+   const storage=await db.open({claims:true,lease:STILL}),other=await db.open({claims:true,lease:STILL});
+   const rel='target.jsonl',abs=path.resolve(rel),dot='./target.jsonl';
+   await storage.writeText(rel,transcript(X,tmp.path()));await storage.writeText(abs,transcript(Y,tmp.path()));
+   if(mode==='two-spellings')await storage.writeText(dot,transcript(Z,tmp.path()));await storage.drain();await other.refresh();
+   if(mode==='release-retake'){
+    for(const[s,text]of [[storage,'first'],[storage,'retaken'],[other,'other-holder']]as const){
+     await s.refresh();
+     const r=await s.acquireSessionClaim!(X,rel,{writer:true,waitMs:1000});console.log('SOL9_RETAKE',JSON.stringify({kind,text,claimed:!!r}));expect(!!r).toBe(true);
+     try{await append(s,rel,text);}finally{r?.();await s.drain();}
+    }
+    expect((await db.row(rel))?.content).toContain('other-holder');expect((await db.row(abs))?.content).not.toContain('other-holder');
+   }else if(mode==='two-spellings'){
+    const r1=await storage.acquireSessionClaim!(X,rel,{writer:true}),r2=await storage.acquireSessionClaim!(Z,dot,{writer:true}),r3=await storage.acquireSessionClaim!(Y,abs,{writer:true});
+    try{
+     console.log('SOL9_SPELLINGS',JSON.stringify({kind,claims:[!!r1,!!r2,!!r3]}));expect([!!r1,!!r2,!!r3]).toEqual([true,true,true]);
+     for(const[key,text]of [[rel,'plain'],[dot,'dot'],[abs,'absolute']])await append(storage,key,text);
+     expect((await db.row(rel))?.content).toContain('plain');expect((await db.row(rel))?.content).not.toContain('absolute');
+     expect((await db.row(dot))?.content).toContain('dot');expect((await db.row(dot))?.content).not.toContain('plain');
+     expect((await db.row(abs))?.content).toContain('absolute');
+    }finally{r1?.();r2?.();r3?.();await storage.drain();}
+   }else if(mode.startsWith('move-')){
+    const manager=await SessionManager.open(rel,tmp.path(),storage,{suppressBreadcrumb:true});scope.defer(()=>manager.close());
+    const before=(await db.row(abs))?.content;let error:string|undefined;
+    try{await manager.moveTo(tmp.join('new-cwd'),mode==='move-distinct'?tmp.join('destination'):tmp.path());}catch(e){error=String(e);}
+    console.log('SOL9_MOVE',JSON.stringify({kind,mode,error,id:manager.getSessionId(),file:manager.getSessionFile(),relativeExists:!!(await db.row(rel)),absoluteUnchanged:(await db.row(abs))?.content===before,absoluteHoldsX:(await db.row(abs))?.content.includes(X),absoluteHoldsY:(await db.row(abs))?.content.includes(Y)}));
+    expect((await db.row(abs))?.content).toBe(before);
+    if(mode==='move-resolved-alias'){
+     expect(error).toBeDefined();expect(manager.getSessionFile()).toBe(rel);expect((await db.row(rel))?.content).toContain(X);
+    }else{
+     expect(error).toBeUndefined();expect(manager.getSessionId()).toBe(X);expect(await db.row(rel)).toBeUndefined();
+     const dst=manager.getSessionFile()!;manager.appendMessage({role:'user',content:'after move',timestamp:2});await manager.flush();
+     expect((await db.row(dst))?.content).toContain('after move');await manager.close();
+     const claim=await other.acquireSessionClaim!(X,dst,{writer:true,waitMs:1000});try{expect(!!claim).toBe(true);}finally{claim?.();await other.drain();}
+    }
+   }else{
+    const r1=await storage.acquireSessionClaim!(X,rel,{writer:true});expect(!!r1).toBe(true);
+    await db.ageLease(X,STILL.expiryMs+1000);
+    const r2=await other.acquireSessionClaim!(X,rel,{writer:true,waitMs:1000});
+    try{
+     expect(!!r2).toBe(true);let rejected=false;try{await append(storage,rel,'stale writer');}catch{rejected=true;}
+     await append(other,rel,'new holder');console.log('SOL9_TAKEOVER',JSON.stringify({kind,rejected,staleAppended:(await db.row(rel))?.content.includes('stale writer')}));
+     expect(rejected).toBe(true);expect((await db.row(rel))?.content).not.toContain('stale writer');expect((await db.row(rel))?.content).toContain('new holder');expect((await db.row(abs))?.content).not.toContain('new holder');
+    }finally{r1?.();r2?.();await storage.drain().catch(()=>{});await other.drain();}
+   }
+  },60000);
+ }
+}

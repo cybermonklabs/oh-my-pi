@@ -3,7 +3,9 @@
  * when it opens it, keeps writing through a stall of the database it cannot
  * confirm its claim through, and moves to a sibling at once when another
  * holder took the session over — unless the launcher named the session, which
- * then stops instead of writing a sibling. The exit record a session writes
+ * then stops instead of writing a sibling. A session it read from its newest
+ * compaction on reads the entries before the cut before such a move, so the
+ * sibling holds every entry. The exit record a session writes
  * as it ends is logged as recorded only where the store holds it. SQLite
  * always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
  * `OMP_TEST_SQL_MYSQL_URL` name a database.
@@ -52,6 +54,7 @@ import {
 	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
+import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 
 // These tests wait in real time on purpose: a lease expires and a heartbeat
 // runs on the database clock and the store's own interval timer, which no
@@ -124,6 +127,49 @@ function retriesOfAStaleSize(writes: readonly FullWrite[]): FullWrite[] {
 		const before = writes[index - 1];
 		return before?.refusedAt !== undefined && write.expectedSize !== before.refusedAt;
 	});
+}
+
+/**
+ * A session a resume reads from its newest compaction's cut on: about 1.25 MiB with that compaction 300 KiB before
+ * its end, generated through `SessionManager` on file storage under `db`'s directory, then stored in `db` as a long
+ * session is, its first two lines whole and the rest in appends of about 64 KiB, by a store that claims nothing.
+ * Returns where it is stored.
+ */
+async function storeCompactedSession(db: LeaseDb): Promise<string> {
+	const generated = await generateSession(db.dir.join("generated"), 1.25 * MiB, { lastBefore: 300 * KiB });
+	const file = path.join(db.dir.path(), "sessions", "-project-", path.basename(generated.file));
+	const lines = (await Bun.file(generated.file).text()).split("\n");
+	const seeder = await db.open({ claims: false });
+	await seeder.writeText(file, `${lines.splice(0, 2).join("\n")}\n`);
+	const writer = seeder.openWriter(file);
+	let batch = "";
+	for (const line of lines) {
+		if (!line) continue;
+		batch += `${line}\n`;
+		if (batch.length < 64 * KiB) continue;
+		await writer.append(batch);
+		batch = "";
+	}
+	if (batch) await writer.append(batch);
+	await writer.close();
+	await seeder.drain();
+	return file;
+}
+
+/** The session at `file` in `db` as a read of it whole gives it: its id, the session its header names, its entries' ids. */
+async function readWhole(db: LeaseDb, file: string): Promise<{ id: string; parentSession?: string; ids: string[] }> {
+	const storage = await db.open({ claims: false });
+	Object.defineProperty(storage, "readChunks", { value: undefined });
+	const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+	try {
+		return {
+			id: manager.getSessionId(),
+			parentSession: manager.getHeader()?.parentSession,
+			ids: manager.getEntries().map(entry => entry.id),
+		};
+	} finally {
+		await manager.close();
+	}
 }
 
 /**
@@ -771,6 +817,39 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await second.manager.close();
 		});
 
+		// If this regresses, a second manager that read the session from its newest compaction on moves to a sibling at
+		// its refused claim before it reads the entries before the cut: its first write then meets the history fence, and
+		// flush rejects with its entry in no row.
+		it("moves a second manager that read the session from its newest compaction on once it read the older entries", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = await storeCompactedSession(db);
+			const first = await resume(storage, file);
+			first.manager.appendMessage(userTurn("from the first"));
+			await first.manager.flush();
+			const before = await db.row(file);
+			const atOpen = await readWhole(db, file);
+			const second = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			expect(second.isHistoryLoaded()).toBe(false);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			second.onPersistenceNotice(notice => moves.push({ notice, loaded: second.isHistoryLoaded() }));
+
+			await second.claimOpenedSession();
+			const sibling = second.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			const appended = second.appendMessage(userTurn("from the second"));
+			await second.flush();
+
+			expect(await readWhole(db, sibling)).toEqual({
+				id: second.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, appended],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await first.manager.close();
+			await second.close();
+		}, 60_000);
+
 		// If this regresses, every subagent session closed while its parent stays open leaves its path in the store's
 		// lease records until the parent closes (a process that runs thousands of subagents under one parent grows with
 		// them), and a move of a closed subagent's path covers the destination with the parent's claim again, so a write
@@ -1097,6 +1176,42 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			releaseNext?.();
 		});
 
+		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
+		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the
+		// entry the fence refused is in no row.
+		it("writes an entry the fence refused in a sibling that holds every entry, once it read the older entries", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = await storeCompactedSession(db);
+			const atOpen = await readWhole(db, file);
+			const { manager } = await resume(storage, file);
+			const moves: Array<{ notice: SessionPersistenceNotice; loaded: boolean }> = [];
+			manager.onPersistenceNotice(notice => moves.push({ notice, loaded: manager.isHistoryLoaded() }));
+			const kept = manager.appendMessage(userTurn("kept in the session"));
+			await manager.flush();
+			// The append of a session nobody else holds reads nothing before the cut.
+			expect(manager.isHistoryLoaded()).toBe(false);
+			const before = await db.row(file);
+			await db.ageLease(atOpen.id, STILL.expiryMs + 60_000);
+			const releaseNext = await (await db.open({ lease: STILL })).acquireSessionClaim?.(atOpen.id, file);
+			expect(releaseNext).toBeFunction();
+
+			const refused = manager.appendMessage(userTurn("refused by the fence"));
+			await until(() => manager.getSessionId() !== atOpen.id);
+			await manager.flush();
+
+			const sibling = manager.getSessionFile() ?? "";
+			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
+			expect(await readWhole(db, sibling)).toEqual({
+				id: manager.getSessionId(),
+				parentSession: atOpen.id,
+				ids: [...atOpen.ids, kept, refused],
+			});
+			expect(await db.row(file)).toEqual(before);
+			await manager.close();
+			releaseNext?.();
+		}, 60_000);
+
 		it("reads the session again after an acquire when another holder wrote it since the open", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
@@ -1174,8 +1289,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("keeps its claim through close's last publish, so nothing lands after another holder acquires the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's `WITH s AS (INSERT …`).
-			const sessionRowWrite = new RegExp(`^(?:WITH s AS \\()?INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(`);
+			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's one statement,
+			// `WITH size AS MATERIALIZED (SELECT byte_len FROM …`, which grows the row inside it).
+			const sessionRowWrite = new RegExp(
+				`^(?:INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(|WITH size AS MATERIALIZED \\(SELECT byte_len FROM (?:"[^"]+"\\.)?${db.table} )`,
+			);
 			const storage = await db.open({
 				lease: STILL,
 				wrap: client => {

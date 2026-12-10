@@ -46,7 +46,7 @@ function buildCtx(compact: InteractiveModeContext["session"]["compact"]) {
 		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn() },
 		session: { compact },
 		// handleCompactCommand compacts only a session with at least two messages.
-		sessionManager: { getEntries: () => [{ type: "message" }, { type: "message" }] },
+		sessionManager: { isHistoryLoaded: () => true, getEntries: () => [{ type: "message" }, { type: "message" }] },
 		rebuildChatFromMessages,
 		statusLine: { invalidate: vi.fn() },
 		updateEditorTopBorder: vi.fn(),
@@ -220,6 +220,7 @@ describe("compaction queued for the next yield", () => {
 			getSessionId: () => "s1",
 			getBranch: () => sessionManager.branch,
 			getEntries: () => [{ type: "message" }],
+			isHistoryLoaded: () => true,
 		};
 		const ctx = {
 			session,

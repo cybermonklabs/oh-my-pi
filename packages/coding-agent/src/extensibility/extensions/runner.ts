@@ -2129,6 +2129,15 @@ export class ExtensionRunner {
 		event: TEvent,
 		runEveryHandler = false,
 	): Promise<RunnerEmitResult<TEvent>> {
+		if (SESSION_IDENTITY_EVENTS[event.type]) await this.sessionManager.admitHistory?.();
+		// Hooks can claim resources or accept messages. Load first; never replay a hook after a fence.
+		if (
+			SESSION_IDENTITY_EVENTS[event.type] &&
+			this.sessionManager.isHistoryLoaded?.() === false &&
+			extensions.some(ext => ext.handlers.has(event.type) && !ext.sessionReducerIds?.size)
+		) {
+			await this.sessionManager.loadHistory("extension hook without a reducer");
+		}
 		// Defer the per-event context allocation (and the Promise.race/Bun.sleep
 		// timeout machinery) to the first matching handler. Streaming sessions emit
 		// message_update / tool_execution_* per delta with usually no extension
@@ -2517,6 +2526,13 @@ export class ExtensionRunner {
 		promptPaths: Array<{ path: string; extensionPath: string }>;
 		themePaths: Array<{ path: string; extensionPath: string }>;
 	}> {
+		await this.sessionManager.admitHistory?.();
+		if (
+			this.sessionManager.isHistoryLoaded?.() === false &&
+			this.extensions.some(ext => ext.handlers.has("resources_discover") && !ext.sessionReducerIds?.size)
+		) {
+			await this.sessionManager.loadHistory("extension resources hook without a reducer");
+		}
 		const ctx = this.createContext();
 		const skillPaths: Array<{ path: string; extensionPath: string }> = [];
 		const promptPaths: Array<{ path: string; extensionPath: string }> = [];

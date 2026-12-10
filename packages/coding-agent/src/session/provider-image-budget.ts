@@ -24,8 +24,10 @@ import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
 import { imageDecodeFailureReason } from "@oh-my-pi/pi-tui/chat/image-loading";
 import { answersRequestTo } from "./cache-warmer";
+import { setOwnField } from "./cold-entries";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import type { SessionReducer } from "./session-reducers";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
@@ -445,6 +447,32 @@ function isRecordedImageDrop(data: unknown): data is RecordedImageDrop & { versi
 	);
 }
 
+/** The newest image-drop record for each conversation and budget, across every branch. */
+interface ImageDropsState {
+	drops: Record<string, RecordedImageDrop>;
+}
+
+/** {@link recordedImageDrops} as a file-wide fold, so the first request needs no older entry bodies. */
+export const imageDropsReducer: SessionReducer<ImageDropsState, Map<string, RecordedImageDrop>> = {
+	id: "core.provider-image-drops",
+	version: 1,
+	scope: "file",
+	retains: "the newest image-drop record for every conversation and image budget on every branch",
+	init: () => ({ drops: {} }),
+	step(state, entry) {
+		if (entry.type === "custom" && entry.customType === IMAGE_DROP_ENTRY_TYPE && isRecordedImageDrop(entry.data)) {
+			setOwnField(state.drops, conversationKey(entry.data.turn, entry.data.budget), entry.data);
+		}
+	},
+	read: state => new Map(Object.entries(state.drops)),
+	validate: (state): state is ImageDropsState =>
+		isRecord(state) &&
+		isRecord(state.drops) &&
+		Object.entries(state.drops).every(
+			([key, drop]) => isRecordedImageDrop(drop) && key === conversationKey(drop.turn, drop.budget),
+		),
+};
+
 /** Whether `recorded`, a recorded drop's image keys, names exactly `keys`. */
 function sameImageKeys(recorded: readonly string[], keys: ReadonlySet<string>): boolean {
 	return recorded.length === keys.size && recorded.every(name => keys.has(name));
@@ -476,15 +504,15 @@ export function recordedImageDrops(entries: readonly SessionEntry[]): Map<string
 
 /**
  * The {@link ImageDropRecord} of the session `sessionManager` holds: an {@link IMAGE_DROP_ENTRY_TYPE} entry, on the
- * branch current then, at each drop the clamp keeps. A process that resumes the session reads the entries of every
- * branch, as the process that wrote them remembered them on every branch: a `/tree` move to a branch that went on from
- * before a forced drop still drops that drop's images. They are read once for each session the manager holds and each
- * time it reads the session's file ({@link SessionManager.loadRevision}: a switch back to a session another process
- * continued meanwhile); the record's own writes keep them current. A copy of a branch into another file carries the
- * drops of the conversations it holds ({@link carryImageDrops}).
+ * branch current then, at each drop the clamp keeps. A process that resumes the session reads their reducer over
+ * every branch, as the process that wrote them remembered them on every branch: a `/tree` move to a branch that went
+ * on from before a forced drop still drops that drop's images. They are read once for each session the manager holds
+ * and each time it reads the session's file ({@link SessionManager.loadRevision}: a switch back to a session another
+ * process continued meanwhile); the record's own writes keep them current. A copy of a branch into another file
+ * carries the drops of the conversations it holds ({@link carryImageDrops}).
  */
 export function sessionImageDropRecord(
-	sessionManager: Pick<SessionManager, "getEntries" | "getSessionId" | "appendCustomEntry" | "loadRevision">,
+	sessionManager: Pick<SessionManager, "readReducer" | "getSessionId" | "appendCustomEntry" | "loadRevision">,
 ): ImageDropRecord {
 	let session: string | undefined;
 	let loadRevision: number | undefined;
@@ -494,7 +522,7 @@ export function sessionImageDropRecord(
 		if (id === session && sessionManager.loadRevision === loadRevision) return drops;
 		session = id;
 		loadRevision = sessionManager.loadRevision;
-		drops = recordedImageDrops(sessionManager.getEntries());
+		drops = sessionManager.readReducer(imageDropsReducer);
 		return drops;
 	};
 	return {

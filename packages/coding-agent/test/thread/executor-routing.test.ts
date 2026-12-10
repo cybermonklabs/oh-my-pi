@@ -474,6 +474,62 @@ describe("subagent runs routed into pooled workers", () => {
 		TEST_TIMEOUT_MS,
 	);
 
+	// If this regresses, the executor builds a child's key with `path.join`, or its open resolves it: a `./` parent's
+	// child is stored under another key's tree, a revive by its key finds nothing, and the parent's move leaves it.
+	it(
+		"keeps a dot-relative parent's spelling in its child's stored key on a keyed store, revives the child there and moves it with the parent",
+		async () => {
+			const previous = process.cwd();
+			process.chdir(root);
+			cleanups.push(() => process.chdir(previous));
+			const storage = new MemorySessionStorage();
+			const source = path.join(root, "sources", "parent-source.jsonl");
+			const header = {
+				type: "session",
+				version: 3,
+				id: Bun.randomUUIDv7(),
+				timestamp: new Date().toISOString(),
+				cwd,
+			};
+			await storage.writeText(source, `${JSON.stringify(header)}\n`);
+			const parentKey = "./dot-parent.jsonl";
+			const parent = await SessionManager.forkFrom(source, cwd, undefined, storage, {
+				sessionFile: parentKey,
+				copyArtifacts: false,
+				suppressBreadcrumb: true,
+			});
+			cleanups.push(() => parent.close());
+			const childKey = "./dot-parent/DotChild.jsonl";
+			const run = await runSubprocess(
+				runOptions("DotChild", "ping", {
+					sessionStorage: storage,
+					artifactsDir: "./dot-parent",
+					sessionFile: parentKey,
+				}),
+			);
+			expect(run.error).toBeUndefined();
+			expect(run.output).toBe("pong");
+			expect(AgentRegistry.global().get("DotChild")?.session?.sessionManager.getSessionFile()).toBe(childKey);
+			expect(await storage.readText(childKey)).toContain("pong");
+			expect([storage.existsSync("dot-parent/DotChild.jsonl"), storage.existsSync(path.resolve(childKey))]).toEqual([
+				false,
+				false,
+			]);
+			await AgentLifecycleManager.global().park("DotChild");
+			const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: "DotChild", body: "wake" });
+			expect(receipt.outcome).toBe("revived");
+			const woken = AgentRegistry.global().get("DotChild")?.session;
+			await waitFor(() => !woken?.isStreaming && !woken?.ircWakesPending);
+			expect(woken?.sessionManager.getSessionFile()).toBe(childKey);
+			await AgentLifecycleManager.global().park("DotChild");
+			await parent.moveTo(cwd, path.join(root, "moved-parent"));
+			const movedChild = path.join(root, "moved-parent", "dot-parent", "DotChild.jsonl");
+			expect([storage.existsSync(childKey), storage.existsSync(movedChild)]).toEqual([false, true]);
+			expect(await storage.readText(movedChild)).toContain("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	it(
 		"warms a worker with a throwaway session sealed off from main, then runs subagents there",
 		async () => {

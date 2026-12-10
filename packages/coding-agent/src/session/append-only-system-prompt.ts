@@ -81,7 +81,7 @@ export class AppendOnlySystemPrompt {
 	}
 
 	#readBranch(): BranchScan {
-		const branch = this.session.getBranchView();
+		const branch = this.session.isHistoryLoaded() ? this.session.getBranchView() : this.session.getBranchFromCut();
 		let scan = this.#scan;
 		if (scan?.branch !== branch) {
 			// From the last compaction or reset, which drops all the loop below read before it: no older record is

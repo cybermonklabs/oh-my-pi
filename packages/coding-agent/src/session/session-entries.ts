@@ -14,6 +14,7 @@ import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SessionReducerSnapshot } from "./session-reducers";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -200,6 +201,82 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	 * compaction divider.
 	 */
 	warning?: string;
+	/**
+	 * What the entries before this compaction's cut give a resume, written with the entry
+	 * (`resume-record.ts`). Absent on entries older builds wrote, and where the record would
+	 * pass its size cap.
+	 */
+	resume?: ResumeRecord;
+}
+
+/**
+ * Format version of the {@link ResumeRecord} this build writes; a reader takes a record of its own version only.
+ * Version 1 is retired: its records could have lost rollback state and multi-key expiry boundaries, so a reader
+ * refuses them and reads complete history instead.
+ */
+export const RESUME_RECORD_VERSION = 2;
+
+/**
+ * The state a resume derives from the entries before a compaction's cut (the first entry its
+ * context keeps), so that a resume can read the session header and the entries from the cut on
+ * alone. Its scope is every entry before the cut in file order, on every branch. "The path" is the
+ * branch the compaction was appended to, from the root to the compaction. It holds no byte offset.
+ */
+export interface ResumeRecord {
+	/** {@link RESUME_RECORD_VERSION} of the build that wrote it. */
+	version: number;
+	/** The id of the session it was written for, as the header names it: a reader refuses another session's. */
+	sessionId: string;
+	/** Digest of the carry rules extensions declared when it was built; a reader takes a record built under its own. */
+	rules: string;
+	/**
+	 * Each registered session reducer's state after the entries in the scope, bounded as the reducer declares, with the
+	 * digest of the reducers it was built under (`session-reducers.ts`): a reader under another digest takes none.
+	 */
+	reducers: SessionReducerSnapshot;
+	/** Build time in Unix milliseconds: a reader whose clock is behind it takes no state from it. */
+	builtAt: number;
+	/** Entries in the scope. */
+	entryCount: number;
+	/**
+	 * The id of the first entry from the cut on in file order (the compaction's first kept entry, or the compaction
+	 * itself where it keeps none): a resume folds the entries from it on onto the record's states.
+	 */
+	cutEntryId: string;
+	/**
+	 * The id of every entry in the scope, as a set a new entry id is checked against. Absent where it would take the
+	 * record past its size cap: the older entries are then loaded before an id is minted.
+	 */
+	ids?: ResumeIdSet;
+	/** The entries of the scope the extensions' carry rules keep (`carryOf` in cold-entry-policy.ts), in file order. */
+	carried: ResumeCarriedEntry[];
+}
+
+/** An entry a {@link ResumeRecord} carries. */
+export interface ResumeCarriedEntry {
+	/** The entry as its session line holds it, with the patches applied to it before the compaction. */
+	entry: SessionEntry;
+	/** Whether the entry lies on the path. */
+	onPath: boolean;
+}
+
+/**
+ * A scalable Bloom filter of entry ids: a list of filters, the first for 1024 ids and each later one for twice as
+ * many as the one before, each `bitsPerId` bits per id it can hold. An id it holds always reads as held; another
+ * reads as held in a full filter at about 0.8%, so a new id that reads as held is minted again. An id sets
+ * `hashes` bit positions in each filter it is added to (`resume-record.ts` gives the hash).
+ */
+export interface ResumeIdSet {
+	hashes: number;
+	bitsPerId: number;
+	filters: ResumeIdFilter[];
+}
+
+/** One filter of a {@link ResumeIdSet}: the ids it can hold, the ids added to it, and its bits in base64. */
+export interface ResumeIdFilter {
+	capacity: number;
+	count: number;
+	bits: string;
 }
 
 export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
@@ -462,17 +539,34 @@ export function resolveSessionLeafId(entries: readonly SessionEntry[]): string |
 }
 
 /**
- * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
- * parent cycles; the walk stops at the first repeat, so it is bounded.
+ * The fence a path walk over a session read from a compaction's cut on meets (`SessionManager` after a resume that
+ * read only the entries from the newest compaction's first kept entry on): a walk that reaches an entry whose parent
+ * the session holds no entry for has reached the entries before the cut, and `crossed` throws rather than let the walk
+ * end there with a shorter path.
  */
-export function branchPath(leaf: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): SessionEntry[] {
+export interface PathFence {
+	readonly crossed: (entry: SessionEntry) => never;
+}
+
+/**
+ * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
+ * parent cycles; the walk stops at the first repeat, so it is bounded. With `fence`, a walk that
+ * reaches an entry whose parent `byId` lacks throws through the fence ({@link PathFence}).
+ */
+export function branchPath(
+	leaf: SessionEntry,
+	byId: ReadonlyMap<string, SessionEntry>,
+	fence?: PathFence,
+): SessionEntry[] {
 	const path: SessionEntry[] = [];
 	const seen = new Set<string>();
 	let current: SessionEntry | undefined = leaf;
 	while (current && !seen.has(current.id)) {
 		seen.add(current.id);
 		path.push(current);
-		current = current.parentId ? byId.get(current.parentId) : undefined;
+		const parent: SessionEntry | undefined = current.parentId ? byId.get(current.parentId) : undefined;
+		if (fence && current.parentId && !parent) fence.crossed(current);
+		current = parent;
 	}
 	return path.reverse();
 }

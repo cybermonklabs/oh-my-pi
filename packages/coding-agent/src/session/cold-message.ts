@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { isEvalActivity } from "../eval/state";
 import type { ModeChangeEntry, SessionMessageEntry } from "./session-entries";
 
 /**
@@ -96,18 +96,6 @@ export interface ColdAssistantEntrySlots {
 export function coldEvalCallMark(entry: object): boolean | undefined {
 	const slots: ColdAssistantEntrySlots = entry;
 	return slots[COLD_EVAL_CALL];
-}
-
-/** True for transcript messages that create, use, or report on eval runtime state. */
-export function isEvalActivity(message: AgentMessage): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
-		return true;
-	}
-	return (
-		message.role === "assistant" &&
-		Array.isArray(message.content) &&
-		message.content.some(block => block.type === "toolCall" && block.name === "eval")
-	);
 }
 
 /**

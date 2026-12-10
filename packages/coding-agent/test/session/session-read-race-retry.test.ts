@@ -49,8 +49,10 @@ const BODY =
 class RacedStorage extends MemorySessionStorage {
 	passes = 0;
 
-	async *readChunks(path: string, fromByte = 0): AsyncGenerator<Uint8Array> {
-		const bytes = Buffer.from(super.readTextSync(path), "utf8").subarray(fromByte);
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
+		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		const bytes = Buffer.from(super.readTextSync(path), "utf8").subarray(fromByte, end);
 		this.passes++;
 		for (let start = 0; start < bytes.byteLength; start += MiB) {
 			if (start > 0) throw new SessionReadConflictError(path);

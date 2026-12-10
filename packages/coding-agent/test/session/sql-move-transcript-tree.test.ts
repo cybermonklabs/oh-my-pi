@@ -9,6 +9,7 @@ import { SQL } from "bun";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
 import { listTranscriptTree } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -139,8 +140,29 @@ describe("a SQL-stored session's tree with another client writing", () => {
 		await storage.drain();
 
 		const fresh = await peer();
+		await fresh.refresh({ dirs: [artifactsDir] });
 		expect(listTranscriptTree(fresh, artifactsDir)).toEqual([]);
 		expect(await fresh.exists(path.join(artifactsDir, "draft.txt"))).toBe(false);
+	});
+
+	// If this regresses, a client that loaded nothing answers that a deleted session's tree is empty, an answer
+	// it never read: a caller could act on it while another client's child is still stored there.
+	test("a client that has not loaded the deleted session's directory refuses to list it", async () => {
+		const { storage, manager, artifactsDir, peer } = await seed();
+		const file = manager.getSessionFile()!;
+		await manager.close();
+		await storage.deleteSessionWithArtifacts(file);
+		await storage.drain();
+
+		const fresh = await peer();
+		let thrown: unknown;
+		try {
+			listTranscriptTree(fresh, artifactsDir);
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toBeInstanceOf(SessionIndexScopeError);
+		expect((thrown as SessionIndexScopeError).path).toBe(artifactsDir);
 	});
 
 	test("a fork carries the unsent draft", async () => {

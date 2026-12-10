@@ -15,6 +15,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { collectGcErrors, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as sessionStorageConfig from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -25,6 +26,7 @@ import {
 	getTerminalSessionsDir,
 	hashPath,
 } from "@oh-my-pi/pi-utils";
+import { agedBlob as writeAgedBlob, hashFor } from "./helpers/gc-blob-fixture";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { paddedTranscript, raceAfterFirstChunk } from "./session/chunked-read-race";
 import { cliDatabase, LEASE_BACKENDS, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
@@ -65,10 +67,6 @@ afterEach(async () => {
 	await fs.rm(root, { recursive: true, force: true });
 });
 
-function hashFor(label: string): string {
-	return new Bun.SHA256().update(label).digest("hex");
-}
-
 function transcript(id: string, text: string): string {
 	return `${[
 		JSON.stringify({ type: "session", version: 3, id, timestamp: "2026-10-01T00:00:00.000Z", cwd: root }),
@@ -82,13 +80,7 @@ function transcript(id: string, text: string): string {
 	].join("\n")}\n`;
 }
 
-async function agedBlob(label: string): Promise<string> {
-	const blob = path.join(getBlobsDir(root), hashFor(label));
-	await Bun.write(blob, label);
-	const old = new Date(Date.now() - 86_400_000);
-	await fs.utimes(blob, old, old);
-	return blob;
-}
+const agedBlob = (label: string): Promise<string> => writeAgedBlob(root, label);
 
 async function agedFile(file: string, content: string): Promise<string> {
 	await Bun.write(file, content);
@@ -104,9 +96,16 @@ function racedRead(path: string): AsyncIterable<Uint8Array> {
 	};
 }
 
-/** `chunks` cut into pieces of at most `size` bytes. */
-async function* smallChunks(chunks: AsyncIterable<Uint8Array>, size: number): AsyncGenerator<Uint8Array> {
+/** Each byte chunk of `chunks` in pieces of at most `size` bytes; a stored read's start record goes on as it is. */
+async function* smallChunks(
+	chunks: AsyncIterable<SessionStorageChunk>,
+	size: number,
+): AsyncGenerator<SessionStorageChunk> {
 	for await (const chunk of chunks) {
+		if (!(chunk instanceof Uint8Array)) {
+			yield chunk;
+			continue;
+		}
 		for (let start = 0; start < chunk.byteLength; start += size) yield chunk.subarray(start, start + size);
 	}
 }
@@ -201,8 +200,8 @@ describe("omp gc --blobs under session.storage: sql", () => {
 			await storage.writeText(file, transcript("root", `blob:sha256:${hashFor("raced")}`));
 			const read = storage.readChunks;
 			let reads = 0;
-			spyOn(storage, "readChunks").mockImplementation((path, fromByte) =>
-				path === file && reads++ === 0 ? racedRead(path) : read(path, fromByte),
+			spyOn(storage, "readChunks").mockImplementation((path: string, ...rest: unknown[]) =>
+				path === file && reads++ === 0 ? racedRead(path) : Reflect.apply(read, storage, [path, ...rest]),
 			);
 
 			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
@@ -219,8 +218,8 @@ describe("omp gc --blobs under session.storage: sql", () => {
 			await storage.writeText(file, transcript("root", `blob:sha256:${hashFor("always-raced")}`));
 			const read = storage.readChunks;
 			let reads = 0;
-			spyOn(storage, "readChunks").mockImplementation((path, fromByte) => {
-				if (path !== file) return read(path, fromByte);
+			spyOn(storage, "readChunks").mockImplementation((path: string, ...rest: unknown[]) => {
+				if (path !== file) return Reflect.apply(read, storage, [path, ...rest]);
 				reads++;
 				return racedRead(path);
 			});
@@ -241,7 +240,18 @@ describe("omp gc --blobs under session.storage: sql", () => {
 			const text = `${"x".repeat(5000)} blob:sha256:${hashFor("split")} ${"y".repeat(5000)}`;
 			await storage.writeText(file, transcript("root", text));
 			const read = storage.readChunks;
-			spyOn(storage, "readChunks").mockImplementation((path, fromByte) => smallChunks(read(path, fromByte), 7));
+			function chunkedRead(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+			function chunkedRead(
+				path: string,
+				fromByte: number,
+				view: "stored",
+				maxBytes?: number,
+			): AsyncIterable<SessionStorageChunk>;
+			function chunkedRead(path: string, ...rest: unknown[]): AsyncIterable<SessionStorageChunk> {
+				// Every argument goes on as given: the view, and a stored read's limit.
+				return smallChunks(Reflect.apply(read, storage, [path, ...rest]), 7);
+			}
+			spyOn(storage, "readChunks").mockImplementation(chunkedRead);
 
 			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 

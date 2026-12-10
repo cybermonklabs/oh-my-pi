@@ -99,9 +99,11 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
+import type { CarryRule, CarryRuleOptions, CarryRuleSpec } from "../../session/cold-entry-policy";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { SessionReducer } from "../../session/session-reducers";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
@@ -2318,6 +2320,36 @@ export interface ExtensionAPI {
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
 
+	/**
+	 * Declare what a compaction's resume record carries of the entries named `name`: the `custom` entries and
+	 * `custom_message`s of that `customType`, a type this extension writes (`appendEntry`, `sendMessage`), and the
+	 * results of this extension's tool of that name. A resume that reads only the entries from the newest
+	 * compaction on then gets what this extension's readers need of the older ones. `rule` is `"newest-on-path"`
+	 * (the newest on the branch the compaction is on), `"newest"` (on any branch), `"all-on-path"`, `"all"` or
+	 * `"none"`, with `options` (`key`: a `data`/`details` field a newest rule keeps one entry for each value of;
+	 * `maxAgeMs` from the entry's `timestamp` and `untilField`, a field holding Unix ms, end an entry's carrying), or
+	 * a {@link CarryRuleSpec}: `accepts` selects the entries its readers take and `key` is a field or a function
+	 * giving one key or several. For projections, bounded counts or folds, use {@link registerSessionReducer}.
+	 * Applies to every session of the process; a later declaration for the name replaces an earlier one.
+	 * Throws for any other rule or option (`rule` and `accepts` belong to a {@link CarryRuleSpec}, never to
+	 * `options`), and for a type omp itself writes.
+	 */
+	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;
+
+	/**
+	 * Register an open-time reader as a session reducer, whose bounded state each compaction's resume record stores.
+	 * Ids belong to this extension's resolved module path, or for a host's inline factory to that factory's
+	 * process-local identity; another owner cannot replace one. The same prepared extension may rebind it across
+	 * sessions and threads, and a child session in the same process may rebind the same inline factory. The owner
+	 * joins the record digest, so loading the same module from another path, or an inline factory in a new process,
+	 * refuses each earlier record whole: every reducer then reads complete history.
+	 * Read it through `ctx.sessionManager.readReducer(reducer, query)`.
+	 */
+	registerSessionReducer<State, Answer, Query = void>(
+		reducer: SessionReducer<State, Answer, Query>,
+		settings?: unknown,
+	): void;
+
 	/** Execute a shell command. */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
 
@@ -2726,6 +2758,10 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 export interface Extension {
 	path: string;
 	resolvedPath: string;
+	/** Hash of the module bytes when imported, kept when a prepared factory is rebound. */
+	moduleHash?: string;
+	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */
+	sessionReducerIds?: Set<string>;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
@@ -2769,6 +2805,7 @@ export interface ExtensionPathEntry {
  */
 export interface PreparedExtension extends ExtensionPathEntry {
 	resolvedPath: string;
+	moduleHash?: string;
 	factory: ExtensionFactory | null;
 	error: string | null;
 }

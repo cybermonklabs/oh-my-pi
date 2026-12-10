@@ -376,7 +376,7 @@ export function coldEntryForPersistence(entry: FileEntry): FileEntry | undefined
 }
 
 /** Set `target[key]` as an own data property, even for a key such as `__proto__` that assignment treats apart. */
-function setOwnField(target: object, key: string, value: unknown): void {
+export function setOwnField(target: object, key: string, value: unknown): void {
 	Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 }
 

@@ -453,14 +453,15 @@ With an argument:
 
 1. If value looks like path (`/`, `\`, or `.jsonl`), open directly. A path that does not exist fails with `Session "<path>" not found.` rather than creating a session there.
 2. Else `resolveResumableSession(...)` searches:
-   - current scope (`SessionManager.list(cwd, sessionDir)`)
-   - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
+   - current scope: for a key that is a prefix of a canonical session id (hex digits, with hyphens where a canonical id has them, either case) on a storage with an id table (SQL and Redis storage, `findPathsByIdPrefix`), only the sessions the table names for it under that directory, at any depth, as the whole-id lookup takes them, together with the files directly in it whose generated names carry an id with that prefix, which the directory's load already holds (an older build wrote no row for them), those directly in it before those deeper (a subagent transcript under a session's artifacts directory), newest first within each, read by a range of its index after the directory is loaded, each judged by the header stored now; for any other key, or a storage without an id table, every session of the scope (`SessionManager.list(cwd, sessionDir)`)
+   - global sessions only when no explicit `sessionDir` was provided: for a prefix of a canonical id on a storage with an id table, the sessions the same table read names elsewhere under the sessions root, at any depth, those directly in a project directory first, so no list of every session is loaded; for any other key, every session (`SessionManager.listAll()`)
    - then, also only without an explicit `sessionDir`, the transcripts `omp gc --archive` moved out of the sessions tree, newest first; the one that opens is first restored to its own path
-3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it.
-4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, and no continuation is followed. Its lookup lists no sessions: in the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads the file named `<timestamp>_<sessionId>.jsonl` for the id, then, when none of those holds the id, the files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). It never reads a file named for another id. A file named for the id that holds no session (it no longer parses) or another session never matches, so when no other file holds the id resolution fails with `Session "<id>" not found.`; `--session-id <id>` follows the copies that continue such a file instead (see CLI `--session-id`). On file storage, without an explicit `sessionDir`, archives follow the same rule: of the archives named for the id, newest first, the first whose header holds the id opens; when none does, the newest that does not read as a session is handed back by its name, so opening it reports why it cannot be read; when each holds another session, nothing matches.
-5. When another key matches nothing, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
+3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it. A prefix of a canonical id looked up through the id table matches only the id a session header names, never a file name: a file named for the key whose header names another id is not opened (step 5 may follow it in the current scope). Each file a lookup reads to match the value (here, in step 4 and among the archives) is read again, never taken from the session listing's cache, which knows a file by its size and modification time: on SQL and Redis storage another process can rewrite a file to another session with the same size and time, so a lookup judges each file by the header it holds now. It uses the [stored-header rule](session.md#session-discovery-utilities). The picker and the listings keep the cache and their lenient read.
+4. A whole session id (`8-4-4-4-12` hex digits, either case) opens only a session whose header holds that id, and no continuation is followed. Its lookup lists no sessions: in the current scope first and then, without an explicit `sessionDir`, in each project directory under the sessions root, it reads the file named `<timestamp>_<sessionId>.jsonl` for the id, then, when none of those holds the id, the files whose names hold no id (`current.jsonl`, which a session resumed by path keeps writing). On a storage with an id table (SQL and Redis storage, `findPathsById`) the lookup reads the table once, after it loads the current scope, and reads each file the table names for the id by its key, whatever its name says and whether or not that load held it: the table read that file's header, so a generated file named for another id whose header holds this one is found, and so is a file written between the load and the table read, or one under a session's artifacts directory, in the scope it lies under. In the current scope it reads the files named for the id, whether or not the table names them (an older build wrote no row), then the files with no id in their names together with the other files under it that the table names; under the rest of the sessions root it reads only the files the table names for the id, at any depth, those named for it first, then the others. So it walks no sessions root and loads no list of every session, and a file of another project's directory that the table does not name, one with no id in its name included, is never read. It reads no other file named for another id, and of each candidate file it reads it reads only the 4 KiB prefix a listing reads: not the last 32 KiB a listing reads for a status, nor, past that prefix, the records before a first prompt or reply, so the match it returns has no status, and its assistant turn count is unknown when the prefix of a longer file holds no turn. A row is a hint: each file's header is read before it counts, so a row whose file holds another session, or no longer exists, costs one read and is passed over. On a SQL store with no id table the other project directories are picked by name from a load of every path, as before. A file named for the id that holds no session (it no longer parses) or another session never matches, so when no other file holds the id resolution fails with `Session "<id>" not found.`; `--session-id <id>` follows the copies that continue such a file of the current scope instead (see CLI `--session-id`). On file storage, without an explicit `sessionDir`, archives follow the same rule (reading archived files as needed): of the archives named for the id, newest first, the first whose header holds the id opens; when none does, the newest that does not read as a session is handed back by its name, so opening it reports why it cannot be read; when each holds another session, nothing matches.
+   Candidate selection in project session directories reads only each file's first 4 KiB, which hold its header (a header line that runs past them is read from the stored header window). It reads neither a listing's last 32 KiB for status nor a line pass beyond that prefix for the first prompt or reply; the returned match has no status. Archive and continuation checks can read more.
+5. When another key matches nothing, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.` A key that is a prefix of a canonical session id, on a storage with an id table, looks in the other project directories only among the files the table names for it, read once by a range of its index for both steps; a changed answer from earlier releases follows: a replaced file in another project's directory (named for the key, holding another session) is not followed, so such a `--resume` answers `Session "<value>" not found.`, with no load of every session. In the current scope a replaced file is followed as before.
 
-Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key other than a whole session id, which opens as step 4 says): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
+Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key other than a whole session id, which opens as step 4 says): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 5. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced. As in step 3, the continuation searches (this one, and `--continue`'s) read each file they judge again rather than take it from the session listing's cache, and follow a `continuationOf` only from a header the rule of step 3 accepts, so the links they follow are those of the bytes stored now. `--continue`'s walk up to the session its pick continues finds that session by its generated name in the same directory, on every storage (see `docs/session.md`, "Session Discovery Utilities").
 
 Id/filename-prefix match behavior (local or global):
 
@@ -489,13 +490,16 @@ every later one. The value must be a lowercase UUID (`8-4-4-4-12` hex digits).
 Any other value, or the flag with no value, is a usage error raised while the
 arguments are parsed, so no other session flag acts first.
 
-`createSessionManager()` first looks for a stored session that holds the id, as
-`--resume <id>` opens a whole id (step 4 of CLI `--resume <value>`): exactly that
-session (`resolveResumableSession` with `exactId`: the session storage's scopes,
-read by file name, then the archive, no continuation followed), else a file named
-for the id that holds no session or another session, through the copy that
-continues it (`findUnlistedSessionContinuation` with `exactId`, in the same
-scopes). It opens that session as `--resume <id>` does, the moved-directory
+`createSessionManager()` first loads the session directory of the launch
+(`--session-dir`, or the cwd's) into a key-indexed store's view, then looks for
+a stored session that holds the id, as `--resume <id>` opens a whole id (step 4
+of CLI `--resume <value>`): exactly that session (`resolveResumableSession` with
+`exactId`, then the archive, no continuation followed), else a file of the
+launch's session directory named for the id that holds no session or another
+session, through the copy that continues it (`findUnlistedSessionContinuation`
+with `exactId`, in that directory alone: a replaced file in another project's
+directory is not followed, and the launch starts a new session under the id).
+It opens that session as `--resume <id>` does, the moved-directory
 prompt included, and claims it as an explicit resume does
 (`claimOpenedSession`). Without `OMP_SESSION_EXCLUSIVE=1`, a session that was
 packed and moved to another machine (`omp session pack`) forks to a copy under a
@@ -507,9 +511,9 @@ When no stored session holds the id, `SessionManager.createWithSessionId()`
 creates the session object without touching the terminal's last-session record,
 claims the id's ownership lease for this process (on SQL storage, the claim the
 database confirms), and asks again whether a stored session holds the id. The
-first lookup reads the session store's index as the store loaded it when it
-opened; this second one refreshes it once (on `session.storage: sql`, a load of
-the whole index), so it finds a session another launch stored in between. If one
+first lookup reads the session directory as the launch loaded it; this second
+one is a real lookup again: it reads that directory once more and, on a store
+with an id table, the table once more (two reads for a new id on a claiming store), so it finds a session another launch stored in between. A claimless store also checks for another session after publishing its header and can make a third id-table lookup. If one
 does now, the launch resumes the session that lookup found. On file storage,
 without `--session-dir`, an archived session counts as stored, so a launch never
 starts a new session under an id that an archive holds. Otherwise the session's header is written at once, rather than
@@ -521,7 +525,9 @@ so a launch that drew the same file name (the same id at the same millisecond)
 loses there. A store with no ownership lease (a SQL store built without `claims`)
 still cannot make the held check atomic for two different file names: there each
 launch reads the store again once its own header is durable, and withdraws,
-deleting the header it wrote, when another session is named for the id. At most
+deleting the header it wrote, when another session holds the id (on a store with
+an id table, a file the table names for the id whose header names it, read with
+no load of every path; elsewhere a file named for the id). At most
 one of them goes on; two that each see the other both lose. A launch that loses
 either way is refused as below: the other launch is creating the session now.
 
@@ -740,7 +746,11 @@ selectors (`--session`, `--resume`, `--restore`, `--continue`, `--fork`,
 `--session-id`, and foreign imports). It adds `--restore <session-file>` only
 when the session actually exists on disk, so the subagents the teardown cut off
 mid-turn go on in the new process (see [CLI `--restore`](#cli---restore)); an
-in-memory or never-materialized session restarts fresh.
+in-memory or never-materialized session restarts fresh. It asks the store
+after the teardown closed the session (`await isSessionOnDisk()`), which reads a
+key-indexed store's file by its key again when the close let go of it, so a
+session of another project's directory is restored too; a store that fails that
+read is reported, and nothing is relaunched.
 
 POSIX uses process-image replacement when available. Windows or a failed exec
 falls back to spawning the replacement with inherited terminal streams.

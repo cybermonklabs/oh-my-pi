@@ -3,10 +3,14 @@
  * It mirrors only the surface the storage uses: the client methods, the `DEL` it sends with `send`, and each script
  * the storage sends, answered by the marker on the script's first line (`-- OMP_…`) with what that script does on a
  * server. A test reads and writes keys as another client would with the few `bun` RedisClient methods it also
- * answers (`exists`, `del`, `hget`, `hset`, `hdel`), or through its two maps. Each key is a string or a hash, and a
- * hash command on a key that holds a string fails with the WRONGTYPE error a server gives: in a script, the writes
- * before it stay, and none after it runs. A string command does not check its key's type, and the fake keeps no
- * expiry, so a streamed write's staging key stays until a script deletes or renames it.
+ * answers (`exists`, `del`, `hget`, `hset`, `hdel`), or through its string and hash maps. Path indexes use
+ * score-zero sorted sets, kept only while the operator's mark (`<prefix>path-index`) is set, and read only while it
+ * reads `done:`, as on a server. The fake keeps no id rows. A hash or sorted-set command on another type fails with
+ * WRONGTYPE, as on a server. An unhandled script error leaves preceding writes in place; on a marked prefix
+ * (and for directory removal), after a native file mutation the fake completes idempotent row publication
+ * before surfacing a later injected write failure. Unmarked single-file writes keep legacy single-pass order.
+ * A string command does not check its key's type, and expiry is not modeled, so a streamed write's staging key
+ * stays until a script deletes or renames it.
  */
 import type { RedisSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { UNVERSIONED } from "@oh-my-pi/pi-coding-agent/session/redis-window-generation";
@@ -22,10 +26,11 @@ export interface FakeRedis extends RedisSessionStorageClient {
 	strings: Map<string, string>;
 	hashes: Map<string, Map<string, string>>;
 	/**
-	 * Fail the next call to `method` with `error`: a client method, or a command a script runs (in lower case). A
-	 * script's write command fails the script there, and the script's commands before it stay as they ran, as on a
-	 * server, which does not undo them; `hget` fails a move at its title read, before the move's first write. The
-	 * expiry commands (`pexpire`, `persist`) are not modeled and never fail.
+	 * Fail the next call to `method` with `error`: a client method, or a command a script runs (in lower case).
+	 * Before the native file mutation the failure stops the script. A later publication failure on a marked
+	 * prefix (or a directory delete) completes idempotent rows before it is reported; unmarked writes run once.
+	 * `hget` fails a move at its title read, before its first write.
+	 * The expiry commands (`pexpire`, `persist`) are not modeled and never fail.
 	 */
 	failNext(method: string, error: Error): void;
 	exists(key: string): Promise<boolean>;
@@ -94,6 +99,8 @@ function isTitleMeta(value: string | null): boolean {
 export function createFakeRedis(): FakeRedis {
 	const strings = new Map<string, string>();
 	const hashes = new Map<string, Map<string, string>>();
+	const sortedSets = new Map<string, Set<string>>();
+	const sortedPathCache = new Map<string, string[]>();
 	const calls: FakeRedisCall[] = [];
 	const failures = new Map<string, Error[]>();
 
@@ -109,12 +116,15 @@ export function createFakeRedis(): FakeRedis {
 	/** Make `key` the string `value`, whatever it held. */
 	const setString = (key: string, value: string): void => {
 		hashes.delete(key);
+		sortedSets.delete(key);
+		sortedPathCache.delete(key);
 		strings.set(key, value);
 	};
 
 	/** The hash at `key`, if any; a key that holds a string fails a hash command with WRONGTYPE, as on a server. */
 	const hashAt = (key: string): Map<string, string> | undefined => {
-		if (strings.has(key)) throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+		if (strings.has(key) || sortedSets.has(key))
+			throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
 		return hashes.get(key);
 	};
 
@@ -145,8 +155,49 @@ export function createFakeRedis(): FakeRedis {
 	const deleteKey = (key: string): boolean => {
 		const string = strings.delete(key);
 		const hash = hashes.delete(key);
-		return string || hash;
+		const sorted = sortedSets.delete(key);
+		sortedPathCache.delete(key);
+		return string || hash || sorted;
 	};
+
+	/** The paths of a score-zero sorted set in Redis byte order; another type fails before a script writes. */
+	const pathsAt = (key: string): string[] => {
+		if (strings.has(key) || hashes.has(key))
+			throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+		let sorted = sortedPathCache.get(key);
+		if (!sorted) {
+			sorted = [...(sortedSets.get(key) ?? [])].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+			sortedPathCache.set(key, sorted);
+		}
+		return [...sorted];
+	};
+	const addPath = (key: string, path: string): void => {
+		if (strings.has(key) || hashes.has(key))
+			throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+		let paths = sortedSets.get(key);
+		if (!paths) sortedSets.set(key, (paths = new Set()));
+		if (!paths.has(path)) {
+			paths.add(path);
+			sortedPathCache.delete(key);
+		}
+	};
+	const dropPath = (key: string, path: string): void => {
+		if (strings.has(key) || hashes.has(key))
+			throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+		const paths = sortedSets.get(key);
+		if (paths?.delete(path)) {
+			sortedPathCache.delete(key);
+			if (paths.size === 0) sortedSets.delete(key);
+		}
+	};
+	const lexPaths = (key: string, low: string, high: string): string[] =>
+		pathsAt(key).filter(path => {
+			const compare = (bound: string) => Buffer.compare(Buffer.from(path), Buffer.from(bound.slice(1)));
+			return (
+				(low === "-" || (low[0] === "[" ? compare(low) >= 0 : compare(low) > 0)) &&
+				(high === "+" || (high[0] === "[" ? compare(high) <= 0 : compare(high) < 0))
+			);
+		});
 
 	const byteLength = (key: string): number => Buffer.byteLength(strings.get(key) ?? "", "utf-8");
 
@@ -179,98 +230,168 @@ export function createFakeRedis(): FakeRedis {
 			throw new Error(`The fake matches only an escaped prefix and "*", not: ${pattern}`);
 		}
 		const prefix = pattern.slice(0, -1).replace(/\\(.)/gs, "$1");
-		return [...new Set([...strings.keys(), ...hashes.keys()])].filter(key => key.startsWith(prefix));
+		return [...new Set([...strings.keys(), ...hashes.keys(), ...sortedSets.keys()])].filter(key =>
+			key.startsWith(prefix),
+		);
 	};
 
 	/**
-	 * Run a script's writes in the order the script runs its commands. Each write first meets the failure a test set
-	 * for its command; that failure, or a hash write on a key that holds a string, fails the script there: the writes
-	 * before it stay as they ran, as on a server.
+	 * Run a script's writes in order. When `publicationStart` is given, the writes from there are idempotent
+	 * publication after its native mutation: complete them after a failure, then report the original error,
+	 * as the scripts' `complete_write` does. Never repeat the native SET, APPEND or RENAME.
 	 */
-	const runWrites = (writes: readonly FakeWrite[]): void => {
-		for (const [command, write] of writes) {
-			checkFailure(command);
-			write();
+	const runWrites = (writes: readonly FakeWrite[], publicationStart = writes.length): void => {
+		for (let i = 0; i < writes.length; i++) {
+			const [command, write] = writes[i];
+			try {
+				checkFailure(command);
+				write();
+			} catch (error) {
+				if (i >= publicationStart) runWrites(writes.slice(publicationStart));
+				throw error;
+			}
 		}
 	};
 
+	/** The mark at `key` (GET's reply); a key of another type fails with WRONGTYPE, as the scripts' GET does. */
+	const markAt = (key: string): string | undefined => {
+		if (hashes.has(key) || sortedSets.has(key))
+			throw new Error("WRONGTYPE Operation against a key holding the wrong kind of value");
+		return strings.get(key);
+	};
+
+	/**
+	 * Whether a write script keeps the index: it was passed more than its `base` keys, and the mark is set. Its
+	 * reply ends with that as 1 or 0, the mark the storage keeps as the one it last saw.
+	 */
+	const indexed = (keys: string[], base: number): boolean =>
+		keys.length > base && markAt(keys[keys.length - 1]) !== undefined;
+
+	/** Whether a read script trusts the index: the mark at `key` reads `done:`. */
+	const done = (key: string | undefined): boolean => key !== undefined && (markAt(key)?.startsWith("done:") ?? false);
+
 	/** What each script does, by its marker, as the storage's script with that marker does it. */
 	const scripts: Record<string, FakeScript> = {
-		"-- OMP_WRITE_FULL": (
-			[fileKey, metaKey, titleKey, generationKey],
-			[content, path, mtimeMs, hasTitle, title, expected, token],
-		) => {
+		"-- OMP_WRITE_FULL": (keys, [content, path, mtimeMs, hasTitle, title, expected, token]) => {
+			const [fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
+			const index = indexed(keys, 4);
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
-			if (expected !== "" && Number(expected) !== actual) return [0, actual];
+			if (expected !== "" && Number(expected) !== actual) return [0, actual, Number(index)];
 			// The script's reads of the hashes it writes, before its first write.
 			fieldOf(metaKey, path);
 			fieldOf(titleKey, path);
 			fieldOf(generationKey, path);
-			runWrites([
-				["set", () => setString(fileKey, content)],
-				["hset", () => setField(metaKey, path, mtimeMs)],
-				hasTitle === "1"
-					? ["hset", () => setField(titleKey, path, title)]
-					: ["hdel", () => deleteField(titleKey, path)],
-				["hset", () => setField(generationKey, path, `${token} ${mtimeMs}`)],
-			]);
-			return [1, Buffer.byteLength(content, "utf-8")];
+			if (index) {
+				pathsAt(pathsKey);
+				fieldOf(sizesKey, path);
+			}
+			runWrites(
+				[
+					["set", () => setString(fileKey, content)],
+					...(index
+						? ([
+								["zadd", () => addPath(pathsKey, path)],
+								["hdel", () => deleteField(sizesKey, path)],
+							] as FakeWrite[])
+						: []),
+					...(index
+						? ([["hset", () => setField(sizesKey, path, String(Buffer.byteLength(content)))]] as FakeWrite[])
+						: []),
+					["hset", () => setField(metaKey, path, mtimeMs)],
+					hasTitle === "1"
+						? ["hset", () => setField(titleKey, path, title)]
+						: ["hdel", () => deleteField(titleKey, path)],
+					["hset", () => setField(generationKey, path, `${token} ${mtimeMs}`)],
+				],
+				index ? 1 : undefined,
+			);
+			return [1, Buffer.byteLength(content, "utf-8"), Number(index)];
 		},
 		"-- OMP_STAGE_PART": ([stagingKey], [part]) => {
 			runWrites([["append", () => strings.set(stagingKey, (strings.get(stagingKey) ?? "") + part)]]);
 			return byteLength(stagingKey);
 		},
-		"-- OMP_WRITE_STAGED": (
-			[stagingKey, fileKey, metaKey, titleKey, generationKey],
-			[path, mtimeMs, hasTitle, title, expected, size, token],
-		) => {
+		"-- OMP_WRITE_STAGED": (keys, [path, mtimeMs, hasTitle, title, expected, size, token]) => {
+			const [stagingKey, fileKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
+			const index = indexed(keys, 5);
 			const actual = strings.has(fileKey) ? byteLength(fileKey) : -1;
 			if (expected !== "" && Number(expected) !== actual) {
 				runWrites([["del", () => deleteKey(stagingKey)]]);
-				return [0, actual];
+				return [0, actual, Number(index)];
 			}
 			const staged = byteLength(stagingKey);
 			if (staged !== Number(size)) {
 				runWrites([["del", () => deleteKey(stagingKey)]]);
-				return [-1, staged];
+				return [-1, staged, Number(index)];
 			}
 			// The script's reads of the hashes it writes, before its first write.
 			fieldOf(metaKey, path);
 			fieldOf(titleKey, path);
 			fieldOf(generationKey, path);
+			if (index) {
+				pathsAt(pathsKey);
+				fieldOf(sizesKey, path);
+			}
 			const body = strings.get(stagingKey) ?? "";
-			runWrites([
-				staged === 0
-					? ["set", () => setString(fileKey, "")]
-					: [
-							"rename",
-							() => {
-								strings.delete(stagingKey);
-								setString(fileKey, body);
-							},
-						],
-				["hset", () => setField(metaKey, path, mtimeMs)],
-				hasTitle === "1"
-					? ["hset", () => setField(titleKey, path, title)]
-					: ["hdel", () => deleteField(titleKey, path)],
-				["hset", () => setField(generationKey, path, `${token} ${mtimeMs}`)],
-			]);
-			return [1, staged];
+			runWrites(
+				[
+					staged === 0
+						? ["set", () => setString(fileKey, "")]
+						: [
+								"rename",
+								() => {
+									strings.delete(stagingKey);
+									setString(fileKey, body);
+								},
+							],
+					...(index
+						? ([
+								["zadd", () => addPath(pathsKey, path)],
+								["hdel", () => deleteField(sizesKey, path)],
+							] as FakeWrite[])
+						: []),
+					...(index ? ([["hset", () => setField(sizesKey, path, String(staged))]] as FakeWrite[]) : []),
+					["hset", () => setField(metaKey, path, mtimeMs)],
+					hasTitle === "1"
+						? ["hset", () => setField(titleKey, path, title)]
+						: ["hdel", () => deleteField(titleKey, path)],
+					["hset", () => setField(generationKey, path, `${token} ${mtimeMs}`)],
+				],
+				index ? 1 : undefined,
+			);
+			return [1, staged, Number(index)];
 		},
-		"-- OMP_APPEND": ([fileKey, metaKey, generationKey, titleKey], [line, path, mtimeMs, token]) => {
+		"-- OMP_APPEND": (keys, [line, path, mtimeMs, token]) => {
+			const [fileKey, metaKey, generationKey, titleKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
+			const index = indexed(keys, 4);
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
+			const missing = !strings.has(fileKey);
+			if (index) {
+				pathsAt(pathsKey);
+				fieldOf(sizesKey, path);
+			}
 			const writes: FakeWrite[] = [];
-			if (!strings.has(fileKey)) writes.push(["hdel", () => deleteField(titleKey, path)]);
+			if (!index && missing) writes.push(["hdel", () => deleteField(titleKey, path)]);
+			writes.push(["append", () => strings.set(fileKey, (strings.get(fileKey) ?? "") + line)]);
+			if (index && missing) writes.push(["hdel", () => deleteField(titleKey, path)]);
+			if (index) {
+				writes.push(
+					["zadd", () => addPath(pathsKey, path)],
+					["hdel", () => deleteField(sizesKey, path)],
+					["hset", () => setField(sizesKey, path, String(byteLength(fileKey)))],
+				);
+			}
 			writes.push(
-				["append", () => strings.set(fileKey, (strings.get(fileKey) ?? "") + line)],
 				["hset", () => setField(metaKey, path, mtimeMs)],
 				["hset", () => setField(generationKey, path, `${kept} ${mtimeMs}`)],
 			);
-			runWrites(writes);
-			return byteLength(fileKey);
+			runWrites(writes, index ? 1 : undefined);
+			return [byteLength(fileKey), Number(index)];
 		},
-		"-- OMP_UPDATE_TITLE": ([metaKey, titleKey, generationKey, fileKey], [path, mtimeMs, title, token]) => {
-			if (!strings.has(fileKey)) return 0;
+		"-- OMP_UPDATE_TITLE": (keys, [path, mtimeMs, title, token]) => {
+			const [metaKey, titleKey, generationKey, fileKey] = keys;
+			const index = indexed(keys, 4);
+			if (!strings.has(fileKey)) return [0, Number(index)];
 			const kept = heldToken(metaKey, generationKey, path) ?? token;
 			// The script's read of the title hash, before its first write.
 			fieldOf(titleKey, path);
@@ -279,11 +400,42 @@ export function createFakeRedis(): FakeRedis {
 				["hset", () => setField(titleKey, path, title)],
 				["hset", () => setField(generationKey, path, `${kept} ${mtimeMs}`)],
 			]);
-			return 1;
+			return [1, Number(index)];
 		},
-		"-- OMP_READ_FULL": ([fileKey, titleKey], [path]) => {
+		"-- OMP_READ_FULL": ([fileKey, titleKey, metaKey], [path, maxBytes]) => {
 			const text = strings.get(fileKey);
-			return text === undefined ? null : [text, fieldOf(titleKey, path)];
+			if (text === undefined) return null;
+			const title = fieldOf(titleKey, path);
+			const mtime = fieldOf(metaKey, path);
+			const size = Buffer.byteLength(text);
+			return maxBytes !== undefined && size >= Number(maxBytes) ? [null, size, title, mtime] : [text, title, mtime];
+		},
+		"-- OMP_SCOPE_ROWS": ([metaKey, pathsKey, sizesKey, markKey], [prefix, dirCount, id, ...rest]) => {
+			const read = done(markKey);
+			const bounds = rest.slice(0, 2 * Number(dirCount));
+			const found: Array<string | number> = [];
+			const seen = new Set<string>();
+			const row = (path: string, size: string | number): void => {
+				seen.add(path);
+				found.push(path, size, fieldOf(metaKey, path) ?? "");
+			};
+			if (read) {
+				for (let i = 0; i < bounds.length; i += 2) {
+					for (const path of lexPaths(pathsKey, bounds[i], bounds[i + 1])) {
+						let size = fieldOf(sizesKey, path);
+						if (size === null && strings.has(prefix + path)) size = String(byteLength(prefix + path));
+						if (size !== null && !seen.has(path)) row(path, size);
+					}
+				}
+			}
+			for (const path of rest.slice(bounds.length)) {
+				const key = `${prefix}${path}`;
+				if (seen.has(path) || !strings.has(key)) continue;
+				row(path, (read ? fieldOf(sizesKey, path) : null) ?? byteLength(key));
+			}
+			if (read && id !== "")
+				throw new Error("The fake keeps no id rows, so it answers no id read on an enabled prefix");
+			return [read ? 1 : markAt(markKey) === undefined ? 0 : 2, found, null];
 		},
 		"-- OMP_READ_SLICES": ([fileKey, titleKey], [path, prefix, suffix]) => {
 			if (!strings.has(fileKey)) return null;
@@ -291,16 +443,17 @@ export function createFakeRedis(): FakeRedis {
 			const tail = Number(suffix) > 0 ? byteRange(fileKey, -Number(suffix), -1) : "";
 			return [head, tail, fieldOf(titleKey, path)];
 		},
-		"-- OMP_READ_FROM": ([fileKey, titleKey], [offset, most, titledStart, titledMost, path]) => {
+		"-- OMP_READ_FROM": ([fileKey, titleKey, sizeKey, markKey], [offset, most, titledStart, titledMost, path]) => {
 			const bytes = bytesOf(fileKey);
 			if (!bytes) return null;
+			const size = Number((done(markKey) ? fieldOf(sizeKey, path) : null) ?? bytes.length);
 			const title = fieldOf(titleKey, path);
 			let from = 0;
 			let stop = 0;
 			if (isTitleMeta(title)) {
 				// The titled window: from its start, at most its count of bytes.
 				from = Number(titledStart);
-				stop = titledMost === "" ? bytes.length : Math.min(from + Number(titledMost), bytes.length);
+				stop = titledMost === "" ? size : Math.min(from + Number(titledMost), size);
 			} else if (most !== "0") {
 				// The untitled window: what GETRANGE gives from the offset through the window's last byte.
 				const start = Number(offset);
@@ -319,26 +472,31 @@ export function createFakeRedis(): FakeRedis {
 				while (after < rest.length && rest[after] >= 0x80 && rest[after] < 0xc0) after++;
 				text = byteWindow(bytes, from - before, stop + after - 1).toString("utf-8");
 			}
-			return [bytes.length, text, title, before, Math.max(0, stop - from)];
+			return [size, text, title, before, Math.max(0, stop - from)];
 		},
-		"-- OMP_READ_WINDOW": ([fileKey, metaKey, generationKey, titleKey], [first, most, until, path]) => {
+		"-- OMP_READ_WINDOW": (
+			[fileKey, metaKey, generationKey, titleKey, sizeKey, markKey],
+			[first, most, until, path],
+		) => {
 			const bytes = bytesOf(fileKey);
 			if (!bytes) return null;
-			let stop = bytes.length;
+			const size = Number((done(markKey) ? fieldOf(sizeKey, path) : null) ?? bytes.length);
+			let stop = size;
 			if (until !== "") {
 				stop = Number(until);
-				if (bytes.length < stop) return [bytes.length];
+				if (size < stop) return [size];
 			}
 			const generation = heldToken(metaKey, generationKey, path) ?? UNVERSIONED;
 			const title = until === "" ? fieldOf(titleKey, path) : null;
+			const mtime = until === "" ? fieldOf(metaKey, path) : null;
 			const from = Number(first);
-			if (from >= stop) return [bytes.length, generation, 0, "", "", 0, title];
+			if (from >= stop) return [size, generation, 0, "", "", 0, title, mtime];
 			const start = from > 0 && until === "" ? from - backToStart(bytes, from, 0) : from;
 			let last = Math.min(start + Number(most), stop) - 1;
 			if (last + 1 < stop) last -= backToStart(bytes, last + 1, start + 1);
 			const window = byteWindow(bytes, start, last);
 			const digest = generation === UNVERSIONED ? new Bun.CryptoHasher("sha1").update(window).digest("hex") : "";
-			return [bytes.length, generation, window.length, digest, window.toString("utf-8"), from - start, title];
+			return [size, generation, window.length, digest, window.toString("utf-8"), from - start, title, mtime];
 		},
 		"-- OMP_CHECK_WINDOWS": ([fileKey, titleKey], [path, titled, title, first, ...windows]) => {
 			const bytes = bytesOf(fileKey);
@@ -355,8 +513,10 @@ export function createFakeRedis(): FakeRedis {
 			}
 			return 1;
 		},
-		"-- OMP_MOVE": ([srcKey, dstKey, metaKey, titleKey, generationKey], [src, dst, mtimeMs, noReplace, token]) => {
-			if (noReplace === "1" && strings.has(dstKey)) return 0;
+		"-- OMP_MOVE": (keys, [src, dst, mtimeMs, noReplace, token]) => {
+			const [srcKey, dstKey, metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey] = keys;
+			const index = indexed(keys, 5);
+			if (noReplace === "1" && strings.has(dstKey)) return [0, Number(index)];
 			// The script's reads of the hashes it writes, before its first write; the first, the title read, fails the
 			// script there, as the test set.
 			checkFailure("hget");
@@ -364,48 +524,149 @@ export function createFakeRedis(): FakeRedis {
 			fieldOf(metaKey, src);
 			fieldOf(generationKey, src);
 			const content = strings.get(srcKey);
+			if (index) {
+				pathsAt(pathsKey);
+				fieldOf(sizesKey, src);
+			}
 			if (content === undefined) {
 				// The RENAME, the script's first write, fails there: as the test set, else as Redis does.
 				checkFailure("rename");
 				throw new Error("ERR no such key");
 			}
-			runWrites([
+			const moved = src !== dst;
+			runWrites(
 				[
-					"rename",
-					() => {
-						strings.delete(srcKey);
-						strings.set(dstKey, content);
-					},
+					[
+						"rename",
+						() => {
+							strings.delete(srcKey);
+							strings.set(dstKey, content);
+						},
+					],
+					...(index
+						? ([
+								...(moved ? ([["hdel", () => deleteField(sizesKey, src)]] satisfies FakeWrite[]) : []),
+								["zadd", () => addPath(pathsKey, dst)],
+								["hdel", () => deleteField(sizesKey, dst)],
+							] satisfies FakeWrite[])
+						: []),
+					...(index
+						? ([
+								["hset", () => setField(sizesKey, dst, String(Buffer.byteLength(content)))],
+								...(moved ? ([["zrem", () => dropPath(pathsKey, src)]] satisfies FakeWrite[]) : []),
+							] satisfies FakeWrite[])
+						: []),
+					["hdel", () => deleteField(metaKey, src)],
+					["hset", () => setField(metaKey, dst, mtimeMs)],
+					["hdel", () => deleteField(titleKey, src)],
+					title === null
+						? ["hdel", () => deleteField(titleKey, dst)]
+						: ["hset", () => setField(titleKey, dst, title)],
+					["hdel", () => deleteField(generationKey, src)],
+					["hset", () => setField(generationKey, dst, `${token} ${mtimeMs}`)],
 				],
-				["hdel", () => deleteField(metaKey, src)],
-				["hset", () => setField(metaKey, dst, mtimeMs)],
-				["hdel", () => deleteField(titleKey, src)],
-				title === null
-					? ["hdel", () => deleteField(titleKey, dst)]
-					: ["hset", () => setField(titleKey, dst, title)],
-				["hdel", () => deleteField(generationKey, src)],
-				["hset", () => setField(generationKey, dst, `${token} ${mtimeMs}`)],
+				index ? 1 : undefined,
+			);
+			return [1, Number(index)];
+		},
+		// The operator's steps over the derived keys (`[ids, id order, paths, sizes, mark]`); the fake keeps no id rows,
+		// so they keep only the path set and the size hash.
+		"-- OMP_ENABLE_INDEX": ([idsKey, idOrderKey, pathsKey, sizesKey, markKey], [token]) => {
+			const mark = markAt(markKey);
+			if (mark !== undefined) return mark;
+			runWrites([
+				["del", () => [idsKey, idOrderKey, pathsKey, sizesKey].forEach(deleteKey)],
+				["set", () => setString(markKey, `filling:${token}`)],
 			]);
+			return `filling:${token}`;
+		},
+		"-- OMP_FILL_INDEX": ([_idsKey, _idOrderKey, pathsKey, sizesKey, markKey], [token, prefix, ...paths]) => {
+			if (markAt(markKey) === `done:${token}`) return -2;
+			if (markAt(markKey) !== `filling:${token}`) return -1;
+			pathsAt(pathsKey);
+			hashAt(sizesKey);
+			let filled = 0;
+			for (const path of paths) {
+				const key = prefix + path;
+				if (!strings.has(key)) continue;
+				runWrites(
+					[
+						["zadd", () => addPath(pathsKey, path)],
+						["hset", () => setField(sizesKey, path, String(byteLength(key)))],
+					],
+					0,
+				);
+				filled++;
+			}
+			return filled;
+		},
+		"-- OMP_FINISH_INDEX": ([markKey], [token]) => {
+			if (markAt(markKey) === `done:${token}`) return 1;
+			if (markAt(markKey) !== `filling:${token}`) return 0;
+			runWrites([["set", () => setString(markKey, `done:${token}`)]]);
 			return 1;
 		},
-		"-- OMP_REMOVE": ([metaKey, titleKey, generationKey], [prefix, pattern, ...given]) => {
-			const paths = [...given];
-			if (pattern) for (const key of keysMatching(pattern)) paths.push(key.slice(prefix.length));
+		"-- OMP_DISABLE_INDEX": ([idsKey, idOrderKey, pathsKey, sizesKey, markKey]) => {
+			runWrites([["del", () => [markKey, idsKey, idOrderKey, pathsKey, sizesKey].forEach(deleteKey)]]);
+			return 1;
+		},
+		"-- OMP_ID_PATHS": ([_idOrderKey, _metaKey, _sizesKey, markKey]) => {
+			if (!done(markKey)) return null;
+			throw new Error("The fake keeps no id rows, so it answers no id read on an enabled prefix");
+		},
+		"-- OMP_LOAD_INDEX": ([pathsKey, sizesKey, metaKey, markKey], [prefix]) => {
+			if (!done(markKey)) return null;
+			const rows: Array<string | number> = [];
+			for (const path of pathsAt(pathsKey)) {
+				let size = fieldOf(sizesKey, path);
+				if (size === null) {
+					if (!strings.has(prefix + path)) continue;
+					size = String(byteLength(prefix + path));
+				}
+				rows.push(path, size, fieldOf(metaKey, path) ?? "");
+			}
+			return rows;
+		},
+		"-- OMP_REMOVE": (keys, [prefix, low, high, declaredCount, ...given]) => {
+			const [metaKey, titleKey, generationKey, _idsKey, _idOrderKey, pathsKey, sizesKey, markKey] = keys;
+			const wide = keys.length === Number(declaredCount) + 8;
+			const index = wide && markAt(markKey) !== undefined;
+			const seen = new Set(given);
+			const paths = [...seen];
+			if (low !== "" && wide && done(markKey)) {
+				for (const path of lexPaths(pathsKey, low, high)) {
+					if (!seen.has(path)) {
+						seen.add(path);
+						paths.push(path);
+					}
+				}
+			}
+			const declared = new Set(keys.slice(wide ? 8 : 3));
+			if (paths.some(path => !declared.has(prefix + path))) return [0, paths, Number(index)];
 			// The script's reads of the hashes it writes, before its first write.
 			if (paths.length > 0) {
 				fieldOf(metaKey, paths[0]);
 				fieldOf(titleKey, paths[0]);
 				fieldOf(generationKey, paths[0]);
+				if (index) {
+					pathsAt(pathsKey);
+					fieldOf(sizesKey, paths[0]);
+				}
 			}
-			runWrites([
-				...paths.map((path): FakeWrite => ["del", () => deleteKey(prefix + path)]),
-				...paths.flatMap((path): FakeWrite[] => [
-					["hdel", () => deleteField(metaKey, path)],
-					["hdel", () => deleteField(titleKey, path)],
-					["hdel", () => deleteField(generationKey, path)],
-				]),
-			]);
-			return paths.length;
+			runWrites(
+				[
+					...paths.map((path): FakeWrite => ["del", () => deleteKey(prefix + path)]),
+					...paths.flatMap((path): FakeWrite[] => [
+						["hdel", () => deleteField(metaKey, path)],
+						["hdel", () => deleteField(titleKey, path)],
+						["hdel", () => deleteField(generationKey, path)],
+						...(index ? ([["hdel", () => deleteField(sizesKey, path)]] as FakeWrite[]) : []),
+						...(index ? ([["zrem", () => dropPath(pathsKey, path)]] as FakeWrite[]) : []),
+					]),
+				],
+				!index && low === "" ? undefined : 1,
+			);
+			return [1, paths.length, Number(index)];
 		},
 	};
 
@@ -423,6 +684,13 @@ export function createFakeRedis(): FakeRedis {
 			checkFailure("send");
 			// A streamed full write that fails deletes its staging key with a DEL of its own.
 			if (command === "DEL") return args.filter(deleteKey).length;
+			if (command === "ZRANGEBYLEX") return lexPaths(args[0], args[1], args[2]);
+			if (command === "ZRANGE") return pathsAt(args[0]);
+			if (command === "ZADD") {
+				addPath(args[0], args[2]);
+				return 1;
+			}
+			if (command === "HSET") return setField(args[0], args[1], args[2]) ? 1 : 0;
 			if (command !== "EVAL") throw new Error(`Unsupported Redis command: ${command}`);
 			const [source = "", keyCount = ""] = args;
 			const count = Number(keyCount);
@@ -479,7 +747,7 @@ export function createFakeRedis(): FakeRedis {
 		async exists(key) {
 			record("exists", [key]);
 			checkFailure("exists");
-			return strings.has(key) || hashes.has(key);
+			return strings.has(key) || hashes.has(key) || sortedSets.has(key);
 		},
 		async del(...keys) {
 			record("del", keys);
