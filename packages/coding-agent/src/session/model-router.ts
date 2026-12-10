@@ -143,6 +143,8 @@ export interface RouteRequest<T extends RouteCandidate> {
 	admits?(candidate: T, signal: AbortSignal | undefined): boolean | "reserve" | Promise<boolean | "reserve">;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
+	/** Rethrow unexpected key-read failures during an actual failure walk; availability probes pass them over. */
+	throwOnKeyError?: boolean;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
 	keySessionId?: string;
 }
@@ -198,9 +200,16 @@ export class ModelCooldownError extends Error {
 	}
 }
 
-/** Waits for `promise`, or for `signal` to fire (then undefined); the promise's own failure reads as undefined. */
-async function abortable<V>(promise: Promise<V>, signal: AbortSignal | undefined): Promise<V | undefined> {
-	const settled = promise.catch(() => undefined);
+/** Waits for `promise` or an abort; key-read failures read as unavailable unless the failure walk must surface them. */
+async function abortable<V>(
+	promise: Promise<V>,
+	signal: AbortSignal | undefined,
+	throwOnError = false,
+): Promise<V | undefined> {
+	const settled = promise.catch(error => {
+		if (throwOnError && !signal?.aborted) throw error;
+		return undefined;
+	});
 	if (!signal) return settled;
 	if (signal.aborted) return undefined;
 	const { promise: aborted, resolve } = Promise.withResolvers<undefined>();
@@ -371,13 +380,14 @@ export class ModelRouter {
 				if (cooling(candidate)) return undefined;
 				return { kind: "model", candidate, apiKey: undefined, passedOver, capped: cappedSoFar() };
 			}
-			// A key read that rejects or throws (a pooled key lookup refused) passes the candidate over like no key.
+			// Pool misses are unavailable; unexpected key failures surface only when the actual walk requests it.
 			const apiKey = await abortable(
 				(async () =>
 					probeModelApiKey(this.#registry, candidate.model, request.keySessionId ?? this.#sessionId(), {
 						signal,
 					}))(),
 				signal,
+				request.throwOnKeyError,
 			);
 			if (signal?.aborted) return ABORTED;
 			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.

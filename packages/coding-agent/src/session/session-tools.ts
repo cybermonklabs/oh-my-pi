@@ -1670,7 +1670,7 @@ export interface SessionToolsSnapshot extends BaseSystemPromptState {
 	readonly restoredPrompt: WithheldChangeState<RestoredPrompt> | undefined;
 	readonly standIn: BaseStandIn | undefined;
 	readonly heldSettingsRebuild: WithheldChangeState<HeldSettingsRebuild> | undefined;
-	readonly promptSkills: Skill[];
+	readonly promptSkills: readonly Skill[];
 	readonly spentHold: WithheldChangeState<WithheldChange> | undefined;
 	readonly sentDeclarations: SentDeclarations | undefined;
 	/**

@@ -3720,8 +3720,10 @@ export class TurnRecovery {
 				).kind === "model";
 			// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
 			// signed them follows, or a refusal credit keeps them, a same-provider model switch satisfies neither.
+			// A credential probe can outlive the credit, so its hold must recheck the expiry.
 			held = model =>
-				(signerRetryRemains || refusalKeepsCredit) &&
+				(signerRetryRemains ||
+					(refusalKeepsCredit && creditHandle !== undefined && Date.now() < creditHandle.expiresAt)) &&
 				!canRedeem(model) &&
 				model.api === "anthropic-messages" &&
 				latestAssistant?.api === "anthropic-messages" &&
@@ -3736,6 +3738,7 @@ export class TurnRecovery {
 			answer = await this.#host.modelRouter().choose({
 				...request,
 				candidates,
+				throwOnKeyError: true,
 				excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),
 				// A walk that passes over a spent model ends a person's approval of the reserve, as the check before a
 				// model call does when it reads one: the reserve is asked about again.
