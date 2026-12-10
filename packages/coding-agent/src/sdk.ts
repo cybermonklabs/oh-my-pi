@@ -5426,12 +5426,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// model as sent, starts no cache lifetime and records no leading append-only prompt. The loop's own
 				// hold stays in force.
 				const loopHold = merged.beforeDispatch;
-				const markDispatched = () => {
+				const markDispatched = (dispatchedAt?: number) => {
 					request.dispatched = true;
-					session.markPromptCacheDispatched(context);
+					session.markPromptCacheDispatched(context, dispatchedAt);
 					session.markPrimaryCallDispatched();
 					session.recordDispatchedSystemPrompt(streamModel, context);
-					loopHold?.onDispatch?.();
+					loopHold?.onDispatch?.(dispatchedAt);
 				};
 				// A fresh hold for this request: it gates on the loop's hold and on this request's memory admission, and
 				// its probe reads both at the send.

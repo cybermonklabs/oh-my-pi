@@ -48,7 +48,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { MODEL_FALLBACK_NOTICE_TYPE, TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -3348,6 +3348,101 @@ describe("AgentSession retry fallback", () => {
 				releaseSpentRead.resolve();
 				releaseRebuild.resolve();
 				detach();
+			}
+		},
+	);
+
+	// The real fail-closed producer reports its denial before its promise rejects. Keep that rejection behind a gate
+	// so cancellation can land after acceptance but before the session's preflight catch resumes.
+	it.each(["denial first", "cancellation first (control)"] as const)(
+		"keeps a queued fail-closed check's decision when %s",
+		async order => {
+			const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!primary) throw new Error("Expected bundled usage denial model");
+			const firstStarted = Promise.withResolvers<void>();
+			const firstResponse = Promise.withResolvers<MockResponse>();
+			const checking = Promise.withResolvers<void>();
+			const permitCheck = Promise.withResolvers<void>();
+			const denied = Promise.withResolvers<void>();
+			const releaseThrow = Promise.withResolvers<void>();
+			let depleted = false;
+			let produced: unknown;
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async () => ({
+				state: depleted ? "depleted" : "healthy",
+				accounts: [],
+			}));
+			const apply = TurnRecovery.prototype.maybeApplyUsageAwareFallback;
+			vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementation(
+				async function (this: TurnRecovery, signal, confirmer, onDenial) {
+					if (!depleted) return apply.call(this, signal, confirmer, onDenial);
+					checking.resolve();
+					await permitCheck.promise;
+					try {
+						return await apply.call(this, signal, confirmer, denial => {
+							onDenial?.(denial);
+							produced = denial;
+							denied.resolve();
+						});
+					} catch (error) {
+						await releaseThrow.promise;
+						throw error;
+					}
+				},
+			);
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						firstStarted.resolve();
+						return firstResponse.promise;
+					},
+					{ content: ["must not run"] },
+				],
+			});
+			const agent = new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: mock.stream,
+			});
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+				}),
+				modelRegistry,
+			});
+			const running = session.prompt("Keep the first call open");
+			try {
+				await firstStarted.promise;
+				await session.steer("Queued input whose check is denied");
+				depleted = true;
+				firstResponse.resolve({ content: ["first response"] });
+				await checking.promise;
+				const refusalFirst = order === "denial first";
+				if (refusalFirst) {
+					permitCheck.resolve();
+					await denied.promise;
+					agent.abort("cancelled after denial");
+				} else {
+					agent.abort("cancelled before denial");
+					permitCheck.resolve();
+				}
+				releaseThrow.resolve();
+				await running;
+				await session.waitForIdle();
+				const terminal = getLastAssistantMessage(session);
+				expect({
+					stop: terminal.stopReason,
+					denial: produced instanceof Error && terminal.errorMessage === produced.message,
+					sends: mock.calls.length,
+				}).toEqual({ stop: refusalFirst ? "error" : "aborted", denial: refusalFirst, sends: 1 });
+			} finally {
+				firstResponse.resolve({ content: ["first response"] });
+				permitCheck.resolve();
+				releaseThrow.resolve();
 			}
 		},
 	);

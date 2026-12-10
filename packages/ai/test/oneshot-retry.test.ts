@@ -304,6 +304,99 @@ describe("retryTransientCompletion", () => {
 		}
 	});
 
+	/** The values a hold may refuse with: the attempt's record keeps each as it is. */
+	const REFUSALS = [
+		["an Error", new Error("held for review")],
+		["a string", "held for review"],
+		["undefined", undefined],
+	] as const;
+
+	/** What a completion ended with: "resolved" when it resolved, else what it rejected with, `undefined` included. */
+	function endedWith(completion: Promise<AssistantMessage>): Promise<unknown> {
+		return completion.then(
+			() => "resolved",
+			(error: unknown) => error,
+		);
+	}
+
+	// Failure mode: the attempt's hold refused its send, and the caller aborted after that refusal was recorded, before
+	// the helper read the attempt's failure: the helper reads the caller's cancellation first and ends with the failure
+	// a lower layer made of the abort, losing the refused value that came first.
+	it.each(REFUSALS)(
+		"ends on a refusal of %s recorded before the caller aborted, not on the abort",
+		async (_name, refusal) => {
+			const controller = new AbortController();
+			let calls = 0;
+			const recorded = Promise.withResolvers<void>();
+			const settle = Promise.withResolvers<void>();
+			const pending = endedWith(
+				retryTransientCompletion(
+					async (_attempt, onDispatchRefusal) => {
+						calls += 1;
+						onDispatchRefusal(refusal);
+						recorded.resolve();
+						await settle.promise;
+						throw new Error("request aborted after its refusal");
+					},
+					{ ...fast, signal: controller.signal },
+				),
+			);
+			await recorded.promise;
+			controller.abort(new Error("caller stopped"));
+			settle.resolve();
+			const outcome = await pending;
+			expect(calls).toBe(1);
+			expect(outcome).toBe(refusal);
+		},
+	);
+
+	// Failure mode: an attempt whose hold refusal was recorded still resolves with a success-shaped message (a projection
+	// that resolves instead of failing), and the helper returns it as the completion's answer: a recorded refusal is
+	// overruled by the later result.
+	it.each(REFUSALS)(
+		"ends on a refusal of %s its attempt recorded, not on the answer it resolved with",
+		async (_name, refusal) => {
+			let calls = 0;
+			const outcome = await endedWith(
+				retryTransientCompletion((_attempt, onDispatchRefusal) => {
+					calls += 1;
+					onDispatchRefusal(refusal);
+					return Promise.resolve(message({ stopReason: "stop" }));
+				}, fast),
+			);
+			expect(calls).toBe(1);
+			expect(outcome).toBe(refusal);
+		},
+	);
+
+	// Cancellation twin (control): the caller aborts first and the hold rejects afterwards. That is a cancellation: the
+	// record keeps nothing, and the completion ends on the attempt's own failure, unretried.
+	it("keeps a cancellation the caller made before its hold rejected", async () => {
+		const controller = new AbortController();
+		const aborted = new Error("request aborted");
+		let calls = 0;
+		const entered = Promise.withResolvers<void>();
+		const rejectHold = Promise.withResolvers<void>();
+		const pending = endedWith(
+			retryTransientCompletion(
+				async (_attempt, onDispatchRefusal) => {
+					calls += 1;
+					entered.resolve();
+					await rejectHold.promise;
+					onDispatchRefusal("held for review");
+					throw aborted;
+				},
+				{ ...fast, signal: controller.signal },
+			),
+		);
+		await entered.promise;
+		controller.abort(new Error("caller stopped"));
+		rejectHold.resolve();
+		const outcome = await pending;
+		expect(calls).toBe(1);
+		expect(outcome).toBe(aborted);
+	});
+
 	it("stops immediately when the caller aborts", async () => {
 		const controller = new AbortController();
 		let calls = 0;

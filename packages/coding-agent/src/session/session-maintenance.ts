@@ -2004,10 +2004,13 @@ export class SessionMaintenance {
 		} finally {
 			if (ownsCompactionController) {
 				if (manualCompactionStarted) {
+					// A memory refusal this compaction recorded came before any cancellation that ended it: it reports
+					// the refusal, not an abort.
 					await this.#emitManualCompactionEnd(
 						manualCompactionResult,
 						manualCompactionError,
 						compactionAbortController.signal.aborted,
+						memoryRefusals,
 					);
 				}
 				if (this.#compactionAbortController === compactionAbortController) {
@@ -2048,17 +2051,21 @@ export class SessionMaintenance {
 		result: CompactionResult | undefined,
 		error: unknown,
 		signalAborted: boolean,
+		refusals: DispatchRefusalRecord,
 	): Promise<void> {
-		if (result) return this.#emitLifecycleEvent({ type: "manual_compaction_end", result, aborted: false }, false);
+		const refused = refusals.refusal !== undefined;
+		if (result && !refused)
+			return this.#emitLifecycleEvent({ type: "manual_compaction_end", result, aborted: false }, false);
+		const failure = refusals.outcome(error);
 		const errorMessage =
-			error instanceof Error ? error.message : error === undefined ? "Compaction failed" : String(error);
-		if (error instanceof ManualCompactionNoOpError) {
+			failure instanceof Error ? failure.message : failure === undefined ? "Compaction failed" : String(failure);
+		if (!refused && failure instanceof ManualCompactionNoOpError) {
 			return this.#emitLifecycleEvent(
 				{ type: "manual_compaction_end", aborted: false, skipped: true, errorMessage },
 				false,
 			);
 		}
-		const aborted = signalAborted || error instanceof CompactionCancelledError;
+		const aborted = !refused && (signalAborted || failure instanceof CompactionCancelledError);
 		return this.#emitLifecycleEvent({ type: "manual_compaction_end", aborted, errorMessage }, false);
 	}
 
@@ -2550,8 +2557,10 @@ export class SessionMaintenance {
 		if (!preparation) throw new Error("Nothing to hand off (already compacted)");
 		const cleanup = Promise.withResolvers<void>();
 		this.#handoffCleanup = cleanup.promise;
+		const refusals = recordDispatchRefusal(options?.signal);
 		try {
-			const result = await this.#host.generateHandoffDocument(customInstructions, options);
+			const result = await this.#host.generateHandoffDocument(customInstructions, options, refusals.refuse);
+			if (refusals.refusal) throw refusals.refusal.error;
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
 			await this.#commitCompactionEntry({
@@ -2567,6 +2576,8 @@ export class SessionMaintenance {
 				advisorResetReason: "handoff",
 			});
 			return result;
+		} catch (error) {
+			throw refusals.outcome(error);
 		} finally {
 			this.#handoffCleanup = undefined;
 			cleanup.resolve();
@@ -2747,6 +2758,7 @@ export class SessionMaintenance {
 				{ autoTriggered: true, signal },
 				run.memoryRefusals.refuse,
 			);
+			if (run.memoryRefusals.refusal) throw run.memoryRefusals.refusal.error;
 			if (!generated) return clear();
 			const { summary, details } = handoffSummaryFromDocument(generated.document, preparation);
 			armed = {
@@ -4171,8 +4183,9 @@ export class SessionMaintenance {
 					},
 				);
 			} catch (error) {
-				// A memory refusal this compaction recorded is final: no other candidate sends the refused compaction.
-				if (memoryRefusals.refusal) throw error;
+				// A memory refusal this compaction recorded is final: no other candidate sends the refused compaction. The
+				// recorded value is what it ends with, whatever a lower layer or a later cancellation made of it.
+				if (memoryRefusals.refusal) throw memoryRefusals.outcome(error);
 				const id = AIError.classify(error instanceof NativeCompactionError ? error.cause : error, candidate.api);
 				if (AIError.is(id, AIError.Flag.AuthFailed)) continue;
 				if (error instanceof NativeCompactionError) {
@@ -6057,6 +6070,7 @@ export class SessionMaintenance {
 					{ autoTriggered: true, signal: autoCompactionSignal },
 					memoryRefusals.refuse,
 				);
+				if (memoryRefusals.refusal) throw memoryRefusals.refusal.error;
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
 						{
@@ -6426,12 +6440,12 @@ export class SessionMaintenance {
 							);
 							break;
 						} catch (error) {
+							// A memory refusal this pass recorded is final: no retry and no other candidate sends the
+							// refused compaction. It is read first: a cancellation after it does not replace its value.
+							if (memoryRefusals.refusal) throw memoryRefusals.outcome(error);
 							if (autoCompactionSignal.aborted) {
 								throw error;
 							}
-							// A memory refusal this pass recorded is final: no retry and no other candidate sends the
-							// refused compaction.
-							if (memoryRefusals.refusal) throw error;
 
 							const message = error instanceof Error ? error.message : String(error);
 							const id = AIError.classify(
@@ -6671,7 +6685,9 @@ export class SessionMaintenance {
 				},
 			});
 		} catch (error) {
-			if (autoCompactionSignal.aborted) {
+			// A memory refusal this pass recorded came before any cancellation that ended it: the pass reports the
+			// refusal below, not an abort.
+			if (autoCompactionSignal.aborted && memoryRefusals.refusal === undefined) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -6684,7 +6700,8 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const errorMessage = error instanceof Error ? error.message : "compaction failed";
+			const failure = memoryRefusals.outcome(error);
+			const errorMessage = failure instanceof Error ? failure.message : "compaction failed";
 			const contextErrorMessage =
 				reason === "overflow"
 					? `Context overflow recovery failed: ${errorMessage}`

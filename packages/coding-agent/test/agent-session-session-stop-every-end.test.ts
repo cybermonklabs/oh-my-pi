@@ -27,7 +27,6 @@ import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -35,6 +34,7 @@ import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-tui/chat/messages";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { flush } from "@oh-my-pi/pi-utils/logger";
 import { activateTodoTool, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { failNextMemoryRepair } from "./helpers/memory-repair";
 
 type Answer = "observe" | "continue" | "block";
 type Family = "openai-responses" | "anthropic-messages";
@@ -598,22 +598,6 @@ async function withProviderAbort(answer: Answer, withToolCall: boolean): Promise
 	await verifyRefused(f, answer, 1);
 }
 
-/**
- * Fails the next memory repair a model call's memory admission asks for, as a broken repair does, once: the repairs
- * after it run.
- */
-function failNextMemoryRepair(): void {
-	const refresh = SessionTools.prototype.refreshBaseSystemPrompt;
-	let failing = true;
-	vi.spyOn(SessionTools.prototype, "refreshBaseSystemPrompt").mockImplementation(
-		function (this: SessionTools, commitIf, options) {
-			if (!options?.memoryRepair || !failing) return refresh.call(this, commitIf, options);
-			failing = false;
-			return Promise.reject(new Error("socket hang up"));
-		},
-	);
-}
-
 const forgetCall = { type: "toolCall", id: "forget-call", name: "forget", arguments: {} } as const;
 
 /**
@@ -628,7 +612,7 @@ function forgetTool(live: { session?: AgentSession }): AgentTool {
 		parameters: type({}),
 		async execute() {
 			if (live.session) invalidateMemoryPublication(live.session);
-			failNextMemoryRepair();
+			failNextMemoryRepair({ once: true });
 			return { content: [{ type: "text", text: "Memory cleared." }], details: {} };
 		},
 	};
@@ -1871,3 +1855,54 @@ it.each<{ name: string; content: AssistantMessage["content"] }>([
 	expect(continueSpy).not.toHaveBeenCalled();
 	expect(f.events).toEqual([stop(""), end("")]);
 });
+
+/** A steer typed while the reply streams, which the reply's live steering prepares at once. */
+const LIVE_STEER = "Steer typed while the reply streams.";
+
+// Memory refuses a steer the reply's live steering prepares while the reply streams. That refusal ends the run's request
+// there, whatever the reply returns after: the stop handler still hears of the stop, but its continue or block answer
+// starts no hidden turn, and the steer waits for the next explicit request, which carries it once. Failure mode: the
+// refusal reaches only the run's record; the reply ends normally, so the run takes the normal stop route and the
+// handler's answer starts a hidden continuation, whose steering poll then sends the refused steer.
+it.each(["continue", "block"] as const)(
+	"starts no hidden turn after memory refused a steer prepared live, when the stop handler answers %s",
+	async answer => {
+		const opened = Promise.withResolvers<void>();
+		const steered: MockHandler = async (_context, options) => {
+			const steering = options?.liveSteering;
+			const signal = options?.signal;
+			if (!steering || !signal) throw new Error("Expected the reply to offer live steering");
+			opened.resolve();
+			await steering.wait(signal);
+			// The steer's preparation runs inside the claim, and memory refuses it there.
+			await steering.claim(signal);
+			return reply(TARGET);
+		};
+		const f = await setup([steered, reply(FOLLOW_UP), reply(NEXT)], answer);
+		const running = f.session.prompt("Answer this request.");
+		await reached(opened.promise, "the reply's live steering");
+		invalidateMemoryPublication(f.session);
+		failNextMemoryRepair({ once: true });
+		await f.session.steer(LIVE_STEER);
+		await running;
+		await idle(f);
+		expect({
+			passes: passCount(f),
+			calls: f.mock.calls.length,
+			queued: f.session.getQueuedMessages().steering,
+		}).toEqual({
+			passes: 1,
+			calls: 1,
+			queued: [LIVE_STEER],
+		});
+
+		await f.session.prompt("Answer a new user request.");
+		await idle(f);
+		expect({
+			request: requestContains(f, 1, "Answer a new user request."),
+			hidden: requestContains(f, 1, HIDDEN),
+			steer: requestContains(f, 1, LIVE_STEER),
+			queued: f.session.getQueuedMessages().steering,
+		}).toEqual({ request: true, hidden: false, steer: true, queued: [] });
+	},
+);

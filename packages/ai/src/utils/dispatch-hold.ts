@@ -120,16 +120,17 @@ export async function dispatchWhenOpen<T>(
 }
 
 /**
- * Tell each hold of one request that the request goes out ({@link DispatchHold.onDispatch}). Call it in the same
- * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, after every guard that step reads, so
- * no request a hold, a guard or an abort stopped is reported. A hold whose callback throws is logged, and the others
- * are still told.
+ * Tell each hold of one request that the request went out ({@link DispatchHold.onDispatch}). Call it in the same
+ * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, right after handoff and before awaiting
+ * the response. A request stopped by a hold, guard, abort or synchronous wire-operation throw is not reported.
+ * `dispatchedAt`, when available, is the timestamp captured at handoff. A hold whose callback throws is logged, and
+ * the others are still told.
  */
-export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | undefined): void {
+export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | undefined, dispatchedAt?: number): void {
 	const holds = hold === undefined ? NO_HOLDS : typeof hold === "function" ? [hold] : hold;
 	for (const held of holds) {
 		try {
-			held.onDispatch?.();
+			held.onDispatch?.(dispatchedAt);
 		} catch (error) {
 			logger.warn("Dispatch hold's onDispatch threw after its request went out", {
 				error: error instanceof Error ? error.message : String(error),

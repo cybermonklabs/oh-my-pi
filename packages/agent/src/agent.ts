@@ -79,6 +79,7 @@ import type {
 	AgentRouteChange,
 	AgentRouteHook,
 	AgentRouteStop,
+	AgentRunRefusal,
 	AgentRunRoute,
 	AgentState,
 	AgentTool,
@@ -101,6 +102,11 @@ import { isSoftToolRequirement } from "./types";
 /** The request {@link Agent.buildSideRequestContext} passes its provider-context transform. */
 const SIDE_REQUEST: ProviderContextRequest = { sideRequest: true };
 
+type BeforeQueuedMessageDequeueHook = (
+	signal: AbortSignal | undefined,
+	queue: QueuedMessageQueue,
+) => Promise<void> | void;
+
 /**
  * Default convertToLlm: Keep only LLM-compatible replay messages.
  */
@@ -108,6 +114,21 @@ function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
 	return messages.filter((m): m is Message => {
 		if (m.role === "assistant") return !isProviderRefusalMessage(m);
 		return m.role === "user" || m.role === "developer" || m.role === "toolResult";
+	});
+}
+
+/**
+ * `queue` without the batch a dequeue took from it: one queued copy leaves per message taken, the earliest. Input the
+ * batch passed over (withheld by the host) keeps its place, and so does a later copy of a message queued more than once.
+ */
+function withoutTaken(queue: readonly AgentMessage[], taken: readonly AgentMessage[]): AgentMessage[] {
+	const counts = new Map<AgentMessage, number>();
+	for (const message of taken) counts.set(message, (counts.get(message) ?? 0) + 1);
+	return queue.filter(message => {
+		const count = counts.get(message);
+		if (!count) return true;
+		counts.set(message, count - 1);
+		return false;
 	});
 }
 
@@ -701,7 +722,7 @@ export class Agent {
 	#missingContextMessageProvider?: AgentLoopConfig["getMissingContextMessages"];
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
-	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
+	#beforeQueuedMessageDequeueHooks = new Set<BeforeQueuedMessageDequeueHook>();
 	#beforeModelCallHooks = new Set<
 		(
 			signal: AbortSignal | undefined,
@@ -747,16 +768,26 @@ export class Agent {
 	 * steering, before the provider claimed any (every message then queued for steering waited for that request) or
 	 * after (the claimed messages, and every message queued behind them). The refusal ended the request. The messages
 	 * stay queued, a claimed one requeued as the run ends, but the host must not deliver them again on its own: it
-	 * withholds them from every run ({@link withholdsSteering}) until an explicit request may take them.
+	 * withholds them from every run ({@link withholdsQueuedMessage}) until an explicit request may take them.
 	 */
 	onSteeringRefused?: (messages: readonly AgentMessage[]) => void;
 	/**
-	 * Queued steering the host holds back from delivery for now, such as steering a refusal reached
-	 * ({@link onSteeringRefused}) until the next explicit input. A message it answers `true` for stays in its place in
-	 * the steering queue, shown and withdrawable as before, but no dequeue takes it, no live-steering claim offers it,
-	 * and it neither wakes a steering waiter nor interrupts a tool batch. Unset, all queued steering is deliverable.
+	 * Queued input the host holds back from delivery for now, steering and follow-ups alike: input a refusal reached
+	 * ({@link onSteeringRefused}, or a refused preparation of its batch) until the next explicit input. A message it
+	 * answers `true` for stays in its place in its queue, shown and withdrawable as before, but no dequeue, continuation,
+	 * preview of the next batch or live-steering claim takes it, and it neither wakes a steering waiter nor interrupts a
+	 * tool batch; the batches the queue's delivery mode builds are built from the rest. Unset, all queued input is
+	 * deliverable.
 	 */
-	withholdsSteering?: (message: AgentMessage) => boolean;
+	withholdsQueuedMessage?: (message: AgentMessage) => boolean;
+	/**
+	 * The host's record of the refusal of the run in progress ({@link AgentRunRefusal}): once it holds a refusal, recorded
+	 * where the refusal was made (memory's or a dispatch hold's refusal of a queued preparation, a dequeue, a model
+	 * call's admission or a send), the run ends with that refusal: it starts no model call, dequeues nothing more, and
+	 * interprets no later result of the call in flight, whose provider work its `refusalSignal` stops; an abort after
+	 * the refusal is no cancellation of it ({@link AgentLoopConfig.runRefusal}). Unset, or undefined while no run is live.
+	 */
+	runRefusal?: () => AgentRunRefusal | undefined;
 	/**
 	 * Hook invoked after tool arguments are validated and before execution.
 	 * Reassign at any time to swap the implementation (e.g. on extension reload).
@@ -1498,9 +1529,13 @@ export class Agent {
 		return () => this.#pauseListeners.delete(listener);
 	}
 
-	/** Register an independently removable hook that runs before queued messages are consumed. */
-	addBeforeQueuedMessageDequeueHook(hook: (signal?: AbortSignal) => Promise<void> | void): () => void {
-		const registration = (signal?: AbortSignal) => hook(signal);
+	#runRefused(): AgentRunRefusal["refusal"] {
+		return this.runRefusal?.()?.refusal;
+	}
+
+	/** Register an independently removable hook that runs before a batch is consumed from `queue`. */
+	addBeforeQueuedMessageDequeueHook(hook: BeforeQueuedMessageDequeueHook): () => void {
+		const registration: BeforeQueuedMessageDequeueHook = (signal, queue) => hook(signal, queue);
 		this.#beforeQueuedMessageDequeueHooks.add(registration);
 		return () => this.#beforeQueuedMessageDequeueHooks.delete(registration);
 	}
@@ -1531,8 +1566,8 @@ export class Agent {
 		for (const hook of this.#beforeModelCallHooks) await hook(signal, context, dependsOnWithdrawableInput);
 	}
 
-	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
-		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
+	async #runBeforeQueuedMessageDequeueHooks(signal: AbortSignal, queue: QueuedMessageQueue): Promise<void> {
+		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal, queue);
 	}
 
 	async #dequeueQueuedMessagesAfterHooks(
@@ -1540,9 +1575,9 @@ export class Agent {
 		signal: AbortSignal,
 		accept?: (batch: readonly AgentMessage[]) => boolean,
 	): Promise<AgentMessage[]> {
-		const empty = queue === "steering" ? !this.#hasDeliverableSteering() : this.#followUpQueue.length === 0;
+		const empty = queue === "steering" ? !this.#hasDeliverableSteering() : !this.#hasDeliverableFollowUp();
 		if (signal.aborted || empty) return [];
-		await this.#runBeforeQueuedMessageDequeueHooks(signal);
+		await this.#runBeforeQueuedMessageDequeueHooks(signal, queue);
 		if (signal.aborted) {
 			this.onEmptyQueuedMessageDequeue?.();
 			return [];
@@ -2404,16 +2439,25 @@ export class Agent {
 		this.#emitQueueChanged();
 	}
 
-	/**
-	 * Whether queued input waits for a run to take it: steering, follow-ups, or a batch still in preparation. Steering
-	 * the host withholds ({@link withholdsSteering}) does not count, since no run takes it.
-	 */
+	/** Whether input is retained in either queue or a preparation claim, including input withheld from delivery. */
 	hasQueuedMessages(): boolean {
 		return (
-			this.#hasDeliverableSteering() ||
+			this.#steeringQueue.length > 0 ||
 			this.#followUpQueue.length > 0 ||
 			this.#queuedMessageClaims.steering !== undefined ||
 			this.#queuedMessageClaims.followUp !== undefined
+		);
+	}
+
+	/** Whether queued or claimed input may be delivered, before the queue gate applies. Does not consume or regroup it. */
+	hasDeliverableQueuedMessages(): boolean {
+		const steeringClaim = this.#queuedMessageClaims.steering;
+		const followUpClaim = this.#queuedMessageClaims.followUp;
+		return (
+			this.#hasDeliverableSteering() ||
+			this.#hasDeliverableFollowUp() ||
+			(steeringClaim !== undefined && this.#hasDeliverableMessages(steeringClaim.messages)) ||
+			(followUpClaim !== undefined && this.#hasDeliverableMessages(followUpClaim.messages))
 		);
 	}
 
@@ -2498,20 +2542,23 @@ export class Agent {
 
 	/**
 	 * Non-consuming view of the batch the next dequeue of `queue` takes in its delivery mode (one-at-a-time grouping
-	 * included), before any {@link queuedMessageGate} veto. Steering the host withholds ({@link withholdsSteering}) is
+	 * included), before any {@link queuedMessageGate} veto. Input the host withholds ({@link withholdsQueuedMessage}) is
 	 * passed over, as the dequeue passes over it; empty when no deliverable message is queued.
 	 */
 	peekNextQueuedBatch(queue: QueuedMessageQueue): AgentMessage[] {
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
 		return this.#dequeueMessages(
-			queue === "steering" ? this.#deliverableSteering(this.peekSteeringQueue()) : this.peekFollowUpQueue(),
+			this.#deliverable(queue === "steering" ? this.peekSteeringQueue() : this.peekFollowUpQueue()),
 			mode,
 		);
 	}
 
-	/** Preview the next follow-up delivery unit without claiming it or running the queue gate. */
+	/**
+	 * Preview the next follow-up delivery unit without claiming it or running the queue gate. A follow-up the host
+	 * withholds ({@link withholdsQueuedMessage}) is passed over, as the dequeue passes over it.
+	 */
 	peekNextFollowUpBatch(): readonly AgentMessage[] {
-		const queue = this.peekFollowUpQueue();
+		const queue = this.#deliverable(this.peekFollowUpQueue());
 		return this.#followUpMode === "all" ? queue : this.#dequeueMessages(queue, this.#followUpMode);
 	}
 
@@ -2542,18 +2589,27 @@ export class Agent {
 		return queue.slice(0, count);
 	}
 
-	/** `queue` (the steering queue by default) without the steering the host withholds ({@link withholdsSteering}). */
-	#deliverableSteering(queue: readonly AgentMessage[] = this.#steeringQueue): readonly AgentMessage[] {
-		const withholds = this.withholdsSteering;
+	/** `queue` without the input the host withholds ({@link withholdsQueuedMessage}). */
+	#deliverable(queue: readonly AgentMessage[]): readonly AgentMessage[] {
+		const withholds = this.withholdsQueuedMessage;
 		return withholds && queue.some(message => withholds(message))
 			? queue.filter(message => !withholds(message))
 			: queue;
 	}
 
-	/** Whether the steering queue holds a message the host does not withhold ({@link withholdsSteering}). */
+	#hasDeliverableMessages(queue: readonly AgentMessage[]): boolean {
+		const withholds = this.withholdsQueuedMessage;
+		return withholds ? queue.some(message => !withholds(message)) : queue.length > 0;
+	}
+
+	/** Whether the steering queue holds a message the host does not withhold ({@link withholdsQueuedMessage}). */
 	#hasDeliverableSteering(): boolean {
-		const withholds = this.withholdsSteering;
-		return withholds ? this.#steeringQueue.some(message => !withholds(message)) : this.#steeringQueue.length > 0;
+		return this.#hasDeliverableMessages(this.#steeringQueue);
+	}
+
+	/** Whether the follow-up queue holds a message the host does not withhold ({@link withholdsQueuedMessage}). */
+	#hasDeliverableFollowUp(): boolean {
+		return this.#hasDeliverableMessages(this.#followUpQueue);
 	}
 
 	/**
@@ -2564,7 +2620,10 @@ export class Agent {
 	 */
 	#nextDeliveryBatch(queue: QueuedMessageQueue, accept?: (batch: readonly AgentMessage[]) => boolean): AgentMessage[] {
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		let batch = this.#dequeueMessages(queue === "steering" ? this.#deliverableSteering() : this.#followUpQueue, mode);
+		let batch = this.#dequeueMessages(
+			this.#deliverable(queue === "steering" ? this.#steeringQueue : this.#followUpQueue),
+			mode,
+		);
 		const gate = this.queuedMessageGate;
 		if (!accept && !gate) return batch;
 		let claimedEarlier: AgentMessage[] | undefined;
@@ -2585,7 +2644,7 @@ export class Agent {
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
 			dropped = true;
-			batch = this.#dequeueMessages(queue === "steering" ? this.#deliverableSteering(kept) : kept, mode);
+			batch = this.#dequeueMessages(this.#deliverable(kept), mode);
 		}
 		if (claimedEarlier) {
 			const final = new Set(batch);
@@ -2598,22 +2657,13 @@ export class Agent {
 
 	#dequeueSteeringMessages(): AgentMessage[] {
 		const messages = this.#nextDeliveryBatch("steering");
-		// One queued copy leaves per message taken, the earliest: withheld steering the batch passed over keeps its place
-		// in the queue, and so does a later copy of a message steered more than once.
-		const taken = new Map<AgentMessage, number>();
-		for (const message of messages) taken.set(message, (taken.get(message) ?? 0) + 1);
-		this.#steeringQueue = this.#steeringQueue.filter(message => {
-			const count = taken.get(message);
-			if (!count) return true;
-			taken.set(message, count - 1);
-			return false;
-		});
+		this.#steeringQueue = withoutTaken(this.#steeringQueue, messages);
 		return messages;
 	}
 
 	#dequeueFollowUpMessages(accept?: (batch: readonly AgentMessage[]) => boolean): AgentMessage[] {
 		const messages = this.#nextDeliveryBatch("followUp", accept);
-		if (messages.length > 0) this.#followUpQueue = this.#followUpQueue.slice(messages.length);
+		if (messages.length > 0) this.#followUpQueue = withoutTaken(this.#followUpQueue, messages);
 		return messages;
 	}
 
@@ -3106,6 +3156,9 @@ export class Agent {
 						})
 				: undefined,
 			syncContextBeforeModelCall: async (context, signal, dependsOnWithdrawableInput) => {
+				// A run whose request a recorded refusal ended prepares no further model call.
+				const refused = this.#runRefused();
+				if (refused) throw refused.error;
 				await this.#runBeforeModelCallHooks(signal, context, dependsOnWithdrawableInput);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
@@ -3209,6 +3262,8 @@ export class Agent {
 				// The loop's first poll takes the continuation's batch. A steering batch is this
 				// boundary's whole dequeue; a follow-up batch is joined by steering queued after it.
 				if (opening?.queue === "steering") return opening.messages;
+				// A run whose request a recorded refusal ended takes no more queued input: it waits for the next request.
+				if (this.#runRefused()) return opening ? [...opening.messages] : [];
 				const steering = await this.#dequeueQueuedMessagesAfterHooks("steering", signal ?? loopSignal);
 				return opening ? [...opening.messages, ...steering] : steering;
 			},
@@ -3256,7 +3311,7 @@ export class Agent {
 				if (omitted && this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
 			},
 			hasSteeringMessages: () => {
-				const steering = this.#deliverableSteering();
+				const steering = this.#deliverable(this.#steeringQueue);
 				return steeringQueueState(
 					steering,
 					this.#steeringMode === "one-at-a-time" ? Math.min(1, steering.length) : steering.length,
@@ -3269,7 +3324,9 @@ export class Agent {
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,
-			getFollowUpMessages: signal => this.#dequeueQueuedMessagesAfterHooks("followUp", signal ?? loopSignal),
+			getFollowUpMessages: async signal =>
+				this.#runRefused() ? [] : this.#dequeueQueuedMessagesAfterHooks("followUp", signal ?? loopSignal),
+			runRefusal: () => this.runRefusal?.(),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
@@ -3376,12 +3433,16 @@ export class Agent {
 			}
 		} catch (err) {
 			if (this.#abortController !== loopAbortController) return;
-			const stoppedForAbort = loopSignal.aborted;
+			// A refusal the host recorded for this run ended its request before any abort that came after it: the run ends
+			// on the refusal, shown as its error, not as a cancellation.
+			const refused = this.#runRefused();
+			const stoppedForAbort = loopSignal.aborted && !refused;
+			const failure = refused ? refused.error : err;
 			const errorMessage = stoppedForAbort
 				? abortReasonText(loopSignal)
-				: err instanceof Error
-					? err.message
-					: String(err);
+				: failure instanceof Error
+					? failure.message
+					: String(failure);
 			// A credential source that produced no key (a failed key command, stored
 			// credentials that cannot serve now, a transient OAuth refresh failure)
 			// keeps its Transient flag so turn recovery retries it: the key may come

@@ -160,7 +160,10 @@ function sleep(delayMs: number, signal?: AbortSignal): Promise<void> {
  * whose request carries a hold passes it on as `onDispatchRefusal`, so an attempt
  * the hold refused is never re-issued, whatever value the hold refused with. That
  * record is the only place a refusal is known from: a run that does not pass it
- * on leaves its hold's refusals unknown here.
+ * on leaves its hold's refusals unknown here. A refusal the record holds ends the
+ * completion with the refused value, read before the caller's cancellation and
+ * before the attempt's own result: an abort after the refusal, or an answer the
+ * attempt still resolved with, does not replace it.
  */
 export async function retryTransientCompletion(
 	run: (attempt: number, onDispatchRefusal: (error: unknown) => void) => Promise<AssistantMessage>,
@@ -178,21 +181,18 @@ export async function retryTransientCompletion(
 		const refusals = recordDispatchRefusal(signal);
 		try {
 			message = await run(attempt, refusals.refuse);
-			if (message.stopReason !== "error") return message;
 		} catch (error) {
 			thrown = error;
 			didThrow = true;
 		}
+		// A recorded refusal is final even when the hold rejected with undefined: it is read before the caller's
+		// cancellation that may have come after it, and before the attempt's result, whatever that reads like.
+		if (refusals.refusal !== undefined) throw refusals.refusal.error;
+		if (!didThrow && message?.stopReason !== "error") return message as AssistantMessage;
 		// A caller abort is never a transient failure — surface it immediately so
 		// cancellation stays responsive.
 		if (signal?.aborted) {
 			if (didThrow) throw thrown;
-			return message as AssistantMessage;
-		}
-
-		// A recorded refusal is final even when the hold rejected with undefined, before any error classification.
-		if (refusals.refusal !== undefined) {
-			if (didThrow) throw refusals.refusal.error;
 			return message as AssistantMessage;
 		}
 

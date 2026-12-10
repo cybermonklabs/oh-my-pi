@@ -5,6 +5,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -17,6 +18,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionHandoff } from "@oh-my-pi/pi-coding-agent/session/session-handoff";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -144,6 +146,135 @@ describe("AgentSession handoff", () => {
 			await tempDir.remove();
 		} catch {}
 		vi.restoreAllMocks();
+	});
+
+	describe.each(["explicit", "automatic", "speculative"] as const)("%s handoff refusal ordering", lane => {
+		it.each([
+			["an Error", "refusal first", new Error("401 Unauthorized")],
+			["a string", "refusal first", "service unavailable"],
+			["undefined", "refusal first", undefined],
+			["an Error", "cancellation first (control)", new Error("401 Unauthorized")],
+			["a string", "cancellation first (control)", "service unavailable"],
+			["undefined", "cancellation first (control)", undefined],
+		] as const)("keeps %s as the request's outcome with %s", async (_kind, order, refusal) => {
+			await session.dispose();
+			const sessionFile = sessionManager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a persisted session file");
+			sessionManager = await SessionManager.open(sessionFile, tempDir.path());
+			const refusalFirst = order === "refusal first";
+			const controller = new AbortController();
+			const cancelled = new Error("handoff cancelled by its owner");
+			const reached = Promise.withResolvers<void>();
+			const rejectHold = Promise.withResolvers<void>();
+			const generationEnded = Promise.withResolvers<void>();
+			const failures: unknown[] = [];
+			let sideCalls = 0;
+			let sends = 0;
+			const cancel = () => {
+				if (lane === "explicit") controller.abort(cancelled);
+				else if (lane === "automatic") session.abortCompaction(cancelled);
+				else session.abortHandoff();
+			};
+			const generate = SessionHandoff.prototype.generateDocument;
+			vi.spyOn(SessionHandoff.prototype, "generateDocument").mockImplementation(async function (
+				this: SessionHandoff,
+				...args: Parameters<SessionHandoff["generateDocument"]>
+			) {
+				try {
+					return await generate.apply(this, args);
+				} catch (error) {
+					failures.push(error);
+					throw error;
+				} finally {
+					generationEnded.resolve();
+				}
+			});
+			const sideStreamFn: StreamFn = async (_requestModel, _context, options) => {
+				sideCalls++;
+				await dispatchWhenOpen(
+					() => {
+						reached.resolve();
+						return rejectHold.promise;
+					},
+					options?.signal,
+					() => {
+						sends++;
+					},
+					undefined,
+					value => {
+						options?.onDispatchRefusal?.(value);
+						if (refusalFirst) cancel();
+					},
+				);
+				throw new Error("The refused side request must not send");
+			};
+			const mock = createMockModel({
+				responses: [
+					{ content: ["First turn."] },
+					{
+						content: ["Second turn reaches maintenance."],
+						usage: { input: lane === "speculative" ? 15_000 : 25_000 },
+					},
+				],
+			});
+			session = new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+					streamFn: mock.stream,
+				}),
+				sessionManager,
+				modelRegistry,
+				sideStreamFn,
+				settings: Settings.isolated({
+					"compaction.enabled": true,
+					"compaction.autoContinue": false,
+					"compaction.asyncEnabled": lane === "speculative",
+					"compaction.methodOrder": ["handoff", "soft"],
+					"compaction.thresholdTokens": 20_000,
+					"compaction.keepRecentTokens": 1,
+					"compaction.handoffSaveToDisk": false,
+					"contextPromotion.enabled": false,
+					"retry.enabled": false,
+				}),
+			});
+			session.subscribe(event => events.push(event));
+			await session.prompt("First turn.");
+			const pending = (
+				lane === "explicit"
+					? session.handoff(undefined, { signal: controller.signal })
+					: session.prompt("Second turn triggers handoff.")
+			).then(
+				() => "resolved",
+				(error: unknown) => error,
+			);
+			try {
+				expect(
+					await Promise.race([
+						reached.promise.then(() => "held"),
+						generationEnded.promise.then(() => ({ failures, sideCalls })),
+					]),
+				).toBe("held");
+				if (!refusalFirst) cancel();
+				rejectHold.reject(refusal);
+				await generationEnded.promise;
+				const outcome = await pending;
+				await session.waitForIdle();
+				expect({ sideCalls, sends, outcomes: failures.length }).toEqual({ sideCalls: 1, sends: 0, outcomes: 1 });
+				if (refusalFirst) expect(failures[0]).toBe(refusal);
+				else if (lane === "speculative") expect(failures[0]).toMatchObject({ message: "Handoff cancelled" });
+				else expect(failures[0]).toBe(cancelled);
+				if (lane === "explicit") expect(outcome).toBe(refusalFirst ? refusal : cancelled);
+				const ends = events.filter(event => event.type === "auto_compaction_end");
+				expect(ends.map(event => ({ action: event.action, aborted: event.aborted }))).toEqual(
+					lane === "automatic" ? [{ action: "handoff", aborted: !refusalFirst }] : [],
+				);
+				expect(sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(0);
+				expect(session.compactionSpeculation).toBe("idle");
+			} finally {
+				rejectHold.reject(refusal);
+			}
+		});
 	});
 
 	it("commits a handoff document as an in-place compaction", async () => {

@@ -2013,9 +2013,10 @@ export async function compact(
 		try {
 			await sendWhole();
 		} catch (err) {
-			if (signal?.aborted) throw err;
-			// A dispatch hold's refusal is no overflowing history, whatever it reads like: nothing is sent again.
+			// A dispatch hold's refusal is no overflowing history, whatever it reads like: nothing is sent again. It is read
+			// first, so a cancellation after it (or the failure a lower layer made of that cancellation) does not replace it.
 			if (refusals.refusal) throw refusals.outcome(err);
+			if (signal?.aborted) throw err;
 			if (!canCompactBeforeTail || !AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)) throw err;
 			logger.info("Remote compaction history overflows the context window; compacting before the kept tail", {
 				model: model.id,
@@ -2192,12 +2193,13 @@ export async function compact(
 				);
 				usedRemoteCompaction = true;
 			} catch (err) {
+				// A dispatch hold's refusal is final: V1 or a local summary would send the refused compaction another way.
+				// Read before the cancellation, which may have come after it.
+				if (refusals.refusal) throw refusals.outcome(err);
 				// A user/session abort is a cancellation, not a remote failure —
 				// swallowing it here would downgrade Esc into "fall back to local
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
-				// A dispatch hold's refusal is final: V1 or a local summary would send the refused compaction another way.
-				if (refusals.refusal) throw refusals.outcome(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				// Claim the V1 fallback only when the V1 block below will run.
 				logger.warn(
@@ -2274,12 +2276,13 @@ export async function compact(
 				);
 				usedRemoteCompaction = true;
 			} catch (err) {
+				// A dispatch hold's refusal is final: a local summary would send the refused compaction another way. Read
+				// before the cancellation, which may have come after it.
+				if (refusals.refusal) throw refusals.outcome(err);
 				// A user/session abort is a cancellation, not a remote failure —
 				// swallowing it here would downgrade Esc into "fall back to local
 				// summarization" and keep compaction running on an aborted signal.
 				if (signal?.aborted) throw err;
-				// A dispatch hold's refusal is final: a local summary would send the refused compaction another way.
-				if (refusals.refusal) throw refusals.outcome(err);
 				nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 				logger.warn("OpenAI remote compaction failed", {
 					error: err instanceof Error ? err.message : String(err),
@@ -2431,12 +2434,13 @@ export async function compact(
 			nativeUsedTokens = calculatePromptTokens(remote.usage);
 			usedRemoteCompaction = true;
 		} catch (err) {
+			// A dispatch hold's refusal is final: a local summary would send the refused compaction another way. Read
+			// before the cancellation, which may have come after it.
+			if (refusals.refusal) throw refusals.outcome(err);
 			// A user/session abort is a cancellation, not a remote failure —
 			// swallowing it here would downgrade Esc into "fall back to local
 			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
-			// A dispatch hold's refusal is final: a local summary would send the refused compaction another way.
-			if (refusals.refusal) throw refusals.outcome(err);
 			nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 			logger.warn("Anthropic server-side compaction failed", {
 				error: err instanceof Error ? err.message : String(err),

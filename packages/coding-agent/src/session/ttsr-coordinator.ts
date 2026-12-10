@@ -556,7 +556,7 @@ export class TtsrCoordinator {
 					this.resolveResume();
 					return false;
 				}
-				if (!this.#host.agent.hasQueuedMessages()) {
+				if (!this.#host.agent.hasDeliverableQueuedMessages()) {
 					releaseReservation();
 					return false;
 				}

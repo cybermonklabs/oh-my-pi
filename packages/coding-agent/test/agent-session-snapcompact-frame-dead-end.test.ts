@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { invalidateMemoryPublication } from "@oh-my-pi/pi-coding-agent/memory-backend/publication";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -16,6 +17,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { failNextMemoryRepair } from "./helpers/memory-repair";
 
 /**
  * Regression test for the snapcompact frame dead-end.
@@ -541,6 +543,52 @@ describe("AgentSession snapcompact frame dead-end rescue", () => {
 		// The steer waits for the session's next run; no queued-message continuation starts one for it.
 		expect(continueSpy).not.toHaveBeenCalled();
 		expect(session.removeQueuedMessage("Also check the README.", "steering")).toBe(true);
+	});
+
+	// A follow-up whose queued preparation memory refused waits for an explicit request: a frame rescue that frees too
+	// little starts no queued-message continuation for it. Failure mode: the rescue's continuation check counts every
+	// queued follow-up, ignoring the refusal's hold, and continues the session on the refused follow-up.
+	it("does not continue for a follow-up memory refused alone after a frame rescue that frees too little", async () => {
+		await createSession({ frameCount: SEEDED_FRAME_COUNT });
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		vi.spyOn(session, "getContextUsage").mockReturnValue({ tokens: 190000, contextWindow: 200000, percent: 95 });
+		vi.spyOn(session, "shake").mockResolvedValue({
+			mode: "elide",
+			toolResultsDropped: 0,
+			blocksDropped: 0,
+			tokensFreed: 0,
+		});
+		const firstKept = sessionManager.getBranch()[0];
+		if (!firstKept) throw new Error("Expected a seeded branch");
+		vi.spyOn(snapcompact, "compact").mockResolvedValue({
+			summary: "Rebuilt archive at a smaller frame budget.",
+			shortSummary: "rebuilt snapcompact archive",
+			firstKeptEntryId: firstKept.id,
+			tokensBefore: 150_000,
+			details: { readFiles: [], modifiedFiles: [] },
+			preserveData: makeArchivePreserveData(4),
+		});
+		await session.followUp("Also check the README.");
+		await session.waitForIdle();
+		// Memory refuses the follow-up's queued preparation: the published memory is stale and its repair fails.
+		invalidateMemoryPublication(session);
+		failNextMemoryRepair({ once: false });
+		const prepare = session.agent.prepareQueuedMessages;
+		if (!prepare) throw new Error("Expected the session's queued-message preparation");
+		const refused = await Promise.resolve(
+			prepare([...session.agent.peekFollowUpQueue()], new AbortController().signal, "followUp"),
+		).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(refused).toMatchObject({ name: "MemoryPublicationError" });
+		continueSpy.mockClear();
+
+		await triggerMaintenance();
+
+		expect(continueSpy).not.toHaveBeenCalled();
+		expect(session.removeQueuedMessage("Also check the README.", "followUp")).toBe(true);
 	});
 
 	it("identifies irreducible fixed context instead of blaming tool output", async () => {

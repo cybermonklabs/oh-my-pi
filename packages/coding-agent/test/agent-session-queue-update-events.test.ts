@@ -14,7 +14,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, DispatchHold, StopReason } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexSteerPump } from "@oh-my-pi/pi-ai/providers/openai-codex/live-steering";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -463,7 +463,7 @@ describe("AgentSession queue_update events", () => {
 			hold: DispatchHold;
 			steeredCall?: number;
 			declined?: "error" | "stop";
-			later?: MockResponse[];
+			later?: MockHandler[];
 		}) {
 			const mock = createMockModel({ responses: options.later ?? [], handler: { content: ["answered"] } });
 			const calls: string[][] = [];
@@ -795,5 +795,108 @@ describe("AgentSession queue_update events", () => {
 			expect(occurrences(calls.at(-1) ?? [], "use tabs")).toBe(1);
 			expect(steerState(target)).toEqual({ queued: [], recorded: 1 });
 		});
+
+		/** Leaves a steer queued that the hold refused at its live send: withheld from every run until explicit input. */
+		async function refuseSteer(later: MockHandler[] = []) {
+			const steered = steeredSession({ hold: refusingOnce(2, new Error("held for review")), later });
+			const running = steered.target.prompt("start");
+			await steered.opened;
+			await steered.target.steer("use tabs");
+			await running;
+			await steered.target.waitForIdle();
+			return steered;
+		}
+
+		// A bare resume (the refused run left its prompt unanswered, so the resume continues it without a prompt) is an
+		// explicit request: the steer the refusal withheld goes with its continuation, once. Failure mode: the resume
+		// schedules its continuation without releasing the withheld steer, which waits for yet another request.
+		it("takes a steer the hold refused into a bare resume's continuation, once", async () => {
+			const { target, calls } = await refuseSteer();
+
+			await target.resume();
+			await target.waitForIdle();
+			expect({
+				calls: calls.length,
+				carried: occurrences(calls[1] ?? [], "use tabs"),
+				...steerState(target),
+			}).toEqual({
+				calls: 2,
+				carried: 1,
+				queued: [],
+				recorded: 1,
+			});
+		});
+
+		// A custom prompt the user submits is an explicit request: the withheld steer goes with its run, once. One an
+		// agent submits is not (control): the steer stays withheld. Failure mode: the custom prompt starts its run
+		// without releasing the withheld steer, which waits for yet another request.
+		it.each([
+			["a user's custom prompt takes it", "user", 1],
+			["an agent's custom prompt leaves it withheld (control)", "agent", 0],
+		] as const)("%s", async (_name, attribution, carried) => {
+			const { target, calls } = await refuseSteer();
+
+			await target.promptCustomMessage({ ...customPayload("custom request"), attribution });
+			await target.waitForIdle();
+			expect({
+				calls: calls.length,
+				carried: occurrences(calls[1] ?? [], "use tabs"),
+				...steerState(target),
+			}).toEqual({
+				calls: 2,
+				carried,
+				queued: carried ? [] : ["use tabs"],
+				recorded: carried,
+			});
+		});
+
+		// A custom steer the user queues while a run the session started on its own streams (a peer's IRC wake) is
+		// explicit input: the withheld steer goes with it at that run's next steering poll, once. An agent's custom steer
+		// is not (control). Failure mode: the custom queue paths queue the steer without releasing the withheld one,
+		// which waits for yet another request.
+		it.each([
+			["a user's custom message", "user", "send", 1],
+			["a user's queued custom prompt", "user", "prompt", 1],
+			["an agent's custom message (control)", "agent", "send", 0],
+		] as const)(
+			"lets %s queued during an automatic run take the withheld steer",
+			async (_name, attribution, via, carried) => {
+				const wakeStreams = Promise.withResolvers<void>();
+				const releaseWake = Promise.withResolvers<void>();
+				const { target, calls } = await refuseSteer([
+					async () => {
+						wakeStreams.resolve();
+						await releaseWake.promise;
+						return { content: ["answered the wake"] };
+					},
+				]);
+
+				const waking = target.deliverIrcMessage({
+					id: "m1",
+					from: "peer",
+					to: MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await wakeStreams.promise;
+				const payload = { ...customPayload("custom steer"), attribution };
+				if (via === "send") await target.sendCustomMessage(payload, { deliverAs: "steer" });
+				else await target.promptCustomMessage(payload, { streamingBehavior: "steer" });
+				releaseWake.resolve();
+				await waking;
+				await target.waitForIdle();
+				// A request after the wake carries the withheld steer once it is released; the transcript records it once.
+				expect({
+					custom: customOccurrences(target),
+					carried: occurrences(calls.slice(1).flat(), "use tabs") > 0,
+					...steerState(target),
+				}).toEqual({
+					custom: ["custom steer"],
+					carried: carried === 1,
+					queued: carried ? [] : ["use tabs"],
+					recorded: carried,
+				});
+			},
+		);
 	});
 });

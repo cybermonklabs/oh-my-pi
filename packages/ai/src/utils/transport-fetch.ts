@@ -58,8 +58,8 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * order: the caller's `wrap` (outermost), the inference User-Agent default,
  * `NODE_EXTRA_CA_CERTS`, the per-provider proxy, `PI_REQ_DEBUG` request
  * recording, then the caller's dispatch holds — and then calls `fetchImpl` (or
- * the model's default fetch) exactly once. Providers never layer transport
- * concerns themselves.
+ * the model's default fetch) exactly once. Dispatch notifications follow that
+ * handoff, before awaiting the response. Providers never layer transport concerns themselves.
  *
  * `hold` is the caller's `beforeDispatch`. It belongs here because this is the
  * only place every HTTP attempt passes through: a provider's own retry loop
@@ -71,8 +71,10 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * are awaited in order and then probed together in the same synchronous step
  * that calls `fetchImpl` ({@link dispatchWhenOpen}): a request never goes out
  * while a hold that carries a probe reads closed. A hold without one is only
- * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
- * is told it goes out ({@link DispatchHold.onDispatch}).
+ * awaited. Right after `fetchImpl` takes the POST, in that same step and before
+ * awaiting its answer, each hold is told it went out ({@link DispatchHold.onDispatch}).
+ * The notification carries the handoff timestamp so synchronous fetch work cannot
+ * skew cache lifetimes. A synchronous fetch throw reports no dispatch.
  *
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
@@ -197,8 +199,11 @@ export function heldFetch(
 			(init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION],
 			onRefusal,
 			wireInit => {
-				if (requestMethod(input, init) === "POST") reportDispatch(hold);
-				return base(input, wireInit);
+				const post = requestMethod(input, init) === "POST";
+				const dispatchedAt = post ? Date.now() : undefined;
+				const sent = base(input, wireInit);
+				if (post) reportDispatch(hold, dispatchedAt);
+				return sent;
 			},
 		);
 	};
@@ -393,13 +398,14 @@ function buildTransportFetch(
 			// hold still gates or an abort cancelled.
 			if (method === "POST") recordDispatchOrigin(model, input);
 			deadline?.resume();
-			// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
-			// the step above stopped: nothing between this and the call can still stop it. Told as the
-			// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
-			// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
-			// after the send, not ours.
-			if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
-			return base(input, wireInit);
+			// Capture the handoff time before synchronous fetch work can move the clock. Notify only after
+			// `base` takes the request, before awaiting its answer: no caller callback can run between the
+			// final admission and handoff, and a synchronous fetch throw reports nothing.
+			const report = method === "POST" && !skipDispatchReport;
+			const dispatchedAt = report ? Date.now() : undefined;
+			const sent = base(input, wireInit);
+			if (report) reportDispatch(holds, dispatchedAt);
+			return sent;
 		});
 		return debug ? debug.wrapResponse(response) : response;
 	};

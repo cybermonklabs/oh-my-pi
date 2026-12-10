@@ -573,10 +573,14 @@ export class CacheWarmer {
 	 * Keep the prompt cache entry written by `request` warm until `change` reports a difference in the next request.
 	 * Returns the request's dispatch hook: call it each time the transport sends the request
 	 * (`DispatchHold.onDispatch`), so the entry's lifetime counts from when it left rather than from a wait for a
-	 * provider slot or a payload hook. Undefined for a request with another tool choice than the default
-	 * ({@link sendsNonDefaultToolChoice}): it is not tracked, and the entry and run of the request before it stay.
+	 * provider slot or a payload hook. Pass the timestamp captured at handoff, before synchronous fetch work, when
+	 * available. Undefined for a request with another tool choice than the default ({@link sendsNonDefaultToolChoice}):
+	 * it is not tracked, and the entry and run of the request before it stay.
 	 */
-	start(request: CacheWarmRequest, change: () => PromptCacheChange | undefined): (() => void) | undefined {
+	start(
+		request: CacheWarmRequest,
+		change: () => PromptCacheChange | undefined,
+	): ((dispatchedAt?: number) => void) | undefined {
 		if (sendsNonDefaultToolChoice(request)) return undefined;
 		this.#clearRun();
 		// A string key is classified up front. Resolver keys (rotating
@@ -589,9 +593,9 @@ export class CacheWarmer {
 		const tier = resolvePromptCacheTier(request.model, request.options, isOAuthToken);
 		const entry = tier === undefined ? undefined : { model: request.model, tier, touchedAt: Date.now(), change };
 		// The entry's lifetime, and so the next refresh, counts from the send, past any wait for a provider slot.
-		const dispatched = () => {
+		const dispatched = (dispatchedAt?: number) => {
 			if (!entry) return;
-			entry.touchedAt = Date.now();
+			entry.touchedAt = dispatchedAt ?? Date.now();
 			const run = this.#run;
 			if (run?.entry !== entry || run.timer === undefined) return;
 			clearTimeout(run.timer);

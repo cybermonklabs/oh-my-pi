@@ -32,6 +32,7 @@ import {
 	type AgentRouteChoice,
 	type AgentRouteRequest,
 	type AgentRouteStop,
+	type AgentRunRefusal,
 	type AgentState,
 	type AgentTool,
 	type AgentToolCall,
@@ -1048,6 +1049,9 @@ type HiddenStopContinuationEnd = Pick<DeferredAgentEnd, "event" | "messages" | "
 	dropped?: true;
 };
 
+/** The agent's view of a run's refusal ({@link Agent.runRefusal}), and the controller its signal aborts on. */
+type AgentRunRefusalState = { readonly view: AgentRunRefusal; readonly controller: AbortController };
+
 type AgentRunStopState = {
 	deferredEnd?: DeferredAgentEnd;
 	droppedContinuation?: StopContinuation;
@@ -1058,9 +1062,17 @@ type AgentRunStopState = {
 	 * The run's record of the refusals its model calls met, whatever value each was: a dispatch hold's at a send
 	 * ({@link AgentSession.primaryRunRefusalRecorder}), and memory's, made where memory refused before any stream
 	 * existed (the memory hook, the run's wake or queued preparation, the request's capture). The first counts, and the
-	 * run's request ends on it.
+	 * run's request ends on it: the agent reads it ({@link Agent.runRefusal}), and the run's model call in flight stops
+	 * at once on the run's refusal signal ({@link agentRefusal}).
 	 */
 	dispatchRefusals?: DispatchRefusalRecord;
+	/**
+	 * The agent's view of the run's refusal, made at its first use: its `refusal` is the first of
+	 * {@link dispatchRefusals} and {@link usagePreflightDenial} the run accepted, and its signal aborts once, with the
+	 * refused value, when the run accepts that refusal, never by cancellation. Each model call of the run composes
+	 * it into its own signal, so nothing is kept per call.
+	 */
+	agentRefusal?: AgentRunRefusalState;
 	/**
 	 * The run's record of the usage check's denial of one of its model calls, with the denial's value, recorded where the
 	 * check made it ({@link TurnRecovery.maybeApplyUsageAwareFallback}) and kept only when it ended the call: the run's
@@ -1074,6 +1086,10 @@ type AgentRunStopState = {
 	 */
 	runEnded?: true;
 };
+
+function firstRunRefusal(stopState: AgentRunStopState): AgentRunRefusal["refusal"] {
+	return stopState.dispatchRefusals?.refusal ?? stopState.usagePreflightDenial?.refusal;
+}
 
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
 type AgentEndSettleOptions = { willContinue?: boolean; awaitingAsyncWork?: boolean };
@@ -2125,29 +2141,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Next-run steers: they wait on the steering queue until a run's steering poll takes them, and no queued-message
 	 * drain, settle drain or continuation starts a turn for them alone. They are the steers queued with
-	 * `SteerOptions.holdUntilNextRun`, and the steering a refusal by a request's dispatch hold reached
-	 * ({@link #onSteeringRefused}) once explicit input released it ({@link #withheldSteers}).
+	 * `SteerOptions.holdUntilNextRun`, and the steering a refusal reached ({@link #onSteeringRefused},
+	 * {@link #withholdRefusedBatch}) once explicit input released it ({@link #withheldQueuedMessages}).
 	 */
 	#nextRunSteers = new WeakSet<AgentMessage>();
 	/**
-	 * Steering a refusal by a request's dispatch hold reached, which no run may take yet: the refusal ended that request.
-	 * It stays queued, shown and withdrawable, but the agent withholds it from every run ({@link Agent.withholdsSteering}):
-	 * a retry, a resume or continuation, a peer's or a background job's wake. The next explicit input submitted for a
-	 * turn releases it ({@link #releaseWithheldSteers}); a next-run steer from then on, it goes with that input's run.
+	 * Queued input a refusal reached, which no run may take yet: the refusal ended the request that would have delivered
+	 * it. Steering a request's dispatch hold refused at its live submission, and the batch (steering or follow-ups) whose
+	 * queued preparation memory refused. It stays queued, shown and withdrawable, but the agent withholds it from every
+	 * run ({@link Agent.withholdsQueuedMessage}): a retry, a resume or continuation, a peer's or a background job's wake,
+	 * a drain. The next explicit input submitted for a turn releases it ({@link #releaseWithheldQueuedMessages}); a
+	 * released steer is a next-run steer from then on, and goes with that input's run.
 	 */
-	#withheldSteers = new WeakSet<AgentMessage>();
-	readonly #withholdsSteering = (message: AgentMessage): boolean => this.#withheldSteers.has(message);
+	#withheldQueuedMessages = new WeakSet<AgentMessage>();
+	readonly #withholdsQueuedMessage = (message: AgentMessage): boolean => this.#withheldQueuedMessages.has(message);
 	/**
 	 * The agent's {@link Agent.onSteeringRefused}: the steering the refusal reached is withheld, and a next-run steer
-	 * ({@link #withheldSteers}, {@link #nextRunSteers}). Marked as the provider settles its submission, before the run's
-	 * end requeues a claimed message and before any settle or queue notification, so no run, drain or continuation,
-	 * scheduled before or after, takes it.
+	 * ({@link #withheldQueuedMessages}, {@link #nextRunSteers}). Marked as the provider settles its submission, before
+	 * the run's end requeues a claimed message and before any settle or queue notification, so no run, drain or
+	 * continuation, scheduled before or after, takes it.
 	 */
 	readonly #onSteeringRefused = (messages: readonly AgentMessage[]): void => {
-		for (const message of messages) {
-			this.#nextRunSteers.add(message);
-			this.#withheldSteers.add(message);
-		}
+		this.#withholdRefusedBatch(messages, "steering");
+	};
+	/** The run's refusal, for the agent ({@link Agent.runRefusal}): the record of the run live now and its signal. */
+	readonly #runRefusal = (): AgentRunRefusal | undefined => {
+		const state = this.#liveRunStopState();
+		return state && this.#agentRefusalOf(state).view;
 	};
 	#modeExitDrainSuppressionDepth = 0;
 	#usagePreflightReadyForNextModelCall = false;
@@ -2395,7 +2415,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Transcript the warmer was last armed for: its confirmed entry describes no other transcript. */
 	#promptCacheArmSessionId: string | undefined;
 	/** Each armed main-loop request's dispatch hook, keyed by the context it was armed with. */
-	readonly #promptCacheDispatch = new WeakMap<Context, () => void>();
+	readonly #promptCacheDispatch = new WeakMap<Context, (dispatchedAt?: number) => void>();
 	/**
 	 * The newest main-loop request, recorded with or without a warmer: a side request repeats that request's prefix
 	 * only while none of it changed (see {@link promptCacheExpiresAt}); the warmer compares against its shape; a provider
@@ -3015,10 +3035,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Park only a *blocked* follow-up (one a user interrupt is intentionally holding); an
 		// already-resumable follow-up can ride the wake turn normally without reordering. Only steering
-		// a run can take counts: withheld steering ({@link #withheldSteers}) changes nothing here.
+		// a run can take counts: withheld steering ({@link #withheldQueuedMessages}) changes nothing here.
 		const parkedFollowUps =
 			this.agent.peekNextQueuedBatch("steering").length === 0 &&
-			this.agent.peekFollowUpQueue().length > 0 &&
+			this.agent.peekNextFollowUpBatch().length > 0 &&
 			!this.#canAutoContinueForFollowUp()
 				? [...this.agent.peekFollowUpQueue()]
 				: [];
@@ -3926,9 +3946,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelCandidates: config.modelCandidates,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
-		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
+		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async (signal, queue) => {
 			// Taken before anything awaits: a denial that ends this dequeue inside a run is that run's.
-			const onDenial = this.#runRecorder("usagePreflightDenial");
+			const recordRunDenial = this.#runRecorder("usagePreflightDenial");
 			// A withdrawn batch's model undo comes first: the check reads the model the next request goes to.
 			await this.#drainPendingWithdrawnBatchRestore();
 			if (
@@ -3940,9 +3960,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				return;
 			}
+			const onDenial = (denial: unknown): void => {
+				// Capture and withhold before run/call observers can mutate the queue or submit explicit input.
+				const batch = this.agent.peekNextQueuedBatch(queue);
+				this.#withholdRefusedBatch(batch, queue);
+				recordRunDenial(denial);
+			};
 			const preflight = await this.#runQueuedUsageAwarePreflight(
 				signal,
-				() => this.agent.hasQueuedMessages(),
+				() => this.agent.hasDeliverableQueuedMessages(),
 				false,
 				false,
 				onDenial,
@@ -3959,7 +3985,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usagePreflightReadyModel = undefined;
 		};
 		this.agent.onSteeringRefused = this.#onSteeringRefused;
-		this.agent.withholdsSteering = this.#withholdsSteering;
+		this.agent.withholdsQueuedMessage = this.#withholdsQueuedMessage;
+		this.agent.runRefusal = this.#runRefusal;
 		// Past the point where a storage makes turns wait on its queued transcript appends, each model request
 		// waits until it admits more: a backend that falls behind slows the turn, and the loop's abort signal ends
 		// the wait.
@@ -7694,9 +7721,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// it, whatever its turn's text reads: the refusal ends the run's request. It is no provider failure to
 			// recover from (no credential, cooldown, retry, fallback model or compaction remedy reads it), and a stop
 			// hook hears of the stop but sends nothing again. This route ends the stop hooks' continuation only: the
-			// steering the refusal reached stays queued but withheld from every run ({@link #withheldSteers}) until
+			// steering the refusal reached stays queued but withheld from every run ({@link #withheldQueuedMessages}) until
 			// explicit input, and other input queued meanwhile waits for the next request, as after any ended turn.
-			if (msg.stopReason === "error" && stopState.dispatchRefusals?.refusal !== undefined) {
+			// The record decides, whatever the run's last turn reads like: an error, an answer, or an abort that came
+			// after the refusal (a refused run's call projects the refusal itself, see {@link Agent.runRefusal}).
+			if (stopState.dispatchRefusals?.refusal !== undefined) {
 				maintenanceRoute("request-refused");
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				await this.#recovery.persistTerminalEmptyErrorTurn(msg);
@@ -8233,7 +8262,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const tail = messages.at(-1);
 		const startsOnQueued = !tail || (tail.role === "assistant" && !unpairedToolCallTail(messages));
 		// Such an attempt with nothing queued starts no run, so no preparation can switch the model.
-		if (startsOnQueued && !this.agent.hasQueuedMessages()) return true;
+		if (startsOnQueued && !this.agent.hasDeliverableQueuedMessages()) return true;
 		const steering = this.agent.peekNextQueuedBatch("steering");
 		const followUps = startsOnQueued && steering.length === 0 ? this.agent.peekNextQueuedBatch("followUp") : [];
 		if (
@@ -9410,10 +9439,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Starts the prompt cache entry's lifetime for the request armed with `context` (see
 	 * {@link CacheWarmer.start}). The session streamFn calls it when the transport puts the request on the wire,
-	 * past any wait for an in-flight slot, payload hook or dispatch hold.
+	 * past any wait for an in-flight slot, payload hook or dispatch hold. When available, `dispatchedAt` records the
+	 * handoff time before synchronous fetch work.
 	 */
-	markPromptCacheDispatched(context: Context): void {
-		this.#promptCacheDispatch.get(context)?.();
+	markPromptCacheDispatched(context: Context, dispatchedAt?: number): void {
+		this.#promptCacheDispatch.get(context)?.(dispatchedAt);
 	}
 
 	/** Marks the captured primary model call as sent by its transport. */
@@ -9441,6 +9471,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return current.runEnded ? this.#openedRunStopState : current;
 	}
 
+	/** The agent's view of `stopState`'s refusal ({@link AgentRunStopState.agentRefusal}), made at its first use. */
+	#agentRefusalOf(stopState: AgentRunStopState): AgentRunRefusalState {
+		if (stopState.agentRefusal) return stopState.agentRefusal;
+		const controller = new AbortController();
+		const view: AgentRunRefusal = {
+			get refusal() {
+				return firstRunRefusal(stopState);
+			},
+			refusalSignal: controller.signal,
+		};
+		stopState.agentRefusal = { view, controller };
+		return stopState.agentRefusal;
+	}
+
 	/**
 	 * Opens the state of the run that is starting, unless a live run's state is current: the run's route hook calls it
 	 * synchronously after the run pushed its `agent_start`, and the session adopts the state when it processes that
@@ -9461,7 +9505,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#runRecorder(field: "dispatchRefusals" | "usagePreflightDenial"): (value: unknown) => void {
 		const stopState = this.#liveRunStopState();
 		return value => {
-			if (stopState && !stopState.runEnded) (stopState[field] ??= recordDispatchRefusal(undefined)).refuse(value);
+			if (!stopState || stopState.runEnded || firstRunRefusal(stopState)) {
+				return;
+			}
+			// Both denial kinds end the run's active call; their separate records preserve their routing behavior. The
+			// run's refusal signal aborts as the first one is accepted, with its value, never on a cancellation.
+			const record = (stopState[field] ??= recordDispatchRefusal(undefined, error =>
+				this.#agentRefusalOf(stopState).controller.abort(error),
+			));
+			record.refuse(value);
 		};
 	}
 
@@ -10083,7 +10135,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.agent.onEmptyQueuedMessageDequeue = undefined;
 		if (this.agent.onSteeringRefused === this.#onSteeringRefused) this.agent.onSteeringRefused = undefined;
-		if (this.agent.withholdsSteering === this.#withholdsSteering) this.agent.withholdsSteering = undefined;
+		if (this.agent.withholdsQueuedMessage === this.#withholdsQueuedMessage)
+			this.agent.withholdsQueuedMessage = undefined;
+		if (this.agent.runRefusal === this.#runRefusal) this.agent.runRefusal = undefined;
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
@@ -10785,10 +10839,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Explicit input submitted for a turn (a prompt that starts a run, a queued steer or follow-up of the host's or the
-	 * user's): the steering a refusal withheld ({@link #withheldSteers}) goes with it, in queue order, as next-run steers.
+	 * user's, a resume, a custom request a user makes): the input a refusal withheld ({@link #withheldQueuedMessages})
+	 * goes with it, in queue order, a steer as a next-run steer.
 	 */
-	#releaseWithheldSteers(): void {
-		this.#withheldSteers = new WeakSet();
+	#releaseWithheldQueuedMessages(): void {
+		this.#withheldQueuedMessages = new WeakSet();
+	}
+
+	/**
+	 * Withdraws the automatic-delivery eligibility of `messages`, the batch a refusal reached in `queue`, as the refusal
+	 * is accepted, before the batch goes back to its queue and before any queue or settle notification: no run, drain or
+	 * continuation, scheduled before or after, takes it until explicit input releases it. Only this batch is marked:
+	 * input queued afterwards keeps its own eligibility. A refused steer is also a next-run steer, which starts no turn
+	 * of its own once released.
+	 */
+	#withholdRefusedBatch(messages: readonly AgentMessage[], queue: QueuedMessageQueue): void {
+		for (const message of messages) {
+			if (queue === "steering") this.#nextRunSteers.add(message);
+			this.#withheldQueuedMessages.add(message);
+		}
 	}
 
 	#reconcileQueuedMessageDrain(): void {
@@ -10831,15 +10900,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#usagePreflightReadyModel = undefined;
 		}
-		// The check's own record of its denial: told to the caller only when the denial ends the caller's call.
-		const denial = recordDispatchRefusal(signal);
+		// The check's own record of its denial, accepted only while the check still owns the dequeue (its queued input is
+		// there, and no abort or newer prompt superseded it): the caller is told at once, and the drain is blocked, as it
+		// is accepted. A withdrawal, cancellation or supersession after that does not take the denial back, and one before
+		// it leaves nothing recorded and reaches no successor.
+		const denial = recordDispatchRefusal(signal, error => {
+			this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+			onDenial?.(error);
+		});
+		const acceptDenial = (error: unknown): void => {
+			if (!queue?.signal.aborted && this.#promptGeneration === generation) denial.refuse(error);
+		};
 		try {
 			if (hasInput?.() === false) return "no-queued-input";
 			const allowed = await this.#runUsageAwarePreflight(
 				signal,
 				queue?.signal,
 				refusalEndsRun && !holdOnly,
-				holdOnly ? undefined : denial.refuse,
+				holdOnly ? undefined : acceptDenial,
 			);
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
@@ -10851,6 +10929,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = !allowed && this.agent.hasQueuedMessages();
 			return allowed;
 		} catch (error) {
+			// The accepted denial first: it ended this check's call then.
+			if (denial.refusal) throw denial.outcome(error);
 			if (queue?.signal.aborted && !signal?.aborted && this.#promptGeneration === generation) {
 				return "no-queued-input";
 			}
@@ -10861,7 +10941,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
 				}
 			}
-			if (denial.refusal) onDenial?.(denial.refusal.error);
 			throw error;
 		} finally {
 			queue?.detach();
@@ -10909,29 +10988,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			while (true) {
 				const model = this.model;
 				const revision = this.#modelSelectionRevision;
-				// This check's record of the denial it makes: a check it gives up on (cancelled, or the model moved)
-				// denies nothing, and one projected to the run's stop ends no call.
-				const denial = recordDispatchRefusal(preflightSignal);
+				// Accept only while this check owns its call. A pre-run no_route denial is kept locally and projected
+				// below, not reported as refusal of a call that has not started.
+				const denial = recordDispatchRefusal(preflightSignal, error => {
+					if (!(refusalEndsRun && error instanceof ModelCooldownError)) onDenial?.(error);
+				});
+				const modelMoved = () => this.model !== model && !modelsAreEqual(this.model, model);
+				const acceptDenial = (error: unknown): void => {
+					if (this.#promptGeneration !== generation) return;
+					if (modelMoved()) return;
+					denial.refuse(error);
+				};
 				try {
 					// A spent route is cooled, not left: the next run's route hook serves the turn on its fallback.
 					const fallbackCommitted = await this.#recovery.maybeApplyUsageAwareFallback(
 						preflightSignal,
 						this.#usageFallbackConfirmer,
-						denial.refuse,
+						acceptDenial,
 					);
 					if (fallbackCommitted) return true;
 					if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
 					if (queueSignal && revision !== this.#modelSelectionRevision) continue;
-					if (this.model === model || modelsAreEqual(this.model, model)) return true;
+					if (!modelMoved()) return true;
 				} catch (error) {
-					if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
-					if (this.model !== model && !modelsAreEqual(this.model, model)) continue;
-					if (refusalEndsRun && error instanceof ModelCooldownError) {
-						this.#usageRefusal = error.stop;
+					if (!denial.refusal) {
+						if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
+						if (modelMoved()) continue;
+					}
+					const failure = denial.outcome(error);
+					if (refusalEndsRun && failure instanceof ModelCooldownError && this.#promptGeneration === generation) {
+						this.#usageRefusal = failure.stop;
 						return true;
 					}
-					if (denial.refusal) onDenial?.(denial.refusal.error);
-					throw error;
+					throw failure;
 				}
 			}
 		} finally {
@@ -12851,6 +12940,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#noteUserTurn();
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
+			// A bare resume is an explicit request, as a prompt is: the input a refusal withheld goes with its run.
+			this.#allowQueuedMessageDrainRetry();
+			this.#releaseWithheldQueuedMessages();
 			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
@@ -13239,7 +13331,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let dispatchResult: boolean | CostCapRefusal;
 		try {
 			this.#pendingRunSetups.delete(outcome);
-			this.#releaseWithheldSteers();
+			this.#releaseWithheldQueuedMessages();
 			dispatchResult = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
@@ -13496,6 +13588,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
 		const openingImageNotice = this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 		this.#pendingRunSetups.delete(outcome);
+		// A custom prompt a user makes is an explicit request: the input a refusal withheld goes with its run. One an
+		// extension makes on its own is not, and leaves that input withheld.
+		if (customMessage.attribution === "user") this.#releaseWithheldQueuedMessages();
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -13542,8 +13637,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		queue: QueuedMessageQueue,
 	): Promise<QueuedMessagePreparation> | undefined => {
 		// Taken as the batch is dequeued, before anything awaits: memory's refusal of a batch a live run dequeued ends
-		// that run's request. A batch dequeued before its run starts refuses no run.
-		const onMemoryRefusal = this.#runRecorder("dispatchRefusals");
+		// that run's request. A batch dequeued before its run starts refuses no run. Either way the refused batch loses
+		// its automatic delivery as the refusal is accepted, before it goes back to its queue.
+		const recordRunRefusal = this.#runRecorder("dispatchRefusals");
+		const onMemoryRefusal = (error: unknown): void => {
+			this.#withholdRefusedBatch(messages, queue);
+			recordRunRefusal(error);
+		};
 		const userMessages = messages.filter(isUserAuthoredQueuedMessage);
 		const first = userMessages[0];
 		if (!first) {
@@ -14083,22 +14183,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const cache: NonNullable<typeof staging>["cache"] = staging && (staging.cache ?? {});
 		const ownsMemory = staging ? () => (handedOff ? isAttached() : isCurrent()) : isCurrent;
-		// This preparation's own record of memory's refusal: its caller hears of it only while the preparation still
-		// owns its turn (a cancelled or superseded one refuses nothing).
-		const memoryRefusals = recordDispatchRefusal(signal);
+		// This preparation's own record of memory's refusal, accepted only while the preparation still owns its turn and
+		// no cancellation came first (a cancelled or superseded one refuses nothing). The refusal is propagated as it is
+		// accepted, never later in a catch: the caller hears of it (a live run's record, and the batch's withholding) and
+		// a refused queued delivery blocks the settle drain, before anything awaits, so an explicit request after the
+		// refusal is not undone by this preparation's unwinding.
+		const memoryRefusals = recordDispatchRefusal(signal, error => {
+			if (origin === "queued") this.#queuedMessageDrainBlocked = true;
+			onMemoryRefusal?.(error);
+		});
+		const acceptMemoryRefusal = (error: unknown): void => {
+			if (isCurrent()) memoryRefusals.refuse(error);
+		};
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			try {
 				// Waits for the memory backend's transition too.
-				await this.#memory.ensurePublishedMemory(signal, memoryRefusals.refuse);
+				await this.#memory.ensurePublishedMemory(signal, acceptMemoryRefusal);
 			} catch (error) {
+				// The recorded decision first: an accepted refusal ended this preparation then, and a cancellation or
+				// supersession after it does not turn it into a cancelled preparation.
+				if (memoryRefusals.refusal) throw memoryRefusals.outcome(error);
 				if (!isCurrent()) return cancelled;
-				const refusal = memoryRefusals.refusal;
-				if (refusal) {
-					onMemoryRefusal?.(refusal.error);
-					// A refused queued delivery goes back to its queue; the settle drain must not reclaim it at once and
-					// refuse it again before memory is republished.
-					if (origin === "queued") this.#queuedMessageDrainBlocked = true;
-				}
 				throw error;
 			}
 			if (!isCurrent()) return cancelled;
@@ -14909,7 +15014,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
 		this.#allowQueuedMessageDrainRetry();
-		this.#releaseWithheldSteers();
+		this.#releaseWithheldQueuedMessages();
 		if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
 		const directive: AgentMessage = {
 			role: "developer",
@@ -15257,7 +15362,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		inputEffects?: TaggedInputEffects,
 	): AgentMessage[] | undefined {
 		this.#allowQueuedMessageDrainRetry();
-		this.#releaseWithheldSteers();
+		this.#releaseWithheldQueuedMessages();
 		// Explicit user input lifts the route-stop latch so an idle steer or follow-up starts a run and lets
 		// the router choose again.
 		this.#routeStopped = false;
@@ -15569,7 +15674,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#advisors.autoResumeSuppressed) {
 			return this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch());
 		}
-		if (this.agent.peekFollowUpQueue().length === 0) return false;
+		// A follow-up a refusal withheld ({@link #withheldQueuedMessages}) is no input of an automatic run.
+		if (this.agent.peekNextFollowUpBatch().length === 0) return false;
 		// Follow-up-only resume has no steer to inject, so Agent.continue() continues from the
 		// existing context tail — which must itself be a valid provider tail. An injected
 		// non-conversational tail (advisor card → `developer`, bash/python execution) would make
@@ -15594,22 +15700,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return last?.role === "toolResult" || (last?.role === "assistant" && !unpairedToolCallTail(messages));
 	};
 
-	/** Whether the steering queue holds a message other than a next-run steer. */
+	/** Whether the steering queue holds a message other than a next-run steer or input a refusal withheld. */
 	#hasDrainableSteer(): boolean {
 		for (const message of this.agent.peekSteeringQueue()) {
-			if (!this.#nextRunSteers.has(message)) return true;
+			if (!this.#nextRunSteers.has(message) && !this.#withheldQueuedMessages.has(message)) return true;
 		}
 		return false;
 	}
 
 	/**
-	 * Queued input that may start a turn of its own: a follow-up, or a steer that
-	 * is not a next-run steer. A next-run steer waits for the next run instead, so
-	 * neither the idle drain, the settle and abort drains, nor a post-compaction
-	 * or frame-rescue continuation starts a turn for it alone.
+	 * Queued input that may start a turn of its own: a follow-up, or a steer that is not a next-run steer, and in either
+	 * case not input a refusal withheld. A next-run steer waits for the next run instead, and withheld input for an
+	 * explicit request, so neither the idle drain, the settle and abort drains, nor a post-compaction or frame-rescue
+	 * continuation starts a turn for them alone.
 	 */
 	#hasDrainableQueuedMessages(): boolean {
-		return this.agent.peekFollowUpQueue().length > 0 || this.#hasDrainableSteer();
+		return this.agent.peekNextFollowUpBatch().length > 0 || this.#hasDrainableSteer();
 	}
 
 	queueDeferredMessage(message: CustomMessage): void {
@@ -16019,6 +16125,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 		this.#allowQueuedMessageDrainRetry();
+		// A custom request a user queues is explicit input; an automatic custom delivery releases nothing.
+		if (appMessage.attribution === "user") this.#releaseWithheldQueuedMessages();
 		const group = [...prependMessages, ...(descriptionNotice ? [descriptionNotice] : []), normalizedAppMessage];
 		if (!this.#publishQueuedInputGroup(deliverAs, group, options?.inputAdmission)) return false;
 		onPromptQueued?.(group);
@@ -16220,6 +16328,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			this.#allowQueuedMessageDrainRetry();
+			// A custom message a user queues is explicit input; an automatic custom delivery releases nothing.
+			if (normalizedAppMessage.attribution === "user") this.#releaseWithheldQueuedMessages();
 
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(normalizedAppMessage);
@@ -16973,6 +17083,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// single transition — never the group in both queues or in neither — and the
 		// agent's in-flight steering watchers wake.
 		this.agent.moveFollowUpsToSteering(this.#withoutQueuedUserMessage(followUp, index, false), promoted);
+		// A promotion moves input between queues and requests nothing: a refused follow-up keeps its hold
+		// ({@link #withheldQueuedMessages} follows the message), and only explicit input releases it.
 		this.#allowQueuedMessageDrainRetry();
 		this.#scheduleIdleQueueDrain();
 		return true;
@@ -18092,10 +18204,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (userInterrupt) this.#userInterruptCount++;
 		// Latch only when the interrupt stops something; an idle Esc would otherwise fold
 		// every later background completion for the rest of the session.
-		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages())) {
+		if (userInterrupt && (this.isStreaming || this.agent.hasDeliverableQueuedMessages())) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
-			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages()) {
+			if (this.agent.state.isStreaming || this.agent.hasDeliverableQueuedMessages()) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
 		}

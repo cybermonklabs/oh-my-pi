@@ -512,11 +512,12 @@ export class ChainJudge implements Judge {
 				compatibleCandidate = true;
 				return await untilAborted(candidateSignal, () => run(judge, kind, candidate.model, prepared));
 			} catch (error) {
+				// Read before the failure is: a refusal that reads like a candidate's failure is no failure of it. It is
+				// read before the caller's cancellation too, which may have come after it and does not replace it.
+				if (refusals.refusal) throw refusals.outcome(error);
 				if (signal?.aborted) {
 					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 				}
-				// Read before the failure is: a refusal that reads like a candidate's failure is no failure of it.
-				if (refusals.refusal) throw refusals.outcome(error);
 				const timedOut =
 					timeout !== undefined && (timeout.aborted || (error instanceof Error && error.name === "TimeoutError"));
 				if (!timedOut && isAbortOrTimeout(error)) throw error;

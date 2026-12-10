@@ -12,6 +12,7 @@ import {
 	requestRemoteCompaction,
 } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import * as authRetry from "@oh-my-pi/pi-ai/auth-retry";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -286,6 +287,152 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 		},
 		60_000,
 	);
+
+	// A real transport hold records refusal before the credential wrapper settles. Project that lower result as an
+	// abort, then check that both the whole-history boundary and the method fallback restore their own record first.
+	test.each([
+		["V2", "an Error", "refusal first", new Error("401 Unauthorized")],
+		["V2", "a string", "refusal first", "service unavailable"],
+		["V2", "undefined", "refusal first", undefined],
+		["V2", "a string", "cancellation first (control)", "service unavailable"],
+		["V1", "an Error", "refusal first", new Error("401 Unauthorized")],
+		["V1", "a string", "refusal first", "service unavailable"],
+		["V1", "undefined", "refusal first", undefined],
+		["V1", "a string", "cancellation first (control)", "service unavailable"],
+	] as const)(
+		"restores the %s wrapper's %s when %s despite a lower abort projection",
+		async (method, _kind, order, refusal) => {
+			const { preparation, model } = refusalCompaction(method);
+			const controller = new AbortController();
+			const reached = Promise.withResolvers<void>();
+			const rejectHold = Promise.withResolvers<void>();
+			const producerSettled = Promise.withResolvers<void>();
+			const project = Promise.withResolvers<void>();
+			const projected = new DOMException("lower credential wrapper aborted", "AbortError");
+			const authenticate = authRetry.withAuth;
+			vi.spyOn(authRetry, "withAuth").mockImplementation(async function <T>(
+				key: Parameters<typeof authRetry.withAuth>[0],
+				attempt: (key: string) => Promise<T>,
+				options?: Parameters<typeof authRetry.withAuth>[2],
+			): Promise<T> {
+				try {
+					return await authenticate(key, attempt, options);
+				} catch {
+					producerSettled.resolve();
+					await project.promise;
+					throw projected;
+				}
+			});
+			const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+			const pending = compact(preparation, model, "test-key", undefined, controller.signal, {
+				fetch,
+				beforeDispatch: () => {
+					reached.resolve();
+					return rejectHold.promise;
+				},
+			}).then(
+				() => "compacted",
+				(error: unknown) => error,
+			);
+			try {
+				await reached.promise;
+				const refusalFirst = order === "refusal first";
+				if (!refusalFirst) controller.abort(new Error("caller stopped before refusal"));
+				rejectHold.reject(refusal);
+				await producerSettled.promise;
+				if (refusalFirst) controller.abort(new Error("caller stopped after refusal"));
+				project.resolve();
+				expect(await pending).toBe(refusalFirst ? refusal : projected);
+				expect(fetch).not.toHaveBeenCalled();
+			} finally {
+				rejectHold.reject(refusal);
+				project.resolve();
+			}
+		},
+	);
+
+	/** A completion held before or after recording its refusal, then projected as an abort by a lower layer. */
+	function abortingCompletion(refusal: unknown, recordFirst: boolean) {
+		const state = {
+			completions: 0,
+			reached: Promise.withResolvers<void>(),
+			settle: Promise.withResolvers<void>(),
+		};
+		const completeImpl = async (
+			_model: Model,
+			_context: unknown,
+			options: { onDispatchRefusal?: (error: unknown) => void },
+		): Promise<never> => {
+			state.completions++;
+			if (recordFirst) options.onDispatchRefusal?.(refusal);
+			state.reached.resolve();
+			await state.settle.promise;
+			if (!recordFirst) options.onDispatchRefusal?.(refusal);
+			throw new DOMException("Anthropic compaction aborted", "AbortError");
+		};
+		return { state, completeImpl };
+	}
+
+	// Failure mode: the compaction's hold refusal of its provider-native send is recorded, and the caller aborts before
+	// compact() reads the method's failure, which a lower layer made an AbortError: compact() reads the caller's
+	// cancellation first and ends with that AbortError instead of the refused value that came first.
+	test.each([
+		["an Error", new RangeError("Memory changed before this request could be sent.")],
+		["a string", "service unavailable"],
+		["undefined", undefined],
+	] as const)(
+		"compact() ends on an Anthropic native refusal of %s recorded before the caller aborted",
+		async (_kind, refusal) => {
+			const { preparation, model } = refusalCompaction("Anthropic native");
+			const controller = new AbortController();
+			const { state, completeImpl } = abortingCompletion(refusal, true);
+			const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+
+			const pending = compact(preparation, model, "test-key", undefined, controller.signal, {
+				fetch,
+				completeImpl,
+				oneshotRetry: false,
+			}).then(
+				() => "compacted",
+				(error: unknown) => error,
+			);
+			await state.reached.promise;
+			controller.abort(new Error("caller stopped"));
+			state.settle.resolve();
+			const outcome = await pending;
+
+			expect({ completions: state.completions, sends: fetch.mock.calls.length }).toEqual({
+				completions: 1,
+				sends: 0,
+			});
+			expect(outcome).toBe(refusal);
+		},
+	);
+
+	// Cancellation twin (control): the caller aborts first and the refusal comes after. That is a cancellation: the
+	// compaction records nothing and ends on the AbortError, with no fallback.
+	test("compact() keeps an Anthropic native compaction the caller aborted before its refusal a cancellation", async () => {
+		const { preparation, model } = refusalCompaction("Anthropic native");
+		const controller = new AbortController();
+		const { state, completeImpl } = abortingCompletion("service unavailable", false);
+		const fetch = vi.fn<FetchImpl>(async () => new Response("unexpected", { status: 500 }));
+
+		const pending = compact(preparation, model, "test-key", undefined, controller.signal, {
+			fetch,
+			completeImpl,
+			oneshotRetry: false,
+		}).then(
+			() => "compacted",
+			(error: unknown) => error,
+		);
+		await state.reached.promise;
+		controller.abort(new Error("caller stopped"));
+		state.settle.resolve();
+		const outcome = await pending;
+
+		expect({ completions: state.completions, sends: fetch.mock.calls.length }).toEqual({ completions: 1, sends: 0 });
+		expect(outcome).toMatchObject({ name: "AbortError" });
+	});
 
 	// Failure mode: the remote-endpoint summary's stamped transport refuses its send once with a value reading like a
 	// revoked credential; with no fence, nothing records it, and the summary resolves another key and is sent again,

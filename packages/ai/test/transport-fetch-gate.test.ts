@@ -1,8 +1,9 @@
 import { expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessage, Context, DispatchHold, FetchImpl, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type { Context, DispatchHold, FetchImpl, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import {
+	heldFetch,
 	lastDispatchOrigin,
 	transportFetch,
 	withoutDispatchHold,
@@ -86,11 +87,11 @@ it("reports DispatchHold.onDispatch only when a POST reaches the wire, and never
 		secondHold,
 	);
 
-	// A POST that goes out tells every hold, in order, as it is handed to the fetch: what the fetch runs before it
-	// returns (here the whole answer) is the provider's time, after the send. A throwing hook fails nothing.
+	// A POST that goes out is handed to the fetch first, and only then is every hold told, in order, before its answer
+	// is awaited: no hold's hook runs between the holds' last check and the send. A throwing hook fails nothing.
 	const response = await wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST" });
 	expect(response.status).toBe(200);
-	expect(events).toEqual(["first", "second", "send"]);
+	expect(events).toEqual(["send", "first", "second"]);
 
 	// A GET, an aborted POST, and a held POST do not report a dispatch.
 	events.length = 0;
@@ -179,12 +180,12 @@ function completionsModel(provider: string) {
 	} satisfies ModelSpec<"openai-completions">);
 }
 
-/** How a request ended: rejected with a value (any value, `undefined` included), or resolved with a turn. */
-type Settled = { via: "rejection"; value: unknown } | { via: "resolution"; value: AssistantMessage["stopReason"] };
+/** How an operation ended: rejected with any value, or resolved with its projected result. */
+type Settled<V> = { via: "rejection"; value: unknown } | { via: "resolution"; value: V };
 
-function settle(result: Promise<AssistantMessage>): Promise<Settled> {
+function settle<T, V>(result: Promise<T>, project: (value: T) => V): Promise<Settled<V>> {
 	return result.then(
-		message => ({ via: "resolution", value: message.stopReason }),
+		value => ({ via: "resolution", value: project(value) }),
 		(error: unknown) => ({ via: "rejection", value: error }),
 	);
 }
@@ -234,7 +235,7 @@ it.each([
 			},
 		);
 
-		const outcome = await settle(sendThrough(provider, fetch, { told }));
+		const outcome = await settle(sendThrough(provider, fetch, { told }), message => message.stopReason);
 
 		expect({ asked, sends }).toEqual({ asked: 1, sends: 0 });
 		expect(outcome.via).toBe("rejection");
@@ -263,7 +264,10 @@ it("ends a request a retained hold refuses once beside a distinct hold of the ca
 		},
 	);
 
-	const outcome = await settle(sendThrough(provider, fetch, { told, beforeDispatch: () => {} }));
+	const outcome = await settle(
+		sendThrough(provider, fetch, { told, beforeDispatch: () => {} }),
+		message => message.stopReason,
+	);
 
 	expect({ asked, sends }).toEqual({ asked: 1, sends: 0 });
 	expect(outcome.via).toBe("rejection");
@@ -297,7 +301,7 @@ it.each([
 		},
 	);
 
-	await settle(sendThrough(provider, fetch, { told }));
+	await settle(sendThrough(provider, fetch, { told }), message => message.stopReason);
 
 	expect({ asked, sends, told }).toEqual({ asked: 2, sends: 2, told: [] });
 });
@@ -320,7 +324,7 @@ it("sends a request its stamped transport's retained hold paused once the hold r
 		},
 	);
 
-	const outcome = settle(sendThrough(provider, fetch));
+	const outcome = settle(sendThrough(provider, fetch), message => message.stopReason);
 	// Held: the send waits on the hold's answer.
 	await entered.promise;
 	expect(sends).toBe(0);
@@ -352,11 +356,125 @@ it("ends a request cancelled while its stamped transport's retained hold is pend
 		},
 	);
 
-	const outcome = settle(sendThrough(provider, fetch, { told, signal: abort.signal }));
+	const outcome = settle(sendThrough(provider, fetch, { told, signal: abort.signal }), message => message.stopReason);
 	await entered.promise;
 	abort.abort(new Error("cancelled while the send was held"));
 	rejected.reject("service unavailable");
 
 	expect(await outcome).toEqual({ via: "resolution", value: "aborted" });
 	expect({ asked, sends, told }).toEqual({ asked: 1, sends: 0, told: [] });
+});
+
+/** The model of the requests below, sent straight through the fetch {@link heldFetch} holds them on. */
+const HELD_MODEL = completionsModel("test-held-fetch-dispatch");
+
+const HELD_URL = "https://retained.invalid/v1/chat/completions";
+
+/**
+ * The fetches {@link heldFetch} holds a request on, for a request that enters below `stream`: a plain fetch of the
+ * caller's, held where it is, and a transport fetch, which takes the hold as one of its own holds.
+ */
+const HELD_FETCHES = [
+	["a plain fetch", (fetch: FetchImpl): FetchImpl => fetch],
+	["a stamped transport", (fetch: FetchImpl): FetchImpl => transportFetch(HELD_MODEL, fetch)],
+] as const;
+
+// Failure mode: the hold is told of a POST before the fetch is handed it. `onDispatch` is the caller's code: one that
+// changes what its hold admits (here it closes the gate once a request has gone out) then runs after the holds' last
+// check and before the send, and the request goes out while the gate's probe reads closed. The fetch reads the probe
+// as it takes the request, so the case sees which of the two came first, not only that both ran. The hook throws as
+// well, which fails nothing, and the next request meets the closed gate and is not sent.
+it.each(HELD_FETCHES)("hands a POST through %s to the fetch before the hold hears of it", async (_kind, given) => {
+	const closedGate = new Error("gate closed");
+	let closed = false;
+	let told = 0;
+	const hold: DispatchHold = Object.assign(
+		() => {
+			if (closed) throw closedGate;
+		},
+		{
+			isClosed: () => closed,
+			onDispatch: () => {
+				told += 1;
+				closed = true;
+				throw new Error("observer failure");
+			},
+		},
+	);
+	// What the gate's probe read at each request the fetch was handed.
+	const handoffs: string[] = [];
+	const fetch = heldFetch(
+		HELD_MODEL,
+		given(async () => {
+			handoffs.push(hold.isClosed?.() === true ? "closed" : "open");
+			return new Response("ok", { status: 200 });
+		}),
+		hold,
+	);
+
+	const first = await settle(fetch(HELD_URL, { method: "POST" }), response => response.status);
+	const next = await settle(fetch(HELD_URL, { method: "POST" }), response => response.status);
+
+	expect(handoffs).toEqual(["open"]);
+	expect(first).toEqual({ via: "resolution", value: 200 });
+	expect(next).toEqual({ via: "rejection", value: closedGate });
+	expect(told).toBe(1);
+});
+
+// Failure mode: a fetch that throws as it is called took no request, and nothing went out, yet a hold told before the
+// call has heard of a send. The request fails with what the fetch threw, and the hold is told nothing.
+it.each(HELD_FETCHES)("reports no POST whose fetch throws as it is called, through %s", async (_kind, given) => {
+	const thrown = new TypeError("invalid request body");
+	let told = 0;
+	const hold: DispatchHold = Object.assign(() => {}, {
+		onDispatch: () => {
+			told += 1;
+		},
+	});
+	const fetch = heldFetch(
+		HELD_MODEL,
+		given(() => {
+			throw thrown;
+		}),
+		hold,
+	);
+
+	const outcome = await settle(fetch(HELD_URL, { method: "POST" }), response => response.status);
+
+	expect(told).toBe(0);
+	expect(outcome).toEqual({ via: "rejection", value: thrown });
+});
+
+// Control: a fetch answers asynchronously, and a POST it was handed has gone out whatever its answer. The hold is told
+// of it once the fetch has it, before the answer is awaited, so a caller counts it sent before its reply (here a
+// failure) arrives, and is told once. A GET goes out and is not reported.
+it.each(HELD_FETCHES)("reports a POST through %s before its answer settles (control)", async (_kind, given) => {
+	const handedOff = Promise.withResolvers<void>();
+	const answer = Promise.withResolvers<Response>();
+	const failure = new TypeError("connection reset after the request went out");
+	let told = 0;
+	const hold: DispatchHold = Object.assign(() => {}, {
+		onDispatch: () => {
+			told += 1;
+		},
+	});
+	const fetch = heldFetch(
+		HELD_MODEL,
+		given((_input, init) => {
+			if (init?.method !== "POST") return Promise.resolve(new Response("{}", { status: 200 }));
+			handedOff.resolve();
+			return answer.promise;
+		}),
+		hold,
+	);
+
+	await fetch("https://retained.invalid/v1/models", { method: "GET" });
+	expect(told).toBe(0);
+
+	const outcome = settle(fetch(HELD_URL, { method: "POST" }), response => response.status);
+	await handedOff.promise;
+	expect(told).toBe(1);
+	answer.reject(failure);
+	expect(await outcome).toEqual({ via: "rejection", value: failure });
+	expect(told).toBe(1);
 });

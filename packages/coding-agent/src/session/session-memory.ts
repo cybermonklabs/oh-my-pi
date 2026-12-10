@@ -305,7 +305,8 @@ export class SessionMemory {
 	 * Admit every prompt consumer against the canonical publication, not a refresh promise's completion.
 	 * Clear waits happen here, outside both lifecycle queues. A render gets one attempt, never a stale fallback.
 	 * A refusal is recorded with `onRefusal`, the record of the operation it refuses, before it is thrown; a request
-	 * cancelled first is cancelled, and nothing is recorded.
+	 * cancelled first is cancelled, and nothing is recorded. A refusal recorded first stays the request's outcome when
+	 * the request is cancelled afterwards.
 	 */
 	async ensurePublishedMemory(signal?: AbortSignal, onRefusal?: (error: unknown) => void): Promise<void> {
 		await untilAborted(signal, this.transition);
@@ -317,8 +318,9 @@ export class SessionMemory {
 		try {
 			await untilAborted(signal, () => this.#host.repairMemoryPublication(repair.refuse));
 		} catch (error) {
-			signal?.throwIfAborted();
+			// The repair's own refusal first: recorded while the request was live, it came before any cancellation.
 			if (repair.refusal) throw repair.refusal.error;
+			signal?.throwIfAborted();
 			// Logged, not chained: a refusal is final, and a cause an error classifier walks (a repair failure that
 			// reads transient, an auth or a usage-limit error) would make a consumer retry or route it elsewhere.
 			logger.warn("Memory lifecycle: memory refresh after a clear failed", { error: String(error) });

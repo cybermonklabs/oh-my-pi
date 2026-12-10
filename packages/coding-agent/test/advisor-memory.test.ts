@@ -1,12 +1,20 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { shouldUseAnthropicNativeCompaction } from "@oh-my-pi/pi-agent-core/compaction";
-import { type Context, type DispatchHold, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	type DispatchHold,
+	type LiveSteerClaim,
+	type Model,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { dispatchWhenOpen, reportDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -30,8 +38,10 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { sharpshooterBackend } from "@oh-my-pi/pi-coding-agent/sharpshooter/backend";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
@@ -1113,6 +1123,1185 @@ describe("advisor memory context", () => {
 		for (const request of delivered) expect(request).not.toContain("CLEARED-QUEUED-MEMORY");
 		expect(delivered.join("\n")).toContain("Queued follow-up after the clear.");
 		expect(advised.agent.hasQueuedMessages()).toBe(false);
+	});
+
+	/** The text of each user message in `messages`, in order. */
+	function userTextsIn(messages: readonly AgentMessage[]): string[] {
+		const texts: string[] = [];
+		for (const message of messages) {
+			if (message.role !== "user") continue;
+			const { content } = message;
+			texts.push(
+				typeof content === "string"
+					? content
+					: content.map(part => (part.type === "text" ? part.text : "")).join(""),
+			);
+		}
+		return texts;
+	}
+
+	/** How many user messages of the transcript carry `text`: a queued input delivered once is there once. */
+	function deliveries(advised: AgentSession, text: string): number {
+		return userTextsIn(advised.messages).filter(each => each.includes(text)).length;
+	}
+
+	/** Text of a steer typed while a model call streams, which the call's live steering prepares at once. */
+	const LIVE_STEER = "Steer typed while the call streams.";
+
+	// A steer typed while the model call streams is prepared at once for the call's live steering, and memory refuses
+	// it: that refusal ends the run's request there. Whatever the call returns afterwards (a provider error, an answer
+	// or a tool call), the run ends with memory's refusal, before any recovery, tool or later request, and the call
+	// itself is stopped. The steer stays queued until the next explicit request takes it, once. Failure mode: the
+	// refusal reaches the run's record only; the call goes on and the run acts on what it returns: it ends on the
+	// provider's error or on the answer, or runs the tool and asks memory again for the next call.
+	it.each(["error", "stop", "toolUse"] as const)(
+		"ends a run on memory's refusal of a steer its call prepared live, whatever the call returns after (%s)",
+		async outcome => {
+			tempDir = TempDir.createSync("@pi-memory-live-steer-");
+			useOwnCredentials();
+			const notes = tempDir.join("notes.txt");
+			await Bun.write(notes, "LIVE-STEER-TOOL-OUTPUT");
+			const repair = failingRepair("socket hang up");
+			const requests: string[] = [];
+			const opened = Promise.withResolvers<void>();
+			let callStopped: boolean | undefined;
+			const returned: Record<typeof outcome, MockResponse> = {
+				error: { stopReason: "error", errorMessage: "503 Service Unavailable: upstream connect error" },
+				stop: { content: ["Answer the call gave after the steer."] },
+				toolUse: { content: [{ type: "toolCall", name: "read", arguments: { path: notes } }] },
+			};
+			const later = createMockModel({ handler: { content: ["Answer after the refusal."] } });
+			let calls = 0;
+			const factory = settingsStream.createSettingsAwareStreamFn;
+			vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
+				factory(
+					settings,
+					async (model, context, options) => {
+						await dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
+							reportDispatch(options?.beforeDispatch);
+							requests.push(JSON.stringify(context));
+						});
+						if (++calls > 1) return later.stream(model, context, options);
+						opened.resolve();
+						const steering = options?.liveSteering;
+						const signal = options?.signal;
+						if (!steering || !signal) throw new Error("Expected the call to offer live steering");
+						await steering.wait(signal);
+						// The steer's preparation runs inside the claim, and memory refuses it there.
+						await steering.claim(signal);
+						callStopped = signal.aborted;
+						return createMockModel({ responses: [returned[outcome]] }).stream(model, context, options);
+					},
+					slow,
+				),
+			);
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-LIVE-STEER-MEMORY");
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+				...retryFallbackSettings(),
+				"providers.openaiLiveSteering": true,
+			});
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			let retryStarts = 0;
+			advised.subscribe(event => {
+				if (event.type === "auto_retry_start") retryStarts++;
+			});
+			const running = outcomeOf(advised.prompt("Running turn."));
+			await opened.promise;
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			repair.failing = true;
+			await advised.steer(LIVE_STEER);
+			await running;
+			await advised.waitForIdle();
+
+			expect({
+				requests: requests.length,
+				repairs: repair.refused,
+				retryStarts,
+				model: advised.model?.id,
+				toolRan: advised.messages.some(
+					message =>
+						message.role === "toolResult" && JSON.stringify(message.content).includes("LIVE-STEER-TOOL-OUTPUT"),
+				),
+				refused: isMemoryRefusal(advised.messages.findLast(message => message.role === "assistant")),
+				callStopped,
+				queued: advised.getQueuedMessages().steering,
+			}).toEqual({
+				requests: 1,
+				repairs: 1,
+				retryStarts: 0,
+				model: model.id,
+				toolRan: false,
+				refused: true,
+				callStopped: true,
+				queued: [LIVE_STEER],
+			});
+
+			repair.failing = false;
+			await advised.prompt("Explicit request after the refusal.");
+			await advised.waitForIdle();
+			expect({ delivered: deliveries(advised, LIVE_STEER), queued: advised.getQueuedMessages().steering }).toEqual({
+				delivered: 1,
+				queued: [],
+			});
+			// The running turn's request went out before the clear; every request after it carries the repaired memory.
+			for (const request of requests.slice(1)) expect(request).not.toContain("CLEARED-LIVE-STEER-MEMORY");
+		},
+	);
+
+	/**
+	 * Start a live queued preparation, but keep its real memory render parked while the provider completes.
+	 * The consumer then parks in result() or the assistant transform, on either terminal-event or trailing-result paths,
+	 * or, with "approval", in the approval hook of the tool call the committed response made.
+	 */
+	async function refusalDuringCompletion(
+		ending: "terminal" | "trailing",
+		waiting: "result" | "transform" | "quiet" | "approval",
+		producer: "memory" | "string" | "undefined",
+		order: "refusal first" | "cancellation first" | "ordinary delivery" = "refusal first",
+	) {
+		tempDir = TempDir.createSync("@pi-memory-finalization-refusal-");
+		useOwnCredentials();
+		const notes = tempDir.join("late-tool.txt");
+		const marker = "LATE-FINALIZATION-TOOL-EXECUTED";
+		await Bun.write(notes, marker);
+		const repair = controlledRepair(producer === "memory" && order !== "ordinary delivery");
+		const opened = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const memoryRefusals: unknown[] = [];
+		const dispatchRefusals: unknown[] = [];
+		const requests: string[] = [];
+		const counts = { transforms: 0, approvals: 0, executions: 0, retryStarts: 0 };
+		const toolCallId = "late-finalization-read";
+		let claiming: Promise<LiveSteerClaim | undefined> | undefined;
+		let callOptions: Parameters<StreamFn>[2];
+		let coreSignal: AbortSignal | undefined;
+		let terminal: AssistantMessage | undefined;
+		let quietResponse: { stream: AssistantMessageEventStream; message: AssistantMessage } | undefined;
+		const refuse = publication.refuseMemoryRequest;
+		vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(record => {
+			const value = refuse(record);
+			memoryRefusals.push(value);
+			return value;
+		});
+		const later = createMockModel({ handler: { content: ["Answer after finalization."] } });
+		const factory = settingsStream.createSettingsAwareStreamFn;
+		vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((settings, _base, slow) =>
+			factory(
+				settings,
+				async (streamModel, context, options) => {
+					await dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
+						reportDispatch(options?.beforeDispatch);
+						requests.push(JSON.stringify(context));
+					});
+					if (requests.length > 1) return later.stream(streamModel, context, options);
+					callOptions = options;
+					const live = options?.liveSteering;
+					const signal = options?.signal;
+					if (!live || !signal) throw new Error("Expected the primary call's live steering");
+					opened.resolve();
+					await live.wait(signal);
+					claiming = live.claim(signal);
+					await repair.parked.promise;
+					const message: AssistantMessage = {
+						role: "assistant",
+						content: [{ type: "toolCall", id: toolCallId, name: "read", arguments: { path: notes } }],
+						api: streamModel.api,
+						provider: streamModel.provider,
+						model: streamModel.id,
+						stopReason: "toolUse",
+						usage: {
+							input: 1,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						timestamp: Date.now(),
+					};
+					const response = new AssistantMessageEventStream();
+					if (waiting === "result") {
+						// SDK cost metering reads result() eagerly. Gate only after the consumer has taken the iterator,
+						// so this refusal lands after the loop's pre-result guard, not during SDK construction.
+						let consuming = false;
+						const iterate = response[Symbol.asyncIterator].bind(response);
+						vi.spyOn(response, Symbol.asyncIterator).mockImplementation(() => {
+							consuming = true;
+							return iterate();
+						});
+						const result = response.result.bind(response);
+						vi.spyOn(response, "result").mockImplementation(async () => {
+							if (consuming) {
+								entered.resolve();
+								await release.promise;
+							}
+							return result();
+						});
+					}
+					if (waiting === "quiet") {
+						quietResponse = { stream: response, message };
+						const addWaiter = response.waiting.push.bind(response.waiting);
+						vi.spyOn(response.waiting, "push").mockImplementation((...waiters) => {
+							entered.resolve();
+							return addWaiter(...waiters);
+						});
+					} else if (ending === "terminal") {
+						response.push({ type: "done", reason: "toolUse", message });
+					} else {
+						response.end(message);
+					}
+					return response;
+				},
+				slow,
+			),
+		);
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-FINALIZATION-MEMORY");
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+			...retryFallbackSettings(),
+			"providers.openaiLiveSteering": true,
+		});
+		session = advised;
+		advised.setAdvisorEnabled(false);
+		advised.agent.addBeforeModelCallHook(signal => {
+			coreSignal ??= signal;
+		});
+		const transform = advised.agent.transformAssistantMessage;
+		advised.agent.transformAssistantMessage = async (message, signal) => {
+			if (message.content.some(part => part.type === "toolCall" && part.id === toolCallId)) {
+				counts.transforms++;
+				if (waiting === "transform") {
+					entered.resolve();
+					await release.promise;
+				}
+			}
+			await transform?.(message, signal);
+		};
+		const approve = advised.agent.beforeToolCall;
+		advised.agent.beforeToolCall = (context, signal) => {
+			if (context.toolCall.id !== toolCallId) return approve?.(context, signal);
+			counts.approvals++;
+			if (waiting !== "approval") return approve?.(context, signal);
+			// The response committed this call; its approval waits here while the refusal lands.
+			entered.resolve();
+			return release.promise.then(() => approve?.(context, signal));
+		};
+		advised.agent.subscribe(event => {
+			if (event.type === "tool_execution_start" && event.toolCallId === toolCallId) counts.executions++;
+			if (event.type === "agent_end" && !terminal) {
+				const last = event.messages.findLast(message => message.role === "assistant");
+				if (last?.role === "assistant") terminal = last;
+			}
+		});
+		advised.subscribe(event => {
+			if (event.type === "auto_retry_start") counts.retryStarts++;
+		});
+		const running = outcomeOf(advised.prompt("Wait for the live steering, then return a read call."));
+		try {
+			await opened.promise;
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			repair.mode = "park";
+			await advised.steer(LIVE_STEER);
+			await entered.promise;
+			const dispatchValue = producer === "string" ? "held during finalization" : undefined;
+			if (producer !== "memory" && order !== "ordinary delivery") {
+				const held = Promise.withResolvers<void>();
+				const reject = Promise.withResolvers<void>();
+				const refused = outcomeOf(
+					dispatchWhenOpen(
+						() => {
+							held.resolve();
+							return reject.promise;
+						},
+						callOptions?.signal,
+						() => {
+							throw new Error("A refused dispatch hold must not send");
+						},
+						undefined,
+						value => {
+							dispatchRefusals.push(value);
+							callOptions?.liveSteering?.refuse?.();
+							callOptions?.onDispatchRefusal?.(value);
+						},
+					),
+				);
+				await held.promise;
+				if (order === "cancellation first") advised.agent.abort("cancelled before dispatch refusal");
+				reject.reject(dispatchValue);
+				await refused;
+			} else if (order === "cancellation first") {
+				advised.agent.abort("cancelled before memory refusal");
+			}
+			repair.late.resolve();
+			const claim = await claiming;
+			if (order === "ordinary delivery") claim?.accept();
+			let settledWithoutProviderEvent: boolean | undefined;
+			if (waiting === "quiet") {
+				// Drain ready promise jobs without a timer or a provider event. End the silent fixture only afterwards
+				// as a rescue, so a missing abort race fails the assertion rather than hanging this whole test file.
+				const checkpoint = Promise.withResolvers<void>();
+				setImmediate(() => checkpoint.resolve());
+				await checkpoint.promise;
+				settledWithoutProviderEvent = terminal !== undefined;
+				quietResponse?.stream.end(quietResponse.message);
+			}
+			release.resolve();
+			await running;
+			await advised.waitForIdle();
+			return {
+				counts,
+				memoryRefusals,
+				dispatchRefusals,
+				original: producer === "memory" ? memoryRefusals[0] : dispatchValue,
+				terminal,
+				settledWithoutProviderEvent,
+				providerAborted: callOptions?.signal?.aborted === true,
+				coreAborted: coreSignal?.aborted === true,
+				providerAbortReason: callOptions?.signal?.reason,
+				coreAbortReason: coreSignal?.reason,
+				requests: requests.length,
+				toolRan: advised.messages.some(
+					message =>
+						message.role === "toolResult" &&
+						message.toolCallId === toolCallId &&
+						JSON.stringify(message.content).includes(marker),
+				),
+				// Each result the transcript pairs with the committed call, by its error flag.
+				pairedResults: advised.messages.flatMap(message =>
+					message.role === "toolResult" && message.toolCallId === toolCallId ? [message.isError] : [],
+				),
+				// The idle session the refusal left, and every request it sent, kept live for later turns.
+				advised,
+				requestLog: requests,
+			};
+		} finally {
+			repair.late.resolve();
+			release.resolve();
+		}
+	}
+
+	describe.each([
+		["terminal", "result"],
+		["terminal", "transform"],
+		["trailing", "result"],
+		["trailing", "transform"],
+	] as const)("%s completion awaiting %s", (ending, waiting) => {
+		it.each([
+			["real queued-memory Error", "memory"],
+			["SDK dispatch string", "string"],
+			["SDK dispatch undefined", "undefined"],
+		] as const)("runs no later finalization work after a %s refusal", async (_name, producer) => {
+			const result = await refusalDuringCompletion(ending, waiting, producer);
+			expect(result.counts).toEqual({
+				transforms: waiting === "result" ? 0 : 1,
+				approvals: 0,
+				executions: 0,
+				retryStarts: 0,
+			});
+			expect({
+				providerAborted: result.providerAborted,
+				coreAborted: result.coreAborted,
+				requests: result.requests,
+				toolRan: result.toolRan,
+			}).toEqual({ providerAborted: true, coreAborted: false, requests: 1, toolRan: false });
+			if (producer === "memory") expect(result.memoryRefusals).toEqual([result.original]);
+			else expect(result.dispatchRefusals).toStrictEqual([result.original]);
+			expect(result.terminal).toMatchObject({
+				stopReason: "error",
+				errorMessage: result.original instanceof Error ? result.original.message : String(result.original),
+			});
+		});
+
+		it("keeps a real memory repair cancelled before its failure a cancellation", async () => {
+			const result = await refusalDuringCompletion(ending, waiting, "memory", "cancellation first");
+			// The anchor may finish already-committed tool dispatch after cancellation. C' concerns refusal
+			// precedence: this cancellation must not be recorded, projected, or announced as a later refusal.
+			expect(result.memoryRefusals).toEqual([]);
+			expect(result.dispatchRefusals).toEqual([]);
+			expect(result.coreAbortReason).toBe("cancelled before memory refusal");
+			expect(result.providerAbortReason).toBe("cancelled before memory refusal");
+			expect(result.terminal?.stopReason).not.toBe("error");
+			expect(result.counts.retryStarts).toBe(0);
+			expect(result.coreAborted).toBe(true);
+			expect(result.providerAborted).toBe(true);
+		});
+
+		it("keeps ordinary live preparation and approved tool delivery working", async () => {
+			const result = await refusalDuringCompletion(ending, waiting, "memory", "ordinary delivery");
+			expect(result.counts).toEqual({ transforms: 1, approvals: 1, executions: 1, retryStarts: 0 });
+			expect(result.toolRan).toBe(true);
+			expect(result.memoryRefusals).toEqual([]);
+			expect(result.providerAborted).toBe(false);
+		});
+	});
+
+	it.each([
+		["terminal", "result", "string"],
+		["trailing", "transform", "undefined"],
+	] as const)(
+		"keeps %s/%s SDK dispatch %s cancelled before hold rejection a cancellation",
+		async (ending, waiting, producer) => {
+			const result = await refusalDuringCompletion(ending, waiting, producer, "cancellation first");
+			expect(result.dispatchRefusals).toEqual([]);
+			expect(result.memoryRefusals).toEqual([]);
+			expect(result.coreAbortReason).toBe("cancelled before dispatch refusal");
+			expect(result.providerAbortReason).toBe("cancelled before dispatch refusal");
+			expect(result.terminal?.stopReason).not.toBe("error");
+			expect(result.counts.retryStarts).toBe(0);
+			expect(result.coreAborted).toBe(true);
+			expect(result.providerAborted).toBe(true);
+		},
+	);
+
+	// The refusal lands after the response committed its tool call and before that call runs: here, while the call's
+	// approval hook awaits. The committed call is answered unexecuted, so the transcript keeps its tool-use pairing,
+	// and the run ends with the refusal. Failure mode: nothing reads the run's record between the call's preparation
+	// and its dispatch, so the approved tool runs although the run's request already ended.
+	describe.each(["terminal", "trailing"] as const)("%s completion awaiting the tool call's approval", ending => {
+		it.each([
+			["real queued-memory Error", "memory"],
+			["SDK dispatch string", "string"],
+			["SDK dispatch undefined", "undefined"],
+		] as const)("runs no committed tool call after a %s refusal", async (_name, producer) => {
+			const result = await refusalDuringCompletion(ending, "approval", producer);
+			expect(result.toolRan).toBe(false);
+			expect(result.pairedResults).toEqual([true]);
+			expect({
+				transforms: result.counts.transforms,
+				approvals: result.counts.approvals,
+				retryStarts: result.counts.retryStarts,
+				requests: result.requests,
+			}).toEqual({ transforms: 1, approvals: 1, retryStarts: 0, requests: 1 });
+			if (producer === "memory") expect(result.memoryRefusals).toEqual([result.original]);
+			else expect(result.dispatchRefusals).toStrictEqual([result.original]);
+			expect(result.terminal).toMatchObject({
+				stopReason: "error",
+				errorMessage: result.original instanceof Error ? result.original.message : String(result.original),
+			});
+		});
+
+		it.each([
+			["real queued-memory repair", "memory", "cancelled before memory refusal"],
+			["SDK dispatch string", "string", "cancelled before dispatch refusal"],
+			["SDK dispatch undefined", "undefined", "cancelled before dispatch refusal"],
+		] as const)("keeps a %s cancelled before its refusal a cancellation", async (_name, producer, reason) => {
+			const result = await refusalDuringCompletion(ending, "approval", producer, "cancellation first");
+			// C' concerns refusal precedence only: this cancellation is not recorded, projected or announced as a refusal.
+			expect(result.memoryRefusals).toEqual([]);
+			expect(result.dispatchRefusals).toEqual([]);
+			expect(result.coreAbortReason).toBe(reason);
+			expect(result.terminal?.stopReason).not.toBe("error");
+			expect(result.counts.retryStarts).toBe(0);
+			expect(result.coreAborted).toBe(true);
+		});
+
+		it("keeps an approved tool call running when no preparation refused", async () => {
+			const result = await refusalDuringCompletion(ending, "approval", "memory", "ordinary delivery");
+			expect(result.counts).toEqual({ transforms: 1, approvals: 1, executions: 1, retryStarts: 0 });
+			expect(result.toolRan).toBe(true);
+			expect(result.pairedResults).toEqual([false]);
+			expect(result.memoryRefusals).toEqual([]);
+		});
+	});
+
+	it("settles a silent provider call on a real queued-memory refusal without another provider event", async () => {
+		const result = await refusalDuringCompletion("terminal", "quiet", "memory");
+		expect(result.settledWithoutProviderEvent).toBe(true);
+		expect(result.counts).toEqual({ transforms: 0, approvals: 0, executions: 0, retryStarts: 0 });
+		expect(result.memoryRefusals).toEqual([result.original]);
+		expect(result.terminal).toMatchObject({
+			stopReason: "error",
+			errorMessage: result.original instanceof Error ? result.original.message : String(result.original),
+		});
+	});
+
+	/** Text of a follow-up queued behind a running turn, which that turn's end prepares. */
+	const QUEUED_FOLLOW_UP = "Follow-up queued behind the running turn.";
+
+	/** In "park", hold one real memory render, then fail it unless `fail` is false. */
+	function controlledRepair(fail = true) {
+		const state = {
+			mode: "pass" as "pass" | "park",
+			repairs: 0,
+			parked: Promise.withResolvers<void>(),
+			late: Promise.withResolvers<void>(),
+		};
+		const build = localBackend.buildDeveloperInstructions;
+		vi.spyOn(localBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			if (state.mode === "pass") return build.apply(localBackend, args);
+			state.repairs++;
+			state.mode = "pass";
+			state.parked.resolve();
+			await state.late.promise;
+			if (fail) throw new Error("socket hang up");
+			return build.apply(localBackend, args);
+		});
+		return state;
+	}
+
+	/** Calls `onRefusal` right after each memory refusal is made and recorded, before the producer throws it. */
+	function afterMemoryRefusal(onRefusal: () => void): void {
+		const refuse = publication.refuseMemoryRequest;
+		vi.spyOn(publication, "refuseMemoryRequest").mockImplementation(record => {
+			const refusal = refuse(record);
+			onRefusal();
+			return refusal;
+		});
+	}
+
+	// Memory refuses a follow-up queued behind a running turn, prepared at that turn's end, and the user aborts the run
+	// right after the refusal is recorded, before the preparation reads it. The refusal came first and stands: the
+	// follow-up stays queued and withheld from the abort's drain and every automatic run, and the next explicit request
+	// delivers it once. Twin (control): an abort while the repair waits, before memory refuses, is a cancellation, and
+	// the follow-up is delivered as after any abort. Failure mode: the preparation reads the final cancellation first,
+	// drops the recorded refusal and hands the follow-up back as an ordinary one; the abort's drain takes it at once and
+	// memory refuses it a second time.
+	it.each(["refusal first, abort second", "abort first, refusal second (control)"] as const)(
+		"keeps a queued follow-up memory refused, %s",
+		async order => {
+			tempDir = TempDir.createSync("@pi-memory-queued-refusal-order-");
+			const refusalFirst = order === "refusal first, abort second";
+			const repair = controlledRepair();
+			const live: { session?: AgentSession } = {};
+			let aborting: Promise<void> | undefined;
+			let clearOnSend = true;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!clearOnSend || !advised) return undefined;
+					clearOnSend = false;
+					await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+					repair.mode = "park";
+					await advised.followUp(QUEUED_FOLLOW_UP);
+					return undefined;
+				},
+			});
+			if (refusalFirst) {
+				afterMemoryRefusal(() => {
+					aborting ??= live.session?.abort();
+				});
+			}
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			await Bun.write(summaryFile(), "CLEARED-REFUSAL-ORDER-MEMORY");
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()));
+			session = advised;
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			const running = outcomeOf(advised.prompt("Running turn."));
+			await repair.parked.promise;
+			if (!refusalFirst) aborting = advised.abort();
+			repair.late.resolve();
+			await running;
+			await aborting;
+			await advised.waitForIdle();
+
+			expect({
+				repairs: repair.repairs,
+				requests: requests.length,
+				delivered: deliveries(advised, QUEUED_FOLLOW_UP),
+				queued: advised.getQueuedMessages().followUp,
+			}).toEqual(
+				refusalFirst
+					? { repairs: 1, requests: 1, delivered: 0, queued: [QUEUED_FOLLOW_UP] }
+					: { repairs: 1, requests: 2, delivered: 1, queued: [] },
+			);
+
+			repair.mode = "pass";
+			await advised.prompt("Explicit request after the refusal.");
+			await advised.waitForIdle();
+			expect({
+				delivered: deliveries(advised, QUEUED_FOLLOW_UP),
+				queued: advised.getQueuedMessages().followUp,
+			}).toEqual({
+				delivered: 1,
+				queued: [],
+			});
+		},
+	);
+
+	function queueInput(advised: AgentSession, kind: "steer" | "followUp", text: string): Promise<void> {
+		return kind === "steer" ? advised.steer(text) : advised.followUp(text);
+	}
+
+	/** Starts a turn that clears memory and queues `text` on its first send, then fails the queued input's repair. */
+	async function startRefusedInput(
+		kind: "steer" | "followUp",
+		text: string,
+		options: {
+			repair?: { failing: boolean; refused: number };
+			live?: { session?: AgentSession };
+			summary?: string;
+		} = {},
+	) {
+		const repair = options.repair ?? failingRepair("socket hang up");
+		const live = options.live ?? {};
+		let clearOnSend = true;
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (!clearOnSend || !advised) return undefined;
+				clearOnSend = false;
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+				await queueInput(advised, kind, text);
+				return undefined;
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		if (options.summary !== undefined) await Bun.write(summaryFile(), options.summary);
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()));
+		session = advised;
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		const running = outcomeOf(advised.prompt("Running turn."));
+		return { advised, requests, running, repair };
+	}
+
+	/** Waits for the queued input's refusal, then republishes memory for the next request. */
+	async function retainRefusedInput(kind: "steer" | "followUp", text: string) {
+		const { advised, requests, running, repair } = await startRefusedInput(kind, text, {
+			summary: "CLEARED-RETAINED-MEMORY",
+		});
+		await running;
+		await advised.waitForIdle();
+		// Precondition: the first turn's request went out, and memory refused the queued input once.
+		expect({ requests: requests.length, repairs: repair.refused }).toEqual({ requests: 1, repairs: 1 });
+		repair.failing = false;
+		return { advised, requests };
+	}
+
+	/** The queue `kind` input waits in: a refused steer or follow-up, and a promoted follow-up, which is a steer. */
+	function queuedOf(advised: AgentSession, queue: "steering" | "followUp"): readonly string[] {
+		const queued = advised.getQueuedMessages();
+		return queue === "steering" ? queued.steering : queued.followUp;
+	}
+
+	/** Text of an agent's notice queued after the refusal: input unrelated to the refused request. */
+	const UNRELATED_NOTICE = "UNRELATED-AGENT-NOTICE";
+
+	/** A run the session starts on its own after the refusal, or a queue edit; none of them is an explicit request. */
+	const automaticRoutes = {
+		"a peer's IRC message wakes it": async (advised: AgentSession) => {
+			await advised.deliverIrcMessage({
+				id: "irc-after-refusal",
+				from: "peer",
+				to: "me",
+				body: "Peer message after the refusal.",
+				ts: Date.now(),
+			});
+		},
+		"an idle background delivery starts it": async (advised: AgentSession) => {
+			const kind = "retained-input-delivery";
+			advised.yieldQueue.register<string>(kind, {
+				build: entries => ({
+					role: "custom",
+					customType: kind,
+					content: entries.join("\n"),
+					display: true,
+					attribution: "agent",
+					timestamp: Date.now(),
+				}),
+			});
+			await advised.yieldQueue.enqueueWithReceipt(kind, "Background result after the refusal.");
+		},
+		"an agent's unrelated notice starts it": async (advised: AgentSession) => {
+			await advised.sendCustomMessage(
+				{ customType: "retained-unrelated", content: UNRELATED_NOTICE, display: false, attribution: "agent" },
+				{ triggerTurn: true },
+			);
+		},
+	};
+
+	// Memory's refusal of a queued steer or follow-up ends the request that prepared it. The input stays queued and
+	// shown, but a run the session starts on its own afterwards (a peer's IRC wake, an idle background delivery, an
+	// agent's notice) does not carry it, whatever memory now admits; that run carries its own input. The next explicit
+	// request delivers the refused input once. Failure mode: only the settle drain is blocked, so the first automatic
+	// run's steering or follow-up poll takes the refused input and sends it without any request for it.
+	it.each([
+		["steer", "a peer's IRC message wakes it"],
+		["steer", "an idle background delivery starts it"],
+		["steer", "an agent's unrelated notice starts it"],
+		["followUp", "a peer's IRC message wakes it"],
+		["followUp", "an idle background delivery starts it"],
+		["followUp", "an agent's unrelated notice starts it"],
+	] as const)("withholds a refused queued %s from the run the session starts when %s", async (kind, route) => {
+		tempDir = TempDir.createSync("@pi-memory-retained-input-");
+		const text = `REFUSED-QUEUED-${kind.toUpperCase()}`;
+		const queue = kind === "steer" ? "steering" : "followUp";
+		const { advised, requests } = await retainRefusedInput(kind, text);
+
+		await automaticRoutes[route](advised);
+		await advised.waitForIdle();
+		const automatic = requests.slice(1);
+		expect({
+			started: automatic.length > 0,
+			carried: automatic.some(request => request.includes(text)),
+			ownInput:
+				route !== "an agent's unrelated notice starts it" || automatic.some(r => r.includes(UNRELATED_NOTICE)),
+			queued: queuedOf(advised, queue),
+		}).toEqual({ started: true, carried: false, ownInput: true, queued: [text] });
+
+		await advised.prompt("Explicit request after the automatic run.");
+		await advised.waitForIdle();
+		expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
+			delivered: 1,
+			queued: [],
+		});
+	});
+
+	/** Text of the background result {@link automaticRoutes}' idle delivery sends. */
+	const BACKGROUND_RESULT = "Background result after the refusal.";
+
+	/** Whether the background result reached the transcript, whether a turn took it or it was folded in without one. */
+	function backgroundRecorded(advised: AgentSession): boolean {
+		return advised.messages.some(
+			message =>
+				message.role === "custom" &&
+				message.customType === "retained-input-delivery" &&
+				JSON.stringify(message.content).includes(BACKGROUND_RESULT),
+		);
+	}
+
+	/** An idle session holding only input a refusal withheld: a live-prepared steer, or a queued follow-up. */
+	async function idleWithWithheldInput(input: "live steer" | "queued follow-up") {
+		if (input === "live steer") {
+			// Memory refused the steer the call's live steering prepared; the agent withholds it (`onSteeringRefused`).
+			const { advised, requestLog } = await refusalDuringCompletion("terminal", "result", "memory");
+			return { advised, requests: requestLog, text: LIVE_STEER };
+		}
+		tempDir = TempDir.createSync("@pi-memory-withheld-idle-esc-");
+		const text = "REFUSED-FOLLOW-UP-BEFORE-IDLE-ESC";
+		const { advised, requests } = await retainRefusedInput("followUp", text);
+		return { advised, requests, text };
+	}
+
+	// An Esc on an idle session whose only queued input is input a refusal withheld stops nothing: no run would take
+	// that input. It latches no auto-resume suppression, so a later background delivery starts its own turn, and that
+	// turn does not carry the withheld input. Failure mode: the latch reads retained presence, so that idle Esc latches
+	// and every later background delivery is folded into context without a turn until the next prompt.
+	it.each(["live steer", "queued follow-up"] as const)(
+		"lets a background delivery start a turn after an idle Esc that leaves a withheld %s queued",
+		async input => {
+			const { advised, requests, text } = await idleWithWithheldInput(input);
+			const queue = input === "live steer" ? "steering" : "followUp";
+			// Precondition: the session is idle, and the withheld input is all it has queued.
+			expect({
+				streaming: advised.isStreaming,
+				steering: queuedOf(advised, "steering"),
+				followUp: queuedOf(advised, "followUp"),
+			}).toEqual({
+				streaming: false,
+				steering: queue === "steering" ? [text] : [],
+				followUp: queue === "followUp" ? [text] : [],
+			});
+			const before = requests.length;
+
+			await advised.abort({ reason: USER_INTERRUPT_LABEL });
+			await automaticRoutes["an idle background delivery starts it"](advised);
+			await advised.waitForIdle();
+			const after = requests.slice(before);
+			expect({
+				started: after.some(request => request.includes(BACKGROUND_RESULT)),
+				carried: after.some(request => request.includes(text)),
+				queued: queuedOf(advised, queue),
+			}).toEqual({ started: true, carried: false, queued: [text] });
+
+			await advised.prompt("Explicit request after the background turn.");
+			await advised.waitForIdle();
+			expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
+				delivered: 1,
+				queued: [],
+			});
+		},
+	);
+
+	// Controls: an Esc that stops something still latches, and a background delivery after it is folded into context
+	// without a turn. Here the Esc either leaves deliverable input queued on an idle session or stops a streaming run.
+	it("folds a background delivery after an idle Esc that leaves deliverable input queued (control)", async () => {
+		tempDir = TempDir.createSync("@pi-memory-deliverable-idle-esc-");
+		const requests = captureMemoryRequests();
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()));
+		session = advised;
+		advised.setAdvisorEnabled(false);
+		await advised.prompt("First turn.");
+		await advised.waitForIdle();
+		const text = "DELIVERABLE-FOLLOW-UP-BEFORE-IDLE-ESC";
+		// Queued without starting a run; the Esc comes in the same synchronous step, before any drain the queue schedules.
+		advised.agent.followUp({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+		const before = requests.length;
+		await advised.abort({ reason: USER_INTERRUPT_LABEL });
+		await automaticRoutes["an idle background delivery starts it"](advised);
+		await advised.waitForIdle();
+		expect({
+			started: requests.length > before,
+			recorded: backgroundRecorded(advised),
+			queued: queuedOf(advised, "followUp"),
+		}).toEqual({ started: false, recorded: true, queued: [text] });
+	});
+
+	it("folds a background delivery after an Esc that stops a streaming run (control)", async () => {
+		tempDir = TempDir.createSync("@pi-memory-streaming-esc-");
+		const streaming = Promise.withResolvers<void>();
+		const hold = Promise.withResolvers<void>();
+		let first = true;
+		const requests = captureMemoryRequests({
+			respond: async () => {
+				if (!first) return undefined;
+				first = false;
+				streaming.resolve();
+				await hold.promise;
+				return undefined;
+			},
+		});
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()));
+		session = advised;
+		advised.setAdvisorEnabled(false);
+		const running = outcomeOf(advised.prompt("Running turn."));
+		try {
+			await streaming.promise;
+			expect(advised.isStreaming).toBe(true);
+			const aborting = advised.abort({ reason: USER_INTERRUPT_LABEL });
+			hold.resolve();
+			await aborting;
+			await running;
+			await advised.waitForIdle();
+		} finally {
+			hold.resolve();
+		}
+		const before = requests.length;
+		await automaticRoutes["an idle background delivery starts it"](advised);
+		await advised.waitForIdle();
+		expect({ started: requests.length > before, recorded: backgroundRecorded(advised) }).toEqual({
+			started: false,
+			recorded: true,
+		});
+	});
+
+	it.each(["steer", "followUp"] as const)("keeps a refused queued %s out of a direct continuation", async kind => {
+		tempDir = TempDir.createSync("@pi-memory-refused-continuation-");
+		const text = `REFUSED-CONTINUATION-${kind}`;
+		const queue = kind === "steer" ? "steering" : "followUp";
+		const { advised, requests } = await retainRefusedInput(kind, text);
+
+		await outcomeOf(advised.agent.continue());
+		await advised.waitForIdle();
+		expect({ requests: requests.length, queued: queuedOf(advised, queue) }).toEqual({
+			requests: 1,
+			queued: [text],
+		});
+
+		await advised.prompt("Explicit request after the continuation.");
+		await advised.waitForIdle();
+		expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
+			delivered: 1,
+			queued: [],
+		});
+	});
+
+	it.each(["steer", "followUp"] as const)(
+		"keeps a refused queued %s out of a drain scheduled before its refusal",
+		async kind => {
+			tempDir = TempDir.createSync("@pi-memory-refused-scheduled-drain-");
+			const text = `REFUSED-SCHEDULED-DRAIN-${kind}`;
+			const queue = kind === "steer" ? "steering" : "followUp";
+			const repair = failingRepair("socket hang up");
+			const requests = captureMemoryRequests();
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()));
+			session = advised;
+			advised.setAdvisorEnabled(false);
+			await advised.prompt("First turn.");
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const continueAgent = advised.agent.continue.bind(advised.agent);
+			vi.spyOn(advised.agent, "continue").mockImplementation(async (...args) => {
+				started.resolve();
+				await release.promise;
+				return continueAgent(...args);
+			});
+			try {
+				await queueInput(advised, kind, text);
+				await started.promise;
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.failing = true;
+				const prepare = advised.agent.prepareQueuedMessages;
+				if (!prepare) throw new Error("Expected queued preparation");
+				const batch = queue === "steering" ? advised.agent.peekSteeringQueue() : advised.agent.peekFollowUpQueue();
+				const refusal = await outcomeOf(Promise.resolve(prepare([...batch], new AbortController().signal, queue)));
+				expect(refusal).toMatchObject({ name: "MemoryPublicationError" });
+				repair.failing = false;
+				release.resolve();
+				await advised.waitForIdle();
+				expect({ requests: requests.length, queued: queuedOf(advised, queue) }).toEqual({
+					requests: 1,
+					queued: [text],
+				});
+
+				await advised.prompt("Explicit request after the scheduled drain.");
+				await advised.waitForIdle();
+				expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
+					delivered: 1,
+					queued: [],
+				});
+			} finally {
+				release.resolve();
+			}
+		},
+	);
+
+	// Usage denial before dequeue retains custody, but an unrelated wake may not deliver the denied batch.
+	it.each(["steer", "followUp"] as const)(
+		"retains a queued %s denied before dequeue without delivering it on an unrelated wake",
+		async kind => {
+			tempDir = TempDir.createSync("@pi-usage-denied-dequeue-");
+			const text = `USAGE-DENIED-QUEUED-${kind}`;
+			const queue = kind === "steer" ? "steering" : "followUp";
+			const live: { session?: AgentSession } = {};
+			let depleted = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => ({
+				state: depleted ? "depleted" : "healthy",
+				accounts: [],
+			}));
+			let queueOnSend = true;
+			const requests = captureMemoryRequests({
+				respond: async () => {
+					const advised = live.session;
+					if (!queueOnSend || !advised) return undefined;
+					queueOnSend = false;
+					depleted = true;
+					await queueInput(advised, kind, text);
+					return undefined;
+				},
+			});
+			vi.spyOn(localBackend, "start").mockImplementation(() => {});
+			const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "fail-closed",
+			});
+			session = advised;
+			live.session = advised;
+			advised.setAdvisorEnabled(false);
+			await outcomeOf(advised.prompt("Running turn."));
+			await advised.waitForIdle();
+			expect({
+				requests: requests.length,
+				retained: advised.agent.hasQueuedMessages(),
+				queued: queuedOf(advised, queue),
+			}).toEqual({ requests: 1, retained: true, queued: [text] });
+
+			depleted = false;
+			await automaticRoutes["a peer's IRC message wakes it"](advised);
+			await advised.waitForIdle();
+			expect({
+				started: requests.length > 1,
+				carried: requests.slice(1).some(request => request.includes(text)),
+				retained: advised.agent.hasQueuedMessages(),
+				queued: queuedOf(advised, queue),
+			}).toEqual({ started: true, carried: false, retained: true, queued: [text] });
+
+			await advised.prompt("Explicit request after the wake.");
+			await advised.waitForIdle();
+			expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, queue) }).toEqual({
+				delivered: 1,
+				queued: [],
+			});
+		},
+	);
+
+	// Promoting a refused follow-up to a steer moves it between queues; it requests nothing, so the refusal's hold moves
+	// with it, and only the next explicit request delivers it, once. Failure mode: the promotion's queue drain takes the
+	// promoted steer at once and sends it without any request for it.
+	it("keeps a refused follow-up withheld once it is promoted to a steer", async () => {
+		tempDir = TempDir.createSync("@pi-memory-retained-promotion-");
+		const text = "REFUSED-QUEUED-PROMOTED";
+		const { advised, requests } = await retainRefusedInput("followUp", text);
+
+		expect(advised.promoteQueuedMessage(text)).toBe(true);
+		await advised.waitForIdle();
+		expect({ requests: requests.length, queued: queuedOf(advised, "steering") }).toEqual({
+			requests: 1,
+			queued: [text],
+		});
+
+		await advised.prompt("Explicit request after the promotion.");
+		await advised.waitForIdle();
+		expect({ delivered: deliveries(advised, text), queued: queuedOf(advised, "steering") }).toEqual({
+			delivered: 1,
+			queued: [],
+		});
+	});
+
+	it("keeps unrelated automatic input eligible when queued after refusal before restoration", async () => {
+		tempDir = TempDir.createSync("@pi-memory-refused-unrelated-before-restore-");
+		const old = "REFUSED-BEFORE-UNRELATED-INPUT";
+		const fresh = "UNRELATED-INPUT-BEFORE-RESTORATION";
+		const repair = failingRepair("socket hang up");
+		const unwinding = Promise.withResolvers<void>();
+		const restore = Promise.withResolvers<void>();
+		const ensure = SessionMemory.prototype.ensurePublishedMemory;
+		let holdFailure = true;
+		vi.spyOn(SessionMemory.prototype, "ensurePublishedMemory").mockImplementation(async function (
+			this: SessionMemory,
+			...args: Parameters<SessionMemory["ensurePublishedMemory"]>
+		) {
+			try {
+				return await ensure.apply(this, args);
+			} catch (error) {
+				if (holdFailure) {
+					holdFailure = false;
+					unwinding.resolve();
+					await restore.promise;
+				}
+				throw error;
+			}
+		});
+		const { advised, requests, running } = await startRefusedInput("followUp", old, { repair });
+		try {
+			await unwinding.promise;
+			repair.failing = false;
+			await advised.sendCustomMessage(
+				{ customType: "unrelated-before-restoration", content: fresh, display: false, attribution: "agent" },
+				{ deliverAs: "followUp", triggerTurn: true },
+			);
+			restore.resolve();
+			await running;
+			await advised.waitForIdle();
+			expect({
+				carriedOld: requests.slice(1).some(request => request.includes(old)),
+				carriedFresh: requests.slice(1).some(request => request.includes(fresh)),
+				queued: advised.getQueuedMessages().followUp,
+			}).toEqual({ carriedOld: false, carriedFresh: true, queued: [old] });
+
+			await advised.prompt("Explicit request after restoration.");
+			await advised.waitForIdle();
+			expect(deliveries(advised, old)).toBe(1);
+		} finally {
+			restore.resolve();
+		}
+	});
+
+	// Explicit input the user submits after memory refused a queued follow-up, while the refused request is still
+	// unwinding, releases the refused input: once the run ends, the session delivers both without another request, each
+	// once. Failure mode: the refused preparation marks the queue only in its late catch, after that explicit input
+	// arrived, and blocks the queue again, so the explicit input waits for yet another request.
+	it("delivers explicit input submitted after a queued refusal, before its preparation unwound, with the refused input", async () => {
+		tempDir = TempDir.createSync("@pi-memory-retained-explicit-");
+		const explicit = "EXPLICIT-INPUT-AFTER-REFUSAL";
+		const repair = failingRepair("socket hang up");
+		const live: { session?: AgentSession } = {};
+		let submitted: Promise<void> | undefined;
+		const refused = Promise.withResolvers<void>();
+		afterMemoryRefusal(() => {
+			submitted ??= live.session?.followUp(explicit);
+			refused.resolve();
+		});
+		const { advised, requests, running } = await startRefusedInput("followUp", QUEUED_FOLLOW_UP, {
+			repair,
+			live,
+			summary: "CLEARED-RETAINED-EXPLICIT-MEMORY",
+		});
+		// Memory refuses only the follow-up's preparation: the explicit input's own request is admitted.
+		await refused.promise;
+		repair.failing = false;
+		await submitted;
+		await running;
+		await advised.waitForIdle();
+
+		expect({
+			repairs: repair.refused,
+			refused: deliveries(advised, QUEUED_FOLLOW_UP),
+			explicit: deliveries(advised, explicit),
+			queued: advised.getQueuedMessages().followUp,
+		}).toEqual({ repairs: 1, refused: 1, explicit: 1, queued: [] });
+		expect(requests.length).toBeGreaterThan(1);
+	});
+
+	/**
+	 * Runs a manual or automatic compaction that memory refuses at its admission, cancelled right after that refusal is
+	 * recorded when `refusalFirst`, else while the repair waits, before memory refuses. Returns the compaction's end
+	 * events and the repairs that failed.
+	 */
+	async function cancelledRefusedCompaction(kind: "manual" | "automatic", refusalFirst: boolean) {
+		const repair = controlledRepair();
+		const live: { session?: AgentSession } = {};
+		let clearOnSend = false;
+		captureMemoryRequests({
+			respond: async () => {
+				const advised = live.session;
+				if (!clearOnSend || !advised) return undefined;
+				clearOnSend = false;
+				// The turn's own request already left; the clear lands before its threshold compaction.
+				await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+				repair.mode = "park";
+				return { content: ["Answer past the compaction threshold."], usage: { input: 25_000 } };
+			},
+		});
+		if (refusalFirst) afterMemoryRefusal(() => live.session?.abortCompaction());
+		vi.spyOn(localBackend, "start").mockImplementation(() => {});
+		await Bun.write(summaryFile(), "CLEARED-CANCELLED-COMPACTION-MEMORY");
+		const advised = await createAdvisedSession("local", SessionManager.inMemory(tempDir.path()), undefined, {
+			"compaction.enabled": true,
+			"compaction.asyncEnabled": false,
+			"compaction.methodOrder": ["soft", "handoff"],
+			"compaction.thresholdTokens": 20_000,
+			"compaction.keepRecentTokens": 1,
+			"compaction.autoContinue": false,
+			"compaction.handoffSaveToDisk": false,
+			"retry.enabled": false,
+		});
+		session = advised;
+		live.session = advised;
+		advised.setAdvisorEnabled(false);
+		const ends: Array<{ aborted: boolean; errorMessage?: string }> = [];
+		advised.subscribe(event => {
+			if (event.type === "auto_compaction_end" || event.type === "manual_compaction_end") {
+				ends.push({ aborted: event.aborted, errorMessage: event.errorMessage });
+			}
+		});
+		await advised.prompt("First turn.");
+		let compacting: Promise<unknown>;
+		if (kind === "automatic") {
+			clearOnSend = true;
+			compacting = outcomeOf(advised.prompt("Second turn passes the threshold."));
+		} else {
+			await advised.prompt("Leave a second turn to summarize.");
+			await localBackend.clear(tempDir.path(), tempDir.path(), advised);
+			repair.mode = "park";
+			compacting = outcomeOf(advised.compact());
+		}
+		await repair.parked.promise;
+		if (!refusalFirst) advised.abortCompaction();
+		repair.late.resolve();
+		await compacting;
+		await advised.waitForIdle();
+		return { ends, repairs: repair.repairs };
+	}
+
+	// A compaction memory refuses at its admission, cancelled right after that refusal is recorded, reports the refusal
+	// as its end: not an abort, and with no next method. Twin (control): a compaction cancelled while its repair waits,
+	// before memory refuses, reports a cancellation. Failure mode: the compaction's end reads the cancellation that came
+	// second and reports the refused compaction as aborted.
+	it.each([
+		["manual", "refusal first, cancellation second"],
+		["manual", "cancellation first, refusal second (control)"],
+		["automatic", "refusal first, cancellation second"],
+		["automatic", "cancellation first, refusal second (control)"],
+	] as const)("reports the end of a %s compaction memory refused, %s", async (kind, order) => {
+		tempDir = TempDir.createSync("@pi-memory-cancelled-refused-compaction-");
+		const refusalFirst = order === "refusal first, cancellation second";
+		const { ends, repairs } = await cancelledRefusedCompaction(kind, refusalFirst);
+		expect({
+			repairs,
+			ends: ends.map(end => ({
+				aborted: end.aborted,
+				refused: end.errorMessage?.includes(MEMORY_REFUSAL) === true,
+			})),
+		}).toEqual({ repairs: 1, ends: [{ aborted: !refusalFirst, refused: refusalFirst }] });
 	});
 
 	// Failure mode: the retry of a transient provider error, or the tool loop's next model call, goes out past the barrier

@@ -1456,5 +1456,37 @@ describe("ChainJudge", () => {
 
 			expect({ outcome: await pending, urls }).toStrictEqual({ outcome: { rejected: cancelled }, urls: [] });
 		});
+
+		// Failure mode: the hold refuses the first candidate's send and the caller aborts once that refusal is recorded,
+		// before the chain reads the candidate's failure: the chain reads the caller's cancellation first and ends with
+		// it, losing the refused value that came first.
+		it.each([
+			["an Error", new Error("401 Unauthorized")],
+			["a string", "401 Unauthorized"],
+			["undefined", undefined],
+		] as const)(
+			"ends a judgment its hold refused with %s before the caller aborted on the refused value",
+			async (_name, refusal) => {
+				const { judge, urls } = nativeChain();
+				const controller = new AbortController();
+				const parked = Promise.withResolvers<void>();
+				const late = Promise.withResolvers<void>();
+				const pending = settled(
+					judge.judge(request, {
+						signal: controller.signal,
+						beforeDispatch: () => {
+							parked.resolve();
+							return late.promise;
+						},
+						// Told once the judgment recorded the refusal: the caller aborts right after it.
+						onDispatchRefusal: () => controller.abort(new Error("caller stopped")),
+					}),
+				);
+				await parked.promise;
+				late.reject(refusal);
+				const refused = await pending;
+				expect({ refused, urls }).toStrictEqual({ refused: { rejected: refusal }, urls: [] });
+			},
+		);
 	});
 });

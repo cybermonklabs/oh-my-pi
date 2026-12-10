@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { generateHandoffFromContext, renderHandoffPrompt } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { fenceDispatchRefusal } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -122,6 +123,7 @@ export class SessionHandoff {
 				onSourceAbort();
 			}
 		}
+		const refusals = fenceDispatchRefusal(handoffSignal, onMemoryRefusal);
 
 		try {
 			throwIfHandoffAborted(handoffSignal);
@@ -152,7 +154,7 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const memoryReady = await this.#host.prepareMemoryRequest(handoffSignal, onMemoryRefusal);
+			const memoryReady = await this.#host.prepareMemoryRequest(refusals.signal, refusals.refuse);
 			const history = this.#host.agent.state.messages;
 			const handoffSnapshot: AgentMessage[] = [
 				...history,
@@ -164,7 +166,7 @@ export class SessionHandoff {
 					timestamp: Date.now(),
 				},
 			];
-			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
+			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, refusals.signal, model);
 			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
 			// live turn sent, so the request reads the turn's cached system prompt and conversation; built for the
 			// route chosen above.
@@ -183,8 +185,9 @@ export class SessionHandoff {
 					reasoning: this.#host.agent.state.thinkingLevel,
 					disableReasoning: this.#host.agent.state.disableReasoning,
 					initiatorOverride: "agent",
-					signal: handoffSignal,
+					signal: refusals.signal,
 					beforeDispatch: memoryReady,
+					onDispatchRefusal: refusals.refuse,
 				},
 				model.provider,
 			);
@@ -201,6 +204,7 @@ export class SessionHandoff {
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),
 				},
 			);
+			if (refusals.refusal) throw refusals.refusal.error;
 			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
 
 			throwIfHandoffAborted(handoffSignal);
@@ -243,6 +247,7 @@ export class SessionHandoff {
 
 			return { document: handoffText, savedPath };
 		} catch (error) {
+			if (refusals.refusal) throw refusals.outcome(error);
 			// Only a genuine cancellation (user Esc or an unreasoned source-signal
 			// abort) maps to "Handoff cancelled". A harness-provided abort reason and
 			// provider failures surface verbatim.

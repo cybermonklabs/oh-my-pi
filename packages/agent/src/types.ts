@@ -21,6 +21,7 @@ import type {
 	TSchema,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
+import type { DispatchRefusalRecord } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { RepeatedPerCallMessages } from "./repeated-per-call-messages";
@@ -537,6 +538,16 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * via {@link getSteeringMessages}, requeued like any unrecorded live steering). The refusal ended the request.
 	 */
 	onLiveSteeringRefused?: (claimed: readonly AgentMessage[]) => void;
+	/**
+	 * The run's refusal, as its host records it ({@link AgentRunRefusal}), read at each boundary of the run: once it
+	 * holds a refusal (memory's or a dispatch hold's refusal of a queued preparation, a dequeue, a model call's
+	 * admission or a send, whatever value it refused with), the loop starts no model call, and the call in flight ends
+	 * with the refusal itself before any result of it is projected (an error, an answer, a tool call or a Harmony
+	 * recovery), its result and assistant transform included; an abort that came after the refusal is projected as the
+	 * refusal, not as a cancellation. Each provider call runs on its request signal composed with the record's
+	 * `refusalSignal`, so the refusal also stops the call's in-flight provider work. Undefined while no run is live.
+	 */
+	runRefusal?: () => AgentRunRefusal | undefined;
 
 	/**
 	 * Peeks whether IRC messages should interrupt an interruptible waiting tool.
@@ -1204,6 +1215,16 @@ export interface SpeculativeToolExecutionConfig {
 	maxInFlight?: number;
 	host?: SpeculativeExecutionHost;
 	onTelemetry?: (event: SpeculativeToolTelemetry) => void;
+}
+
+/**
+ * A run's refusal as its host records it: `refusal` holds the first refusal the run accepted, from any channel,
+ * whatever value it was, and `refusalSignal` aborts once at that acceptance, never by cancellation, so the run's
+ * active model call stops its private work.
+ */
+export interface AgentRunRefusal extends Pick<DispatchRefusalRecord, "refusal"> {
+	/** Aborted once the record holds a refusal, never by cancellation: it stops the active call's private work. */
+	readonly refusalSignal: AbortSignal;
 }
 
 /**

@@ -61,6 +61,7 @@ function makeHost(): CoordinatorHostBundle {
 			abort: vi.fn(),
 			followUp,
 			hasQueuedMessages,
+			hasDeliverableQueuedMessages: hasQueuedMessages,
 			appendMessage,
 			replaceMessages,
 		} as unknown as Agent,
