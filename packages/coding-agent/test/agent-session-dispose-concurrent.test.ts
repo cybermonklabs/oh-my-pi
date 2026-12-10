@@ -18,11 +18,9 @@ describe("AgentSession concurrent disposal", () => {
 
 	it.each([
 		["tags an owner's jobs with the shutdown reason before disposing the manager", false],
-		["propagates a generic cancellation for a subagent dispose so nested children stay terminal", true],
+		["propagates a stop for a subagent's kill dispose so nested children stay terminal", true],
 	])("%s", async (_, subagent) => {
-		// A main session pre-cancels its owned manager's jobs with the shutdown reason so subagent jobs park
-		// (regression: they were tombstoned). A subagent inherits the shared manager; its dispose (e.g. a hard
-		// kill) must cancel generically, or nested children would be rediscovered as parked instead of terminal.
+		// A process exit cuts off owned jobs; an explicit subagent kill stops its jobs.
 		const manager = new AsyncJobManager({ maxRunningJobs: 1 });
 		const started = Promise.withResolvers<void>();
 		const aborted = Promise.withResolvers<unknown>();
@@ -42,7 +40,7 @@ describe("AgentSession concurrent disposal", () => {
 		);
 
 		await started.promise;
-		await session.dispose();
+		await session.dispose(subagent ? { ownedJobsEnd: "stop" } : undefined);
 
 		const reason = await aborted.promise;
 		expect(reason === ASYNC_JOB_MANAGER_SHUTDOWN_REASON).toBe(!subagent);

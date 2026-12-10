@@ -87,6 +87,12 @@ export interface AgentRef {
 	parentId?: string;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
+	/**
+	 * The ids above this agent, nearest first, as its registry knew them when it minted this ref; an
+	 * agent in between that is unregistered since (a one-shot subagent that ended) stays in them. Absent
+	 * on a ref no registry minted. Read them through {@link agentAncestors}.
+	 */
+	readonly ancestors?: readonly string[];
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -137,6 +143,42 @@ export function refSessionStorage(ref: AgentRef): SessionStorage | undefined {
 export function isResumable(ref: AgentRef | undefined): boolean {
 	if (ref?.status === "idle") return true;
 	return (ref?.status === "parked" || ref?.status === "aborted") && ref.sessionFile !== null;
+}
+
+/** {@link agentAncestors}' ids one at a time: `registry` is read only once every recorded one is passed. */
+function* ancestorIds(registry: AgentRegistryApi, ref: AgentRef | undefined): Generator<string> {
+	const seen = new Set<string>();
+	for (let next = ref; next;) {
+		const recorded = next.ancestors ?? (next.parentId === undefined ? [] : [next.parentId]);
+		for (const id of recorded) {
+			if (seen.has(id)) return;
+			seen.add(id);
+			yield id;
+		}
+		const last = recorded.at(-1);
+		next = last === undefined ? undefined : registry.get(last);
+	}
+}
+
+/**
+ * The ids above `ref`, nearest first: its recorded {@link AgentRef.ancestors}, so an agent in between
+ * that was unregistered since does not cut them short, continued through `registry` from the last one
+ * (whose own ref may know more: it registered after `ref`, or `ref` records only its parent). Stops at
+ * a repeated id.
+ */
+export function agentAncestors(registry: AgentRegistryApi, ref: AgentRef | undefined): string[] {
+	return [...ancestorIds(registry, ref)];
+}
+
+/**
+ * Whether `ancestorId` is among the ids above `ref` ({@link agentAncestors}); looks no further up
+ * the registry once it is found.
+ */
+export function agentHasAncestor(registry: AgentRegistryApi, ref: AgentRef | undefined, ancestorId: string): boolean {
+	for (const id of ancestorIds(registry, ref)) {
+		if (id === ancestorId) return true;
+	}
+	return false;
 }
 
 export type RegistryEvent =
@@ -218,6 +260,8 @@ export interface AgentRegistryApi {
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
+	/** Bind `name` to the live agent `targetId` running the journal at `sessionFile`, so {@link get} reaches it. */
+	bindLiveName(name: string, targetId: string, sessionFile: string): boolean;
 	/** The current ref for `id`. */
 	get(id: string): AgentRef | undefined;
 	/** Every registered ref, in registration order; a shared snapshot, so never mutate it. */
@@ -256,6 +300,16 @@ export class AgentRegistry implements AgentRegistryApi {
 	readonly #refs = new Map<string, AgentRef>();
 	/** {@link list}'s snapshot until a ref is added or removed. */
 	#snapshot: readonly AgentRef[] | undefined;
+	/**
+	 * Names that resolve to a live agent registered under a different id, with
+	 * the journal that made them one agent. A pane resumed on a subagent's
+	 * transcript (`omp --resume <name>.jsonl`) runs that transcript as its own
+	 * session, registered as `Main`; peers, the Agent Hub and `task` still know
+	 * it as `<name>`, the name the roster scan derives from its file. Binding
+	 * the name to the live ref is what makes those reach the running session
+	 * instead of a transcript-derived ghost of it.
+	 */
+	readonly #aliases = new Map<string, { targetId: string; sessionFile: string }>();
 	readonly #listeners = new Set<RegistryListener>();
 	/** Last generation minted for a ref object of this registry. */
 	#generation = 0;
@@ -274,6 +328,13 @@ export class AgentRegistry implements AgentRegistryApi {
 	}
 
 	register(input: RegisterInput): AgentRef {
+		const ancestors =
+			input.parentId === undefined ? [] : [input.parentId, ...agentAncestors(this, this.#refs.get(input.parentId))];
+		return this.#mint(input, ancestors);
+	}
+
+	/** Mint and register the ref for `input.id`, with the ancestry it records. */
+	#mint(input: RegisterInput, ancestors: readonly string[]): AgentRef {
 		const now = Date.now();
 		const ref: AgentRef = {
 			id: input.id,
@@ -282,6 +343,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: input.kind,
 			parentId: input.parentId,
 			parentSessionKey: input.parentSessionKey,
+			ancestors,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
@@ -298,6 +360,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		this.#snapshot = undefined;
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
 		if (ref.kind === "sub") noteAgentArrival(this);
+		// A real agent under this id shadows any name bound to a live session,
+		// so the binding is stale from here on.
+		this.#aliases.delete(ref.id);
 		this.#emit({ type: "registered", ref });
 		return ref;
 	}
@@ -342,19 +407,23 @@ export class AgentRegistry implements AgentRegistryApi {
 	reopen(id: string, expected: AgentRef): AgentRef | undefined {
 		const current = this.#refs.get(id);
 		if (current !== expected || current.status !== "aborted" || current.session) return undefined;
-		return this.register({
-			id,
-			displayName: current.displayName,
-			kind: current.kind,
-			parentId: current.parentId,
-			parentSessionKey: current.parentSessionKey,
-			session: null,
-			sessionFile: current.sessionFile,
-			status: "parked",
-			createdAt: current.createdAt,
-			history: current.history,
-			storage: refSessionStorage(current),
-		});
+		// The killed generation's ancestry, recorded while its parents were registered: they may be gone since.
+		return this.#mint(
+			{
+				id,
+				displayName: current.displayName,
+				kind: current.kind,
+				parentId: current.parentId,
+				parentSessionKey: current.parentSessionKey,
+				session: null,
+				sessionFile: current.sessionFile,
+				status: "parked",
+				createdAt: current.createdAt,
+				history: current.history,
+				storage: refSessionStorage(current),
+			},
+			agentAncestors(this, current),
+		);
 	}
 
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
@@ -538,8 +607,37 @@ export class AgentRegistry implements AgentRegistryApi {
 		return true;
 	}
 
+	/**
+	 * Bind `name` to the live agent `targetId`, which runs the journal at
+	 * `sessionFile`: everything that resolves an agent through {@link get} — a
+	 * peer's `agent://<name>`, Agent Hub focus, a `task` resume,
+	 * `history://<name>` — then reaches the running session under that name.
+	 * Used by the roster scan for the transcript this process is itself
+	 * running, which is a live agent, not a revivable one.
+	 *
+	 * Refused while a real agent holds the name (that agent is the recipient)
+	 * and when the target is not a live session on that journal.
+	 */
+	bindLiveName(name: string, targetId: string, sessionFile: string): boolean {
+		if (name === targetId || this.#refs.has(name)) return false;
+		const target = this.#refs.get(targetId);
+		if (!target?.session || target.sessionFile !== sessionFile) return false;
+		this.#aliases.set(name, { targetId, sessionFile });
+		return true;
+	}
+
 	get(id: string): AgentRef | undefined {
-		return this.#refs.get(id);
+		const ref = this.#refs.get(id);
+		if (ref) return ref;
+		const alias = this.#aliases.get(id);
+		if (!alias) return undefined;
+		// The binding holds only while that agent still runs that journal: a
+		// released ref, or one that switched session file, is no longer the
+		// agent this name meant.
+		const target = this.#refs.get(alias.targetId);
+		if (target?.sessionFile === alias.sessionFile) return target;
+		this.#aliases.delete(id);
+		return undefined;
 	}
 
 	list(): readonly AgentRef[] {

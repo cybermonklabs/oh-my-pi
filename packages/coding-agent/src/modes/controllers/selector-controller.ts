@@ -93,7 +93,7 @@ import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { defaultSessionStorage } from "../../session/session-storage";
 import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../../session/session-storage-config";
-import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
+import { listLogoutAccounts, listLogoutProviders, logoutCredential } from "../../slash-commands/helpers/logout";
 import { connectedProviderName } from "../view-model/chrome/format";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
@@ -2706,13 +2706,14 @@ export class SelectorController {
 		}
 
 		const { getOAuthProviders } = await loadProviderAuthUi();
+		let logoutProviders: ReadonlySet<string> | undefined;
 		if (mode === "logout") {
 			await this.#refreshOAuthProviderAuthState();
-			const oauthProviders = getOAuthProviders();
-			const loggedInProviders = oauthProviders.filter(provider =>
-				this.ctx.session.modelRegistry.authStorage.credentials.has(provider.id),
-			);
-			if (loggedInProviders.length === 0) {
+			const removableProviders = await listLogoutProviders(this.ctx.session.modelRegistry.authStorage);
+			logoutProviders = removableProviders;
+			if (
+				!getOAuthProviders().some(provider => removableProviders.has(provider.storeCredentialsAs ?? provider.id))
+			) {
 				this.ctx.showStatus("No stored provider credentials to log out. Remove env or config auth at its source.");
 				return;
 			}
@@ -2723,10 +2724,17 @@ export class SelectorController {
 		let open = true;
 		const authSession = this.ctx.session;
 		const authStorage = authSession.modelRegistry.authStorage;
-		for (const provider of getOAuthProviders()) {
+		const providers = getOAuthProviders();
+		const listed = new Set(
+			providers
+				.filter(provider => logoutProviders?.has(provider.storeCredentialsAs ?? provider.id))
+				.map(provider => provider.id),
+		);
+		for (const provider of providers) {
+			if (mode === "logout" && provider.storeCredentialsAs && listed.has(provider.storeCredentialsAs)) continue;
 			const stored =
 				mode === "logout"
-					? authStorage.credentials.has(provider.id)
+					? logoutProviders?.has(provider.storeCredentialsAs ?? provider.id)
 					: authStorage.keys.source(provider.id) !== undefined;
 			if (!stored) continue;
 			authState.set(new Map([...authState.peek(), [provider.id, "checking"]]));
@@ -2748,7 +2756,8 @@ export class SelectorController {
 			return OAuthSelector({
 				mode,
 				auth: this.ctx.session.modelRegistry.authStorage,
-				disabledProviders: cfgDisabledProviders.get(settings),
+				disabledProviders: cfgDisabledProviders.get(this.ctx.settings),
+				logoutProviders,
 				authState,
 				onSelect: selectedProviderId => {
 					close();

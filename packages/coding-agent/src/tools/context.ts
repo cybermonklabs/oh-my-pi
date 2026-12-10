@@ -43,6 +43,9 @@ declare module "@oh-my-pi/pi-agent-core" {
 		/** The session's open approvals, so a tool's own prompt (an eval prelude's) can be answered by an extension. */
 		approvalBroker?: ApprovalBroker;
 		toolSecrets?: ToolSecretBoundary;
+		/** Set on a call an eval cell bridges (`tool.task`): the parent's top-level `eval` call the cell runs under.
+		 *  The spawns the call makes record it as the call that started them, which `omp --restore` reads. */
+		spawnCallId?: string;
 	}
 }
 

@@ -16,6 +16,7 @@ import {
 import {
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
+	type SessionClaimOptions,
 	SessionLeaseLostError,
 	type SessionStorage,
 	SessionWriteConflictError,
@@ -1741,6 +1742,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly sessionClaimLost: SessionStorage["sessionClaimLost"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
+	readonly retargetWriterClaim: SessionStorage["retargetWriterClaim"];
 	/** {@link SessionStorage.releaseHeldClaims}, set as {@link claimSession} is: within the release's bound. */
 	readonly releaseHeldClaims: SessionStorage["releaseHeldClaims"];
 
@@ -1762,18 +1764,45 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				backend.release(claim, file, onLost, settle);
 			};
 		};
+		// A writer slot is reserved before the asynchronous lease claim and released after its claim.
+		const writers: SqlWriterSlots = new Map();
+		const withWriterSlot =
+			(free: () => void, release: () => void): (() => void) =>
+			() => {
+				release();
+				free();
+			};
 		this.claimSession = (sessionId, sessionPath, options) => {
 			const file = path.resolve(sessionPath);
+			const free = takeSqlWriterSlot(writers, sessionId, file, options);
+			if (!free) return null;
 			const claim = backend.claim(sessionId, file, options?.onLost);
-			return claim ? releaser(claim, file, options?.onLost) : null;
+			if (!claim) {
+				free();
+				return null;
+			}
+			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
 		this.acquireSessionClaim = async (sessionId, sessionPath, options) => {
 			const file = path.resolve(sessionPath);
-			const claim = await backend.acquire(sessionId, file, options ?? {}, settle);
-			return claim ? releaser(claim, file, options?.onLost) : null;
+			const free = takeSqlWriterSlot(writers, sessionId, file, options);
+			if (!free) return null;
+			const claim = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
+				free();
+				throw err;
+			});
+			if (!claim) {
+				free();
+				return null;
+			}
+			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
+		this.retargetWriterClaim = (sessionId, sessionPath) => {
+			const slot = writers.get(sessionId);
+			if (slot && slot.count > 0) slot.path = path.resolve(sessionPath);
+		};
 		this.releaseHeldClaims = async () => {
 			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
 		};
@@ -2166,6 +2195,30 @@ interface SqliteLock {
 
 /** SQLite claims' OS locks by database file and session id, shared by every store of this process. */
 const sqliteLocks = new Map<string, SqliteLock>();
+
+/** One journal writer per session in a SQL store; transfer guards without `writer` share its lease. */
+type SqlWriterSlots = Map<string, { count: number; path: string }>;
+
+function takeSqlWriterSlot(
+	writers: SqlWriterSlots,
+	sessionId: string,
+	file: string,
+	options: SessionClaimOptions | undefined,
+): (() => void) | null {
+	if (options?.writer !== true) return () => {};
+	const held = writers.get(sessionId);
+	if (held && held.count > 0 && !(options.handover === true && held.path === file)) return null;
+	const slot = held ?? { count: 0, path: file };
+	slot.count++;
+	slot.path = file;
+	writers.set(sessionId, slot);
+	let freed = false;
+	return () => {
+		if (freed) return;
+		freed = true;
+		if (--slot.count === 0 && writers.get(sessionId) === slot) writers.delete(sessionId);
+	};
+}
 
 /**
  * One lease a write is fenced under: this store's claim on the session when it

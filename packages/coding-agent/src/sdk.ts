@@ -206,6 +206,7 @@ import { resolveMCPToolAlias } from "./mcp/tool-bridge";
 import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
 import { cfgMemoryBackend } from "./memory-backend/settings";
 import { MEMORY_BACKEND_TOOL_NAMES } from "./memory-backend/tool-names";
+import { shutdownMnemopiEmbedClient } from "./mnemopi/embed-client";
 import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
@@ -2716,7 +2717,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	let agent: Agent;
 	const effectiveGetApiKey =
-		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
+		options.getApiKey ?? (requestModel => modelRegistry.turnResolver(requestModel, agent.sessionId));
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
@@ -5034,6 +5035,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		initialToolNames = presentationOrder(initialToolNames, builtInRegistryToolNames);
 
+		// This manager now belongs to a running agent loop, which will write its
+		// journal. The claim is taken here rather than at the first append, and
+		// before the registration below, so the journal is known to be open in
+		// this process from the moment anything can see this agent: a roster scan
+		// must not offer a session running here as a revivable transcript, and a
+		// revive must not reopen it. A resumed pane nobody has typed into yet is
+		// as protected as a busy one.
+		//
+		// A startup that fails from here on (the id collision below, an extension
+		// or model failure, a cancelled launch) has no loop to write anything, so
+		// the claim goes back: left standing, it would outlive this call for the
+		// life of the process and divert the next resume of this very journal to
+		// a sibling file. A manager a running caller already owns keeps its claim.
+		startupCleanup.defer(sessionManager.claimForWriting());
+
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
 		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
@@ -6474,6 +6490,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			throw new Error(`Agent "${resolvedAgentId}" was replaced during session initialization.`);
 		}
 		hasRegistered = true;
+		// A live agent does not stay on the journal it was built on: `switchSession`
+		// (the resume picker, the extension API, RPC `switch_session`, an ACP load)
+		// hands it another transcript, `newSession` and `/fork` start one, `/move`
+		// relocates it, and a write that finds the file owned elsewhere goes to a
+		// sibling. The ref's `sessionFile` is how the rest of the process tells
+		// which journal this agent runs: the roster scan binds a transcript's name
+		// to the session found on it, and `AgentRegistry.get` keeps that binding
+		// only while the target still runs that file. Left at the file of
+		// construction it would both hide the agent under the name of the
+		// transcript it just adopted and keep the name of the one it left pointing
+		// at it. Follow the manager, which reports every one of those paths.
+		session.addDisposer(
+			sessionManager.onLocationChanged(() => {
+				if (session.isDisposed) return;
+				agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null, session);
+			}),
+		);
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both
 		// explicit-dispose (SDK embedders that reuse the process across sessions) and
@@ -6485,18 +6518,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		{
 			const originalDispose = session.dispose.bind(session);
-			let tinyClientReleased = false;
+			let processClientsReleased = false;
 			session.dispose = async (disposeOptions?: AgentSessionDisposeOptions) => {
+				// The process exit is the dispose of a session that binds process state and does not say it
+				// stops ({@link AgentSessionDisposeOptions.ownedJobsEnd}); only it tears process-wide state down.
+				// Every other end (a helper session's, an ACP session's close, a failed start) leaves that
+				// state to the sessions the process goes on serving.
+				const processExit = bindsProcessState && disposeOptions?.ownedJobsEnd !== "stop";
 				try {
 					// Reject new session work (eval starts) the moment disposal
 					// begins — the lifecycle await below opens an async gap before
-					// AgentSession.dispose() would otherwise set its guards.
-					session.beginDispose();
+					// AgentSession.dispose() would otherwise set its guards. No step
+					// before `originalDispose` may skip it: each logs its failure and goes on.
+					try {
+						session.beginDispose();
+					} catch (error) {
+						logger.warn("Session dispose: beginDispose failed", { error: String(error) });
+					}
+					// Subagent disposal must NOT touch the global lifecycle.
 					if (agentKind === "main") {
-						// Top-level teardown owns the global agent lifecycle: park timers,
-						// adopted subagent sessions, revivers. Tear it down while shared
-						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
@@ -6507,21 +6547,63 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							settings,
 							getActiveModelString,
 						};
-						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						await AgentLifecycleManager.global().dispose();
+						// The teardown stops the workers' turns and their own jobs: a vibe turn the
+						// parent's teardown interrupts is not resumed (`docs/vibe-mode.md`).
+						try {
+							await vibeRegistry.suspendScope(
+								vibeRegistry.ownerScope(vibeParentSession),
+								scopedAsyncJobManager,
+								"stop",
+							);
+						} catch (error) {
+							logger.warn("Session dispose: suspending vibe workers failed", { error: String(error) });
+						}
+						if (processExit) {
+							// The process exit tears the global agent lifecycle down (park timers, adopted
+							// subagent sessions, revivers) while shared resources (kernels, MCP, LSP) are
+							// still live. Adopted agents end as this dispose says.
+							try {
+								await AgentLifecycleManager.global().dispose({ ownedJobsEnd: disposeOptions?.ownedJobsEnd });
+							} catch (error) {
+								logger.warn("Session dispose: agent lifecycle teardown failed", { error: String(error) });
+							}
+						}
 					}
-					await originalDispose(disposeOptions);
+					try {
+						await originalDispose(disposeOptions);
+					} finally {
+						if (agentKind === "main" && !processExit) {
+							// The process goes on. Once the session's turn and its own jobs have stopped (and a
+							// subagent whose run they ended has finalized), release every agent under it, one
+							// still running too; the lifecycle and every other session's agents go on.
+							try {
+								await AgentLifecycleManager.global().releaseUnder(resolvedAgentId, {
+									ownedJobsEnd: disposeOptions?.ownedJobsEnd ?? "stop",
+								});
+							} catch (error) {
+								logger.warn("Session dispose: releasing the session's agents failed", {
+									agentId: resolvedAgentId,
+									error: String(error),
+								});
+							}
+						}
+					}
 				} finally {
-					// The tiny-model client is a process singleton shared by every session.
-					// Only the session that owns process state drops its connections, once:
-					// that fails every request still in flight, and a repeat dispose must not
-					// cancel requests other sessions made since.
-					if (bindsProcessState && !tinyClientReleased) {
-						tinyClientReleased = true;
+					// The tiny-model client and the Mnemopi embedding client are process singletons shared by every
+					// session: dropping their connections fails every request still in flight. Only the process exit
+					// drops them, once (a repeat dispose must not cancel requests other sessions made since), and
+					// after the session's own dispose, whose memory consolidation may still embed.
+					if (processExit && !processClientsReleased) {
+						processClientsReleased = true;
 						try {
 							await shutdownTinyTitleClient();
 						} catch (error) {
 							logger.warn("Session dispose: tiny-model client shutdown failed", { error: String(error) });
+						}
+						try {
+							await shutdownMnemopiEmbedClient();
+						} catch (error) {
+							logger.warn("Session dispose: Mnemopi embedding client shutdown failed", { error: String(error) });
 						}
 					}
 					unregisterUnlessParked();
@@ -6967,7 +7049,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	} catch (error) {
 		try {
 			if (hasSession) {
-				await session.dispose();
+				// A failed start ends the session, not the process ({@link AgentSessionDisposeOptions.ownedJobsEnd}).
+				await session.dispose({ ownedJobsEnd: "stop" });
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
 				if (hasRegistered) unregisterUnlessParked();

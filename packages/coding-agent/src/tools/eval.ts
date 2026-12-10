@@ -18,6 +18,7 @@ import type { BackendProbeOptions } from "../eval/probe";
 import { defaultEvalSessionId } from "../eval/session-id";
 import {
 	type EvalCellResult,
+	type EvalHeldAgentResult,
 	type EvalLanguage,
 	type EvalStatusEvent,
 	type EvalToolDetails,
@@ -533,7 +534,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				autoBgManager.releaseForegroundJob(jobId);
 				throw waitResult.error;
 			case "aborted":
-				autoBgManager.cancel(jobId);
+				autoBgManager.cancel(jobId, undefined, signal?.reason);
 				autoBgManager.releaseForegroundJob(jobId);
 				throw new ToolAbortError(latestText || "Eval cell aborted");
 		}
@@ -564,6 +565,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 		const images: ImageContent[] = [];
 		const replies: string[] = [];
+		// The latest result each bridged call handed the cell, at the time of that handover.
+		const agentResults = new Map<string, EvalHeldAgentResult>();
 		const cellResult: EvalCellResult = {
 			index: 0,
 			title: cell.title,
@@ -590,6 +593,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			};
 			if (live && images.length > 0) details.images = images;
 			if (replies.length > 0) details.replies = live ? [...replies] : replies;
+			if (!live && agentResults.size > 0) details.agentResults = [...agentResults.values()];
 			if (notice) details.notice = notice;
 			return details;
 		};
@@ -662,6 +666,10 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						flushUpdate();
 					},
 					onFileChange: change => changes.add(change),
+					onAgentResults: results => {
+						for (const held of results) agentResults.set(held.id, held);
+					},
+					spawnCallId: cell.toolCallId,
 					onStatus: event => {
 						if (event.op === EVAL_TIMEOUT_PAUSE_OP) return idle?.pause();
 						if (event.op === EVAL_TIMEOUT_RESUME_OP) return idle?.resume();

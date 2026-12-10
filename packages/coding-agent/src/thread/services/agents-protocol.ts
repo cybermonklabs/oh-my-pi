@@ -5,7 +5,12 @@
 import type { IrcDeliveryReceipt, IrcMessage } from "../../irc/irc-types";
 import type { IrcWaitFilter, UnansweredSend } from "../../irc/bus";
 import type { AwaitHoldOptions, AwaitWaiter } from "../../registry/agent-awaits";
-import type { AdoptOptions, AgentReleaseOptions } from "../../registry/agent-lifecycle";
+import type {
+	AdoptOptions,
+	AgentLifecycleDisposeOptions,
+	AgentReleaseOptions,
+	LiveAgentTarget,
+} from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
 	AgentRef,
@@ -47,6 +52,7 @@ export type AgentRegistryProtocol = {
 	>;
 	detachSession: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	unregister: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	bindLiveName: RpcMethod<[name: string, targetId: string, sessionFile: string], boolean>;
 	get: RpcMethod<[id: string], AgentRef | undefined>;
 	list: RpcMethod<[], readonly AgentRef[]>;
 	listVisibleTo: RpcMethod<[id: string], AgentRef[]>;
@@ -61,16 +67,20 @@ export type AgentRegistryProtocol = {
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
 };
 
-/** `AgentLifecycleApi` over the link (the persisted reviver factory and teardown stay main-only). */
+/** `AgentLifecycleApi` over the link (the persisted reviver factory and the process exit's teardown stay main-only). */
 export type AgentLifecycleProtocol = {
 	adopt: RpcMethod<[id: string, opts: AdoptOptions, expected?: AgentRefExpectation], void>;
 	has: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	reclaimDeadCorpse: RpcMethod<[id: string, expected: AgentRef], boolean>;
 	manages: RpcMethod<[registry: AgentRegistryApi], boolean>;
 	isParking: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
+	isReleasing: RpcMethod<[id: string], boolean>;
+	whenReleased: RpcMethod<[id: string], void>;
 	park: RpcMethod<[id: string], void>;
 	ensureLive: RpcMethod<[id: string], AgentSessionHandle>;
+	ensureLiveTarget: RpcMethod<[id: string], LiveAgentTarget>;
 	release: RpcMethod<[id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions], boolean>;
+	releaseUnder: RpcMethod<[ancestorId: string, options?: AgentLifecycleDisposeOptions], void>;
 };
 
 /** `IrcBusApi` over the link. */

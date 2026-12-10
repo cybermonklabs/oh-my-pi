@@ -313,6 +313,94 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			expect({ newSession, otherProcessHolds: claimed.held }).toEqual({ newSession: true, otherProcessHolds: true });
 		}, 30_000);
 
+		for (const transition of ["switch", "reload"] as const) {
+			it(`claims the loaded journal before the first write when a ${transition}'s header changes after claiming`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				const sourceId = transition === "reload" ? ID : Bun.randomUUIDv7();
+				const source =
+					transition === "reload"
+						? file
+						: path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${sourceId}.jsonl`);
+				const replacementId = Bun.randomUUIDv7();
+				await storage.writeText(file, transcript(ID, "before", db.dir.path()));
+				if (source !== file) await storage.writeText(source, transcript(sourceId, "source", db.dir.path()));
+				await storage.drain();
+				const older = await db.open({ claims: false });
+				const acquire = storage.acquireSessionClaim?.bind(storage);
+				let armed = false;
+				let replaced = false;
+				const replacing = new Proxy(storage, {
+					get(target, property) {
+						if (property === "acquireSessionClaim" && acquire) {
+							return async (...args: Parameters<typeof acquire>) => {
+								const release = await acquire(...args);
+								if (armed && args[0] === ID && path.resolve(args[1]) === path.resolve(file)) {
+									armed = false;
+									expect(release).toBeFunction();
+									// Change only the id, not the byte length: isolate claim adoption.
+									await older.writeText(file, transcript(replacementId, "before", db.dir.path()));
+									await older.drain();
+									replaced = true;
+								}
+								return release;
+							};
+						}
+						const value: unknown = Reflect.get(target, property, target);
+						return typeof value === "function" ? value.bind(target) : value;
+					},
+				});
+				const manager = await SessionManager.open(source, path.dirname(source), replacing, {
+					suppressBreadcrumb: true,
+				});
+				let probeRelease: (() => void) | null | undefined;
+				const errors: unknown[] = [];
+				try {
+					await manager.claimOpenedSession();
+					manager.claimForWriting();
+					const notices: SessionPersistenceNotice[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice));
+					armed = true;
+
+					await manager.setSessionFile(file, { claim: { waitMs: 0 } });
+
+					expect({ replaced, id: manager.getSessionId(), file: manager.getSessionFile(), notices }).toEqual({
+						replaced: true,
+						id: replacementId,
+						file,
+						notices: [],
+					});
+					// No first append may hide the adoption gap by taking the writer slot.
+					probeRelease = await storage.acquireSessionClaim?.(replacementId, file, { writer: true });
+					expect(probeRelease).toBeNull();
+					manager.appendMessage(userTurn("from the adopted writer"));
+					await manager.flush();
+					expect({ id: manager.getSessionId(), file: manager.getSessionFile(), notices }).toEqual({
+						id: replacementId,
+						file,
+						notices: [],
+					});
+					expect((await db.row(file))?.content).toContain("from the adopted writer");
+				} catch (error) {
+					errors.push(error);
+				} finally {
+					try {
+						probeRelease?.();
+					} catch (error) {
+						errors.push(error);
+					}
+					try {
+						await manager.close();
+					} catch (error) {
+						errors.push(error);
+					}
+				}
+				if (errors.length === 1) throw errors[0];
+				if (errors.length > 1) throw new AggregateError(errors, "SQL adoption body and cleanup failed");
+			}, 30_000);
+		}
+
 		it("rejects a caller's rewrite computed before an older build appended, and keeps that build's turn", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
@@ -344,25 +432,90 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close().catch(() => undefined);
 		});
 
-		it("lets two managers of one store both write the session they opened", async () => {
+		it("moves a second manager of this process off a journal another manager here writes, as file storage does", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open();
 			const file = sessionFile(db);
 			await storage.writeText(file, transcript(ID, "before"));
 			const first = await resume(storage, file);
-			const second = await resume(storage, file);
+			let secondManager: SessionManager | undefined;
+			const errors: unknown[] = [];
+			try {
+				const second = await resume(storage, file);
+				secondManager = second.manager;
 
-			first.manager.appendMessage(userTurn("from the first"));
-			await first.manager.flush();
-			second.manager.appendMessage(userTurn("from the second"));
-			await second.manager.flush();
+				first.manager.appendMessage(userTurn("from the first"));
+				await first.manager.flush();
+				second.manager.appendMessage(userTurn("from the second"));
+				await second.manager.flush();
+				const moved = second.manager.getSessionFile() ?? "";
 
-			expect([first.manager.getSessionFile(), second.manager.getSessionFile()]).toEqual([file, file]);
-			expect([...first.notices, ...second.notices]).toEqual([]);
-			const content = (await db.row(file))?.content ?? "";
-			expect([content.includes("from the first"), content.includes("from the second")]).toEqual([true, true]);
-			await first.manager.close();
-			await second.manager.close();
+				expect({
+					first: first.manager.getSessionFile(),
+					secondMoved: moved !== file,
+					reasons: [...first.notices, ...second.notices].map(notice => notice.reason),
+				}).toEqual({ first: file, secondMoved: true, reasons: ["open-elsewhere"] });
+				expect(first.manager.getSessionId()).toBe(ID);
+				expect(second.manager.getSessionId()).not.toBe(ID);
+				const content = (await db.row(file))?.content ?? "";
+				expect([content.includes("from the first"), content.includes("from the second")]).toEqual([true, false]);
+				expect((await db.row(moved))?.content).toContain("from the second");
+			} catch (error) {
+				errors.push(error);
+			} finally {
+				const closed = await Promise.allSettled([first.manager.close(), secondManager?.close()]);
+				for (const result of closed) if (result.status === "rejected") errors.push(result.reason);
+			}
+			if (errors.length === 1) throw errors[0];
+			if (errors.length > 1) throw new AggregateError(errors, "SQL session manager body and cleanup failed");
+		});
+
+		it("keeps an explicit same-file handover on its journal but refuses an equal-id copy", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			const file = sessionFile(db);
+			const copy = db.dir.join("copy", path.basename(file));
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.writeText(copy, transcript(ID, "a copy"));
+			await storage.drain();
+			const first = await resume(storage, file);
+			let clone: SessionManager | undefined;
+			let copyRelease: (() => void) | null | undefined;
+			const errors: unknown[] = [];
+			try {
+				copyRelease = await storage.acquireSessionClaim?.(ID, copy, { writer: true, handover: true });
+				expect(copyRelease).toBeNull();
+				first.manager.appendMessage(userTurn("from the original"));
+				await first.manager.flush();
+
+				clone = first.manager.cloneCurrentSession();
+				const notices: SessionPersistenceNotice[] = [];
+				clone.onPersistenceNotice(notice => notices.push(notice));
+				clone.appendMessage(userTurn("from the explicit handover"));
+				await clone.flush();
+
+				expect({
+					ids: [first.manager.getSessionId(), clone.getSessionId()],
+					files: [first.manager.getSessionFile(), clone.getSessionFile()],
+					notices: [...first.notices, ...notices],
+				}).toEqual({ ids: [ID, ID], files: [file, file], notices: [] });
+				const content = (await db.row(file))?.content ?? "";
+				expect(content).toContain("from the original");
+				expect(content).toContain("from the explicit handover");
+				expect((await db.row(copy))?.content).toBe(transcript(ID, "a copy"));
+			} catch (error) {
+				errors.push(error);
+			} finally {
+				try {
+					copyRelease?.();
+				} catch (error) {
+					errors.push(error);
+				}
+				const closed = await Promise.allSettled([first.manager.close(), clone?.close()]);
+				for (const result of closed) if (result.status === "rejected") errors.push(result.reason);
+			}
+			if (errors.length === 1) throw errors[0];
+			if (errors.length > 1) throw new AggregateError(errors, "SQL handover body and cleanup failed");
 		});
 
 		// If this regresses, every subagent session closed while its parent stays open leaves its path in the store's

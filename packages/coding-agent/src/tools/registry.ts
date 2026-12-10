@@ -350,6 +350,9 @@ export interface ToolSession {
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
 				| "getStorage"
+				| "getLeftSessionsMark"
+				| "getLeftSessions"
+				| "appendCustomEntriesToSession"
 			>
 		>;
 	/**

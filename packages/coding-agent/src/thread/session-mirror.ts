@@ -336,6 +336,8 @@ export interface SessionOpened {
 export interface SessionAbortOptions {
 	goalReason?: "interrupted" | "internal";
 	reason?: string;
+	/** The session is going away: a turn waiting to retry is cut off for `omp --restore`, not stopped. */
+	cutOff?: boolean;
 	preserveCompaction?: boolean;
 	deliverQueuedMessages?: boolean;
 	detachTools?: boolean;
@@ -426,6 +428,8 @@ export type SessionBridgeProtocol = {
 	claimQueued: RpcMethod<[key: string, ids: string[]], string[]>;
 	entries: RpcMethod<[key: string, delta: SessionEntriesDelta], void>;
 	closed: RpcMethod<[key: string], void>;
+	/** Whether main still has an open local session or worker mirror for this handle. */
+	isOpen: RpcMethod<[session: AgentSessionHandle], boolean>;
 	read: RpcMethod<[session: AgentSessionHandle, fields: readonly PeerStateField[]], Partial<SessionMirrorState>>;
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;

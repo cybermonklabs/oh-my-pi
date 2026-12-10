@@ -498,6 +498,12 @@ export interface PersistedSessionInit {
 	/** Work-pool yield items of the last model call; revival restores them so the yield tool matches. Absent when none. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	/**
+	 * The parent's top-level tool call the spawn was requested under (a `task` call, or the `eval`
+	 * call whose cell spawned it). `omp --restore` reads it to tell which cut-off call started a
+	 * subagent it relaunches. Absent on older files and on spawns no call made.
+	 */
+	spawnCallId?: string;
+	/**
 	 * Id of the parent's `task` call that spawned this subagent. `omp --restore` reads it to tell
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
@@ -588,6 +594,36 @@ export function resolveSessionLeafId(entries: readonly SessionEntry[]): string |
 	const leafId = sessionEntryLeafId(last);
 	if (leafId === null || leafId === last.id || entries.some(entry => entry.id === leafId)) return leafId;
 	return lastSelfSelectedLeafId(entries);
+}
+
+/**
+ * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
+ * parent cycles; the walk stops at the first repeat, so it is bounded.
+ */
+export function branchPath(leaf: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): SessionEntry[] {
+	const path: SessionEntry[] = [];
+	const seen = new Set<string>();
+	let current: SessionEntry | undefined = leaf;
+	while (current && !seen.has(current.id)) {
+		seen.add(current.id);
+		path.push(current);
+		current = current.parentId ? byId.get(current.parentId) : undefined;
+	}
+	return path.reverse();
+}
+
+/**
+ * The branch a file's replay selects: the entries from the root to its active leaf (see {@link resolveSessionLeafId}).
+ * A caller that already resolved the leaf of these same entries passes it as `leafId`.
+ */
+export function activeBranch(
+	entries: readonly SessionEntry[],
+	leafId: string | null = resolveSessionLeafId(entries),
+): SessionEntry[] {
+	if (leafId === null) return [];
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const leaf = byId.get(leafId);
+	return leaf ? branchPath(leaf, byId) : [];
 }
 
 /** Raw logical file entry after loaders strip any fixed-width title slot. */

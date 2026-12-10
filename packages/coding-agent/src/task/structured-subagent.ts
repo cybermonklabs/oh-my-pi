@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { isEnoent, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { isEnoent, once, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -165,6 +165,8 @@ export interface StructuredSubagentRequest {
 	identity?: StructuredSubagentIdentity;
 	index?: number;
 	parentToolCallId?: string;
+	/** The parent's top-level call the spawn was requested under ({@link ExecutorOptions.spawnCallId}). */
+	spawnCallId?: string;
 	detached?: boolean;
 	invokedAt?: number;
 	acquiredAt?: number;
@@ -179,6 +181,8 @@ export interface StructuredSubagentRequest {
 	 * call — e.g. an async job body — take ownership of the returned
 	 * disposal closure and MUST eventually run it once the retained handle
 	 * is no longer needed, or the directory leaks for the process lifetime.
+	 * The closure removes the directory only once the cleanup the run left
+	 * going on (`ExecutorOptions.onCleanupDeferred`) is done.
 	 */
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
 	/** Task UI agents keep live registry references; eval one-shots normally do not. */
@@ -786,6 +790,7 @@ function buildExecutorOptions(
 		description: request.invocationKind === "eval" ? trimToUndefined(request.identity?.label) : undefined,
 		index: request.index ?? 0,
 		parentToolCallId: request.parentToolCallId,
+		spawnCallId: request.spawnCallId,
 		detached: request.detached,
 		id,
 		taskDepth: session.taskDepth ?? 0,
@@ -1028,12 +1033,15 @@ function describeSalvagedWork(result: SingleResult): string {
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
+	let deferredCleanup: Promise<void> | undefined;
+	const cleanupArtifacts = once(() => removeTemporaryLease(lease));
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
 	let completedSuccessfully = false;
 	let hasValidStructuredOutput = false;
-	let deferredCleanup: Promise<void> | undefined;
+	/** An isolated run's IRC wake hold, kept until its merge is over (the `finally`). */
+	let releaseIrcWakes: (() => void) | undefined;
 	// Set once the child returns: every later step (structured-output
 	// metadata, isolation merge, nested patch apply) can still throw, and the
 	// failure must carry the exit status and artifact the child produced.
@@ -1083,6 +1091,9 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				result = await runSubprocess(baseOptions);
 				onSubprocessResult?.(result);
 			} else {
+				baseOptions.deferIrcWakeRelease = release => {
+					releaseIrcWakes = release;
+				};
 				result = await runIsolatedSubprocess({
 					baseOptions,
 					context: isolationContext,
@@ -1172,6 +1183,11 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			{ cause: error, result: settled },
 		);
 	} finally {
+		// A held peer message can wake a turn only after merging the isolated run.
+		releaseIrcWakes?.();
+		// Deferred executor/workspace cleanup may still write these artifacts.
+		const lateCleanup = deferredCleanup;
+		const removeArtifacts = lateCleanup ? () => lateCleanup.then(cleanupArtifacts) : cleanupArtifacts;
 		const shouldRetainArtifacts =
 			request.detached === true ||
 			retainSalvagedArtifact ||
@@ -1179,22 +1195,13 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
 		const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
 		if (shouldCleanup) {
-			if (deferredCleanup) {
-				trackLateCleanup(
-					deferredCleanup.then(() => removeTemporaryLease(lease)),
-					{
-						resource: "artifacts",
-						artifactsDir: lease.artifactsDir,
-					},
-				);
+			if (lateCleanup) {
+				trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
 			} else {
-				await removeTemporaryLease(lease);
+				await removeArtifacts();
 			}
 		} else if (lease.temporary && request.onArtifactsRetained) {
-			// Retained rather than cleaned up now: the caller (e.g. an async
-			// job body) owns disposing it once the retained handle is no
-			// longer needed, instead of it leaking for the process lifetime.
-			request.onArtifactsRetained(() => removeTemporaryLease(lease));
+			request.onArtifactsRetained(removeArtifacts);
 		}
 	}
 }

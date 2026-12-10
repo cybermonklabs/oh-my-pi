@@ -30,6 +30,7 @@ import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-cat
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
@@ -50,6 +51,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { createTurnAbortRecord } from "./exit-diagnostics";
 import type {
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
@@ -114,12 +116,15 @@ const UNEXPECTED_STOP_TIMEOUT_MS = 15_000;
 const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
+const KEY_COMMAND_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
 const USAGE_PREFLIGHT_BLOCKED_PREFIX = "Usage preflight blocked:";
+/** A saga's `finalError` when its wait was cancelled, and the reason on the record a user stop ends its turn with. */
+export const RETRY_CANCELLED = "Retry cancelled";
 const STREAM_STALL_ERROR_RE = /stream stall/i;
 const HTTP2_STREAM_RESET_ERROR_RE =
 	/stream closed with error code\s+nghttp2_(?:internal_error|refused_stream)|nghttp2_(?:internal_error|refused_stream)|HTTP2(?:StreamReset|RefusedStream)/i;
@@ -285,6 +290,41 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	return start;
 }
 
+/**
+ * What {@link TurnRecovery.retry} does on `messages` (the active context): undefined when it finds no failed
+ * or aborted turn to retry, neither at the end of `messages` nor at the end of the persisted display transcript
+ * (`transcript`, read only when `messages` has none: a restored session already dropped the failed turn from
+ * its context). Otherwise `turnEnd` is that turn's end in `messages` (undefined when only the transcript holds
+ * it), and `replayStart` is the first failed result `retry()` strips to run the batch again
+ * ({@link toolReplayStart}), or undefined when it asks the model again instead.
+ */
+function retryDecision(
+	messages: readonly AgentMessage[],
+	transcript: () => readonly AgentMessage[],
+	prunedTerminalFailure?: AssistantMessage,
+	replayTools = true,
+): { turnEnd: number | undefined; replayStart: number | undefined } | undefined {
+	if (prunedTerminalFailure) return { turnEnd: undefined, replayStart: undefined };
+	const turnEnd = retryableAssistantTurnEnd(messages);
+	if (turnEnd === undefined && retryableAssistantTurnEnd(transcript()) === undefined) return undefined;
+	return { turnEnd, replayStart: replayTools ? toolReplayStart(messages) : undefined };
+}
+
+/**
+ * The reply whose batch {@link TurnRecovery.retry} runs again from `messages` (the active context),
+ * or undefined when it runs none (it asks the model again, or finds nothing to retry): the anchor of
+ * `retry()`'s own decision ({@link retryDecision}). `omp --restore` reads a batch's first run only when
+ * this names the batch's reply on the context restore builds (`task/restore.ts`, `restoreRunsBatchAgain`).
+ */
+export function toolReplayAnchor(
+	messages: readonly AgentMessage[],
+	transcript: () => readonly AgentMessage[],
+): AssistantMessage | undefined {
+	const start = retryDecision(messages, transcript)?.replayStart;
+	const anchor = start === undefined ? undefined : messages[start - 1];
+	return anchor?.role === "assistant" ? anchor : undefined;
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -340,6 +380,7 @@ export interface TurnRecoveryHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		onSkip?: () => void;
 		onError?: (error: unknown) => void;
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
@@ -434,6 +475,14 @@ export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
+	/**
+	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
+	 * rather than cutting it off (a process exit or shutdown). Every cancelled wait
+	 * follows an `abortRetry` call: an abort raises `abortInProgress` first and calls
+	 * `abortRetry` after it, with nothing awaited between, so a saga that wakes sees
+	 * both and reads the call that cancelled it.
+	 */
+	#retryCancelStopsTurn = false;
 	#retryAttempt = 0;
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
@@ -463,6 +512,7 @@ export class TurnRecovery {
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
+	#keyCommandRetryCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
 	// Three fields sit near the word "serve" and are deliberately distinct:
 	// `#activeRetryFallback.served` gates the one-shot `retry_fallback_succeeded`
@@ -628,6 +678,7 @@ export class TurnRecovery {
 		this.#unexpectedStopRetryCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
+		this.#keyCommandRetryCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
 		this.#activeFallbackCreditRedemption = undefined;
 	}
@@ -2943,6 +2994,20 @@ export class TurnRecovery {
 		const maxRetries = this.#isBoundedThinkingStreamClose(message)
 			? Math.min(retrySettings.maxRetries, 1)
 			: retrySettings.maxRetries;
+		// A failing apiKey command has its own cap, like the other per-kind retry
+		// limits, counted within this retry run (`#retryAttempt` is 1 on its first failure).
+		this.#keyCommandRetryCount = isApiKeyCommandFailureMessage(message.errorMessage)
+			? (this.#retryAttempt === 1 ? 0 : this.#keyCommandRetryCount) + 1
+			: 0;
+		const keyCommandCapReached = this.#keyCommandRetryCount > KEY_COMMAND_MAX_RETRIES;
+		if (keyCommandCapReached) {
+			logger.warn("apiKey command kept producing no key after retry cap", {
+				attempts: this.#keyCommandRetryCount - 1,
+				model: message.model,
+				provider: message.provider,
+			});
+			this.#keyCommandRetryCount = 0;
+		}
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
 		// The transport already spent this model's retry budget on the status:
@@ -2951,6 +3016,7 @@ export class TurnRecovery {
 		const retryBudgetExhausted =
 			transportRetriesExhausted ||
 			this.#retryAttempt > maxRetries ||
+			keyCommandCapReached ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
@@ -3052,7 +3118,7 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!resetAbortController.signal.aborted) throw error;
 					if (this.#retryAbortController !== resetAbortController) return false;
-					return this.#endCancelledRetry();
+					return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 				} finally {
 					if (this.#retryAbortController === resetAbortController) this.#retryAbortController = undefined;
 				}
@@ -3172,7 +3238,7 @@ export class TurnRecovery {
 			} catch (error) {
 				if (!rotateAbortController.signal.aborted) throw error;
 				if (this.#retryAbortController !== rotateAbortController) return false;
-				return this.#endCancelledRetry();
+				return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 			} finally {
 				if (this.#retryAbortController === rotateAbortController) this.#retryAbortController = undefined;
 			}
@@ -3486,6 +3552,11 @@ export class TurnRecovery {
 		// Quota resets elapse while the machine sleeps; capture the deadline before event delivery.
 		const usageResetDeadline = AIError.is(id, AIError.Flag.UsageLimit) ? Date.now() + delayMs : undefined;
 
+		// Registered before the retry is announced: an `abortRetry()` from an `auto_retry_start` listener
+		// (the user's Esc as the retry notice appears) cancels this retry instead of finding none.
+		const retryAbortController = new AbortController();
+		this.#retryAbortController?.abort();
+		this.#retryAbortController = retryAbortController;
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
 			attempt: this.#retryAttempt,
@@ -3495,7 +3566,12 @@ export class TurnRecovery {
 			errorId: message.errorId,
 		});
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
-			return this.#endCancelledRetry();
+			// A newer prompt alone supersedes the retry: the turn goes on in that prompt.
+			return this.#endCancelledRetry(message, this.#host.abortInProgress() && this.#retryCancelStopsTurn);
+		}
+		if (retryAbortController.signal.aborted) {
+			if (this.#retryAbortController !== retryAbortController) return false;
+			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 		}
 
 		// Resolved stream-stall tools and proven-unexecuted malformed/refused
@@ -3508,9 +3584,6 @@ export class TurnRecovery {
 		this.#maybeInjectMalformedFunctionCallRedirect(id, maxRetries, preserveFailedTurn, switchedModel);
 
 		// Quota waits follow the wall clock; ordinary backoff stays monotonic.
-		const retryAbortController = new AbortController();
-		this.#retryAbortController?.abort();
-		this.#retryAbortController = retryAbortController;
 		try {
 			if (usageResetDeadline !== undefined) {
 				await sleepUntil(usageResetDeadline, retryAbortController.signal);
@@ -3522,10 +3595,7 @@ export class TurnRecovery {
 				return false;
 			}
 			// Aborted during sleep - emit end event so UI can clean up
-			return this.#endCancelledRetry();
-		}
-		if (this.#retryAbortController === retryAbortController) {
-			this.#retryAbortController = undefined;
+			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 		}
 
 		// The identity-keyed removal above can miss when a context rebuild
@@ -3549,7 +3619,15 @@ export class TurnRecovery {
 			source: "automatic-retry",
 			delayMs: 1,
 			generation,
-			shouldContinue: () => this.#retryAttempt > 0,
+			shouldContinue: () => this.#retryAttempt > 0 && !retryAbortController.signal.aborted,
+			onSkip: () => {
+				if (!retryAbortController.signal.aborted || this.#retryAbortController !== retryAbortController) return;
+				void this.#endCancelledRetry(message, this.#retryCancelStopsTurn).catch(error =>
+					logger.error("Closing a retry saga after its continuation was skipped threw", {
+						error: error instanceof Error ? error.message : String(error),
+					}),
+				);
+			},
 			onError: error =>
 				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
 					logger.error("Closing a retry saga after a failed local continuation threw", {
@@ -3561,20 +3639,40 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
-	async #endCancelledRetry(): Promise<false> {
+	/**
+	 * Closes a retry saga whose credential wait or backoff sleep was aborted. A user
+	 * stop (`stopped`) ends the turn as well ({@link #recordStoppedTurn}); a process
+	 * exit or a newer prompt leaves the turn as its failed attempt left it.
+	 */
+	async #endCancelledRetry(failed: AssistantMessage, stopped: boolean): Promise<false> {
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: "Retry cancelled",
-		});
-		this.#clearPendingRetryErrors();
-		this.resolveRetry();
+		try {
+			if (stopped) await this.#recordStoppedTurn(failed);
+		} finally {
+			await this.#host.emitSessionEvent({
+				type: "auto_retry_end",
+				success: false,
+				attempt,
+				finalError: RETRY_CANCELLED,
+			});
+			this.#clearPendingRetryErrors();
+			this.resolveRetry();
+		}
 		return false;
+	}
+
+	/**
+	 * Ends a turn whose retry the user stopped with an aborted record after its failed
+	 * attempt, as an abort during a request ends one. Stopping is the user's choice, so
+	 * the turn is over: the attempt's key marker (`credentialUnavailable`) must not leave
+	 * it for `omp --restore` to send again. The attempt is persisted first, so the record
+	 * follows it in the session file.
+	 */
+	async #recordStoppedTurn(failed: AssistantMessage): Promise<void> {
+		await this.persistTerminalEmptyErrorTurn(failed);
+		this.#host.appendSessionMessage(createTurnAbortRecord(failed, RETRY_CANCELLED, Date.now()));
 	}
 
 	/**
@@ -3642,9 +3740,12 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Cancel in-progress retry.
+	 * Cancel an in-progress retry. The cancel stops the turn (the user's Esc, an
+	 * abort) unless `cutOff`: a process exit or shutdown cuts the turn off instead,
+	 * and `omp --restore` goes on with it as its failed attempt left it.
 	 */
-	abortRetry(): void {
+	abortRetry(options: { cutOff?: boolean } = {}): void {
+		this.#retryCancelStopsTurn = options.cutOff !== true;
 		this.#retryAbortController?.abort();
 		// Note: _retryAttempt is reset in the catch block of _autoRetry
 		this.resolveRetry();
@@ -3774,30 +3875,28 @@ export class TurnRecovery {
 
 		const replayTools = options?.replayTools !== false;
 		const messages = this.#host.agent.state.messages;
-		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
-		if (activeTurnEnd !== undefined) {
-			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
-			if (replayStart !== undefined) {
-				await this.#stripForToolReplay(messages, replayStart);
-			} else {
-				// Remove the failed/aborted assistant message plus its synthetic tool
-				// results (same as auto-retry does before re-attempting), keeping the
-				// trailing context deliveries the continuation is sent with.
-				this.#host.agent.replaceMessages([
-					...messages.slice(0, activeTurnEnd - 1),
-					...messages.slice(conversationEnd(messages)),
-				]);
-			}
-		} else if (!prunedTerminalFailure) {
-			// A restored session already dropped the failed assistant turn (and its
-			// paired synthetic tool results) from provider context, so the persisted
-			// display transcript is the source of truth for a retryable failed tail.
-			const transcriptMessages = this.#host.sessionManager.buildSessionContext({ transcript: true }).messages;
-			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
-			// The boundary is already gone from active context; when the intact
-			// failed batch is still the tail, replay the tools directly.
-			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
-			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
+		// A restored session already dropped the failed assistant turn (and its paired synthetic tool results) from
+		// provider context, so the persisted display transcript is the source of truth for a retryable failed tail;
+		// the decision reads it only then. `toolReplayAnchor` (what `omp --restore` predicts) takes the same decision.
+		const decision = retryDecision(
+			messages,
+			() => this.#host.sessionManager.buildSessionContext({ transcript: true }).messages,
+			prunedTerminalFailure,
+			replayTools,
+		);
+		if (decision === undefined) return false;
+		if (decision.replayStart !== undefined) {
+			// The intact failed batch is the tail (in a restored session too, whose boundary is already gone from
+			// active context): replay the tools directly.
+			await this.#stripForToolReplay(messages, decision.replayStart);
+		} else if (decision.turnEnd !== undefined) {
+			// Remove the failed/aborted assistant message plus its synthetic tool
+			// results (same as auto-retry does before re-attempting), keeping the
+			// trailing context deliveries the continuation is sent with.
+			this.#host.agent.replaceMessages([
+				...messages.slice(0, decision.turnEnd - 1),
+				...messages.slice(conversationEnd(messages)),
+			]);
 		}
 
 		// Reset retry budget for a fresh attempt

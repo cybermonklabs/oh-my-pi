@@ -486,30 +486,172 @@ foreground `task` call like the job manager's shutdown of a background one: it
 aborts the subagent's run the same way and disposes it with a process exit, as the
 lifecycle teardown does for a revived agent's turn.
 
+A top-level session that ends while the process goes on (an ACP session's close,
+the end of a `/security` scan) stops the turns of the subagents under it, a first run's or a
+revived agent's, then releases those subagents: no process exit is recorded,
+`--restore` leaves them, and none of them stays live after the session's end.
+The subagents of the other sessions the process serves go on.
+
 1. **Subagents first.** Every persisted subagent transcript under the session
    (`<session>/<AgentId>.jsonl`, nested ones included) that its process left
-   mid-turn, that was not killed (no tombstone) and that a cold revive can rebuild
+   mid-turn, or whose turn ended because its provider key could not be resolved
+   (see below), that was not killed (no tombstone), that has no subagent above it
+   that was killed or stopped (see below), and that a cold revive can rebuild
    (a `session_init` contract, not isolated) runs one more monitored turn as a
    background job of its parent, under the subagent's id. The lifecycle reviver
    rebuilds it from its transcript, the turn goes on as below, and the parent
    receives the result as the job's ordinary `async-result`, so a parent waiting on
-   that job finds it again.
+   that job finds it again. A subagent is judged by the branch its transcript
+   selects, as its own session reopens it: a turn on another branch (an abandoned
+   turn, or a `/clear` that was rolled back) does not count. It must also belong to
+   its parent's current conversation: a `task` result on the parent's active branch,
+   after the parent's last `/clear`, names it. A subagent whose `task` result sits
+   before that `/clear`, or on a branch the parent left, is work the parent left
+   behind: it is not relaunched, and neither are the subagents it spawned. When no
+   `task` result names a subagent (the parent's process ended inside the call that
+   spawned it), it belongs when its transcript began after that `/clear`.
 2. **Then the session's own turn** (`AgentSession.restoreInterruptedTurn`). A turn
    cut off without a `session_exit` record (a crash, SIGKILL or power loss records
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
-   abort ends it. That turn is then retried as `/retry` does: a batch whose every
-   call was cut off runs again; otherwise the model answers from where the
-   transcript stops. A batch holding a `task` call whose subagents went on in step 1
-   (matched through the `parentToolCallId` in their `session_init`) never runs
-   again, which would spawn them twice: a hidden `restored-subagents` notice names
-   them, and the model answers from the cut-off results. Restored subagents get the
-   same rule for their own children.
+   abort ends it. That turn is then retried as `/retry` does. A batch with no
+   started call is replayed. Individual calls are skipped when their subagents
+   were relaunched, or an earlier restore skip says those subagents ran. Calls
+   are matched through `spawnCallId` in `session_init`, with `parentToolCallId`
+   as a legacy fallback. Other calls in that unstarted batch run again. Once
+   any call started, the batch is not replayed: the model answers from the saved
+   or unknown outcomes. Whenever subagents were relaunched, a hidden
+   `restored-subagents` notice names them, whether the batch replays or not.
+   Restored subagents get the same rule for their own children.
 
-Nothing is continued when the last turn finished, failed, or the user interrupted
+A turn that ended because no request could resolve its provider key, even after
+its retries (a `!command` apiKey that produced nothing, stored credentials that
+were disabled or cannot serve, or that could not be read, an OAuth account pool
+with no account that can serve, a failed OAuth refresh), is retried too,
+whatever exit followed it: nothing was sent, and a subagent's process exits
+normally on such a turn. Such a subagent's parent got the failed result at once,
+so the subagent is relaunched only while its parent still waits on it, judged
+by its own parent's current conversation (after that parent's last `/clear`, on
+its active branch): a sync subagent while no `task` result there settles it, a
+background one while no handover of its result is there. A handover is a
+delivery of its job's result (an `async-result` message), a `wait` that
+returned the settled job, or a kill (`write` to `proc://<id>/kill`) of the
+settled job; for a subagent an eval cell started (`tool.task`, `agent()`, a
+work pool's worker) also the cell's own: a bridged `tool.task` or `tool.wait`
+that returned the result, `agent()` with `wait()` (the `delivered` record it
+writes first), a `peek` that shows a pool worker's settled latest batch, and
+the pool's result, whose report names its workers, wherever its delivery, a
+`wait` or a kill returns it. A handover counts at the time it happened (when
+the cell got the result, or when the pool drained), not when the entry that
+holds it was written. A stopped work pool records each worker's spawn
+discarded, and a discard written after the worker's transcript began leaves the
+worker, whatever was handed over before it. When the parent's process
+ended inside a sync call, the call recorded no result, or one that settles
+nothing: the result of a run that exit cut off (`aborted`) or that was lost with
+its worker thread (`workerLost`), followed at most by the record that ends the
+turn as the process goes away. That record is the interrupted-turn abort, which
+exit recovery writes and a dispose for the process exit leaves, or an abort
+without a reason (`Request was aborted`), which a dispose for a quit, `/restart`
+or a signal leaves. Any other assistant message after such a result (a reply, an
+error, the user's stop) is a turn the parent took after reading it, as when a
+worker crashed while the parent ran on: the result then settles the subagent.
+The `task` result that only started a background job settles nothing, nor does
+a result written before the subagent's last turn began (its task prompt, or the
+message that woke it again): that result answered an earlier turn, and the
+parent waits on this one. A parent that holds the failed result acts on it
+itself. A restored turn, or `/retry`, that runs a batch again whose every result
+is an error leaves the batch's first run on a branch of its own, below the
+batch's reply; for a subagent spawned in the current conversation (its spawn
+record names a call there), a handover on such a branch counts too, also when
+the replay itself was cut off before its first result. Such a branch is known
+from both sides. Its own entries are only: error results of that reply's calls,
+or of the calls of a reply dropped there; replies dropped there, with or without
+calls (one a cut-off ended, an abort or a failed attempt, or any `length` stop:
+one still in the context blocks every replay, so one on that branch was
+dropped); the empty-stop retry's marker; compactions; and records that are no
+turn (start, job, exit and discard records, model and thinking changes, usage,
+labels, eval snapshots, also the one a compaction stores as a message). The
+branch the conversation went on with starts one of that reply's calls again
+before any new input, or `--restore` itself is about to run that batch again: it
+resumes the branch's turn, closes it (results for the calls left unfinished,
+then the interrupted-turn abort), and the batch's error results then follow the
+reply in the context, which is when `/retry` replays a batch. Records between
+them, such as a fallback revert's model change or an exit record, keep that; a
+context message between them (the eval snapshot a `/tree` move, a start or a
+compaction writes, a branch summary), a later reply, or a closing that gives the
+reply's calls no results (a session switch, a turn that ended on its key) makes
+restore ask the model again, and the first run is not read. A replay that wrote
+nothing before it was cut off leaves no fork at all: its move to the reply is in
+memory only, and the first run stays the selected branch. A branch the parent's
+user left fails one side when its calls neither ran again nor will: it holds a
+turn (their prompt, a reply, a call that ran to its end), or on the branch they
+went on with their new input comes before any start record (a `/tree` move to
+the reply after an Esc, then a prompt), the reply's result has no start record
+(a `/tree` re-answer of an `ask`), restore resumes no turn (a `/tree` move, then
+a quit, `omp -c` and a `/restart` before any input), or the move's eval snapshot
+sits between the reply and its results (a `/tree` move, then a kill or a
+`/restart`). It does not count: the conversation they went on with never got
+those results.
+
+When a reply was replaced, an unrecorded spawn belongs to the selected branch
+only when a saved entry places the parent's return to it. The activation
+written by the current restore does not supply that evidence for the previous
+process. Earlier branch summaries and activation records still can.
+
+A restore never runs any tool of a batch again once any call in that batch has a
+`tool_execution_start` record: its effects may have happened, even when its result
+is unknown. The model answers from the saved or unknown outcome instead. With no
+started call, restore replays the batch but skips calls whose subagents it
+relaunched, or whose earlier restore skip says those subagents ran. Other calls
+of that unstarted batch run again. A skipped call records which subagents already
+do its work, or where to read their earlier result. Whenever subagents were
+relaunched, the hidden notice naming them is kept for either kind of batch.
+
+An abort while such a turn waits to retry ends it or leaves it by who gets its
+result:
+
+- A stop by whoever gets the result ends the turn with an aborted record ("Retry
+  cancelled") after its failed attempt, and `--restore` leaves it: the user's stop
+  (Esc, or an RPC `abort` or `abort_retry`), or the task executor ending a
+  subagent's run (its request budget, its time limit, or a `yield` that waits on
+  its jobs), whose parent gets the aborted result. The owner's cancel of a
+  background job stops the subagent the job runs. A dispose while the process goes
+  on stops it too: a kill, a park, or the end of a top-level session whose process
+  goes on, with the subagents under it that the end releases.
+- A process exit or shutdown cuts the turn off instead, and `--restore` goes on
+  with it: the session's dispose (a quit, a signal, `/restart`), an abort with
+  `cutOff` or with `INTERRUPTED_TURN_ERROR` (the reason a shutdown gives), and the
+  owner's shutdown of its subagents.
+- A sync subagent follows its parent's turn, whose abort reason says which it is:
+  any stop of the parent (the user's, one the session makes itself such as `/new`,
+  or the task executor's stop of a parent subagent) stops it too, and the
+  parent's process exit or shutdown cuts it off. An abort reason that says
+  neither cuts it off.
+- A subagent's own jobs (its eval `agent()` handles, its workpool batches) follow
+  how it ended: its kill, its park, or the end of its run after a stop or a finish,
+  stops their subagents; its parent's process exit cuts them off, whether the
+  subagent is idle or running (which also cuts off the jobs that a follow-up or IRC
+  wake turn of an idle subagent started). Only the process exit cuts them off: a
+  top-level session that ends while the process goes on (an ACP session's close,
+  the end of a `/security` scan or another helper session, a headless session that
+  a failed `/move` ends) stops them instead, and a turn such a subagent still runs,
+  its own background jobs and their subagents' jobs too, so no process exit is
+  recorded for their subagents and `--restore` does not relaunch them. A vibe
+  worker's turn and its own jobs stop at its parent's teardown and at a
+  switch of the parent session, so `--restore` does not relaunch a vibe turn. A
+  `/tan` clone's own jobs follow its background job: a cancel of the job, or the
+  tan's finish, stops them, and the parent's process exit cuts them off.
+  `--restore` also leaves every subagent under a subagent that was
+  killed or whose last turn a stop ended (the user's interrupt, or "Retry
+  cancelled"), even one that a cancel without a reason cut off. The session itself
+  is no such ancestor: its own stop leaves its background jobs running.
+
+Nothing else is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it
-interrupted). `--restore` is interactive only, takes no prompt, and cannot be
-combined with `--continue`, `--fork`, imports, `--goal` or `--no-session`.
+interrupted). Nothing behind a `/clear` is restored, not even a turn whose key
+could not be resolved: the user ended that conversation. `--restore` is
+interactive only, takes no prompt, and cannot be combined with `--continue`,
+`--fork`, imports, `--goal` or `--no-session`.
 `/restart` drops a launch `--restore` like the other one-shot selectors and adds
 its own for the current session.
 
@@ -569,6 +711,18 @@ POSIX exec falls back to spawning with inherited terminal streams.
       `switchSession()` returns `false` when a before-switch hook cancels or cwd policy rejects the transition. A cross-project switch without a cwd-change callback is rejected rather than silently adopting the target cwd; callback rejection is also cancellation. The interactive selector checks this result and leaves the existing session/UI unchanged.
 
 If a throwing step in the guarded transition fails, `switchSession()` restores the captured session, agent queues/messages, tools/prompts, model/thinking/service-tier, provider/cache, memory, and checkpoint state; it reconnects the prior agent subscription and re-runs mode reconciliation before rethrowing.
+
+The outgoing session's claim remains held while the target loads and pending
+writes settle. A failed or refused switch restores that claim without an
+ownership gap. Reloading the same SQL-backed session keeps its id, journal and
+claim even when its transcript exists only in the database.
+
+SQL storage also permits only one independent journal writer per session in a
+single store. A second manager cannot co-write the first manager's journal; it
+moves to a sibling, or stops under `OMP_SESSION_EXCLUSIVE=1`. A coordinated
+same-journal handover, such as `cloneCurrentSession()`, can share the journal.
+A matching session id alone, including a copy of the transcript, gives no such
+authority.
 
 Normal resume switching opens an existing transcript. Because it delegates to
 `setSessionFile()`, a missing/empty explicit target can instead materialize a

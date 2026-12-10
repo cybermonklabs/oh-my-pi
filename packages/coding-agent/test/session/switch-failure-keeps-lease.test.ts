@@ -354,6 +354,64 @@ describe("switchSession failure keeps the current session's lease", () => {
 		});
 	});
 
+	for (const commit of [true, false]) {
+		it(`keeps the outgoing lease after a borrowed append closes while its switch waits to ${commit ? "commit" : "roll back"}`, async () => {
+			const temp = TempDir.createSync("@omp-switch-borrowed-claim-");
+			temps.push(temp);
+			const cwd = temp.join("project-a");
+			const otherCwd = temp.join("project-b");
+			await fsp.mkdir(cwd, { recursive: true });
+			await fsp.mkdir(otherCwd, { recursive: true });
+			const sessionDir = temp.join("sessions");
+			const target = await storeTargetSession(otherCwd, sessionDir);
+			const session = await createOwnedSession(cwd, sessionDir);
+			const currentId = session.sessionId;
+			const currentFile = session.sessionFile!;
+			const holding = session.sessionManager.getLeafId();
+			if (!holding) throw new Error("Expected the outgoing session's last entry");
+			const before = (await fsp.readdir(sessionDir)).filter(name => name.endsWith(".jsonl")).sort();
+			const gate = gatedHook<boolean>();
+			const switching = session.switchSession(target.file, { onCwdChange: gate.hook });
+			let switched: boolean | undefined;
+			try {
+				await gate.reached;
+				const record = { customType: "task-launch-discarded", data: { agentId: "Worker" } };
+				expect(
+					await session.sessionManager.appendCustomEntriesToSession(currentId, currentFile, [record], {
+						holding: [holding],
+					}),
+				).toBe("appended");
+				const reread = await SessionManager.open(currentFile, sessionDir, session.sessionManager.getStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					expect(
+						reread
+							.getEntries()
+							.flatMap(entry =>
+								entry.type === "custom" && entry.customType === record.customType ? [entry.data] : [],
+							),
+					).toEqual([record.data]);
+				} finally {
+					await reread.close();
+				}
+				expect((await fsp.readdir(sessionDir)).filter(name => name.endsWith(".jsonl")).sort()).toEqual(before);
+				expect(isSessionLeaseHeld(currentId)).toBe(true);
+				expect(await probeOtherProcessClaim(temp, currentId, currentFile)).toBe("refused");
+			} finally {
+				gate.answer(commit);
+				switched = await switching;
+			}
+			expect(switched).toBe(commit);
+			expect(session.sessionId).toBe(commit ? target.id : currentId);
+			expect(session.sessionFile).toBe(commit ? target.file : currentFile);
+			expect(await probeOtherProcessClaim(temp, currentId, currentFile)).toBe(commit ? "claimed" : "refused");
+			await session.dispose();
+			sessions.pop();
+			expect(await probeOtherProcessClaim(temp, currentId, currentFile)).toBe("claimed");
+		}, 30_000);
+	}
+
 	it("keeps the lease across a same-session reload and releases it cleanly on dispose", async () => {
 		const temp = TempDir.createSync("@omp-switch-lease-reload-");
 		temps.push(temp);

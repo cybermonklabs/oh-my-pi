@@ -44,7 +44,7 @@ import {
 import { type CellTouchLog, openCellTouchLog } from "../touch-log";
 import type { FileChange } from "../../tools/file-changes";
 import { envPassthroughKey, resolveExplicitPythonRuntime } from "./runtime";
-import { ensurePyToolBridge, registerPyToolBridge } from "./tool-bridge";
+import { ensurePyToolBridge, type PyToolBridgeEntry, registerPyToolBridge } from "./tool-bridge";
 
 export type PythonKernelMode = "session" | "per-call";
 
@@ -136,6 +136,10 @@ export interface PythonExecutorOptions {
 	onReply?: (text: string) => void;
 	/** Each file the cell changed: its own file I/O and Python it started, `sh()` and `write()`. */
 	onFileChange?: (change: FileChange) => void;
+	/** Receives the subagents whose results the cell's bridged calls hand it. */
+	onAgentResults?: PyToolBridgeEntry["onAgentResults"];
+	/** The `eval` call the cell runs under ({@link PyToolBridgeEntry.spawnCallId}). */
+	spawnCallId?: string;
 	/** @internal Bridge session id, set by `executePython` before delegating. */
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */

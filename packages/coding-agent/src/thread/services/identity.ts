@@ -99,6 +99,7 @@ interface RefSnapshot {
 	readonly kind: AgentRef["kind"];
 	readonly parentId: AgentRef["parentId"];
 	readonly parentSessionKey: AgentRef["parentSessionKey"];
+	readonly ancestors: AgentRef["ancestors"];
 	readonly status: AgentRef["status"];
 	readonly session: AgentSessionHandle | null;
 	readonly sessionFile: string | null;
@@ -154,6 +155,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			kind: ref.kind,
 			parentId: ref.parentId,
 			parentSessionKey: ref.parentSessionKey,
+			ancestors: ref.ancestors,
 			status: ref.status,
 			session: ref.session,
 			sessionFile: ref.sessionFile,
@@ -180,7 +182,7 @@ function isWorkerRef(value: unknown): value is AgentRef {
 	return typeof value === "object" && value !== null && Reflect.get(value, kWorkerRef) === true;
 }
 
-/** Copy every snapshot field onto `ref` (generation is fixed per object). */
+/** Copy every snapshot field onto `ref` (generation and ancestors are fixed per object). */
 function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.displayName = snapshot.displayName;
 	ref.kind = snapshot.kind;
