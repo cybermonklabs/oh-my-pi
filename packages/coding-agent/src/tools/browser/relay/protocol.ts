@@ -66,7 +66,7 @@ export const EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
 /** Chrome's refusal of a debugger request while another extension's frame (a password manager's menu) is in the tab. */
 export const FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
 
-/** Chrome's refusal of `chrome.debugger.attach` on a tab whose debugger this same extension already holds. */
+/** Chrome's refusal when a debugger is already attached; the caller must check who owns it. */
 export const ALREADY_ATTACHED = /Another debugger is already attached/i;
 
 /** Hello capability of an extension that answers `findDownload` (it holds Chrome's `downloads` permission). */
