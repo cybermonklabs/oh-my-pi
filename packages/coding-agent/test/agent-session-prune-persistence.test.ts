@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { RESCUE_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core/compaction";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
@@ -26,6 +27,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestSession, disposeTestSessions, harnessDir, sonnet } from "./helpers/t-agent-session-7";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
 import { userMsg as user } from "./utilities";
 
 const BIG_CALL_ID = "call-big-useless";
@@ -409,5 +411,155 @@ describe("AgentSession per-turn prune persistence", () => {
 		expect(replayed).toContain("⇒ ok · 1 line");
 		expect(replayed).not.toContain("30 lines");
 		runtime.dispose();
+	});
+	describe("passes across compaction and reset boundaries", () => {
+		const fileBody = "export const value = 1;\n".repeat(200);
+		const readCall = (id: string) =>
+			assistantMessage([{ type: "toolCall", id, name: "read", arguments: { path: "src/a.ts" } }]);
+		const readResult = (id: string) => toolResult(id, "read", fileBody);
+
+		function compactAwayReadCall(
+			session: AgentSession,
+			manager: SessionManager,
+		): { callEntryId: string; keptId: string } {
+			const callEntryId = manager.appendMessage(readCall("call-kept"));
+			const keptId = manager.appendMessage(readResult("call-kept"));
+			manager.appendCompaction("Read src/a.ts.", undefined, keptId, 10_000);
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			return { callEntryId, keptId };
+		}
+		async function lookedUpCall(session: AgentSession, manager: SessionManager): Promise<WeakRef<object>> {
+			const { callEntryId } = compactAwayReadCall(session, manager);
+			await commitTurn(session, [say("Read it.")]);
+			const entry = manager.getEntry(callEntryId);
+			if (!entry) throw new Error("Expected summarized call");
+			return new WeakRef(entry);
+		}
+
+		it.each(["new", "resume", "branch", "dispose"] as const)(
+			"releases a summarized call cached by a stale pass on %s",
+			async ending => {
+				const { session, sessionManager } = setup();
+				const call = await lookedUpCall(session, sessionManager);
+				let ended: boolean;
+				if (ending === "new") ended = await session.newSession();
+				else if (ending === "dispose") {
+					await session.dispose();
+					ended = true;
+				} else if (ending === "branch") {
+					const prompt = sessionManager
+						.getBranch()
+						.find(entry => entry.type === "message" && entry.message.role === "user");
+					if (!prompt) throw new Error("Expected seeded prompt");
+					ended = !(await session.branch(prompt.id)).cancelled;
+				} else {
+					const manager = SessionManager.create(harnessDir().path(), harnessDir().join("other-sessions"));
+					manager.appendMessage(user("Another conversation."));
+					await manager.ensureOnDisk();
+					const file = manager.getSessionFile();
+					if (!file) throw new Error("Expected saved session");
+					await manager.close();
+					ended = await session.switchSession(file);
+				}
+				expect(ended).toBe(true);
+				expect(await collected(call, COLLECT_DEADLINE_MS)).toBe(true);
+			},
+			45_000,
+		);
+
+		it("releases the cached prefix even when new-session journal creation fails", async () => {
+			const { session, sessionManager } = setup();
+			const call = await lookedUpCall(session, sessionManager);
+			const failure = new Error("injected journal write failure");
+			const ensureOnDisk = vi.spyOn(sessionManager, "ensureOnDisk").mockRejectedValue(failure);
+			let outcome: unknown;
+			try {
+				outcome = await session.newSession().then(
+					() => "started",
+					(error: unknown) => error,
+				);
+			} finally {
+				ensureOnDisk.mockRestore();
+			}
+			expect(outcome).toBe(failure);
+			expect(sessionManager.getBranch()).toEqual([]);
+			expect(await collected(call, COLLECT_DEADLINE_MS)).toBe(true);
+		}, 45_000);
+
+		it("does not prune a pre-clear retained read when the same file is read after clear", async () => {
+			const { session, sessionManager } = setup();
+			const { keptId } = compactAwayReadCall(session, sessionManager);
+			await commitTurn(session, [say("Read it.")]);
+			expect(await session.resetSessionContext()).toBeDefined();
+			await commitTurn(session, [readCall("call-newer"), readResult("call-newer"), say("Read it again.")]);
+			const entry = sessionManager.getEntry(keptId);
+			const message = entry?.type === "message" ? entry.message : undefined;
+			expect(message).toMatchObject({ content: [{ type: "text", text: fileBody }] });
+			expect(message && "prunedAt" in message ? message.prunedAt : undefined).toBeUndefined();
+		}, 20_000);
+
+		function compactAcrossClear(session: AgentSession, manager: SessionManager, snapshotId: string): string {
+			manager.appendResetBoundary();
+			manager.appendMessage(readCall("call-live"));
+			const liveId = manager.appendMessage(readResult("call-live"));
+			manager.appendCompaction("Investigated the project.", undefined, "", 10_000, {
+				providerReplayThroughEntryId: snapshotId,
+				preserveData: {
+					anthropicCompaction: { provider: "anthropic", content: "Investigated the project.", signature: "sig" },
+				},
+			});
+			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "toolResult" && message.toolCallId === "call-live",
+				),
+			).toBe(true);
+			return liveId;
+		}
+		function storedResult(manager: SessionManager, id: string): ToolResultMessage {
+			const entry = manager.getEntry(id);
+			if (entry?.type !== "message" || entry.message.role !== "toolResult")
+				throw new Error("Expected stored result");
+			return entry.message;
+		}
+		it.each(["prune", "shake"] as const)(
+			"keeps a post-clear read in %s scope when native compaction crossed clear",
+			async pass => {
+				const { session, sessionManager } = setup();
+				const snapshotId = sessionManager.getLeafId();
+				if (!snapshotId) throw new Error("Expected seeded history");
+				const liveId = compactAcrossClear(session, sessionManager, snapshotId);
+				if (pass === "prune") {
+					await commitTurn(session, [readCall("call-newer"), readResult("call-newer"), say("Read it again.")]);
+					expect(storedResult(sessionManager, liveId).prunedAt).toBeDefined();
+				} else {
+					const result = await session.shake("elide", { config: RESCUE_SHAKE_CONFIG });
+					expect(result.toolResultsDropped).toBe(1);
+					expect(storedResult(sessionManager, liveId).content).not.toEqual([{ type: "text", text: fileBody }]);
+				}
+			},
+			10_000,
+		);
+		it("prunes a useless pre-clear result still sent after a native compaction crossed clear", async () => {
+			const { session, sessionManager } = setup();
+			const branch = sessionManager.getBranch();
+			const prompt = branch.find(entry => entry.type === "message" && entry.message.role === "user");
+			const grep = branch.find(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "toolResult" &&
+					entry.message.toolCallId === BIG_CALL_ID,
+			);
+			if (!prompt || !grep) throw new Error("Expected seeded prompt and result");
+			compactAcrossClear(session, sessionManager, prompt.id);
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "toolResult" && message.toolCallId === BIG_CALL_ID,
+				),
+			).toBe(true);
+			await commitTurn(session, [say("Moving on.")]);
+			expect(storedResult(sessionManager, grep.id).prunedAt).toBeDefined();
+			expect(storedResult(sessionManager, grep.id).content).toEqual([{ type: "text", text: USELESS_NOTICE }]);
+		}, 10_000);
 	});
 });

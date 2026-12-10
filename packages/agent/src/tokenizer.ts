@@ -26,6 +26,7 @@ import { isRecord, materializeString, stringifyDeepJson } from "@oh-my-pi/pi-uti
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isEstimateCacheable, messageEstimateVersion } from "./compaction/message-cache";
+import { wrapFileMention } from "./compaction/messages";
 import { base64ImageSize, estimateImageTokens, type ImageDetail, type ImageSize } from "./image-tokens";
 import type { AgentMessage } from "./types";
 
@@ -165,6 +166,8 @@ export interface TokenizerOptions {
 	 * reasoning or its signature. Default: true.
 	 */
 	nativeHistoryReplay?: boolean;
+	/** Text sent instead of each image or archive frame; unset charges its pixels. */
+	imagePlaceholder?: string;
 }
 
 /**
@@ -269,15 +272,20 @@ function messageCounterOptions(
 	encoding: natives.Encoding | null,
 	frameBilling: snapcompact.FrameBilling,
 	model: ModelIdentity | undefined,
+	imagePlaceholderTokens: number | undefined,
 ): natives.MessageCounterOptions {
 	return {
 		encoding: encoding ?? undefined,
 		estimate: testEnv,
-		// {@link Tokenizer.imageTokens} for an image block a request carries.
+		// Images blocked by the request's policy carry text instead of pixels.
 		image: image =>
-			isImageBlock(image) ? estimateImageTokens(base64ImageSize(image.data), image.detail, frameBilling.rule) : 0,
+			isImageBlock(image)
+				? (imagePlaceholderTokens ??
+					estimateImageTokens(base64ImageSize(image.data), image.detail, frameBilling.rule))
+				: 0,
 		// One snapcompact frame at the model's price for its pixel size; unreadable frames cost the ceiling.
 		frame: data => {
+			if (imagePlaceholderTokens !== undefined) return imagePlaceholderTokens;
 			const size = base64ImageSize(data);
 			return size ? snapcompact.frameTokens(frameBilling, size) : snapcompact.FRAME_TOKEN_ESTIMATE;
 		},
@@ -285,7 +293,7 @@ function messageCounterOptions(
 		demote: thinking => (model && thinking.trim() ? renderDemotedThinking(model.id, thinking) : undefined),
 		keepsThinking: signature => isLiteLLMThinkingSignature(signature) || replaysSignedReasoningText(signature),
 		// Arguments are any JSON, as deep as a transcript line holds; a bigint as its decimal string.
-		json: value => stringifyDeepJson(value, { bigintAsString: true }) ?? "null",
+		json: value => stringifyDeepJson(value, { bigintAsString: true, probeDepth: true }) ?? "null",
 	};
 }
 
@@ -346,7 +354,7 @@ interface MessageEstimate {
  * is fixed at construction, so a cached count can never straddle two
  * encodings. An `Agent` owns one for its active model (swapping the instance
  * when the model's encoding, image or thinking-replay pricing, replay
- * identity or native-history replay state changes); one-shot flows construct
+ * identity, native-history replay state or image placeholder changes); one-shot flows construct
  * their own for the model that will be billed. Gemini 4 Argon uses a
  * calibrated text estimate; models without a counter use o200k_base.
  */
@@ -375,6 +383,9 @@ export class Tokenizer {
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
 	readonly nativeHistoryReplay: boolean;
+	/** What the counted input carries in place of each image. */
+	readonly imagePlaceholder: string | undefined;
+	readonly #imagePlaceholderTokens: number | undefined;
 
 	/**
 	 * Prices one message off its JS object; the walk, the string reads and
@@ -443,7 +454,12 @@ export class Tokenizer {
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
-		this.#counter = createMessageCounter(messageCounterOptions(this.#encoding, this.#frameBilling, this.#model));
+		this.imagePlaceholder = options?.imagePlaceholder;
+		this.#imagePlaceholderTokens =
+			this.imagePlaceholder === undefined ? undefined : this.countTokens(this.imagePlaceholder);
+		this.#counter = createMessageCounter(
+			messageCounterOptions(this.#encoding, this.#frameBilling, this.#model, this.#imagePlaceholderTokens),
+		);
 	}
 
 	get encoding(): natives.Encoding | null {
@@ -571,6 +587,17 @@ export class Tokenizer {
 		return !dropsForeignReasoningPayload(message, reader);
 	}
 
+	/** Only an Anthropic Messages reader on the originating provider receives native server-tool blocks. */
+	#receivesServerToolBlocks(message: AssistantMessage): boolean {
+		const reader = this.#model;
+		return (
+			reader === undefined ||
+			(reader.api === "anthropic-messages" &&
+				message.api === "anthropic-messages" &&
+				message.provider === reader.provider)
+		);
+	}
+
 	/**
 	 * The replayed native Responses reasoning {@link countMessage} charges
 	 * across `messages`: the part of a count that changes with the reading
@@ -591,6 +618,27 @@ export class Tokenizer {
 	}
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
+		// The native app-role walk already counts executions and their exclusions. File mentions also carry wrappers.
+		const role: string = message.role;
+		if (role === "fileMention") {
+			let tokens = 0;
+			if (!("files" in message) || !Array.isArray(message.files)) return tokens;
+			const files: readonly unknown[] = message.files;
+			for (const file of files) {
+				if (!isRecord(file)) continue;
+				tokens += this.countTokens(
+					wrapFileMention(
+						typeof file.path === "string" ? file.path : "",
+						typeof file.content === "string" ? file.content : "",
+					),
+				);
+				if (isImageBlock(file.image)) {
+					tokens +=
+						this.#imagePlaceholderTokens ?? this.imageTokens(base64ImageSize(file.image.data), file.image.detail);
+				}
+			}
+			return tokens;
+		}
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
 		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);
@@ -683,7 +731,7 @@ export class Tokenizer {
 			thinking: dropsThinking ? natives.ThinkingReplay.Dropped : this.#thinkingReplay(message),
 			signatures: chargesPayload && !replaysPayload,
 			redacted: chargesPayload,
-			serverTools: !excludeEncryptedReasoning,
+			serverTools: !excludeEncryptedReasoning && this.#receivesServerToolBlocks(message),
 			reasoningTokens: replaysPayload ? replayed : 0,
 			// The visible text undercounts a native replay: the provider rebuilds
 			// the full reasoning from its signature, billed at the turn's output
@@ -778,7 +826,8 @@ export class Tokenizer {
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
 			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
+			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
+			options?.imagePlaceholder === this.imagePlaceholder
 		);
 	}
 }

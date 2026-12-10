@@ -738,6 +738,17 @@ export function activeBranch(
 	return leaf ? branchPath(leaf, byId) : [];
 }
 
+/**
+ * History after the latest /clear. A later compaction can retain an earlier tail;
+ * prune and shake resolve that case against the whole branch.
+ */
+export function entriesAfterLatestReset(branch: SessionEntry[]): SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[] {
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	return start === 0 ? branch : branch.slice(start);
+}
+
 /** Raw logical file entry after loaders strip any fixed-width title slot. */
 export type FileEntry = SessionHeader | SessionEntry;
 

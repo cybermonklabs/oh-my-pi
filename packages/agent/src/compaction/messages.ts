@@ -128,6 +128,11 @@ export function renderHandoffSummaryContext(summary: string): string {
 	return prompt.render(handoffSummaryContextPrompt, { summary });
 }
 
+/** The path and content wrapper an `@file` mention sends, shared with the token counter. */
+export function wrapFileMention(path: string, content: string): string {
+	return `<file path="${path}">${content ? `\n${content}\n` : "\n"}</file>`;
+}
+
 export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {
 	return {
 		role: "branchSummary",

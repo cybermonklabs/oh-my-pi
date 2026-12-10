@@ -700,7 +700,7 @@ import {
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
-import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
+import { kRequestImagePlaceholder, SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
 import type { AiuTotals } from "./aiu-billing";
 import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime";
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
@@ -4607,6 +4607,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
+			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			observedPromptCacheEntry: () => this.observedPromptCacheEntry(),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
@@ -6941,10 +6942,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#recovery.isClassifierRefusal(assistantMsg)) return;
 			if (isEmptyErrorTurn(assistantMsg)) return;
 			if (assistantMsg.stopReason !== "aborted" && assistantMsg.stopReason !== "error" && assistantMsg.usage) {
+				const requestImagePlaceholder = (
+					assistantMsg as AssistantMessage & { [kRequestImagePlaceholder]?: string | null }
+				)[kRequestImagePlaceholder];
 				assistantMsg.contextSnapshot = {
 					promptTokens: calculatePromptTokens(assistantMsg.usage),
 					...this.#stats.nonMessageSnapshot(),
 					compactionEpoch: this.#stats.compactionEpoch,
+					imagePlaceholder:
+						requestImagePlaceholder === undefined
+							? (this.agent.tokenizer.imagePlaceholder ?? null)
+							: requestImagePlaceholder,
 				};
 			}
 		}
@@ -9894,6 +9902,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifySessionChangeCallbacks(): void {
+		this.#maintenance?.clearPrefixToolCalls();
 		for (const callback of Array.from(this.#sessionChangeCallbacks)) {
 			try {
 				callback();
@@ -10444,6 +10453,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session manager keeps its entries: a close the store refused holds them for a later send.
 	 */
 	#releaseRetainedSessionMemory(options: { keepTranscript?: boolean } = {}): void {
+		this.#maintenance.clearPrefixToolCalls();
 		this.#releaseQueuedInputReservations();
 		this.agent.reset();
 		this.#prunedTerminalFailure = undefined;
@@ -10562,6 +10572,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// calls, and error state. agent.reset() keeps the model and system prompt.
 		this.#releaseQueuedInputReservations();
 		this.agent.reset();
+		this.#maintenance.clearPrefixToolCalls();
 		this.#prunedTerminalFailure = undefined;
 		// The cleared context is a new transcript: pending IRC and asides belong to the old one,
 		// just like records still awaiting normalization or a wake.
@@ -18392,6 +18403,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				this.#releaseQueuedInputReservations();
 				this.agent.reset();
+				this.#maintenance.clearPrefixToolCalls();
 				this.#prunedTerminalFailure = undefined;
 				this.tokenRate.reset();
 				if (options?.drop && previousSessionFile) {

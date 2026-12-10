@@ -37,6 +37,7 @@
 - Added `isCreditBalanceTooLow` and `calculateCreditBalanceBackoffMs` for Anthropic's empty-prepaid-balance rejection, and `parseHttpErrorBody` and `httpErrorReason` for reading a provider's `<status> <JSON body>` error ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 - Added `errorDisplayText`, `editErrorText`, `clearErrorText` and `errorRetryHeaders`, header-delay inputs to retry classification and timing helpers, and `retryAfterMs` to `RotateCredentialOptions` ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 - `AIError.Flag.Connection` marks a failure that died on the wire with no HTTP status and no capacity signal — a cut stream, a closed socket, a truncated chunked transfer — so callers can tell it apart from a 429, a 529 or an overload
+- Added `ContextSnapshot.imagePlaceholder` and replay-projection helpers for context counts that follow the request's image, credential and history policies.
 
 ### Changed
 
@@ -47,6 +48,7 @@
 
 ### Fixed
 
+- Transcript rendering handles deeply nested tool arguments in JSON, Python-literal and Gemma formats without a call-stack overflow.
 - A request to Anthropic whose conversation holds a tool call with arguments nested between about 22,500 and 40,000 levels deep is sent instead of failing with `Maximum call stack size exceeded` (past 40,000 the request body's own JSON writer still stops), and a frozen fallback-credit request holding one past about 16,000 levels is redeemed under `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`
 - A request to Anthropic keeps a tool call's `__proto__` argument key when it replaces a lone surrogate in another string of the same object, where it dropped that key from the request
 - A rate limit the Anthropic API reports in its stream (an `error` event of type `rate_limit_error`) is sent again only by the caller's retry, one request per attempt, instead of first by the provider's own backoff against the same per-minute limit

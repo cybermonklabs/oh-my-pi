@@ -29,6 +29,8 @@ import {
 	COMPACTION_RECOVERY_BAND,
 	compact,
 	compactionContextTokens,
+	compactionKeptStart,
+	findTranscriptUsageAnchor,
 	countResponsesHistoryTokens,
 	createCompactionSummaryMessage,
 	DEFAULT_SHAKE_CONFIG,
@@ -58,7 +60,7 @@ import {
 	pruneToolOutputs,
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
-import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
+import { PrefixToolCallCache, type ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -72,6 +74,7 @@ import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { isSameModelTurn } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { getHeadersFromError, getRetryAfterMsFromHeaders } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
@@ -139,11 +142,12 @@ import {
 	pendingRetainedPromptsBlock,
 	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
-import type { CompactionEntry, SessionEntry } from "./session-entries";
+import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import type { HandoffGenerationOptions } from "./session-handoff";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
 import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
+import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData } from "./tool-result-prunes";
@@ -379,6 +383,30 @@ function elidePatches(items: readonly { region: ShakeRegion }[]): EntryPatch[] {
 		}
 	}
 	return [...patches.values()];
+}
+
+interface PassHistory<Entries extends readonly SessionEntry[]> {
+	entries: Entries;
+	keepBoundaryId: string | undefined;
+}
+
+/**
+ * Passes read the history after /clear unless a later compaction retained a tail before it.
+ * Resolve against the whole branch: a sliced history can omit the entry a compaction names.
+ */
+function historyAfterLatestReset(branch: SessionEntry[]): PassHistory<SessionEntry[]>;
+function historyAfterLatestReset(branch: readonly SessionEntry[]): PassHistory<readonly SessionEntry[]>;
+function historyAfterLatestReset(branch: readonly SessionEntry[]): PassHistory<readonly SessionEntry[]> {
+	const entries = entriesAfterLatestReset(branch);
+	const start = branch.length - entries.length;
+	for (let index = branch.length - 1; index >= start; index--) {
+		const entry = branch[index];
+		if (entry.type !== "compaction") continue;
+		const keptStart = compactionKeptStart(branch, entry, index);
+		if (keptStart > start) return { entries, keepBoundaryId: entry.firstKeptEntryId };
+		return { entries: keptStart < start ? branch.slice(keptStart) : entries, keepBoundaryId: undefined };
+	}
+	return { entries, keepBoundaryId: undefined };
 }
 
 /** A terminal payload rejection may be byte-sized history or irreducible media, not necessarily token overflow. */
@@ -700,6 +728,7 @@ export interface SessionMaintenanceHost {
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined;
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
+	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined;
 	/** The prompt cache entry the next request would read (`AgentSession.getPromptCacheStatus`'s entry). */
 	observedPromptCacheEntry(): ObservedPromptCacheEntry | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
@@ -820,6 +849,7 @@ type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
+	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
@@ -971,6 +1001,11 @@ export class SessionMaintenance {
 		this.#host = host;
 	}
 
+	/** Release the prefix index when its session history is replaced or released. */
+	clearPrefixToolCalls(): void {
+		this.#prefixToolCalls.clear();
+	}
+
 	/** Experimental rollover is safe only when the current effective tool surface can recover its state. */
 	#usesExperimentalContextManagement(): boolean {
 		return (
@@ -1107,8 +1142,9 @@ export class SessionMaintenance {
 	}
 
 	#pruneToolOutputs(): { prunedCount: number; tokensSaved: number } | undefined {
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
+			this.#host.sessionManager.getBranchView(),
+		);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -1120,6 +1156,7 @@ export class SessionMaintenance {
 				// Cache-stable boundary: never re-write the warm, already-sent prefix
 				// (deep stale/age victims) or summarized-away entries every turn.
 				keepBoundaryId,
+				prefixToolCalls: this.#prefixToolCalls,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				cacheWarmSuffixTokens: model?.thinking?.prefixBinding === true ? 0 : PRUNE_CACHE_WARM_SUFFIX_TOKENS,
 				cacheLookbackPositions: model ? resolvePromptCacheLookback(model) : undefined,
@@ -1149,8 +1186,9 @@ export class SessionMaintenance {
 	#pruneStaleToolResults(): { prunedCount: number; tokensSaved: number } | undefined {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const { entries: branchEntries, keepBoundaryId } = historyAfterLatestReset(
+			this.#host.sessionManager.getBranchView(),
+		);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -1164,6 +1202,7 @@ export class SessionMaintenance {
 				// Never re-write summarized-away entries; only flush the whole sent
 				// region once the cache is genuinely cold (idle exceeds the 1h TTL).
 				keepBoundaryId,
+				prefixToolCalls: this.#prefixToolCalls,
 				idleFlushMs: PRUNE_IDLE_FLUSH_MS,
 				// Prefix-bound thinking cannot survive rewrites inside a warm provider prefix.
 				suffixTokenLimit: model?.thinking?.prefixBinding === true ? 0 : undefined,
@@ -1405,15 +1444,17 @@ export class SessionMaintenance {
 		assertCurrent();
 		const branchEntries = this.#host.sessionManager.getBranch();
 		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const sent = historyAfterLatestReset(branchEntries);
 		const config = this.#withPlanProtection({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
 			// Skip entries summarized away by the latest compaction — shaking them
 			// only churns persisted history with no prompt/cache effect. The cut is
 			// unconditional on the wire (see `buildSessionContext`), so a compaction
 			// the active model cannot replay still hides its prefix from the prompt.
-			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			keepBoundaryId: sent.keepBoundaryId,
+			prefixToolCalls: this.#prefixToolCalls,
 		});
-		let regions = collectShakeRegions(branchEntries, this.#tokenizer, config);
+		let regions = collectShakeRegions(sent.entries, this.#tokenizer, config);
 		if (opts.toolResultsOnly) regions = regions.filter(region => region.kind === "toolResult");
 		if (regions.length === 0) {
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
@@ -5299,21 +5340,14 @@ export class SessionMaintenance {
 		);
 		const messages = this.#host.messages();
 		const activeExcludedMessage = excludedMessage && messages.includes(excludedMessage) ? excludedMessage : undefined;
-		// Provider usage describes the active model's last request, so the failed
-		// turn comes off it at the active model's count. The local floor counts
-		// what `model` itself would be sent: another reader drops the active
-		// model's natively replayed reasoning, a cold session drops its own, and
-		// a reader of text in place of frames gets each archive as text.
-		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
+		// A candidate counts its own image and replay policy, not the active model's provider usage.
 		const tokenizerOptions = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
+			imagePlaceholder: this.#host.agent.imagePlaceholderFor(model),
 		};
 		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
 			? this.#tokenizer
 			: new Tokenizer(model, tokenizerOptions);
-		const storedExcludedTokens = activeExcludedMessage
-			? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
-			: 0;
 		const branch = this.#host.sessionManager.getBranch();
 		if (
 			this.#model &&
@@ -5341,36 +5375,38 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
-					excludeEncryptedReasoning: true,
-				});
+				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model));
 			return readerTokens <= fitBudget;
 		}
-		// Provider usage, with the anchor turn's own output that `getContextUsage`
-		// adds to it, carries the reasoning the active model's next request
-		// replays, so it moves into `model`'s domain by the difference in replayed
-		// reasoning over the retained turns; the local floor below still bounds it.
-		let replayedReasoningShift = 0;
-		if (tokenizer !== this.#tokenizer) {
-			const retained = activeExcludedMessage ? messages.filter(m => m !== activeExcludedMessage) : messages;
-			replayedReasoningShift =
-				tokenizer.replayedReasoningTokens(retained) - this.#tokenizer.replayedReasoningTokens(retained);
+		const anchor = findTranscriptUsageAnchor(messages);
+		const usageDescribesModel =
+			this.#model?.api === model.api &&
+			modelsAreEqual(this.#model, model) &&
+			(!anchor || isSameModelTurn(anchor.message, model));
+		const readerMessages = this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model);
+		if (!usageDescribesModel) {
+			// Without usage for this reader, include native content too: its local floor intentionally omits it.
+			const readerTokens =
+				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
+				tokenizer.countMessages(readerMessages) -
+				(activeExcludedMessage ? tokenizer.countMessage(activeExcludedMessage) : 0);
+			return readerTokens <= fitBudget;
 		}
+		const answer = this.#host.getContextAnswer({ tokenizer, model, excludedMessage: activeExcludedMessage });
+		const providerExcludedTokens =
+			activeExcludedMessage && activeExcludedMessage !== answer?.message
+				? this.#tokenizer.countMessage(activeExcludedMessage)
+				: 0;
+		const usageTokens =
+			(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
+			providerExcludedTokens +
+			(answer ? answer.readerTokens - answer.tokens : 0);
 		const residualTokens = compactionContextTokens(
-			Math.max(
-				0,
-				(this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) -
-					providerExcludedTokens +
-					replayedReasoningShift,
-			),
-			Math.max(
-				0,
-				this.#estimateStoredContextTokens(
-					[],
-					tokenizer,
-					this.#messagesAsRead(messages, this.#host.sessionManager.getBranchView(), model),
-				) - storedExcludedTokens,
-			),
+			usageTokens,
+			this.#estimateStoredContextTokens([], tokenizer, readerMessages) -
+				(activeExcludedMessage
+					? tokenizer.countMessage(activeExcludedMessage, { excludeEncryptedReasoning: true })
+					: 0),
 		);
 		return residualTokens <= fitBudget;
 	}

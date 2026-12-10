@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { type AgentTool, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -115,6 +118,250 @@ describe("AgentSession session stats", () => {
 		const tokens = 120_000 + session.agent.tokenizer.countMessage(assistantMessage);
 		expect(directUsage).toEqual({ tokens, contextWindow, percent: (tokens / contextWindow) * 100 });
 		expect(session.getSessionStats().contextUsage).toEqual(directUsage);
+	});
+
+	it.each([
+		{ label: "adds the latest answer", override: {}, expected: undefined },
+		{ label: "caps generated output", override: { output: 100, totalTokens: 10_100 }, expected: 10_100 },
+		{ label: "does not add output to context occupancy", override: { contextTokens: 12_000 }, expected: 12_000 },
+		{
+			label: "does not add output to total-only usage",
+			override: { input: 0, output: 100, totalTokens: 10_100 },
+			expected: 10_100,
+		},
+	])("$label", ({ override, expected }) => {
+		const answer = reply("Move the table, then backfill its rows in batches. ".repeat(200), {
+			usage: usage(10_000, 5_000, override),
+			timestamp: 2,
+		});
+		const { session, agent } = createTestSession({
+			sessionManager: seeded([{ role: "user", content: "Write the migration plan.", timestamp: 1 }, answer]),
+		});
+		expect(session.getContextUsage()?.tokens).toBe(expected ?? 10_000 + agent.tokenizer.countMessage(answer));
+	});
+
+	describe("the anchor answer as the next request replays it", () => {
+		const claude = getBundledModel("anthropic", "claude-opus-5-5");
+		const bedrock = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
+		const ask: Message = { role: "user", content: "Find the call sites.", timestamp: 1 };
+		const thinking = {
+			type: "thinking",
+			thinking: "Check the call sites first.",
+			thinkingSignature: "s".repeat(4_000),
+		} as const;
+		const content: AssistantMessage["content"] = [
+			thinking,
+			{ type: "text", text: "Reading the file first." },
+			{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
+		];
+		const read = toolResult("call-1", "export const a = 1;");
+		const turn = (
+			target: Model,
+			blocks: AssistantMessage["content"] = content,
+			stopReason: AssistantMessage["stopReason"] = "stop",
+			timestamp = 2,
+		): AssistantMessage =>
+			reply("", {
+				api: target.api,
+				provider: target.provider,
+				model: target.id,
+				content: blocks,
+				stopReason,
+				timestamp,
+				usage: usage(10_000, 3_000),
+			});
+
+		it.each([
+			{ label: "latest Claude API reasoning", target: claude, live: false, reasoning: true },
+			{ label: "live Claude API anchor", target: claude, live: true, reasoning: true },
+			{ label: "Bedrock strips abandoned signatures", target: bedrock, live: false, reasoning: false },
+		])("$label", ({ target, live, reasoning }) => {
+			const answer = turn(target);
+			const messages = [ask, answer, read];
+			const { session, agent } = createTestSession({
+				model: target,
+				sessionManager: live ? SessionManager.inMemory() : seeded(messages),
+				messages,
+			});
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 +
+					(reasoning ? 3_000 : agent.tokenizer.countMessage(answer, { excludeEncryptedReasoning: true })) +
+					agent.tokenizer.countMessage(read),
+			);
+		});
+		it("adds no answer for truncated thinking-only content", () => {
+			const { session } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, turn(claude, [thinking], "length")]),
+			});
+			expect(session.getContextUsage()?.tokens).toBe(10_000);
+		});
+		it("counts an anchor followed by a surviving aborted turn as an older turn", () => {
+			const answer = turn(claude);
+			const interrupted = turn(claude, [{ type: "text", text: "Opening a.ts" }], "aborted", 4);
+			const messages = [ask, answer, read, interrupted];
+			const { session, agent } = createTestSession({ model: claude, sessionManager: seeded(messages), messages });
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 +
+					agent.tokenizer.countMessage(answer, { excludeEncryptedReasoning: true }) +
+					agent.tokenizer.countMessages([read, interrupted]),
+			);
+		});
+		it("counts the transcript copy when the stored anchor matches only by timestamp", () => {
+			const stored = turn(claude, [{ type: "text", text: "Move the table. ".repeat(100) }]);
+			const transcribed = { ...stored, content: [{ type: "text" as const, text: "Move the table." }] };
+			const { session, agent } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, stored]),
+				messages: [ask, transcribed],
+			});
+			expect(session.getContextUsage()?.tokens).toBe(10_000 + agent.tokenizer.countMessage(transcribed));
+		});
+		it("does not count malformed calls dropped by replay", () => {
+			const text = { type: "text", text: "Writing the plan." } as const;
+			const answer = turn(
+				claude,
+				[
+					text,
+					{ type: "toolCall", id: "", name: "write", arguments: { path: "plan.md", content: "x".repeat(8_000) } },
+				],
+				"toolUse",
+			);
+			const { session, agent } = createTestSession({ model: claude, sessionManager: seeded([ask, answer]) });
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 + agent.tokenizer.countMessage(turn(claude, [text], "toolUse")),
+			);
+		});
+
+		it.each([claude, bedrock])(
+			"counts server results outside the generated-output cap only for their provider: $provider",
+			target => {
+				const answer = turn(claude, [
+					{
+						type: "anthropicServerTool",
+						block: {
+							type: "server_tool_use",
+							id: "srvtoolu_1",
+							name: "web_search",
+							input: { query: "call sites" },
+						},
+					},
+					{
+						type: "anthropicServerTool",
+						block: {
+							type: "web_search_tool_result",
+							tool_use_id: "srvtoolu_1",
+							content: [
+								{
+									type: "web_search_result",
+									url: "https://example.com/a.ts",
+									title: "a.ts",
+									encrypted_content: "e".repeat(10_000),
+								},
+							],
+						},
+					},
+					{ type: "text", text: "The call sites are in a.ts." },
+				]);
+				answer.usage = usage(10_000, target === claude ? 300 : 3_000);
+				const { session, agent } = createTestSession({ model: target, sessionManager: seeded([ask, answer]) });
+				const visible = agent.tokenizer.countMessage(answer, { excludeEncryptedReasoning: true });
+				const search = new Tokenizer(claude).countMessage(answer) - visible;
+				expect(search).toBeGreaterThan(2_000);
+				expect(session.getContextUsage()?.tokens).toBe(10_000 + visible + (target === claude ? search : 0));
+			},
+		);
+
+		it.each([
+			[10, false],
+			[3, true],
+		] as const)("respects prefix binding for a rewrite at %i", (prunedAt, keepsThinking) => {
+			expect(claude.thinking?.prefixBinding).toBe(true);
+			const earlier = turn(
+				claude,
+				[{ type: "toolCall", id: "call-0", name: "read", arguments: { path: "b.ts" } }],
+				"toolUse",
+			);
+			const pruned = toolResult("call-0", "[pruned]", { prunedAt });
+			const answer = turn(claude, content, "stop", 4);
+			const result = { ...read, timestamp: 5 };
+			const { session, agent } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, earlier, pruned, answer, result]),
+			});
+			const visible = agent.tokenizer.countMessage({
+				...answer,
+				content: answer.content.filter(block => block.type !== "thinking"),
+			});
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 + (keepsThinking ? 3_000 : visible) + agent.tokenizer.countMessage(result),
+			);
+		});
+
+		it.each(["writer", "other"] as const)(
+			"respects the session credential %s when counting bound reasoning",
+			async account => {
+				const storage = await AuthStorage.create(":memory:");
+				onDispose(() => storage.close());
+				const envKeys = ["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"] as const;
+				const saved = envKeys.map(key => [key, process.env[key]] as const);
+				for (const key of envKeys) delete process.env[key];
+				try {
+					for (const name of ["writer", "other"])
+						await storage.credentials.upsert("anthropic", {
+							type: "oauth",
+							access: `access-${name}`,
+							refresh: `refresh-${name}`,
+							expires: Date.now() + 60_000,
+							accountId: `account-${name}`,
+							email: `${name}@example.com`,
+						});
+					const accounts = storage.oauth.accounts("anthropic");
+					const credentialId = (name: string) => {
+						const found = accounts.find(candidate => candidate.accountId === `account-${name}`);
+						if (!found) throw new Error(`Expected ${name} account`);
+						return found.credentialId;
+					};
+					const answer = { ...turn(claude), credentialId: credentialId("writer") };
+					const { session, agent } = createTestSession({
+						model: claude,
+						sessionManager: seeded([ask, answer, read]),
+						registry: { authStorage: storage, modelRegistry: new ModelRegistry(storage) },
+					});
+					const sessionId = agent.sessionId;
+					if (!sessionId) throw new Error("Expected provider session id");
+					expect(storage.sessions.pin("anthropic", sessionId, credentialId(account))).toBe(true);
+					const visible = agent.tokenizer.countMessage({
+						...answer,
+						content: answer.content.filter(block => block.type !== "thinking"),
+					});
+					expect(session.getContextUsage()?.tokens).toBe(
+						10_000 + (account === "writer" ? 3_000 : visible) + agent.tokenizer.countMessage(read),
+					);
+				} finally {
+					for (const [key, value] of saved) {
+						if (value === undefined) delete process.env[key];
+						else process.env[key] = value;
+					}
+				}
+			},
+		);
+
+		it.each([true, false])("counts credential-shaped text under the request redaction policy: %p", secrets => {
+			const token = `ghp_${"Ab1".repeat(12)}`;
+			const text = `Export GITHUB_TOKEN=${token}, then rerun the release. `.repeat(20);
+			const answer = turn(claude, [{ type: "text", text }]);
+			const { session, agent } = createTestSession({
+				model: claude,
+				sessionManager: seeded([ask, answer]),
+				settings: { "secrets.enabled": secrets ? "on" : "off" },
+			});
+			const sent = secrets ? withCredentialRedaction(true, () => redactSensitiveCredentials(text)) : text;
+			expect(sent !== text).toBe(secrets);
+			expect(session.getContextUsage()?.tokens).toBe(
+				10_000 + agent.tokenizer.countMessage({ ...answer, content: [{ type: "text", text: sent }] }),
+			);
+		});
 	});
 
 	it("treats legacy assistant messages without usage as zero-cost history", async () => {

@@ -13,6 +13,7 @@ import {
 	getToolResultMessage,
 	isProtectedToolResult,
 	isSkillReadToolResult,
+	type PrefixToolCallCache,
 	type ProtectedToolMatcher,
 	resolveBoundaryIndex,
 	SentToolCalls,
@@ -66,6 +67,8 @@ export interface PruneConfig extends CacheLookbackConfig {
 	 * whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/** Session-owned index of calls before the compaction boundary. */
+	prefixToolCalls?: PrefixToolCallCache;
 	/**
 	 * Prompt-cache guard. When set, a tool result whose all-message suffix
 	 * (tokens of every message after it) EXCEEDS this is part of the warm,
@@ -204,6 +207,8 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * Undefined = no compaction (the whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/** Session-owned index of calls before the compaction boundary. */
+	prefixToolCalls?: PrefixToolCallCache;
 	/** Tool-result protection matchers (same contract as {@link PruneConfig.protectedTools}). */
 	protectedTools: ProtectedToolMatcher[];
 }
@@ -444,7 +449,7 @@ export function pruneSupersededToolResults(
 	if (isAppendOnlyModel(config.model)) return NOTHING_PRUNED;
 
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const candidates = config.supersedeKey
 		? collectSupersededResults(
 				entries,
@@ -541,7 +546,7 @@ export function pruneToolOutputs(
 	// Entries before the compaction boundary are summarized away (never sent)
 	// and are never prune candidates, so no pass below walks them.
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const supersededMessages = config.supersedeKey
 		? new Set(
 				collectSupersededResults(

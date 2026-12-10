@@ -62,7 +62,7 @@ import {
 	invalidateMessageCache,
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
-import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import { INPUT_THINKING_OWNER, type InputThinkingOwner } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -1308,24 +1308,28 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 			// through `user`, the only Responses content slot that legitimately accepts
 			// `input_image` (Codex chatgpt.com /codex/responses rejects everything else
 			// with `Invalid value: 'input_image'`, #3443).
-			const wrap = (file: FileMentionMessage["files"][number]): string => {
-				const inner = file.content ? `\n${file.content}\n` : "\n";
-				return `<file path="${file.path}">${inner}</file>`;
-			};
 			const textFiles = m.files.filter(file => !file.image);
 			const imageFiles = m.files.filter(file => file.image);
 			const out: Message[] = [];
 			if (textFiles.length > 0) {
 				out.push({
 					role: "developer",
-					content: [{ type: "text" as const, text: textFiles.map(wrap).join("\n") }],
+					content: [
+						{
+							type: "text" as const,
+							text: textFiles.map(file => wrapFileMention(file.path, file.content)).join("\n"),
+						},
+					],
 					attribution: "user",
 					timestamp: m.timestamp,
 				});
 			}
 			if (imageFiles.length > 0) {
 				const content: (TextContent | ImageContent)[] = [
-					{ type: "text" as const, text: imageFiles.map(wrap).join("\n") },
+					{
+						type: "text" as const,
+						text: imageFiles.map(file => wrapFileMention(file.path, file.content)).join("\n"),
+					},
 				];
 				for (const file of imageFiles) {
 					if (file.image) content.push(file.image);

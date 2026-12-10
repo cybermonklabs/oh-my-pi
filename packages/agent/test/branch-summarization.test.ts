@@ -1,12 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
+	type ConvertToLlm,
+	defaultConvertToLlm,
 	type GenerateBranchSummaryOptions,
 	generateBranchSummary,
 	prepareBranchEntries,
 	type SessionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createAssistantMessage } from "./helpers";
@@ -70,6 +72,26 @@ const summarize = (entries: SessionEntry[], options: Partial<GenerateBranchSumma
 		signal: new AbortController().signal,
 		...options,
 	});
+
+/** Capture exactly the conversation text the request sends, excluding its fixed prompt framing. */
+async function sentConversation(entries: SessionEntry[], budget: number, convertToLlm?: ConvertToLlm): Promise<string> {
+	let conversation = "";
+	await summarize(entries, {
+		model: { ...MODEL, contextWindow: budget + 1_000 },
+		reserveTokens: 1_000,
+		convertToLlm,
+		completeImpl: async (_model, ctx) => {
+			const [request] = ctx.messages;
+			const text =
+				request?.role === "user" && typeof request.content !== "string"
+					? request.content.map(block => (block.type === "text" ? block.text : "")).join("")
+					: "";
+			conversation = text.slice("<conversation>\n".length, text.indexOf("\n</conversation>\n\n"));
+			return summaryReply(MODEL);
+		},
+	});
+	return conversation;
+}
 
 describe("branch summarization", () => {
 	test("includes informative tool results and drops useless ones", async () => {
@@ -148,6 +170,102 @@ describe("branch summarization", () => {
 		const { messages } = prepareBranchEntries(entries, new Tokenizer(), 700);
 		expect(messages.some(m => m.role === "toolResult")).toBe(true);
 	});
+
+	test("budgets an image as the description the summary request carries in its place", async () => {
+		const description = `<image path="screenshot.png">${"Each line reports a passing test. ".repeat(100)}</image>`;
+		const screenshot: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
+		const entries = chain(user(`OLDER_BRANCH_FACT_20834 ${"context ".repeat(200)}`), {
+			role: "user",
+			content: [{ type: "text", text: "What does this show?" }, screenshot],
+			timestamp: 1,
+		});
+		const describeImages: ConvertToLlm = rows =>
+			defaultConvertToLlm(rows).map(message => {
+				if (message.role !== "user" || typeof message.content === "string") return message;
+				return {
+					...message,
+					content: message.content.map(block =>
+						block.type === "image" ? { type: "text" as const, text: description } : block,
+					),
+				};
+			});
+		const described = await sentConversation(entries, 1_000, describeImages);
+		expect(described).toContain("Each line reports a passing test.");
+		expect(described).not.toContain("OLDER_BRANCH_FACT_20834");
+		expect(await sentConversation(entries, 1_000, defaultConvertToLlm)).toContain("OLDER_BRANCH_FACT_20834");
+	}, 15_000);
+
+	test("drops oldest rows until their joint conversion fits", async () => {
+		const notice = `CALL_ENDED_NOTICE ${"The voice call has ended. ".repeat(120)}`;
+		const convertWithNotice: ConvertToLlm = rows => {
+			let open = false;
+			return defaultConvertToLlm(rows).flatMap(message => {
+				if (message.role !== "user" || typeof message.content !== "string") return [message];
+				if (message.content === "CALL_OPENED") open = true;
+				if (message.content !== "CALL_CLOSED") return [message];
+				const closes = open;
+				open = false;
+				return closes ? [{ ...message, content: notice }] : [];
+			});
+		};
+		const entries = chain(
+			user(`OLDER_BRANCH_FACT_20834 ${"context ".repeat(200)}`),
+			user("CALL_OPENED"),
+			user("CALL_CLOSED"),
+		);
+		const sent = await sentConversation(entries, 1_000, convertWithNotice);
+		expect(sent).toContain("CALL_ENDED_NOTICE");
+		expect(sent).not.toContain("OLDER_BRANCH_FACT_20834");
+		expect(new Tokenizer(MODEL).countTokens(sent)).toBeLessThanOrEqual(1_000);
+		const withoutNotice: ConvertToLlm = rows =>
+			defaultConvertToLlm(rows).filter(message => message.role !== "user" || message.content !== "CALL_CLOSED");
+		expect(await sentConversation(entries, 1_000, withoutNotice)).toContain("OLDER_BRANCH_FACT_20834");
+	}, 15_000);
+
+	test("budgets turn labels and separators in a transcript of short rows", async () => {
+		const entries = chain(...Array.from({ length: 300 }, (_, index) => user(`R${index}`)));
+		const sent = await sentConversation(entries, 400);
+		expect(new Tokenizer(MODEL).countTokens(sent)).toBeLessThanOrEqual(400);
+		expect(sent).toContain("R299");
+	}, 15_000);
+
+	test("keeps a row shortened only beside its newer interruption marker", async () => {
+		const marker = "interrupted-thinking";
+		const stripBeforeMarker: ConvertToLlm = rows =>
+			defaultConvertToLlm(
+				rows.flatMap((row, index): AgentMessage[] => {
+					if (row.role === "custom" && row.customType === marker) return [];
+					const next = rows[index + 1];
+					if (row.role !== "assistant" || next?.role !== "custom" || next.customType !== marker) return [row];
+					return [{ ...row, content: row.content.filter(block => block.type !== "thinking") }];
+				}),
+			);
+		const entries = chain(
+			user("OLDER_BRANCH_FACT_20892"),
+			createAssistantMessage(
+				[
+					{ type: "text", text: "VISIBLE_ANSWER_20892" },
+					{ type: "thinking", thinking: "Unfinished reasoning. ".repeat(300) },
+				],
+				"aborted",
+			),
+		);
+		entries.push({
+			type: "custom_message",
+			id: "marker",
+			parentId: entries[1].id,
+			timestamp: new Date(2).toISOString(),
+			customType: marker,
+			content: "The reasoning above was interrupted.",
+			display: false,
+		});
+		const sent = await sentConversation(entries, 1_000, stripBeforeMarker);
+		expect(sent).toContain("VISIBLE_ANSWER_20892");
+		expect(sent).toContain("OLDER_BRANCH_FACT_20892");
+		expect(await sentConversation(entries.slice(0, 2), 1_000, stripBeforeMarker)).not.toContain(
+			"VISIBLE_ANSWER_20892",
+		);
+	}, 15_000);
 
 	// Contract: the summarizer receives the branch as plain text, so a Codex turn's native
 	// reasoning, charged at its reported tokens when the same model replays it, never takes
