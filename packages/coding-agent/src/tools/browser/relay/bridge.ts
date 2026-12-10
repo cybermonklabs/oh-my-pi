@@ -3249,8 +3249,7 @@ export class RelayBridge {
 		for (;;) {
 			const refused = this.#refusal(auth);
 			if (refused) return refusedOutcome(refused);
-			// The extension emits the detach echo before resolving the RPC. Waiting prevents an attach racing this
-			// object's release, or a detach another object of the key committed.
+			// Wait until this object's release and the key's committed detach settle.
 			const wait = tab.detaching ?? this.#keys.get(tab.tabKey)?.committed?.settled.promise;
 			if (!wait) break;
 			await wait;
