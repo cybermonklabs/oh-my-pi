@@ -1,0 +1,124 @@
+# One-use proof tooling, not a release member or a permanent CI lane.
+# A workflow-only child of SOURCE_SHA: it runs only on a push to the verify
+# branch below, checks out SOURCE_SHA's own tree, and compiles and lints
+# omp-builtins on Darwin, where the macOS-only chmod path of extras.rs
+# (`lacks_option`) builds. No source, test or config edits, no skips.
+name: Builtins E2BIG Darwin proof
+run-name: Builtins E2BIG Darwin proof at 8651e2d97799
+
+"on":
+  push:
+    branches: [verify/builtins-e2big-darwin-8651e2d9]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: builtins-e2big-darwin-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  SOURCE_SHA: 8651e2d97799309de901876f5fc4aef9085dc695
+  SOURCE_TREE: a709b883e7b44e08b19e7e14bf7a599791ac5d9e
+  SOURCE_PARENT: bfc3e7bce426cb3828a1480fea3e7fa84d66321b
+  PROOF_BRANCH: verify/builtins-e2big-darwin-8651e2d9
+  RUST_CHANNEL: nightly-2026-11-08
+  NEXTEST_VERSION: "0.9.149"
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+
+jobs:
+  builtins_darwin:
+    name: omp-builtins rustfmt, clippy feature sets and exec-line tests on Darwin
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify the one-use trigger
+        run: |
+          echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF run_id=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/$PROOF_BRANCH"
+
+      - name: Check out SOURCE_SHA rather than the workflow commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: cybermonklabs/oh-my-pi
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Record and verify the exact source binding
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          git show -s --format='commit=%H%ntree=%T%nparents=%P' HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test "$(git show -s --format=%P HEAD)" = "$SOURCE_PARENT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test "$WORKFLOW_SHA" != "$SOURCE_SHA"
+
+      - name: Record the Darwin runner
+        run: |
+          uname -a
+          /usr/bin/sw_vers
+          test "$RUNNER_OS" = macOS
+          test "$(uname -s)" = Darwin
+
+      - name: Install the source toolchain's exact channel
+        run: |
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test "$channel" = "$RUST_CHANNEL"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+
+      - name: Install the pinned nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@${{ env.NEXTEST_VERSION }}
+          checksum: "true"
+
+      - name: Record tool identities on a native Darwin host
+        run: |
+          rustc -vV
+          cargo -vV
+          cargo clippy --version
+          cargo nextest --version
+          case "$(uname -m)" in
+            arm64) host=aarch64-apple-darwin ;;
+            x86_64) host=x86_64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          rustc -vV | grep -Fx "host: $host"
+
+      - name: rustfmt over omp-builtins
+        run: cargo fmt -p omp-builtins -- --check
+
+      - name: clippy, default features, every target
+        run: cargo clippy --locked -p omp-builtins --all-targets --no-deps -- -D warnings
+
+      # Each utility the change gates builds alone; util.chmod reaches the
+      # macOS-only lacks_option path.
+      - name: clippy, one utility at a time
+        run: |
+          for feature in util.chmod util.xargs util.find util.fd util.diff util.stat; do
+            echo "::group::$feature"
+            cargo clippy --locked -p omp-builtins --tests --no-default-features --features "$feature" --no-deps -- -D warnings
+            echo "::endgroup::"
+          done
+
+      - name: The extras, xargs and find -exec + tests
+        run: |
+          cargo nextest run --locked -p omp-builtins --no-tests=fail --retries=0 --status-level=pass --final-status-level=fail \
+            -E 'test(/^xargs::tests::/) | test(/^find::tests::exec_plus_/) | test(/^extras::tests::/)'
+
+      - name: Require the source tree to remain unchanged
+        if: ${{ always() }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
