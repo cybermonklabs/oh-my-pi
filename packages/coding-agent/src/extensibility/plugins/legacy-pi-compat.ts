@@ -4445,6 +4445,14 @@ function nativeModuleKind(
 	facts: ExtensionKindFacts,
 	{ extension, packageType, reach, compilerOptions }: NativeKindContext,
 ): ExtensionModuleKind | undefined {
+	// Bun returns an empty parse result for these bytes before any kind rule
+	// (bundler/transpiler.rs:1420-1431). Its empty AST is no CommonJS module
+	// (ast/ast_result.rs:110-147, runtime/jsc_hooks.rs:3058-3059), so the file
+	// is an ES module with no exports in every package and for every reach,
+	// and a require gets its namespace. An empty .cjs or .cts body is the one
+	// exception, Bun's synthetic CommonJS `(function(){})`
+	// (runtime/jsc_hooks.rs:2873-2885), and the rules below decide it.
+	if (facts.nativeEmpty && extension !== ".cjs" && extension !== ".cts") return "esm";
 	const typescript = extension === ".ts" || extension === ".tsx" || extension === ".mts" || extension === ".cts";
 	const classicJsx = compilerOptions.jsx === "react" || compilerOptions.jsx === "classic";
 	const factoryPath = compilerOptions.jsxFactory ?? "React";
