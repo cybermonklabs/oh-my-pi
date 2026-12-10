@@ -18,6 +18,29 @@ function llmText(message: Context["messages"][number]): string {
 	return message.content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
 
+/** Holds the first image normalization after `armed` is set until `release`; every other one runs as usual. */
+function holdNormalization() {
+	const gate = { armed: false, reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+	const normalize = imageLoading.normalizeModelContextImages;
+	spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async (images, options) => {
+		if (!gate.armed) return normalize(images, options);
+		gate.armed = false;
+		gate.reached.resolve();
+		await gate.release.promise;
+		return images;
+	});
+	return gate;
+}
+
+/** The single notice of the call that carries `prefix`'s message sits right before that message and names `m1`. */
+function expectNoticeRightBefore(texts: readonly string[], prefix: string): void {
+	const messageIndex = texts.findIndex(text => text.startsWith(`${prefix} <MDL id="1" agent="m1"`));
+	expect(messageIndex).toBeGreaterThan(-1);
+	const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
+	expect(notices).toEqual([messageIndex - 1]);
+	expect(texts[messageIndex - 1]).toContain("`m1`");
+}
+
 describe("AgentSession session-agent notice races with a queued mention", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
@@ -39,15 +62,13 @@ describe("AgentSession session-agent notice races with a queued mention", () => 
 	});
 
 	/**
-	 * A session whose first model call waits for `releaseFirst`, then calls the `probe` tool, so another call follows
-	 * in the same run; the calls after it follow `later`, then answer "ok". `^openai/gpt-test` is taggable.
+	 * A session with a `probe` tool whose model calls follow `responses`, then answer "ok", with `^openai/gpt-test`
+	 * taggable.
 	 */
-	function createProbeSession(
-		later: MockHandler[],
+	function createMentionSession(
+		responses: MockHandler[],
 		transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>,
 	) {
-		const firstStarted = Promise.withResolvers<void>();
-		const releaseFirst = Promise.withResolvers<void>();
 		const probe: AgentTool = {
 			name: "probe",
 			label: "Probe",
@@ -55,19 +76,7 @@ describe("AgentSession session-agent notice races with a queued mention", () => 
 			parameters: type({}),
 			execute: async () => ({ content: [{ type: "text", text: "PROBED" }] }),
 		};
-		const mock = createMockModel({
-			provider: "openai",
-			id: "gpt-test",
-			responses: [
-				async () => {
-					firstStarted.resolve();
-					await releaseFirst.promise;
-					return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
-				},
-				...later,
-			],
-			handler: { content: ["ok"] },
-		});
+		const mock = createMockModel({ provider: "openai", id: "gpt-test", responses, handler: { content: ["ok"] } });
 		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
 		settings.setModelRole("default", "openai/gpt-test");
 		const agent = new Agent({
@@ -86,61 +95,66 @@ describe("AgentSession session-agent notice races with a queued mention", () => 
 		});
 		session = created;
 		spyOn(modelRegistry, "getAvailable").mockReturnValue([mock]);
-		return { session: created, mock, firstStarted, releaseFirst };
+		return { session: created, mock };
 	}
 
 	it("a model call made while a mention's message is still prepared does not announce its alias early", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
 		const secondStarted = Promise.withResolvers<void>();
 		const releaseSecond = Promise.withResolvers<void>();
-		const { session, mock, firstStarted, releaseFirst } = createProbeSession([
+		// The first call's tool call makes a second call follow in the same run.
+		const { session, mock } = createMentionSession([
+			async () => {
+				firstStarted.resolve();
+				await releaseFirst.promise;
+				return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
+			},
 			async () => {
 				secondStarted.resolve();
 				await releaseSecond.promise;
 				return { content: ["between"] };
 			},
 		]);
+		const normalization = holdNormalization();
+		const started: Promise<unknown>[] = [];
+		try {
+			const run = session.prompt("go");
+			started.push(run);
+			await firstStarted.promise;
 
-		const run = session.prompt("go");
-		await firstStarted.promise;
+			// Hold the steer's image normalization: its alias is minted and its notice built, but the
+			// message is not queued yet.
+			normalization.armed = true;
+			const steering = session.steer("delegate to ^openai/gpt-test");
+			started.push(steering);
+			await normalization.reached.promise;
+			expect(session.getSessionAgents().map(agentDef => agentDef.name)).toContain("m1");
 
-		// Hold the steer's image normalization: its alias is minted and its notice built, but the
-		// message is not queued yet. Later normalizations run as usual.
-		const normalizing = Promise.withResolvers<void>();
-		const releaseNormalize = Promise.withResolvers<void>();
-		const normalize = imageLoading.normalizeModelContextImages;
-		let held = false;
-		spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async (images, options) => {
-			if (held) return normalize(images, options);
-			held = true;
-			normalizing.resolve();
-			await releaseNormalize.promise;
-			return images;
-		});
-		const steering = session.steer("delegate to ^openai/gpt-test");
-		await normalizing.promise;
-		expect(session.getSessionAgents().map(agentDef => agentDef.name)).toContain("m1");
+			// The tool call's continuation goes out while the steer is still prepared.
+			releaseFirst.resolve();
+			await secondStarted.promise;
+			expect(mock.calls[1]!.context.messages.map(llmText).some(text => text.includes("Now available:"))).toBe(false);
 
-		// The tool call's continuation goes out while the steer is still prepared.
-		releaseFirst.resolve();
-		await secondStarted.promise;
-		expect(mock.calls[1]!.context.messages.map(llmText).some(text => text.includes("Now available:"))).toBe(false);
+			normalization.release.resolve();
+			await steering;
+			releaseSecond.resolve();
+			await run;
+			await session.waitForIdle();
 
-		releaseNormalize.resolve();
-		await steering;
-		releaseSecond.resolve();
-		await run;
-		await session.waitForIdle();
-
-		expect(mock.calls).toHaveLength(3);
-		const texts = mock.calls[2]!.context.messages.map(llmText);
-		const messageIndex = texts.findIndex(text => text.startsWith('delegate to <MDL id="1" agent="m1"'));
-		expect(messageIndex).toBeGreaterThan(-1);
-		const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
-		expect(notices).toEqual([messageIndex - 1]);
-		expect(texts[messageIndex - 1]).toContain("`m1`");
+			expect(mock.calls).toHaveLength(3);
+			expectNoticeRightBefore(mock.calls[2]!.context.messages.map(llmText), "delegate to");
+		} finally {
+			releaseFirst.resolve();
+			releaseSecond.resolve();
+			normalization.release.resolve();
+			await Promise.allSettled(started);
+		}
 	});
 
 	it("a mention queued while a model call's notice of its alias is in flight does not announce it again", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
 		const holding = Promise.withResolvers<void>();
 		const releaseHold = Promise.withResolvers<void>();
 		let hold = false;
@@ -154,34 +168,92 @@ describe("AgentSession session-agent notice races with a queued mention", () => 
 			}
 			return messages;
 		};
-		const { session, mock, firstStarted, releaseFirst } = createProbeSession(
-			[{ content: ["between"] }],
+		const { session, mock } = createMentionSession(
+			[
+				async () => {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+					return { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
+				},
+				{ content: ["between"] },
+			],
 			holdNoticeCall,
 		);
+		const started: Promise<unknown>[] = [];
+		try {
+			const run = session.prompt("go");
+			started.push(run);
+			await firstStarted.promise;
+			// The withdrawn follow-up takes its notice along and leaves `m1` tagged but unannounced.
+			await session.followUp("delegate to ^openai/gpt-test");
+			expect(session.removeQueuedMessage("delegate to ^openai/gpt-test", "followUp")).toBe(true);
 
-		const run = session.prompt("go");
-		await firstStarted.promise;
-		// The withdrawn follow-up takes its notice along and leaves `m1` tagged but unannounced.
-		await session.followUp("delegate to ^openai/gpt-test");
-		expect(session.removeQueuedMessage("delegate to ^openai/gpt-test", "followUp")).toBe(true);
+			// The tool call's continuation announces `m1`; queue a mention reusing it while that call is held.
+			hold = true;
+			releaseFirst.resolve();
+			await holding.promise;
+			const steering = session.steer("again ^openai/gpt-test");
+			started.push(steering);
+			await steering;
+			releaseHold.resolve();
+			await run;
+			await session.waitForIdle();
 
-		// The tool call's continuation announces `m1`; queue a mention reusing it while that call is held.
-		hold = true;
-		releaseFirst.resolve();
-		await holding.promise;
-		await session.steer("again ^openai/gpt-test");
-		releaseHold.resolve();
-		await run;
-		await session.waitForIdle();
+			expect(mock.calls).toHaveLength(3);
+			expect(mock.calls[1]!.context.messages.map(llmText).some(text => text.includes("Now available:"))).toBe(true);
+			const texts = mock.calls[2]!.context.messages.map(llmText);
+			const messageIndex = texts.findIndex(text => text.startsWith('again <MDL id="1" agent="m1"'));
+			expect(messageIndex).toBeGreaterThan(-1);
+			const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
+			expect(notices).toHaveLength(1);
+			expect(notices[0]).toBeLessThan(messageIndex);
+			expect(texts[notices[0]!]).toContain("`m1`");
+		} finally {
+			releaseFirst.resolve();
+			releaseHold.resolve();
+			await Promise.allSettled(started);
+		}
+	});
 
-		expect(mock.calls).toHaveLength(3);
-		expect(mock.calls[1]!.context.messages.map(llmText).some(text => text.includes("Now available:"))).toBe(true);
-		const texts = mock.calls[2]!.context.messages.map(llmText);
-		const messageIndex = texts.findIndex(text => text.startsWith('again <MDL id="1" agent="m1"'));
-		expect(messageIndex).toBeGreaterThan(-1);
-		const notices = texts.flatMap((text, index) => (text.includes("Now available:") ? [index] : []));
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toBeLessThan(messageIndex);
-		expect(texts[notices[0]!]).toContain("`m1`");
+	it("a plain prompt that loses the idle race carries no notice for a mention queued on another message", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const { session, mock } = createMentionSession([
+			async () => {
+				firstStarted.resolve();
+				await releaseFirst.promise;
+				return { content: ["done"] };
+			},
+		]);
+		const normalization = holdNormalization();
+		const started: Promise<unknown>[] = [];
+		try {
+			// Idle at its first check, the plain prompt waits in image normalization while another prompt starts a run.
+			normalization.armed = true;
+			const plain = session.prompt("plain other", { streamingBehavior: "steer" });
+			started.push(plain);
+			await normalization.reached.promise;
+			const run = session.prompt("go");
+			started.push(run);
+			await firstStarted.promise;
+			const followUp = session.followUp("delegate to ^openai/gpt-test");
+			started.push(followUp);
+			await followUp;
+
+			// The plain prompt now finds the session busy and queues as a steer.
+			normalization.release.resolve();
+			expect(await plain).toBe(true);
+			releaseFirst.resolve();
+			await run;
+			await session.waitForIdle();
+
+			const texts = mock.calls.at(-1)!.context.messages.map(llmText);
+			expect(texts).toContain("plain other");
+			expectNoticeRightBefore(texts, "delegate to");
+		} finally {
+			releaseFirst.resolve();
+			normalization.release.resolve();
+			await Promise.allSettled(started);
+		}
 	});
 });
