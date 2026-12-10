@@ -144,23 +144,33 @@ export interface ModelControlsHost {
 	sessionId(): string;
 	promptGeneration(): number;
 	resolveActiveEditMode(): EditModeSetting;
-	syncAfterModelChange(previousEditMode: EditModeSetting): Promise<void>;
+	syncAfterModelChange(previousEditMode: EditModeSetting, options?: { isCurrent?: () => boolean }): Promise<void>;
 	/**
 	 * Runs a model switch, from the agent's switch to the new model through its {@link syncAfterModelChange}, as one
 	 * step that main requests wait for: one sent between the two would go out on the new model with the old prompt.
 	 */
 	trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T>;
-	setModelWithProviderSessionReset(model: Model, selection?: "explicit" | "automatic"): Promise<void>;
-	/**
-	 * Applies the session's effort to the agent at the effort the serving route runs at under it (the requested
-	 * model's route at `level`, a fallback route at its chain entry's effort, else `level` fitted to it).
-	 */
+	setModelWithProviderSessionReset(
+		model: Model,
+		selection?: "explicit" | "automatic",
+		onModelSelected?: () => void,
+		isCurrent?: () => boolean,
+	): Promise<void>;
+	/** Apply requested effort through the serving route's own effort clamp. */
 	applyThinkingLevel(level: ThinkingLevel | undefined): void;
 	clearInheritedProviderPromptCacheKey(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+}
+
+/** An input's effort, selected against the model and effort selection current at preparation. */
+export interface InputThinkingCandidate {
+	model: Model;
+	selection: number;
+	resolution: number;
+	effort: Effort;
 }
 
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
@@ -172,6 +182,9 @@ export class ModelControls {
 	readonly #thinkingLevelCeiling: ThinkingLevelCeiling | undefined;
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
+	// Reapplying a selection supersedes a prepared input even when its effective level stays the same.
+	#thinkingSelection = 0;
+	#thinkingResolution = 0;
 	#serviceTierByFamily: ServiceTierByFamily;
 	/** Families whose latest turn ran without its tier because the serving account does not offer it. */
 	#withheldTierFamilies = new Set<ServiceTierFamily>();
@@ -260,6 +273,7 @@ export class ModelControls {
 
 	/** Restores thinking state from a transcript without persisting a new entry. */
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+		this.#thinkingSelection++;
 		this.#autoThinking = level === AUTO_THINKING;
 		this.#autoResolvedLevel = undefined;
 		this.#thinkingLevel =
@@ -278,6 +292,7 @@ export class ModelControls {
 
 	/** Restores an exact thinking snapshot after a failed session switch. */
 	restoreThinkingSnapshot(level: ThinkingLevel | undefined, auto: boolean, resolved: Effort | undefined): void {
+		this.#thinkingSelection++;
 		this.#thinkingLevel = level;
 		this.#autoThinking = auto;
 		this.#autoResolvedLevel = resolved;
@@ -353,21 +368,44 @@ export class ModelControls {
 		isCurrent?: () => boolean,
 	): Promise<boolean> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
+		const targetModel = await this.prepareTemporaryModel(model, options?.metadataResolved);
+		return this.setPreparedTemporaryModel(
+			targetModel,
+			thinkingLevel,
+			{ ...options, selectionIsCurrent: isCurrent },
+			selection,
+			previousEditMode,
+		);
+	}
+
+	/** Use the same auth availability and metadata preparation before committing a temporary choice. */
+	async prepareTemporaryModel(model: Model, metadataResolved = false): Promise<Model> {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
+		return metadataResolved ? model : this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+	}
 
-		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.
-		const targetModel = options?.metadataResolved
-			? model
-			: await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+	async setPreparedTemporaryModel(
+		targetModel: Model,
+		thinkingLevel: ConfiguredThinkingLevel | undefined,
+		options?: {
+			ephemeral?: boolean;
+			prewalk?: boolean;
+			restore?: boolean;
+			selectionIsCurrent?: () => boolean;
+			onModelSelected?: () => void;
+			onModelRecorded?: () => void;
+		},
+		selection: "explicit" | "automatic" = "explicit",
+		previousEditMode = this.#host.resolveActiveEditMode(),
+	): Promise<boolean> {
+		const isCurrent = options?.selectionIsCurrent;
 		if (isCurrent?.() === false) return false;
-
 		return this.#host.trackModelSwitch(async () => {
-			await this.#host.setModelWithProviderSessionReset(targetModel, selection);
-			// Metadata can replace a row without changing the routed model's identity.
+			await this.#host.setModelWithProviderSessionReset(targetModel, selection, options?.onModelSelected, isCurrent);
 			const landed = routedModelsAreEqual(this.#model, targetModel);
-			if (landed) {
+			if (landed && isCurrent?.() !== false) {
 				this.#host.sessionManager.appendModelChange(
 					formatModelStringWithRouting(targetModel),
 					options?.prewalk
@@ -376,9 +414,9 @@ export class ModelControls {
 							? EPHEMERAL_MODEL_CHANGE_ROLE
 							: TEMPORARY_MODEL_CHANGE_ROLE,
 				);
+				options?.onModelRecorded?.();
 				this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 			}
-			// A user selection during the switch owns effort, even on the same model.
 			if (isCurrent?.() === false || !landed) {
 				this.#reapplyThinkingLevel();
 			} else if (thinkingLevel !== undefined) {
@@ -386,7 +424,8 @@ export class ModelControls {
 			} else {
 				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 			}
-			await this.#host.syncAfterModelChange(previousEditMode);
+			await this.#host.syncAfterModelChange(previousEditMode, { isCurrent });
+			if (options?.restore && isCurrent?.() !== false) this.restoreThinkingLevel(thinkingLevel);
 			return isCurrent?.() !== false && landed;
 		});
 	}
@@ -629,8 +668,14 @@ export class ModelControls {
 	 * auto writes its provisional level plus `configured: "auto"` immediately,
 	 * giving external readers an authoritative selection receipt before the next
 	 * user turn. Later classifications persist only changed concrete resolutions.
+	 * A fallback adopted at input acceptance preserves the input's staged selection.
 	 */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+	setThinkingLevel(
+		level: ConfiguredThinkingLevel | undefined,
+		persist: boolean = false,
+		{ preservesInputSelection = false }: { preservesInputSelection?: boolean } = {},
+	): void {
+		if (!preservesInputSelection) this.#thinkingSelection++;
 		if (level === AUTO_THINKING) {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
@@ -794,8 +839,7 @@ export class ModelControls {
 			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
 			this.thinkingLevelCeilingFor(model),
 		);
-		if (effort === undefined) return;
-		this.#resolveAutoThinkingLevel(effort);
+		if (effort !== undefined) this.#resolveAutoThinkingLevel(effort);
 	}
 
 	/**
@@ -805,22 +849,50 @@ export class ModelControls {
 	 * rewriting the cached prefix, so a steer relaxes the running turn. In auto
 	 * mode the floor is this turn's resolution (later prompts reclassify); a
 	 * pinned level is re-pinned lower, never raised, and off stays off.
+	 * With `stage`, the caller keeps the floor until its request starts.
 	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
 	 */
-	applyChillax(promptText: string): boolean {
+	applyChillax(
+		promptText: string,
+		stage?: (candidate: InputThinkingCandidate) => void,
+		previous?: InputThinkingCandidate,
+	): boolean {
 		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
 		const model = this.#model;
-		if (!model?.reasoning || !takesPerMessageEffort(model)) return false;
+		if (!model?.reasoning || model.thinking?.unverified || !takesPerMessageEffort(model)) return false;
+		// A redelivery can refresh an automatic resolution, not a different selection or model.
+		if (previous && (previous.selection !== this.#thinkingSelection || !modelsAreEqual(model, previous.model))) {
+			return false;
+		}
 		const floor = getSupportedEfforts(model)[0];
 		if (floor === undefined) return false;
-		if (this.#autoThinking) {
-			this.#resolveAutoThinkingLevel(floor);
-			return true;
-		}
+		if (stage) {
+			stage({ model, selection: this.#thinkingSelection, resolution: this.#thinkingResolution, effort: floor });
+		} else if (this.#autoThinking) this.#resolveAutoThinkingLevel(floor);
+		else if (this.#shouldLowerPinnedEffort(floor)) this.setThinkingLevel(floor);
+		return true;
+	}
+
+	#shouldLowerPinnedEffort(floor: Effort): boolean {
 		const current = toReasoningEffort(this.#thinkingLevel);
-		if (current !== undefined && THINKING_EFFORTS.indexOf(floor) < THINKING_EFFORTS.indexOf(current)) {
-			this.setThinkingLevel(floor);
+		return current !== undefined && THINKING_EFFORTS.indexOf(floor) < THINKING_EFFORTS.indexOf(current);
+	}
+
+	/** Apply the owning input's effort only if its selection and model are still current. */
+	applyInputThinking(candidate: InputThinkingCandidate, requestModel: Model): boolean {
+		if (
+			candidate.selection !== this.#thinkingSelection ||
+			candidate.resolution !== this.#thinkingResolution ||
+			!modelsAreEqual(this.#model, candidate.model) ||
+			!modelsAreEqual(requestModel, candidate.model)
+		) {
+			return false;
 		}
+
+		const { effort } = candidate;
+		if (this.#autoThinking) this.#resolveAutoThinkingLevel(effort);
+		else if (this.#shouldLowerPinnedEffort(effort)) this.setThinkingLevel(effort);
+		else return false;
 		return true;
 	}
 
@@ -838,6 +910,7 @@ export class ModelControls {
 
 	/** Publish `effort` as the turn's auto resolution; the transcript records only a changed level. */
 	#resolveAutoThinkingLevel(effort: Effort): void {
+		this.#thinkingResolution++;
 		const shouldPersistResolution = this.#thinkingLevel !== effort;
 		this.#autoResolvedLevel = effort;
 		this.#thinkingLevel = effort;

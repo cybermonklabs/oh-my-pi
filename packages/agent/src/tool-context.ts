@@ -1,5 +1,41 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { AgentMessage, AgentToolCallingOptions } from "./types";
+
+/** One invocation's authorization, never a later invocation reusing the same tool-call id. */
+export interface ToolExecution {
+	readonly owner: object | undefined;
+	readonly toolCallId: string;
+	readonly finished: boolean;
+	/** Input this particular response accepted live, valid only while its run has not aborted. */
+	readonly acceptedSteering?: { messages: readonly AgentMessage[]; signal?: AbortSignal };
+}
+
+interface MutableToolExecution extends ToolExecution {
+	finished: boolean;
+	acceptedSteering?: ToolExecution["acceptedSteering"];
+}
+
+const executingToolCall = new AsyncLocalStorage<MutableToolExecution>();
+
+/** Bind response-local steering only while this invocation runs. */
+export async function runToolExecution<T>(execution: ToolExecution, run: () => Promise<T>): Promise<T> {
+	const scope = execution as MutableToolExecution;
+	if (scope.finished) throw new Error(`tool execution for ${scope.toolCallId} is over and cannot be entered again`);
+	try {
+		return await executingToolCall.run(scope, run);
+	} finally {
+		scope.finished = true;
+		scope.acceptedSteering = undefined;
+	}
+}
+
+/** The live invocation on this async chain, restricted to its owning agent when requested. */
+export function currentToolExecution(owner?: object): ToolExecution | undefined {
+	const execution = executingToolCall.getStore();
+	if (!execution || execution.finished || (owner !== undefined && execution.owner !== owner)) return undefined;
+	return execution;
+}
 
 /**
  * Symbol-keyed carrier for passive context reported by a tool executed outside

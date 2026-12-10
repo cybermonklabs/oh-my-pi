@@ -542,13 +542,13 @@ export class ResponsesWebSocketConnection {
 	}
 
 	/**
-	 * Hand `frame` to the socket, then tell the raw-stream observer of it.
+	 * Hand `frame` to the socket, mark the successful send, then tell the raw-stream observer.
 	 * Callers run this in the same synchronous step as a dispatch hold's last
 	 * check, and the observer is caller code: told before the send, it could
 	 * close the gate on a frame that goes out anyway, and it would hear of a
 	 * frame the socket then refused. A send that throws tells it nothing.
 	 */
-	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold): void {
+	sendControl(frame: Record<string, unknown>, dispatch?: DispatchHold, onSent?: () => void): void {
 		const payload = JSON.stringify(frame);
 		const socket = this.#socket;
 		if (!socket || socket.readyState !== WebSocket.OPEN || this.#closedError) {
@@ -569,6 +569,7 @@ export class ResponsesWebSocketConnection {
 					{ cause: error },
 				);
 			}
+			onSent?.();
 			notifyRequestDispatched(dispatch);
 			notifyFrame(this.#streamObserver, frame, payload, "→");
 		} finally {

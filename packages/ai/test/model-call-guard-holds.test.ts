@@ -135,6 +135,7 @@ describe("a Codex steer behind a dispatch hold", () => {
 				claimed = true;
 				return {
 					messages: [{ role: "user", content: "steer", timestamp: 1 }],
+					markSent: () => settled.push("sent"),
 					accept: () => settled.push("accepted"),
 					reject: () => settled.push("rejected"),
 				};
@@ -142,8 +143,9 @@ describe("a Codex steer behind a dispatch hold", () => {
 		};
 		const steers: unknown[] = [];
 		const socket = {
-			steer: async (previousResponseId: string, input: unknown[]) => {
+			steer: async (previousResponseId: string, input: unknown[], _dispatch?: unknown, onSent?: () => void) => {
 				steers.push({ previousResponseId, input });
+				onSent?.();
 				return { accepted: true as const, id: "steer_1" };
 			},
 		};
@@ -161,7 +163,7 @@ describe("a Codex steer behind a dispatch hold", () => {
 				expect(outcome.submitted).toBe(false);
 			} else {
 				expect(steers).toHaveLength(1);
-				expect(settled).toEqual(["accepted"]);
+				expect(settled).toEqual(["sent", "accepted"]);
 			}
 		} finally {
 			removeGuard();

@@ -321,6 +321,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				images: input.images,
 				onPromptQueued: queued => input.results.queued(input.ticket, queued),
 				origin: "outside",
+				throwOnDrop: true,
 			}),
 		results: input.results,
 		onError: input.onError,
@@ -338,7 +339,7 @@ export async function tryRunRpcSkillCommand(
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
 	// An RPC client's command: input from outside the session.
-	await runRpcSkillCommand(session, invocation, { streamingBehavior, images, origin: "outside" });
+	await runRpcSkillCommand(session, invocation, { streamingBehavior, images, origin: "outside", throwOnDrop: true });
 	return { agentInvoked: true };
 }
 

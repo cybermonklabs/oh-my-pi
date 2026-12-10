@@ -4,13 +4,20 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:
 import * as fs from "node:fs/promises";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { snapshotJobs } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type AsyncJob, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-deps";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type RegisterInput } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -20,7 +27,20 @@ import type { AgentProgress, SingleResult, TaskParams } from "@oh-my-pi/pi-codin
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { contentText } from "../fixtures/queued-withdrawal";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+
+interface Deferred {
+	promise: Promise<void>;
+	resolve: () => void;
+}
+
+function deferred(): Deferred {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	return { promise, resolve };
+}
 
 const taskAgent: AgentDefinition = {
 	name: "task",
@@ -466,6 +486,226 @@ describe("task spawn routing", () => {
 		expect((await fs.stat(artifactsDir)).isDirectory()).toBe(true);
 		placeholderGate.resolve();
 		await fs.rm(artifactsDir, { recursive: true, force: true });
+	});
+
+	it.each([
+		{ mode: "launch", name: "launches a delayed task with the exact live-accepted selector before recording it" },
+		{
+			mode: "sent-stop",
+			name: "rejects a delayed task when a stopped live steer loses its alias and the name is reused",
+		},
+		{ mode: "abort", name: "rejects a delayed task when its response aborts before the alias is recorded" },
+		{ mode: "disable", name: "rechecks disabled agents after a live-accepted task waits for its spawn permit" },
+	])("$name", async ({ mode }) => {
+		const previousDialect = Bun.env.PI_DIALECT;
+		using _nativeDialect = {
+			[Symbol.dispose]() {
+				if (previousDialect === undefined) delete Bun.env.PI_DIALECT;
+				else Bun.env.PI_DIALECT = previousDialect;
+			},
+		};
+		delete Bun.env.PI_DIALECT;
+		using temp = TempDir.createSync("@pi-live-task-spawn-");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mentioned = getBundledModel("anthropic", "claude-opus-4-6")!;
+		const replacement = getBundledModel("anthropic", "claude-haiku-4-5")!;
+		const selector = `${mentioned.provider}/${mentioned.id}`;
+		const replacementSelector = `${replacement.provider}/${replacement.id}`;
+		const tag = "bridge-task-1";
+		const blockerStarted = deferred();
+		const releaseBlocker = deferred();
+		const liveOpened = deferred();
+		const accepted = Promise.withResolvers<string>();
+		const nextRequestPrepared = deferred();
+		const releaseNextRequest = deferred();
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [taskAgent], projectAgentsDir: null });
+		const launched: Array<{ agent: string; model?: string | string[] }> = [];
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			launched.push({ agent: options.agent.name, model: options.modelOverride });
+			if (options.agent.name === "task") {
+				blockerStarted.resolve();
+				await releaseBlocker.promise;
+			}
+			return makeResult(options.id ?? "?", { agent: options.agent.name });
+		});
+		const storage = createInMemoryAuthStorage();
+		using _storage = { [Symbol.dispose]: () => storage.close() };
+		storage.keys.setRuntime("anthropic", "test-key");
+		const manager = SessionManager.inMemory(temp.path());
+		const settings = Settings.isolated({
+			"async.enabled": true,
+			"async.widgets": false,
+			"compaction.enabled": false,
+			"launch.enabled": false,
+			"retry.enabled": false,
+			"task.maxConcurrency": 1,
+			"task.structured": false,
+			"todo.enabled": false,
+		});
+		const { session } = await createAgentSession({
+			cwd: temp.path(),
+			agentDir: temp.path(),
+			authStorage: storage,
+			modelRegistry: new ModelRegistry(storage, temp.join("models.yml")),
+			sessionManager: manager,
+			settings,
+			model,
+			scopedModels: [{ model }, { model: mentioned }, { model: replacement }],
+			toolNames: ["task"],
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			extensions: [
+				pi => {
+					pi.on("context", event => ({
+						messages: event.messages.map(message =>
+							message.role === "custom" && message.customType === "session-agent-notice"
+								? { role: "user", content: contentText(message), timestamp: message.timestamp }
+								: message,
+						),
+					}));
+				},
+			],
+		});
+		await using _session = { [Symbol.asyncDispose]: () => session.dispose() };
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "blocker",
+							name: "task",
+							arguments: { agent: "task", name: "Blocker", task: "Hold the first permit." },
+						},
+					],
+				},
+				async (_context, options) => {
+					liveOpened.resolve();
+					const { liveSteering, signal } = options ?? {};
+					if (!liveSteering || !signal) throw new Error("Expected live steering");
+					await liveSteering.wait(signal);
+					const claim = await liveSteering.claim(signal);
+					if (!claim) throw new Error("Expected to claim the tagged steer");
+					claim.markSent?.();
+					claim.accept();
+					accepted.resolve(claim.messages.map(contentText).join("\n"));
+					return {
+						content: [
+							{
+								type: "toolCall",
+								id: "accepted-alias",
+								name: "task",
+								arguments: { agent: "m1", name: "AcceptedAlias", task: "Use the selected model." },
+							},
+						],
+					};
+				},
+			],
+			handler: { content: ["done"] },
+		});
+		session.agent.streamFn = mock.stream;
+		if (mode === "abort" || mode === "sent-stop") {
+			session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		}
+		let reachedGate = false;
+		const removeGate = session.agent.addBeforeModelCallHook(async () => {
+			if (mock.calls.length !== 2 || reachedGate) return;
+			reachedGate = true;
+			nextRequestPrepared.resolve();
+			await releaseNextRequest.promise;
+		});
+		const running = session.prompt("Start two tasks.");
+		let aborting: Promise<void> | undefined;
+		function waitForPhase<T>(ready: Promise<T>, label: string): Promise<T> {
+			return withTimeout(
+				Promise.race([
+					ready,
+					running.then(() => {
+						throw new Error(`The run ended before ${label}`);
+					}),
+				]),
+				2_000,
+				`The run did not reach ${label}`,
+			);
+		}
+		try {
+			await waitForPhase(liveOpened.promise, "the live response");
+			await waitForPhase(blockerStarted.promise, "the blocking task");
+			await sendSessionUserInput(session, `Delegate to ^${selector}`, { tag });
+			expect(await waitForPhase(accepted.promise, "live steering acceptance")).toContain(`(${selector})`);
+			await waitForPhase(nextRequestPrepared.promise, "the next request gate");
+			await pollUntil(() =>
+				session.messages.some(message => message.role === "toolResult" && message.toolCallId === "accepted-alias"),
+			);
+			const jobs = session.asyncJobManager!.getAllJobs();
+			const blocker = jobs.find(job => job.label.endsWith("Blocker"))!;
+			const delayed = jobs.find(job => job.label.endsWith("AcceptedAlias"))!;
+			expect(blocker?.queued).toBe(false);
+			expect(delayed?.queued).toBe(true);
+			expect(launched.map(launch => launch.agent)).toEqual(["task"]);
+			expect(session.messages).toContainEqual(
+				expect.objectContaining({ role: "toolResult", toolCallId: "accepted-alias", isError: false }),
+			);
+			expect(session.getSessionAgents()).toEqual([]);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+
+			if (mode === "sent-stop" || mode === "abort") {
+				const result = mode === "sent-stop" ? session.withdrawQueued([tag], { forInterrupt: true }) : undefined;
+				aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+				if (mode === "sent-stop") expect(result).toEqual({ withdrawn: [], taken: [tag] });
+				releaseNextRequest.resolve();
+				await aborting;
+				await running;
+				expect(session.agent.peekSteeringQueue()).toContainEqual(expect.objectContaining({ tag }));
+				expect(readModelMentions(manager.getBranch())).toEqual([]);
+				if (mode === "sent-stop") {
+					// Ordinary abort restored the steer. It is removable again as a queued input.
+					expect(session.withdrawQueued([tag]).withdrawn).toEqual([
+						expect.objectContaining({ tag, state: "queued" }),
+					]);
+					await session.prompt(`Authorize a different model ^${replacementSelector}`);
+					expect(readModelMentions(manager.getBranch())).toEqual([
+						expect.objectContaining({ agent: "m1", selector: replacementSelector }),
+					]);
+				}
+			} else if (mode === "disable") {
+				cfgTaskDisabledAgents.override(settings, ["m1"]);
+			}
+			releaseBlocker.resolve();
+			await blocker.promise;
+			await delayed.promise;
+			if (mode === "launch") {
+				expect(delayed.status).toBe("completed");
+				expect(launched[1]).toEqual({ agent: "m1", model: [selector] });
+				expect(readModelMentions(manager.getBranch())).toEqual([]);
+				releaseNextRequest.resolve();
+				await running;
+				expect(readModelMentions(manager.getBranch())).toEqual([
+					expect.objectContaining({ agent: "m1", selector }),
+				]);
+			} else {
+				expect(delayed.status).toBe("failed");
+				expect(launched.map(launch => launch.agent)).toEqual(["task"]);
+				expect(delayed.errorText).toContain(
+					mode === "disable" ? 'Agent "m1" is disabled in settings' : "no longer authorized by its input",
+				);
+			}
+		} finally {
+			releaseNextRequest.resolve();
+			releaseBlocker.resolve();
+			removeGate();
+			try {
+				if (aborting) await aborting;
+				else if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			} finally {
+				await running;
+			}
+		}
 	});
 
 	it("serializes job bodies at the cap and settles a cancelled queued spawn without leaking a permit", async () => {

@@ -127,6 +127,48 @@ describe("anthropic head caching (general API-key path)", () => {
 		expect(countBreakpoints(await capture({}, MODEL, "none"))).toBe(0);
 	});
 
+	it("sends a stale-tool-result note when an empty error separates a pending call from an orphan result", async () => {
+		const resultA = {
+			role: "toolResult",
+			toolCallId: "toolu_a",
+			toolName: "lookup",
+			isError: false,
+			content: [{ type: "text", text: "Result from A" }],
+			timestamp: 5,
+		} satisfies Message;
+		const body = await capture(
+			{
+				messages: [
+					{ role: "user", content: "Look up A", timestamp: 1 },
+					reply("", {
+						timestamp: 2,
+						content: [{ type: "toolCall", id: "toolu_a", name: "lookup", arguments: {} }],
+						stopReason: "toolUse",
+					}),
+					reply("", { timestamp: 3, content: [], stopReason: "error" }),
+					{
+						...resultA,
+						toolCallId: "toolu_b",
+						content: [{ type: "text", text: "Real text from B" }],
+						timestamp: 4,
+					},
+					resultA,
+					{ role: "user", content: "Continue", timestamp: 6 },
+				],
+			},
+			MODEL,
+			"none",
+		);
+		const userText = body.messages.flatMap(message => {
+			if (message.role !== "user") return [];
+			if (typeof message.content === "string") return [message.content];
+			return message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
+		});
+		expect(userText).toContain(
+			'<stale-tool-result tool="lookup" id="toolu_b">\nReal text from B\n</stale-tool-result>',
+		);
+	});
+
 	// The interior per-call mark truncates the reusable prefix but must not freeze the tail.
 	it("keeps the rolling tail breakpoint advancing past interior per-call context", async () => {
 		const tail = async (count: number) => {

@@ -4,6 +4,7 @@ import {
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
+	type PreparedModelCall,
 	latestToolDeclaration,
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
@@ -287,6 +288,8 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	 * goes out with it.
 	 */
 	joinsHeldChange?: boolean;
+	/** A tentative model rebuild must not take in an unrelated pending settings change. */
+	preserveHeldSettings?: boolean;
 }
 
 /** Options for {@link SessionTools.refreshSkills}. */
@@ -354,7 +357,7 @@ interface ToolSetPlan {
 }
 
 /** Equal elements by identity, in order; also used for prompt blocks and declaration strings. */
-function sameItems<T>(left: readonly T[], right: readonly T[]): boolean {
+export function sameItems<T>(left: readonly T[], right: readonly T[]): boolean {
 	return left.length === right.length && left.every((item, index) => Object.is(item, right[index]));
 }
 
@@ -422,13 +425,24 @@ interface SessionToolsOptions {
 	inheritedHiddenSkillNames?: readonly string[];
 }
 
-interface SystemPromptPreparation extends PromptRequestSwitches {
+export interface PreparedMemoryRecall {
+	hiddenRecall: string | undefined;
+	recallChanges: readonly RecallChangesReport[];
+}
+
+export interface SystemPromptPreparation extends PromptRequestSwitches {
 	systemPrompt: string[];
 	sources?: SystemPromptSources;
 	/** Each setting the render read, with the value it read; undefined for a preparation that keeps the base. */
 	settingsRead?: ReadonlyMap<AnySetting, unknown>;
 	/** Memory backend note to deliver with the turn ({@link MemoryPromptPreparation.notice}). */
 	memoryNotice?: MemoryPromptPreparation["notice"];
+	/** A deferred recall's view for the request that owns it, including a successful empty recall. */
+	recall?: PreparedMemoryRecall;
+	canCommit?(): boolean;
+	/** A tagged recall can be rendered against a new base without querying the backend again. */
+	sourceBase?: string[];
+	rerender?(): SystemPromptPreparation | undefined;
 	/** Publish staged state at validated delivery; false declines the prepared turn without mutation. */
 	commit?(): boolean;
 }
@@ -751,9 +765,11 @@ function keptDeclaration(own: Pick<AgentTool, "name" | "label">, fields: ToolDec
 }
 
 /** `tool`'s {@link ToolDeclarationFields} as they read now. */
-function toolDeclarationFields(tool: AgentTool): ToolDeclarationFields {
+function toolDeclarationFields(tool: AgentTool | Tool): ToolDeclarationFields {
 	const fields: Partial<Record<keyof ToolDeclarationFields, unknown>> = {};
-	for (const key of TOOL_DECLARATION_FIELD_KEYS) fields[key] = tool[key];
+	for (const key of TOOL_DECLARATION_FIELD_KEYS) {
+		fields[key] = key === "intent" ? ("intent" in tool ? tool.intent : undefined) : tool[key];
+	}
 	return fields as ToolDeclarationFields;
 }
 
@@ -868,7 +884,7 @@ export type CustomMessagesByType = ReadonlyMap<string, readonly CustomMessage[]>
 const NO_CUSTOM_MESSAGES: readonly CustomMessage[] = [];
 
 /** Reads `messages` once into its custom messages by `customType`, each list in the order `messages` holds them. */
-export function customMessagesByType(messages: readonly AgentMessage[]): CustomMessagesByType {
+export function customMessagesByType(messages: readonly AgentMessage[]): Map<string, readonly CustomMessage[]> {
 	const byType = new Map<string, CustomMessage[]>();
 	for (const message of messages) {
 		if (message.role !== "custom") continue;
@@ -1605,7 +1621,10 @@ export class SessionTools {
 	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, and the
 	 * model it went to.
 	 */
-	#capturedCall: { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined } | undefined;
+	#capturedCall:
+		| { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined }
+		| { digests: ModelCallDigests; recountTools: () => string }
+		| undefined;
 	/** Digests of the call each primary reply with provider output was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
@@ -2061,6 +2080,16 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
+		this.#lastTurnSystemPromptOverride = {
+			prompt,
+			base,
+			listing: this.#overridePromptListing(prompt, base),
+		};
+		this.#host.agent.setSystemPrompt(prompt);
+	}
+
+	/** Derive an override's listing without publishing it, including a provisional queued-input override. */
+	#overridePromptListing(prompt: readonly string[], base: readonly string[]): PromptListing {
 		const known = new Set<string>();
 		const listing = this.#basePromptListing;
 		if (base.every(block => prompt.some(part => part.includes(block)))) {
@@ -2070,12 +2099,7 @@ export class SessionTools {
 				if (prompt.some(part => part.includes(block))) for (const name of names) known.add(name);
 			}
 		}
-		this.#lastTurnSystemPromptOverride = {
-			prompt,
-			base,
-			listing: { ...this.#startupListing, toolCommandNames: known },
-		};
-		this.#host.agent.setSystemPrompt(prompt);
+		return { ...this.#startupListing, toolCommandNames: known };
 	}
 
 	/**
@@ -2717,10 +2741,14 @@ export class SessionTools {
 	#currentPromptModelKey(): string | undefined {
 		const activeModel = this.#host.model();
 		if (!activeModel) return undefined;
-		if (cfgIncludeModelInPrompt.get(this.#host.settings)) return formatModelString(activeModel);
-		// The inline-descriptor decision is per model and selects both the prompt's
-		// tool catalog and provider-side description pruning (see `sdk.ts`).
-		return `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+		// Track what was rendered, not just the outgoing model's policy: an
+		// explicit selection can replace a provisional fallback of the same model.
+		const modelKey = cfgIncludeModelInPrompt.get(this.#host.settings)
+			? formatModelString(activeModel)
+			: `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+		return this.#host.agent.state.tools.some(tool => tool.name === "edit")
+			? `${modelKey}|edit-mode:${this.resolveActiveEditMode()}`
+			: modelKey;
 	}
 
 	/**
@@ -2733,20 +2761,24 @@ export class SessionTools {
 	 * (#11983), the inline-descriptor decision, or the selected system prompt template.
 	 * Synchronization waits for earlier tool-registry mutations to settle on the serving route.
 	 */
-	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
+	async syncAfterModelChange(
+		previousEditMode: EditModeSetting,
+		options?: { retryFallback?: boolean; isCurrent?: () => boolean; preserveHeldSettings?: boolean },
+	): Promise<void> {
 		await this.runToolRegistryMutation(async () => {
+			if (options?.isCurrent?.() === false) return;
 			const currentEditMode = this.resolveActiveEditMode();
 			const templateChanged = this.#currentPromptTemplate() !== this.#promptTemplate;
 			if (options?.retryFallback) {
 				const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
 				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || templateChanged) {
-					await this.refreshBaseSystemPrompt();
+					await this.refreshBaseSystemPrompt(options.isCurrent, options);
 				}
 				return;
 			}
 			const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
 			const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
-			if (editModeChanged || modelChanged || templateChanged) await this.refreshBaseSystemPrompt();
+			if (editModeChanged || modelChanged || templateChanged) await this.refreshBaseSystemPrompt(options?.isCurrent);
 		});
 	}
 
@@ -3416,7 +3448,12 @@ export class SessionTools {
 		return { tools, toolNames: tools.map(tool => tool.name), mounted, evalBound, transportDemotedNames };
 	}
 
-	async #applyToolSet(toolNames: string[], refreshMode: PromptRefreshMode, signal?: AbortSignal): Promise<void> {
+	async #applyToolSet(
+		toolNames: string[],
+		refreshMode: PromptRefreshMode,
+		signal?: AbortSignal,
+		isCurrent?: () => boolean,
+	): Promise<void> {
 		signal?.throwIfAborted();
 		toolNames = normalizeToolNames(toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
 		// Goal mode may have been enabled after session creation, leaving the
@@ -3566,7 +3603,7 @@ export class SessionTools {
 			throw error;
 		}
 
-		if (this.#host.isDisposed()) {
+		if (this.#host.isDisposed() || isCurrent?.() === false) {
 			this.#setMountedNames(previousMounted);
 			this.#setActiveToolNames?.(previousActiveToolNames);
 			this.#enabledToolNames = previousEnabledToolNames;
@@ -3813,6 +3850,35 @@ export class SessionTools {
 		return requestSwitches;
 	}
 
+	/** Read the draft's declarations and base without changing the session until they are accepted. */
+	capturePrimaryModelCall(base: string[], draft: PreparedModelCall): () => void {
+		const promptDigest = systemPromptDigest(base);
+		const toolsDigest = draft.recountTools();
+		// The switches the draft was built under, as {@link recordPrimaryModelCall} captures them.
+		const requestSwitches = this.#promptRequestSwitches;
+		let declarations: SentDeclarations | undefined;
+		if (draft.model.thinking?.prefixBinding) {
+			const previous = this.#sentDeclarations;
+			const continued = previous?.toolsDigest === this.#boundToolsDigest() ? previous : undefined;
+			const sources = new Map(draft.sourceTools?.map(tool => [tool.name, tool]));
+			const tools = new Map<string, ToolDeclarationFields>();
+			for (const tool of draft.tools ?? []) {
+				const source = sources.get(tool.name);
+				const fields = source ? toolDeclarationFields(source) : continued?.tools.get(tool.name);
+				tools.set(tool.name, fields ?? toolDeclarationFields(tool));
+			}
+			declarations = { promptDigest, toolsDigest, tools };
+		}
+		return () => {
+			this.#restoredTranscript = undefined;
+			this.#capturedCall = {
+				digests: { prompt: promptDigest, tools: toolsDigest, requestSwitches },
+				recountTools: draft.recountTools,
+			};
+			if (!this.#heldSettingsRebuild) this.#sentDeclarations = declarations;
+		};
+	}
+
 	/**
 	 * Digest of the tool definitions the conversation's newest request declared, which the next request declares to
 	 * read the cache entry it left: the call in flight's, else that of the call the newest reply was produced by, as
@@ -3837,7 +3903,8 @@ export class SessionTools {
 		const call = this.#capturedCall;
 		if (!call) return false;
 		const { digests } = call;
-		const recounted = this.#host.toolDefinitionsDigest(call.activeTools, call.model);
+		const recounted =
+			"recountTools" in call ? call.recountTools() : this.#host.toolDefinitionsDigest(call.activeTools, call.model);
 		if (recounted === digests.tools) return false;
 		this.#capturedCall = { ...call, digests: { ...digests, tools: recounted } };
 		const sent = this.#sentDeclarations;
@@ -4592,9 +4659,13 @@ export class SessionTools {
 	 * What a request's prompt tells the model of. An override keeps only commands whose committed catalog or
 	 * route block it still carries; later base rebuilds cannot credit it with commands it never sent.
 	 */
-	#promptListing(systemPrompt: readonly string[]): PromptListing {
-		if (systemPrompt !== this.#baseSystemPrompt && systemPrompt === this.#lastTurnSystemPromptOverride?.prompt) {
-			return this.#lastTurnSystemPromptOverride.listing;
+	#promptListing(systemPrompt: readonly string[], overrideBase?: readonly string[]): PromptListing {
+		if (systemPrompt !== this.#baseSystemPrompt) {
+			const override = this.#lastTurnSystemPromptOverride;
+			if (systemPrompt === override?.prompt && (!overrideBase || overrideBase === override.base)) {
+				return override.listing;
+			}
+			if (overrideBase) return this.#overridePromptListing(systemPrompt, overrideBase);
 		}
 		return this.#basePromptListing;
 	}
@@ -4614,9 +4685,10 @@ export class SessionTools {
 	takeToolRosterNotice(
 		messages: readonly AgentMessage[] = this.#host.agent.state.messages,
 		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
+		overrideBase?: readonly string[],
 	): CustomMessage<ToolRosterNoticeDetails> | undefined {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		const known = new Set(this.#promptListing(systemPrompt).toolNames);
+		const known = new Set(this.#promptListing(systemPrompt, overrideBase).toolNames);
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== TOOL_ROSTER_NOTICE_MESSAGE_TYPE) continue;
 			applyNameNotice(known, message.details);
@@ -4651,6 +4723,7 @@ export class SessionTools {
 		byType: CustomMessagesByType,
 		systemPrompt: readonly string[],
 		enabledToolNames: readonly string[],
+		overrideBase?: readonly string[],
 	): AgentMessage[] {
 		return [
 			this.#toolCommandMountNoticeDeferred
@@ -4658,8 +4731,13 @@ export class SessionTools {
 				: this.#toolCommandMountNotice(
 						customMessagesOf(byType, TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE),
 						systemPrompt,
+						overrideBase,
 					),
-			this.takeToolRosterNotice(customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE), systemPrompt),
+			this.takeToolRosterNotice(
+				customMessagesOf(byType, TOOL_ROSTER_NOTICE_MESSAGE_TYPE),
+				systemPrompt,
+				overrideBase,
+			),
 			...this.historyNotices(byType, enabledToolNames, systemPrompt),
 		].filter(notice => notice !== undefined);
 	}
@@ -4920,6 +4998,12 @@ export class SessionTools {
 		);
 	}
 
+	/** A withdrawable input carries only the new aliases it can authorize. */
+	previewSessionAgentNotice(agents: readonly AgentDefinition[]): CustomMessage<AgentNoticeDetails> | undefined {
+		if (agents.length === 0) return undefined;
+		return this.#agentRosterNotice(SESSION_AGENT_NOTICE_TYPE, sessionAgentNoticePrompt, [], agents, []);
+	}
+
 	/**
 	 * Builds the hidden notice reconciling the discovered agents the task
 	 * description advertises with the latest discovery scan. Delivered with the
@@ -5121,8 +5205,19 @@ export class SessionTools {
 	): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
 		const history = this.#host.agent.state.messages;
 		const notice = this.#toolCommandMountNotice(history, this.#host.agent.state.systemPrompt);
-		if (history !== preview.history || this.#toolCommandNoticeContentKey(notice) === preview.contentKey)
+		if (history !== preview.history || this.#toolCommandNoticeContentKey(notice) === preview.contentKey) {
 			return notice;
+		}
+		const estimatedRemovals = preview.notice?.details?.removed;
+		const details = notice?.details;
+		if (
+			details &&
+			details.added.length === 0 &&
+			estimatedRemovals &&
+			details.removed.every(name => estimatedRemovals.includes(name))
+		) {
+			return notice;
+		}
 		this.#toolCommandMountNoticeDeferred = true;
 		return undefined;
 	}
@@ -5261,8 +5356,12 @@ export class SessionTools {
 	}
 
 	/** Commands the request's prompt and context have told the model of. */
-	#toldToolCommandNames(messages: readonly AgentMessage[], systemPrompt: readonly string[]): Set<string> {
-		const known = new Set(this.#promptListing(systemPrompt).toolCommandNames);
+	#toldToolCommandNames(
+		messages: readonly AgentMessage[],
+		systemPrompt: readonly string[],
+		overrideBase?: readonly string[],
+	): Set<string> {
+		const known = new Set(this.#promptListing(systemPrompt, overrideBase).toolCommandNames);
 		for (const message of messages) {
 			if (message.role !== "custom" || message.customType !== TOOL_COMMAND_MOUNT_NOTICE_MESSAGE_TYPE) continue;
 			if (applyNameNotice(known, message.details)) continue;
@@ -5299,10 +5398,11 @@ export class SessionTools {
 	#toolCommandMountNotice(
 		messages: readonly AgentMessage[],
 		systemPrompt: readonly string[],
+		overrideBase?: readonly string[],
 	): CustomMessage<ToolCommandMountNoticeDetails> | undefined {
 		const toolCommands = this.#toolCommands;
 		if (!toolCommands) return undefined;
-		const known = this.#toldToolCommandNames(messages, systemPrompt);
+		const known = this.#toldToolCommandNames(messages, systemPrompt, overrideBase);
 		const mounted = toolCommands.mountedNames;
 		const addedNames = [...mounted].filter(name => !known.has(name));
 		const removedNames = [...known].filter(name => !mounted.has(name));
@@ -5791,30 +5891,32 @@ export class SessionTools {
 	 *
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
-	reconcileThinkTool(): Promise<boolean> {
+	reconcileThinkTool(isCurrent?: () => boolean): Promise<boolean> {
 		return this.#setThinkToolActive(
 			cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model()),
+			isCurrent,
 		);
 	}
 
-	#setThinkToolActive(enabled: boolean): Promise<boolean> {
+	#setThinkToolActive(enabled: boolean, isCurrent?: () => boolean): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
+			if (isCurrent?.() === false) return true;
 			const active = this.getEnabledToolNames();
-			if (!enabled) {
-				if (active.includes("think")) {
-					await this.#applyActiveToolsByName(active.filter(name => name !== "think"));
-				}
-				return true;
-			}
-			if (!this.#toolRegistry.has("think")) {
+			if (enabled && !this.#toolRegistry.has("think")) {
 				const tool = await this.#createThinkTool?.();
+				if (isCurrent?.() === false) return true;
 				if (tool?.name !== "think") return false;
 				const wrapped = this.#wrapRuntimeTool(tool);
 				this.#toolRegistry.set(wrapped.name, wrapped);
 				this.#builtInToolNames.add(wrapped.name);
 			}
-			if (!active.includes("think")) {
-				await this.#applyActiveToolsByName([...active, "think"]);
+			if (enabled !== active.includes("think")) {
+				await this.#applyToolSet(
+					enabled ? [...active, "think"] : active.filter(name => name !== "think"),
+					"implicit",
+					undefined,
+					isCurrent,
+				);
 			}
 			return true;
 		});
@@ -5895,6 +5997,7 @@ export class SessionTools {
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			if (commitIf?.() === false) return;
 			const settingsChange = options?.settingsChange;
 			if (settingsChange && this.#promptBound && !this.#heldSettingsRebuild && this.#keptRestoredPrompt()) {
 				if (this.#settleKeptRestoredPrompt(await this.#prepareBaseSystemPrompt(commitIf))) return;
@@ -5910,10 +6013,17 @@ export class SessionTools {
 				return;
 			}
 			const base = this.#baseSystemPrompt;
-			let prepared = await this.#prepareBaseSystemPrompt();
-			if (this.#heldSettingsRebuild && prepared && !sameItems(prepared.systemPrompt, base)) {
-				await this.#absorbHeldSettingsRebuild();
-				prepared = await this.#prepareBaseSystemPrompt();
+			const preserveHeldSettings = options?.preserveHeldSettings;
+			let prepared = await this.#prepareBaseSystemPrompt(commitIf, { preserveHeldSettings });
+			if (commitIf?.() === false) return;
+			if (
+				!preserveHeldSettings &&
+				this.#heldSettingsRebuild &&
+				prepared &&
+				!sameItems(prepared.systemPrompt, base)
+			) {
+				await this.#absorbHeldSettingsRebuild(commitIf);
+				prepared = await this.#prepareBaseSystemPrompt(commitIf);
 			}
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
@@ -6450,26 +6560,25 @@ export class SessionTools {
 	}
 
 	/** Runs a held settings rebuild: the live settings, tool set and skills go into the prompt. */
-	async #absorbHeldSettingsRebuild(): Promise<void> {
+	async #absorbHeldSettingsRebuild(isCurrent?: () => boolean): Promise<void> {
 		const held = this.#heldSettingsRebuild;
-		if (!held) return;
+		if (!held || isCurrent?.() === false) return;
+		const toolNames = held.reconcile ? [...this.#enabledAfterHold(held)] : undefined;
 		// The rebuild commits the live state, whatever the base stood in for.
 		const previousStandIn = this.#baseStandIn;
 		this.#baseStandIn = undefined;
 		try {
-			if (held.reconcile) {
-				// The forced apply ends the hold and activates the tools it enables.
-				const toolNames = [...this.#enabledAfterHold(held)];
-				await this.#runReleasingHold(held, () => this.#applyToolSet(toolNames, "force"));
-				return;
-			}
 			await this.#runReleasingHold(held, async () => {
-				const prepared = await this.#prepareBaseSystemPrompt();
-				prepared?.commit?.();
+				if (toolNames) await this.#applyToolSet(toolNames, "force", undefined, isCurrent);
+				else {
+					const prepared = await this.#prepareBaseSystemPrompt(isCurrent);
+					prepared?.commit?.();
+				}
+				if (isCurrent?.() === false) throw new DOMException("Model selection superseded", "AbortError");
 			});
 		} catch (error) {
 			this.#baseStandIn ??= previousStandIn;
-			throw error;
+			if (isCurrent?.() !== false) throw error;
 		}
 	}
 
@@ -6812,16 +6921,29 @@ export class SessionTools {
 		return this.#renderBasePrompt(rebuildSystemPrompt, listed, this.#derivePromptSurface(listed.skills), setBack);
 	}
 
-	async #prepareBaseSystemPrompt(isCurrent?: () => boolean): Promise<SystemPromptPreparation | undefined> {
+	/**
+	 * Renders the current tools, skills and settings without publishing them. The commit checks that the session,
+	 * selection and base are still current. A tentative model selection preserves the kept transcript prompt and
+	 * held settings until its owner accepts the selection; a render of the build the base already stands in for
+	 * keeps that base and its hold.
+	 */
+	async #prepareBaseSystemPrompt(
+		isCurrent?: () => boolean,
+		{ preserveHeldSettings = false }: { preserveHeldSettings?: boolean } = {},
+	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
 		const rebuildSystemPrompt = this.#rebuildSystemPrompt;
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
 		const previousBaseSystemPrompt = this.#baseSystemPrompt;
+		// A kept transcript prompt and its hold share the identity of the base.
+		// Leave both in place until the model selection is accepted.
+		if (preserveHeldSettings && this.#keptRestoredPrompt()) return;
+		const held = preserveHeldSettings ? this.#heldSettingsRebuild : undefined;
 		const heldRoster =
 			this.#promptRosterHeld && this.#implicitRebuildBinding() !== "free" ? this.#basePromptRoster : undefined;
-		if (heldRoster) {
+		if (heldRoster && !held) {
 			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent);
 			if (kept) return kept;
 		}
@@ -6833,17 +6955,22 @@ export class SessionTools {
 		// scope frame (not a rollback write) guarantees no clobbering of a newer
 		// winner. Under a held settings rebuild the render lists what that rebuild
 		// lists, so it is the build that rebuild commits ({@link #basePromptListed}).
-		const listed = this.#basePromptListed();
+		const listed: ListedPromptRoster = held
+			? (this.#basePromptRoster ?? {
+					toolNames: activeToolNames,
+					tools: this.#toolRegistry,
+					toolCommands: this.#toolCommands,
+				})
+			: this.#basePromptListed();
 		const candidate = this.#derivePromptSurface(listed.skills);
-		// Re-render if the serving route changed while the async build was in flight, so the committed prompt
-		// always matches the model key and layout stamped on commit.
+		// A serving route changed during the render must not publish the old model's prompt.
 		let renderModelKey = this.#currentPromptModelKey();
-		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
 		for (let retries = 0; retries < 2; retries++) {
 			const liveModelKey = this.#currentPromptModelKey();
 			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
 			renderModelKey = liveModelKey;
-			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
 		}
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
@@ -6892,8 +7019,12 @@ export class SessionTools {
 					if (!this.#basePromptRestored) this.#restoredPrompt = undefined;
 				}
 				this.#baseSystemPrompt = committedBase;
-				this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
-				this.#promptUnreadChanges = NO_SETTINGS;
+				if (held && standIn?.base === previousBaseSystemPrompt)
+					this.#baseStandIn = { ...standIn, base: committedBase };
+				if (!held) {
+					this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
+					this.#promptUnreadChanges = NO_SETTINGS;
+				}
 				this.#promptSurface = candidate;
 				this.#host.clearMemoryPromotionSnapshot();
 				if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
@@ -6906,7 +7037,7 @@ export class SessionTools {
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#promptTemplate = this.#currentPromptTemplate();
 				this.#lastAppliedToolSignature = signature;
-				this.#recordBasePromptListing(activeToolNames, built.toolCommandCatalogNames);
+				if (!held) this.#recordBasePromptListing(activeToolNames, built.toolCommandCatalogNames);
 				return true;
 			},
 		};
@@ -6970,14 +7101,21 @@ export class SessionTools {
 		promptText: string,
 		isCurrent: () => boolean,
 		signal?: AbortSignal,
+		staged = false,
 	): Promise<SystemPromptPreparation> {
 		const backend = await resolveMemoryBackend(this.#host.settings);
 		if (!isCurrent() || !backend.beforeAgentStartPrompt) return { systemPrompt: this.#baseSystemPrompt };
 
 		try {
-			const memory = await backend.beforeAgentStartPrompt(this.#host.memoryBackendSession(), promptText, signal);
+			const memory = await backend.beforeAgentStartPrompt(
+				this.#host.memoryBackendSession(),
+				promptText,
+				signal,
+				staged,
+			);
 			if (!isCurrent()) return { systemPrompt: this.#baseSystemPrompt };
 			const injected = memory?.context;
+			if (staged && memory) return this.#stageMemoryRecall(memory, isCurrent, backend.id);
 			// No recall this turn, or one that found nothing: the base prompt stays as it is. A recall the conversation
 			// carries as a hidden message stays its recall unless the backend adopted an empty one in its place.
 			if (!memory || !injected) {
@@ -7086,22 +7224,72 @@ export class SessionTools {
 		}
 	}
 
+	#stageMemoryRecall(
+		memory: MemoryPromptPreparation,
+		isCurrent: () => boolean,
+		backendId: string,
+	): SystemPromptPreparation {
+		const base = this.#baseSystemPrompt;
+		const wasBound = this.#promptBound;
+		const injected = memory.context;
+		const hidden =
+			!!injected &&
+			(memory.reused
+				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
+					undefined
+				: wasBound);
+		// A speculative recall cannot release a held tool/settings rebuild. The independent
+		// before-model hook still releases due holds.
+		const keepRestored = !!(injected && memory.reused && this.#keptRestoredPrompt());
+		const systemPrompt = injected && !hidden && !keepRestored ? appendRecallBlock(base, injected) : base;
+		const changes = this.#memoryRecallChanges(memory);
+		const ownsRecall = () => isCurrent() && memory.canCommit?.() !== false;
+		const canCommit = () => ownsRecall() && (!injected || memory.reused === true || wasBound === this.#promptBound);
+		return {
+			systemPrompt,
+			sourceBase: base,
+			memoryNotice: memory.notice,
+			recall: { hiddenRecall: hidden ? injected : undefined, recallChanges: changes },
+			rerender: () => (ownsRecall() ? this.#stageMemoryRecall(memory, isCurrent, backendId) : undefined),
+			canCommit,
+			commit: () => {
+				if (!canCommit() || !memory.commit()) return false;
+				this.#host.adoptMemoryRecall(injected ? { text: injected, hidden } : undefined, changes);
+				if (systemPrompt !== base) {
+					this.#host.captureMemoryPromotionSnapshot(this.baseSystemPromptState);
+					this.#baseSystemPrompt = systemPrompt;
+					this.#applyAgentSystemPrompt(systemPrompt);
+				}
+				if (keepRestored && !hidden) {
+					void this.refreshBaseSystemPrompt(isCurrent, { joinsHeldChange: true }).catch(error => {
+						logger.debug("Prompt rebuild after a reused recall failed", {
+							backend: backendId,
+							error: String(error),
+						});
+					});
+				}
+				return true;
+			},
+		};
+	}
+
 	/**
 	 * Records what the recall the backend just adopted leaves the conversation carrying: `recall`, as a hidden message
 	 * or as the system prompt's own last block (undefined when it found nothing), and a reused recall's change
 	 * reports, the branch's and the one this turn delivers. A fresh recall carries none.
 	 */
 	#adoptMemoryRecall(memory: MemoryPromptPreparation, recall: ConversationRecall | undefined): void {
-		if (!memory.reused) {
-			this.#host.adoptMemoryRecall(recall, []);
-			return;
-		}
+		this.#host.adoptMemoryRecall(recall, this.#memoryRecallChanges(memory));
+	}
+
+	#memoryRecallChanges(memory: MemoryPromptPreparation): RecallChangesReport[] {
+		if (!memory.reused) return [];
 		const changes = findDeliveredRecallChanges(this.#host.sessionManager.getBranchView(), () =>
 			this.#host.memoryRecallScope(),
 		);
 		const notice = memory.notice;
 		if (notice && !changes.some(report => report.content === notice.content)) changes.push(notice);
-		this.#host.adoptMemoryRecall(recall, changes);
+		return changes;
 	}
 
 	/**

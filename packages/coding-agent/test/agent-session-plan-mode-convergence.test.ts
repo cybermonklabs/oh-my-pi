@@ -3,14 +3,16 @@
  * wake it, decision reminders are capped (PLAN_MODE_REMINDER_MAX) and reset by either decision tool, and leaving
  * it drops its read-only rules from model context, live and on restore.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, ToolApproval, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentTool, ToolApproval, ToolLoadMode } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockCall, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { sendSessionUserInput } from "../src/extensibility/extensions/send-user-input-handler";
 import planModeReminderPrompt from "../src/prompts/system/plan-mode-tool-decision-reminder.md" with { type: "text" };
 import { createTestSession, disposeTestSessions, sonnet, type TestSession } from "./helpers/t-agent-session-7";
 
@@ -44,17 +46,39 @@ const call = (name: string, args = {}): MockResponse => ({ content: [{ type: "to
 /** Planning text interleaved with non-decision tool calls: three turns that stop without deciding. */
 const UNDECIDED = ["a", "b", "c"].flatMap(path => [say(path), call("read", { path })]);
 
+/** Concatenate the text blocks of a message (string or content-array). */
+function messageText(message: AgentMessage): string {
+	if (!("content" in message)) return "";
+	const content = message.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const text: string[] = [];
+	for (const block of content) {
+		if (block.type === "text") text.push(block.text);
+	}
+	return text.join("\n");
+}
+
+function countReminders(messages: readonly AgentMessage[]): number {
+	return messages.filter(m => m.role === "developer" && messageText(m).includes(REMINDER_FRAGMENT)).length;
+}
+
 interface PlanOptions {
 	/** Run under PlanYolo, starting from `read` (plus `write`), optionally with tool commands. */
 	yolo?: { write?: boolean; toolCommands?: boolean };
 	rebuildGate?: { fail: boolean };
 	advisorResponses?: MockResponse[];
+	/** Route the session's tool-choice directives to each request, as a live agent does. */
+	observeToolChoice?: boolean;
 }
 
 const BUILT_INS = ["ask", "write", "read", "bash"];
 
 /** A plan-mode session; turns past the scripted `responses` answer "planning". */
-function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, advisorResponses }: PlanOptions = {}) {
+function createPlanSession(
+	responses: MockResponse[] = [],
+	{ yolo, rebuildGate, advisorResponses, observeToolChoice }: PlanOptions = {},
+) {
 	const toolCommands = yolo?.toolCommands ?? false;
 	const toolRegistry = new Map<string, AgentTool>(BUILT_INS.map(name => [name, fakeTool(name)]));
 	// The plan-submission tool leaves plan details on its result, so a submission is observable
@@ -74,7 +98,10 @@ function createPlanSession(responses: MockResponse[] = [], { yolo, rebuildGate, 
 	const harness: TestSession = createTestSession({
 		mock: { responses, handler: say("planning") },
 		tools: initial.map(name => toolRegistry.get(name)!),
-		agent: { convertToLlm },
+		agent: {
+			convertToLlm,
+			getToolChoice: observeToolChoice ? () => harness.session.nextToolChoiceDirective() : undefined,
+		},
 		config: {
 			toolRegistry,
 			builtInToolNames: toolCommands ? BUILT_INS : BUILT_INS.slice(0, 3),
@@ -199,6 +226,54 @@ describe("AgentSession plan-mode convergence", () => {
 		expect(developer.filter(m => JSON.stringify(m.content).includes(REMINDER_FRAGMENT))).toHaveLength(reminders);
 		expect(mock.calls.length).toBe(calls);
 		expect(session.getPlanModeState()?.enabled).toBe(true);
+	});
+
+	it.each([
+		{ name: "keeps the real plan reminder's forced choice when a tagged steer is withdrawn", withdraw: true },
+		{ name: "omits the real plan reminder's forced choice when its tagged replacement records", withdraw: false },
+	])("$name", async ({ withdraw }) => {
+		const { session, mock } = createPlanSession(
+			[
+				{ content: ["drafting the plan"] },
+				{ content: ["working from the reminder or the new input"] },
+				{ content: ["finishing the decision"] },
+			],
+			{ observeToolChoice: true },
+		);
+		// As in T3, a pending plan task lets the decision reminder fire.
+		session.setTodoPhases([{ name: "Plan", tasks: [{ content: "draft the plan", status: "pending" }] }]);
+		const { agent } = session;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const continueAgent = agent.continue.bind(agent);
+		const held = spyOn(agent, "continue").mockImplementationOnce(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			await continueAgent(...args);
+		});
+		const running = session.prompt("make a plan");
+		try {
+			await withTimeout(entered.promise, 2_000, "plan reminder did not schedule a continuation");
+			expect(countReminders(session.messages)).toBe(1);
+			expect(session.toolChoiceQueue.inspect()).toContain("plan-mode-decision");
+			expect(await sendSessionUserInput(session, "revise the proposed plan", { tag: "bridge-msg-1" })).toEqual({
+				handled: "prompt",
+			});
+			expect(session.toolChoiceQueue.inspect()).toContain("plan-mode-decision");
+			if (withdraw) expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toHaveLength(1);
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			const nextCall = mock.calls[1];
+			expect(nextCall).toBeDefined();
+			expect(nextCall?.options?.toolChoice).toBe(withdraw ? "required" : undefined);
+			const inputRecorded = session.messages.some(message => messageText(message) === "revise the proposed plan");
+			expect(inputRecorded).toBe(!withdraw);
+		} finally {
+			held.mockRestore();
+			release.resolve();
+			await running;
+		}
 	});
 
 	it("rolls back a failed PlanYolo entry, keeps a failed exit retryable, then restores the pre-plan tools", async () => {

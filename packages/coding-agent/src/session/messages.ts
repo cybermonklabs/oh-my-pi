@@ -63,6 +63,7 @@ import {
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { INPUT_THINKING_OWNER, type InputThinkingOwner } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, ImageContent, Message, Model, TextContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -86,6 +87,20 @@ export {
 import { formatExitCodeNotice } from "../tools/details/bash";
 import { formatOutputNotice } from "../tools/output-meta-format";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
+
+export function inputThinkingOwner(message: AgentMessage | Message): object | undefined {
+	return (message as InputThinkingOwner)[INPUT_THINKING_OWNER];
+}
+
+export function ensureInputThinkingOwner(message: AgentMessage): object {
+	const input = message as AgentMessage & InputThinkingOwner;
+	if (!input[INPUT_THINKING_OWNER]) {
+		input[INPUT_THINKING_OWNER] = {};
+		// An earlier context preview may have cached an unmarked conversion or steer wrapper.
+		if (convertCache.has(message) || steeringWrapperCache.has(message)) invalidateMessageCache(message);
+	}
+	return input[INPUT_THINKING_OWNER];
+}
 
 /**
  * Logs provider-error turns so their actual cause is available outside the
@@ -1288,14 +1303,15 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 				} else {
 					content = customMessageContentToLlmContent(m.content);
 				}
-				return [
-					{
-						role: "user",
-						content,
-						attribution: ircIncoming ? "agent" : "user",
-						timestamp: m.timestamp,
-					},
-				];
+				const converted: UserMessage & InputThinkingOwner = {
+					role: "user",
+					content,
+					attribution: ircIncoming ? "agent" : "user",
+					timestamp: m.timestamp,
+				};
+				const owner = inputThinkingOwner(m);
+				if (owner) converted[INPUT_THINKING_OWNER] = owner;
+				return [converted];
 			}
 			// A spoken request: the model sees how its answer will reach the user; transcripts keep the request alone.
 			if (m.customType === LIVE_DELEGATION_MESSAGE_TYPE && typeof m.content === "string") {

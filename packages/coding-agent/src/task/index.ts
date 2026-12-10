@@ -23,7 +23,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import type { ToolSession } from "..";
+import type { AcceptedModelAlias, ToolSession } from "../tools/registry";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
@@ -483,6 +483,7 @@ interface SyncSpawnRef {
 	item: TaskItem;
 	index: number;
 	run?: SpawnRun;
+	acceptedModelAlias?: AcceptedModelAlias;
 	preAllocatedId?: string;
 }
 
@@ -1012,6 +1013,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
+		acceptedModelAlias?: AcceptedModelAlias;
 	}): SpawnRun {
 		const { agentId } = spawn;
 		const onWakeJob =
@@ -1031,6 +1033,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					onWakeJob,
+					spawn.acceptedModelAlias,
 				),
 			{ agentId, detached: spawn.detached },
 			agentId ? () => this.#retireDiscarded(agentId) : undefined,
@@ -1070,8 +1073,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	): Promise<SpawnRun | undefined> {
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
+		let acceptedModelAlias: AcceptedModelAlias | undefined;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			const policy = await this.#resolveSpawnPreflight(spawn);
+			blocking = policy.effectiveAgent.blocking === true;
+			acceptedModelAlias = policy.acceptedModelAlias;
 		} catch {
 			return undefined;
 		}
@@ -1079,7 +1085,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
-		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+		return this.#launch({ toolCallId, params: spawn, index, agentId, detached, acceptedModelAlias });
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1265,7 +1271,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const result = await this.#executeSyncFanout(
 				toolCallId,
 				params,
-				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index) })),
+				spawnItems.map((item, index) => ({
+					item,
+					index,
+					run: adopted.get(index),
+					acceptedModelAlias: policies[index]?.acceptedModelAlias,
+				})),
 				defaultAgent,
 				signal,
 				onUpdate,
@@ -1297,6 +1308,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			index: number;
 			blocking: boolean;
 			run: SpawnRun | undefined;
+			acceptedModelAlias?: AcceptedModelAlias;
 			progress: AgentProgress;
 		}> = [];
 		for (const [index, item] of spawnItems.entries()) {
@@ -1313,6 +1325,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index,
 				blocking: itemBlocking[index],
 				run,
+				acceptedModelAlias: policy.acceptedModelAlias,
 				progress: {
 					index,
 					id: agentId,
@@ -1382,6 +1395,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
 					agentId: spawn.agentId,
 					run: spawn.run,
+					acceptedModelAlias: spawn.acceptedModelAlias,
 					progress: spawn.progress,
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
@@ -1502,6 +1516,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index: spawn.index,
 				preAllocatedId: spawn.agentId,
 				run: spawn.run,
+				acceptedModelAlias: spawn.acceptedModelAlias,
 			})),
 			onItemProgress: onUpdate
 				? (index, progress) => {
@@ -1594,12 +1609,24 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId: string;
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
+		acceptedModelAlias?: AcceptedModelAlias;
 		progress: AgentProgress;
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
 	}): string {
-		const { manager, toolCallId, spawnParams, agentId, run, progress, ircEnabled, buildDetails, onUpdate } = options;
+		const {
+			manager,
+			toolCallId,
+			spawnParams,
+			agentId,
+			run,
+			acceptedModelAlias,
+			progress,
+			ircEnabled,
+			buildDetails,
+			onUpdate,
+		} = options;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
@@ -1675,6 +1702,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: progress.index,
 					agentId,
 					detached: true,
+					acceptedModelAlias,
 				}));
 				activeRun.attach({
 					signal: runSignal,
@@ -1830,6 +1858,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: spawn.index,
 					agentId: spawn.preAllocatedId,
 					detached: false,
+					acceptedModelAlias: spawn.acceptedModelAlias,
 				});
 			run.attach({ signal, onUpdate });
 			return await run.result;
@@ -1908,6 +1937,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
+						acceptedModelAlias: spawn.acceptedModelAlias,
 					});
 				run.attach({
 					signal: workerSignal,
@@ -1963,6 +1993,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
 		onWakeJob?: (update: WakeJobUpdate) => void,
+		acceptedModelAlias?: AcceptedModelAlias,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = spawnAssignment(params);
@@ -1976,6 +2007,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				context,
 				steps: params.steps,
 				agent: params.agent,
+				acceptedModelAlias,
 				...spawnModelFields(params),
 				...this.#resultParams(params),
 				...this.#effortParams(params),

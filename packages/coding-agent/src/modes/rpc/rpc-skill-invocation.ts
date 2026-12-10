@@ -8,13 +8,14 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	type BuiltSkillPromptMessage,
+	loadSkillPrompt,
 	parseSkillInvocation,
 	type Skill,
 	type SkillPromptInput,
 	type SkillRediscoverySource,
 } from "../../extensibility/skills";
 import type { AgentSession } from "../../session/agent-session";
-import type { InputOrigin } from "../../session/agent-session-types";
+import type { InputOrigin, PromptOptions, QueuedInputAdmission } from "../../session/agent-session-types";
 import { createSkillPromptMessage } from "../skill-command";
 
 export type RpcSkillCommandSession = Pick<
@@ -51,11 +52,17 @@ export interface RpcSkillCommandOptions {
 	onPromptAdmitted?: () => void;
 	/** Called with the messages admitted to a pending queue. */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal. */
+	throwOnDrop?: boolean;
 	/** Images sent after the skill prompt text. */
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
 	tag?: string;
-	/** Marks a client's skill prompt as input from outside the session. */
+	/** Owns this input's effects until the skill opens a run or enters a queue. */
+	inputAdmission?: QueuedInputAdmission;
+	/** Track a tagged invocation that started its file read without a competing run. */
+	prepareInput?: PromptOptions["prepareInput"];
+	/** Marks input from a person or a client. */
 	origin?: InputOrigin;
 }
 
@@ -71,15 +78,37 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	options: RpcSkillCommandOptions = {},
 ): Promise<boolean> {
-	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, onPromptQueued, images, tag, origin } = options;
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
+	const {
+		streamingBehavior = "steer",
+		prebuilt,
+		onPromptAdmitted,
+		onPromptQueued,
+		images,
+		tag,
+		origin,
+		prepareInput,
+		throwOnDrop,
+	} = options;
+	let inputAdmission = options.inputAdmission;
+	if (inputAdmission?.withdrawn) return false;
+	let built = prebuilt;
+	if (!built && (inputAdmission || prepareInput)) {
+		inputAdmission ??= prepareInput?.(false);
+		const finishSkillRead = options.inputAdmission ? undefined : inputAdmission?.trackSkillRead();
+		const loaded = await loadSkillPrompt(invocation.skill, session);
+		finishSkillRead?.();
+		if (inputAdmission?.withdrawn) return false;
+		built = await session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
+	}
+	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);
 	const message = createSkillPromptMessage(built, images);
 	return session.promptCustomMessage(tag === undefined ? message : { ...message, tag }, {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
 		onPromptQueued,
-		throwOnDrop: true,
+		throwOnDrop,
 		origin,
+		inputAdmission,
 	});
 }
