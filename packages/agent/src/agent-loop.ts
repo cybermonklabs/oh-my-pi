@@ -2820,6 +2820,7 @@ function recordPreparedProviderCall(
 	if (config.capturePreparedModelCall) stamp?.();
 	else config.onModelCallSystemPrompt?.(systemPrompt);
 	if (call.context.tools) config.sentToolDefinitions?.record(call.context.tools);
+	if (call.context.inactiveTools) config.sentToolDefinitions?.record(call.context.inactiveTools);
 }
 
 /**
