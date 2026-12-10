@@ -645,6 +645,7 @@ export interface SessionMaintenanceHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		hasQueuedInput?: () => boolean;
 		onSkip?: (
 			reason:
 				| "aborted"
@@ -2946,6 +2947,7 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
+		const signal = controller.signal;
 		const generation = this.#host.promptGeneration();
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
@@ -2955,7 +2957,7 @@ export class SessionMaintenance {
 		const detachPostCommit = options.detachPostCommit === true;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action: "context-full" }, false);
-			if (controller.signal.aborted) {
+			if (signal.aborted) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -2977,7 +2979,7 @@ export class SessionMaintenance {
 					preparation,
 					branchEntries: this.#host.sessionManager.getBranch(),
 					customInstructions: undefined,
-					signal: controller.signal,
+					signal,
 				})) as SessionBeforeCompactResult | undefined;
 				if (hookResult?.cancel) {
 					await this.#emitLifecycleEvent(
@@ -2997,15 +2999,15 @@ export class SessionMaintenance {
 					fromExtension = true;
 				}
 			}
-			if (controller.signal.aborted || !this.#usesExperimentalContextManagement()) {
+			if (signal.aborted || !this.#usesExperimentalContextManagement()) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
 						result: undefined,
-						aborted: controller.signal.aborted,
+						aborted: signal.aborted,
 						willRetry: false,
-						skipped: !controller.signal.aborted,
+						skipped: !signal.aborted,
 					},
 					detachPostCommit,
 				);
@@ -3015,7 +3017,7 @@ export class SessionMaintenance {
 			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, controller.signal);
 			const branchRewritten = this.#branchRewrittenSince(sourceLeafId);
 			if (
-				controller.signal.aborted ||
+				signal.aborted ||
 				!this.#usesExperimentalContextManagement() ||
 				this.#host.sessionId() !== sourceSessionId ||
 				branchRewritten ||
@@ -3026,9 +3028,9 @@ export class SessionMaintenance {
 						type: "auto_compaction_end",
 						action: "context-full",
 						result: undefined,
-						aborted: controller.signal.aborted,
+						aborted: signal.aborted,
 						willRetry: false,
-						skipped: !controller.signal.aborted,
+						skipped: !signal.aborted,
 					},
 					detachPostCommit,
 				);
@@ -3132,7 +3134,7 @@ export class SessionMaintenance {
 					type: "auto_compaction_end",
 					action: "context-full",
 					result: undefined,
-					aborted: controller.signal.aborted,
+					aborted: signal.aborted,
 					willRetry: false,
 					errorMessage: error instanceof Error ? error.message : String(error),
 				},
@@ -3942,20 +3944,6 @@ export class SessionMaintenance {
 		);
 	}
 
-	#estimatePrePromptContextTokens(messages: AgentMessage[], contextWindow: number): number {
-		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
-		const unswappedArchiveTokens = this.#unswappedArchiveTokens();
-		const localEstimate = this.#estimateStoredContextTokens(messages) + (unswappedArchiveTokens ?? 0);
-		// Floor by the local estimate: a payload-shrinking before_provider_request
-		// hook deflates the provider-anchored breakdown, which must not suppress
-		// pre-prompt compaction (see #estimateStoredContextTokens). A breakdown no
-		// provider usage anchors counts the live archive's frames, which this
-		// reader is not sent.
-		const breakdownTokens =
-			unswappedArchiveTokens !== undefined && !breakdown?.anchored ? 0 : (breakdown?.usedTokens ?? 0);
-		return compactionContextTokens(breakdownTokens, localEstimate);
-	}
-
 	/**
 	 * Tokens the live messages gain counted as the active model reads them: a
 	 * reader of text in place of frames gets each snapcompact archive as text,
@@ -4057,7 +4045,14 @@ export class SessionMaintenance {
 		const contextWindow = this.#compactionWindow;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
-		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
+		const unswappedArchiveTokens = this.#unswappedArchiveTokens();
+		const localEstimate = this.#estimateStoredContextTokens(messages) + (unswappedArchiveTokens ?? 0);
+		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
+		// Floor the display estimate so a provider transform cannot hide the need for compaction.
+		// An unanchored breakdown counts archive frames this text-only reader will not receive.
+		const breakdownTokens =
+			unswappedArchiveTokens !== undefined && !breakdown?.anchored ? 0 : (breakdown?.usedTokens ?? 0);
+		const contextTokens = compactionContextTokens(breakdownTokens, localEstimate);
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
 		this.#midTurnDeadEndPendingPrePrompt = undefined;
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
@@ -6505,7 +6500,7 @@ export class SessionMaintenance {
 	 * Runs on every model change and before every model call; side requests
 	 * read through {@link messagesForModel}.
 	 */
-	async renderArchiveForModel(activeMessages?: AgentMessage[]): Promise<void> {
+	async renderArchiveForModel(activeMessages?: AgentMessage[], isCurrent?: () => boolean): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
 		const reader = archiveReader(model);
@@ -6518,6 +6513,7 @@ export class SessionMaintenance {
 			model,
 			...lists.map(list => list.slice(this.#summaryScanStart(list, scanKey))),
 		);
+		if (isCurrent?.() === false) return;
 		if (replacements.size > 0) {
 			// Re-read after the awaits: the agent may have appended messages meanwhile.
 			const agentMessages = this.#host.agent.state.messages;
@@ -7592,7 +7588,7 @@ export class SessionMaintenance {
 							source: "frame-rescue-queued-message",
 							delayMs: 100,
 							generation,
-							shouldContinue: () => this.#host.hasDrainableQueuedMessages(),
+							hasQueuedInput: () => this.#host.hasDrainableQueuedMessages(),
 						});
 						continuationScheduled = true;
 					}

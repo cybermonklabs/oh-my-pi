@@ -127,6 +127,14 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 				if started {
 					continue;
 				}
+				// A `CHLD` run that did not start has no trap frame whose end
+				// clears its job ([`pop_frame`]).
+				if sig == crate::bash::signal::Signal::Chld
+					&& let Some(z) = vp.zsh.as_mut()
+				{
+					z.chld_own = None;
+					vp.trim_zsh();
+				}
 			}
 		}
 		if !vp.restore_opts.is_empty() {
@@ -2349,8 +2357,16 @@ pub fn pop_frame(root: &mut Root, store: &mut dyn StateStore, vp: &mut Vproc) {
 	let Some(mut f) = vp.frames.pop() else {
 		return;
 	};
-	if matches!(f.kind, FrameKind::Script { what: ScriptKind::Trap { .. }, .. }) {
+	if let FrameKind::Script { what: ScriptKind::Trap { key, .. }, .. } = &f.kind {
 		vp.trap_frames = vp.trap_frames.saturating_sub(1);
+		// The `CHLD` run is over: its job is a finished child like any other
+		// ([`super::proc::VprocZsh::chld_own`]). `zsh_pop` below drops the
+		// side table once nothing else is in it.
+		if *key == TrapKey::Signal(crate::bash::signal::Signal::Chld)
+			&& let Some(z) = vp.zsh.as_mut()
+		{
+			z.chld_own = None;
+		}
 	}
 	if let Some(sc) = f.scratch.take() {
 		drop_scratch(root, store, vp, sc);

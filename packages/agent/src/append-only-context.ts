@@ -376,8 +376,10 @@ export class AppendOnlyContextManager {
 	 *    rewrote a single message (#3406). Preserving the stable prefix
 	 *    lets the provider's KV cache stay warm up to the divergence
 	 *    point — the model only re-prefills from the changed message on.
+	 *
+	 * Returns the number of entries kept from the existing log, before appending the new tail.
 	 */
-	syncMessages(normalizedMessages: any[]): void {
+	syncMessages(normalizedMessages: readonly unknown[]): number {
 		// Compaction (array shrunk) — every previously-synced message is gone,
 		// so the log can't carry any byte-stable bytes forward.
 		if (normalizedMessages.length < this.#lastSyncCount) this.#clearLog(normalizedMessages);
@@ -396,6 +398,7 @@ export class AppendOnlyContextManager {
 			}
 		}
 
+		const retainedCount = this.#lastSyncCount;
 		// Append the diverged tail (or the full delta on a normal turn).
 		for (let i = this.#lastSyncCount; i < normalizedMessages.length; i++) {
 			const msg = normalizedMessages[i];
@@ -403,6 +406,7 @@ export class AppendOnlyContextManager {
 			this.#messageDigests.push(this.#messageDigest(msg));
 		}
 		this.#lastSyncCount = normalizedMessages.length;
+		return retainedCount;
 	}
 
 	/**

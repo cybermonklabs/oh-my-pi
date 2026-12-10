@@ -82,10 +82,7 @@ export function isUserAuthoredQueuedMessage(message: AgentMessage): boolean {
  * recorded with its tag) and still shows as a queue chip.
  */
 export function isRestorableQueuedMessage(message: AgentMessage): boolean {
-	return (
-		isUserAuthoredQueuedMessage(message) &&
-		!((message.role === "user" || message.role === "custom") && message.tag !== undefined)
-	);
+	return isUserAuthoredQueuedMessage(message) && queuedInputTag(message) === undefined;
 }
 
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */
@@ -115,6 +112,11 @@ export const IMAGE_ATTACHMENT_TYPE = "image-attachment";
  * ahead of the prompt that tagged the model, so it is a companion by type.
  */
 export const SESSION_AGENT_NOTICE_TYPE = "session-agent-notice";
+
+/** Whether `message` is a {@link SESSION_AGENT_NOTICE_TYPE} notice. */
+export function isSessionAgentNotice(message: AgentMessage): message is CustomMessage {
+	return message.role === "custom" && message.customType === SESSION_AGENT_NOTICE_TYPE;
+}
 
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */
 export function isHiddenUserCompanion(message: AgentMessage): boolean {
@@ -171,6 +173,61 @@ export function queueChipRichText(message: AgentMessage): readonly RichTextPart[
 		richText.push({ type: "image", n: i + 1 });
 	}
 	return richText;
+}
+
+/** Only user and custom prompt records carry input correlation tags. */
+export function queuedInputTag(message: AgentMessage): string | undefined {
+	return message.role === "user" || message.role === "custom" ? message.tag : undefined;
+}
+
+/** Companions are inserted contiguously before their prompt. */
+export function queuedUserGroupStart(queue: readonly AgentMessage[], index: number, floor = 0): number {
+	while (index > floor && isHiddenUserCompanion(queue[index - 1])) index--;
+	return index;
+}
+
+/** Matching prompts and their companions, in queue order. */
+export function* matchingQueuedGroups(
+	queue: readonly AgentMessage[],
+	matches: (message: AgentMessage) => boolean,
+	startIndex = 0,
+	isEmitted?: (message: AgentMessage) => boolean,
+): IterableIterator<{ message: AgentMessage; companions: AgentMessage[]; start: number; end: number }> {
+	let floor = startIndex;
+	for (let i = startIndex; i < queue.length; i++) {
+		const message = queue[i];
+		if (isEmitted?.(message)) {
+			floor = i + 1;
+			continue;
+		}
+		if (!matches(message)) {
+			// A separately tagged record is its own input, even if it looks like a hidden companion.
+			if (queuedInputTag(message) !== undefined) floor = i + 1;
+			continue;
+		}
+		const start = queuedUserGroupStart(queue, i, floor);
+		const end = i + 1;
+		yield { message, companions: queue.slice(start, i), start, end };
+		floor = end;
+	}
+}
+
+/** Takes groups out of the owner's array, including arrays that a rollback will restore. */
+export function takeQueuedGroups(queue: AgentMessage[], matches: (message: AgentMessage) => boolean): AgentMessage[] {
+	const removed: AgentMessage[] = [];
+	let kept = 0;
+	let cursor = 0;
+	for (const { message, companions, start, end } of matchingQueuedGroups(queue, matches)) {
+		if (kept !== cursor) queue.copyWithin(kept, cursor, start);
+		kept += start - cursor;
+		cursor = end;
+		removed.push(...companions, message);
+	}
+	if (cursor > 0) {
+		queue.copyWithin(kept, cursor);
+		queue.length = kept + queue.length - cursor;
+	}
+	return removed;
 }
 
 /** Human-readable text shown for a queued-message chip. */

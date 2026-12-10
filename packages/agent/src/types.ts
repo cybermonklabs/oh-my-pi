@@ -36,10 +36,74 @@ export type StreamFn = (
 	...args: Parameters<typeof streamSimple>
 ) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
 
+/** Runtime identity copied by request transforms, never serialized as part of a message. */
+export const INPUT_THINKING_OWNER = Symbol("input-thinking-owner");
+export type InputThinkingOwner = { [INPUT_THINKING_OWNER]?: object };
+
+/** Request options belonging to input that is about to reach the provider. */
+export interface PreparedInputThinking {
+	reasoning: Effort | undefined;
+	disableReasoning: boolean;
+	promptCacheKey: string | undefined;
+}
+
+/** Effects that require a provider start, not just a recorded input. */
+export interface PreparedInputDelivery {
+	/** History as it reads after an input-owned live model switch. */
+	history?: readonly AgentMessage[];
+	modelState?: {
+		appendOnlyContext: AppendOnlyContextManager | undefined;
+		thinking: PreparedInputThinking;
+	};
+	messages?: readonly AgentMessage[];
+	removeHistory?: (message: AgentMessage) => boolean;
+	commit(): void;
+}
+
+/** A policy and its companions rendered for one request, not yet published to the agent or transcript. */
+export interface PreparedInputContext {
+	systemPrompt: string[];
+	baseSystemPrompt: string[];
+	/** Later inputs in this request prepare against this base instead of performing their own first recall. */
+	claimsRecall: boolean;
+	messages: readonly AgentMessage[];
+	delivery?: PreparedInputDelivery;
+	isCurrent(recordAborted?: boolean): boolean;
+	commit(publishSystemPrompt: boolean): boolean;
+}
+
+export interface AgentInputPreparation {
+	/** Exact original inputs that contributed to the preparation. A subset cannot accept it. */
+	owners: readonly AgentMessage[];
+	initial: PreparedInputContext;
+	isOwned(recordAborted?: boolean): boolean;
+	/** Re-render if the base changed or an earlier preparation in this request owns the recall. */
+	prepare(
+		recallBase: string[] | undefined,
+		signal?: AbortSignal,
+		forProvider?: boolean,
+	): PreparedInputContext | undefined | Promise<PreparedInputContext | undefined>;
+}
+
 /** Staged queue preparation; commit synchronously only while the batch is still owned. */
 export interface QueuedMessagePreparation {
 	/** Append context after the originals; undefined stops this attempt, retaining originals unless explicitly removed. */
 	commit(): readonly AgentMessage[] | undefined;
+	/** Policy that still belongs to these originals after this queue claim is handed to the run. */
+	inputContext?: AgentInputPreparation;
+	/** This queue batch installed its system prompt without staging it. */
+	publishedSystemPrompt?: boolean;
+}
+
+/** The draft before the model gate and credential waits. */
+export interface PreparedModelCall {
+	systemPrompt: string[];
+	baseSystemPrompt?: string[];
+	model: Model;
+	/** Active definitions before wire normalization, for replaying a held declaration. */
+	sourceTools: AgentContext["tools"];
+	tools: Context["tools"];
+	recountTools: () => string;
 }
 
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
@@ -211,12 +275,14 @@ export type AgentRouteChange = (change: {
 	from: Model;
 	to: Model;
 	signal: AbortSignal;
+	previousThinkingLevel?: Effort;
+	previousDisableReasoning?: boolean;
 }) => Promise<AgentRouteStop | undefined | void>;
 
 /**
- * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed,
- * is the history the run started from, rebuilt for the new route: the run's context becomes it followed by the run's
- * new messages.
+ * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed or
+ * its hook rewrote the kept route's history, is the history the run started from, rebuilt for the route: the run's
+ * context becomes it followed by the run's new messages.
  */
 export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: AgentRouteStop };
 
@@ -374,12 +440,27 @@ export interface AgentToolCallingOptions {
 }
 
 /**
- * Configuration for the agent loop.
+ * Delivery-time substitutions keyed by the original queued records.
  */
+export type InputMessageReplacements = ReadonlyMap<AgentMessage, readonly AgentMessage[]>;
+
+/** Input effects staged for the provider boundary. No effect may remain published across a correction wait. */
+export interface PreparedInputSettlement {
+	/** Edits needed before the first publication attempt. */
+	replacements?: InputMessageReplacements;
+	/** Return cumulative edits on a new failure, with no newly published effects left behind. */
+	publish(): InputMessageReplacements | undefined;
+	/** Accept publication or roll back only the newly published effects. The host owns private staging. */
+	finish(result: "accept" | "rollback"): void;
+}
+
+/** Configuration for the agent loop. */
 export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
 	/** Resolve the host bridge only when dispatching to the Cursor transport. */
 	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
+	/** Agent whose tool invocations own response-local steering authorization. */
+	owner?: object;
 
 	/** Reports whether this loop has reached a safe process-pause boundary. */
 	onPauseChange?: (paused: boolean) => void;
@@ -507,8 +588,33 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	getSteeringMessages?: (signal?: AbortSignal) => Promise<AgentMessage[]>;
 
-	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
+	/** Whether input is still owned by a queue until the run records it. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
+
+	/** Whether the call includes an unrecorded tagged aside drained by the existing run. */
+	hasPendingDrainedAside?: (messages: readonly AgentMessage[]) => boolean;
+
+	/** Refresh companions, retaining the notices already accepted by the provider as prior announcements. */
+	prepareInputMessages?: (
+		inputs: readonly AgentMessage[],
+		acceptedReplacements?: InputMessageReplacements,
+	) => InputMessageReplacements | undefined;
+
+	/** Settle record-only input effects and return any companion edits. */
+	settleInputMessages?: (messages: readonly AgentMessage[]) => InputMessageReplacements | undefined;
+
+	/** Screen provider input effects while the input can still be withdrawn. */
+	prepareInputSettlement?: (messages: readonly AgentMessage[]) => PreparedInputSettlement | undefined;
+
+	/** Original input records committed to the event stream. `forProvider` distinguishes a request from record-only input. */
+	onInputMessagesEmitted?: (
+		messages: readonly AgentMessage[],
+		replacements?: InputMessageReplacements,
+		forProvider?: boolean,
+	) => void;
+
+	/** Commit pending effort after input recording, using the messages this request will carry. */
+	commitInputThinking?: (messages: readonly Message[], model: Model) => PreparedInputThinking | undefined;
 
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.
@@ -556,6 +662,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
+	/** Called synchronously on socket send with the original messages taken for the live frame. */
+	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether a queued IRC message should interrupt the running batch.
@@ -671,8 +779,30 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * Runs after pending messages are folded in and before provider conversion.
 	 * Mutate the agent context here; use `beforeModelCall` to inspect the
 	 * provider-bound context.
+	 * The third argument says whether that call owes its existence only to withdrawable input.
 	 */
-	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	syncContextBeforeModelCall?: (
+		context: AgentContext,
+		signal: AbortSignal | undefined,
+		dependsOnWithdrawableInput: boolean,
+	) => void | Promise<void>;
+
+	/** Staged preparations from this run, in the order their original inputs enter the request. */
+	getInputPreparations?: (inputs: readonly AgentMessage[]) => readonly AgentInputPreparation[] | undefined;
+	isPublishedInputPolicy?: (input: AgentMessage) => boolean;
+	isInputSuppressed?: (input: AgentMessage) => boolean;
+	cancelPreparedInput?: () => void;
+	/** Records an ordinary model call as soon as its context is synced, including on a later request error. */
+	onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	/** Captures bookkeeping without publishing; the returned stamp runs only for an accepted draft. */
+	capturePreparedModelCall?: (
+		model: Model,
+		context: Context,
+		systemPrompt: string[],
+		baseSystemPrompt: string[] | undefined,
+		inBandTools: Context["tools"],
+		sourceTools: AgentContext["tools"],
+	) => (() => void) | undefined;
 
 	/**
 	 * Messages the next model call must carry that its context lacks, asked before each model call once
@@ -680,7 +810,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * the call opens, and emitted with its other inputs, so a host records them where the call sent them and later
 	 * calls replay them as history.
 	 */
-	getMissingContextMessages?: (context: AgentContext) => AgentMessage[] | Promise<AgentMessage[]>;
+	getMissingContextMessages?: (
+		context: AgentContext,
+		recallOwner?: PreparedInputContext,
+		promptOwner?: PreparedInputContext,
+	) => AgentMessage[] | Promise<AgentMessage[]>;
 
 	/**
 	 * Asked after the complete provider context has been built, including
@@ -741,7 +875,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * reminder pays no message-cache invalidation), or `undefined` to fall back
 	 * to the static `toolChoice`.
 	 */
-	getToolChoice?: () => ToolChoiceDirective | undefined;
+	getToolChoice?: (inputs?: readonly AgentMessage[]) => ToolChoiceDirective | undefined;
 
 	/**
 	 * Soft-requirement lifecycle retained by the host when a pre-model-call

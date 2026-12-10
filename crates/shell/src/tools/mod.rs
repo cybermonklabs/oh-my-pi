@@ -415,17 +415,21 @@ impl SpawnLog {
 
 /// An external of a labeled tree ([`SpawnLog::track`]): marks its spawn
 /// released when the engine reaps it ([`ExtProc::usage`]) or lets go of it,
-/// before the process is reaped.
+/// before the process is reaped. That mark is the log's alone: only
+/// [`ExtProc::release`], which the wrapper hands on to the process, lets the
+/// process outlive this handle.
 #[cfg(unix)]
 struct Tracked {
 	child:    Box<dyn ExtProc>,
 	log:      SpawnLog,
+	/// The log has the mark ([`Self::mark_released`]).
 	released: bool,
 }
 
 #[cfg(unix)]
 impl Tracked {
-	fn release(&mut self) {
+	/// Mark the spawn released in the log, once ([`SpawnLog::release`]).
+	fn mark_released(&mut self) {
 		if !std::mem::replace(&mut self.released, true) {
 			self.log.release(self.child.pid());
 		}
@@ -463,15 +467,19 @@ impl ExtProc for Tracked {
 	}
 
 	fn usage(&mut self) -> Option<ProcUsage> {
-		self.release();
+		self.mark_released();
 		self.child.usage()
+	}
+
+	fn release(&mut self) {
+		self.child.release();
 	}
 }
 
 #[cfg(unix)]
 impl Drop for Tracked {
 	fn drop(&mut self) {
-		self.release();
+		self.mark_released();
 	}
 }
 
@@ -998,6 +1006,86 @@ mod tests {
 		assert_eq!(labels.group(other), [other]);
 		labels.release(&labels.group(inner));
 		assert_eq!(labels.group(outer), [outer]);
+	}
+
+	/// The shell's end lets a tracked external ([`Tracked`]) outlive its
+	/// handle ([`ExtProc::release`]): the wrapper hands the release on, so
+	/// the process runs on after the drop, past the spawner's `TERM`/`KILL`
+	/// grace. Control: one not released is ended at its drop. Either way the
+	/// drop, not the release, marks the spawn released in the log.
+	#[cfg(unix)]
+	#[test]
+	fn a_released_tracked_external_runs_on_after_its_drop() {
+		use std::time::Instant;
+
+		use crate::{
+			bash::{CmdTag, EnvView, JobId, PgroupSpec, SigSet, SpawnSpec, StdioSpec, Vpid},
+			sys::{NativeSpawner, SpawnConfig},
+		};
+		const LONG: Duration = Duration::from_secs(20);
+		let spawner = NativeSpawner::new(SpawnConfig {
+			grace: Duration::from_millis(100),
+			..SpawnConfig::default()
+		});
+		let log = SpawnLog::default();
+		let lineage = Lineage { label: 1, detached: false };
+		let argv = [BString::from("/bin/sleep"), BString::from("30")];
+		let env = EnvView::default();
+		let spawn = || {
+			let child = spawner
+				.spawn(SpawnSpec {
+					path: argv[0].as_bstr(),
+					argv: &argv,
+					env: &env,
+					cwd: b"/".as_bstr(),
+					stdio: [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
+					extra_fds: Vec::new(),
+					pgroup: PgroupSpec::New(JobId(1)),
+					tag: CmdTag { run: RunId(1), vpid: Vpid(Vpid::BASE), seq: 1 },
+					vpid: Vpid(Vpid::BASE),
+					umask: 0o022,
+					sigmask_ign: SigSet::EMPTY,
+					rlimits: &[],
+					lineage,
+					redirs: None,
+					ctty: None,
+				})
+				.expect("spawn /bin/sleep");
+			log.track(lineage, child)
+		};
+		let marked = |pid: u32| {
+			log.0
+				.lock()
+				.spawns
+				.iter()
+				.any(|s| s.pid == pid && s.released.is_some())
+		};
+		let ended = |pid: u32| {
+			let start = Instant::now();
+			while running(pid) {
+				assert!(start.elapsed() < LONG, "pid {pid} still runs after {LONG:?}");
+				std::thread::sleep(Duration::from_millis(5));
+			}
+		};
+
+		let mut released = spawn();
+		let pid = released.pid();
+		released.release();
+		assert!(!marked(pid), "the release leaves the log alone");
+		drop(released);
+		assert!(marked(pid), "the drop marks the spawn released");
+		std::thread::sleep(Duration::from_millis(400));
+		assert!(running(pid), "released, not ended after the grace");
+		let os_pid = i32::try_from(pid).expect("a pid fits i32");
+		// SAFETY: plain syscall; the spawner reaps the pid only once it exits.
+		assert_eq!(unsafe { libc::kill(os_pid, libc::SIGKILL) }, 0);
+		ended(pid);
+
+		let kept = spawn();
+		let pid = kept.pid();
+		drop(kept);
+		assert!(marked(pid), "the drop marks the spawn released");
+		ended(pid);
 	}
 
 	/// A tool whose subshell finds no vpid left (another vproc took the last

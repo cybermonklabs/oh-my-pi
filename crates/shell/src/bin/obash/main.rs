@@ -258,7 +258,8 @@ fn obash() -> i32 {
 		return process::main(argv, ProcessOptions {
 			extras: cli.extras(),
 			..ProcessOptions::default()
-		});
+		})
+		.end();
 	}
 	let whole_stdin = cli.print || cli.ir || cli.json.is_some();
 	let mut launch = match process::start(&argv, whole_stdin) {

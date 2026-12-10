@@ -110,6 +110,8 @@ export interface MemoryPromptPreparation {
 	 * whose `details` carry the backend's bookkeeping, so both land only once delivered.
 	 */
 	notice?: RecallChangesReport;
+	/** Whether this recall could still be committed, without changing backend state. */
+	canCommit?(): boolean;
 	/** Commit synchronously after delivery validation; false rejects lost ownership without state writes. */
 	commit(): boolean;
 }
@@ -197,6 +199,8 @@ export interface MemoryBackend {
 		session: AgentSession,
 		promptText: string,
 		signal?: AbortSignal,
+		/** A withdrawable input must not supersede another recall until it is accepted. */
+		staged?: boolean,
 	): Promise<MemoryPromptPreparation | undefined>;
 
 	/**

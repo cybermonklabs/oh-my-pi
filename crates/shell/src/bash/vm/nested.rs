@@ -177,8 +177,16 @@ pub fn start(
 	// Bash rewrites an inherited `$PWD` only in the POSIX mode it starts in,
 	// not in the one `sh` turns on after its startup files.
 	let posix = args.mode.dialect() != Dialect::Zsh && args.posix_at_start(&pairs);
-	let new =
-		New { args: &args, env, pairs: &pairs, dollar0: &dollar0, origin, posix, script_file: false };
+	let new = New {
+		args: &args,
+		env,
+		pairs: &pairs,
+		dollar0: &dollar0,
+		origin,
+		posix,
+		script_file: false,
+		async_int: true,
+	};
 	launch(k, vp, cx, &new, &src, stdin)
 }
 
@@ -208,6 +216,21 @@ pub fn start_script(
 	};
 	let pairs = env_pairs(env);
 	let dollar0 = args.dollar0_in(&pairs);
+	// The script runs in the process that tried to execute it: `INT` stays
+	// ignored for it as that process holds it ignored itself (bash's
+	// `SIG_IGNORED`), not as the process starts others with it.
+	let candidate =
+		st(vp).exec_as.is_some() || st(vp).no_fork.in_place() || runs_in_the_async_process(vp);
+	let async_int = match candidate
+		.then(|| exec::async_ignored(cx.store, vp, crate::bash::Signal::Int, false))
+		.transpose()
+	{
+		Ok(own) => own.unwrap_or(false),
+		Err(err) => {
+			k.fail(err);
+			return Some(Flow::Discard(1));
+		},
+	};
 	// Bash starts it over with POSIX mode off when it reads `$PWD`.
 	let new = New {
 		args: &args,
@@ -217,8 +240,66 @@ pub fn start_script(
 		origin: "",
 		posix: false,
 		script_file: true,
+		async_int,
 	};
 	launch(k, vp, cx, &new, text, false)
+}
+
+/// Whether the script `vp` runs now (its base frame's `Exec`, which ends
+/// its code, `!` aside) is the whole command of a background job or of a
+/// stage of the job's own pipeline (`./script &`, `./script | cat &`, `!
+/// ./script &`, with substitutions in its words): bash's asynchronous child
+/// starts it in its own process, with `INT` and `QUIT` still ignored as an
+/// asynchronous command's (`setup_async_signals`). Anywhere else in a job
+/// (`( ./script ) &`, `{ ./script; } &`, a list, a function, a pipeline
+/// inside a `( … )`) bash forks it from that process, and the fork puts
+/// `INT` back to its default (`restore_original_signals`, `INT` being a
+/// signal the shell itself handles); `QUIT` stays ignored (bash 5.3.20).
+/// bash only (zsh's ignore is its traps).
+fn runs_in_the_async_process(vp: &Vproc) -> bool {
+	use crate::bash::ir::{Opcode, SpawnKind};
+	let [f] = vp.frames.as_slice() else {
+		return false;
+	};
+	let Some(u) = f.unit.as_deref() else {
+		return false;
+	};
+	let code = |pc: u32| u.ops.get(pc as usize).map(|op| op.code);
+	let next = match code(f.pc + 1) {
+		Some(Opcode::Not) => code(f.pc + 2),
+		next => next,
+	};
+	if vp.parent.is_none() || f.kind != FrameKind::Subshell || next != Some(Opcode::SubExit) {
+		return false;
+	}
+	match super::killed::base_spawn(u, f.pc) {
+		Some((s, i)) if past_jumps(u, s.stages[i].entry) == f.pc => match s.kind {
+			SpawnKind::Background => true,
+			SpawnKind::Pipeline => u.ops.iter().enumerate().any(|(pc, op)| {
+				op.code == Opcode::Spawn
+					&& u
+						.spawns
+						.get(op.a as usize)
+						.is_some_and(|sp| std::ptr::eq(sp, s))
+					&& u32::try_from(pc).is_ok_and(|pc| exec::job_pipeline(u, pc))
+			}),
+			_ => false,
+		},
+		_ => false,
+	}
+}
+
+/// `pc` past the `Jmp`s at it: a command's substitutions (`$( )`,
+/// `` ` ` ``, `<( )`) compile their bodies inline before it, each jumped
+/// over.
+fn past_jumps(u: &crate::bash::ir::Unit, mut pc: u32) -> u32 {
+	for _ in 0..u.ops.len() {
+		match u.ops.get(pc as usize) {
+			Some(op) if op.code == crate::bash::ir::Opcode::Jmp => pc = op.a,
+			_ => break,
+		}
+	}
+	pc
 }
 
 /// The environment as name/value pairs.
@@ -242,6 +323,11 @@ struct New<'a> {
 	posix:       bool,
 	/// Started by [`start_script`] (see [`EventData::Subshell`]).
 	script_file: bool,
+	/// The asynchronous ignore of `INT` reaches the new shell
+	/// ([`builtins::hard_ignore`]): always for a `bash -c`, a real `exec`; for
+	/// a script the OS would not execute only as [`runs_in_the_async_process`]
+	/// says, or under `exec`.
+	async_int:   bool,
 }
 
 /// Start the new shell `new` describes, reading `src` (standard input when
@@ -259,7 +345,7 @@ fn launch(
 	src: &[u8],
 	stdin: bool,
 ) -> Option<Flow> {
-	let New { args, env, pairs, dollar0, origin, posix, script_file } = *new;
+	let New { args, env, pairs, posix, script_file, .. } = *new;
 	// The environment the new shell starts from, with the `$PWD` it binds:
 	// bash binds it before it expands `BASH_ENV` or `ENV`.
 	let rebound;
@@ -271,6 +357,7 @@ fn launch(
 		},
 		Err(key) => return Some(Flow::Block(key)),
 	};
+	let new = &New { pairs, ..*new };
 	// The startup files (`BASH_ENV` for a non-interactive bash): the first
 	// readable candidate of each.
 	let home = env
@@ -314,7 +401,7 @@ fn launch(
 	if let Some(flow) = exec::fork_failed(k, vp, cx, 1, exec::line_of(vp, 0)) {
 		return Some(flow);
 	}
-	let mut child = match fresh_shell(k, cx, vp, args, pairs, dollar0, origin) {
+	let mut child = match fresh_shell(k, cx, vp, new) {
 		Ok(child) => child,
 		Err(err) => {
 			k.fail(err);
@@ -463,11 +550,9 @@ fn fresh_shell(
 	k: &mut Kernel,
 	cx: &mut Cx<'_>,
 	vp: &Vproc,
-	args: &ShellArgs,
-	env: &[(BString, BString)],
-	dollar0: &[u8],
-	origin: &str,
+	new: &New<'_>,
 ) -> Result<Vproc, StoreError> {
+	let New { args, pairs: env, dollar0, origin, async_int, .. } = *new;
 	let vpid = k.vpid(cx.store);
 	let (mut image, _) = state::fork_image(&k.root, cx.store, vp)?;
 	// Nothing of the parent shell shows through.
@@ -568,6 +653,7 @@ fn fresh_shell(
 		startup_values(cx, &args.shell_name, ppid, k.engine.config().platform, super::StartupVars {
 			lookup_shell: need_shell,
 			interactive:  args.interactive,
+			login_home:   args.login_home(env),
 		})
 	};
 	for (name, var, forced) in values {
@@ -580,8 +666,28 @@ fn fresh_shell(
 			image.set_var(name, Some(var));
 		}
 	}
+	// A new process: a generator of its own, `$SECONDS` counting from zero,
+	// or in bash from `SECONDS` in its environment (`init_seconds_var`).
+	let seconds = if args.mode.dialect() == crate::bash::ids::Dialect::Zsh {
+		0
+	} else {
+		image
+			.var(b"SECONDS")
+			.and_then(Var::as_scalar)
+			.and_then(super::builtins::valid_number)
+			.unwrap_or(0)
+	};
 	let mut child =
 		Vproc::new(vpid, Some(vp.vpid), vp.fds.clone(), vp.cwd.clone(), Some(image), true);
+	child.clock = Some(Box::new(super::proc::Clock {
+		rand: state::Random::new((cx.host.random() & 0xffff_ffff) as u32),
+		reseed: false,
+		start_ns: cx.host.now_ns(),
+		seconds,
+		seconds_plain: false,
+		random_plain: false,
+		cells_plain: 0,
+	}));
 	child.rlimits.clone_from(&vp.rlimits);
 	child.lineage = vp.lineage;
 	child.source_snapshot.clone_from(&vp.source_snapshot);
@@ -612,6 +718,6 @@ fn fresh_shell(
 		};
 		super::mode::init_zsh_options(&mut k.root, cx.store, &mut child, &start)?;
 	}
-	builtins::hard_ignore(k, cx.store, vp, &mut child)?;
+	builtins::hard_ignore(k, cx.store, vp, &mut child, async_int)?;
 	Ok(child)
 }

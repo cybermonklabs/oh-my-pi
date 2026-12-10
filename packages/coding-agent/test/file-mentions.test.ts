@@ -80,6 +80,18 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(files[1]?.content).toContain("config.ts");
 	});
 
+	test("records the hashline snapshot shown by an ordinary file mention", async () => {
+		const cwd = await createTempDir();
+		const file = path.join(cwd, "notes.txt");
+		await Bun.write(file, "some text");
+		const snapshotStore = new EditStore();
+		const messages = await generateFileMentionMessages(["notes.txt"], cwd, { useHashLines: true, snapshotStore });
+		const hash = snapshotStore.headHash(file);
+		expect(hash).not.toBeNull();
+		expect(messages[0]?.files[0]?.content).toContain(`[notes.txt#${hash}]`);
+		expect(snapshotStore.headText(file)).toBe("some text");
+	});
+
 	test("treats an internal-scheme URL mention as prose instead of aborting", async () => {
 		const cwd = await createTempDir();
 		await Bun.write(path.join(cwd, "real.txt"), "hello");

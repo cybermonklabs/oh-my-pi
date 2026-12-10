@@ -6,6 +6,7 @@ import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -104,6 +105,7 @@ function newSession(model: Model, options: SessionOptions = {}): TestSession {
 			? ({
 					emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
 					emit: async () => undefined,
+					hasHandlers: () => false,
 				} as unknown as ExtensionRunner)
 			: undefined,
 		rebuildSystemPrompt: async toolNames => ({
@@ -466,7 +468,36 @@ describe("prefix-bound tool roster changes", () => {
 		},
 	);
 
-	it("delivers a roster notice for a change queued during pre-prompt maintenance", async () => {
+	it.each(["direct", "follow-up"] as const)("reports the tool roster hidden by a staged %s override", async origin => {
+		const override = ["private absolute override"];
+		const harness = newSession(createUnboundModel(), { beforeAgentStartSystemPrompt: override });
+		const { session, contexts } = harness;
+		sessions.push(session);
+		await session.setActiveToolPresentation(["read", "bash"], []);
+		await session.refreshBaseSystemPrompt();
+		expect(session.systemPrompt.join("\n")).toContain("tools:read,bash");
+		if (origin === "direct") {
+			await sendSessionUserInput(session, "use the available tools", { tag: "staged-roster" });
+		} else {
+			session.agent.followUp({
+				role: "user",
+				content: "use the available tools",
+				tag: "staged-roster",
+				timestamp: 1,
+			});
+			await session.agent.continue();
+		}
+		await session.waitForIdle();
+		expect(harness.systemPrompts).toEqual([override]);
+		const wire = providerText(contexts[0]);
+		expect(wire.match(/Now available: bash\./g)).toHaveLength(1);
+		const notice = wire.indexOf("Now available: bash.");
+		const input = wire.indexOf("use the available tools");
+		expect(input).toBeGreaterThanOrEqual(0);
+		expect(origin === "direct" ? notice < input : notice > input).toBe(true);
+	});
+
+	it.each(["native", "tagged"] as const)("delivers a roster change during %s pre-prompt maintenance", async origin => {
 		const harness = await firstTurn();
 
 		// The tool list changes mid-maintenance (e.g. an MCP refresh landing during
@@ -480,7 +511,13 @@ describe("prefix-bound tool roster changes", () => {
 				await roster(harness);
 			});
 
-		await harness.session.prompt("second");
+		if (origin === "tagged") {
+			expect(await sendSessionUserInput(harness.session, "second", { tag: "late-roster" })).toEqual({
+				handled: "prompt",
+			});
+		} else {
+			await harness.session.prompt("second");
+		}
 
 		expect(rosterChangeDuringMaintenance).toHaveBeenCalledTimes(1);
 		expect(notices(harness)).toHaveLength(1);

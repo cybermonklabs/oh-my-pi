@@ -100,9 +100,10 @@ function answerNext(socket: MockWebSocket, text: string, open = false): void {
 	emit(socket, ...(open ? [created(id), ...messageFrames(`msg_${id}`, text)] : answer(id, text)));
 }
 
-/** A source holding one steering message; records how the provider settled it. */
-function oneShotSteering(text: string): { source: LiveSteering; settled: () => "accepted" | "rejected" | undefined } {
+/** A source holding one steering message; records its send and acknowledgment. */
+function oneShotSteering(text: string, marker: "working" | "missing" | "throwing" = "working") {
 	let claimed = false;
+	let sent = false;
 	let outcome: "accepted" | "rejected" | undefined;
 	const settle = (value: "accepted" | "rejected") => () => {
 		outcome = value;
@@ -118,10 +119,20 @@ function oneShotSteering(text: string): { source: LiveSteering; settled: () => "
 		claim: async (): Promise<LiveSteerClaim | undefined> => {
 			if (claimed) return undefined;
 			claimed = true;
-			return { messages: [user(text)], accept: settle("accepted"), reject: settle("rejected") };
+			return {
+				messages: [user(text)],
+				...(marker !== "missing" && {
+					markSent: () => {
+						sent = true;
+						if (marker === "throwing") throw new Error("the steering observer failed");
+					},
+				}),
+				accept: settle("accepted"),
+				reject: settle("rejected"),
+			};
 		},
 	};
-	return { source, settled: () => outcome };
+	return { source, sent: () => sent, settled: () => outcome };
 }
 
 function stream(state: State, messages: Message[], extra?: OpenAICodexResponsesOptions, model = MODEL) {
@@ -205,53 +216,67 @@ function installScript(
 	});
 }
 
-/** Runs a first turn on a fresh session with `steerText` pending. */
-async function steeredTurn(prompt: string, steerText: string, extra?: OpenAICodexResponsesOptions) {
+/** Runs a first turn on a fresh session with `steerText` pending; `marker` selects its sent notification. */
+async function steeredTurn(
+	prompt: string,
+	steerText: string,
+	extra?: OpenAICodexResponsesOptions,
+	marker: "working" | "missing" | "throwing" = "working",
+) {
 	const state: State = new Map();
-	const steering = oneShotSteering(steerText);
+	const steering = oneShotSteering(steerText, marker);
 	const hello = user(prompt);
 	const first = await turn(state, [hello], { ...extra, liveSteering: steering.source });
-	return { state, hello, first, settled: steering.settled() };
+	return { state, hello, first, sent: steering.sent(), settled: steering.settled() };
 }
 
 describe("codex live steering", () => {
-	it("steers the streaming response and reads the server's automatic continuation without sending a request", async () => {
-		// Stream part of an answer, then wait for the steer.
-		installScript([created("resp_1"), ...messageFrames("msg_1", "Plan")], socket =>
-			emit(
-				socket,
-				ACCEPTED,
-				{
-					type: "response.incomplete",
-					response: {
-						id: "resp_1",
-						status: "incomplete",
-						incomplete_details: { reason: "steered" },
-						usage: DEFAULT_USAGE,
+	it.each(["working", "missing", "throwing"] as const)(
+		"steers the streaming response and reads the server's automatic continuation without sending a request (%s marker)",
+		async marker => {
+			// Stream part of an answer, then wait for the steer.
+			installScript([created("resp_1"), ...messageFrames("msg_1", "Plan")], socket =>
+				emit(
+					socket,
+					ACCEPTED,
+					{
+						type: "response.incomplete",
+						response: {
+							id: "resp_1",
+							status: "incomplete",
+							incomplete_details: { reason: "steered" },
+							usage: DEFAULT_USAGE,
+						},
 					},
-				},
-				// The successor the server creates on its own from the queued input.
-				...answer("resp_2", "Tabs it is"),
-			),
-		);
-		let observed = 0;
-		const hold: DispatchHold = () => undefined;
-		hold.onDispatch = () => observed++;
-		const { state, hello, first, settled } = await steeredTurn("Draft a plan", "use tabs", { beforeDispatch: hold });
-		expect(settled).toBe("accepted");
-		expect(first.stopReason).toBe("stop");
-		expect(steers()).toEqual([
-			{ type: "response.steer", previous_response_id: "resp_1", input: [steerInput("use tabs")] },
-		]);
-		expect(observed).toBe(2);
+					// The successor the server creates on its own from the queued input.
+					...answer("resp_2", "Tabs it is"),
+				),
+			);
+			let observed = 0;
+			const hold: DispatchHold = () => undefined;
+			hold.onDispatch = () => observed++;
+			const { state, hello, first, sent, settled } = await steeredTurn(
+				"Draft a plan",
+				"use tabs",
+				{ beforeDispatch: hold },
+				marker,
+			);
+			expect(sent).toBe(marker !== "missing");
+			expect(settled).toBe("accepted");
+			expect(first.stopReason).toBe("stop");
+			expect(steers()).toEqual([
+				{ type: "response.steer", previous_response_id: "resp_1", input: [steerInput("use tabs")] },
+			]);
+			expect(observed).toBe(2);
 
-		const second = await turn(state, [hello, first, user("use tabs")], { beforeDispatch: hold });
-		expect(second.responseId).toBe("resp_2");
-		expect(second.content).toEqual([expect.objectContaining({ type: "text", text: "Tabs it is" })]);
-		expect(creates()).toHaveLength(1);
-		expect(sockets).toHaveLength(1);
-		expect(observed).toBe(2);
-	});
+			const second = await turn(state, [hello, first, user("use tabs")], { beforeDispatch: hold });
+			expect(second.responseId).toBe("resp_2");
+			expect(second.content).toEqual([expect.objectContaining({ type: "text", text: "Tabs it is" })]);
+			expect(creates()).toHaveLength(1);
+			expect(sockets).toHaveLength(1);
+			expect(observed).toBe(2);
+		},
+	);
 
 	// A steer is a send into the response in flight, so it reads the model-call guards first. A hold that begins
 	// while the response streams (another call of the tree meets a refusal) hands the steer back (rejected): it goes
@@ -269,6 +294,7 @@ describe("codex live steering", () => {
 			emit(socket, created("resp_1"), ...messageFrames("msg_1", "Plan"));
 		});
 		let outcome: "accepted" | "rejected" | undefined;
+		let sent = false;
 		let claimed = false;
 		const source: LiveSteering = {
 			// After its one claim the source idles until the pump stops.
@@ -283,6 +309,9 @@ describe("codex live steering", () => {
 				claimed = true;
 				return {
 					messages: [user("use tabs")],
+					markSent: () => {
+						sent = true;
+					},
 					accept: () => {
 						outcome = "accepted";
 					},
@@ -301,6 +330,7 @@ describe("codex live steering", () => {
 		hold.onDispatch = () => observed++;
 		try {
 			const result = await turn(new Map(), [user("Draft a plan")], { liveSteering: source, beforeDispatch: hold });
+			expect(sent).toBe(false);
 
 			expect(outcome).toBe("rejected");
 			expect(steers()).toEqual([]);

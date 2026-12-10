@@ -613,6 +613,18 @@ export interface AgentSessionConfig {
  */
 export type InputOrigin = "outside" | "inside";
 
+/** Lifetime of a tagged extension input until it opens a run or enters a queue. */
+export interface QueuedInputAdmission {
+	readonly withdrawn: boolean;
+	readonly signal: AbortSignal;
+	/** Make this input withdrawable once it is preparing for a queue. */
+	track(): void;
+	/** Allow withdrawal during an idle skill's read only behind a competing run. The returned function ends the read. */
+	trackSkillRead(): () => void;
+	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
+	finish(admitted?: boolean): void;
+}
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
@@ -662,6 +674,10 @@ export interface PromptOptions {
 	attribution?: MessageAttribution;
 	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
 	tag?: string;
+	/** Internal admission shared with the extension input handler. */
+	inputAdmission?: QueuedInputAdmission;
+	/** Prepare a tagged input's effects and track it immediately if it is queue-bound. */
+	prepareInput?: (queueBound: boolean) => QueuedInputAdmission;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */

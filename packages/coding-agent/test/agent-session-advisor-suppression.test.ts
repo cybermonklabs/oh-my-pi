@@ -7,15 +7,21 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	createMockModel,
+	type MockHandler,
+	type MockModelOptions,
+	type MockResponse,
+} from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
+import { Snowflake, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 
 const ADVISOR_TYPE = "advisor";
@@ -168,7 +174,7 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	}
 
 	/** First turn parks open (a 60s delay abort cancels); resolves once it is genuinely streaming. */
-	async function startParked(...tail: MockResponse[]) {
+	async function startParked(...tail: MockHandler[]) {
 		const started = Promise.withResolvers<void>();
 		const harness = await createSession({
 			mock: {
@@ -527,6 +533,88 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(userTexts(session.agent.peekFollowUpQueue())).toContain("then add the test");
 		expect(userTexts(session.agent.state.messages)).not.toContain("then add the test");
 		expect(mock.calls).toHaveLength(2);
+	});
+
+	it.each([
+		{
+			name: "wakes a delivered tagged follow-up from an eligible tail while suppressed",
+			mode: "all",
+			withdraw: false,
+		},
+		{
+			name: "does not wake an unrelated follow-up when the tagged wake loses its batch",
+			mode: "all",
+			withdraw: true,
+		},
+		{
+			name: "does not use a later tagged follow-up to wake a dormant head in one-at-a-time mode",
+			mode: "one-at-a-time",
+			withdraw: false,
+		},
+	] as const)("$name", async ({ mode, withdraw }) => {
+		// U ended `suppressAutoResumeUntilPrompt` (`0730879325`): a user interrupt's abort sets the suppression.
+		// A peer's message still wakes a turn while it holds, and the follow-ups queue during that turn, after
+		// the interrupt; an ordinary abort then ends the turn on an eligible tail without draining them.
+		const peerWakeStarted = Promise.withResolvers<void>();
+		const { session, mock, running } = await startParked(
+			() => {
+				peerWakeStarted.resolve();
+				return { content: ["replying to peer"], delayMs: 60_000 };
+			},
+			{ content: ["replying to follow-up"] },
+		);
+		await session.deliverIrcMessage({ id: "m2", from: "peer", to: "me", body: "ping", ts: Date.now() });
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await running;
+		await withTimeout(peerWakeStarted.promise, 2_000, "the peer message did not wake a turn");
+		expect(mock.calls.length).toBe(2);
+
+		const dequeueEntered = Promise.withResolvers<void>();
+		const releaseDequeue = Promise.withResolvers<void>();
+		let dequeues = 0;
+		const removeGate = session.agent.addBeforeQueuedMessageDequeueHook(async () => {
+			dequeues++;
+			dequeueEntered.resolve();
+			await releaseDequeue.promise;
+		});
+		try {
+			session.agent.setFollowUpMode(mode);
+			// This older record lacks an independent wake. In all mode the tagged
+			// candidate can authorize the batch only if it is still present after the wait.
+			session.agent.followUp({ role: "user", content: "dormant work", timestamp: Date.now() });
+			expect(
+				await sendSessionUserInput(session, "new work", { tag: "bridge-msg-1", deliverAs: "followUp" }),
+			).toEqual({
+				handled: "prompt",
+			});
+			await session.abort();
+			expect(session.messages.at(-1)?.role).toBe("assistant");
+			if (mode === "all") {
+				await withTimeout(dequeueEntered.promise, 2_000, "tagged follow-up did not wake the drain");
+			}
+			if (withdraw) {
+				expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toEqual([
+					expect.objectContaining({ state: "queued" }),
+				]);
+			}
+			releaseDequeue.resolve();
+			await session.waitForIdle();
+			const ran = mode === "all" && !withdraw;
+			expect(mock.calls.length).toBe(ran ? 3 : 2);
+			if (mode === "one-at-a-time") expect(dequeues).toBe(0);
+			expect(userTexts(session.messages)).toContain("do the thing");
+			if (!ran) {
+				expect(userTexts(session.messages)).not.toContain("new work");
+				expect(userTexts([...session.agent.peekFollowUpQueue()])).toContain("dormant work");
+				if (!withdraw) expect(userTexts([...session.agent.peekFollowUpQueue()])).toContain("new work");
+			} else {
+				expect(userTexts(session.messages)).toContain("new work");
+				expect(session.agent.peekFollowUpQueue()).toEqual([]);
+			}
+		} finally {
+			removeGate();
+			releaseDequeue.resolve();
+		}
 	});
 
 	it("keeps a follow-up the editor took back while parked behind an IRC wake turn out of the queue", async () => {
