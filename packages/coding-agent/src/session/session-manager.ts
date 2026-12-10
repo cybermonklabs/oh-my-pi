@@ -9694,6 +9694,7 @@ export class SessionManager {
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
 		manager.#loadRevision++;
+		if (loaded.sanitized) manager.#bodyRevision++;
 		manager.#index = loaded.index;
 		manager.#resetColdCut(loaded.coldStore, false);
 		SessionManager.#releaseLoadedTranscript(loaded);

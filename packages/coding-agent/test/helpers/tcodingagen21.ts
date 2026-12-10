@@ -16,6 +16,7 @@ import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { runEach } from "./cleanup";
 
 export const RELAY_URL = "ws://localhost:8788";
 
@@ -32,7 +33,7 @@ export function defer(fn: () => unknown): void {
 }
 
 export async function runDeferred(): Promise<void> {
-	for (const fn of deferred.splice(0).reverse()) await fn();
+	await runEach(deferred.splice(0).reverse());
 }
 
 // ── Context doubles ──────────────────────────────────────────────────────────

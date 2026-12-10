@@ -25,6 +25,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { runEach } from "../helpers/cleanup";
 import { defer, guestContext, hostContext, runDeferred, startHost, until } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
@@ -44,15 +45,17 @@ beforeAll(() => {
 	model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 });
 
-afterEach(runDeferred);
+afterEach(runDeferred, 30_000);
 
 afterAll(async () => {
-	uninstallInMemoryRelay();
-	authStorage.close();
-	homedirSpy.mockRestore();
-	refreshDirsFromEnv();
-	await homeDir.remove().catch(() => {});
-});
+	await runEach([
+		() => uninstallInMemoryRelay(),
+		() => authStorage?.close(),
+		() => homedirSpy?.mockRestore(),
+		() => refreshDirsFromEnv(),
+		() => homeDir.remove(),
+	]);
+}, 30_000);
 
 /** Host `hostManager` and join it from a real guest session; returns that session. */
 async function joinedGuest(hostManager: SessionManager): Promise<AgentSession> {

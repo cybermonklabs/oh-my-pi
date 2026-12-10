@@ -21,6 +21,7 @@ import {
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { notifyProviderResponse } from "@oh-my-pi/pi-ai/utils/provider-response";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { parseStreamingJsonThrottled, readSseJson } from "@oh-my-pi/pi-utils";
@@ -169,6 +170,8 @@ export function streamProxy(model: Model, context: Context, options: ProxyStream
 				}
 				throw new Error(errorMessage);
 			}
+
+			await notifyProviderResponse(options, response, model);
 
 			let sawTerminalEvent = false;
 			for await (const event of readSseJson<ProxyAssistantMessageEvent>(

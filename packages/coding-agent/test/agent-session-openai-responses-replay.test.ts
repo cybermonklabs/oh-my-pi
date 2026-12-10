@@ -391,6 +391,27 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		await forked.close();
 	});
 
+	it("counts the stripped replay metadata in a fork's body revision, as a resume of the same session does", async () => {
+		// A reader comparing body revisions must see the startup metadata rewrite in both load paths.
+		const sourceDir = tmp();
+		const forkDir = tmp();
+		const file = await persist(sourceDir, sm => {
+			appendStaleTurn(sm, "Forked revision snapshot");
+		});
+		// Fork first: resuming rewrites the source without the stale metadata.
+		const forked = await SessionManager.forkFrom(file, forkDir, forkDir);
+		try {
+			const resumed = await SessionManager.open(file, sourceDir);
+			try {
+				expect({ forked: forked.bodyRevision, resumed: resumed.bodyRevision }).toEqual({ forked: 1, resumed: 1 });
+			} finally {
+				await resumed.close();
+			}
+		} finally {
+			await forked.close();
+		}
+	});
+
 	describe("same-file reload", () => {
 		const TEXT = "Reloaded assistant response";
 		const rows: Array<{
