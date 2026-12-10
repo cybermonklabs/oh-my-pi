@@ -269,12 +269,16 @@ jobs:
             omp-vfs dir_handle::tests::unix::chown_at_changes_the_entry_named
             omp-vfs dir_handle::tests::unix::a_masked_create_dir_at_returns_the_error_of_setting_the_mode
         run: |
+          # The test drops to another uid; every temporary ancestor must be traversable.
+          proof_tmp=$(mktemp -d /private/tmp/vfs-dir-handle-root.XXXXXX)
+          chmod 1777 "$proof_tmp"
+          trap 'sudo -n rm -rf -- "$proof_tmp"' EXIT
           set +e
           # Pass exactly the variables the run reads: sudo resets the environment.
           sudo -n env "PATH=$PATH" "HOME=$HOME" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
             "RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN" "CARGO_TERM_COLOR=$CARGO_TERM_COLOR" "RUST_BACKTRACE=$RUST_BACKTRACE" \
             "PROOF_LOGS=$PROOF_LOGS" "PROOF_RUN=$PROOF_RUN" "PROOF_CHECK=$PROOF_CHECK" "EXPECTED_TESTS=$EXPECTED_TESTS" \
-            "NEXTEST_FILTER=$NEXTEST_FILTER" "GITHUB_STEP_SUMMARY=$GITHUB_STEP_SUMMARY" \
+            "NEXTEST_FILTER=$NEXTEST_FILTER" "GITHUB_STEP_SUMMARY=$GITHUB_STEP_SUMMARY" "TMPDIR=$proof_tmp" \
             bash -c 'id -u; bash -c "$PROOF_RUN" proof-run macos-root -p omp-vfs' 2>&1 | tee "$PROOF_LOGS/root-invocation.log"
           status=${PIPESTATUS[0]}
           set -e
