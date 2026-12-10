@@ -2160,15 +2160,18 @@ export class RelayBridge {
 		// Creating a tab is an explicit act of driving it.
 		this.#claimTab(conn, createdKey);
 		const created = this.#tabs.get(createdKey);
-		if (!conn.autoAttach || !created) {
-			this.#reply(conn, msg, { targetId: pageTargetIdFromKey(createdKey) });
+		if (!created) {
+			this.#replyError(conn, msg, `The new tab ${createdKey} closed before Chrome finished opening it`);
 			return;
 		}
 		// What the created tab showed, for a close after its object may have retired.
 		const createdUrl = created.url;
 		const consumer = newAttachConsumer();
 		try {
-			let outcome = await this.#attach(created, { ...createdAuth, tab: created }, consumer);
+			// Without automatic attach no attach runs: the created target's current eligibility alone decides.
+			let outcome: AttachOutcome = conn.autoAttach
+				? await this.#attach(created, { ...createdAuth, tab: created }, consumer)
+				: ATTACHED;
 			let attempt = consumer.attempt;
 			// A newer attempt of this object superseded the joined one: its outcome decides.
 			while (
@@ -2261,11 +2264,14 @@ export class RelayBridge {
 					}
 					// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its
 					// attach frame's send threw, which Chrome never saw and so never refused; its late unheld attachment is
-					// released once this command has decided.
+					// released once this command has decided. Without automatic attach (which, once on, stays on) no attach
+					// ran: the target was hidden when Chrome answered the create.
 					reason =
 						current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
 							? `Chrome refused to attach to the new tab: ${current.refusal}`
-							: `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`;
+							: conn.autoAttach
+								? `Cannot attach to the new tab ${createdKey}: ${cause ?? "it became unavailable during the attach"}`
+								: `The new tab ${createdKey} became unavailable before Chrome finished opening it`;
 					if (current) {
 						this.#detachIfUnheld(current);
 						closeAuth = { ...createdAuth, tab: current };
