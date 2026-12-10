@@ -83,6 +83,11 @@ interface ExtensionSpecifierReference {
 	 * Bun runs the file or reads it as an asset ({@link importWithRuntimeOptions}).
 	 */
 	readonly runtimeImport?: RuntimeImportSpans;
+	/**
+	 * An `import()` call, `import.source()` or `import.defer()`: Bun parses
+	 * its file when the call runs, not when the importer loads.
+	 */
+	readonly dynamic?: true;
 }
 
 /** The spans of an `import()` call and of its options argument. */
@@ -199,12 +204,58 @@ function literalImportType(options: StructuralAstNode): string | undefined | nul
 	return type;
 }
 
-function parseExtensionSource(source: string, importerPath: string): ParseResult {
+/** A TypeScript file extension, which Babel parses with its TypeScript plugin and Bun runs type-erased. */
+function isTypeScriptExtension(extension: string): boolean {
+	return extension === ".ts" || extension === ".mts" || extension === ".cts" || extension === ".tsx";
+}
+
+/**
+ * Where the interpreter line (`#!`) of extension source starts: at offset 0,
+ * or at 1 after a leading BOM, which `fs.readFileSync` keeps and
+ * `Bun.file().text()` drops. Bun reads both texts as the same file. -1 when
+ * the source has none.
+ */
+function interpreterLineStart(source: string): number {
+	const start = source.charCodeAt(0) === 0xfeff ? 1 : 0;
+	return source.startsWith("#!", start) ? start : -1;
+}
+
+/**
+ * The text Babel analyzes for `source`. Babel reads an interpreter line only
+ * at offset 0, so after a kept BOM the `#!` becomes `//`: a line comment of
+ * the same UTF-16 length, which keeps every offset and line break of the
+ * original. Every edit and served body uses the original, never this view.
+ */
+function parserInput(source: string): string {
+	return interpreterLineStart(source) === 1 ? `\ufeff//${source.slice(3)}` : source;
+}
+
+/** The preparation failure of an extension file that does not parse: its physical path and the parser's cause. */
+function extensionSourceError(importerPath: string, cause: unknown): Error {
+	return new Error(
+		`Failed to parse extension source for dependency rewriting: ${importerPath}: ${cause instanceof Error ? cause.message : String(cause)}`,
+		{ cause },
+	);
+}
+
+/**
+ * Parse extension source as Babel reads the file ({@link parserInput}). Babel
+ * records a top-level return, `new.target` or `super` outside a function, an
+ * import or export below the top level and an export of an undeclared name
+ * as recoverable errors, which {@link collectParserDiagnostics} qualifies by
+ * the context the file runs in. A `script` parse reads the top level with
+ * script scope rules.
+ */
+function parseExtensionSource(
+	source: string,
+	importerPath: string,
+	sourceType: "unambiguous" | "script" = "unambiguous",
+): ParseResult {
 	// Installing specifier hooks needs no parser; only a real source rewrite does.
 	const { parse: parseBabel }: typeof BabelParser = require("@babel/parser");
 	const extension = path.extname(importerPath).toLowerCase();
 	const plugins: ParserPlugin[] = ["decorators-legacy", "explicitResourceManagement"];
-	if (extension === ".ts" || extension === ".mts" || extension === ".cts" || extension === ".tsx") {
+	if (isTypeScriptExtension(extension)) {
 		plugins.push("typescript");
 	}
 	// Bun loads `.js` as it loads `.jsx`; `.mjs` and `.cjs` hold no JSX.
@@ -213,22 +264,14 @@ function parseExtensionSource(source: string, importerPath: string): ParseResult
 	}
 
 	try {
-		return parseBabel(source, {
-			sourceType: "unambiguous",
+		return parseBabel(parserInput(source), {
+			sourceType,
 			allowAwaitOutsideFunction: true,
-			allowReturnOutsideFunction: true,
-			allowImportExportEverywhere: true,
-			allowNewTargetOutsideFunction: true,
-			allowSuperOutsideMethod: true,
-			allowUndeclaredExports: true,
 			errorRecovery: true,
 			plugins,
 		});
 	} catch (error) {
-		throw new Error(
-			`Failed to parse extension source for dependency rewriting: ${importerPath}: ${error instanceof Error ? error.message : String(error)}`,
-			{ cause: error },
-		);
+		throw extensionSourceError(importerPath, error);
 	}
 }
 
@@ -1659,6 +1702,7 @@ function collectExtensionSpecifierReferences(
 		literal: unknown,
 		assetType?: string,
 		runtimeImport?: RuntimeImportSpans,
+		dynamic?: true,
 	): boolean => {
 		const node = asAstNode(literal);
 		if (
@@ -1674,6 +1718,7 @@ function collectExtensionSpecifierReferences(
 				end: node.end,
 				...(assetType === undefined ? {} : { assetType }),
 				...(runtimeImport ? { runtimeImport } : {}),
+				...(dynamic ? { dynamic } : {}),
 			});
 			return true;
 		}
@@ -1705,7 +1750,7 @@ function collectExtensionSpecifierReferences(
 		}
 		const type = options ? literalImportType(options) : undefined;
 		if (type !== null) {
-			record("import", source, nativeAssetType(type, source));
+			record("import", source, nativeAssetType(type, source), undefined, true);
 			return;
 		}
 		const namesFile =
@@ -1720,7 +1765,7 @@ function collectExtensionSpecifierReferences(
 			typeof options.end === "number"
 				? { call: { start: call.start, end: call.end }, options: { start: options.start, end: options.end } }
 				: undefined;
-		record("import", source, undefined, spans);
+		record("import", source, undefined, spans, true);
 	};
 	const nodes = collectScopedAstNodes(ast, isSpecifierAnalysisNode, true);
 	// Discovery and the rewrite read the file as Babel binds it: an ambient
@@ -1835,7 +1880,7 @@ function collectExtensionSpecifierReferences(
 				break;
 			case "ImportExpression":
 				// `import.source()` and `import.defer()` take no import attributes.
-				if (node.phase) record("import", node.source);
+				if (node.phase) record("import", node.source, undefined, undefined, true);
 				else recordImportCall(node, asAstNode(node.source), asAstNode(node.options));
 				if (isNodeModuleSpecifier(asAstNode(node.source))) leavesNodeModule = true;
 				break;
@@ -2369,8 +2414,12 @@ function collectExtensionKindFacts(
 		}
 	}
 	const first = asAstNode(ast.program.body[0]);
+	// The original file's interpreter line, which Babel's view of a kept BOM
+	// reads as a comment ({@link parserInput}), is no pragma comment.
+	const interpreter = interpreterLineStart(source);
 	let pragma: ExtensionKindFacts["pragma"] = "none";
 	for (const comment of ast.comments ?? []) {
+		if (comment.start === interpreter) continue;
 		if (first && typeof first.start === "number" && (comment.end ?? 0) > first.start) continue;
 		if (!/^\s*@bun(?:\s|$)/.test(comment.value)) continue;
 		pragma = /(?:^|\s)@bun-cjs(?:\s|$)/.test(comment.value) ? "commonjs" : "bun";
@@ -2404,7 +2453,7 @@ function collectExtensionKindFacts(
 		deadMarker,
 		namedCommonJsExports,
 		deoptimizedCommonJsExports,
-		shebang: ast.program.interpreter !== null && ast.program.interpreter !== undefined,
+		shebang: interpreter !== -1,
 		pragma,
 		commonJsWrapper,
 	};
@@ -2434,7 +2483,9 @@ function isExtensionKindFacts(value: unknown, source: string): value is Extensio
 	] as const) {
 		if (typeof value[field] !== "boolean") return false;
 	}
-	if (value.nativeEmpty !== isNativeEmptySource(source)) return false;
+	if (value.nativeEmpty !== isNativeEmptySource(source) || value.shebang !== (interpreterLineStart(source) !== -1)) {
+		return false;
+	}
 	return (
 		isStringList(value.moduleShadows) &&
 		value.moduleShadows.every(isCommonJsName) &&
@@ -2479,6 +2530,156 @@ function isExtensionKindFacts(value: unknown, source: string): value is Extensio
 	);
 }
 
+/**
+ * A syntax error class of extension source, which Babel reports or the
+ * TypeScript checks below find. Whether it makes a file invalid depends on
+ * the context the file runs in ({@link PARSER_DIAGNOSTICS}).
+ */
+type ParserDiagnosticCategory =
+	| "redeclaration"
+	| "moduleRedeclaration"
+	| "constInitializer"
+	| "duplicateConstructor"
+	| "duplicateDefaultExport"
+	| "nestedModuleDeclaration"
+	| "super"
+	| "undeclaredExport"
+	| "newTarget"
+	| "return";
+
+/** A source-only parser fact: its class and the UTF-16 offset of the original source where the parser reports it. */
+interface ParserDiagnostic {
+	readonly category: ParserDiagnosticCategory;
+	readonly at: number;
+}
+
+/**
+ * The text of a diagnostic, and where its code is valid: nowhere; in a
+ * CommonJS wrapper, the function body in which native Bun runs a CommonJS
+ * file; or in TypeScript, where Bun erases an export that names no value.
+ */
+interface ParserDiagnosticClass {
+	readonly text: string;
+	readonly validIn: "nowhere" | "commonjs" | "typescript";
+}
+
+/** A module-scope redeclaration is a var/function pair that script scope allows, as a function body does. */
+const PARSER_DIAGNOSTICS: Readonly<Record<ParserDiagnosticCategory, ParserDiagnosticClass>> = {
+	redeclaration: { text: "A name is declared twice in one scope", validIn: "nowhere" },
+	moduleRedeclaration: { text: "A name is declared twice in the module scope", validIn: "commonjs" },
+	constInitializer: { text: "A declaration has no initializer", validIn: "nowhere" },
+	duplicateConstructor: { text: "A class has more than one constructor", validIn: "nowhere" },
+	duplicateDefaultExport: { text: "The module has more than one default export", validIn: "nowhere" },
+	nestedModuleDeclaration: { text: "An import or export declaration is not at the top level", validIn: "nowhere" },
+	super: { text: "'super' is used outside a method", validIn: "nowhere" },
+	undeclaredExport: { text: "An export names a binding that the module does not declare", validIn: "typescript" },
+	newTarget: { text: "'new.target' is used outside a function", validIn: "commonjs" },
+	return: { text: "A 'return' statement is outside a function", validIn: "commonjs" },
+};
+
+/**
+ * The diagnostic category of each Babel reason code, looked up by the code a
+ * parse error carries; {@link collectParserDiagnostics} splits a redeclaration.
+ */
+const PARSER_DIAGNOSTIC_REASONS = new Map<string, ParserDiagnosticCategory>([
+	["VarRedeclaration", "redeclaration"],
+	["DeclarationMissingInitializer", "constInitializer"],
+	["DuplicateConstructor", "duplicateConstructor"],
+	["DuplicateDefaultExport", "duplicateDefaultExport"],
+	["UnexpectedImportExport", "nestedModuleDeclaration"],
+	["SuperNotAllowed", "super"],
+	["UnexpectedSuper", "super"],
+	["ModuleExportUndefined", "undeclaredExport"],
+	["UnexpectedNewTarget", "newTarget"],
+	["IllegalReturn", "return"],
+]);
+
+/**
+ * The diagnostics of `ast`, the unambiguous parse of `source`. Babel's
+ * module-scope parse also reports a top-level var/function pair; a script
+ * parse, which a source with such a redeclaration gets, tells that apart. A
+ * source that no script parse reads keeps each redeclaration invalid in every
+ * context. Babel's TypeScript plugin checks no duplicate constructor or
+ * default export: overload signatures and type-only defaults do not count.
+ */
+function collectParserDiagnostics(source: string, importerPath: string, ast: ParseResult): ParserDiagnostic[] {
+	const diagnostics: ParserDiagnostic[] = [];
+	let scriptRedeclarations: Set<number> | null | undefined;
+	for (const error of ast.errors ?? []) {
+		let category = PARSER_DIAGNOSTIC_REASONS.get(error.reasonCode);
+		if (category === undefined) continue;
+		if (category === "redeclaration") {
+			if (scriptRedeclarations === undefined) {
+				try {
+					scriptRedeclarations = new Set();
+					for (const scriptError of parseExtensionSource(source, importerPath, "script").errors ?? []) {
+						if (scriptError.reasonCode === "VarRedeclaration") scriptRedeclarations.add(scriptError.loc.index);
+					}
+				} catch {
+					scriptRedeclarations = null;
+				}
+			}
+			if (scriptRedeclarations !== null && !scriptRedeclarations.has(error.loc.index)) {
+				category = "moduleRedeclaration";
+			}
+		}
+		diagnostics.push({ category, at: error.loc.index });
+	}
+	if (isTypeScriptExtension(path.extname(importerPath).toLowerCase())) {
+		let defaults = 0;
+		for (const value of ast.program.body) {
+			const node = asAstNode(value);
+			const declaration = asAstNode(node?.declaration);
+			if (
+				node?.type !== "ExportDefaultDeclaration" ||
+				declaration?.type === "TSDeclareFunction" ||
+				declaration?.type === "TSInterfaceDeclaration"
+			) {
+				continue;
+			}
+			defaults++;
+			if (defaults > 1 && typeof node.start === "number") {
+				diagnostics.push({ category: "duplicateDefaultExport", at: node.start });
+			}
+		}
+		for (const { node } of collectScopedAstNodes(ast, candidate => candidate.type === "ClassBody")) {
+			let constructors = 0;
+			for (const value of nodeArray(node, "body") ?? []) {
+				const member = asAstNode(value);
+				if (member?.type !== "ClassMethod" || member.kind !== "constructor") continue;
+				constructors++;
+				if (constructors > 1 && typeof member.start === "number") {
+					diagnostics.push({ category: "duplicateConstructor", at: member.start });
+				}
+			}
+		}
+	}
+	return diagnostics.sort((left, right) => left.at - right.at);
+}
+
+/** Validate the diagnostics at either cache boundary; a malformed record makes the row cold-parse. */
+function isParserDiagnostics(value: unknown, source: string): value is readonly ParserDiagnostic[] {
+	return (
+		Array.isArray(value) &&
+		value.every(
+			diagnostic =>
+				isRecord(diagnostic) &&
+				typeof diagnostic.category === "string" &&
+				Object.hasOwn(PARSER_DIAGNOSTICS, diagnostic.category) &&
+				typeof diagnostic.at === "number" &&
+				Number.isSafeInteger(diagnostic.at) &&
+				diagnostic.at >= 0 &&
+				diagnostic.at <= source.length,
+		)
+	);
+}
+
+/** The parser cause of a diagnostic: a SyntaxError at its line and column of `source`, as Babel reports one. */
+function parserDiagnosticError(source: string, { category, at }: ParserDiagnostic): SyntaxError {
+	const lines = source.slice(0, at).split(/\r\n?|[\n\u2028\u2029]/);
+	return new SyntaxError(`${PARSER_DIAGNOSTICS[category].text} (${lines.length}:${lines.at(-1)?.length ?? 0})`);
+}
+
 const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
 // Part of every cache key, raised by one whenever what the analysis records
 // for the same source changes (a field, or what one means), so that an
@@ -2495,6 +2696,8 @@ const EXTENSION_PARSE_CACHE_MAX_ENTRIES = 10_000;
 interface ExtensionSourceAnalysis extends ExtensionSourceReferences {
 	readonly sourceType: "script" | "module";
 	readonly kindFacts: ExtensionKindFacts;
+	/** Source-only parser facts; the walk decides validity from them and each file's final context. */
+	readonly parserDiagnostics: readonly ParserDiagnostic[];
 }
 
 interface ExtensionParseCacheRow {
@@ -2610,6 +2813,7 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): Exten
 			strictDirective,
 			hasJsx,
 			kindFacts,
+			parserDiagnostics,
 		} = stored;
 		const isSpan = (value: unknown): boolean =>
 			isRecord(value) && typeof value.start === "number" && typeof value.end === "number";
@@ -2625,7 +2829,8 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): Exten
 					(reference.runtimeImport === undefined ||
 						(isRecord(reference.runtimeImport) &&
 							isSpan(reference.runtimeImport.call) &&
-							isSpan(reference.runtimeImport.options))),
+							isSpan(reference.runtimeImport.options))) &&
+					(reference.dynamic === undefined || reference.dynamic === true),
 			) ||
 			!Array.isArray(createRequireCallees) ||
 			!createRequireCallees.every(callee => isSpan(callee) && typeof callee.foreignBase === "boolean") ||
@@ -2681,7 +2886,8 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): Exten
 			!isExtensionKindFacts(kindFacts, source) ||
 			kindFacts.importMeta !== hasImportMeta ||
 			kindFacts.strictDirective !== strictDirective ||
-			kindFacts.hasJsx !== hasJsx
+			kindFacts.hasJsx !== hasJsx ||
+			!isParserDiagnostics(parserDiagnostics, source)
 		) {
 			return null;
 		}
@@ -2707,6 +2913,7 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow, source: string): Exten
 			strictDirective,
 			hasJsx,
 			kindFacts,
+			parserDiagnostics,
 		};
 	} catch {
 		return null;
@@ -2751,7 +2958,8 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 		isExtensionKindFacts(memoryCached.kindFacts, source) &&
 		memoryCached.kindFacts.importMeta === memoryCached.hasImportMeta &&
 		memoryCached.kindFacts.strictDirective === memoryCached.strictDirective &&
-		memoryCached.kindFacts.hasJsx === memoryCached.hasJsx
+		memoryCached.kindFacts.hasJsx === memoryCached.hasJsx &&
+		isParserDiagnostics(memoryCached.parserDiagnostics, source)
 	) {
 		return memoryCached;
 	}
@@ -2784,6 +2992,7 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 		sourceType: ast.program.sourceType,
 		...references,
 		kindFacts,
+		parserDiagnostics: collectParserDiagnostics(source, importerPath, ast),
 		commonJsMetaSpans:
 			!references.hasImportMeta &&
 			kindFacts.topLevelThis &&
@@ -3516,10 +3725,11 @@ function bindModuleRequire(
 		importMetaRequires,
 	}: Pick<ExtensionSourceAnalysis, "declaresRequire" | "usesGlobalRequire" | "importMetaRequires">,
 ): SourceEdit[] {
+	const interpreter = interpreterLineStart(source);
 	let at = source.charCodeAt(0) === 0xfeff ? 1 : 0;
 	let lineBreak = "";
-	if (source.startsWith("#!", at)) {
-		const lineEnd = source.indexOf("\n", at);
+	if (interpreter !== -1) {
+		const lineEnd = source.indexOf("\n", interpreter);
 		at = lineEnd === -1 ? source.length : lineEnd + 1;
 		lineBreak = lineEnd === -1 ? "\n" : "";
 	}
@@ -5734,6 +5944,12 @@ interface ExtensionModuleGraph {
 	readonly files: GraphFiles;
 	/** The walk's memo, holding the source it read for each module. */
 	readonly sources: ExtensionGraphSources;
+	/**
+	 * The preparation failure of a file whose top-level return native Bun
+	 * refuses itself while the entry loads; it names that file on Bun's own
+	 * refusal ({@link loadLegacyPiModule}).
+	 */
+	readonly nativeRefusal: Error | null;
 }
 
 /**
@@ -5745,6 +5961,8 @@ interface ExtensionGraphEdge {
 	readonly kind: ExtensionSpecifierReference["kind"];
 	readonly spelling: "relative" | "imports" | "absolute" | "file" | "package";
 	readonly purpose: "resolve" | "call" | "reexport";
+	/** Through an `import()` call ({@link ExtensionSpecifierReference.dynamic}), which Bun follows only when it runs. */
+	readonly dynamic: boolean;
 }
 
 /** Own membership is the relative/# least fixed point, not a traversal flag. */
@@ -5867,6 +6085,62 @@ async function commonJsFilesReachingGraph(
 		}
 	}
 	return reaching;
+}
+
+/**
+ * Reject invalid graph source before the walk's graph publishes: each parser
+ * diagnostic of a file ({@link PARSER_DIAGNOSTICS}) in the context of its
+ * final kind. A runtime-options-only reach may read its file as an asset,
+ * which no diagnostic decides. Native Bun refuses a top-level return itself,
+ * with its BuildMessage or JSC's SyntaxError by the file's ES syntax, when it
+ * parses the file while the entry loads: the entry, a file a static import
+ * or `require()` reaches from it. That refusal stays the load's error, and
+ * the returned failure names the file on it. A file that only `import()`
+ * calls reach, Bun parses after the load; preparation rejects it, as it
+ * rejects every other invalid file.
+ */
+async function rejectInvalidGraphSources(
+	entryRealPath: string,
+	modules: ReadonlyMap<string, string>,
+	edges: ReadonlyMap<string, readonly ExtensionGraphEdge[]>,
+	commonJsPaths: ReadonlySet<string>,
+	runtimeImportOnly: ReadonlyMap<string, boolean>,
+	sources: ExtensionGraphSources,
+): Promise<Error | null> {
+	let nativeRefusal: Error | null = null;
+	let loadReached: Set<string> | undefined;
+	for (const [modulePath, source] of modules) {
+		if (runtimeImportOnly.get(modulePath) === true) continue;
+		const { parserDiagnostics } = await sources.analyze(modulePath);
+		if (parserDiagnostics.length === 0) continue;
+		// A kind-open file that the loader runs as CommonJS has no native
+		// wrapper: native Bun runs it as an ES module.
+		const commonJsWrapper =
+			commonJsPaths.has(modulePath) &&
+			((await ownModuleKind(sources, modulePath, "require")) === "commonjs" ||
+				(await ownModuleKind(sources, modulePath, "import")) === "commonjs");
+		const typescript = isTypeScriptExtension(path.extname(modulePath).toLowerCase());
+		for (const diagnostic of parserDiagnostics) {
+			const { validIn } = PARSER_DIAGNOSTICS[diagnostic.category];
+			if ((validIn === "commonjs" && commonJsWrapper) || (validIn === "typescript" && typescript)) continue;
+			const failure = extensionSourceError(modulePath, parserDiagnosticError(source, diagnostic));
+			if (diagnostic.category !== "return") throw failure;
+			if (!loadReached) {
+				loadReached = new Set();
+				const pending = [entryRealPath];
+				for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+					if (loadReached.has(file) || !modules.has(file)) continue;
+					loadReached.add(file);
+					for (const edge of edges.get(file) ?? []) {
+						if (!edge.dynamic) pending.push(edge.target);
+					}
+				}
+			}
+			if (!loadReached.has(modulePath)) throw failure;
+			nativeRefusal ??= failure;
+		}
+	}
+	return nativeRefusal;
 }
 
 /**
@@ -6055,6 +6329,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				kind: reference.kind,
 				spelling,
 				purpose: reference.base ? "call" : "resolve",
+				dynamic: reference.dynamic === true,
 			};
 			const recordEdges = (): void => {
 				outgoing.push(edge);
@@ -6144,6 +6419,14 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			}
 		}
 	}
+	const nativeRefusal = await rejectInvalidGraphSources(
+		entryRealPath,
+		modules,
+		edges,
+		commonJsPaths,
+		queuedRuntimeImportOnly,
+		sources,
+	);
 	const finalEdges = mergedEdges();
 	const own = extensionOwnModules(entryRealPath, modules, finalEdges);
 	const files: GraphFiles = { modules: new Set(modules.keys()), commonJs: commonJsPaths, own };
@@ -6161,6 +6444,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		taggedModules: taggedGraphModules(entryRealPath, modules, finalEdges, own, escapingRequires),
 		files,
 		sources,
+		nativeRefusal,
 	};
 }
 
@@ -6224,10 +6508,13 @@ function prepareGraphCommonJsDefinition(
 	{ source, flags }: CommonJsBody,
 	targetPath: string,
 ): CommonJsDefinition {
+	// A function body holds no interpreter line, here or after the BOM that a
+	// rebuild's synchronous read keeps ({@link interpreterLineStart}).
 	let commonJsSource = source;
-	if (commonJsSource.startsWith("#!")) {
-		const firstLineEnd = commonJsSource.indexOf("\n");
-		commonJsSource = firstLineEnd === -1 ? "" : commonJsSource.slice(firstLineEnd + 1);
+	const interpreter = interpreterLineStart(source);
+	if (interpreter !== -1) {
+		const lineEnd = source.indexOf("\n", interpreter);
+		commonJsSource = lineEnd === -1 ? "" : source.slice(lineEnd + 1);
 	}
 
 	const loader = commonJsTransformLoader(targetPath, flags);
@@ -6471,6 +6758,13 @@ function installExtensionGraphHook(entryRealPath: string, modulePaths: ReadonlyS
 	});
 }
 
+/** A prepared, published load; `nativeRefusal` is {@link ExtensionModuleGraph.nativeRefusal}. */
+interface PreparedLegacyPiLoad {
+	readonly load: LegacyPiLoad;
+	readonly nativeRefusal: Error | null;
+	clear(): void;
+}
+
 /**
  * Prepare in private, then publish graph, classification, kinds, snapshots
  * and CJS definitions in one synchronous step after the final await.
@@ -6479,7 +6773,7 @@ async function ensureExtensionGraphHook(
 	entryRealPath: string,
 	rank: string,
 	mode: LegacyPiLoad["mode"],
-): Promise<{ readonly load: LegacyPiLoad; clear(): void }> {
+): Promise<PreparedLegacyPiLoad> {
 	installNodeModuleHook();
 	const graph = await collectExtensionModules(entryRealPath);
 	const { modules, commonJsModules, files } = graph;
@@ -6575,6 +6869,7 @@ async function ensureExtensionGraphHook(
 	reconcilePlainRecords(files.modules);
 	return {
 		load,
+		nativeRefusal: graph.nativeRefusal,
 		clear() {
 			for (const key of pendingKeys) pendingGraphSources.delete(key);
 			for (const metadata of load.commonJs.modules.values()) delete metadata.definition;
@@ -6617,7 +6912,7 @@ export async function loadLegacyPiModule(resolvedPath: string, options: { reload
 	}
 	const rank = nextLegacyPiLoadTag();
 	const run = async (): Promise<unknown> => {
-		let prepared: { readonly load: LegacyPiLoad; clear(): void };
+		let prepared: PreparedLegacyPiLoad;
 		try {
 			prepared = await ensureExtensionGraphHook(entryRealPath, rank, mode);
 		} catch (error) {
@@ -6627,6 +6922,13 @@ export async function loadLegacyPiModule(resolvedPath: string, options: { reload
 		try {
 			// The extension entry is selected by the caller at runtime.
 			return await import(loadRecordKey(prepared.load, entryRealPath));
+		} catch (error) {
+			// JSC's own refusal of a top-level return names no file: it keeps its
+			// class and message, and its cause names the file and the parser cause.
+			if (prepared.nativeRefusal && error instanceof SyntaxError && error.cause === undefined) {
+				error.cause = prepared.nativeRefusal;
+			}
+			throw error;
 		} finally {
 			// Import/evaluation failures retain native caching. Only preparation
 			// failures above evict a memo; unused bodies do not stay for lazy code.
