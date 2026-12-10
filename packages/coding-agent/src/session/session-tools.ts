@@ -5776,7 +5776,14 @@ export class SessionTools {
 	/** Applies discovery with the cached extension directories and explicit `--skill` entries. */
 	async #applyDiscoveredSkills(): Promise<void> {
 		const { discovered, skillsSettings } = await this.#discoverSkills();
-		this.#skills = discovered.skills;
+		// Equal rediscoveries must keep the list whose frozen copy spawned and parked subagents share.
+		const skills = discovered.skills;
+		if (
+			skills.length !== this.#skills.length ||
+			!skills.every((skill, index) => Bun.deepEquals(skill, this.#skills[index], true))
+		) {
+			this.#skills = skills;
+		}
 		this.#skillWarnings = discovered.warnings;
 		this.#skillsSettings = skillsSettings;
 

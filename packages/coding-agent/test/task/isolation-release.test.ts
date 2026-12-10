@@ -1,15 +1,52 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, logger, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { type MockHandler, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { ISOLATION_OWNER_FILE } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
+import {
+	nativeWorkspace,
+	type OpenWorkspace,
+	runIsolatedSubprocess,
+} from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { Cleanups, runEach } from "../helpers/cleanup";
+import {
+	callLoader,
+	fileIdentity,
+	LAUNCH_STORAGES,
+	launchSettings,
+	mcpViewOf,
+	mockModels,
+	onWorkerPool,
+	openStorageLeg,
+	parkRevivableOwner,
+	recordClaims,
+	recordFrames,
+	recordOf,
+	startHomedParentWorker,
+	storedEntries,
+	treeEntries,
+} from "../helpers/launch-fixtures";
+import { holdsReservation, recordReservations } from "../helpers/launch-reservation";
 import { executorOptions } from "../helpers/Ucodingagen10";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { letRefusedReleaseRun } from "../helpers/release-race";
@@ -838,4 +875,944 @@ describe("isolated agent released after its run returned", () => {
 		expect(await Bun.file(path.join(artifactsDir, `${id}.patch`)).exists()).toBe(false);
 		AgentRegistry.global().unregister(id);
 	});
+});
+/** A Git repository at `dir`, on `main`, with one commit of `lesson.txt`; returns that commit. */
+async function initRepository(dir: string): Promise<string> {
+	const gitDir = path.join(dir, ".git");
+	await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
+	await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+	await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+	await Bun.write(
+		path.join(gitDir, "config"),
+		[
+			"[core]",
+			"\trepositoryformatversion = 0",
+			"\tfilemode = true",
+			"\tbare = false",
+			"\tautocrlf = false",
+			"\thooksPath = /dev/null",
+			"[commit]",
+			"\tgpgsign = false",
+			"[user]",
+			"\tname = Test",
+			"\temail = test@example.com",
+			"",
+		].join("\n"),
+	);
+	await Bun.write(path.join(dir, "lesson.txt"), "before\n");
+	const repo = vcs.requireGit(dir);
+	await repo.stageFiles(["lesson.txt"]);
+	return repo.commitCreate("initial", { author: { name: "Test", email: "test@example.com" } });
+}
+
+describe("a refused same-id launch in an isolated run leaves the owner's workspace, patches, task branch and record as they were", () => {
+	// If this regresses, a launch refused because a live agent already owns its id deletes and rebuilds that agent's
+	// isolated workspace (its uncommitted work is lost), writes over its output files, patches or task branch, marks
+	// its row failed, closes its MCP tool view, or keeps a claim on its session after it lets the session go.
+	const OWNER_ID = "IsolatedOwner";
+	/** The id of the owner's session, in its transcript's header: its lease, its MCP view. */
+	const OWNER_SESSION_ID = "owner-session";
+	const LAZY_LOADER_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "lazy-loader-mcp.ts");
+	const MOCK_API_SOURCE = "test/isolation-release-refused-launch";
+	const ENV_KEYS = [
+		"HOME",
+		"PI_CODING_AGENT_DIR",
+		"OMP_PROFILE",
+		"PI_PROFILE",
+		"OMP_WORKTREE_DIR",
+		"PI_TEST_SESSION_OWNERS_DIR",
+	] as const;
+	let savedEnv: Record<string, string | undefined> = {};
+	let restoreDirs: () => void;
+	let temp: TempDir;
+	/** Where this test's file-storage ownership leases keep their lock files. */
+	let ownersDir: string;
+	/** Each case's own resources, each added as it is taken; teardown releases them newest first, each on its own. */
+	const cleanups = new Cleanups();
+
+	function restoreEnvValue(key: string, value: string | undefined): void {
+		if (value === undefined) {
+			delete process.env[key];
+			delete Bun.env[key];
+			return;
+		}
+		process.env[key] = value;
+		Bun.env[key] = value;
+	}
+
+	beforeEach(async () => {
+		restoreDirs = __saveDirsForTests();
+		savedEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
+		temp = await TempDir.create("@omp-refused-isolated-launch-");
+		// The scratch dir is the home: project discovery walks up from the checkout and stops at os.homedir().
+		restoreEnvValue("HOME", temp.path());
+		vi.spyOn(os, "homedir").mockReturnValue(temp.path());
+		setAgentDir(temp.join(".omp", "agent"));
+		restoreEnvValue("OMP_WORKTREE_DIR", temp.join("wt"));
+		ownersDir = temp.join("session-owners");
+		restoreEnvValue("PI_TEST_SESSION_OWNERS_DIR", ownersDir);
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		registerMockApi(MOCK_API_SOURCE);
+	}, 15_000);
+
+	afterEach(
+		() =>
+			runEach([
+				() => cleanups.run(),
+				() => AgentLifecycleManager.global().dispose(),
+				() => AgentLifecycleManager.resetGlobalForTests(),
+				() => AgentRegistry.resetGlobalForTests(),
+				() => unregisterCustomApis(MOCK_API_SOURCE),
+				() => vi.restoreAllMocks(),
+				() => {
+					for (const key of ENV_KEYS) restoreEnvValue(key, savedEnv[key]);
+					restoreDirs();
+				},
+				// The launch opened agent.db and models.db under the scratch home.
+				() => AgentStorage.close(),
+				() => closeModelCache(),
+				() => temp.remove(),
+			]),
+		60_000,
+	);
+
+	/**
+	 * An isolated launch of `agentId` (default `OWNER_ID`) in `repoRoot` on the mock models, through the isolation runner;
+	 * `overrides` replace fields of the run's options, and `openWorkspace` (default the native workspace) opens its
+	 * workspace.
+	 */
+	function launchIsolated(args: {
+		agentId?: string;
+		repoRoot: string;
+		artifactsDir: string;
+		mergeMode: "patch" | "branch";
+		authStorage: AuthStorage;
+		modelRegistry: ModelRegistry;
+		sessionStorage?: SessionStorage;
+		mcpManager?: MCPManager;
+		eventBus?: EventBus;
+		subagentEventBus?: EventBus;
+		keepAlive?: boolean;
+		signal?: AbortSignal;
+		overrides?: Partial<executorModule.ExecutorOptions>;
+		openWorkspace?: OpenWorkspace;
+	}): Promise<SingleResult> {
+		const id = args.agentId ?? OWNER_ID;
+		return runIsolatedSubprocess({
+			baseOptions: {
+				cwd: args.repoRoot,
+				artifactsDir: args.artifactsDir,
+				agent: {
+					name: "task",
+					description: "Task agent",
+					systemPrompt: "test",
+					tools: ["read"],
+					source: "bundled",
+				},
+				task: "The launch's task",
+				assignment: "The launch's assignment",
+				index: 1,
+				id,
+				parentToolCallId: "launch-call",
+				modelOverride: "mock/mock-model",
+				authStorage: args.authStorage,
+				modelRegistry: args.modelRegistry,
+				settings: launchSettings(),
+				sessionStorage: args.sessionStorage,
+				enableLsp: false,
+				enableMCP: args.mcpManager !== undefined,
+				mcpManager: args.mcpManager,
+				enableIrc: false,
+				keepAlive: args.keepAlive,
+				signal: args.signal,
+				eventBus: args.eventBus,
+				subagentEventBus: args.subagentEventBus,
+				...args.overrides,
+			},
+			context: { repoRoot: args.repoRoot },
+			openWorkspace: args.openWorkspace ?? nativeWorkspace(undefined),
+			agentId: id,
+			mergeMode: args.mergeMode,
+			artifactsDir: args.artifactsDir,
+			buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+		});
+	}
+
+	for (const mergeMode of ["patch", "branch"] as const) {
+		for (const backend of LAUNCH_STORAGES) {
+			it.skipIf(!backend.url)(
+				`in ${mergeMode} mode (${backend.name} storage)`,
+				async () => {
+					const repoRoot = temp.join("main");
+					await fs.mkdir(repoRoot, { recursive: true });
+					const base = await initRepository(repoRoot);
+					const repo = vcs.requireGit(repoRoot);
+					const taskBranch = `omp/task/${OWNER_ID}`;
+					await repo.createBranch(taskBranch, base, false);
+					// The owner's workspace, open at its slot, holds work the owner has not committed.
+					const ownerWorkspace = await worktreeModule.ensureIsolation(repoRoot, OWNER_ID);
+					// Torn down with whatever a launch left in its place.
+					cleanups.add(() => worktreeModule.cleanupIsolation(ownerWorkspace));
+					await Bun.write(path.join(ownerWorkspace.mergedDir, "lesson.txt"), "after\n");
+					await Bun.write(
+						path.join(ownerWorkspace.mergedDir, "owner-work.txt"),
+						"The owner's uncommitted work.\n",
+					);
+					const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, OWNER_ID);
+					const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
+					cleanups.add(() => leg.close());
+					const heldClaims = recordClaims(leg.storage, temp.path());
+					// Beside it: the owner's transcript, in the storage the launch shares; its output, sidecar, root
+					// patch and one nested patch on disk, each with known bytes.
+					const artifactsDir = temp.join("artifacts");
+					await fs.mkdir(artifactsDir, { recursive: true });
+					const artifact = (suffix: string) => path.join(artifactsDir, `${OWNER_ID}.${suffix}`);
+					const header = {
+						type: "session",
+						version: 3,
+						id: OWNER_SESSION_ID,
+						timestamp: "2026-01-01T00:00:00.000Z",
+						cwd: ownerWorkspace.mergedDir,
+					};
+					await leg.storage.writeText(artifact("jsonl"), `${JSON.stringify(header)}\n`);
+					await leg.storage.drain();
+					await Bun.write(artifact("md"), "The owner's report.\n");
+					await Bun.write(artifact("json"), '{\n  "owner": true\n}\n');
+					await Bun.write(artifact("patch"), "diff --git a/lesson.txt b/lesson.txt\n-before\n+after\n");
+					await Bun.write(artifact("nested-0-vendor_lib.patch"), "diff --git a/lib.txt b/lib.txt\n-old\n+new\n");
+					// The owner holds its session's claim as the journal's writer, as a session that has written its
+					// transcript does, and hears when the claim is lost.
+					let ownerClaimLost = 0;
+					const ownerClaim = {
+						writer: true,
+						onLost: () => {
+							ownerClaimLost++;
+						},
+					};
+					const releaseOwnerClaim = leg.storage.acquireSessionClaim
+						? await leg.storage.acquireSessionClaim(OWNER_SESSION_ID, artifact("jsonl"), ownerClaim)
+						: (leg.storage.claimSession?.(OWNER_SESSION_ID, artifact("jsonl"), ownerClaim) ?? null);
+					if (!releaseOwnerClaim) throw new Error("The owner could not claim its session.");
+					cleanups.add(releaseOwnerClaim);
+					// The owner is live and kept alive: a session is attached, and the lifecycle holds it, so its
+					// workspace stays.
+					const registry = AgentRegistry.global();
+					const owner = registry.register({
+						id: OWNER_ID,
+						displayName: "task",
+						kind: "sub",
+						session: { ...createSessionDefaults() } as unknown as AgentSession,
+						sessionFile: artifact("jsonl"),
+						status: "idle",
+						history: {
+							agent: "task",
+							outputPath: artifact("md"),
+							patchPath: artifact("patch"),
+							branchName: taskBranch,
+							nestedPatchPaths: [artifact("nested-0-vendor_lib.patch")],
+						},
+					});
+					AgentLifecycleManager.global().adopt(OWNER_ID, { idleTtlMs: 0 }, owner);
+					// The owner's MCP view, opened from the owning session's: the owner's own call gives it alpha's
+					// tool, and the owning session's own call then loads beta's tool, which the owner's view never sees.
+					const mcpManager = new MCPManager(repoRoot);
+					cleanups.add(() => mcpManager.disconnectAll());
+					const lazyLoader: MCPStdioServerConfig = {
+						type: "stdio",
+						command: process.execPath,
+						args: [LAZY_LOADER_FIXTURE],
+					};
+					// No startup deadline: a server still starting would leave its loader out.
+					await mcpManager.connectServers(
+						{
+							alpha: { ...lazyLoader, env: { OMP_TEST_MCP_SERVER: "alpha" } },
+							beta: { ...lazyLoader, env: { OMP_TEST_MCP_SERVER: "beta" } },
+						},
+						{},
+						undefined,
+						0,
+					);
+					const ownerView = executorModule.followMCPTools(mcpManager, { scope: OWNER_SESSION_ID });
+					cleanups.add(() => ownerView.dispose());
+					await callLoader(mcpManager, "alpha", OWNER_SESSION_ID);
+					await callLoader(mcpManager, "beta");
+					const authStorage = createInMemoryAuthStorage();
+					cleanups.add(() => authStorage.close());
+					const modelRegistry = mockModels(authStorage);
+					/** Each resource keyed by the owner's id or its session's. */
+					const resources = async () => ({
+						workspace: await treeEntries(workspaceDir),
+						// The marker's bytes do not tell a rewrite with the same owner from the marker the owner wrote.
+						marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+						// The owner's files alone are in the artifacts directory before the launch.
+						artifacts: await treeEntries(artifactsDir),
+						stored: await storedEntries(leg.storage, artifactsDir),
+						taskBranch: await repo.resolveRef(`refs/heads/${taskBranch}`),
+						record: recordOf(registry.get(OWNER_ID)),
+						lease: await leg.lease(),
+						claims: heldClaims(),
+						ownerClaimLost,
+						mcpView: mcpViewOf(mcpManager, OWNER_SESSION_ID),
+					});
+
+					const eventBus = new EventBus();
+					const subagentEventBus = new EventBus();
+					const before = await resources();
+					const registryEvents: string[] = [];
+					cleanups.add(
+						registry.onChange(event => {
+							if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+						}),
+					);
+					const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+
+					const launched = await launchIsolated({
+						repoRoot,
+						artifactsDir,
+						mergeMode,
+						authStorage,
+						modelRegistry,
+						sessionStorage: leg.storage,
+						mcpManager,
+						eventBus,
+						subagentEventBus,
+					});
+
+					expect(launched.exitCode).toBe(1);
+					expect(launched.error).toContain(`Agent "${OWNER_ID}" is already owned by another session generation.`);
+					const after = await resources();
+					const frames = framesUnder(OWNER_ID);
+					// Once the owner lets its claim go, nothing holds the session: the refused launch kept no claim on it.
+					releaseOwnerClaim();
+					await leg.storage.drain();
+					const held = leg.held;
+					const released = { claims: heldClaims(), ...(held ? { held: await held() } : {}) };
+					// Each resource keyed by the id, after the refused launch, against the same resource before it.
+					expect({ outputPath: launched.outputPath, ...after, registryEvents, frames, released }).toEqual({
+						outputPath: undefined,
+						...before,
+						registryEvents: [],
+						frames: [],
+						released: { claims: [], ...(held ? { held: false } : {}) },
+					});
+				},
+				90_000,
+			);
+		}
+	}
+
+	for (const mergeMode of ["patch", "branch"] as const) {
+		for (const backend of LAUNCH_STORAGES) {
+			it.skipIf(!backend.url)(
+				`when the owner is parked with no session and revivable, and leaves it revivable, in ${mergeMode} mode (${backend.name} storage)`,
+				async () => {
+					// If this regresses, an isolated launch of an id whose owner its idle TTL parked (no session, its
+					// reviver and workspace kept) opens the id's workspace slot over the owner's checkout, so the owner's
+					// uncommitted work is lost and a revived owner runs in a rebuilt workspace, or keeps the id reserved,
+					// so every later launch of it is refused.
+					const repoRoot = temp.join("main");
+					await fs.mkdir(repoRoot, { recursive: true });
+					const base = await initRepository(repoRoot);
+					const repo = vcs.requireGit(repoRoot);
+					const taskBranch = `omp/task/${OWNER_ID}`;
+					await repo.createBranch(taskBranch, base, false);
+					// The owner's workspace, left open at its slot while it is parked, holds work it has not committed.
+					const ownerWorkspace = await worktreeModule.ensureIsolation(repoRoot, OWNER_ID);
+					// Torn down with whatever a launch left in its place.
+					cleanups.add(() => worktreeModule.cleanupIsolation(ownerWorkspace));
+					await Bun.write(path.join(ownerWorkspace.mergedDir, "lesson.txt"), "after\n");
+					await Bun.write(
+						path.join(ownerWorkspace.mergedDir, "owner-work.txt"),
+						"The owner's uncommitted work.\n",
+					);
+					const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, OWNER_ID);
+					const leg = await openStorageLeg(backend, ownersDir, OWNER_SESSION_ID);
+					cleanups.add(() => leg.close());
+					const heldClaims = recordClaims(leg.storage, temp.path());
+					// Beside it: the owner's transcript, in the storage the launch shares; its output, sidecar, root
+					// patch and one nested patch on disk, each with known bytes.
+					const artifactsDir = temp.join("artifacts");
+					await fs.mkdir(artifactsDir, { recursive: true });
+					const artifact = (suffix: string) => path.join(artifactsDir, `${OWNER_ID}.${suffix}`);
+					const header = {
+						type: "session",
+						version: 3,
+						id: OWNER_SESSION_ID,
+						timestamp: "2026-01-01T00:00:00.000Z",
+						cwd: ownerWorkspace.mergedDir,
+					};
+					await leg.storage.writeText(artifact("jsonl"), `${JSON.stringify(header)}\n`);
+					await leg.storage.drain();
+					await Bun.write(artifact("md"), "The owner's report.\n");
+					await Bun.write(artifact("json"), '{\n  "owner": true\n}\n');
+					await Bun.write(artifact("patch"), "diff --git a/lesson.txt b/lesson.txt\n-before\n+after\n");
+					await Bun.write(artifact("nested-0-vendor_lib.patch"), "diff --git a/lib.txt b/lib.txt\n-old\n+new\n");
+					const { owner, reviver } = await parkRevivableOwner(
+						cleanups,
+						{
+							id: OWNER_ID,
+							displayName: "task",
+							kind: "sub",
+							sessionFile: artifact("jsonl"),
+							history: {
+								agent: "task",
+								outputPath: artifact("md"),
+								patchPath: artifact("patch"),
+								branchName: taskBranch,
+								nestedPatchPaths: [artifact("nested-0-vendor_lib.patch")],
+							},
+						},
+						{ isolated: true },
+					);
+					const registry = AgentRegistry.global();
+					const lifecycle = AgentLifecycleManager.global();
+					const tokenOf = recordReservations(registry);
+					const authStorage = createInMemoryAuthStorage();
+					cleanups.add(() => authStorage.close());
+					const modelRegistry = mockModels(authStorage);
+					/** Each resource keyed by the owner's id or its session's, and what keeps the owner revivable. */
+					const resources = async () => ({
+						workspace: await treeEntries(workspaceDir),
+						// The marker's bytes do not tell a rewrite with the same owner from the marker the owner wrote.
+						marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+						// The owner's files alone are in the artifacts directory before the launch.
+						artifacts: await treeEntries(artifactsDir),
+						stored: await storedEntries(leg.storage, artifactsDir),
+						taskBranch: await repo.resolveRef(`refs/heads/${taskBranch}`),
+						record: recordOf(registry.get(OWNER_ID)),
+						lease: await leg.lease(),
+						claims: heldClaims(),
+						adopted: lifecycle.has(OWNER_ID, owner),
+						reviver: { revived: reviver.revived.length, dropped: reviver.dropped },
+					});
+
+					const eventBus = new EventBus();
+					const subagentEventBus = new EventBus();
+					const before = await resources();
+					const registryEvents: string[] = [];
+					cleanups.add(
+						registry.onChange(event => {
+							if (event.ref.id === OWNER_ID) registryEvents.push(event.type);
+						}),
+					);
+					const framesUnder = recordFrames({ event: eventBus, subagent: subagentEventBus });
+					const opened: string[] = [];
+					const native = nativeWorkspace(undefined);
+
+					const launched = await launchIsolated({
+						repoRoot,
+						artifactsDir,
+						mergeMode,
+						authStorage,
+						modelRegistry,
+						sessionStorage: leg.storage,
+						eventBus,
+						subagentEventBus,
+						openWorkspace: (root, agentId) => {
+							opened.push(agentId);
+							return native(root, agentId);
+						},
+					});
+
+					const after = await resources();
+					const eventsAfter = [...registryEvents];
+					const frames = framesUnder(OWNER_ID);
+					const reservation = {
+						// The launch held the id's reservation when it was refused.
+						reserved: tokenOf(OWNER_ID) !== undefined,
+						heldAfterRun: holdsReservation(registry, OWNER_ID, tokenOf(OWNER_ID)),
+					};
+					const again = registry.reserveLaunch(OWNER_ID);
+					if (again !== undefined) registry.releaseLaunch(OWNER_ID, again);
+					// Asked for, the owner revives through the reviver it kept.
+					const revived = await lifecycle.ensureLive(OWNER_ID);
+					// Each resource keyed by the id, after the refused launch, against the same resource before it.
+					expect({
+						exitCode: launched.exitCode,
+						error: launched.error,
+						outputPath: launched.outputPath,
+						opened,
+						...after,
+						registryEvents: eventsAfter,
+						frames,
+						reservation: { ...reservation, reservable: again !== undefined },
+						revive: {
+							session: revived === reviver.session,
+							asked: reviver.revived.map(ref => ref === owner),
+							attached: owner.session === reviver.session,
+							status: owner.status,
+						},
+					}).toEqual({
+						exitCode: 1,
+						error: `Error: Agent "${OWNER_ID}" is already owned by another session generation.`,
+						outputPath: undefined,
+						// Refused before it opened a workspace.
+						opened: [],
+						...before,
+						registryEvents: [],
+						frames: [],
+						reservation: { reserved: true, heldAfterRun: false, reservable: true },
+						revive: { session: true, asked: [true], attached: true, status: "idle" },
+					});
+				},
+				90_000,
+			);
+		}
+	}
+
+	it("while an isolated launch of the same id is still on its way to registering it", async () => {
+		const repoRoot = temp.join("main");
+		await fs.mkdir(repoRoot, { recursive: true });
+		await initRepository(repoRoot);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, OWNER_ID);
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		const modelRegistry = mockModels(authStorage);
+		const firstAtRegistration = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		// The first launch stops where its session would register the id, past its workspace and its transcript;
+		// every later session is created as usual.
+		const createAgentSession = sdkModule.createAgentSession;
+		let sessions = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (sessions++ === 0) {
+				firstAtRegistration.resolve();
+				await releaseFirst.promise;
+			}
+			return createAgentSession(options);
+		});
+		const launch = () =>
+			launchIsolated({ repoRoot, artifactsDir, mergeMode: "patch", authStorage, modelRegistry, keepAlive: false });
+		const first = launch();
+		cleanups.add(async () => {
+			releaseFirst.resolve();
+			await first;
+		});
+		await firstAtRegistration.promise;
+		// What the first launch has made so far: its workspace with its owner marker, and its transcript.
+		const firstLaunchLeft = async () => ({
+			workspace: await treeEntries(workspaceDir),
+			marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+			artifacts: await treeEntries(artifactsDir),
+		});
+		const before = await firstLaunchLeft();
+
+		const second = await launch();
+
+		expect({
+			second: {
+				exitCode: second.exitCode,
+				refused: second.error?.includes(`Agent "${OWNER_ID}" is already owned by another session generation.`),
+			},
+			...(await firstLaunchLeft()),
+		}).toEqual({ second: { exitCode: 1, refused: true }, ...before });
+	}, 90_000);
+
+	it("while an isolated launch of the same id on another thread is still on its way to registering it", async () => {
+		// A main-thread parent's task call may name its child `HomedParent.Child`, the id the parent `HomedParent`,
+		// homed on a worker, gives its child `Child`: the two launches share the id's workspace slot.
+		const id = "HomedParent.Child";
+		const repoRoot = temp.join("main");
+		await fs.mkdir(repoRoot, { recursive: true });
+		await initRepository(repoRoot);
+		const artifactsDir = temp.join("artifacts");
+		// The worker-homed parent's children keep their files in that parent's own artifacts directory.
+		const homedParentArtifactsDir = path.join(artifactsDir, "HomedParent");
+		await fs.mkdir(homedParentArtifactsDir, { recursive: true });
+		const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, id);
+		const registry = AgentRegistry.global();
+		const homedParent = await startHomedParentWorker(cleanups);
+		expect(await homedParent.slotOf(repoRoot, id)).toBe(workspaceDir);
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		const modelRegistry = mockModels(authStorage);
+		const firstAtRegistration = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		// The main-thread launch stops where its session would register the id, past its id check, its workspace and
+		// its transcript; every later session is created as usual.
+		const createAgentSession = sdkModule.createAgentSession;
+		let sessions = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			if (sessions++ === 0) {
+				firstAtRegistration.resolve();
+				await releaseFirst.promise;
+			}
+			return createAgentSession(options);
+		});
+		const first = launchIsolated({
+			agentId: id,
+			repoRoot,
+			artifactsDir,
+			mergeMode: "patch",
+			authStorage,
+			modelRegistry,
+			keepAlive: false,
+		});
+		cleanups.add(async () => {
+			releaseFirst.resolve();
+			await first;
+		});
+		await firstAtRegistration.promise;
+		// What the main-thread launch has made so far: its workspace with its owner marker, and its transcript.
+		const firstLaunchLeft = async () => ({
+			workspace: await treeEntries(workspaceDir),
+			marker: await fileIdentity(path.join(workspaceDir, ISOLATION_OWNER_FILE)),
+			artifacts: await treeEntries(artifactsDir),
+			record: recordOf(registry.get(id)),
+		});
+		const before = await firstLaunchLeft();
+
+		const second = await homedParent.launchIsolated({ agentId: id, repoRoot, artifactsDir: homedParentArtifactsDir });
+
+		expect({
+			second: {
+				exitCode: second.exitCode,
+				refused: second.error?.includes(`Agent "${id}" is already owned by another session generation.`),
+				openedWorkspace: second.openedWorkspace,
+			},
+			...(await firstLaunchLeft()),
+		}).toEqual({ second: { exitCode: 1, refused: true, openedWorkspace: false }, ...before });
+	}, 120_000);
+
+	/** Each way an isolated launch of a free id ends, and what its result and registrations show. */
+	const releasePaths: ReadonlyArray<{
+		name: string;
+		agentId: string;
+		makeHandler?: () => MockHandler;
+		throwBeforeRegister?: boolean;
+		firstSignal?: () => AbortSignal;
+		expectFirst: (first: SingleResult, registered: string[]) => void;
+	}> = [
+		{
+			name: "success",
+			agentId: "IsolatedReleaseSuccess",
+			expectFirst: (first, registered) => {
+				expect({
+					exitCode: first.exitCode,
+					aborted: Boolean(first.aborted),
+					error: first.error,
+					registered,
+				}).toEqual({ exitCode: 0, aborted: false, error: undefined, registered: ["IsolatedReleaseSuccess"] });
+			},
+		},
+		{
+			name: "failure after registration",
+			agentId: "IsolatedReleaseFailure",
+			makeHandler: () => {
+				let modelCalls = 0;
+				return () =>
+					modelCalls++ === 0
+						? { throw: "provider error after registration" }
+						: { content: ["The launch's reply."] };
+			},
+			expectFirst: (first, registered) => {
+				expect(first.exitCode).toBe(1);
+				expect(Boolean(first.aborted)).toBe(false);
+				expect(first.error).toContain("provider error after registration");
+				expect(registered).toEqual(["IsolatedReleaseFailure"]);
+			},
+		},
+		{
+			name: "abort",
+			agentId: "IsolatedReleaseAbort",
+			firstSignal: () => AbortSignal.abort("caller cancelled"),
+			expectFirst: (first, registered) => {
+				expect({ exitCode: first.exitCode, aborted: Boolean(first.aborted), registered }).toEqual({
+					exitCode: 1,
+					aborted: true,
+					registered: [],
+				});
+			},
+		},
+		{
+			name: "a throw before registration",
+			agentId: "IsolatedReleaseThrow",
+			throwBeforeRegister: true,
+			expectFirst: (first, registered) => {
+				expect(first.exitCode).toBe(1);
+				expect(Boolean(first.aborted)).toBe(false);
+				expect(first.error).toContain("session startup failed before registration");
+				expect(registered).toEqual([]);
+			},
+		},
+	];
+
+	for (const row of releasePaths) {
+		it(`releases its id reservation after ${row.name}`, async () => {
+			// If this regresses, an isolated launch that ended (done, failed, cancelled, or thrown before its session
+			// registered the id) keeps its id from every later launch, which is then refused as if a live agent owned it.
+			const repoRoot = temp.join("main");
+			await fs.mkdir(repoRoot, { recursive: true });
+			await initRepository(repoRoot);
+			const artifactsDir = temp.join("artifacts");
+			await fs.mkdir(artifactsDir, { recursive: true });
+			const authStorage = createInMemoryAuthStorage();
+			cleanups.add(() => authStorage.close());
+			const registry = AgentRegistry.global();
+			let registered: string[] = [];
+			cleanups.add(
+				registry.onChange(event => {
+					if (event.type === "registered" && event.ref.id === row.agentId) registered.push(event.ref.id);
+				}),
+			);
+			const modelRegistry = mockModels(authStorage, row.makeHandler?.());
+			if (row.throwBeforeRegister) {
+				const createAgentSession = sdkModule.createAgentSession;
+				let sessionCalls = 0;
+				vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+					if (sessionCalls++ === 0) throw new Error("session startup failed before registration");
+					return createAgentSession(options);
+				});
+			}
+			const launch = (signal?: AbortSignal) =>
+				launchIsolated({
+					agentId: row.agentId,
+					repoRoot,
+					artifactsDir,
+					mergeMode: "patch",
+					authStorage,
+					modelRegistry,
+					keepAlive: false,
+					signal,
+				});
+
+			const first = await launch(row.firstSignal?.());
+			row.expectFirst(first, registered);
+			expect(registry.get(row.agentId)).toBeUndefined();
+
+			registered = [];
+			const second = await launch();
+			expect({
+				exitCode: second.exitCode,
+				error: second.error,
+				output: second.output.trim(),
+				registered,
+			}).toEqual({ exitCode: 0, error: undefined, output: "The launch's reply.", registered: [row.agentId] });
+		}, 90_000);
+	}
+
+	it("an isolated launch placed on a worker runs there under the runner's reservation, which the runner releases at its end", async () => {
+		// If this regresses, the run a worker hosts for an isolated launch is refused for the id the runner reserved for
+		// it, or the runner keeps that reservation once its launch is over.
+		const id = "PlacedOnWorker";
+		const repoRoot = temp.join("main");
+		await fs.mkdir(repoRoot, { recursive: true });
+		await initRepository(repoRoot);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const registry = AgentRegistry.global();
+		const tokenOf = recordReservations(registry);
+		const { pool, authStorage, modelRegistry, launch } = await onWorkerPool(cleanups, temp.join(".omp", "agent"));
+
+		const launched = await launchIsolated({
+			agentId: id,
+			repoRoot,
+			artifactsDir,
+			mergeMode: "patch",
+			authStorage,
+			modelRegistry,
+			keepAlive: false,
+			overrides: { ...launch, task: "ping" },
+		});
+
+		const reservation = registry.reserveLaunch(id);
+		if (reservation !== undefined) registry.releaseLaunch(id, reservation);
+		expect({
+			onWorker: pool.workers().length,
+			exitCode: launched.exitCode,
+			error: launched.error,
+			output: launched.output.trim(),
+			reserved: tokenOf(id) !== undefined,
+			held: holdsReservation(registry, id, tokenOf(id)),
+			reservable: reservation !== undefined,
+		}).toEqual({
+			onWorker: 1,
+			exitCode: 0,
+			error: undefined,
+			output: "pong",
+			reserved: true,
+			held: false,
+			reservable: true,
+		});
+	}, 120_000);
+
+	it("holds an isolated launch's reservation until the runner's end when the worker hosting its run ends mid-run", async () => {
+		// If this regresses, the worker hosting the run of an isolated launch takes the runner's reservation as its
+		// own, and its end lets the id go while the runner is still to clean up the workspace: a second launch of the
+		// id then rebuilds the checkout there, and the runner's cleanup deletes it.
+		const id = "WorkerEndsUnderRunner";
+		const repoRoot = temp.join("main");
+		await fs.mkdir(repoRoot, { recursive: true });
+		await initRepository(repoRoot);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, id);
+		const registry = AgentRegistry.global();
+		const tokenOf = recordReservations(registry);
+		const runs: Array<Promise<unknown>> = [];
+		// Awaited once the server and the pool below are gone, and the cleanup let go, which ends the run.
+		cleanups.add(() => Promise.allSettled(runs));
+		const { server, pool, authStorage, modelRegistry, launch } = await onWorkerPool(
+			cleanups,
+			temp.join(".omp", "agent"),
+		);
+		// The runner's workspace cleanup, the last step of its end, waits for the test.
+		const cleanupReached = Promise.withResolvers<void>();
+		const releaseCleanup = Promise.withResolvers<void>();
+		cleanups.add(() => releaseCleanup.resolve());
+		const native = nativeWorkspace(undefined);
+		const openWorkspace: OpenWorkspace = async (root, agentId) => {
+			const workspace = await native(root, agentId);
+			return {
+				...workspace,
+				cleanup: async () => {
+					cleanupReached.resolve();
+					await releaseCleanup.promise;
+					await workspace.cleanup();
+				},
+			};
+		};
+		const run = launchIsolated({
+			agentId: id,
+			repoRoot,
+			artifactsDir,
+			mergeMode: "patch",
+			authStorage,
+			modelRegistry,
+			keepAlive: false,
+			overrides: { ...launch, task: server.holdTask },
+			openWorkspace,
+		});
+		runs.push(run);
+		await server.held();
+		const [worker] = pool.workers();
+		if (!worker) throw new Error("The pool placed the run on the main thread.");
+		const heldMidRun = holdsReservation(registry, id, tokenOf(id));
+		worker.terminate("worker ended during the isolated launch's run");
+		await worker.ended;
+		await Promise.race([
+			cleanupReached.promise,
+			run.then(() => {
+				throw new Error("The runner ended without cleaning up its workspace.");
+			}),
+		]);
+		const heldAtRunnerCleanup = holdsReservation(registry, id, tokenOf(id));
+		releaseCleanup.resolve();
+		const launched = await run;
+
+		expect({
+			exitCode: launched.exitCode,
+			reserved: tokenOf(id) !== undefined,
+			heldMidRun,
+			heldAtRunnerCleanup,
+			heldAfterRunner: holdsReservation(registry, id, tokenOf(id)),
+			workspace: await treeEntries(workspaceDir),
+		}).toEqual({
+			exitCode: 1,
+			reserved: true,
+			heldMidRun: true,
+			heldAtRunnerCleanup: true,
+			heldAfterRunner: false,
+			workspace: null,
+		});
+	}, 120_000);
+
+	it("refuses a second isolated launch while a failed one-shot run's deferred cleanup is still to remove its workspace, and frees the id once it has", async () => {
+		// If this regresses, a failed one-shot isolated run whose cleanup outlasts its grace lets its id go while that
+		// cleanup is still to remove the workspace: a second launch of the id rebuilds the checkout at the same slot,
+		// and the first run's cleanup then deletes it.
+		const id = "FailedRunDeferredCleanup";
+		const repoRoot = temp.join("main");
+		await fs.mkdir(repoRoot, { recursive: true });
+		await initRepository(repoRoot);
+		const artifactsDir = temp.join("artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const workspaceDir = worktreeModule.taskIsolationBaseDir(repoRoot, id);
+		const registry = AgentRegistry.global();
+		const tokenOf = recordReservations(registry);
+		const released = Promise.withResolvers<void>();
+		const releaseLaunch = registry.releaseLaunch.bind(registry);
+		vi.spyOn(registry, "releaseLaunch").mockImplementation((releasedId, token) => {
+			releaseLaunch(releasedId, token);
+			if (releasedId === id && token === tokenOf(id)) released.resolve();
+		});
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		const modelRegistry = mockModels(authStorage, () => ({ throw: "provider error" }));
+		// The first run's session disposal waits for the test, past the run's cleanup grace.
+		const disposal = Promise.withResolvers<void>();
+		cleanups.add(() => disposal.resolve());
+		const createAgentSession = sdkModule.createAgentSession;
+		let sessions = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const created = await createAgentSession(options);
+			if (sessions++ === 0) {
+				const dispose = created.session.dispose.bind(created.session);
+				vi.spyOn(created.session, "dispose").mockImplementation(async disposeOptions => {
+					await disposal.promise;
+					await dispose(disposeOptions);
+				});
+			}
+			return created;
+		});
+		const opened: string[] = [];
+		const native = nativeWorkspace(undefined);
+		let deferred: Promise<void> | undefined;
+		const launch = () =>
+			launchIsolated({
+				agentId: id,
+				repoRoot,
+				artifactsDir,
+				mergeMode: "patch",
+				authStorage,
+				modelRegistry,
+				keepAlive: false,
+				overrides: {
+					cleanupGraceMs: 200,
+					onCleanupDeferred: completion => {
+						deferred ??= completion;
+					},
+				},
+				openWorkspace: (root, agentId) => {
+					opened.push(agentId);
+					return native(root, agentId);
+				},
+			});
+
+		const first = await launch();
+		if (!deferred) throw new Error("The first run's cleanup ended within its grace.");
+		const whileDeferred = {
+			held: holdsReservation(registry, id, tokenOf(id)),
+			record: registry.get(id),
+			workspace: (await treeEntries(workspaceDir)) !== null,
+		};
+		const second = await launch();
+		disposal.resolve();
+		await released.promise;
+
+		const reservation = registry.reserveLaunch(id);
+		if (reservation !== undefined) registry.releaseLaunch(id, reservation);
+		expect({
+			first: { exitCode: first.exitCode, failed: first.error?.includes("provider error") },
+			whileDeferred,
+			second: {
+				exitCode: second.exitCode,
+				refused: second.error?.includes(`Agent "${id}" is already owned by another session generation.`),
+			},
+			opened,
+			workspace: await treeEntries(workspaceDir),
+			reservable: reservation !== undefined,
+		}).toEqual({
+			first: { exitCode: 1, failed: true },
+			whileDeferred: { held: true, record: undefined, workspace: true },
+			second: { exitCode: 1, refused: true },
+			// The first run's cleanup removed its own workspace, the only one opened at the slot.
+			opened: [id],
+			workspace: null,
+			reservable: true,
+		});
+	}, 90_000);
 });

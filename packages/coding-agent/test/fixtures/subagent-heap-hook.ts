@@ -13,6 +13,8 @@ const SUBAGENT_HEAP_CHANNEL = "omp-test-subagent-heap";
 export interface SubagentHeapRequest {
 	readonly path: string;
 	readonly threadId?: string;
+	/** Held through the snapshot so a test can check that its string text is present. */
+	readonly control?: string;
 }
 
 /** What the worker posts back once the snapshot is on disk. */

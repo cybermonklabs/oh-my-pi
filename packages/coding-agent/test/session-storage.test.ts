@@ -11,6 +11,7 @@ import {
 	type SessionStorageIndexEntry,
 	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	FileSessionStorage,
 	SessionLockError,
@@ -797,6 +798,118 @@ describe("IndexedSessionStorage.updateSessionTitle", () => {
 	});
 });
 
+/**
+ * A backend holding one session's stored bytes and title metadata under the
+ * index row `row`, which it reads whole only.
+ */
+class StoredSessionBackend implements SessionStorageBackend {
+	readonly bytes: Buffer;
+	readonly row: SessionStorageIndexEntry;
+	readonly title: SessionStorageReadTitle;
+
+	constructor(row: SessionStorageIndexEntry, content: string, title: SessionStorageReadTitle) {
+		this.row = row;
+		this.bytes = Buffer.from(content, "utf-8");
+		this.title = title;
+	}
+
+	init(): Promise<void> {
+		return Promise.resolve();
+	}
+	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>> {
+		return Promise.resolve([this.row]);
+	}
+	readFull(path: string): Promise<SessionStorageFullRead | null> {
+		return Promise.resolve(path === this.row.path ? { text: this.bytes.toString("utf-8"), title: this.title } : null);
+	}
+	readSlices(): Promise<[string, string, undefined]> {
+		return Promise.resolve(["", "", undefined]);
+	}
+	writeFull(): Promise<void> {
+		return Promise.resolve();
+	}
+	append(): Promise<void> {
+		return Promise.resolve();
+	}
+	updateSessionTitle(): Promise<void> {
+		return Promise.resolve();
+	}
+	truncate(): Promise<void> {
+		return Promise.resolve();
+	}
+	remove(): Promise<void> {
+		return Promise.resolve();
+	}
+	move(): Promise<void> {
+		return Promise.resolve();
+	}
+}
+
+/** A {@link StoredSessionBackend} that also reads in chunks of `chunkBytes`, each a view of its stored bytes. */
+class ChunkedSessionBackend extends StoredSessionBackend {
+	readonly #chunkBytes: number;
+
+	constructor(row: SessionStorageIndexEntry, content: string, title: SessionStorageReadTitle, chunkBytes: number) {
+		super(row, content, title);
+		this.#chunkBytes = chunkBytes;
+	}
+
+	async *readChunks(
+		path: string,
+		fromByte: number,
+		onTitle?: (title: SessionStorageReadTitle) => void,
+	): AsyncGenerator<Uint8Array> {
+		if (path !== this.row.path) throw Object.assign(new Error(`File not found: ${path}`), { code: "ENOENT" });
+		onTitle?.(this.title);
+		for (let start = fromByte; start < this.bytes.byteLength; start += this.#chunkBytes) {
+			yield this.bytes.subarray(start, start + this.#chunkBytes);
+		}
+	}
+}
+
+describe("IndexedSessionStorage.readChunks", () => {
+	const sessionPath = "/sessions/chunked.jsonl";
+	// The stored body carries an older title slot; every read lays the newer title the backend reads with it over it.
+	const title: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "t1" };
+	const renamedSlot = serializeTitleSlot(title);
+	const stored =
+		serializeTitleSlot({ title: "Stored", source: "auto", updatedAt: "t0" }) +
+		`${JSON.stringify({ type: "session", id: "session-id", timestamp: "t0", cwd: "/cwd" })}\n` +
+		`${JSON.stringify({ type: "custom", id: "c1", data: "café ".repeat(60) })}\n`;
+	const row: SessionStorageIndexEntry = { path: sessionPath, size: Buffer.byteLength(stored, "utf-8"), mtimeMs: 1 };
+
+	async function readAll(chunks: AsyncIterable<Uint8Array>): Promise<Buffer> {
+		const parts: Uint8Array[] = [];
+		for await (const chunk of chunks) parts.push(chunk);
+		return Buffer.concat(parts);
+	}
+
+	it("reads the bytes readText reads from each offset when 100-byte chunks split the title slot", async () => {
+		const backend = new ChunkedSessionBackend(row, stored, title, 100);
+		const storage = new IndexedSessionStorage(backend);
+		await storage.initialize();
+		const readChunks = storage.readChunks;
+		if (!readChunks) throw new Error("Expected readChunks on storage whose backend reads in chunks");
+		const text = Buffer.from(await storage.readText(sessionPath), "utf-8");
+		// From the start, inside the slot, at its end, inside a two-byte character of the body, and at the end.
+		const offsets = [0, 150, SESSION_TITLE_SLOT_BYTES, text.indexOf("é") + 1, text.byteLength];
+
+		const read = await Promise.all(offsets.map(offset => readAll(readChunks(sessionPath, offset))));
+
+		expect(text.subarray(0, SESSION_TITLE_SLOT_BYTES).toString("utf-8")).toBe(renamedSlot);
+		expect(read).toEqual(offsets.map(offset => text.subarray(offset)));
+		// The chunks the backend handed out keep the stored slot.
+		expect(backend.bytes.toString("utf-8")).toBe(stored);
+	});
+
+	it("is absent when the backend reads whole only, so callers read the text", async () => {
+		const storage = new IndexedSessionStorage(new StoredSessionBackend(row, stored, title));
+		await storage.initialize();
+
+		expect(storage.readChunks).toBeUndefined();
+		expect(await storage.readText(sessionPath)).toBe(renamedSlot + stored.slice(SESSION_TITLE_SLOT_BYTES));
+	});
+});
 describe("IndexedSessionStorage.readTextFrom", () => {
 	// If this regresses, a negative maxBytes past the 256-byte title slot on a backend using the readFull fallback
 	// passes a negative end index to Buffer.subarray and returns bytes from the body instead of an empty string.

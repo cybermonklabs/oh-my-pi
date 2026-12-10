@@ -141,6 +141,13 @@ export interface HeapEdge {
 	readonly to: number;
 }
 
+/** A strong edge into a node of a {@link HeapGraph}: the node holding it, and the edge's kind and name. */
+export interface HeapRetainer {
+	readonly from: number;
+	readonly type: string;
+	readonly name: string;
+}
+
 /** Edge kinds that keep their target alive, best first for a retainer path. */
 const STRONG_EDGE_RANK: Readonly<Record<string, number>> = {
 	property: 0,
@@ -211,6 +218,10 @@ export class HeapGraph {
 		}
 	}
 
+	get nodeCount(): number {
+		return this.#nodeCount;
+	}
+
 	type(node: number): string {
 		return this.#nodeTypes[this.#snapshot.nodes[node * this.#nodeStride + this.#type]!] ?? "";
 	}
@@ -275,10 +286,16 @@ export class HeapGraph {
 
 	/**
 	 * A retainer path for each of `nodes`: from the nearest retainer `isHolder` accepts (or the last one
-	 * found within `maxDepth` steps) down to the node, as `Holder.field[].field`. Each step takes the
-	 * node's best strong retainer: a property before a closure variable, an element, or an internal edge.
+	 * found within `maxDepth` steps) down to the node, as `Holder.field[].field`, the holder named by
+	 * `holderName` (its node name by default). Each step takes the node's best strong retainer: a
+	 * property before a closure variable, an element, or an internal edge.
 	 */
-	retainerPaths(nodes: readonly number[], isHolder: (node: number) => boolean, maxDepth = 10): Map<number, string> {
+	retainerPaths(
+		nodes: readonly number[],
+		isHolder: (node: number) => boolean,
+		maxDepth = 10,
+		holderName: (node: number) => string = node => this.name(node),
+	): Map<number, string> {
 		const chains = nodes.map(node => ({ node, at: node, steps: [] as string[], done: false, seen: new Set([node]) }));
 		for (let depth = 0; depth < maxDepth; depth++) {
 			const open = chains.filter(chain => !chain.done);
@@ -295,12 +312,30 @@ export class HeapGraph {
 				chain.at = retainer.from;
 				chain.seen.add(retainer.from);
 				if (isHolder(retainer.from)) {
-					chain.steps.unshift(this.name(retainer.from));
+					chain.steps.unshift(holderName(retainer.from));
 					chain.done = true;
 				}
 			}
 		}
 		return new Map(chains.map(chain => [chain.node, (chain.done ? "" : "…") + chain.steps.join("")]));
+	}
+
+	/** Every strong retainer of each of `targets`, in one pass over the edges. */
+	retainers(targets: ReadonlySet<number>): Map<number, HeapRetainer[]> {
+		const found = new Map<number, HeapRetainer[]>();
+		const { edges } = this.#snapshot;
+		for (let node = 0; node < this.#nodeCount; node++) {
+			for (let edge = this.#firstEdge[node]!; edge < this.#firstEdge[node + 1]!; edge++) {
+				const to = edges[edge * this.#edgeStride + this.#edgeTo]! / this.#nodeStride;
+				if (to === node || !targets.has(to)) continue;
+				const { type, name } = this.#edge(edge);
+				if (STRONG_EDGE_RANK[type] === undefined) continue;
+				const list = found.get(to);
+				if (list) list.push({ from: node, type, name });
+				else found.set(to, [{ from: node, type, name }]);
+			}
+		}
+		return found;
 	}
 
 	/** The best strong retainer of each of `targets`, by edge rank, with the path step it adds. */
