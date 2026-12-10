@@ -112,9 +112,8 @@ export const EXCEPTIONS: Readonly<Record<ExceptionKind, Readonly<Record<string, 
 		"NK-HINT-PATH/imports/js/typeless/E-same-mode": ["ok", ["undefined"], 1, 1, ["value"], false, null],
 		"NK-HINT-PATH/imports/js/typeless/R": ["ok", ["undefined"], 1, 1, ["value"], false, null],
 		"NK-HINT-PATH/imports/js/typeless/R-same-mode": ["ok", ["undefined"], 1, 1, [], false, null],
-		// Native imports main.cjs, which requires the kind-open subject; esm.js is not reached.
-		// The frozen route namespace has a value name; that value's namespace has a default name.
-		"NK-HINT-PATH/module-main/js/typeless/E": ["ok", ["undefined"], 1, 1, ["value"], false, null],
+		// NK-HINT-PATH/module-main/js/typeless/E is not here: under R1's seventh difference its import loads
+		// esm.js, and legacy-pi-native-kind.test.ts compares it with native, with only that target set aside.
 		"NK-HINT-PATH/module-main/js/typeless/R": ["ok", ["undefined"], 1, 1, [], false, null],
 		"NK-HINT-PATH/module-unknown-type/js/module/E": ["ok", ["undefined"], 1, 1, [], false, null],
 		"NK-HINT-PATH/module-unknown-type/js/module/R": ["ok", ["undefined"], 1, 1, [], false, null],

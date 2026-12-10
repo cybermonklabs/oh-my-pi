@@ -4843,3 +4843,163 @@ describe("H2 CommonJS namespaces", () => {
 				});
 			}
 });
+
+// C-MODULE-FIELD. An extension package with `"type": "module"` reaches a dependency under node_modules from
+// an ES file and from a CommonJS file. Natively Bun 1.4.5 resolves a package root with no exports map by its
+// `main` field, never its `module` field. R1's seventh difference: where such a package has both `module` and
+// `main`, a static import or a literal import() of its root in a graph file loads `module`, or `main` where the
+// `module` file does not exist. Every other reach follows native: a computed import(), require,
+// require.resolve, createRequire and import.meta.resolve, a subpath import, and a package with an exports map.
+// Each file of a package exports a marker that names it; a reach records the marker it loads, or the path it
+// resolves relative to the fixture root. Every expected value is the native twin's: the same files imported
+// in an isolated child with no Bun plugin.
+describe("H2 package module field", () => {
+	interface ModuleFieldCell {
+		readonly title: string;
+		/** What every reach names: a package root, or a file below it. */
+		readonly specifier: string;
+		/** The package's manifest beside its name and version. */
+		readonly manifest: Readonly<Record<string, unknown>>;
+		/** The package's files; each exports a marker that names it. */
+		readonly files: readonly string[];
+	}
+	const moduleFieldCells: Readonly<Record<string, ModuleFieldCell>> = {
+		base: {
+			title: "a static import and each literal import() of a package root with no exports map, a module and a main field load module, where native loads main, and every other reach is native's",
+			specifier: "base",
+			manifest: { main: "main.cjs", module: "module.mjs" },
+			files: ["main.cjs", "module.mjs"],
+		},
+		"exports-map": {
+			title: "a package with module, main and an exports map resolves every reach as native, by its import and require conditions",
+			specifier: "mapped",
+			manifest: {
+				main: "main.cjs",
+				module: "module.mjs",
+				exports: { ".": { import: "./import.mjs", require: "./require.cjs" } },
+			},
+			files: ["main.cjs", "module.mjs", "import.mjs", "require.cjs"],
+		},
+		"main-only": {
+			title: "a package with main and no module resolves every reach as native",
+			specifier: "mainonly",
+			manifest: { main: "main.cjs" },
+			files: ["main.cjs"],
+		},
+		"missing-module": {
+			title: "a package whose module file does not exist resolves every reach to main, as native",
+			specifier: "missing",
+			manifest: { main: "main.cjs", module: "absent.mjs" },
+			files: ["main.cjs"],
+		},
+		subpath: {
+			title: "a subpath import below a package with module and main resolves every reach as native",
+			specifier: "base/sub.cjs",
+			manifest: { main: "main.cjs", module: "module.mjs" },
+			files: ["main.cjs", "module.mjs", "sub.cjs"],
+		},
+	};
+	/** The base package's reaches that R1's seventh difference points at its `module` target. */
+	const moduleReaches: readonly string[] = ["static", "esLiteral", "cjsLiteral"];
+	/** One copy's reaches with those of R1's seventh difference set aside. */
+	function withoutModuleReaches(facts: Mod): Mod {
+		return Object.fromEntries(Object.entries(facts).filter(([reach]) => !moduleReaches.includes(reach)));
+	}
+	/**
+	 * The extension, its CommonJS file and the dependency. The ES entry's reaches and the CommonJS file's
+	 * reaches each give a marker or a resolved path; a reach that throws gives its error's class.
+	 */
+	function moduleFieldFiles(name: string, cell: ModuleFieldCell): Record<string, string> {
+		const packageName = cell.specifier.split("/")[0];
+		const specifier = JSON.stringify(cell.specifier);
+		// The same specifier, built when the import runs.
+		const computed = `${JSON.stringify(cell.specifier.split("/"))}.join("/")`;
+		const files: Record<string, string> = {
+			"package.json": pkg(name),
+			[`node_modules/${packageName}/package.json`]: JSON.stringify({
+				name: packageName,
+				version: "1.0.0",
+				...cell.manifest,
+			}),
+			"e.mjs": [
+				`import { marker } from ${specifier};`,
+				'import cjsReaches from "./c.cjs";',
+				"const root = import.meta.dir;",
+				"const relative = value => {",
+				'\tconst file = String(value).startsWith("file:") ? decodeURIComponent(new URL(value).pathname) : String(value).split("?")[0];',
+				'\treturn file.startsWith(root + "/") ? file.slice(root.length + 1) : file;',
+				"};",
+				"const settle = async reach => {",
+				"\ttry {",
+				"\t\treturn await reach();",
+				"\t} catch (error) {",
+				'\t\treturn "throws " + (error?.constructor?.name ?? typeof error);',
+				"\t}",
+				"};",
+				"const facts = {",
+				"\tstatic: marker,",
+				`\tesLiteral: await settle(async () => (await import(${specifier})).marker),`,
+				`\tesComputed: await settle(async () => (await import(${computed})).marker),`,
+				`\tmetaResolve: await settle(() => relative(import.meta.resolve(${specifier}))),`,
+				"\t...(await cjsReaches(relative, settle)),",
+				"};",
+				`${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+			"c.cjs": [
+				'const { createRequire } = require("node:module");',
+				"module.exports = async (relative, settle) => ({",
+				`\tcjsLiteral: await settle(async () => (await import(${specifier})).marker),`,
+				`\trequire: await settle(() => require(${specifier}).marker),`,
+				`\trequireResolve: await settle(() => relative(require.resolve(${specifier}))),`,
+				`\tcreateRequire: await settle(() => createRequire(__filename)(${specifier}).marker),`,
+				"});",
+				"",
+			].join("\n"),
+		};
+		for (const file of cell.files) {
+			files[`node_modules/${packageName}/${file}`] = file.endsWith(".cjs")
+				? `module.exports = { marker: ${JSON.stringify(file)} };\n`
+				: `export const marker = ${JSON.stringify(file)};\n`;
+		}
+		return files;
+	}
+	for (const [cellName, cell] of Object.entries(moduleFieldCells))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`C-MODULE-FIELD.${cellName}/${family} ${cell.title}`, async () => {
+				const id = `C-MODULE-FIELD.${cellName}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(moduleFieldFiles(nativeId, cell));
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const [nativeFacts] = loggedFacts(nativeId, "reaches");
+				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+				if (cellName === "base") {
+					const imports = ["static", "esLiteral", "esComputed", "cjsLiteral"];
+					expect(
+						Object.fromEntries(imports.map(reach => [reach, nativeFacts[reach]])),
+						`${id}: setup: each native import of the base package loads its main target`,
+					).toEqual(Object.fromEntries(imports.map(reach => [reach, "main.cjs"])));
+				}
+				const root = await writePackage(moduleFieldFiles(id, cell));
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				const [loaderFacts] = loggedFacts(id, "reaches");
+				assert(isRecord(loaderFacts), `${id}: setup: the load logs its reaches`);
+				console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+				if (cellName !== "base") {
+					expect(loaderFacts, `${id}: each reach gives native's marker or path`).toEqual(nativeFacts);
+					return;
+				}
+				expect(
+					withoutModuleReaches(loaderFacts),
+					`${id}: the computed import(), require, require.resolve, createRequire and import.meta.resolve give native's marker or path`,
+				).toEqual(withoutModuleReaches(nativeFacts));
+				expect(
+					Object.fromEntries(moduleReaches.map(reach => [reach, loaderFacts[reach]])),
+					`${id}: the static import and each literal import() load the module target`,
+				).toEqual(Object.fromEntries(moduleReaches.map(reach => [reach, "module.mjs"])));
+			});
+});

@@ -27,6 +27,9 @@
  * the frozen native observation, and the loader must give the documented exception result.
  * `../fixtures/legacy-pi-native-kind/kind-open-ledger.json` records the original-source kind
  * facts that put each kind-open candidate in the table or keep it at parity.
+ * One parity cell, `NK-HINT-PATH/module-main/js/typeless/E`, imports a package root whose manifest has
+ * `module` and `main` and no exports map. Its comparison with native sets aside only the target that R1's
+ * seventh difference loads, the `module` file where native loads `main`, and asserts that target apart.
  *
  * Children: one per side for each group of `childGroupKey`, so E and R cells of one family
  * and configuration share a child and every entry cell has a child of its own.
@@ -77,6 +80,13 @@ const CHILD_TIMEOUT_MS = 900_000;
 const RUN_TIMEOUT_MS = 3_600_000;
 const FIXTURES = "<fixtures>";
 const MODULE_MAIN_IMPORT = "NK-HINT-PATH/module-main/js/typeless/E";
+/** The namespace of the module-main cell's `module` target, `esm.js`: one `value`, subject.js's empty namespace. */
+const MODULE_TARGET_NAMESPACE: JsonObject = {
+	type: "object",
+	names: ["value"],
+	defaultPresent: false,
+	values: { value: { type: "object", names: [], defaultPresent: false } },
+};
 /** The plan id suffix of a walk-merge cell run in its other walk order. */
 const OTHER_ORDER_SUFFIX = "#other-walk-order";
 const CHILD_PATH = path.join(import.meta.dir, "../fixtures/legacy-pi-native-kind/child.ts");
@@ -526,6 +536,24 @@ function preparationDifferences(cell: NativeCell, loader: SideResult, record: Js
 	return found;
 }
 
+/**
+ * A view of the module-main import cell with only the target of R1's seventh difference set aside:
+ * `target` among the selected files, and its namespace, which `route.mjs` re-exports as `value`.
+ */
+function withoutModuleTarget(view: JsonObject, target: string): JsonObject {
+	const copy: JsonObject = { ...view };
+	if (Array.isArray(view.selectedFiles)) {
+		copy.selectedFiles = view.selectedFiles.filter(
+			file => typeof file !== "string" || !file.endsWith(`/node_modules/dual/${target}`),
+		);
+	}
+	if (isJsonObject(view.value) && isJsonObject(view.value.values)) {
+		const { value: _target, ...values } = view.value.values;
+		copy.value = { ...view.value, values };
+	}
+	return copy;
+}
+
 function verdictOf(cell: NativeCell, run: Run): Verdict {
 	const native = run.native.get(cell.id);
 	const loader = run.loader.get(cell.id);
@@ -542,17 +570,21 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 		found.push("key family: a native record holds a loader key");
 	found.push(...keyFamilyDifferences(cell, loader, "loader"));
 	if (cell.id === MODULE_MAIN_IMPORT) {
-		// These are loaded cache records, not the fixture manifest or a resolver prediction.
-		const selected = ["<cell>/node_modules/dual/main.cjs", "<cell>/node_modules/dual/subject.js", "<cell>/route.mjs"];
-		for (const [label, result] of [
-			["native", native],
-			["native twin", run.native.get(`${cell.id}${TWIN_SUFFIX}`)],
-			["loader", loader],
+		// These are loaded cache records, not the fixture manifest or a resolver prediction. Native loads
+		// dual's `main` target; under R1's seventh difference the loader loads its `module` target.
+		for (const [label, result, target] of [
+			["native", native, "main.cjs"],
+			["loader", loader, "esm.js"],
 		] as const) {
-			const view = result?.record ? cellView(result, result.record) : {};
+			const selected = [
+				`<cell>/node_modules/dual/${target}`,
+				"<cell>/node_modules/dual/subject.js",
+				"<cell>/route.mjs",
+			];
+			const view = result.record ? cellView(result, result.record) : {};
 			differences(selected, view.selectedFiles, `module-main ${label}.selectedFiles`, found);
 		}
-		// Keep the original native observation beside the CommonJS-twin expectation.
+		// Keep the original native observation.
 		differences(
 			[{ event: "body", argumentsType: "undefined" }, { event: "complete" }],
 			native.record.events,
@@ -564,10 +596,20 @@ function verdictOf(cell: NativeCell, run: Run): Verdict {
 		const value = isJsonObject(values.value) ? values.value : {};
 		differences(["default"], value.names, "module-main native.value.values.value.names", found);
 		differences(true, value.defaultPresent, "module-main native.value.values.value.defaultPresent", found);
+		// The loader's `value` is the `module` target's namespace.
+		const loaderNamespace = isJsonObject(loader.record.value) ? loader.record.value : {};
+		const loaderValues = isJsonObject(loaderNamespace.values) ? loaderNamespace.values : {};
+		differences(MODULE_TARGET_NAMESPACE, loaderValues.value, "module-main loader.value.values.value", found);
 	}
 	if (!exception) {
 		const loaderView = comparable(loader.record, [rootReplacement(loader)], keyUse());
-		differences(nativeView, loaderView, "native -> loader", found);
+		if (cell.id === MODULE_MAIN_IMPORT) {
+			// Only the target that R1's seventh difference loads is set aside; it is asserted above.
+			const expected = withoutModuleTarget(nativeView, "main.cjs");
+			differences(expected, withoutModuleTarget(loaderView, "esm.js"), "native -> loader", found);
+		} else {
+			differences(nativeView, loaderView, "native -> loader", found);
+		}
 		return { setup, differences: found };
 	}
 	const frozen = EXCEPTIONS[exception][cell.id];
@@ -1090,6 +1132,20 @@ function conformingRecord(
 		delete record[name];
 		if (source[name] !== undefined) record[name] = source[name];
 	}
+	if (cell.id === MODULE_MAIN_IMPORT) {
+		// A conforming loader loads the `module` target of R1's seventh difference, whose namespace `route.mjs` re-exports.
+		const selected = Array.isArray(record.selectedFiles) ? record.selectedFiles : [];
+		record.selectedFiles = selected
+			.map(file =>
+				typeof file === "string"
+					? file.replace(/\/node_modules\/dual\/main\.cjs$/, "/node_modules/dual/esm.js")
+					: file,
+			)
+			.sort();
+		const namespace = isJsonObject(record.value) ? record.value : {};
+		const values = isJsonObject(namespace.values) ? namespace.values : {};
+		record.value = { ...namespace, values: { ...values, value: MODULE_TARGET_NAMESPACE } };
+	}
 	return withFixtureReads(record, native.record);
 }
 
@@ -1209,15 +1265,15 @@ function observablePlants(baseline: JsonObject): Plant[] {
 	}
 	if (Array.isArray(baseline.selectedFiles)) {
 		const selected = baseline.selectedFiles;
-		const main = selected.find(file => typeof file === "string" && file.endsWith("/node_modules/dual/main.cjs"));
-		if (typeof main === "string") {
-			const esm = main.replace("/main.cjs", "/esm.js");
+		const esm = selected.find(file => typeof file === "string" && file.endsWith("/node_modules/dual/esm.js"));
+		if (typeof esm === "string") {
+			const main = esm.replace("/esm.js", "/main.cjs");
 			plants.push(
-				patchPlant("esm.js selected instead of main.cjs", "loader.selectedFiles", {
-					selectedFiles: selected.map(file => (file === main ? esm : file)).sort(),
+				patchPlant("main.cjs selected instead of esm.js", "loader.selectedFiles", {
+					selectedFiles: selected.map(file => (file === esm ? main : file)).sort(),
 				}),
-				patchPlant("unused esm.js loaded beside main.cjs", "loader.selectedFiles", {
-					selectedFiles: [...selected, esm].sort(),
+				patchPlant("unused main.cjs loaded beside esm.js", "loader.selectedFiles", {
+					selectedFiles: [...selected, main].sort(),
 				}),
 			);
 		}
@@ -1315,8 +1371,8 @@ describe("native-kind cells against native Bun", () => {
 				tableCounts[table] = (tableCounts[table] ?? 0) + 1;
 			}
 			expect(tableCounts).toEqual({
-				"kind-open": 197,
-				parity: 2092,
+				"kind-open": 196,
+				parity: 2093,
 				"walk-merge": 8,
 				"own-entry": 3,
 				preparation: 9,
@@ -1469,7 +1525,7 @@ describe("native-kind comparator negative controls", () => {
 		["RF-MANIFEST/module-repaired/js/module/E-jsonc", "native", ["repaired", "manifestRead", "jsonc"]],
 		["RF-WORKSPACE/nul-ancestor/mjs/typeless/E", "native", ["workspaceScan"]],
 		["NK-ORACLE-ADDITIONAL/import-first-observation/js/typeless/entry", "native-twin", ["first", "second"]],
-		[MODULE_MAIN_IMPORT, "native-twin", ["selectedFiles"]],
+		[MODULE_MAIN_IMPORT, "native", ["selectedFiles"]],
 		["RF-PREP/called/mjs/typeless/entry", "loader", []],
 		["RF-PARSER/duplicate-default/js/typeless/entry", "loader", []],
 	];
