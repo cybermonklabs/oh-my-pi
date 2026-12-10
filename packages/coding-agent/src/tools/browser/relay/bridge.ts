@@ -1903,8 +1903,9 @@ export class RelayBridge {
 					);
 					for (const [index, { tab, consumer }] of offers.entries()) {
 						const outcome = outcomes[index];
-						// Each captured entry decides for itself: an obsolete object, a lost socket, a send that threw or a
-						// superseded attempt gives no authority to retire or offer the target now at its key.
+						// Each captured entry decides for itself: an obsolete object, a lost socket, a send that threw,
+						// an attach that got no answer in time or a superseded attempt gives no authority to retire
+						// or offer the target now at its key.
 						if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) continue;
 						if (
 							!outcome.attached &&
@@ -2559,8 +2560,9 @@ export class RelayBridge {
 			// An obsolete object acts on nothing at its key, and transport loss is no reason to retire anything.
 			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
 			if (!outcome.attached) {
-				// Only this current object's own genuine refusal retires the target. A lost socket, a send that threw, or
-				// an attempt a newer one superseded, cannot turn its failure into authority over its sessions.
+				// Only this current object's own genuine refusal retires the target. A lost socket, a send that threw, an
+				// attach that got no answer in time, or an attempt a newer one superseded, cannot turn its failure into
+				// authority over its sessions.
 				if (
 					!outcome.socketLost &&
 					!outcome.stale &&
@@ -2590,8 +2592,8 @@ export class RelayBridge {
 			const outcome = await this.#attach(tab, auth, consumer);
 			if (this.#tabs.get(tab.tabKey) !== tab || !this.#instances.get(tab.instanceId)?.socket) return;
 			if (!outcome.attached) {
-				// A transport loss, a send that threw or a superseded attempt is not Chrome refusing this current
-				// attachment.
+				// A transport loss, a send that threw, an attach that got no answer in time or a superseded attempt is
+				// not Chrome refusing this current attachment.
 				if (
 					!outcome.socketLost &&
 					!outcome.stale &&
@@ -3237,7 +3239,7 @@ export class RelayBridge {
 	 * acquisition. It first waits out this object's release and the key's committed detach, and after each wait checks
 	 * the operation's original socket, run, removal and object before any shortcut, join or RPC. A failure says why:
 	 * Chrome refused, the original socket was lost (its first cause), the authority went stale, or the socket threw on
-	 * sending the attach frame, which records no refusal.
+	 * sending the attach frame or the attach got no answer in time, which records no refusal.
 	 */
 	async #attach(
 		tab: TabState,
