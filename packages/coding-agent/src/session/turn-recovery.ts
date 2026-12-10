@@ -61,6 +61,7 @@ import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-
 import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
 import { isModelCooldownHold } from "./model-cooldown-guard";
 import {
+	type CappedRoute,
 	ModelCooldownError,
 	type ModelRouter,
 	noRouteStop,
@@ -2597,10 +2598,11 @@ export class TurnRecovery {
 	 * Follows a route the run's hook installed in place of the one before (`from`): while the session
 	 * serves on a route other than its requested model, its turns are fallback-routed; the move is noted
 	 * for `retry.fallbackNotice` and announced as `retry_fallback_applied`, with the failure the record site
-	 * recorded as its reason, else why the router passed over the routes before `to` (`passedOver`). A run
-	 * back on the requested model ends the fallback. A refusal credit the walk queued for `to` stays only
-	 * while the run sends the request surface (system prompt, tools) it was refused with (`surfaceKept`,
-	 * read after the event's listeners ran: one may rebuild the prompt).
+	 * recorded as its reason, else why the router passed over the routes before `to` (`passedOver`). Each
+	 * other route the effort cap passed over on the way (`capped`) gets its own record. A run back on the
+	 * requested model ends the fallback. A refusal credit the walk queued for `to` stays only while the run
+	 * sends the request surface (system prompt, tools) it was refused with (`surfaceKept`, read after the
+	 * event's listeners ran: one may rebuild the prompt).
 	 */
 	async onRouteInstalled(
 		from: Model,
@@ -2608,10 +2610,11 @@ export class TurnRecovery {
 		requested: Model | undefined,
 		surfaceKept: () => boolean,
 		passedOver?: string,
+		capped?: readonly CappedRoute[],
 	): Promise<void> {
 		this.#runFallback = undefined;
 		try {
-			await this.#announceRouteInstalled(from, to, requested, passedOver);
+			await this.#announceRouteInstalled(from, to, requested, passedOver, capped);
 		} finally {
 			const credit = this.#activeFallbackCreditRedemption;
 			if (credit && (credit.targetSelector !== `${to.provider}/${to.id}` || !surfaceKept())) {
@@ -2625,6 +2628,7 @@ export class TurnRecovery {
 		to: Model,
 		requested: Model | undefined,
 		passedOver: string | undefined,
+		capped: readonly CappedRoute[] | undefined,
 	): Promise<void> {
 		const fromSelector = formatRetryFallbackSelector(from, this.#host.thinkingLevel());
 		const toRoute = formatModelStringWithRouting(to);
@@ -2652,11 +2656,20 @@ export class TurnRecovery {
 		};
 		this.#noteServingChange(fromSelector, from, reason);
 		// The transcript keeps the move, flagged `resolvedModelIsFallback` with its cause, under the fallback role, which a
-		// restore passes over, so the session's default stays the requested model.
+		// restore passes over, so the session's default stays the requested model. Each other model the effort cap passed
+		// over before `to` gets a flagged `effort-cap` entry of its own naming `to`; the one whose pass-over is the move's
+		// cause (the requested model, when the cap passed it over) has the move's entry. The thinking copy follows the
+		// last of them.
 		if (cause) {
 			this.#host.sessionManager.appendModelChange(toRoute, EPHEMERAL_MODEL_CHANGE_ROLE, {
 				fallback: { from: fromSelector, ...cause },
 			});
+			for (const { route, reason: capReason } of capped ?? []) {
+				if (capReason === cause.reason) continue;
+				this.#host.sessionManager.appendModelChange(toRoute, EPHEMERAL_MODEL_CHANGE_ROLE, {
+					fallback: { from: route, trigger: "effort-cap", reason: capReason },
+				});
+			}
 			this.#repeatThinkingAfterMove();
 		}
 		await this.#host.emitSessionEvent({
@@ -2675,10 +2688,15 @@ export class TurnRecovery {
 	 * announced from the requested model as `retry_fallback_applied`, and a route that is the requested model ends
 	 * any fallback.
 	 */
-	async onRouteKept(route: Model, requested: Model | undefined, passedOver?: string): Promise<void> {
+	async onRouteKept(
+		route: Model,
+		requested: Model | undefined,
+		passedOver?: string,
+		capped?: readonly CappedRoute[],
+	): Promise<void> {
 		this.#runFallback = undefined;
 		if (requested && formatModelStringWithRouting(route) !== formatModelStringWithRouting(requested)) {
-			if (!this.#fallbackRouted) await this.#announceRouteInstalled(requested, route, requested, passedOver);
+			if (!this.#fallbackRouted) await this.#announceRouteInstalled(requested, route, requested, passedOver, capped);
 			return;
 		}
 		const returning = this.#fallbackRouted;
@@ -2700,11 +2718,12 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Repeats the session's thinking level right after a recorded move. A restore takes the thinking entry that
-	 * directly follows a move as the fallback's own level and undoes it (`buildSessionContext`): a fallback that
-	 * set its own level recorded it there. The router sets a fallback's effort on the agent alone, so without this
-	 * entry the change a person makes next, with nothing between, would be the one undone. The entry repeats the
-	 * newest thinking entry, so undoing it changes nothing; a branch with none has nothing a restore would undo.
+	 * Repeats the session's thinking level right after a recorded move. A restore reads a thinking entry that directly
+	 * follows a flagged move as the fallback's own level, which an older build's fallback recorded there, and restores
+	 * the newest level no fallback set (`buildSessionContext`). A transcript carries no other sign of who wrote that
+	 * slot, and the router sets a fallback's effort on the agent alone, so without this entry the change a person makes
+	 * next, with nothing between, would be read as the fallback's and dropped. The entry repeats the newest thinking
+	 * entry, so reading it as a fallback's changes nothing; a branch with none has nothing a restore would undo.
 	 */
 	#repeatThinkingAfterMove(): void {
 		const branch = this.#host.sessionManager.getBranchView();

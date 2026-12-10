@@ -442,10 +442,13 @@ export function buildSessionContext(
 	let hasExplicitDefaultModel = false;
 	// A retry-fallback hop is ephemeral: resume and revival restore the
 	// pre-fallback model, so the thinking level the hop applied (a chain entry's
-	// `:level` suffix) must not outlive it either. Snapshot the level in effect
-	// before the first hop; it wins unless a later change (user pick, restore,
-	// non-fallback model switch) superseded the hop's own entry.
-	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	// `:level` suffix, recorded as the `thinking_level_change` that directly
+	// follows the hop's flagged `model_change`) must not outlive it either. When
+	// the newest thinking entry is such a hop's own level, the level restored is
+	// the newest one anything other than a hop set: a person's pick between two
+	// hops, a restore, or the level in effect when a model change that is no hop
+	// (a person's switch, a promotion, a return) accepted it.
+	let restorableThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
 	let thinkingFromFallbackHop = false;
 	let hasThinkingEntry = false;
 	let previous: SessionEntry | undefined;
@@ -456,11 +459,12 @@ export function buildSessionContext(
 			configuredThinkingLevel = entry.configured ?? entry.thinkingLevel ?? undefined;
 			hasThinkingEntry = true;
 			thinkingFromFallbackHop = previous?.type === "model_change" && previous.resolvedModelIsFallback === true;
+			if (!thinkingFromFallbackHop) {
+				restorableThinking = { thinkingLevel, configured: configuredThinkingLevel };
+			}
 		} else if (entry.type === "model_change") {
 			if (entry.resolvedModelIsFallback !== true) {
-				preFallbackThinking = undefined;
-			} else if (!preFallbackThinking && hasThinkingEntry) {
-				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
+				restorableThinking = hasThinkingEntry ? { thinkingLevel, configured: configuredThinkingLevel } : undefined;
 			}
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
@@ -496,9 +500,9 @@ export function buildSessionContext(
 		}
 		previous = entry;
 	}
-	if (preFallbackThinking && thinkingFromFallbackHop) {
-		thinkingLevel = preFallbackThinking.thinkingLevel;
-		configuredThinkingLevel = preFallbackThinking.configured;
+	if (restorableThinking && thinkingFromFallbackHop) {
+		thinkingLevel = restorableThinking.thinkingLevel;
+		configuredThinkingLevel = restorableThinking.configured;
 	}
 
 	if (options?.model && !options.transcript) {

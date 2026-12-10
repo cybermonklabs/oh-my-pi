@@ -1,10 +1,12 @@
 /**
  * The transcript's record of the router's moves: each move onto a fallback writes a `model_change` flagged
- * `resolvedModelIsFallback` under the fallback role with its cause (`fallback: { from, trigger, reason }`), and a
+ * `resolvedModelIsFallback` under the fallback role with its cause (`fallback: { from, trigger, reason }`), each other
+ * model the effort cap passed over on the way writes one flagged `effort-cap` entry naming the same route, and a
  * run back on the requested model writes an unflagged entry under the same role, marked `fallbackReturn`. A restore
- * passes over both and nothing else, so a session that moved to a fallback and stopped resumes on its requested
- * model (a configured one or a session-local pick) at its thinking level, while a context promotion, which writes
- * the fallback role unflagged and unmarked, still restores the default as before.
+ * passes over these fallback-role records and nothing else, so a session that moved to a fallback and stopped resumes
+ * on its requested model (a configured one or a session-local pick) at the newest thinking level no fallback set,
+ * while a context promotion, which writes the fallback role unflagged and unmarked, still restores the default as
+ * before, and a flagged entry of another role is read as before.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -25,6 +27,7 @@ import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-coding-agent/thinking/l
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import {
+	HOUR_MS,
 	OK,
 	OPUS_ROUTE,
 	OVERLOADED,
@@ -38,7 +41,16 @@ import {
 	useRouteRows,
 } from "./helpers/model-route-rows";
 
-const rows = useRouteRows({ name: "model-route-fallback-record" });
+const S46_ROUTE = "anthropic/claude-sonnet-4-6";
+
+/** Claude Sonnet 4.6 with no effort under xhigh, so an effort cap of low passes it over as it does DeepSeek V4 Pro. */
+const XHIGH_FLOOR_YML = `  anthropic:
+    modelOverrides:
+      claude-sonnet-4-6:
+        thinking: {mode: anthropic-adaptive, efforts: [xhigh, max]}
+`;
+
+const rows = useRouteRows({ name: "model-route-fallback-record", extraYml: XHIGH_FLOOR_YML });
 
 const SONNET = getBundledModel("anthropic", "claude-sonnet-4-5");
 const MINI = getBundledModel("openai", "gpt-4o-mini");
@@ -238,11 +250,13 @@ describe("the transcript's record of the router's moves", () => {
 
 		const answer = await router.choose({ candidates: [requested, fallback], ceiling: Effort.Low });
 
+		const reason = capReason(routeOf(deepseek), Effort.Low);
 		expect(answer).toEqual({
 			kind: "model",
 			candidate: fallback,
 			apiKey: key,
-			passedOver: capReason(routeOf(deepseek), Effort.Low),
+			passedOver: reason,
+			capped: [{ route: routeOf(deepseek), reason }],
 		});
 	});
 });
@@ -309,6 +323,102 @@ describe("the effort cap", () => {
 		expect(await scanned(sessionManager, "CapAfterReturn")).toMatchObject({
 			resolvedModel: routeOf(deepseek),
 			resolvedModelIsFallback: false,
+		});
+	});
+
+	it("two models the cap passes over before a fallback serves write two effort-cap entries naming the fallback, then one return", async () => {
+		const deepseek = rows.model(DEEPSEEK.provider, DEEPSEEK.id);
+		const sonnet46 = rows.model("anthropic", "claude-sonnet-4-6");
+		expect(routeOf(sonnet46)).toBe(S46_ROUTE);
+		expect(modelSupportsEffortCeiling(deepseek, Effort.Low)).toBe(false);
+		expect(modelSupportsEffortCeiling(sonnet46, Effort.Low)).toBe(false);
+		let capped = true;
+		const { live, requests, sessionManager } = rows.session({
+			model: deepseek,
+			chains: { [routeOf(deepseek)]: [S46_ROUTE, SOL_ROUTE] },
+			sessionManager: fileSession(),
+			extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: () => (capped ? Effort.Low : undefined) },
+			answer: () => OK,
+		});
+
+		await turn(live, "DeepSeek and Sonnet 4.6 are above the cap");
+
+		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+		const moved = modelChanges(sessionManager);
+		expect(moved).toHaveLength(2);
+		// The move: from the requested model, whose pass-over for the cap is its cause.
+		expect(moved[0]).toMatchObject({
+			model: SOL_ROUTE,
+			role: EPHEMERAL_MODEL_CHANGE_ROLE,
+			resolvedModelIsFallback: true,
+			fallback: { trigger: "effort-cap", reason: capReason(routeOf(deepseek), Effort.Low) },
+		});
+		expect(moved[0]?.fallback?.from.startsWith(routeOf(deepseek))).toBe(true);
+		// The other model the cap passed over: its own entry, naming the route that serves.
+		expect(moved[1]).toMatchObject({
+			model: SOL_ROUTE,
+			role: EPHEMERAL_MODEL_CHANGE_ROLE,
+			resolvedModelIsFallback: true,
+			fallback: { from: S46_ROUTE, trigger: "effort-cap", reason: capReason(S46_ROUTE, Effort.Low) },
+		});
+		expect(await scanned(sessionManager, "TwoCappedWhileServing")).toMatchObject({
+			resolvedModel: SOL_ROUTE,
+			resolvedModelIsFallback: true,
+		});
+
+		capped = false;
+		await turn(live, "The cap is lifted");
+
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, routeOf(deepseek)]);
+		const changes = modelChanges(sessionManager);
+		expect(changes).toHaveLength(3);
+		expect(changes[2]).toMatchObject({
+			model: routeOf(deepseek),
+			role: EPHEMERAL_MODEL_CHANGE_ROLE,
+			resolvedModelIsFallback: false,
+			fallbackReturn: true,
+		});
+		expect(changes[2]?.fallback).toBeUndefined();
+		expect(await scanned(sessionManager, "TwoCappedAfterReturn")).toMatchObject({
+			resolvedModel: routeOf(deepseek),
+			resolvedModelIsFallback: false,
+		});
+	});
+
+	it("a requested model passed over for a cooldown and a later model passed over for the cap write the move with the cooldown's cause and one effort-cap entry", async () => {
+		const sonnet46 = rows.model("anthropic", "claude-sonnet-4-6");
+		expect(routeOf(sonnet46)).toBe(S46_ROUTE);
+		expect(modelSupportsEffortCeiling(sonnet46, Effort.Low)).toBe(false);
+		rows.registry.suppressSelector(OPUS_ROUTE, Date.now() + HOUR_MS, "overloaded");
+		const { live, requests, sessionManager } = rows.session({
+			model: rows.opus,
+			chains: { [OPUS_ROUTE]: [S46_ROUTE, SOL_ROUTE] },
+			extra: {
+				thinkingLevel: Effort.Low,
+				// The cap holds Sonnet 4.6 alone.
+				thinkingLevelCeiling: model =>
+					model !== undefined && routeOf(model) === S46_ROUTE ? Effort.Low : undefined,
+			},
+			answer: () => OK,
+		});
+
+		await turn(live, "Opus cools, and Sonnet 4.6 is above the cap");
+
+		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
+		const changes = modelChanges(sessionManager);
+		expect(changes).toHaveLength(2);
+		expect(changes[0]).toMatchObject({
+			model: SOL_ROUTE,
+			role: EPHEMERAL_MODEL_CHANGE_ROLE,
+			resolvedModelIsFallback: true,
+			fallback: { trigger: "request-error", reason: `${OPUS_ROUTE} cools (overloaded)` },
+		});
+		expect(changes[0]?.fallback?.from.startsWith(OPUS_ROUTE)).toBe(true);
+		expect(changes[1]).toMatchObject({
+			model: SOL_ROUTE,
+			role: EPHEMERAL_MODEL_CHANGE_ROLE,
+			resolvedModelIsFallback: true,
+			fallback: { from: S46_ROUTE, trigger: "effort-cap", reason: capReason(S46_ROUTE, Effort.Low) },
 		});
 	});
 });
@@ -488,5 +598,89 @@ describe("a session that moved to a fallback and stopped", () => {
 		expect(resumed.live.configuredThinkingLevel()).toBe(Effort.Low);
 		const requested = requestedOf(resumed.live);
 		expect(requested && routeOf(requested)).toBe(OPUS_ROUTE);
+	});
+
+	it("a level a person sets between two moves survives the resume", async () => {
+		const settings = {
+			modelRoles: { default: OPUS_ROUTE },
+			"retry.maxRetries": 0,
+			"retry.fallbackChains": { default: [SOL_ROUTE, MINI_ROUTE] },
+		};
+		const started: { session?: RowSession } = {};
+		let picked = false;
+		const first = await rows.start({ sessionManager: fileSession(), thinkingLevel: Effort.High }, settings, model => {
+			if (routeOf(model) === OPUS_ROUTE) return OVERLOADED;
+			if (routeOf(model) === SOL_ROUTE) {
+				// The person's change lands while Sol's request runs, after the first move's record; Sol then fails too.
+				if (!picked) {
+					picked = true;
+					started.session?.live.setThinkingLevel(Effort.Low);
+				}
+				return OVERLOADED;
+			}
+			return OK;
+		});
+		started.session = first;
+
+		await turn(first.live, "Fail on Opus, change the level on Sol, fail on Sol, stop on Mini");
+
+		expect(routesOf(first.requests)).toEqual([OPUS_ROUTE, SOL_ROUTE, MINI_ROUTE]);
+		expect(moves(first.sessionManager)).toEqual([SOL_ROUTE, MINI_ROUTE]);
+		expect(first.live.configuredThinkingLevel()).toBe(Effort.Low);
+
+		const resumed = await resumeOf(first, settings);
+
+		expect(resumed.live.configuredThinkingLevel()).toBe(Effort.Low);
+		const requested = requestedOf(resumed.live);
+		expect(requested && routeOf(requested)).toBe(OPUS_ROUTE);
+	});
+
+	it("a transcript an older build wrote, whose two moves each record the fallback's own level, resumes at the level from before the moves", async () => {
+		// Each hop records its fallback, then the level its chain entry named; no person changed the level.
+		const sessionManager = fileSession();
+		sessionManager.appendModelChange(OPUS_ROUTE);
+		sessionManager.appendThinkingLevelChange(Effort.High, Effort.High);
+		sessionManager.appendModelChange(SOL_ROUTE, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: `${OPUS_ROUTE}:high`, trigger: "request-error", reason: "503 Service Unavailable" },
+		});
+		sessionManager.appendThinkingLevelChange(Effort.Medium, Effort.Medium);
+		sessionManager.appendModelChange(MINI_ROUTE, EPHEMERAL_MODEL_CHANGE_ROLE, {
+			fallback: { from: `${SOL_ROUTE}:medium`, trigger: "request-error", reason: "503 Service Unavailable" },
+		});
+		sessionManager.appendThinkingLevelChange(Effort.Low, Effort.Low);
+		sessionManager.appendMessage({ role: "user", content: "Work on the fallback", timestamp: Date.now() });
+		sessionManager.appendMessage(reply(MINI, "Worked", 10));
+		await sessionManager.flush();
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+
+		const resumed = await rows.start(
+			{ sessionManager: await SessionManager.open(file) },
+			{ modelRoles: { default: OPUS_ROUTE } },
+		);
+
+		expect(resumed.live.configuredThinkingLevel()).toBe(Effort.High);
+		const requested = requestedOf(resumed.live);
+		expect(requested && routeOf(requested)).toBe(OPUS_ROUTE);
+	});
+});
+
+describe("a flagged entry of another role", () => {
+	it("is no router record: neither the role lookup nor the session-local lookup passes over it", () => {
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendModelChange(OPUS_ROUTE);
+		sessionManager.appendModelChange(SOL_ROUTE, "temporary");
+		// An older build's startup replacement, flagged under the role the session was started for.
+		sessionManager.appendModelChange(MINI_ROUTE, "smol", {
+			fallback: { from: SOL_ROUTE, trigger: "model-unavailable" },
+		});
+		expect(modelChanges(sessionManager).at(-1)).toMatchObject({
+			model: MINI_ROUTE,
+			role: "smol",
+			resolvedModelIsFallback: true,
+		});
+
+		expect(sessionManager.getLastModelChangeRole({ skipRouterMoves: true })).toBe("smol");
+		expect(sessionManager.getSessionLocalModelChange()).toBeUndefined();
 	});
 });

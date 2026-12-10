@@ -476,6 +476,7 @@ import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateAp
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
 import {
+	type CappedRoute,
 	keylessServing,
 	ModelCooldownError,
 	ModelRouter,
@@ -1383,8 +1384,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#routeStopped = false;
 	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
 	#routeFromEditMode: EditModeSetting | undefined;
-	/** Why the run's hook passed over the routes before the one it chose: the route change's reason. */
-	#routePassReason: string | undefined;
+	/**
+	 * Why the run's hook passed over the routes before the one it chose (the route change's reason), and each route the
+	 * effort cap passed over on the way (each gets its own record).
+	 */
+	#routePass: { passedOver?: string; capped?: readonly CappedRoute[] } | undefined;
 	/**
 	 * Set when a choice the run made (prewalk's or plan-yolo's hand-off, a context promotion, a return to the requested
 	 * model) ends it at a turn boundary ({@link #continueInNewRun}): the continuation's source, so the next run's hook
@@ -5057,7 +5061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#runRouteRevision = this.#modelSelectionRevision;
 			switch (answer.kind) {
 				case "model":
-					this.#routePassReason = answer.passedOver;
+					this.#routePass = { passedOver: answer.passedOver, capped: answer.capped };
 					return this.#routeChoice(answer.candidate, serving);
 				case "wait":
 					return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
@@ -5066,7 +5070,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				case "none": {
 					const keyless = keylessServing(answer.keyless, [requested]);
 					if (keyless) {
-						this.#routePassReason = answer.passedOver;
+						this.#routePass = { passedOver: answer.passedOver, capped: answer.capped };
 						return this.#routeChoice(keyless, serving);
 					}
 					const ceiling = this.#models.thinkingLevelCeilingFor(requested);
@@ -5117,9 +5121,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const level = this.#candidateLevel(candidate);
 		const effort = { thinkingLevel: toReasoningEffort(level), disableReasoning: shouldDisableReasoning(level) };
 		if (formatModelStringWithRouting(candidate.model) === formatModelStringWithRouting(serving)) {
-			const passedOver = this.#routePassReason;
-			this.#routePassReason = undefined;
-			await this.#recovery.onRouteKept(serving, this.#requestedModel, passedOver);
+			const pass = this.#routePass;
+			this.#routePass = undefined;
+			await this.#recovery.onRouteKept(serving, this.#requestedModel, pass?.passedOver, pass?.capped);
 			const { thinkingLevel, disableReasoning } = this.agent.state;
 			const kept = thinkingLevel === effort.thinkingLevel && disableReasoning === effort.disableReasoning;
 			return kept ? { model: serving } : { model: serving, ...effort };
@@ -5147,8 +5151,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}): Promise<AgentRouteStop | undefined> {
 		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
 		this.#routeFromEditMode = undefined;
-		const passedOver = this.#routePassReason;
-		this.#routePassReason = undefined;
+		const pass = this.#routePass;
+		this.#routePass = undefined;
 		const toRoute = formatModelStringWithRouting(to);
 		const toRequested =
 			this.#requestedModel !== undefined && toRoute === formatModelStringWithRouting(this.#requestedModel);
@@ -5169,7 +5173,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				tools.every((tool, index) => tool === previousTools[index])
 			);
 		};
-		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
+		await this.#recovery.onRouteInstalled(
+			from,
+			to,
+			this.#requestedModel,
+			surfaceKept,
+			pass?.passedOver,
+			pass?.capped,
+		);
 		if (signal.aborted) return undefined;
 		if (await this.#maintenance.fitContextToRoute(to)) {
 			if (signal.aborted) return undefined;

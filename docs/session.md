@@ -349,6 +349,15 @@ Anonymized exports keep `from` with the same model-identity rule as `model`,
 keep `trigger`, and redact `reason` like `errorMessage`, since a provider error
 can echo request content.
 
+A move records one such entry, from the model the route left to the route that
+serves, with its cause: the failed request, else why the router passed over the
+first candidate it passed over (normally the requested model). Each other model
+the effort cap passed over before that route gets a flagged entry of its own,
+under the same role and naming the same route, with `trigger` `effort-cap`,
+`from` that model and a `reason` naming the cap and that model. When the cap
+passed over the requested model, the move's entry is its entry, so a move past
+one capped model writes one entry.
+
 When the run's route goes back to the requested model after such a move, the
 transcript records the return as an entry under the same `fallback` role,
 without the flag and without `fallback`, naming the requested model and marked
@@ -366,19 +375,24 @@ without the flag and without `fallback`, naming the requested model and marked
 
 A context promotion also writes the `fallback` role unflagged, but never
 `fallbackReturn`. Model restoration (a resume, a session switch, a revived
-subagent) passes over the router's records, the flagged move and the marked
-return, and nothing else: it restores what the requested model's own entry
-names, so a session-local pick (`temporary`, a prewalk hand-off) outlives a move
-and its return, and a promotion restores the configured default as before. A
-reader of the newest entry (the Agent Hub's model of a transcript in which no
-turn produced output) names the requested model after the return, not the
-fallback.
+subagent) passes over the router's records under the `fallback` role, the
+flagged moves and the marked return, and nothing else: it restores what the
+requested model's own entry names, so a session-local pick (`temporary`, a
+prewalk hand-off) outlives a move and its return, and a promotion restores the
+configured default as before. A flagged entry under another role (a startup
+replacement an older build wrote under the role it started) is no router
+record, and restoration reads it as before. A reader of the newest entry (the
+Agent Hub's model of a transcript in which no turn produced output) names the
+requested model after the return, not the fallback.
 
-Restoration also undoes the `thinking_level_change` that directly follows a
-move, as the level a fallback set for itself. The router sets a fallback's
-effort on the agent alone, so right after each move it repeats the session's
-newest thinking entry; undoing that copy leaves the level as it was, and a
-person's change made next is kept.
+Restoration also undoes a fallback's own thinking level. When the newest
+`thinking_level_change` directly follows a flagged move, as the level a
+fallback set for itself, the session restores the newest level that anything
+other than a fallback set: a person's change, one made between two moves
+included, or the level in effect at a model change that is no move. The router
+sets a fallback's effort on the agent alone, so right after each move it repeats
+the session's newest thinking entry; a person's change made next then does not
+directly follow the move, and is kept.
 
 ### `service_tier_change`
 
