@@ -21,6 +21,7 @@ import {
 	resolveSoftRequestBudget,
 	runSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -62,6 +63,14 @@ function assistantText(text: string, stopReason: "stop" | "aborted" = "stop") {
 	return { role: "assistant" as const, content: [{ type: "text" as const, text }], stopReason };
 }
 
+/**
+ * The session manager the executor built for a mock session. A real
+ * `AgentSession` closes the manager it was built with when it disposes, which
+ * gives up that journal's ownership lease; the mock has to do the same or the
+ * parked transcript stays claimed by this process.
+ */
+const mockOwnedManagers = new WeakMap<AgentSession, SessionManager>();
+
 function createMockSession(
 	onPrompt: (params: {
 		promptIndex: number;
@@ -76,6 +85,7 @@ function createMockSession(
 	const sentUserMessages: MockSessionHandle["sentUserMessages"] = [];
 	let abortCount = 0;
 	let disposeCount = 0;
+	const disposers: Array<() => void> = [];
 	let promptIndex = 0;
 	let ircWakeTurnObserver:
 		| ((records: CustomMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
@@ -93,6 +103,7 @@ function createMockSession(
 		model: { api: "anthropic-messages" } as never,
 		extensionRunner: undefined as never,
 		sessionManager: { appendSessionInit: () => {} } as never,
+		settings: Settings.isolated(),
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
@@ -161,8 +172,14 @@ function createMockSession(
 			abortCount += 1;
 			await onAbort?.();
 		},
+		// As AgentSession's do: teardowns registered here run when the session is disposed.
+		addDisposer: (dispose: () => void) => {
+			disposers.push(dispose);
+		},
 		dispose: async () => {
 			disposeCount += 1;
+			for (const dispose of disposers.splice(0)) dispose();
+			await mockOwnedManagers.get(session as AgentSession)?.close();
 		},
 	};
 
@@ -179,12 +196,33 @@ function createMockSession(
 }
 
 function mockCreateAgentSession(session: AgentSession) {
-	return vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-		session,
-		extensionsResult: {} as unknown as LoadExtensionsResult,
-		setToolUIContext: () => {},
-		eventBus: new EventBus(),
-	} satisfies CreateAgentSessionResult);
+	return vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+		if (options?.sessionManager) mockOwnedManagers.set(session, options.sessionManager);
+		// As createAgentSession does: the session works on the session manager and settings it was given (its
+		// disposal writes the agent's revive inputs through them), and the agent's registry record takes the
+		// session, the file that manager opened (the file a warm revive of the parked agent reopens) and the
+		// running status: a fresh spawn registers its id, which the run reserved first; a revive attaches the
+		// session to the parked ref it was handed.
+		const sessionManager = options?.sessionManager;
+		if (sessionManager) Object.assign(session, { sessionManager });
+		if (options?.settings) Object.assign(session, { settings: options.settings });
+		const id = options?.agentId;
+		if (id !== undefined && sessionManager) {
+			const registry = AgentRegistry.global();
+			const sessionFile = sessionManager.getSessionFile() ?? null;
+			if (options?.expectedAgentRef === null) {
+				registry.register({ id, displayName: id, kind: "sub", session, sessionFile, status: "running" });
+			} else if (registry.attachSession(id, session, sessionFile)) {
+				registry.setStatus(id, "running");
+			}
+		}
+		return {
+			session,
+			extensionsResult: {} as unknown as LoadExtensionsResult,
+			setToolUIContext: () => {},
+			eventBus: new EventBus(),
+		} satisfies CreateAgentSessionResult;
+	});
 }
 // Use a bundled scout so these runSubprocess tests exercise the built-in
 // ceiling together with a lower task.softRequestBudget setting.
@@ -222,7 +260,8 @@ describe("runSubprocess soft request budget", () => {
 			index: 0,
 			id,
 			settings: Settings.isolated({ "task.softRequestBudget": 2 }),
-			modelRegistry: { refresh: async () => {} } as unknown as ModelRegistry,
+			// Holds no catalog: a park asks it for the model its session ran on, which no test here registers.
+			modelRegistry: { refresh: async () => {}, find: () => undefined } as unknown as ModelRegistry,
 			enableLsp: false,
 			artifactsDir: tempDir.path(),
 			eventBus,
@@ -282,7 +321,6 @@ describe("runSubprocess soft request budget", () => {
 			} as AgentSessionEvent);
 		});
 		const createAgentSessionSpy = mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 		const parentSessionFile = `${tempDir.path()}/parent.jsonl`;
 
 		const result = await runSubprocess({ ...baseOptions(id), sessionFile: parentSessionFile });
@@ -306,10 +344,18 @@ describe("runSubprocess soft request budget", () => {
 		expect(result.exitCode).toBe(0);
 		expect(result.abortReason).toBeUndefined();
 		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
+		// A "completed" result must still say it crossed budget and how to
+		// resume: the parent otherwise has no signal to continue this agent
+		// instead of spawning a successor that rereads its handoff.
+		expect(result.budgetCrossed).toBe(true);
+		expect(result.softRequestBudget).toBe(2);
 		// The agent stays a live, adopted peer.
 		expect(AgentRegistry.global().get(id)?.status).toBe("idle");
 		expect(AgentLifecycleManager.global().has(id)).toBe(true);
 		expect(handle.disposeCalls()).toBe(0);
+		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+		expect(summary).toContain("crossed its soft request budget");
+		expect(summary).toContain(`write agent://${id}`);
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
@@ -355,7 +401,6 @@ describe("runSubprocess soft request budget", () => {
 		});
 		const advisorActive = vi.spyOn(handle.session, "isAdvisorActive");
 		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await runSubprocess({
 			...baseOptions(id, eventBus),
@@ -429,7 +474,6 @@ describe("runSubprocess soft request budget", () => {
 			}
 		});
 		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await runSubprocess(baseOptions(id));
 		expect(result.aborted).toBe(true);
@@ -490,9 +534,12 @@ describe("runSubprocess soft request budget", () => {
 			},
 		);
 		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session, workerSessionFile);
 
-		const result = await runSubprocess({ ...baseOptions(id), signal: controller.signal });
+		const result = await runSubprocess({
+			...baseOptions(id),
+			artifactsDir: path.join(tempDir.path(), "main"),
+			signal: controller.signal,
+		});
 
 		expect(result.aborted).toBe(true);
 		expect(AgentRegistry.global().get(id)).toBeUndefined();
@@ -534,14 +581,17 @@ describe("runSubprocess soft request budget", () => {
 			() => promptStopped.resolve(),
 		);
 		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session, workerSessionFile);
 		const manager = new AsyncJobManager({ maxRunningJobs: 1 });
 		AsyncJobManager.setInstance(manager);
 		manager.register(
 			"task",
 			"shutdown regression",
 			async ({ signal }) => {
-				const result = await runSubprocess({ ...baseOptions(id), signal });
+				const result = await runSubprocess({
+					...baseOptions(id),
+					artifactsDir: path.join(tempDir.path(), "main"),
+					signal,
+				});
 				return result.output;
 			},
 			{ ownerId: "Main", agentId: id },
@@ -596,6 +646,8 @@ describe("runSubprocess soft request budget", () => {
 		let capturedOptions: { subagentEventBus?: EventBus } | undefined;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			capturedOptions = options;
+			// Session creation registers the id, as the SDK does once the run reserved it.
+			registerRunning(id, handle.session);
 			return {
 				session: handle.session,
 				extensionsResult: {} as unknown as LoadExtensionsResult,
@@ -603,7 +655,6 @@ describe("runSubprocess soft request budget", () => {
 				eventBus: new EventBus(),
 			} satisfies CreateAgentSessionResult;
 		});
-		registerRunning(id, handle.session);
 
 		const terminal = waitForTerminal();
 		await runSubprocess(baseOptions(id, sessionBus, treeBus));
@@ -640,6 +691,8 @@ describe("runSubprocess soft request budget", () => {
 			emit({ type: "message_end", message } as unknown as AgentSessionEvent);
 		});
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () => {
+			// Session creation registers the id, as the SDK does once the run reserved it.
+			registerRunning(id, handle.session);
 			return {
 				session: handle.session,
 				extensionsResult: {} as unknown as LoadExtensionsResult,
@@ -647,7 +700,6 @@ describe("runSubprocess soft request budget", () => {
 				eventBus: new EventBus(),
 			} satisfies CreateAgentSessionResult;
 		});
-		registerRunning(id, handle.session);
 
 		await runSubprocess(baseOptions(id, sharedBus, sharedBus));
 		await terminal.promise;
@@ -666,7 +718,6 @@ describe("runSubprocess soft request budget", () => {
 			controller.abort();
 		});
 		mockCreateAgentSession(handle.session);
-		registerRunning(id, handle.session);
 
 		const result = await runSubprocess({ ...baseOptions(id), signal: controller.signal });
 
@@ -702,6 +753,7 @@ describe("runSubprocess soft request budget", () => {
 			softRequestBudget: 2,
 			softRequestBudgetNotice: true,
 			eventBus,
+			storeMaskCwd: "/tmp",
 		});
 
 		const observer = handle.wakeObserver();

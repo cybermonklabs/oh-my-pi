@@ -43,6 +43,66 @@ describe("SessionManager usage statistics", () => {
 		expect(session.buildSessionContext().messages).toEqual([]);
 	});
 
+	it("counts copied assistant, task-result and model usage once, including after a reopen", async () => {
+		using dir = TempDir.createSync("@pi-all-copied-usage-");
+		const session = SessionManager.create(dir.path(), dir.path());
+		try {
+			const parent = session.appendMessage({ role: "user", content: "Task", timestamp: 0 });
+			const usage = { ...modelUsage.usage, premiumRequests: 2 };
+			session.appendMessage({
+				role: "assistant",
+				content: [{ type: "toolCall", id: "task_1", name: "task", arguments: {} }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-haiku-4-5",
+				usage,
+				stopReason: "toolUse",
+				timestamp: 1,
+			});
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: "task_1",
+				toolName: "task",
+				content: [],
+				details: { usage },
+				isError: false,
+				timestamp: 2,
+			});
+			session.appendModelUsage(
+				{ ...modelUsage, usage },
+				{ sessionId: session.getSessionId(), parentId: session.getLeafId() },
+			);
+			const before = session.getUsageStatistics();
+			const originalRows = session.getBranch().slice(1);
+			session.branch(parent);
+			session.appendEntryCopies(originalRows);
+			const firstCopies = session.getBranch().slice(1);
+			session.branch(parent);
+			session.appendEntryCopies(firstCopies);
+			await session.ensureOnDisk();
+			await session.flush();
+			const file = session.getSessionFile();
+			if (!file) throw new Error("Expected the session file");
+			const reopened = await SessionManager.open(file);
+			try {
+				expect(session.getUsageStatistics()).toEqual(before);
+				expect(reopened.getUsageStatistics()).toEqual(before);
+				expect(before).toMatchObject({ input: 33, output: 6, cacheRead: 9, totalTokens: 48, premiumRequests: 6 });
+				expect(before.subagentCost).toBeCloseTo(usage.cost.total);
+				expect(
+					reopened
+						.getBranch()
+						.slice(1)
+						.map(entry => entry.copyOf),
+				).toEqual(originalRows.map(entry => entry.id));
+			} finally {
+				await reopened.close();
+			}
+		} finally {
+			await session.close();
+		}
+	});
+
 	it("records late usage on its initiating branch without moving the active leaf", () => {
 		const session = SessionManager.inMemory();
 		const ownerParent = session.appendMessage({ role: "user", content: "first", timestamp: 1 });
