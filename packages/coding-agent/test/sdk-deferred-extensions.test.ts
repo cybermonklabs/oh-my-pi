@@ -113,11 +113,12 @@ describe("startup-deferred extensions", () => {
 			`pi.on("resources_discover", () => ({ skillPaths: [${JSON.stringify(skillsDir)}] }));`,
 		);
 
-		const loaded = await loadExtensions([contributor], kit.dir.path());
+		const contributorEntry: ExtensionPathEntry = { path: contributor, scope: "explicit" };
+		const loaded = await loadExtensions([contributorEntry], kit.dir.path());
 		await recordStartupVerdicts(storage, loaded.extensions);
 
-		expect(await partitionStartupExtensions(storage, [contributor], kit.dir.path(), "native")).toEqual({
-			eager: [contributor],
+		expect(await partitionStartupExtensions(storage, [contributorEntry], kit.dir.path(), "native")).toEqual({
+			eager: [contributorEntry],
 			deferred: [],
 		});
 	});
@@ -241,8 +242,8 @@ describe("startup-deferred extensions", () => {
 		const eventBus = new EventBus();
 		const session = await kit.start({
 			disableExtensionDiscovery: undefined,
-			preloadedExtensions: await loadExtensions([eager], kit.dir.path(), eventBus),
-			deferredExtensionPaths: [deferred],
+			preloadedExtensions: await loadExtensions([{ path: eager, scope: "explicit" }], kit.dir.path(), eventBus),
+			deferredExtensionPaths: [{ path: deferred, scope: "explicit" }],
 			mergeDiscoveredSkillPaths: true,
 			inheritedHiddenSkillNames: ["deferred-skill"],
 			eventBus,

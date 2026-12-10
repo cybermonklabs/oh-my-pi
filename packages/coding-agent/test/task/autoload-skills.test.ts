@@ -30,7 +30,7 @@ import {
 
 afterEach(() => vi.restoreAllMocks());
 
-function childSession(prompted = () => {}, skills: (forwarded: Skill[]) => Skill[] = () => []) {
+function childSession(prompted = () => {}, skills: (forwarded: readonly Skill[]) => readonly Skill[] = () => []) {
 	const { emit, subscribe } = sessionEvents();
 	const sendCustomMessage = vi.fn<AgentSession["sendCustomMessage"]>(async () => true);
 	const session = {
@@ -329,7 +329,7 @@ it("delivers a skill discovered by a subagent spawned from a session with no ski
 			customToolPaths: [],
 		} as unknown as ToolSession;
 
-		const forwardedSkills: Array<Skill[] | undefined> = [];
+		const forwardedSkills: Array<readonly Skill[] | undefined> = [];
 		const createAgentSession = sdkModule.createAgentSession;
 		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			forwardedSkills.push(options?.skills);

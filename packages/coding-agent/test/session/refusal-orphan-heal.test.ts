@@ -29,9 +29,9 @@ const REFUSAL_MARKER = "STANDIN-REFUSAL-TEXT-d41d8cd98f00";
 
 const FIXTURES = path.join(import.meta.dir, "..", "fixtures", "refusal-orphans");
 const STUCK_SESSIONS = [
-	{ file: "infra-317-implementer.jsonl", storedOrphans: 12, realResults: 3 },
-	{ file: "infra-771-implementer.jsonl", storedOrphans: 11, realResults: 2 },
-	{ file: "infra-839-tester.jsonl", storedOrphans: 5, realResults: 4 },
+	{ file: "implementer-a.jsonl", storedOrphans: 12, realResults: 3 },
+	{ file: "implementer-b.jsonl", storedOrphans: 11, realResults: 2 },
+	{ file: "tester-a.jsonl", storedOrphans: 5, realResults: 4 },
 ];
 
 const usage = {
@@ -302,7 +302,7 @@ describe("stored stuck sessions heal when they are loaded", () => {
 	}
 
 	it("sends nothing of the provider's refusal in the next request", async () => {
-		const entries = await loadFixture("infra-317-implementer.jsonl");
+		const entries = await loadFixture("implementer-a.jsonl");
 		// The stored file still carries it — the fix rewrites no history.
 		expect(JSON.stringify(entries)).toContain(REFUSAL_MARKER);
 
