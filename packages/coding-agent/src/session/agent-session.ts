@@ -414,6 +414,8 @@ import type {
 	AsyncJobInspection,
 	AsyncJobSnapshot,
 	AsyncJobTree,
+	BtwAssistantMessage,
+	BtwUsageOrigin,
 	CommandMetadataChangedListener,
 	ContextUsageBreakdown,
 	DequeuedMessage,
@@ -670,8 +672,10 @@ import { collectSubSessions, type SubSession } from "./sub-sessions";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
+	type HeldChangeBase,
 	isAutomaticForkTrigger,
 	type LivePromptBuild,
+	type ModelUsageEntry,
 	type NewSessionOptions,
 	type PersistedSessionInit,
 	PREWALK_MODEL_CHANGE_ROLE,
@@ -1474,6 +1478,9 @@ interface PersistedMessageKeys {
 
 const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
+
+/** `branchFromBtw` refuses an answer whose billing binding names no row that billed it at this branch point. */
+const BTW_BILLING_MISMATCH = "Cannot branch /btw: the answer's billed side call is not recorded at this branch point";
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
@@ -4629,6 +4636,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
 			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
+			dropPersistedAssistantTurnDurably: message => this.#recovery.dropPersistedAssistantTurnDurably(message),
 			retainTerminalFailure: message => {
 				this.#prunedTerminalFailure = message;
 			},
@@ -10388,7 +10396,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const livePromptBuild = this.#tools.livePromptBuild;
 		if (withheldPromptBuild || livePromptBuild) {
 			const parked = withheldPromptBuild ?? this.#tools.baseSystemPromptState;
-			this.#recordModelCallSystemPrompt(parked.systemPrompt, parked, undefined, livePromptBuild);
+			this.#recordModelCallSystemPrompt(
+				parked.systemPrompt,
+				parked,
+				undefined,
+				livePromptBuild,
+				this.#tools.withheldSettingsBase,
+			);
 		}
 
 		// Event handlers can reopen the append writer while they persist their
@@ -11095,15 +11109,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * revival must replay them. `base` is the prompt a call was built from: for a per-turn override, the base its hook
 	 * was given ({@link SessionTools.baseOfSystemPrompt}), since the revived turn re-runs the hook. Transcripts without
 	 * a `session_init` are left alone. `state.sources` is the ranges of `base`, the committed base's or a withheld
-	 * build's own, never one for the other. `livePromptBuild` is given only as the session parks, while its base keeps
-	 * other bytes in place of its live build (the entry's field of that name); a newer entry a model call appends has
-	 * none.
+	 * build's own, never one for the other. `livePromptBuild` and `heldChangeBase` are given only as the session
+	 * parks: its live instruction texts and the held settings' base. A newer model-call entry has neither.
 	 */
 	#recordModelCallSystemPrompt(
 		base: string[],
 		state: Pick<BaseSystemPromptState, "sources" | "pruneToolDescriptions" | "intentTracing">,
 		items = this.#workPoolYieldItems,
 		livePromptBuild?: LivePromptBuild,
+		heldChangeBase?: HeldChangeBase,
 	): void {
 		const sessionFile = this.sessionManager.getSessionFile();
 		let cached = this.#sessionInit;
@@ -11129,11 +11143,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			items.every(
 				(item, index) => item.id === persistedItems[index]?.id && item.index === persistedItems[index]?.index,
 			) &&
-			(livePromptBuild === undefined || Bun.deepEquals(livePromptBuild, init.livePromptBuild))
+			(livePromptBuild === undefined || Bun.deepEquals(livePromptBuild, init.livePromptBuild)) &&
+			(heldChangeBase === undefined || Bun.deepEquals(heldChangeBase, init.heldChangeBase))
 		) {
 			return;
 		}
-		const { livePromptBuild: _earlierBuild, ...kept } = init;
+		const { livePromptBuild: _earlierBuild, heldChangeBase: _earlierBase, ...kept } = init;
 		cached.init = {
 			...kept,
 			systemPrompt: base,
@@ -11144,6 +11159,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPromptSources: sources ?? (blocksEqual ? init.systemPromptSources : undefined),
 			workPoolYieldItems: items.length > 0 ? [...items] : undefined,
 			...(livePromptBuild ? { livePromptBuild } : undefined),
+			...(heldChangeBase ? { heldChangeBase } : undefined),
 		};
 		this.sessionManager.appendSessionInit(cached.init);
 	}
@@ -19261,10 +19277,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!checkpointState) {
 			return;
 		}
+		// Settle emitted messages before leaving their branch; a result not emitted yet remains a first write.
+		if (turn?.message.role === "assistant") {
+			await this.#waitForSessionMessagePersistence(turn.message);
+			for (const result of turn.toolResults) await this.#waitForSessionMessagePersistence(result);
+		}
 		// The rewound turn's reply is the exploration branch's newest, so these record its prompt and tools.
 		const explorationPromptDigest = this.#tools.recordedPromptDigest();
 		const explorationToolsDigest = this.#tools.recordedToolsDigest();
 		const explorationRequestSwitches = this.#tools.promptRequestSwitchesForReply(turn?.message);
+		const explorationBranch = this.sessionManager.getBranchView();
 		this.#bash.withBranchTransition(() => {
 			try {
 				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
@@ -19301,14 +19323,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				if (calls.length > 0) {
 					const callIds = new Set(calls.map(call => call.id));
+					const appendRetainedMessage = (
+						message: AssistantMessage | ToolResultMessage,
+						original = message,
+					): void => {
+						const key = sessionMessagePersistenceKey(original);
+						const entry = explorationBranch.findLast(
+							entry =>
+								entry.type === "message" &&
+								entry.message.timestamp === original.timestamp &&
+								entry.message.role === original.role &&
+								sessionMessagePersistenceKey(entry.message) === key &&
+								sameMessageContent(entry.message, original),
+						);
+						if (entry?.type === "message") {
+							this.sessionManager.appendEntryCopies([{ ...entry, message }]);
+						} else {
+							this.sessionManager.appendMessage(message);
+						}
+					};
 					// The rewind branch ends at the checkpoint, whose records may predate this reply's.
 					this.#tools.recordPromptDigest(explorationPromptDigest, explorationRequestSwitches);
 					this.#tools.recordToolsDigest(explorationToolsDigest);
-					this.sessionManager.appendMessage(
+					appendRetainedMessage(
 						sanitizeAssistantForReparentedHistory({ ...turn.message, content: calls }),
+						turn.message,
 					);
 					for (const result of siblingResults) {
-						if (callIds.has(result.toolCallId)) this.sessionManager.appendMessage(result);
+						if (callIds.has(result.toolCallId)) appendRetainedMessage(result);
 					}
 				}
 			}
@@ -20024,6 +20066,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return !budgetThinking || shouldDisableReasoning(this.thinkingLevel);
 	}
 
+	/** Bill a side answer immediately without moving the leaf that authorizes its later promotion. */
+	#reportBtwUsage(
+		owner: { sessionId: string; parentId: string | null },
+		message: AssistantMessage,
+	): ModelUsageEntry | undefined {
+		const entryId = this.sessionManager.appendModelUsage(
+			{
+				purpose: "btw",
+				api: message.api,
+				provider: message.provider,
+				model: message.model,
+				usage: message.usage,
+				stopReason: message.stopReason,
+				errorMessage: AIError.errorDisplayText(message),
+				duration: message.duration,
+				ttft: message.ttft,
+				completion: completionRecord(undefined, message),
+			},
+			owner,
+			{
+				preserveActiveLeaf: true,
+				timestamp: Number.isFinite(message.timestamp) ? new Date(message.timestamp).toISOString() : undefined,
+			},
+		);
+		const entry = entryId ? this.sessionManager.getEntry(entryId) : undefined;
+		return entry?.type === "model_usage" ? entry : undefined;
+	}
+
 	/**
 	 * Run a single ephemeral side-channel turn against this session's current
 	 * model + system prompt + history. The main turn's tool catalog is sent
@@ -20137,8 +20207,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const history = args.history && (await this.#prepareSideHistory(args.history, args.signal, model));
 		assertChosenTurnReady();
 		const cacheSessionId = this.sessionId;
+		const usageOwner =
+			args.onUsage === undefined && args.purpose === "btw"
+				? { sessionId: this.sessionManager.getSessionId(), parentId: this.sessionManager.getLeafId() }
+				: undefined;
+		let btwUsage: ModelUsageEntry | undefined;
 		const usageReporter =
-			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
+			args.onUsage ??
+			(usageOwner
+				? (message: AssistantMessage) => {
+						btwUsage = this.#reportBtwUsage(usageOwner, message);
+					}
+				: args.purpose
+					? journalCompletion(this.sessionManager, { purpose: args.purpose })
+					: undefined);
 		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertChosenTurnReady();
@@ -20289,10 +20371,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (args.onTextDelta && replyText.length > emittedReplyText.length) {
 			await args.onTextDelta(replyText.slice(emittedReplyText.length));
 		}
-		const sanitizedMessage: AssistantMessage = {
+		const sanitizedMessage: BtwAssistantMessage = {
 			...assistantMessage,
 			content: assistantMessage.content.filter(block => block.type !== "toolCall"),
 		};
+		if (btwUsage && usageOwner) {
+			sanitizedMessage.btwUsageOrigin = {
+				sessionId: usageOwner.sessionId,
+				entryId: btwUsage.id,
+				parentId: btwUsage.parentId,
+				timestamp: btwUsage.timestamp,
+			};
+		}
 		return {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
@@ -21252,11 +21342,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Promotes a completed /btw answer from the explicitly authorized session and leaf. */
 	async branchFromBtw(
 		question: string,
-		assistantMessage: AssistantMessage,
+		assistantMessage: BtwAssistantMessage,
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
+		const { btwUsageOrigin: binding, ...answer } = assistantMessage;
 		const queued = this.#enterSessionTransition(() =>
 			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
 		);
@@ -21269,6 +21360,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (!leafId || this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
+		}
+		// A bound answer was billed already: promoted only as that call, never as a second paid first write.
+		if (binding !== undefined && !this.#billedBtwUsage(binding, answer, sessionId, leafId)) {
+			throw new Error(BTW_BILLING_MISMATCH);
 		}
 
 		this.#assertIdleForSnapshot("branch /btw");
@@ -21315,6 +21410,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let sessionTransitioned = false;
 		let advisorRecordersDetached = false;
+		let billed: ModelUsageEntry | undefined;
 		// The image drops the session records before the copy, which may sit off the copied path.
 		let imageDrops: ReadonlyMap<string, RecordedImageDrop> | undefined;
 		try {
@@ -21323,6 +21419,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 					throw new Error("Cannot branch /btw: session changed since /btw started");
+				}
+				if (binding !== undefined) {
+					billed = this.#billedBtwUsage(binding, answer, sessionId, leafId);
+					if (!billed) throw new Error(BTW_BILLING_MISMATCH);
 				}
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
@@ -21351,7 +21451,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: "user",
 				timestamp: Date.now(),
 			});
-			this.sessionManager.appendMessage(sanitizeAssistantForReparentedHistory(assistantMessage));
+			const promoted = sanitizeAssistantForReparentedHistory(answer);
+			if (billed) {
+				// Its first conversation row represents the call already billed by this specific side request.
+				this.sessionManager.appendEntryCopies([
+					{
+						type: "message",
+						id: billed.id,
+						parentId: billed.parentId,
+						timestamp: billed.timestamp,
+						runtime: billed.runtime,
+						copyOf: billed.copyOf,
+						message: promoted,
+					},
+				]);
+			} else {
+				this.sessionManager.appendMessage(promoted);
+			}
 			this.#todo.syncFromBranch();
 			this.#scheduledPrompts.reload();
 			this.#syncBranchRegistries();
@@ -21387,6 +21503,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else this.#advisors.reattachRecorderFeeds();
 			}
 		}
+	}
+
+	/**
+	 * The `model_usage` row `binding` names, when it is the row that billed `answer`'s own call on `leafId` of
+	 * journal `sessionId`: a `/btw` row with that id, parent and timestamp, whose provider reply had `answer`'s
+	 * provider, model, usage and time. Nothing is matched without the binding, and nothing approximately.
+	 */
+	#billedBtwUsage(
+		binding: unknown,
+		answer: AssistantMessage,
+		sessionId: string,
+		leafId: string,
+	): ModelUsageEntry | undefined {
+		if (!isRecord(binding)) return undefined;
+		const origin = binding as Partial<Record<keyof BtwUsageOrigin, unknown>>;
+		if (
+			origin.sessionId !== sessionId ||
+			origin.parentId !== leafId ||
+			typeof origin.entryId !== "string" ||
+			typeof origin.timestamp !== "string"
+		) {
+			return undefined;
+		}
+		const entry = this.sessionManager.getEntry(origin.entryId);
+		if (
+			entry?.type !== "model_usage" ||
+			entry.purpose !== "btw" ||
+			entry.parentId !== leafId ||
+			entry.timestamp !== origin.timestamp ||
+			(Number.isFinite(answer.timestamp) && Date.parse(entry.timestamp) !== answer.timestamp) ||
+			entry.api !== answer.api ||
+			entry.provider !== answer.provider ||
+			entry.model !== answer.model ||
+			!Bun.deepEquals(entry.usage, answer.usage)
+		) {
+			return undefined;
+		}
+		return entry;
 	}
 
 	// =========================================================================

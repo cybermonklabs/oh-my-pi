@@ -159,6 +159,11 @@ const SPOTLIGHT_TOGGLE_BACKFILL_KEY = "spotlight_v6_toggle";
 // modified since the first writer of those records. Older cursors remain untouched.
 const ENTRY_PATCH_BACKFILL_KEY = "entry_patch_v1";
 const ENTRY_PATCH_SINCE_MS = Date.parse("2026-11-15T13:34:58Z");
+// Older readers stored marked copies as separate calls. Re-derive affected files once, only with the
+// origin-column migration, so those copies yield to their call's first stored row. No journal carries
+// copyOf before the build that writes it; this floor precedes that build. Older cursors stay put.
+const ORIGIN_BACKFILL_KEY = "messages_origin_v1";
+const ORIGIN_SINCE_MS = Date.parse("2026-12-06T07:53:12Z");
 // Snapcompact compactions are filled by the parser; transcripts ingested before
 // the table existed are re-parsed once. Compaction entries carry `method` and
 // `tokensAfter` only since this date, so older cursors stay put.
@@ -274,13 +279,12 @@ function initializeStatsDatabase(database: Database): void {
 			agent_type TEXT NOT NULL DEFAULT 'main',
 			service_tier TEXT,
 			purpose TEXT,
+			origin TEXT,
 			UNIQUE(session_file, entry_id)
 		);
 
-		-- Fork-guard identity lookups key on (entry_id, timestamp). Time-first
-		-- keeps one transcript's rows in a few neighbouring leaves; entry-first
-		-- scattered every insert, delete and lookup across the whole index. The
-		-- composite also serves every timestamp range scan.
+		-- Time-first keeps one transcript's rows in neighbouring leaves and also serves range scans.
+		-- Logical-origin guards still use this index's timestamp prefix; details retain physical ids.
 		DROP INDEX IF EXISTS idx_messages_timestamp;
 		DROP INDEX IF EXISTS idx_messages_entry_timestamp;
 		CREATE INDEX IF NOT EXISTS idx_messages_timestamp_entry ON messages(timestamp, entry_id);
@@ -523,6 +527,19 @@ function initializeStatsDatabase(database: Database): void {
 		database.run("ALTER TABLE spotlight_calls ADD COLUMN arg_tokens TEXT");
 	}
 	const messageColumns = database.query("PRAGMA table_info(messages)").all() as { name: string }[];
+	// Nullable so older writers can keep inserting rows with their existing column lists.
+	if (!messageColumns.some(column => column.name === "origin")) {
+		database.transaction(() => {
+			database.run("ALTER TABLE messages ADD COLUMN origin TEXT");
+			database.run("UPDATE messages SET origin = entry_id");
+			reparseModifiedSince(database, ORIGIN_BACKFILL_KEY, ORIGIN_SINCE_MS);
+		})();
+	}
+	// Each sync repairs older writers' NULL-origin rows from their journals. Deleted journals keep
+	// their cached usage and remain in this partial index without disturbing other sessions' cursors.
+	database.run(
+		"CREATE INDEX IF NOT EXISTS idx_messages_origin_missing ON messages(session_file) WHERE origin IS NULL",
+	);
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
 		database.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
 	}
@@ -897,7 +914,8 @@ function backfillNoCacheInputCosts(database: Database): void {
  * tables are new), {@link SPOTLIGHT_TOGGLE_BACKFILL_KEY} (the experiment became
  * a toggle), {@link SNAPCOMPACT_COMPACTIONS_BACKFILL_KEY} (the table is new),
  * {@link MODEL_USAGE_PURPOSE_BACKFILL_KEY} (`messages.purpose` is new), and
- * {@link ENTRY_PATCH_BACKFILL_KEY} (stored rows use their entries' patched fields).
+ * {@link ENTRY_PATCH_BACKFILL_KEY} (stored rows use their entries' patched fields), and
+ * {@link ORIGIN_BACKFILL_KEY} (logical call origins), run only by the origin-column migration.
  */
 function reparseModifiedSince(database: Database, key: string, sinceMs: number): void {
 	const row = database.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key);
@@ -1317,8 +1335,25 @@ export function getDataVersion(): number | null {
 	return db.query<{ data_version: number }, []>("PRAGMA data_version").get()?.data_version ?? null;
 }
 
+/**
+ * Drop only the cursors of sessions with older writers' NULL-origin rows, using the partial index.
+ * A readable journal is required to repair them; deleted journals keep their cached rows and are
+ * revisited without invalidating other cursors. Unmarked copies cannot be recognized as copies.
+ * Returns whether a reconciliation replay is pending.
+ */
 export function prepareSessionSync(): boolean {
-	return Boolean(db?.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
+	if (!db) return false;
+	const database = db;
+	const sessions = database
+		.query<{ session_file: string }, []>("SELECT DISTINCT session_file FROM messages WHERE origin IS NULL")
+		.all();
+	if (sessions.length > 0) {
+		const drop = database.query("DELETE FROM file_offsets WHERE session_file = ?");
+		database.transaction(() => {
+			for (const { session_file } of sessions) drop.run(session_file);
+		})();
+	}
+	return Boolean(database.query("SELECT 1 FROM meta WHERE key = 'session_reconciliation'").get());
 }
 
 export function completeSessionSync(reconcile: boolean): void {
@@ -1328,21 +1363,11 @@ export function completeSessionSync(reconcile: boolean): void {
 /**
  * Insert message stats into the database.
  *
- * Forked / branched sessions (see `SessionManager.fork()` and
- * `createBranchedSession()` in `@oh-my-pi/pi-coding-agent`) deep-copy a parent
- * session's entries into a new JSONL — same `entry_id`, `timestamp`, `model`,
- * `provider`, token counts, and `responseId`. The `UNIQUE(session_file,
- * entry_id)` constraint alone keys each row by file, so without the guard
- * below the same provider request would land twice and inflate every
- * aggregate. The {@link ChunkedInsert} fork guard skips inserts whose
- * `(entry_id, timestamp)` already exists under a different `session_file` —
- * first-write-wins across the lineage. Same-file re-syncs still hit the
- * `ON CONFLICT(session_file, entry_id)` upsert below, which re-derives the
- * stored cost (orchestration-aware) and keeps `premium_requests` monotonic, so
- * a forced re-parse repairs historical `premium_requests` and cost fix-ups. It
- * also rewrites the parser-derived `purpose`, `duration` and `ttft`, so a row
- * stored by a build that did not read them from `model_usage` entries is
- * repaired by the same re-parse.
+ * Forks retain physical ids; recovery and rewind copies have new ids with the same logical origin
+ * (`copyOf ?? id`). The first stored row owns `(origin, timestamp)`, including same-file copies.
+ * Its physical identity still permits re-sync upserts of cost, premium requests, credits, purpose
+ * and timings. NULL origins from older writers mean `entry_id`; later reconciliation removes the
+ * second stored row, retaining physical ids for request details and reply links.
  */
 export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 	if (!db) return 0;
@@ -1352,6 +1377,7 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 		columns: [
 			"session_file",
 			"entry_id",
+			"origin",
 			"folder",
 			"model",
 			"provider",
@@ -1379,8 +1405,10 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			"service_tier",
 			"purpose",
 		],
-		identity: ["entry_id", "timestamp"],
+		identity: ["COALESCE(origin, entry_id)", "timestamp"],
+		rowIdentity: "entry_id",
 		upsert: `ON CONFLICT(session_file, entry_id) DO UPDATE SET
+			origin = excluded.origin,
 			duration = excluded.duration,
 			ttft = excluded.ttft,
 			purpose = excluded.purpose,
@@ -1401,12 +1429,14 @@ export function insertMessageStats(stats: Iterable<MessageStatsInput>): number {
 			const noCacheInputCost = calculateNoCacheInputCost(s.provider, s.model, s.usage, s.timestamp) ?? 0;
 			const reportedNano = s.usage.aiu?.nano;
 			const aiuNano = isValidAiuNano(reportedNano) ? reportedNano : null;
+			const origin = s.origin ?? s.entryId;
 			writer.add(
 				s.sessionFile,
-				[s.entryId, s.timestamp],
+				[origin, s.timestamp],
 				[
 					s.sessionFile,
 					s.entryId,
+					origin,
 					s.folder,
 					s.model,
 					s.provider,

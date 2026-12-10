@@ -14,6 +14,7 @@ import type {
 	AssistantRetryRecoveryKind,
 	CodexCompactionContext,
 	Effort,
+	Message,
 	Model,
 	ModelUsageHealth,
 	TextContent,
@@ -1376,9 +1377,20 @@ export class TurnRecovery {
 		);
 	}
 
-	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined> {
-		return this.#dropPersistedAssistantTurn(message);
+	/** Removes a persisted failed assistant turn after its persistence slot settles ({@link discardAssistantTurn}). */
+	async dropPersistedAssistantTurn(message: AssistantMessage): Promise<void> {
+		await this.#host.waitForSessionMessagePersistence(message);
+		this.discardAssistantTurn(message);
+	}
+
+	/**
+	 * Drop the turn with a durable branch marker, followed by the rows kept after it, so it cannot
+	 * resurface on reload even when this terminal recovery appends no successor.
+	 */
+	async dropPersistedAssistantTurnDurably(message: AssistantMessage): Promise<void> {
+		await this.#host.waitForSessionMessagePersistence(message);
+		const dropped = this.#takeOutAssistantTurn(message);
+		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
 	}
 
 	/** Runs recovery compaction and restores the failed turn when no rewrite occurs. */
@@ -1928,20 +1940,23 @@ export class TurnRecovery {
 			// provider usage can anchor the next prompt at the full failed-request size
 			// and re-trigger compaction at the same boundary. Remove every capped
 			// empty output; toolUse orphans still need this for Anthropic history.
-			await this.#dropAssistantTurnDurably(assistantMessage);
+			await this.dropPersistedAssistantTurnDurably(assistantMessage);
 			return "terminal";
 		}
 		// The reparented leaf must be durably persisted before the retry continues:
 		// the loader rebuilds the active branch from the last physical entry, so an
 		// in-memory-only reparent lets the empty stop resurface on reload or after
 		// a mid-retry process kill.
-		await this.#dropAssistantTurnDurably(assistantMessage);
-		this.#host.agent.appendMessage({
+		await this.dropPersistedAssistantTurnDurably(assistantMessage);
+		// Persist the hidden reminder too, as the length-stop retry does, so reopening replays the same prefix.
+		const reminder: Message = {
 			role: "developer",
 			content: [{ type: "text", text: this.#emptyStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
-		});
+		};
+		this.#host.agent.appendMessage(reminder);
+		this.#host.sessionManager.appendMessage(reminder);
 		logger.info("Empty-stop retry scheduled", {
 			attempt: this.#emptyStopRetryCount,
 			maxAttempts: EMPTY_STOP_MAX_RETRIES,
@@ -2103,30 +2118,6 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Drop a recoverable assistant turn from the persisted session branch once a
-	 * recovery path (context promotion or compaction) is committed. Waits for the
-	 * in-flight `message_end` persistence slot first so the branch entry exists
-	 * before we reparent past it. Active context removal is the caller's
-	 * responsibility — recovery paths clear it eagerly so the retry never
-	 * replays the failed turn, while no-recovery paths leave the persisted entry
-	 * (and the user-visible transcript line) in place.
-	 */
-	async #dropPersistedAssistantTurn(assistantMessage: AssistantMessage): Promise<string | undefined> {
-		await this.#host.waitForSessionMessagePersistence(assistantMessage);
-		return this.discardAssistantTurn(assistantMessage);
-	}
-
-	/**
-	 * Drop the failed turn from active context and the persisted branch, then
-	 * durably persist the reparented leaf so the empty stop cannot resurface on
-	 * reload or after a mid-retry process kill.
-	 */
-	async #dropAssistantTurnDurably(assistantMessage: AssistantMessage): Promise<void> {
-		const droppedEntryId = await this.#dropPersistedAssistantTurn(assistantMessage);
-		if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
-	}
-
-	/**
 	 * Drop the failed assistant turn from persisted history, run
 	 * {@link #runAutoCompaction} for an `overflow` / `incomplete` recovery, and
 	 * restore the assistant entry if compaction did not actually commit
@@ -2148,7 +2139,10 @@ export class TurnRecovery {
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		await this.dropPersistedAssistantTurn(assistantMessage);
+		await this.#host.waitForSessionMessagePersistence(assistantMessage);
+		const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
+		const assistantEntry =
+			droppedEntryId === undefined ? undefined : this.#host.sessionManager.getEntry(droppedEntryId);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
 			triggerContextTokens: options.triggerContextTokens,
@@ -2157,13 +2151,19 @@ export class TurnRecovery {
 		});
 		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
-			this.#restoreFailedAssistantTurn(assistantMessage);
+			this.#restoreFailedAssistantTurn(assistantMessage, assistantEntry);
 		}
 		return result;
 	}
 
-	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage): void {
-		if (!isEmptyErrorTurn(assistantMessage)) this.#host.sessionManager.appendMessage(assistantMessage);
+	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage, assistantEntry: SessionEntry | undefined): void {
+		if (!isEmptyErrorTurn(assistantMessage)) {
+			if (assistantEntry?.type === "message") {
+				this.#host.sessionManager.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
+			} else {
+				this.#host.sessionManager.appendMessage(assistantMessage);
+			}
+		}
 		const lastMessage = this.#host.agent.state.messages.at(-1);
 		if (
 			lastMessage?.role === "assistant" &&
@@ -2234,25 +2234,59 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Drop an assistant turn from BOTH the live agent context and the persisted
-	 * session branch (reparenting the leaf to the turn's parent), so a discarded
-	 * turn does not resurface on reload. Used for empty/reasoning-only stops and
-	 * the Gemini header-runaway interrupt, which must not replay a partial,
-	 * loop-fueling thinking block.
+	 * Drop an assistant turn from BOTH the live context and the stored branch, with its tool results,
+	 * wherever it sits. Every other row saved after the turn stays in place: the branch takes copies
+	 * ({@link #takeOutAssistantTurn}), including rows excluded from model context.
 	 */
-	discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
-		this.removeAssistantMessageFromActiveContext(assistantMessage);
-		return this.#branchPastAssistantTurn(assistantMessage);
+	discardAssistantTurn(assistantMessage: AssistantMessage): void {
+		this.#discardAssistantTurn(assistantMessage);
+	}
+
+	#discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
+		const dropped = this.#takeOutAssistantTurn(assistantMessage);
+		if (dropped && dropped.kept.length > 0) this.#host.sessionManager.appendEntryCopies(dropped.kept);
+		return dropped?.entryId;
+	}
+
+	/**
+	 * Remove the turn and its call results, move the branch to its parent, and return the surviving
+	 * rows after it. The caller copies those rows after its branch move or durable discard marker.
+	 */
+	#takeOutAssistantTurn(assistantMessage: AssistantMessage): { entryId: string; kept: SessionEntry[] } | undefined {
+		const callIds = new Set(assistantMessage.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
+		const isTurnResult = (candidate: AgentMessage): boolean =>
+			candidate.role === "toolResult" && callIds.has(candidate.toolCallId);
+		const messages = this.#host.agent.state.messages;
+		const index = messages.findLastIndex(
+			candidate => candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, assistantMessage),
+		);
+		if (index >= 0) {
+			this.#host.agent.replaceMessages(
+				messages.filter((candidate, at) => at < index || (at > index && !isTurnResult(candidate))),
+			);
+		}
+		const branch = this.#host.sessionManager.getBranch();
+		const entryId = this.#branchPastAssistantTurn(assistantMessage);
+		if (entryId === undefined) return undefined;
+		const kept = branch
+			.slice(branch.findIndex(entry => entry.id === entryId) + 1)
+			.filter(entry => entry.type !== "message" || !isTurnResult(entry.message));
+		return { entryId, kept };
 	}
 
 	/** Moves the stored branch to the parent of `assistantMessage`'s entry; returns that entry's id, if stored. */
 	#branchPastAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchEntry = this.#assistantBranchEntry(branch, assistantMessage);
+		const branchEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), assistantMessage);
 		if (!branchEntry) {
 			return undefined;
 		}
-		this.#cutBranchBefore(branch, branch.indexOf(branchEntry));
+		this.#host.withBashBranchTransition(() => {
+			if (branchEntry.parentId === null) {
+				this.#host.sessionManager.resetLeaf();
+			} else {
+				this.#host.sessionManager.branch(branchEntry.parentId);
+			}
+		});
 		return branchEntry.id;
 	}
 

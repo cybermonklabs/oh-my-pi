@@ -286,6 +286,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"id",
 		"parentId",
 		"continuationOf",
+		"copyOf",
 		"forkedAt",
 		"branchOf",
 		"toolCallId",

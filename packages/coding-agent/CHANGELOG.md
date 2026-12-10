@@ -70,6 +70,7 @@
 - `task.namedModelFallback` (default `true`): set it to `false` and a subagent whose model is named by selector (agent `model`, `task.agentModelOverrides`, SDK `modelOverride`) runs only on the models it names, in order, and fails instead of substituting the parent's model on missing credentials or moving to a `retry.fallbackChains`, context promotion or prewalk model; role aliases such as `@task` keep their role's chain
 - `retry.fallbackNotice` (default `false`): with it on, a session whose model changed through a retry fallback, or that returned to its primary, gets one hidden notice naming the model now serving it and why, once a turn on that model has been served; a running session sees it on its next model request
 - A subagent's task result `retryFailure` (now the exported `TaskRetryFailure`) records the error kind (e.g. `usage-limit`) and, when the provider stated it, when the failing account's limit resets (`resetAtMs`)
+- A default `/btw` turn's `runEphemeralTurn`/`runBtwTurn` result carries `assistantMessage.btwUsageOrigin`, the journal row that billed it. `branchFromBtw` checks it, also after the answer was serialized, so the promoted reply counts as that call rather than a second one.
 
 ### Changed
 
@@ -116,6 +117,10 @@
 - Forking a session that strips stale replay metadata now reports the same body-revision change as resuming it.
 - Proxy-backed sessions now report successful response headers to the configured response observer.
 - A successful `todo` retry with deeply nested arguments clears its queued error reminder without overflowing the stack.
+- Recovery and checkpoint-rewind copies retain usage and cache-refresh state without counting the same call twice in journal-wide totals, including repeated copies and forks without the original.
+- Reopening a session keeps notices and other rows saved after a turn that recovery drops, with labels and compaction boundaries still pointing at the retained rows. Empty-stop retry reminders are persisted too.
+- A cold-revived subagent uses its held prompt when every held setting has reverted while it was parked, so its prompt matches the tools and agents its settings allow.
+- A completed `/btw` answer can still be promoted after its side-call usage is recorded, without billing it twice or accepting intervening conversation changes.
 - Context counts follow image omission settings, invalidate incompatible provider-usage anchors, and count the latest answer as the next request replays it; fallback models are judged by their own token counts.
 - Prune and shake leave pre-`/clear` history alone unless a later compaction still sends it, and release cached prefix calls when the conversation ends.
 - Branch-summary budgets include the rendered transcript's framing, app messages and image descriptions.

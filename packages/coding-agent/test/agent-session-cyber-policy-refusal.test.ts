@@ -203,6 +203,8 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		cyberPolicyClosure?: CyberPolicyClosureApi;
 		/** Keeps an earlier session alive beside this one. */
 		keepOthers?: boolean;
+		/** A file-backed journal when the row compares a reopened session. */
+		sessionManager?: SessionManager;
 		/** Describe queued images at the receiving request's provider-context transform. */
 		imageDescriptions?: imageVision.ImageDescriptions;
 	}): { live: AgentSession; requested: string[]; fallbacks: string[]; nextRequest: () => Promise<void> } {
@@ -248,7 +250,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		settings.setModelRole("default", selector(options.primary));
 		const live = new AgentSession({
 			agent,
-			sessionManager: SessionManager.inMemory(),
+			sessionManager: options.sessionManager ?? SessionManager.inMemory(),
 			settings,
 			modelRegistry,
 			cyberPolicyClosure: options.cyberPolicyClosure,
@@ -267,6 +269,91 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		};
 		return { live, requested, fallbacks, nextRequest };
 	}
+
+	it("dropping a refused turn keeps a copied refresh's usage and cache outcome without billing it twice", async () => {
+		const { gateway, sonnet } = models();
+		const manager = SessionManager.create(tempDir.path(), tempDir.join("copied-refresh"));
+		let before = manager.getUsageStatistics();
+		let atDrop = manager.getUsageStatistics();
+		let refreshId: string | undefined;
+		const sentAt = Date.now() + 60_000;
+		let touchedBefore: number | undefined;
+		const { live, requested } = startSession({
+			primary: gateway,
+			chains: { [selector(gateway)]: [selector(sonnet)] },
+			sessionManager: manager,
+			answer: (model, attempt) => {
+				if (model.provider === gateway.provider) {
+					if (attempt === 1) return { content: ["Earlier cached answer."], usage: { cacheRead: 4096 } };
+					return { ...CYBER_POLICY, content: ["Refused request."] };
+				}
+				atDrop = manager.getUsageStatistics();
+				return { content: ["Answered by the fallback."] };
+			},
+		});
+		await live.prompt("Earlier task");
+		await live.waitForIdle();
+		const append = manager.appendMessage.bind(manager);
+		vi.spyOn(manager, "appendMessage").mockImplementation(message => {
+			const id = append(message);
+			if (message.role === "assistant" && message.stopReason === "error") {
+				refreshId = manager.appendModelUsage(
+					{
+						purpose: "cache-warm",
+						stopReason: "stop",
+						api: gateway.api,
+						provider: gateway.provider,
+						model: gateway.id,
+						usage: {
+							input: 3,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 4096,
+							totalTokens: 4100,
+							cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0.03, total: 0.06 },
+						},
+						// A missed read that wrote the prefix still refreshes it.
+						cacheRefresh: { sentAt, hit: false },
+					},
+					{ sessionId: manager.getSessionId(), parentId: manager.getLeafId() },
+				);
+				before = manager.getUsageStatistics();
+				touchedBefore = live.observedPromptCacheEntry()?.touchedAt;
+			}
+			return id;
+		});
+		await live.prompt("The refused task");
+		await live.waitForIdle();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file || !refreshId) throw new Error("Expected the refresh and a persisted session");
+		const reopened = await SessionManager.open(file);
+		const copy = reopened.getBranch().find(entry => entry.copyOf === refreshId);
+		const resumed = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, messages: reopened.buildSessionContext().messages } }),
+			sessionManager: reopened,
+			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			modelRegistry,
+		});
+		others.push(resumed);
+		expect({
+			requested,
+			atDrop,
+			live: manager.getUsageStatistics(),
+			reopened: reopened.getUsageStatistics(),
+			usageKept: copy?.type === "model_usage" ? copy.usage.cacheWrite : undefined,
+			touchedBefore,
+			touchedAfter: resumed.observedPromptCacheEntry()?.touchedAt,
+		}).toEqual({
+			requested: [selector(gateway), selector(gateway), selector(sonnet)],
+			atDrop: before,
+			live: before,
+			reopened: before,
+			usageKept: 4096,
+			touchedBefore: sentAt,
+			touchedAfter: sentAt,
+		});
+	});
 
 	it("sends the refused request to no other OpenAI route and lets another family take the turn", async () => {
 		const { gateway, gatewayAlias, codex, openai, sonnet } = models();

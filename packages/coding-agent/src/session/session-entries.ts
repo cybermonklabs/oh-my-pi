@@ -219,6 +219,13 @@ export interface SessionEntryBase {
 	 * cleared leaf.
 	 */
 	activeLeafId?: string | null;
+	/**
+	 * Original entry id for a row copied by `SessionManager.appendEntryCopies`; a copy of a copy keeps
+	 * the same origin. Usage stays intact for branch readers. Journal-wide totals count the first entry
+	 * with each `copyOf ?? id`, including a fork's first copy when that fork excludes the original.
+	 * Older readers ignore this optional field and count both the original and its copy.
+	 */
+	copyOf?: string;
 }
 
 export interface SessionMessageEntry extends SessionEntryBase {
@@ -476,6 +483,19 @@ export interface CredentialPinEntry extends SessionEntryBase {
 }
 
 /**
+ * The base prompt a parked session withheld a settings change from, with each held setting's base value.
+ * A cold revive can replay it when every held setting has reverted.
+ */
+export interface HeldChangeBase {
+	systemPrompt: string[];
+	/** Exact request decisions and sources of the base; absent on older records. */
+	systemPromptRequestSwitches?: CommittedPromptRequestSwitches;
+	systemPromptSources?: readonly SystemPromptSource[];
+	/** `value` is absent when the setting was unset. Credentials are never recorded. */
+	settings: { id: string; value?: unknown }[];
+}
+
+/**
  * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
  * base: where the live texts of the base's instruction sections are ({@link PersistedSessionInit.livePromptBuild}).
  */
@@ -563,6 +583,11 @@ export interface PersistedSessionInit {
 	 * which of the parent's cut-off calls continue as restored background jobs. Absent on older files.
 	 */
 	parentToolCallId?: string;
+	/**
+	 * Written while parking with a held settings change: the base before that change, replayed only
+	 * when every held setting has reverted. A newer model-call record carries no held base.
+	 */
+	heldChangeBase?: HeldChangeBase;
 	/**
 	 * Written as the session parks or ends while its base prompt keeps other bytes in place of its live build (a kept
 	 * restored transcript prompt, one a release kept as the base, or a `/tan` clone's copy of its parent's): that build

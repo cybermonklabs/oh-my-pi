@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Recovery and rewind copies count once in usage totals, including orphan-copy forks and copies cached by older readers. The next sync repairs readable transcripts once; deleted transcripts retain their cached rows. Copied tails stay incremental and request details keep physical entry ids.
 - Usage stats, tool sizes, Spotlight rows, and snapcompact token counts apply later `entry_patch` records; the next sync repairs rows stored before this fix once.
 - The trace timeline and request details show patched entry fields, omit patch records, and link replies through those records, including across syncs.
 - Prompts credit the retry that answered them when a failed reply was discarded; the next sync repairs links from older readers without re-importing unchanged requests.
