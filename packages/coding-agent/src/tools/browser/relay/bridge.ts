@@ -211,9 +211,10 @@ interface SendAuthority {
 
 /**
  * How an attach came out. A failure is exactly one of: the operation's original socket was lost (`cause` is that
- * loss), its authority went stale before the relay sent anything, the socket threw on sending the attach frame so
- * Chrome never saw it (`cause` is that error), or none of these (`cause` is Chrome's refusal, or Chrome ending the
- * attachment while the call was in flight). Every outcome carries `sendFailed`, so a reader can test it unnarrowed.
+ * loss), its authority went stale before the relay sent anything, its attach was a frame that never reached the
+ * extension, or got no answer in time, which is no refusal (`sendFailed`; `cause` is that error), or none of these
+ * (`cause` is Chrome's refusal, or Chrome ending the attachment while the call was in flight). Every outcome carries
+ * `sendFailed`, so a reader can test it unnarrowed.
  */
 type AttachOutcome =
 	| { readonly attached: true; readonly sendFailed: false }
@@ -1951,10 +1952,10 @@ export class RelayBridge {
 				try {
 					const outcome = await this.#attach(tab, auth, consumer);
 					if (!outcome.attached) {
-						// Chrome's refusal; or the extension's socket lost before Chrome answered, or a send that threw,
-						// which refuse nothing: the caller can call again. Only this current object's own genuine refusal
-						// retires it, for the connections that knew it. The cause is this operation's own, never a refusal
-						// read afresh.
+						// Chrome's refusal; or the extension's socket lost before Chrome answered, or a frame that never
+						// reached the extension, or got no answer in time, which refuse nothing: the caller can call again.
+						// Only this current object's own genuine refusal retires it, for the connections that knew it. The
+						// cause is this operation's own, never a refusal read afresh.
 						const cause = outcome.cause;
 						this.#replyError(
 							conn,
@@ -2260,9 +2261,9 @@ export class RelayBridge {
 						return;
 					}
 					// The created target is refused, hidden, discarded, or gone with no replacement in its run, or its
-					// attach frame's send threw, which Chrome never saw and so never refused; its late unheld attachment is
-					// released once this command has decided. Without automatic attach (which, once on, stays on) no attach
-					// ran: the target was hidden when Chrome answered the create.
+					// attach was a frame that never reached the extension, or got no answer in time, which is no refusal;
+					// its late unheld attachment is released once this command has decided. Without automatic attach
+					// (which, once on, stays on) no attach ran: the target was hidden when Chrome answered the create.
 					reason =
 						current && !outcome.sendFailed && this.#currentRefusal(current, attempt)
 							? `Chrome refused to attach to the new tab: ${current.refusal}`
@@ -3322,9 +3323,9 @@ export class RelayBridge {
 				if (err instanceof ExtensionSocketLostError) {
 					return { attached: false, socketLost: true, stale: false, sendFailed: false, cause: err.message };
 				}
-				// The attach frame never reached the extension, so Chrome assessed nothing: no refusal is recorded, and
-				// the tab stays attachable.
-				if (err instanceof TransportSendError) {
+				// A frame that never reached the extension, or got no answer in time, is not Chrome's refusal: no
+				// refusal is recorded, and the tab stays attachable.
+				if (err instanceof TransportSendError || err instanceof RpcTimeoutError) {
 					return { attached: false, socketLost: false, stale: false, sendFailed: true, cause: error };
 				}
 				const cause = error || "Chrome refused the attach";
