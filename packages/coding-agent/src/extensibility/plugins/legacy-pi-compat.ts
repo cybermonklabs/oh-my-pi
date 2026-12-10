@@ -6,6 +6,14 @@ import * as fs from "node:fs";
 import NativeNodeModule, { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import * as url from "node:url";
+import {
+	isModuleNamespaceObject,
+	isNativeError,
+	isProxy,
+	isRegExp,
+	isStringObject,
+	isTypedArray,
+} from "node:util/types";
 import { SourceTextModule } from "node:vm";
 import type { ParseResult, ParserPlugin } from "@babel/parser";
 import type * as BabelParser from "@babel/parser";
@@ -4261,6 +4269,15 @@ function readPackageManifest(packageRoot: string): Record<string, unknown> | nul
 	return manifest;
 }
 
+/**
+ * The text of a file as Bun's own read gives it (`Bun.file().text()`), read
+ * synchronously: without the leading BOM that `fs.readFileSync` keeps.
+ */
+function readSourceSync(filePath: string): string {
+	const source = fs.readFileSync(filePath, "utf8");
+	return source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
+}
+
 type ExtensionModuleKind = "commonjs" | "esm";
 
 /**
@@ -4311,11 +4328,11 @@ class ExtensionGraphSources {
 		return source;
 	}
 
-	/** The text the walk read, or the file as it is now when the walk read none. */
+	/** The text the walk read, or, when it read none, the file as it is now as Bun reads it ({@link readSourceSync}). */
 	readSync(modulePath: string): string {
 		let text = this.#texts.get(modulePath);
 		if (text === undefined) {
-			text = fs.readFileSync(modulePath, "utf8");
+			text = readSourceSync(modulePath);
 			this.#texts.set(modulePath, text);
 		}
 		return text;
@@ -4512,18 +4529,26 @@ function nativeModuleKind(
 	return "esm";
 }
 
+/**
+ * The `type` of the `package.json` nearest `modulePath`, which need not name a
+ * package: Bun reads it for the file's module kind, and for whether a
+ * CommonJS file's `__esModule` marker counts ({@link commonJsObjectModule}).
+ */
+function nearestPackageType(modulePath: string): "module" | "commonjs" | undefined {
+	const packageRoot = findPackageRoot(modulePath);
+	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
+	return manifest?.type === "module" || manifest?.type === "commonjs" ? manifest.type : undefined;
+}
+
 /** A contextual source decision, with no runtime key or other load's record as an input. */
 async function ownModuleKind(
 	sources: ExtensionGraphSources,
 	modulePath: string,
 	reach: NativeModuleReach = "import",
 ): Promise<ExtensionModuleKind | undefined> {
-	const packageRoot = findPackageRoot(modulePath);
-	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
-	const packageType = manifest?.type === "module" || manifest?.type === "commonjs" ? manifest.type : undefined;
 	return nativeModuleKind((await sources.analyze(modulePath)).kindFacts, {
 		extension: path.extname(modulePath).toLowerCase(),
-		packageType,
+		packageType: nearestPackageType(modulePath),
 		reach,
 		compilerOptions: STARTUP_COMPILER_OPTIONS,
 	});
@@ -5277,13 +5302,22 @@ function plainPathRecord(realPath: string): NodeJS.Module | undefined {
 }
 
 /**
- * The plain-path record that existed before this hook call. Bun lists the
- * unloaded CommonJS record of a `require` in progress before it asks the hook
- * for that path's source; that record is the one being served, not a holder.
+ * Whether `record` is the unloaded CommonJS record of a `require` in progress,
+ * which Bun lists before it asks the hook for that path's source
+ * (js/builtins/CommonJS.ts:84-87). An import lists none.
+ */
+function isUnloadedRequireRecord(record: NodeJS.Module | undefined): boolean {
+	return record !== undefined && !isEsModuleRecord(record) && record.loaded === false;
+}
+
+/**
+ * The plain-path record that existed before this hook call. The unloaded
+ * record of a `require` in progress ({@link isUnloadedRequireRecord}) is the
+ * one being served, not a holder.
  */
 function priorPlainPathRecord(realPath: string): NodeJS.Module | undefined {
 	const record = plainPathRecord(realPath);
-	return record && !isEsModuleRecord(record) && record.loaded === false ? undefined : record;
+	return isUnloadedRequireRecord(record) ? undefined : record;
 }
 
 /** Only callers which own the plain-key transition may delete or replace it. */
@@ -5301,25 +5335,59 @@ function isEsModuleRecord(record: NodeJS.Module | undefined): boolean {
 	return Object.prototype.toString.call(record?.exports) === "[object Module]";
 }
 
-// A hook-served CJS namespace is not an ES namespace. Keep every served
-// exports value: Bun can discard a second hook result in favor of an old record.
-const servedCommonJsExports = new WeakMap<object, Set<string>>();
-const servedCommonJsPrimitives = new Map<string, Set<unknown>>();
+// A hook-served CJS namespace is not an ES namespace. Keep, by the `default`
+// of every served namespace, the exports value it stands for: Bun can discard
+// a second hook result in favor of an old record. That default is the exports
+// value itself, unless an `__esModule` marker gave the namespace an own
+// `default` of the exports ({@link commonJsObjectModule}).
+const servedCommonJsExports = new WeakMap<object, Map<unknown, unknown>>();
+const servedCommonJsPrimitives = new Map<string, Map<unknown, unknown>>();
+
+/**
+ * Where a namespace served for `realPath` with `fallback` as its default keeps
+ * its exports value: a map, and the key in it.
+ */
+function servedCommonJsEntry(
+	realPath: string,
+	fallback: unknown,
+): readonly [Map<unknown, unknown> | undefined, unknown] {
+	return isObjectValue(fallback)
+		? [servedCommonJsExports.get(fallback), realPath]
+		: [servedCommonJsPrimitives.get(realPath), fallback];
+}
+
+/** Keep `moduleExports` as the exports value of a namespace served for `realPath` with `fallback` as its default. */
+function keepServedCommonJs(realPath: string, fallback: unknown, moduleExports: unknown): void {
+	const [served, key] = servedCommonJsEntry(realPath, fallback);
+	if (served) {
+		served.set(key, moduleExports);
+	} else if (isObjectValue(fallback)) {
+		servedCommonJsExports.set(fallback, new Map<unknown, unknown>([[realPath, moduleExports]]));
+	} else {
+		servedCommonJsPrimitives.set(realPath, new Map<unknown, unknown>([[fallback, moduleExports]]));
+	}
+}
 
 function isCommonJsPlainPathRecord(realPath: string, record: NodeJS.Module | undefined): boolean {
 	if (!record) return false;
 	if (!isEsModuleRecord(record)) return true;
 	const namespace: object = record.exports;
 	if (!("default" in namespace)) return false;
-	let moduleExports: unknown;
+	let fallback: unknown;
 	try {
-		moduleExports = Reflect.get(namespace, "default");
+		fallback = Reflect.get(namespace, "default");
 	} catch {
 		return false;
 	}
-	return isObjectValue(moduleExports)
-		? servedCommonJsExports.get(moduleExports)?.has(realPath) === true
-		: servedCommonJsPrimitives.get(realPath)?.has(moduleExports) === true;
+	const [served, key] = servedCommonJsEntry(realPath, fallback);
+	return served?.has(key) === true;
+}
+
+/** The exports value of a plain record that {@link isCommonJsPlainPathRecord} accepts. */
+function plainRecordExports(realPath: string, record: NodeJS.Module): unknown {
+	if (!isEsModuleRecord(record)) return record.exports;
+	const [served, key] = servedCommonJsEntry(realPath, Reflect.get(record.exports, "default"));
+	return served?.get(key);
 }
 
 function dropPlainPathRecord(realPath: string): void {
@@ -5535,12 +5603,7 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad, imported
 	let { definition } = metadata;
 	if (!definition) {
 		const targetPath = metadata.targetPath;
-		const body = rewriteExtensionSpecifiersFromCache(
-			fs.readFileSync(targetPath, "utf8"),
-			modulePath,
-			metadata,
-			owner.rank,
-		);
+		const body = rewriteExtensionSpecifiersFromCache(readSourceSync(targetPath), modulePath, metadata, owner.rank);
 		definition = prepareGraphCommonJsDefinition(metadata, body, targetPath);
 	}
 	const nativeRequire = createRequire(definition.filename);
@@ -5621,6 +5684,21 @@ function resolveFromBase(specifier: string, basePath: string): string | null {
 }
 
 /**
+ * Give the owner's key of a graph CommonJS file the context's own record once
+ * the context no longer evaluates the file, as Bun's key of a CommonJS file
+ * holds its CommonJS record as soon as the file has run. A namespace that an
+ * object module left under the key yields to the record, and Bun's ES
+ * registry keeps that namespace; any other record stays.
+ */
+function publishGraphCommonJsRecord(load: LegacyPiLoad, graphPath: string): void {
+	const module = load.commonJs.cache.get(graphPath);
+	if (!module || load.commonJs.evaluating.has(graphPath)) return;
+	const key = load.commonJs.modules.get(graphPath)?.key ?? loadRecordKey(load, graphPath);
+	const listed = bunRequireCacheOf()[key];
+	if (listed !== module && (!listed || isEsModuleRecord(listed))) bunRequireCacheOf()[key] = module;
+}
+
+/**
  * Every call form of an owned function closes over one prepared context.
  * Resolution remains native (or the existing compiled-mode base resolver);
  * only known graph files acquire that context's record key. A specifier that
@@ -5655,17 +5733,10 @@ function graphRequireCall(
 		const graphPath = realpathOrSelf(resolved);
 		if (load?.graph.commonJs.has(graphPath)) {
 			const moduleExports = evaluateGraphCommonJs(graphPath, load);
-			const key = load.commonJs.modules.get(graphPath)?.key ?? loadRecordKey(load, graphPath);
-			const module = load.commonJs.cache.get(graphPath);
-			if (module && !load.commonJs.evaluating.has(graphPath)) {
-				// Publish a real CJS record, not a namespace which would invoke
-				// export getters during a require-only reach. An import that came
-				// first left the namespace of its object module under the key: the
-				// record takes that place, as Bun's own key of the file holds the
-				// CommonJS record, and Bun's ES registry keeps the namespace.
-				const listed = bunRequireCacheOf()[key];
-				if (listed !== module && (!listed || isEsModuleRecord(listed))) bunRequireCacheOf()[key] = module;
-			}
+			// An owned require reaches no hook, so it publishes the record itself:
+			// a real CJS record, not a namespace which would invoke export getters
+			// during a require-only reach.
+			publishGraphCommonJsRecord(load, graphPath);
 			return moduleExports;
 		}
 		if (load?.graph.modules.has(graphPath)) return nativeRequire(loadRecordKey(load, graphPath));
@@ -6537,8 +6608,8 @@ function prepareGraphCommonJsDefinition(
 	{ source, flags }: CommonJsBody,
 	targetPath: string,
 ): CommonJsDefinition {
-	// A function body holds no interpreter line, here or after the BOM that a
-	// rebuild's synchronous read keeps ({@link interpreterLineStart}).
+	// A function body holds no interpreter line, which Bun's read of the file
+	// keeps at offset 0 ({@link interpreterLineStart}).
 	let commonJsSource = source;
 	const interpreter = interpreterLineStart(source);
 	if (interpreter !== -1) {
@@ -6621,14 +6692,12 @@ function exportsDefault(modulePath: string, source: string): boolean {
 
 /**
  * The text of a graph source that the hook serves: the text its walk read, or,
- * for a record that no walk holds, the file as it is now and as Bun reads a
- * file, without the BOM that `fs.readFileSync` keeps. Bun parses a served body
- * as it is given, and refuses an interpreter line after a BOM.
+ * for a record that no walk holds, the file as it is now; either way as Bun
+ * reads a file ({@link readSourceSync}). Bun parses a served body as it is
+ * given, and refuses an interpreter line after a BOM.
  */
 function readGraphSourceSync(sourcePath: string, walk: ExtensionGraphSources | undefined): string {
-	if (walk) return walk.readSync(sourcePath);
-	const source = fs.readFileSync(sourcePath, "utf8");
-	return source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
+	return walk ? walk.readSync(sourcePath) : readSourceSync(sourcePath);
 }
 
 /** Inspect this record's served shape, not another context's source or a later disk edit. */
@@ -6678,17 +6747,107 @@ function isObjectValue(value: unknown): value is object {
 	return (typeof value === "object" && value !== null) || typeof value === "function";
 }
 
+/** A canonical array index, which Bun keeps in an object's indexed storage when it is below 2^32 - 1. */
+const ARRAY_INDEX = /^(?:0|[1-9]\d*)$/;
+
 /**
- * A CommonJS module as Bun's synchronous object loader takes it: its
- * `module.exports` as the default export, and each of its own properties but
- * `default` as a named one. A native empty parse result contributes no exports.
+ * Whether Bun finds a truthy `__esModule` marker on `moduleExports`
+ * (jsc/bindings/JSCommonJSModule.cpp:1118-1133): a data property, own or
+ * inherited, whose value is a primitive that converts to true. Bun looks
+ * without running a getter or a Proxy trap: an accessor is no marker, a Proxy
+ * ends the search, and a module namespace object shows no property.
+ */
+function hasEsModuleMarker(moduleExports: object): boolean {
+	for (let holder: object | null = moduleExports; holder !== null; holder = Reflect.getPrototypeOf(holder)) {
+		if (isProxy(holder)) return false;
+		if (isModuleNamespaceObject(holder)) continue;
+		const marker = Reflect.getOwnPropertyDescriptor(holder, "__esModule");
+		if (marker) return "value" in marker && !isObjectValue(marker.value) && Boolean(marker.value);
+	}
+	return false;
+}
+
+/**
+ * Whether Bun lists the properties of `value` from its structure
+ * (`canPerformFastEnumeration`, jsc/bindings/JSCommonJSModule.cpp:93-108): an
+ * object whose own properties no class computes, with no accessor, array
+ * index or own `__proto__` property. A function, an array, a typed array, an
+ * error, a regular expression and a String object compute their own. An
+ * object that the engine keeps as an uncacheable dictionary, which JavaScript
+ * cannot observe, counts as walkable here.
+ */
+function hasWalkableStructure(value: object): boolean {
+	if (
+		typeof value === "function" ||
+		Array.isArray(value) ||
+		isTypedArray(value) ||
+		isNativeError(value) ||
+		isRegExp(value) ||
+		isStringObject(value)
+	) {
+		return false;
+	}
+	for (const key of Reflect.ownKeys(value)) {
+		const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
+		if (key === "__proto__" || (descriptor !== undefined && !("value" in descriptor))) return false;
+		if (typeof key === "string" && ARRAY_INDEX.test(key) && Number(key) < 0xffffffff) return false;
+	}
+	return true;
+}
+
+/**
+ * Copy the named exports that Bun gives exports with an `__esModule` marker
+ * (jsc/bindings/JSCommonJSModule.cpp:1141-1198): every name but the marker's,
+ * an own `default` included. A walkable object ({@link hasWalkableStructure})
+ * gives each own data property, enumerable or not. Any other gives its own
+ * enumerable names but `constructor`, each read through its getter; a getter
+ * that throws gives `undefined`.
+ */
+function copyEsModuleExports(moduleExports: object, moduleNamespace: Record<string, unknown>): void {
+	const walkable = hasWalkableStructure(moduleExports);
+	for (const key of Object.getOwnPropertyNames(moduleExports)) {
+		if (key === "__esModule") continue;
+		if (walkable) {
+			moduleNamespace[key] = Reflect.getOwnPropertyDescriptor(moduleExports, key)?.value;
+		} else if (key !== "constructor" && Object.prototype.propertyIsEnumerable.call(moduleExports, key)) {
+			try {
+				moduleNamespace[key] = Reflect.get(moduleExports, key);
+			} catch {
+				moduleNamespace[key] = undefined;
+			}
+		}
+	}
+}
+
+/**
+ * A CommonJS module as Bun's synchronous object loader takes it, with the
+ * names and default of the namespace that Bun gives an import of the file at
+ * `modulePath`. A native empty parse result contributes no exports. Exports
+ * with an `__esModule` marker ({@link hasEsModuleMarker}) give an ES module's
+ * names ({@link copyEsModuleExports}), with the whole `module.exports` as the
+ * default only when they hold no `default` of their own
+ * (jsc/bindings/JSCommonJSModule.cpp:1253-1256), unless the `package.json`
+ * nearest the file has `"type": "module"`: Bun then ignores the marker
+ * (jsc/bindings/JSCommonJSModule.cpp:1268,1513,1593,1645;
+ * runtime/jsc_hooks.rs:2942-2991,3194-3236). Otherwise `module.exports` is
+ * the default export, and each of its own properties but `default` a named one.
  */
 function commonJsObjectModule(
 	moduleExports: unknown,
+	modulePath: string,
 	nativeEmpty = false,
 ): { exports: Record<string, unknown>; loader: "object" } {
 	const moduleNamespace: Record<string, unknown> = Object.create(null);
 	if (nativeEmpty) return { exports: moduleNamespace, loader: "object" };
+	if (
+		isObjectValue(moduleExports) &&
+		hasEsModuleMarker(moduleExports) &&
+		nearestPackageType(modulePath) !== "module"
+	) {
+		copyEsModuleExports(moduleExports, moduleNamespace);
+		if (!Object.hasOwn(moduleNamespace, "default")) moduleNamespace.default = moduleExports;
+		return { exports: moduleNamespace, loader: "object" };
+	}
 	moduleNamespace.default = moduleExports;
 	if (isObjectValue(moduleExports)) {
 		for (const key of Object.getOwnPropertyNames(moduleExports)) {
@@ -6702,58 +6861,59 @@ function commonJsObjectModule(
 
 /**
  * Keep CJS namespace recognition separate from the ES namespace cache guard.
- * A serve of the owner's own key answers an import of that record, so a body
- * that throws there stays failed ({@link evaluateGraphCommonJs}). A plain or
- * unknown key that borrows the owner's record keeps no failure: the hook
- * cannot tell a host `require` of that key from an import of it.
+ * A body that throws stays failed when an import reached it (`imported`,
+ * {@link evaluateGraphCommonJs}): a serve of the owner's own key, or of a
+ * plain path with no `require` in progress ({@link isUnloadedRequireRecord}).
+ * A foreign key that borrows the owner's record keeps no failure. Once the
+ * file has run, the owner's key holds its CommonJS record before the import
+ * resolves ({@link publishGraphCommonJsRecord}).
  */
 function serveGraphCommonJsModule(
 	served: ServedGraphModule,
 	owner: LegacyPiLoad,
+	imported: boolean,
 ): { exports: Record<string, unknown>; loader: "object" } {
-	const moduleExports = evaluateGraphCommonJs(served.sourcePath, owner, served.load === owner);
-	const realPath = realpathOrSelf(served.sourcePath);
-	if (isObjectValue(moduleExports)) {
-		let paths = servedCommonJsExports.get(moduleExports);
-		if (!paths) {
-			paths = new Set();
-			servedCommonJsExports.set(moduleExports, paths);
-		}
-		paths.add(realPath);
-	} else {
-		let primitives = servedCommonJsPrimitives.get(realPath);
-		if (!primitives) {
-			primitives = new Set();
-			servedCommonJsPrimitives.set(realPath, primitives);
-		}
-		primitives.add(moduleExports);
-	}
+	const moduleExports = evaluateGraphCommonJs(served.sourcePath, owner, imported);
+	publishGraphCommonJsRecord(owner, served.sourcePath);
 	// Bun returns an empty parse result before kind parsing for these exact
 	// bytes (bundler/transpiler.rs:1420-1430). Keep the CJS record and require
 	// value, but no synthetic default on its import facade.
-	return commonJsObjectModule(moduleExports, owner.commonJs.modules.get(served.sourcePath)?.nativeEmpty === true);
+	const objectModule = commonJsObjectModule(
+		moduleExports,
+		served.sourcePath,
+		owner.commonJs.modules.get(served.sourcePath)?.nativeEmpty === true,
+	);
+	const namespace = objectModule.exports;
+	keepServedCommonJs(
+		realpathOrSelf(served.sourcePath),
+		"default" in namespace ? namespace.default : moduleExports,
+		moduleExports,
+	);
+	return objectModule;
 }
 
 /** Unknown keyed reaches use the plain record, without adopting it into a context. */
 function servePlainPathRecord(served: ServedGraphModule) {
 	const record = priorPlainPathRecord(served.sourcePath);
 	if (record && isCommonJsPlainPathRecord(served.sourcePath, record)) {
-		return commonJsObjectModule(isEsModuleRecord(record) ? Reflect.get(record.exports, "default") : record.exports);
+		return commonJsObjectModule(plainRecordExports(served.sourcePath, record), served.sourcePath);
 	}
 	if (!record) {
 		const selected = selectUnownedLoad(served.sourcePath);
-		if (selected?.graph.commonJs.has(served.sourcePath)) return serveGraphCommonJsModule(served, selected);
+		if (selected?.graph.commonJs.has(served.sourcePath)) return serveGraphCommonJsModule(served, selected, false);
 	}
 	return serveReexport(served, toImportSpecifier(served.sourcePath), served.sourcePath);
 }
 
 function serveUnownedPlainPath(served: ServedGraphModule) {
-	const existing = priorPlainPathRecord(served.sourcePath);
+	// Read before any body runs: with no `require` in progress, this serve
+	// answers an import, which keeps a failure of the body it runs.
+	const record = plainPathRecord(served.sourcePath);
+	const required = isUnloadedRequireRecord(record);
+	const existing = required ? undefined : record;
 	if (existing && !plainForwarders.has(served.sourcePath)) {
 		if (isCommonJsPlainPathRecord(served.sourcePath, existing)) {
-			return commonJsObjectModule(
-				isEsModuleRecord(existing) ? Reflect.get(existing.exports, "default") : existing.exports,
-			);
+			return commonJsObjectModule(plainRecordExports(served.sourcePath, existing), served.sourcePath);
 		}
 		// Bun may call a hook again for an import-first native record and then
 		// discard its reply. Do not label that native record as our forwarder.
@@ -6762,11 +6922,7 @@ function serveUnownedPlainPath(served: ServedGraphModule) {
 	const selected = selectUnownedLoad(served.sourcePath);
 	if (!selected) return serveGraphSourceModule(served);
 	if (!existing) plainForwarders.set(served.sourcePath, selected);
-	if (selected.graph.commonJs.has(served.sourcePath)) {
-		// Materialize the context key even when the host is its first reader.
-		graphRequireCall(createRequire(served.sourcePath), selected)(served.sourcePath);
-		return serveGraphCommonJsModule(served, selected);
-	}
+	if (selected.graph.commonJs.has(served.sourcePath)) return serveGraphCommonJsModule(served, selected, !required);
 	return serveReexport(served, loadRecordKey(selected, served.sourcePath));
 }
 
@@ -6792,7 +6948,7 @@ function installExtensionGraphHook(entryRealPath: string, modulePaths: ReadonlyS
 				if (served.rank !== null) {
 					if (!served.load?.graph.modules.has(served.sourcePath)) return servePlainPathRecord(served);
 					return served.load.graph.commonJs.has(served.sourcePath)
-						? serveGraphCommonJsModule(served, served.load)
+						? serveGraphCommonJsModule(served, served.load, true)
 						: serveGraphSourceModule(served);
 				}
 				return serveUnownedPlainPath(served);
