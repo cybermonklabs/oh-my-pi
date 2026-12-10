@@ -141,8 +141,9 @@ import {
 	SKILLS_SECTION,
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
-import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
-import { pastReducerBound, type SessionReducer } from "./session-reducers";
+import { validatedResumeRecord } from "./resume-record-validation";
+import type { HeldChangeBase, LivePromptBuild, ResumeRecord, SessionEntry } from "./session-entries";
+import { decodeReducerState, pastReducerBound, type SessionReducer } from "./session-reducers";
 import type { SessionManager } from "./session-manager";
 import {
 	type HeldSettingRecord,
@@ -1129,6 +1130,12 @@ export interface PromptRecordsAnswer {
 	storedPrompt: StoredSystemPrompt | undefined;
 	/** For a `{ record }` read only: the record that stores the digest's prompt (`SessionTools.#storedPromptRecord`). */
 	storedPromptRecord?: StoredPromptRecord;
+	/**
+	 * For a `{ record }` read only: whether that record is among the {@link KEPT_STORED_PROMPTS} newest prompts the
+	 * branch stores. A record only falls further back as other prompts are stored, so every resume record built since
+	 * it was written kept its copy.
+	 */
+	storedPromptKept?: boolean;
 	/** `SessionTools.#recordedHold` of the digest. */
 	hold: RecordedHold | undefined;
 }
@@ -1213,9 +1220,14 @@ export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptReco
 	read(state, _now, query) {
 		const digest = typeof query === "object" ? query.record : query;
 		let record: StoredPromptRecord | undefined;
+		let kept = false;
 		let hold: RecordedHold | undefined;
 		if (digest !== undefined) {
-			record = state.stored.find(stored => stored.digest === digest);
+			const at = state.stored.findIndex(stored => stored.digest === digest);
+			if (at !== -1) {
+				record = state.stored[at];
+				kept = at >= state.stored.length - KEPT_STORED_PROMPTS;
+			}
 			const fold = Object.hasOwn(state.holds, digest) ? state.holds[digest] : undefined;
 			if (fold?.since !== undefined) {
 				const settings = new Map(fold.settings.map(held => [held.id, held]));
@@ -1235,6 +1247,7 @@ export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptReco
 				recordedToolsDigest,
 				storedPrompt: undefined,
 				storedPromptRecord: record,
+				storedPromptKept: kept,
 				hold,
 			};
 		}
@@ -1260,6 +1273,51 @@ export function readStoredPromptAhead(manager: SessionManager, digest: string): 
 	if (manager.isHistoryLoaded()) return;
 	const record = manager.readReducer(promptRecordsReducer, { record: digest }).storedPromptRecord;
 	if (record && storedPromptBeforeCut(record)) manager.readReducer(promptRecordsReducer, digest);
+}
+
+/**
+ * By resume record: the digest of each stored prompt its `core.prompt-records` state keeps without a copy, with the
+ * id of the record that stores it ({@link droppedPromptCopiesOf}).
+ */
+const droppedPromptCopies = new WeakMap<ResumeRecord, ReadonlyMap<string, string>>();
+
+/**
+ * {@link droppedPromptCopies} of `record`, a record {@link validatedResumeRecord} took, which checked its states:
+ * decoded once per record.
+ */
+function droppedPromptCopiesOf(record: ResumeRecord): ReadonlyMap<string, string> {
+	const known = droppedPromptCopies.get(record);
+	if (known) return known;
+	const { stored } = decodeReducerState(record.reducers, promptRecordsReducer.id) as PromptRecordsState;
+	const dropped = new Map<string, string>();
+	for (const kept of stored) if (kept.prompt === undefined) dropped.set(kept.digest, kept.id);
+	droppedPromptCopies.set(record, dropped);
+	return dropped;
+}
+
+/**
+ * Whether the resume records lost the copy of the prompt `record` stores: the newest compaction on the current branch
+ * with a resume record this build reads keeps `record` (the same digest, the same record id) without a copy. The next
+ * record is folded from that one over the entries after its cut (`buildResumeRecordCandidate` in resume-record.ts),
+ * which hold neither the record's entry nor a copy, so it keeps none either, and every later resume of the branch
+ * reads the whole history for the prompt ({@link readStoredPromptAhead}). The walk goes back from the leaf no further
+ * than that compaction, or than `record`'s own entry where that lies after it (the next record folds that entry). A
+ * session read from its newest compaction on holds every entry the walk reads, as a session read whole does, and both
+ * read the same record, so both give the same answer. False for a branch with no such compaction.
+ */
+function storedPromptCopyLost(manager: SessionManager, record: StoredPromptRecord): boolean {
+	const branch = manager.getLoadedBranch();
+	const sessionId = manager.getSessionId();
+	const now = Date.now();
+	for (let index = branch.length - 1; index >= 0; index--) {
+		const entry = branch[index]!;
+		if (entry.id === record.id) return false;
+		// A cold compaction written without a record has no `resume` key, and is passed over without that read.
+		if (entry.type !== "compaction" || !Object.hasOwn(entry, "resume")) continue;
+		const resume = validatedResumeRecord(entry.resume, sessionId);
+		if (resume && now >= resume.builtAt) return droppedPromptCopiesOf(resume).get(record.digest) === record.id;
+	}
+	return false;
 }
 
 /** `setting` with `value`, as a {@link HeldSettingRecord} gives it. */
@@ -4310,15 +4368,28 @@ export class SessionTools {
 	 * base is at hand: a reply produced under an older one (a forced rebuild
 	 * committed while it streamed) leaves its digest without blocks. Nothing
 	 * reads them for a model that does not bind its prefix, or when the operator
-	 * inputs cannot be compared, so nothing is stored then.
+	 * inputs cannot be compared, so nothing is stored then. A digest the branch
+	 * stores already is stored once more where the resume records lost its copy
+	 * ({@link storedPromptCopyLost}) and these blocks hash to that digest: a
+	 * session that goes back to such a prompt would otherwise read the whole
+	 * history for it at every later resume. The next record keeps the new
+	 * entry's copy, so each return stores it once.
 	 */
 	#storePromptBlocks(digest: string): void {
 		const operatorDigest = this.#operatorPromptDigest;
 		if (operatorDigest === undefined || !isPromptRestoringModel(this.#host.model())) return;
-		if (this.#storedPromptRecord(digest) !== undefined || digest !== this.currentPromptDigest()) return;
+		if (digest !== this.currentPromptDigest()) return;
+		const manager = this.#host.sessionManager;
+		const { storedPromptRecord: record, storedPromptKept } = manager.readReducer(promptRecordsReducer, {
+			record: digest,
+		});
+		if (record && (storedPromptKept || !storedPromptCopyLost(manager, record))) return;
+		const blocks = [...this.baseOfSystemPrompt(this.#host.agent.state.systemPrompt)];
+		// Again only on an exact match: these blocks hash to the digest by the function the record is read by.
+		if (record && systemPromptDigest(blocks) !== digest) return;
 		const stored: StoredSystemPrompt = {
 			digest,
-			blocks: [...this.baseOfSystemPrompt(this.#host.agent.state.systemPrompt)],
+			blocks,
 			toolNames: [...this.#basePromptListing.toolNames],
 			xdevNames: [...this.#basePromptListing.xdevNames],
 			skills: [...this.#basePromptSkills()].map(([name, description]) => ({ name, description })),
@@ -4326,7 +4397,7 @@ export class SessionTools {
 			settingsRead: [...this.#promptSettingsRead].map(([setting, value]) => heldSettingRecord(setting, value)),
 		};
 		if (this.#operatorFrameDigest !== undefined) stored.operatorFrameDigest = this.#operatorFrameDigest;
-		this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, stored);
+		manager.appendCustomEntry(SYSTEM_PROMPT_CUSTOM_TYPE, stored);
 	}
 
 	/**
