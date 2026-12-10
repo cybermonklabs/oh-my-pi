@@ -138,9 +138,18 @@ function requestSignal(input: string | URL | Request, init: RequestInit | undefi
  * transport of its own. A transport fetch takes `hold` as one of its holds ({@link transportFetch}); any other fetch,
  * plain or provider-built (a signed one), stays the transport it is, and `hold` is awaited and its probe read in the
  * same synchronous step that calls it ({@link dispatchWhenOpen}), so having a hold changes nothing else of the send.
+ *
+ * `wrap` goes outside the hold either way: a transport fetch takes it as its outermost wrapper and stays a transport,
+ * so a request sent through it is still authorized after its holds ({@link fetchAuthorizedAtWire}); any other fetch is
+ * returned wrapped in it. Wrapping the returned fetch instead would hide a transport from that ordering.
  */
-export function heldFetch(model: Model<Api>, fetchImpl: FetchImpl | undefined, hold: DispatchHold): FetchImpl {
-	if (isTransportFetch(fetchImpl)) return transportFetch(model, fetchImpl, hold);
+export function heldFetch(
+	model: Model<Api>,
+	fetchImpl: FetchImpl | undefined,
+	hold: DispatchHold,
+	wrap?: TransportWrapper,
+): FetchImpl {
+	if (isTransportFetch(fetchImpl)) return transportFetch(model, fetchImpl, hold, wrap);
 	const base = fetchImpl ?? globalThis.fetch;
 	const held: FetchImpl = (input, init) =>
 		dispatchWhenOpen(hold, requestSignal(input, init), () => {
@@ -148,7 +157,7 @@ export function heldFetch(model: Model<Api>, fetchImpl: FetchImpl | undefined, h
 			return base(input, init);
 		});
 	if (base.preconnect) held.preconnect = base.preconnect;
-	return held;
+	return wrap ? wrap(held) : held;
 }
 
 /**

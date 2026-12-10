@@ -1557,9 +1557,11 @@ function toCodexRequestBody(body: OpenAICodexCompactionBody): RequestBody {
  *
  * This entry bypasses `stream`, whose transport fetch holds every HTTP attempt, so the caller's `beforeDispatch`
  * gates each SSE send here as it gates each WebSocket connect and frame: the first send, every retry and every
- * resend. The fetch keeps the transport it is ({@link heldFetch}), and the request is fenced
- * ({@link fenceDispatchRefusal}): the hold's refusal of any send ends the request unsent, so neither the SSE retry
- * loop nor a transport fallback sends it again, and the stream fails with the refusal itself.
+ * resend. The request is fenced ({@link fenceDispatchRefusal}): the hold's refusal of any send ends the request
+ * unsent, so neither the SSE retry loop nor a transport fallback sends it again, and the stream fails with the
+ * refusal itself. The fetch keeps the transport it is ({@link heldFetch}): a transport fetch takes the hold as one of
+ * its holds and the fence as its outermost wrapper, and keeps its stamp, so the attestation is still minted after
+ * the hold (see `withCodexAttestationAtWire`); a plain fetch stays plain, held and wrapped in the fence.
  */
 export async function openCodexCompactionEventStream(
 	model: Model<"openai-codex-responses">,
@@ -1572,7 +1574,7 @@ export async function openCodexCompactionEventStream(
 		options = {
 			...options,
 			signal: fence.signal,
-			fetch: fence.wrap(heldFetch(model, options.fetch, options.beforeDispatch)),
+			fetch: heldFetch(model, options.fetch, options.beforeDispatch, fence.wrap),
 		};
 	}
 	const requestSetup = createRequestSetup(options);
