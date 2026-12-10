@@ -7,7 +7,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { $env, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { $env, isEnoent, logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -17,7 +17,7 @@ import {
 	getModelMatchPreferences,
 	resolveModelOverride,
 } from "../config/model-resolver";
-import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import type { OAuthAccountPools } from "../config/account-pools";
 import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
@@ -27,6 +27,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled, isUserSourceEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { spawnedSubagentSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -36,13 +37,16 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
 import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-hint.md" with { type: "text" };
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import { listTranscriptTree } from "../session/session-transcript-tree";
 import { AUTO_THINKING, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
-import type { ToolSession } from "../tools";
+import type { AcceptedModelAlias, ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { type ExecutorOptions, runSubprocess, type SubagentToolResult } from "./executor";
+import { liveAgentAccountPools, type SubagentSpawnerLiveInputs } from "./subagent-session-options";
 import {
 	applyEligibleNestedPatches,
 	type IsolationContext,
@@ -59,6 +63,8 @@ import { generateTaskName, sanitizeAgentId } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { resolveSpawnPolicy } from "./spawn-policy";
+import { releaseAfterRunEnd } from "./run-end-release";
+import { spawnRootSessionId } from "./root-session";
 import { isBundledSeance, prepareSeance, type PreparedSeanceSession } from "./seance";
 import { SEANCE_AGENT_NAME } from "./seance-policy";
 import { type AgentDefinition, canSpawnAtDepth } from "./types";
@@ -74,7 +80,6 @@ import { parseIsolationBackend } from "./worktree";
 
 import {
 	cfgIsolationBackend,
-	cfgTaskAgentAccountPools,
 	cfgTaskAgentCompactionThresholdOverrides,
 	cfgTaskAgentModelOverrides,
 	cfgTaskAgentServiceTierOverrides,
@@ -131,6 +136,8 @@ export interface StructuredSubagentRequest {
 	assignment: string;
 	context?: string;
 	agent?: string;
+	/** Preflight's exact alias; a delayed spawn must not look it up by name again. */
+	acceptedModelAlias?: AcceptedModelAlias;
 	/** Saved source session selected for the bundled seance agent. */
 	sourceSession?: string;
 	/**
@@ -168,6 +175,8 @@ export interface StructuredSubagentRequest {
 	identity?: StructuredSubagentIdentity;
 	index?: number;
 	parentToolCallId?: string;
+	/** The parent's top-level call the spawn was requested under ({@link ExecutorOptions.spawnCallId}). */
+	spawnCallId?: string;
 	detached?: boolean;
 	invokedAt?: number;
 	acquiredAt?: number;
@@ -182,6 +191,8 @@ export interface StructuredSubagentRequest {
 	 * call — e.g. an async job body — take ownership of the returned
 	 * disposal closure and MUST eventually run it once the retained handle
 	 * is no longer needed, or the directory leaks for the process lifetime.
+	 * The closure removes the directory only once the cleanup the run left
+	 * going on (`ExecutorOptions.onCleanupDeferred`) is done.
 	 */
 	onArtifactsRetained?: (cleanup: () => Promise<void>) => void;
 	/** Task UI agents keep live registry references; eval one-shots normally do not. */
@@ -207,12 +218,15 @@ export interface EffectiveSubagentPolicy {
 	discovery: DiscoveryResult;
 	agentName: string;
 	agent: AgentDefinition;
+	acceptedModelAlias?: AcceptedModelAlias;
 	effectiveAgent: AgentDefinition;
 	modelOverride?: string[];
 	/** Prepared read-only source fork for the bundled seance agent. */
 	preparedSession?: PreparedSeanceSession;
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
+	/** No request, override or agent definition named the model: {@link modelOverride} is the parent session's. */
+	modelInherited?: true;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
 	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
@@ -362,6 +376,14 @@ function assertDepthAndSpawnAllowed(request: StructuredSubagentRequest, agentNam
 	}
 }
 
+/** Only blank strings and arrays containing nothing but blank strings are ordinary task placeholders. */
+export function isBlankModelPlaceholder(value: unknown): boolean {
+	return (
+		(typeof value === "string" && value.trim() === "") ||
+		(Array.isArray(value) && value.every(entry => typeof entry === "string" && entry.trim() === ""))
+	);
+}
+
 /** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
 function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
 	if (perCallModelEnabled(settings, invocationKind)) return undefined;
@@ -504,6 +526,15 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 	return promise;
 }
 
+function assertAcceptedModelAlias(authorization: AcceptedModelAlias | undefined, name: string): void {
+	if (authorization && (authorization.agent.name !== name || !authorization.isValid())) {
+		throw new StructuredSubagentError(
+			"preflight",
+			`Live model alias "${name}" is no longer authorized by its input.`,
+		);
+	}
+}
+
 /**
  * Resolve every policy shared by task and eval before allocating artifacts or
  * dispatching work. Callers translate {@link StructuredSubagentError} into
@@ -525,7 +556,12 @@ export async function resolveEffectiveSubagentPolicy(
 	const discovery = await discoverAgentsShared(request.session.cwd, request.session.effectiveExtensionRoots?.());
 	const sessionAgents = request.session.getSessionAgents?.() ?? [];
 	const agents = [...discovery.agents, ...sessionAgents];
-	const agent = getAgent(agents, agentName);
+	const currentAgent = request.acceptedModelAlias ? undefined : getAgent(agents, agentName);
+	const acceptedModelAlias =
+		request.acceptedModelAlias ??
+		(currentAgent ? undefined : request.session.authorizeModelAliasForToolCall?.(agentName));
+	assertAcceptedModelAlias(acceptedModelAlias, agentName);
+	const agent = acceptedModelAlias?.agent ?? currentAgent;
 	if (!agent) {
 		const available = agents.map(candidate => candidate.name).join(", ") || "none";
 		const searched = discovery.searchedDirs?.map(dir => shortenPath(dir)).join(", ") || "none";
@@ -550,6 +586,7 @@ export async function resolveEffectiveSubagentPolicy(
 		try {
 			preparedSeance = await prepareSeance({
 				session: request.session,
+				storage: sessionTreeStorage(request.session),
 				invocationKind: request.invocationKind,
 				agent,
 				sourceSession: request.sourceSession,
@@ -592,14 +629,18 @@ export async function resolveEffectiveSubagentPolicy(
 	const compactionThresholdOverride = Object.hasOwn(compactionThresholdOverrides, agentName)
 		? compactionThresholdOverrides[agentName]
 		: undefined;
-	const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(request.session.settings));
-	const oauthAccountPools = Object.hasOwn(agentAccountPools, agentName) ? agentAccountPools[agentName] : undefined;
+	const oauthAccountPools = liveAgentAccountPools(request.session.settings, agentName);
 	const hasPreparedSeance = preparedSeance !== undefined;
-	// A `seance` name that resolved to anything but the bundled agent is an ordinary agent: its `model` is per-call.
-	const perCallSelector: unknown = request.perCallModel ?? (isBundledSeance(agent) ? undefined : request.seanceModel);
+	// Interpret the original seance value using this same resolved agent that dispatch will execute.
+	// Custom agents get ordinary task placeholders; bundled seance retains every explicit override.
+	const perCallSelector: unknown =
+		request.perCallModel ??
+		(isBundledSeance(agent) || (request.invocationKind === "task" && isBlankModelPlaceholder(request.seanceModel))
+			? undefined
+			: request.seanceModel);
 	const parentActiveModel = request.session.getActiveModel?.();
 	const userTaggedEffort =
-		sessionAgents.includes(agent) &&
+		(acceptedModelAlias !== undefined || sessionAgents.includes(agent)) &&
 		agent.thinkingLevel !== undefined &&
 		agent.thinkingLevel !== AUTO_THINKING &&
 		agent.model?.[0]?.endsWith(`:${agent.thinkingLevel}`) === true;
@@ -617,22 +658,30 @@ export async function resolveEffectiveSubagentPolicy(
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
-	const parentActiveModelPattern =
-		hasPreparedSeance || perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+	// A child that inherits the parent's model asks for the parent's requested model with the candidates its list
+	// gave it, so it can serve where the parent can; the requested model alone stands in for a child model
+	// without working credentials.
+	const inheritedModelPatterns =
+		hasPreparedSeance || perCallModelGrants ? undefined : request.session.getRequestedModelPatterns?.();
+	const parentActiveModelPattern = inheritedModelPatterns?.[0];
 	const modelResolution = {
 		requestModel: preparedSeance?.modelPatterns ?? request.model,
 		settingsOverride: hasPreparedSeance ? undefined : agentModelOverrides[agentName],
 		agentModel: hasPreparedSeance ? undefined : effectiveAgent.model,
 		settings: request.session.settings,
-		activeModelPattern: parentActiveModelPattern,
+		activeModelPattern: inheritedModelPatterns,
 		fallbackModelPattern: hasPreparedSeance ? undefined : request.session.getModelString?.(),
 	};
 	// Role identity and patterns come from one call so they cannot be derived
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
-		? { patterns: [(perCallSelector as string).trim()], role: undefined }
+	const {
+		patterns: modelOverride,
+		role: modelRole,
+		inherited: modelInherited,
+	} = perCallModelGrants
+		? { patterns: [(perCallSelector as string).trim()], role: undefined, inherited: undefined }
 		: resolveAgentModelSelection(modelResolution);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
@@ -646,10 +695,12 @@ export async function resolveEffectiveSubagentPolicy(
 		discovery,
 		agentName,
 		agent,
+		acceptedModelAlias,
 		effectiveAgent,
 		modelOverride,
 		preparedSession: preparedSeance?.session,
 		modelRole,
+		modelInherited,
 		serviceTierOverride,
 		compactionThresholdOverride,
 		oauthAccountPools,
@@ -711,7 +762,8 @@ async function applySpawnHook(
 	if (spawnResult?.model === undefined) return policy;
 	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
 	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+	// The hook named the replacement, so the child no longer runs the parent's model.
+	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note, modelInherited: undefined };
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -720,7 +772,9 @@ export async function reserveStructuredSubagentId(
 	identity: StructuredSubagentIdentity | undefined,
 ): Promise<string> {
 	if (identity?.id) return identity.id;
-	const manager = session.agentOutputManager ?? new AgentOutputManager(session.getArtifactsDir ?? (() => null));
+	const manager =
+		session.agentOutputManager ??
+		new AgentOutputManager(session.getArtifactsDir ?? (() => null), { storage: sessionTreeStorage(session) });
 	session.agentOutputManager ??= manager;
 	return manager.allocate(sanitizeAgentId(identity?.label) ?? generateTaskName());
 }
@@ -728,6 +782,8 @@ export async function reserveStructuredSubagentId(
 interface ArtifactLease {
 	sessionFile: string | null;
 	artifactsDir: string;
+	/** Where the leased subagents' transcripts are written: see {@link sessionTreeStorage}. */
+	storage: SessionStorage;
 	temporary: boolean;
 	unregister: (() => void) | undefined;
 }
@@ -737,17 +793,43 @@ async function leaseArtifacts(
 	invocationKind: StructuredSubagentRequest["invocationKind"],
 ): Promise<ArtifactLease> {
 	const sessionFile = session.getSessionFile();
+	const storage = sessionTreeStorage(session);
 	if (sessionFile) {
+		// Beside the parent's transcript, on the parent's store. The first write
+		// that needs it makes it: the subagent's transcript, whose refused
+		// writes its session keeps and sends again, or an output file, whose
+		// failure is logged. A store that refuses writes never fails the launch
+		// here.
 		const artifactsDir = sessionFile.slice(0, -6);
-		await fs.mkdir(artifactsDir, { recursive: true });
-		return { sessionFile, artifactsDir, temporary: false, unregister: undefined };
+		return { sessionFile, artifactsDir, storage, temporary: false, unregister: undefined };
 	}
 	const artifactsDir = path.join(
 		os.tmpdir(),
 		`${invocationKind === "eval" ? "omp-eval-agent" : "omp-task"}-${Snowflake.next()}`,
 	);
 	await fs.mkdir(artifactsDir, { recursive: true });
-	return { sessionFile: null, artifactsDir, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
+	return { sessionFile: null, artifactsDir, storage, temporary: true, unregister: registerArtifactsDir(artifactsDir) };
+}
+
+/**
+ * Remove a temporary lease: the transcripts of the subagents it held, then the
+ * directory with their tool artifacts. The task executor writes those
+ * transcripts (`<lease>/<Id>.jsonl`, `<lease>/<Id>/<Id.Sub>.jsonl`) through
+ * the lease's storage, which keeps them as rows rather than files under
+ * `session.storage: sql`, so removing the directory alone would leave them in
+ * the database.
+ */
+async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
+	const { storage } = lease;
+	for (const transcript of listTranscriptTree(storage, lease.artifactsDir)) {
+		try {
+			await storage.unlink(transcript);
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+		}
+	}
+	await fs.rm(lease.artifactsDir, { recursive: true, force: true });
+	lease.unregister?.();
 }
 
 /**
@@ -763,12 +845,55 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 	await session.refreshSkills();
 }
 
-function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	const skills = [...(session.skills ?? [])];
-	const autoloadSkills = agent.autoloadSkills?.length
-		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
-		: [];
-	return { skills, autoloadSkills };
+/**
+ * The live inputs of a subagent build, as `session` holds them: what a spawn of `session` passes, and
+ * what a cold revive of such a subagent takes while `session` is its live parent. The spawner applies its
+ * own policy over them (a restricted contract, MCP off).
+ */
+export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInputs {
+	return {
+		costGate: session.costGate,
+		cyberPolicyClosure: session.cyberPolicyClosure,
+		getApiKey: session.getApiKey,
+		authStorage: session.authStorage,
+		modelRegistry: session.modelRegistry,
+		settings: session.settings,
+		asyncJobManager: session.asyncJobManager,
+		inheritedSessionAgents: session.getSessionAgents?.(),
+		mcpManager: session.mcpManager,
+		contextFiles: session.contextFiles,
+		noContextFiles: session.noContextFiles,
+		// A kept-alive subagent keeps this list while it can be revived: the one copy its siblings on this thread share.
+		skills: spawnedSubagentSkills(session.skills),
+		workspaceTree: session.workspaceTree,
+		promptTemplates: session.promptTemplates,
+		rules: session.rules,
+		// The provider itself, never bound to `session`: the child's revive capture outlives its
+		// parking, so a bound copy would keep this parent's whole session graph alive for as long as
+		// the child can be revived.
+		extensionRoots: session.effectiveExtensionRoots,
+		preloadedExtensionPaths: session.extensionPaths,
+		preloadedPreparedExtensions: session.preparedExtensions,
+		preloadedCustomToolPaths: session.customToolPaths,
+		localProtocolOptions: sessionLocalProtocolOptions(session),
+		parentArtifactManager: session.getArtifactManager?.() ?? undefined,
+		parentHindsightSessionState: session.getHindsightSessionState?.(),
+		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
+		parentTelemetry: session.getTelemetry?.(),
+	};
+}
+
+/**
+ * The policy fields a subagent build takes from `session`, its spawner: its credential source and workspace roots.
+ * A cold revive takes them from the live parent the same way.
+ */
+export function subagentSpawnerPolicy(
+	session: ToolSession,
+): Pick<ExecutorOptions, "additionalDirectories" | "credentialSourceSessionId"> {
+	return {
+		additionalDirectories: session.additionalDirectories,
+		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
+	};
 }
 
 function buildExecutorOptions(
@@ -779,16 +904,13 @@ function buildExecutorOptions(
 ): ExecutorOptions {
 	const { session } = request;
 	const preparedSession = policy.preparedSession;
-	const { skills, autoloadSkills } = resolveAutoloadSkills(session, policy.agent);
-	const localProtocolOptions = sessionLocalProtocolOptions(session);
+	const live = subagentLiveInputs(session);
 	const restrictToolNames = preparedSession !== undefined || policy.planMode || session.restrictToolNames === true;
 	const enableMCP = !restrictToolNames && (session.enableMCP ?? true);
 	return {
+		...live,
 		cwd: session.cwd,
-		costGate: session.costGate,
-		additionalDirectories: session.additionalDirectories,
-		getApiKey: session.getApiKey,
-		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
+		...subagentSpawnerPolicy(session),
 		agent: policy.effectiveAgent,
 		task: renderSubagentUserPrompt(request.assignment),
 		assignment: request.assignment.trim(),
@@ -800,6 +922,7 @@ function buildExecutorOptions(
 		description: request.invocationKind === "eval" ? trimToUndefined(request.identity?.label) : undefined,
 		index: request.index ?? 0,
 		parentToolCallId: request.parentToolCallId,
+		spawnCallId: request.spawnCallId,
 		detached: request.detached,
 		id,
 		taskDepth: session.taskDepth ?? 0,
@@ -807,6 +930,7 @@ function buildExecutorOptions(
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
+		modelInherited: policy.modelInherited,
 		modelRoute: policy.modelRoute,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
@@ -826,6 +950,7 @@ function buildExecutorOptions(
 					outputSchemaMode: policy.schema.mode,
 				}),
 		sessionFile: lease.sessionFile,
+		sessionStorage: lease.storage,
 		persistArtifacts: !lease.temporary,
 		artifactsDir: lease.artifactsDir,
 		enableLsp: policy.enableLsp,
@@ -838,47 +963,27 @@ function buildExecutorOptions(
 		subagentEventBus: session.subagentEventBus,
 		onProgress: request.onProgress,
 		onToolResult: request.onToolResult,
-		authStorage: session.authStorage,
-		modelRegistry: session.modelRegistry,
-		settings: session.settings,
-		asyncJobManager: session.asyncJobManager,
-		inheritedSessionAgents: session.getSessionAgents?.(),
-		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,
+		mcpManager: enableMCP ? (live.mcpManager ?? MCPManager.instance()) : undefined,
 		mcpToolScope: session.mcpToolScope,
 		enableMCP,
 		customTools: request.customTools,
 		workPoolYieldItems: request.workPoolYieldItems,
-		contextFiles: session.contextFiles,
-		noContextFiles: session.noContextFiles,
-		skills,
+		// Parent snapshot forwarded for perf; the child still merges its own
+		// resources_discover contributions (executor.ts, session-tools.ts).
+		mergeDiscoveredSkillPaths: true,
 		// Autoload runs after session start, outside the seance isolation options.
-		autoloadSkills: preparedSession ? undefined : autoloadSkills,
-		workspaceTree: session.workspaceTree,
-		promptTemplates: session.promptTemplates,
-		rules: session.rules,
+		// Names only: the executor resolves them against the child session's
+		// merged skill set after startup `resources_discover`, so child-discovered
+		// or child-replaced skills autoload correctly (executor.ts).
+		autoloadSkillNames: preparedSession ? undefined : (policy.agent.autoloadSkills ?? []),
 		// Root policy and module paths have separate jobs: the live policy drives
 		// recursive sub-discovery; preloaded paths only avoid re-scanning/reusing
 		// parent-bound extension instances while constructing the child.
-		// Forward the provider itself, never bound to `session`: the child's revive
-		// capture outlives its parking, so a bound copy would keep this parent's
-		// whole session graph alive for as long as the child can be revived.
-		extensionRoots: session.effectiveExtensionRoots,
-		preloadedExtensionPaths: restrictToolNames ? [] : session.extensionPaths,
-		preloadedPreparedExtensions: session.preparedExtensions,
-		preloadedCustomToolPaths: restrictToolNames ? [] : session.customToolPaths,
-		localProtocolOptions,
-		parentArtifactManager: preparedSession ? undefined : (session.getArtifactManager?.() ?? undefined),
-		parentHindsightSessionState: session.getHindsightSessionState?.(),
-		parentMnemopiSessionState: session.getMnemopiSessionState?.(),
-		onRelease:
-			preparedSession !== undefined && lease.temporary
-				? async () => {
-						await fs.rm(lease.artifactsDir, { recursive: true, force: true });
-						lease.unregister?.();
-					}
-				: undefined,
-		parentTelemetry: session.getTelemetry?.(),
+		preloadedExtensionPaths: restrictToolNames ? [] : live.preloadedExtensionPaths,
+		preloadedCustomToolPaths: restrictToolNames ? [] : live.preloadedCustomToolPaths,
+		parentArtifactManager: preparedSession ? undefined : live.parentArtifactManager,
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+		rootSessionId: spawnRootSessionId(session),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 	};
@@ -1033,12 +1138,20 @@ function describeSalvagedWork(result: SingleResult): string {
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
+	const cleanupArtifacts = (): Promise<void> => removeTemporaryLease(lease);
+	// A seance's temporary artifacts end with its agent, but this run's end
+	// still publishes its result there: a release of the agent as its run
+	// finishes removes them only once this run has ended.
+	const artifactsRelease =
+		policy.preparedSession !== undefined && lease.temporary ? releaseAfterRunEnd(cleanupArtifacts) : undefined;
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
 	let completedSuccessfully = false;
 	let hasValidStructuredOutput = false;
 	let deferredCleanup: Promise<void> | undefined;
+	/** An isolated run's IRC wake hold, kept until its merge is over (the `finally`). */
+	let releaseIrcWakes: (() => void) | undefined;
 	// Set once the child returns: every later step (structured-output
 	// metadata, isolation merge, nested patch apply) can still throw, and the
 	// failure must carry the exit status and artifact the child produced.
@@ -1058,6 +1171,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
+		baseOptions.onRelease = artifactsRelease?.onRelease;
 		baseOptions.planReference = await loadPlanReference(request, policy);
 		let isolationContext: IsolationContext | null = null;
 		if (policy.isIsolated) {
@@ -1084,10 +1198,14 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				: undefined;
 		let result: SingleResult;
 		try {
+			assertAcceptedModelAlias(policy.acceptedModelAlias, policy.agentName);
 			if (!isolationContext) {
 				result = await runSubprocess(baseOptions);
 				onSubprocessResult?.(result);
 			} else {
+				baseOptions.deferIrcWakeRelease = release => {
+					releaseIrcWakes = release;
+				};
 				result = await runIsolatedSubprocess({
 					baseOptions,
 					context: isolationContext,
@@ -1175,31 +1293,44 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			{ cause: error, result: settled },
 		);
 	} finally {
-		const shouldRetainArtifacts =
-			request.detached === true ||
-			retainSalvagedArtifact ||
-			((request.retainArtifacts || policy.preparedSession !== undefined) &&
-				(completedSuccessfully || hasValidStructuredOutput)) ||
-			(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
-		const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
-		const cleanupArtifacts = async (): Promise<void> => {
-			await fs.rm(lease.artifactsDir, { recursive: true, force: true });
-			lease.unregister?.();
-		};
-		if (shouldCleanup) {
-			if (deferredCleanup) {
-				trackLateCleanup(deferredCleanup.then(cleanupArtifacts), {
-					resource: "artifacts",
+		// The merge and the nested-patch apply are over: a held peer message may
+		// now wake a turn in the worktree.
+		releaseIrcWakes?.();
+		// This run's end is done with its artifacts: a release of its seance
+		// asked for before now removes them from here, and that removal is the
+		// only one.
+		const released = artifactsRelease?.end();
+		if (released) {
+			await released.catch(error => {
+				logger.warn("Seance artifacts release failed", {
 					artifactsDir: lease.artifactsDir,
+					error: error instanceof Error ? error.message : String(error),
 				});
-			} else {
-				await cleanupArtifacts();
+			});
+		} else {
+			// The cleanup the run left going on may still write here (a failed
+			// isolated run's late release), so the artifacts go only after it.
+			const lateCleanup = deferredCleanup;
+			const removeArtifacts = lateCleanup ? () => lateCleanup.then(cleanupArtifacts) : cleanupArtifacts;
+			const shouldRetainArtifacts =
+				request.detached === true ||
+				retainSalvagedArtifact ||
+				((request.retainArtifacts || policy.preparedSession !== undefined) &&
+					(completedSuccessfully || hasValidStructuredOutput)) ||
+				(policy.isIsolated && (!policy.applyChanges || changesApplied === false || requiresRecoveryArtifacts));
+			const shouldCleanup = lease.temporary && !shouldRetainArtifacts;
+			if (shouldCleanup) {
+				if (lateCleanup) {
+					trackLateCleanup(removeArtifacts(), { resource: "artifacts", artifactsDir: lease.artifactsDir });
+				} else {
+					await removeArtifacts();
+				}
+			} else if (lease.temporary && request.onArtifactsRetained) {
+				// Retained rather than cleaned up now: the caller (e.g. an async
+				// job body) owns disposing it once the retained handle is no
+				// longer needed, instead of it leaking for the process lifetime.
+				request.onArtifactsRetained(removeArtifacts);
 			}
-		} else if (lease.temporary && request.onArtifactsRetained) {
-			// Retained rather than cleaned up now: the caller (e.g. an async
-			// job body) owns disposing it once the retained handle is no
-			// longer needed, instead of it leaking for the process lifetime.
-			request.onArtifactsRetained(cleanupArtifacts);
 		}
 	}
 }

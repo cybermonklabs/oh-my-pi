@@ -1,0 +1,198 @@
+import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+
+// Real RPC mode and AgentSession with a scripted model and extension hooks:
+// - a prompt starting with "hold-start:" pauses inside before_agent_start (after
+//   admission, before agent_start), notifies the client, and releases right after
+//   session.abort() returns so the admitted prompt drops before any run starts;
+// - input containing "hold-preflight" arms a one-shot hold in the usage preflight
+//   (retry.usageAwareFallback is on): the next authStorage.health.model call notifies
+//   the client and settles only when its signal aborts, so the continuation that drains
+//   a follow-up queued on an idle session waits there, before agent_start, until the
+//   next abort or until the host takes that follow-up back; every other call reports
+//   unknown usage health at once;
+// - input containing "refuse-step4" or "hold-step4" arms a plan for the drain it starts (whose
+//   before_agent_start handler could switch the model, so its first check only holds): the
+//   drain's first usage check and its run's route choice read unknown health, and step 4 of the
+//   admission point then reads reserve, which the fail-closed reserve policy refuses
+//   ("refuse-step4"), or holds until its signal aborts after notifying "step4 held" ("hold-step4");
+// - a prompt containing "agent-followup" queues an agent-attributed follow-up on
+//   turn_start and notifies the client once it is queued;
+// - a model call whose last user message contains "long turn" stays open until the
+//   abort; every other call replies at once;
+// - a goal_updated notification for a goal whose objective starts with "hold-goal:" (as when a
+//   switch adopts a saved session's goal) holds for four macrotasks, longer than a settle
+//   check's two hops, so a check already due when it began writes first; it then notifies the
+//   client and waits until the client sends abort_branch_summary, which overtakes the
+//   serialized commands.
+// Optional env knobs:
+// - SETTLE_HOLD_PERSIST=1: persist the session under cwd instead of in-memory;
+// - SETTLE_HOLD_SLOW_LOAD_MS=<ms>: delay every session-file load (a switch's target load) by that long.
+const cwd = process.cwd();
+const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+authStorage.keys.setRuntime("anthropic", "test-key");
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const sessionManager =
+	Bun.env.SETTLE_HOLD_PERSIST === "1" ? SessionManager.create(cwd, cwd) : SessionManager.inMemory(cwd);
+const runtime = new ExtensionRuntime();
+const slowLoadMs = Number(Bun.env.SETTLE_HOLD_SLOW_LOAD_MS ?? 0);
+if (slowLoadMs > 0) {
+	const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
+	sessionManager.setSessionFile = async (sessionFile, options) => {
+		await Bun.sleep(slowLoadMs);
+		await setSessionFile(sessionFile, options);
+	};
+}
+
+let holdRelease: PromiseWithResolvers<void> | undefined;
+let goalHookRelease: PromiseWithResolvers<void> | undefined;
+let preflightHoldArmed = false;
+let agentFollowUpRequested = false;
+let step4Plan: "refuse" | "hold" | undefined;
+let step4Calls = 0;
+const extension = await loadExtensionFromFactory(
+	pi => {
+		pi.on("before_agent_start", async event => {
+			if (!event.prompt.startsWith("hold-start:")) return undefined;
+			const gate = Promise.withResolvers<void>();
+			holdRelease = gate;
+			session.emitNotice("info", "start held");
+			await gate.promise;
+			return undefined;
+		});
+		pi.on("input", event => {
+			if (event.text.includes("hold-preflight")) preflightHoldArmed = true;
+			if (event.text.includes("agent-followup")) agentFollowUpRequested = true;
+			const plan = event.text.includes("refuse-step4")
+				? "refuse"
+				: event.text.includes("hold-step4")
+					? "hold"
+					: undefined;
+			if (plan) {
+				step4Plan = plan;
+				step4Calls = 0;
+			}
+			return undefined;
+		});
+		pi.on("turn_start", () => {
+			if (!agentFollowUpRequested) return;
+			agentFollowUpRequested = false;
+			const unsubscribe = agent.onQueueChange(() => {
+				if (session.queuedMessageCount === 0) return;
+				unsubscribe();
+				session.emitNotice("info", "agent followup queued");
+			});
+			pi.sendMessage(
+				{ customType: "test-agent-followup", content: "agent follow-up", display: true, attribution: "agent" },
+				{ deliverAs: "followUp" },
+			);
+		});
+		pi.on("goal_updated", async event => {
+			if (!event.goal?.objective.startsWith("hold-goal:")) return;
+			const gate = Promise.withResolvers<void>();
+			goalHookRelease = gate;
+			for (let hop = 0; hop < 4; hop++) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+			}
+			session.emitNotice("info", "goal hook held");
+			await gate.promise;
+		});
+	},
+	cwd,
+	new EventBus(),
+	runtime,
+	"settle-hold",
+);
+const extensionRunner = new ExtensionRunner([extension], runtime, cwd, sessionManager, modelRegistry);
+const held: MockResponse = { content: ["Held"], delayMs: 600_000 };
+const reply: MockResponse = { content: ["Done"] };
+const mock = createMockModel({
+	handler: context => {
+		const content = context.messages.findLast(message => message.role === "user")?.content;
+		const text =
+			typeof content === "string" ? content : content?.map(part => (part.type === "text" ? part.text : "")).join("");
+		return text?.includes("long turn") ? held : reply;
+	},
+});
+const agent = new Agent({
+	getApiKey: () => "test-key",
+	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	streamFn: mock.stream,
+});
+const session = new AgentSession({
+	agent,
+	sessionManager,
+	settings: Settings.isolated({
+		"compaction.enabled": false,
+		"retry.enabled": false,
+		"retry.usageAwareFallback": true,
+		// Only the "refuse-step4" plan reports a reserve; every other call reads unknown health.
+		"retry.usageReservePolicy": "fail-closed",
+	}),
+	modelRegistry,
+	extensionRunner,
+});
+function holdUntilAbort(signal: AbortSignal | undefined, notice: string): Promise<never> {
+	const aborted = Promise.withResolvers<never>();
+	const release = () => aborted.reject(signal?.reason);
+	if (signal?.aborted) release();
+	else signal?.addEventListener("abort", release, { once: true });
+	session.emitNotice("info", notice);
+	return aborted.promise;
+}
+authStorage.health.model = (_provider, { signal }) => {
+	if (step4Plan) {
+		// Call 1 is the drain's first check, call 2 its run's route choice, call 3 step 4 of the admission point.
+		if (++step4Calls === 3) {
+			const plan = step4Plan;
+			step4Plan = undefined;
+			if (plan === "hold") return holdUntilAbort(signal, "step4 held");
+			return Promise.resolve({
+				state: "reserve" as const,
+				accounts: [
+					{
+						credentialId: 1,
+						credentialType: "oauth" as const,
+						state: "reserve" as const,
+						remainingFraction: 0.05,
+					},
+				],
+			});
+		}
+		return Promise.resolve({ state: "unknown" as const, accounts: [] });
+	}
+	if (!preflightHoldArmed) return Promise.resolve({ state: "unknown" as const, accounts: [] });
+	preflightHoldArmed = false;
+	return holdUntilAbort(signal, "preflight held");
+};
+const originalAbort = session.abort.bind(session);
+session.abort = async (...args) => {
+	try {
+		await originalAbort(...args);
+	} finally {
+		const gate = holdRelease;
+		holdRelease = undefined;
+		gate?.resolve();
+	}
+};
+const originalAbortBranchSummary = session.abortBranchSummary.bind(session);
+session.abortBranchSummary = () => {
+	const gate = goalHookRelease;
+	goalHookRelease = undefined;
+	gate?.resolve();
+	originalAbortBranchSummary();
+};
+await runRpcMode(session);

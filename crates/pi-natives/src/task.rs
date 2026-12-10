@@ -415,6 +415,27 @@ where
 	AsyncTask::new(Blocking { tag, cancel_token: cancel_token.into(), work: Some(Box::new(work)) })
 }
 
+/// Settle a filesystem walk's Promise. `result` is `None` when the deadline
+/// beat the walk; the walk is cancelled by then, so a provider cannot hold the
+/// Promise up.
+///
+/// Only an explicit abort rejects a walk that finished. An elapsed deadline
+/// alone does not: settlement runs on the JS thread, which can be busy long
+/// after the walk finished inside its budget.
+fn settle_walk<T>(
+	token: &CancelToken,
+	result: Option<Result<T>>,
+	cancelled: impl FnOnce(AbortReason) -> Error,
+) -> Result<T> {
+	if let Some(reason) = token.abort_reason() {
+		return Err(match reason {
+			AbortReason::Timeout => Error::from_reason("Aborted: Timeout"),
+			reason => cancelled(reason),
+		});
+	}
+	result.unwrap_or_else(|| Err(Error::from_reason("Aborted: Timeout")))
+}
+
 /// Run synchronous filesystem work without occupying libuv's pool.
 ///
 /// Provider callbacks may need that pool for async I/O; cancellation interrupts
@@ -433,17 +454,7 @@ where
 	let settlement_token = cancel_token.clone();
 	let promise = env.spawn_future_with_callback(
 		async move { Ok(run_filesystem_worker(tag, cancel_token, fs, work).await) },
-		move |env, result| {
-			if let Some(reason) = settlement_token.abort_reason() {
-				return Err(match reason {
-					AbortReason::Timeout => Error::from_reason("Aborted: Timeout"),
-					_ => abort_error(*env, reason),
-				});
-			}
-			// An elapsed deadline has no explicit abort flag. The worker was
-			// already cancelled, so the provider cannot hold up this Promise.
-			result.unwrap_or_else(|| Err(Error::from_reason("Aborted: Timeout")))
-		},
+		move |env, result| settle_walk(&settlement_token, result, |reason| abort_error(*env, reason)),
 	)?;
 	// `Settled` only adds settlement reporting; the Promise still resolves to
 	// `T`.
@@ -470,15 +481,7 @@ where
 	let settlement_token = cancel_token.clone();
 	let promise = env.spawn_future_with_callback(
 		async move { Ok(run_filesystem_future(tag, cancel_token, fs, work).await) },
-		move |env, result| {
-			if let Some(reason) = settlement_token.abort_reason() {
-				return Err(match reason {
-					AbortReason::Timeout => Error::from_reason("Aborted: Timeout"),
-					_ => abort_error(*env, reason),
-				});
-			}
-			result.unwrap_or_else(|| Err(Error::from_reason("Aborted: Timeout")))
-		},
+		move |env, result| settle_walk(&settlement_token, result, |reason| abort_error(*env, reason)),
 	)?;
 	Ok(PromiseRaw::new(env.raw(), promise.raw()))
 }
@@ -776,66 +779,12 @@ mod tests {
 	/// runtime, and a bare `JoinHandle` would detach on drop. Covers a walk
 	/// that yields between directories; one parked in a stalled syscall is
 	/// bounded by the device.
-	#[test]
-	fn dropping_the_caller_stops_the_walk() {
-		use std::{
-			sync::{
-				Arc,
-				atomic::{AtomicBool, Ordering},
-			},
-			time::Duration,
-		};
-
-		let host = tokio::runtime::Builder::new_multi_thread()
-			.worker_threads(1)
-			.enable_all()
-			.build()
-			.unwrap();
-		let started = Arc::new(AtomicBool::new(false));
-		let ran_on = Arc::new(AtomicBool::new(false));
-		let started_probe = Arc::clone(&started);
-		let ran_on_probe = Arc::clone(&ran_on);
-
-		host.block_on(async move {
-			let walk = Box::pin(run_filesystem_future(
-				"dropped",
-				CancelToken::new(None, None),
-				Fs::native(),
-				move |_fs| async move {
-					started_probe.store(true, Ordering::SeqCst);
-					// The yield point a walker has between directories.
-					tokio::time::sleep(Duration::from_millis(200)).await;
-					ran_on_probe.store(true, Ordering::SeqCst);
-					Ok(1_u32)
-				},
-			));
-			let mut walk = Some(walk);
-			// Start it, then let go while the work is still in flight.
-			tokio::select! {
-				_ = walk.as_mut().unwrap() => panic!("the walk finished before it was dropped"),
-				() = tokio::time::sleep(Duration::from_millis(60)) => {},
-			}
-			assert!(started.load(Ordering::SeqCst), "the walk never started");
-			drop(walk.take());
-
-			tokio::time::sleep(Duration::from_millis(400)).await;
-			assert!(
-				!ran_on.load(Ordering::SeqCst),
-				"the walk ran on after its caller was dropped, so a torn-down host leaves filesystem \
-				 work running"
-			);
-		});
-	}
-
-	/// Dropping the caller stops work placed on the filesystem runtime. A bare
-	/// `JoinHandle` detaches on drop, so without the abort guard a recovery
-	/// walk would run on after the session that asked for it closed.
 	///
 	/// The start is a handshake rather than a sleep, so a slow scheduler
-	/// cannot fail it; only the span between the drop and the work's own
+	/// cannot fail it; only the span between the drop and the walk's own
 	/// completion is a wait, and it is generous.
 	#[test]
-	fn dropping_the_caller_stops_work_on_the_filesystem_runtime() {
+	fn dropping_the_caller_stops_the_walk() {
 		use std::{
 			sync::{
 				Arc,
@@ -854,11 +803,71 @@ mod tests {
 		let ran_on_probe = Arc::clone(&ran_on);
 
 		host.block_on(async move {
+			let walk = Box::pin(run_filesystem_future(
+				"dropped",
+				CancelToken::new(None, None),
+				Fs::native(),
+				move |_fs| async move {
+					let _ = started_tx.send(());
+					// The yield point a walker has between directories.
+					tokio::time::sleep(Duration::from_secs(2)).await;
+					ran_on_probe.store(true, Ordering::SeqCst);
+					Ok(1_u32)
+				},
+			));
+			let mut walk = Some(walk);
+			// Let go the moment the walk is in flight.
+			tokio::select! {
+				_ = walk.as_mut().unwrap() => panic!("the walk finished before it was dropped"),
+				started = started_rx.recv_async() => started.expect("the walk never started"),
+			}
+			drop(walk.take());
+
+			tokio::time::sleep(Duration::from_secs(3)).await;
+			assert!(
+				!ran_on.load(Ordering::SeqCst),
+				"the walk ran on after its caller was dropped, so a torn-down host leaves filesystem \
+				 work running"
+			);
+		});
+	}
+
+	/// Dropping the caller stops work placed on the filesystem runtime. A bare
+	/// `JoinHandle` detaches on drop, so without the abort guard a recovery
+	/// walk would run on after the session that asked for it closed.
+	///
+	/// The start is a handshake and the end is the work's own drop, so no
+	/// step waits on a clock: the work never finishes on its own, and only the
+	/// abort can drop it.
+	#[test]
+	fn dropping_the_caller_stops_work_on_the_filesystem_runtime() {
+		use std::time::Duration;
+
+		/// Sends on its channel when dropped: the work future that holds it
+		/// was dropped, so it can never run on.
+		struct SignalOnDrop(flume::Sender<()>);
+
+		impl Drop for SignalOnDrop {
+			fn drop(&mut self) {
+				let _ = self.0.send(());
+			}
+		}
+
+		let host = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		let (started_tx, started_rx) = flume::bounded::<()>(1);
+		let (dropped_tx, dropped_rx) = flume::bounded::<()>(1);
+
+		host.block_on(async move {
 			let work = Box::pin(on_filesystem_runtime("dropped", async move {
+				let _dropped = SignalOnDrop(dropped_tx);
 				let _ = started_tx.send(());
-				// The yield point a walker has between directories.
-				tokio::time::sleep(Duration::from_secs(2)).await;
-				ran_on_probe.store(true, Ordering::SeqCst);
+				// The yield point a walker has between directories, held open
+				// until the work is dropped.
+				std::future::pending::<()>().await;
 			}));
 			let mut work = Some(work);
 			// Let go the moment the work is in flight.
@@ -868,7 +877,93 @@ mod tests {
 			}
 			drop(work.take());
 
-			tokio::time::sleep(Duration::from_secs(3)).await;
+			tokio::time::timeout(Duration::from_secs(10), dropped_rx.recv_async())
+				.await
+				.expect(
+					"the work ran on after its caller was dropped, so a closed session leaves \
+					 filesystem work running",
+				)
+				.expect("the work's drop signal never arrived");
+		});
+	}
+
+	/// Dropping the caller aborts the work at once: the work's gate opens
+	/// right after the drop, and an abort requested by the drop keeps the work
+	/// from running past it (a task is cancelled before its next poll). An
+	/// abort that lands later lets the work run on. No step waits on a clock
+	/// except the generous bound on the drop signal.
+	#[test]
+	fn dropping_the_caller_aborts_the_work_before_it_runs_again() {
+		use std::{
+			future::Future,
+			pin::Pin,
+			sync::{
+				Arc,
+				atomic::{AtomicBool, Ordering},
+			},
+			task::{Context, Poll},
+			time::Duration,
+		};
+
+		/// Sends on its channel when dropped.
+		struct SignalOnDrop(flume::Sender<()>);
+
+		impl Drop for SignalOnDrop {
+			fn drop(&mut self) {
+				let _ = self.0.send(());
+			}
+		}
+
+		/// `inner`, which says `started` the first time it is pending.
+		struct Waiting<F> {
+			started: Option<flume::Sender<()>>,
+			inner:   F,
+		}
+
+		impl<F: Future + Unpin> Future for Waiting<F> {
+			type Output = F::Output;
+
+			fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+				let polled = Pin::new(&mut self.inner).poll(cx);
+				if polled.is_pending()
+					&& let Some(started) = self.started.take()
+				{
+					let _ = started.send(());
+				}
+				polled
+			}
+		}
+
+		let host = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		let (started_tx, started_rx) = flume::bounded::<()>(1);
+		let (dropped_tx, dropped_rx) = flume::bounded::<()>(1);
+		let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+		let ran_on = Arc::new(AtomicBool::new(false));
+		let ran_on_probe = Arc::clone(&ran_on);
+
+		host.block_on(async move {
+			let work = Box::pin(on_filesystem_runtime("dropped", async move {
+				let _dropped = SignalOnDrop(dropped_tx);
+				let _ = Waiting { started: Some(started_tx), inner: gate_rx }.await;
+				ran_on_probe.store(true, Ordering::SeqCst);
+			}));
+			let mut work = Some(work);
+			tokio::select! {
+				_ = work.as_mut().unwrap() => panic!("the work finished before it was dropped"),
+				started = started_rx.recv_async() => started.expect("the work never started"),
+			}
+			drop(work.take());
+			// The gate opens at once: only an abort the drop already requested
+			// stops the work here.
+			let _ = gate_tx.send(());
+			tokio::time::timeout(Duration::from_secs(10), dropped_rx.recv_async())
+				.await
+				.expect("the dropped work was never dropped")
+				.expect("the work's drop signal never arrived");
 			assert!(
 				!ran_on.load(Ordering::SeqCst),
 				"the work ran on after its caller was dropped, so a closed session leaves filesystem \
@@ -945,6 +1040,111 @@ mod tests {
 		assert!(matches!(aborted, Ok(None)), "abort waited for a busy worker");
 		assert!(matches!(timed_out, Ok(None)), "deadline waited for a busy worker");
 		assert!(!ran.load(Ordering::SeqCst), "cancelled queued work executed");
+	}
+
+	/// A glob started while another task on the runtime writes into a FIFO
+	/// that nothing drains still settles. Production runs every glob as this
+	/// future on the shared napi runtime, so a write that waits for room on a
+	/// worker leaves globs, and everything else on that runtime, pending. The
+	/// runtime here has one worker, and the write fills the FIFO first.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_glob_settles_while_a_fifo_write_waits_for_its_reader() {
+		use std::{
+			os::{
+				fd::AsRawFd as _,
+				unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _},
+			},
+			sync::mpsc,
+			time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+		};
+
+		const BOUND: Duration = Duration::from_secs(5);
+		let nanos = SystemTime::now()
+			.duration_since(UNIX_EPOCH)
+			.unwrap()
+			.as_nanos();
+		let dir = std::env::temp_dir()
+			.join(format!("pi-natives-glob-victim-{}-{nanos}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join("found.txt"), "x").unwrap();
+		let fifo = dir.join("fifo");
+		let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+		// SAFETY: `c_path` is a NUL-terminated path, valid for the call.
+		let made = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+		assert_eq!(made, 0, "mkfifo: {}", std::io::Error::last_os_error());
+		// The reader stays open and never reads: the write's open finds it,
+		// and the write fills the FIFO and then waits for room.
+		let reader = std::fs::OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&fifo)
+			.unwrap();
+		// SAFETY: `F_GETPIPE_SZ` takes no argument; `reader` owns the fd.
+		let capacity = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETPIPE_SZ) };
+		let queued = || {
+			let mut queued: libc::c_int = 0;
+			// SAFETY: `FIONREAD` writes one `c_int` through the pointer, which
+			// is valid for the call; `reader` owns the fd.
+			unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
+			queued
+		};
+
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(1)
+			.enable_all()
+			.build()
+			.unwrap();
+		let writer =
+			runtime.spawn(async move { Fs::native().write(&fifo, vec![b'x'; 1 << 20]).await });
+		let filled_by = Instant::now() + BOUND;
+		while queued() < capacity {
+			assert!(Instant::now() < filled_by, "the write never filled the FIFO");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+
+		let (settled_tx, settled_rx) = mpsc::channel();
+		let root = dir.clone();
+		runtime.spawn(async move {
+			let settled = run_filesystem_future(
+				"glob",
+				CancelToken::new(None, None),
+				Fs::native(),
+				move |fs| async move {
+					let root = pi_walker::fs::resolve_dir(&fs, &root)
+						.await
+						.map_err(walk_failure)?;
+					let walker = pi_walker::Fs::new(&fs, &root);
+					let opts =
+						pi_walker::glob::GlobOptions { pattern: "*.txt".into(), ..Default::default() };
+					pi_walker::glob::glob(&walker, &root, &opts)
+						.await
+						.map_err(|err| Error::from_reason(err.to_string()))
+				},
+			)
+			.await;
+			let paths = settled.map(|result| {
+				result.map(|matches| {
+					matches
+						.into_inner()
+						.into_iter()
+						.map(|matched| matched.path)
+						.collect::<Vec<_>>()
+				})
+			});
+			let _ = settled_tx.send(paths);
+		});
+		let settled = settled_rx.recv_timeout(BOUND);
+		// Release the write either way: once its reader leaves it fails.
+		drop(reader);
+		let _ = runtime.block_on(async { tokio::time::timeout(BOUND, writer).await });
+		runtime.shutdown_timeout(Duration::from_secs(1));
+		let _ = std::fs::remove_dir_all(&dir);
+		let paths = settled
+			.unwrap_or_else(|_| panic!("DEADLINE fired: the glob did not settle within {BOUND:?}"))
+			.expect("the glob was not cancelled")
+			.expect("the glob succeeded");
+		assert_eq!(paths, ["found.txt"]);
 	}
 
 	#[tokio::test]
@@ -1047,5 +1247,36 @@ mod tests {
 		assert_eq!(task.compute().unwrap().into_inner(), 1);
 		let err = task.compute().unwrap_err();
 		assert!(err.reason.contains("work already consumed"), "reason = {}", err.reason);
+	}
+
+	#[test]
+	fn settle_walk_delivers_a_finished_walk_past_its_deadline() {
+		let expired = CancelToken::new(Some(0), None);
+		assert!(expired.heartbeat().is_err(), "the deadline has not elapsed");
+		let delivered = settle_walk(&expired, Some(Ok(7_u32)), |reason| {
+			panic!("an elapsed deadline settled as an abort ({reason:?})")
+		});
+		assert_eq!(delivered.unwrap(), 7);
+	}
+
+	#[test]
+	fn settle_walk_rejects_a_finished_walk_on_explicit_abort() {
+		let mut token = CancelToken::new(None, None);
+		token.emplace_abort_token().abort(AbortReason::Signal);
+		let rejected = settle_walk(&token, Some(Ok(7_u32)), |reason| {
+			Error::new(Status::Cancelled, format!("cancelled: {reason:?}"))
+		});
+		let error = rejected.unwrap_err();
+		assert_eq!(error.status, Status::Cancelled);
+		assert_eq!(error.reason, "cancelled: Signal");
+	}
+
+	#[test]
+	fn settle_walk_rejects_a_walk_the_deadline_beat_as_a_timeout() {
+		let expired = CancelToken::new(Some(0), None);
+		let rejected = settle_walk::<u32>(&expired, None, |reason| {
+			panic!("an elapsed deadline settled as an abort ({reason:?})")
+		});
+		assert_eq!(rejected.unwrap_err().reason, "Aborted: Timeout");
 	}
 }
