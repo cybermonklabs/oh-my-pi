@@ -3,7 +3,7 @@ import { type AnthropicOptions, streamAnthropic } from "@oh-my-pi/pi-ai/provider
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { withEnv } from "./helpers";
-import { nestedChain } from "./helpers/deep-nesting";
+import { DEEP_LEVELS, nestedChain, nestingOf } from "./helpers/deep-nesting";
 import { testModel } from "./helpers/uai2";
 
 const BINDING_BETA = "thinking-binding-controls-2026-08-01";
@@ -39,7 +39,7 @@ interface CapturedRequest {
 		context_management?: unknown;
 		fallback_credit_token?: string;
 		fallbacks?: unknown;
-		messages?: unknown;
+		messages?: Array<{ role: string; content: string | Array<Record<string, unknown>> }>;
 		output_config?: { effort?: string; task_budget?: unknown };
 		tools?: Array<Record<string, unknown>>;
 	};
@@ -180,10 +180,9 @@ describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 		expect(request.beta).toContain(EFFORT_BETA);
 	});
 
-	// A frozen request replays the conversation, whose tool calls' arguments are any JSON. 30,000 levels: the client
-	// writes the request body with `JSON.stringify`, which stops at 40,000 (anthropic-client.ts, outside this change).
-	it("redeems a frozen fallback-credit request whose tool arguments nest 30,000 levels", async () => {
-		const input = nestedChain({ leaf: "bottom" }, 30_000);
+	// A frozen redemption must retain tool inputs deeper than the native request writer can serialize.
+	it("redeems a frozen fallback-credit request whose tool arguments nest 50,000 levels", async () => {
+		const input = nestedChain();
 		const request = await captureRequest(off(GATEWAY), {
 			fallbackCreditRedemption: {
 				token: "fct_frozen",
@@ -204,6 +203,9 @@ describe("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", () => {
 		});
 		// The frozen body carries no withheld field, so it is redeemed as frozen.
 		expect(request.body.fallback_credit_token).toBe("fct_frozen");
+		const content = request.body.messages?.[1]?.content;
+		const call = Array.isArray(content) ? content.find(block => block.type === "tool_use") : undefined;
+		expect(nestingOf(call?.input)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	}, 30_000);
 
 	// The check compares a copy the switch's fields were withheld from with a second copy, not with the body: a value

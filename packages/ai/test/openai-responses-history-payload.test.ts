@@ -34,6 +34,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { createCodexModel } from "./helpers";
+import { nestedChain, nestedChainJson } from "./helpers/deep-nesting";
 
 beforeEach(() => {
 	vi.spyOn(piUtils, "getInstallId").mockReturnValue("00000000-0000-4000-8000-000000000001");
@@ -612,6 +613,24 @@ describe("OpenAI responses history payload", () => {
 		expect(reasoningTexts(cold.input)).toEqual(["Read the note first.", "The note says hello."]);
 		expect(findItem(cold.input, "function_call", "call_1")?.arguments).toBe('{"path": "note.txt"}');
 		expect(cold.input).toEqual(warmPayload.input);
+	});
+
+	it("rebuilds a tool call with arguments nested past the native JSON writer's stack", () => {
+		const context: Context = {
+			messages: [
+				user("Read note.txt."),
+				assistant([{ type: "toolCall", id: "call_1", name: "read", arguments: nestedChain() }], {
+					api: "openai-completions",
+					provider: "other-host",
+					model: "other-model",
+					stopReason: "toolUse",
+				}),
+				toolResult("call_1", "read", "hello"),
+				user("Read it again."),
+			],
+		};
+		const input = responsesInput(plaintextReasoningModel, context);
+		expect(findItem(input, "function_call", "call_1")?.arguments).toBe(nestedChainJson());
 	});
 
 	it("replays only plaintext reasoning turns without server-issued state on a cold session", async () => {

@@ -42,6 +42,28 @@ function rejected(status: number, body: Bun.BodyInit | null, headers?: ResponseI
 }
 
 describe("AnthropicMessagesClient request and errors", () => {
+	it("sends proxy tool input without calling has or getPrototypeOf traps", async () => {
+		const { calls, client } = fixture([new Response("{}")]);
+		const input = new Proxy(
+			{ path: "a.ts" },
+			{
+				has() {
+					throw new Error("has trap called");
+				},
+				getPrototypeOf() {
+					throw new Error("getPrototypeOf trap called");
+				},
+			},
+		);
+		const toolUse = { type: "tool_use", id: "toolu_1", name: "read", input } as const;
+		await client.messages
+			.create({ ...params, messages: [...params.messages, { role: "assistant", content: [toolUse] }] })
+			.asResponse();
+		expect(String(calls[0].init?.body)).toBe(
+			'{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"a.ts"}}]}],"max_tokens":64,"stream":true}',
+		);
+	});
+
 	it.each([
 		[400, "invalid_request_error", "The compiled grammar is too large.", undefined],
 		[403, "permission_error", "OAuth is not allowed.", "oauth_not_allowed_for_organization"],

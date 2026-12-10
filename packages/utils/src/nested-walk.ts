@@ -8,6 +8,8 @@
  * times what a recursive walk's stack allows, and less on a worker thread.
  */
 
+import { isProxy } from "node:util/types";
+
 /** One step of a walk: it yields each nested step it needs and receives that step's result back. */
 export type NestedWalk<T = unknown> = Generator<NestedWalk, T, unknown>;
 
@@ -148,9 +150,12 @@ export class ContainerPairPath {
 }
 
 /**
- * Whether `value` nests objects or arrays past `levels` levels, read by a walk
- * that keeps its own stack and stops at the first node past them, so a cycle
- * answers true. It imports nothing, so a browser bundle can use it too.
+ * Whether `value` nests containers past `levels`, without invoking its code
+ * before the JSON writer does. Accessors, proxies and callable `toJSON`
+ * results are left to the writer; it can still fall back on stack overflow.
+ * A non-callable `toJSON` is an ordinary data key. Arrays are read by index,
+ * never through an overridden iterator. Browser bundles use the stats shim's
+ * `isProxy`, which cannot distinguish a proxy from its target.
  */
 export function nestsDeeperThan(value: unknown, levels: number): boolean {
 	const nodes: unknown[] = [value];
@@ -158,20 +163,36 @@ export function nestsDeeperThan(value: unknown, levels: number): boolean {
 	while (nodes.length > 0) {
 		const node = nodes.pop();
 		const depth = depths.pop()!;
-		if (typeof node !== "object" || node === null) continue;
+		if (typeof node !== "object" || node === null || isProxy(node)) continue;
+		if ("toJSON" in node && writesThroughToJSON(node)) continue;
 		if (depth >= levels) return true;
 		if (Array.isArray(node)) {
-			for (const item of node) {
-				nodes.push(item);
+			const length = node.length;
+			for (let index = 0; index < length; index++) {
+				nodes.push(ownDataValue(node, index));
 				depths.push(depth + 1);
 			}
 			continue;
 		}
-		for (const key in node) {
-			if (!Object.hasOwn(node, key)) continue;
-			nodes.push(Reflect.get(node, key));
+		for (const key of Object.keys(node)) {
+			nodes.push(ownDataValue(node, key));
 			depths.push(depth + 1);
 		}
+	}
+	return false;
+}
+
+/** Read a data property without calling an accessor that the writer must read only once. */
+function ownDataValue(holder: object, key: string | number): unknown {
+	const descriptor = Object.getOwnPropertyDescriptor(holder, key);
+	return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
+}
+
+/** Follow inherited toJSON descriptors without invoking a getter. */
+function writesThroughToJSON(node: object): boolean {
+	for (let holder: object | null = node; holder !== null; holder = Object.getPrototypeOf(holder)) {
+		const descriptor = Object.getOwnPropertyDescriptor(holder, "toJSON");
+		if (descriptor !== undefined) return typeof descriptor.value === "function";
 	}
 	return false;
 }

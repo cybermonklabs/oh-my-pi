@@ -6,6 +6,7 @@ import { generateOpenAIImage } from "../src/images/openai-images";
 import { generateHostedImage } from "../src/images/openai-hosted";
 import { generateOpenRouterImage } from "../src/images/openrouter-images";
 import type { ImageInput } from "../src/images/types";
+import { isImageBlock } from "../src/types";
 import { testModel } from "./helpers/uai7";
 
 const IMAGE_BYTES = Buffer.from("image input bytes");
@@ -195,4 +196,19 @@ it("delivers legal MIME punctuation and image bytes intact through hosted provid
 	const consumed = await fetch(new URL(url));
 	expect(consumed.headers.get("content-type")).toBe(input.mimeType);
 	expect(Buffer.from(await consumed.arrayBuffer())).toEqual(IMAGE_BYTES);
+});
+
+it("recognizes persisted image blocks without mistaking them for validated embedded images", () => {
+	expect(isImageBlock({ type: "image", data: "blob:sha256:fixture" })).toBe(true);
+	expect(isImageBlock({ type: "image", data: "" })).toBe(true);
+	for (const value of [
+		null,
+		[],
+		"image",
+		{ type: "text", data: "bytes" },
+		{ type: "image", data: 1 },
+		{ type: "image" },
+	]) {
+		expect(isImageBlock(value)).toBe(false);
+	}
 });

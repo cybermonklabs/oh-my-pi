@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { nestedChain, nestedChainJson } from "./helpers/deep-nesting";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
 interface CallSpec {
@@ -299,5 +300,54 @@ describe("ToolCallLoopGuard unresolved tool calls (issue #10876)", () => {
 			missTurn("ba"),
 		];
 		expect(turns.map(t => guard.recordTurn(t))).toEqual([null, null, null]);
+	});
+});
+
+describe("ToolCallLoopGuard argument canonicalization", () => {
+	test("sorts nested keys and drops nested intent fields, keeping array order", () => {
+		const guard = guardOf(2);
+		expect(
+			guard.recordTurn(
+				turn([
+					{
+						name: "mcp",
+						args: { b: [{ y: 1, x: 2, [INTENT_FIELD]: "one" }, "z"], a: { __intent: "one", d: null, c: "s" } },
+					},
+				]),
+			),
+		).toBeNull();
+		expect(
+			guard.recordTurn(
+				turn([
+					{
+						name: "mcp",
+						args: { [INTENT_FIELD]: "two", a: { c: "s", d: null }, b: [{ x: 2, __intent: "two", y: 1 }, "z"] },
+					},
+				]),
+			),
+		).toMatchObject({ count: 2, argumentsSummary: '{"a":{"c":"s","d":null},"b":[{"x":2,"y":1},"z"]}' });
+		expect(
+			guard.recordTurn(turn([{ name: "mcp", args: { a: { c: "s", d: null }, b: ["z", { x: 2, y: 1 }] } }])),
+		).toBeNull();
+	});
+
+	test("counts deeply nested calls and distinguishes their leaf values", () => {
+		const guard = guardOf(2);
+		expect(guard.recordTurn(turn([{ name: "mcp", args: nestedChain() }]))).toBeNull();
+		expect(guard.recordTurn(turn([{ name: "mcp", args: nestedChain() }]))).toMatchObject({
+			count: 2,
+			argumentsSummary: `${nestedChainJson().slice(0, 400)}…`,
+		});
+		expect(guard.recordTurn(turn([{ name: "mcp", args: nestedChain({ leaf: "other" }) }]))).toBeNull();
+	});
+
+	test("normalizes deeply nested prose digits while preserving the current narration policy", () => {
+		const guard = guardOf(2);
+		expect(
+			guard.recordTurn(turn([{ name: "mcp", args: nestedChain({ query: "attempt 1" }) }], "Searching")),
+		).toBeNull();
+		expect(
+			guard.recordTurn(turn([{ name: "mcp", args: nestedChain({ query: "attempt 2" }) }], "Searching")),
+		).toMatchObject({ count: 2 });
 	});
 });

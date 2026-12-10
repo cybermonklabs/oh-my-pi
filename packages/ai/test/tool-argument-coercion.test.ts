@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { ToolCall } from "@oh-my-pi/pi-ai/types";
 import { type ValidateToolArgumentsOptions, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "./helpers/deep-nesting";
 
 type Props = Record<string, unknown>;
 type Case = [title: string, schema: unknown, args: unknown, expected: unknown];
@@ -943,5 +944,52 @@ describe("In-band arg spill healing", () => {
 		["a name delimited only by a preceding closer", "done</arg_key>task</arg_key><arg_value>Unify history"],
 	])("leaves %s in the value, where it has no <arg_key> opener", (_label, op) => {
 		expect(() => run(todoSchema, { op })).toThrow('Validation failed for tool "t"');
+	});
+});
+
+describe("deep and structured tool arguments", () => {
+	it("stringifies an object nested past the native JSON writer's stack for a string field", () => {
+		const result = run(type({ payload: type("string") }), { payload: nestedChain() }) as { payload: string };
+		expect(result.payload).toBe(nestedChainJson());
+	});
+
+	it("keeps a Date beside a coerced field", () => {
+		const result = run(type({ flag: "boolean", when: "unknown" }), { flag: "true", when: new Date(0) }) as {
+			flag: unknown;
+			when: unknown;
+		};
+		expect(result.flag).toBe(true);
+		expect(result.when).toBeInstanceOf(Date);
+		expect((result.when as Date).getTime()).toBe(0);
+	});
+
+	const uniqueSchema = { type: "object", properties: { items: { type: "array", uniqueItems: true } } };
+
+	it("rejects deeply nested equal items under uniqueItems and accepts distinct leaves", () => {
+		expect(() => run(uniqueSchema, { items: [nestedChain(), nestedChain()] })).toThrow("items/1: must be unique");
+		const accepted = run(uniqueSchema, { items: [nestedChain({ leaf: "a" }), nestedChain({ leaf: "b" })] }) as {
+			items: unknown[];
+		};
+		expect(accepted.items.map(item => nestingOf(item))).toEqual([
+			{ levels: DEEP_LEVELS, bottom: { leaf: "a" } },
+			{ levels: DEEP_LEVELS, bottom: { leaf: "b" } },
+		]);
+	}, 30_000);
+
+	it("accepts different Dates under uniqueItems and rejects equal Dates", () => {
+		const accepted = run(uniqueSchema, { items: [new Date(0), new Date(1)] }) as { items: unknown[] };
+		expect(accepted.items.map(item => (item instanceof Date ? item.getTime() : item))).toEqual([0, 1]);
+		expect(() => run(uniqueSchema, { items: [new Date(0), new Date(0)] })).toThrow("items/1: must be unique");
+	});
+
+	it("compares an own __proto__ key as a key under uniqueItems", () => {
+		const items: unknown[] = JSON.parse('[{"__proto__":{}},{"b":1}]');
+		const accepted = run(uniqueSchema, { items }) as { items: object[] };
+		expect(accepted.items.map(item => Object.keys(item))).toEqual([["__proto__"], ["b"]]);
+	});
+
+	it("compares an own __proto__ key as a key under const", () => {
+		const schema = { type: "object", properties: { value: { const: { mode: "a" } } } };
+		expect(() => run(schema, JSON.parse('{"value":{"__proto__":{}}}'))).toThrow("value: must equal const value");
 	});
 });

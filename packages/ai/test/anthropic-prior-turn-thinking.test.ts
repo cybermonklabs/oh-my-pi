@@ -140,6 +140,7 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		expect(ofType(blocks, "text")).toEqual([]);
 		expect(ofType(blocks, "thinking")).toEqual([]);
 		expect(ofType(blocks, "redacted_thinking")).toEqual([]);
+		expect(toolUseId(blocks)).toBe("toolu_prior");
 		expect(toolResultTexts(messages, target).join("\n")).not.toContain(structured);
 	});
 

@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import { type } from "@oh-my-pi/omptype";
 import { type AgentToolResult, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {
-	type FetchImpl,
+	defaultImageFetch,
 	type GeneratedImage,
 	generateImage,
 	type ImageContent,
@@ -12,9 +12,6 @@ import {
 	type Model,
 } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { isFactoryDroidModel } from "@oh-my-pi/pi-ai/providers/factory-droid";
-import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
-import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { ToolError } from "./tool-errors";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { isEnoent, logger, parseImageMetadata, prompt, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
@@ -137,17 +134,6 @@ function resolveHostedImageCarrier(
 		}
 	}
 	return carrier;
-}
-
-/**
- * The fetch the image client that `generateImage` picks for `model` sends with when its caller passes none.
- * The hosted Responses client trusts `NODE_EXTRA_CA_CERTS` only when `OPENAI_BASE_URL` sends its carrier's
- * request away from OpenAI's own address; every other client uses Bun's own `fetch`. The `/pause` hold wraps
- * this one when the context passes no fetch, so the client sends the request it sends with no fetch.
- */
-function defaultImageFetch(model: Model, carrier: Model | undefined): FetchImpl {
-	if (!carrier || isFactoryDroidModel(model)) return fetch;
-	return vendorRequestFetch(undefined, isRedirectedOpenAIModel(withOpenAIVendorBaseUrl(carrier)));
 }
 
 /**

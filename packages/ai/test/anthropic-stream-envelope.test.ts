@@ -3,6 +3,7 @@ import { scheduler } from "node:timers/promises";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { type AnthropicOptions, convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessages, type AnthropicRequestOptions } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import type { MessageCreateParamsStreaming } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type {
 	ToolSearchToolResultBlockParam,
 	WebSearchToolResultBlockParam,
@@ -21,6 +22,8 @@ import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
+import { DEEP_LEVELS, nestedChain, nestedChainJson, nestingOf } from "./helpers/deep-nesting";
+import { assistantMessage } from "./helpers/uai2";
 import {
 	type AnthropicEvent,
 	sayHiContext as context,
@@ -115,6 +118,20 @@ function rawSse(frames: string[], neverClose = false) {
 				headers: { "content-type": "text/event-stream", "request-id": "req_raw" },
 			});
 		},
+	};
+}
+
+/** A real client fetch that serves scripted SSE responses, repeating the last one. */
+function scriptedSseFetch(responses: Array<{ frames: string[]; headers?: Record<string, string> }>) {
+	let requests = 0;
+	return {
+		fetch: async () => {
+			const { frames, headers } = responses[Math.min(requests++, responses.length - 1)]!;
+			return new Response(frames.join(""), {
+				headers: { "content-type": "text/event-stream", "request-id": "req_scripted", ...headers },
+			});
+		},
+		requests: () => requests,
 	};
 }
 
@@ -778,6 +795,105 @@ describe("anthropic stream envelope handling", () => {
 		}
 	});
 
+	it("does not resend a request whose gateway web search already ran", async () => {
+		const searched = [
+			messageStart(),
+			...wholeBlock(0, { type: "server_tool_use", id: "srv_1", name: "web_search", input: { query: "5+54" } }),
+			...wholeBlock(1, { type: "web_search_tool_result", tool_use_id: "srv_1", content: [] }),
+		].map(sseFrame);
+		for (const ending of [[sseFrame({ type: "error", error: overloaded })], []]) {
+			const scripted = scriptedSseFetch([{ frames: [...searched, ...ending] }, { frames: textFrames("recovered") }]);
+			const { result } = await run(
+				{
+					headers: { "X-Umans-Websearch-Provider": "exa" },
+					fetch: scripted.fetch,
+					providerRetryWait: async () => {},
+				},
+				umansModel,
+			);
+			expect(scripted.requests()).toBe(1);
+			expect(result.stopReason).toBe("error");
+		}
+	});
+
+	it("does not resend a request whose omitted code or MCP server tool ran", async () => {
+		const codeCall = toolUseBlock(0, "srvtoolu_code", "bash_code_execution", '{"command":"printf ok"}', {
+			type: "server_tool_use",
+		});
+		const codeResult = wholeBlock(1, {
+			type: "bash_code_execution_tool_result",
+			tool_use_id: "srvtoolu_code",
+			content: { type: "bash_code_execution_result", stdout: "ok", stderr: "", return_code: 0, content: [] },
+		});
+		const mcpCall = wholeBlock(0, {
+			type: "mcp_tool_use",
+			id: "mcptoolu_1",
+			name: "search",
+			server_name: "docs",
+			input: {},
+		});
+		const overload = { type: "error", error: overloaded };
+		for (const events of [
+			[messageStart(), ...codeCall, overload],
+			[messageStart(), ...mcpCall, overload],
+			[messageStart(), ...codeCall, ...codeResult],
+		]) {
+			const scripted = scriptedSseFetch([{ frames: events.map(sseFrame) }, { frames: textFrames("recovered") }]);
+			const { result } = await run({ fetch: scripted.fetch, providerRetryWait: async () => {} });
+			expect(scripted.requests()).toBe(1);
+			expect(result.stopReason).toBe("error");
+		}
+	});
+
+	it("keeps an in-message pre-output overload's 529 and retry headers", async () => {
+		const opened = sseFrame(messageStart());
+		const ignored = sseFrame({ type: "content_block_start", index: 0, content_block: { type: "future_block" } });
+		const overload = sseFrame({ type: "error", error: overloaded });
+		for (const preamble of [[opened], [opened, ignored]]) {
+			const scripted = scriptedSseFetch([
+				{ frames: [...preamble, overload], headers: { "retry-after-ms": "4321" } },
+				{ frames: textFrames("recovered") },
+			]);
+			const waits: number[] = [];
+			const { result } = await run({
+				fetch: scripted.fetch,
+				providerRetryWait: async delayMs => void waits.push(delayMs),
+			});
+			expect(result.stopReason).toBe("stop");
+			expect(scripted.requests()).toBe(2);
+			expect(waits).toEqual([4321]);
+		}
+		const overCap = scriptedSseFetch([{ frames: [opened, overload], headers: { "retry-after-ms": "4321" } }]);
+		const { result: refused } = await run({
+			fetch: overCap.fetch,
+			maxRetryDelayMs: 1_000,
+			providerRetryWait: async () => {},
+		});
+		expect(overCap.requests()).toBe(1);
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorStatus).toBe(529);
+		expect(refused.errorRetryAfterMs).toBe(4321);
+		expect(refused.errorMessage).toBe("Anthropic stream error (overloaded_error): Overloaded");
+	});
+
+	it("reports overload after committed text as truncation even with x-should-retry false", async () => {
+		const scripted = scriptedSseFetch([
+			{
+				frames: [...openMessageFrames("Here is the first half"), sseFrame({ type: "error", error: overloaded })],
+				headers: { "x-should-retry": "false" },
+			},
+		]);
+		const { result } = await run({ fetch: scripted.fetch, providerRetryWait: async () => {} });
+		expect(scripted.requests()).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain(
+			"error frame received before message_stop (type=overloaded_error): Overloaded",
+		);
+		expect(AIError.isStreamEnvelopeTruncationText(result.errorMessage ?? "")).toBe(true);
+		expect(AIError.retriable(AIError.classifyMessage(result))).toBe(true);
+		expect(contentOf(result)).toEqual([{ type: "text", text: "Here is the first half" }]);
+	});
+
 	it.each([
 		// An `error` frame with no data line: nothing in it to quote.
 		[
@@ -941,6 +1057,129 @@ describe("anthropic stream envelope handling", () => {
 		});
 		expect(result.fallbackCreditHandle?.expiresAt).toBeGreaterThan(Date.now());
 	});
+
+	it("freezes and redeems deep tool arguments in both the history and refused turn", async () => {
+		const deepContext: Context = {
+			messages: [
+				{ role: "user", content: "Inspect it", timestamp: 0 },
+				assistantMessage([{ type: "toolCall", id: "toolu_deep", name: "inspect", arguments: nestedChain() }], {
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					stopReason: "toolUse",
+				}),
+				{
+					role: "toolResult",
+					toolCallId: "toolu_deep",
+					toolName: "inspect",
+					content: [{ type: "text", text: "ok" }],
+					isError: false,
+					timestamp: 0,
+				},
+				{ role: "user", content: "Go on", timestamp: 0 },
+			],
+		};
+		const { client, calls } = fakeClient(attempt =>
+			attempt === 1
+				? [
+						messageStart(),
+						...toolUseBlock(0, "toolu_refused", "inspect", nestedChainJson()),
+						...messageEnd("refusal", {
+							stop_details: {
+								type: "refusal",
+								category: "cyber",
+								explanation: null,
+								fallback_credit_token: "fct_deep",
+							},
+						}),
+					]
+				: textEvents("Resumed"),
+		);
+		const refused = await streamAnthropic(model, deepContext, { client }).result();
+		const handle = refused.fallbackCreditHandle;
+		expect(handle?.token).toBe("fct_deep");
+		const frozenCall = handle?.refusedContent?.find(block => block.type === "toolCall");
+		expect(frozenCall && nestingOf(frozenCall.arguments)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+		const redeemed = await streamAnthropic(fallbackModel, deepContext, {
+			client,
+			fallbackCreditRedemption: handle,
+		}).result();
+		expect(redeemed.stopReason).toBe("stop");
+		expect(calls).toHaveLength(2);
+		const sent = calls[1]?.params as unknown as MessageCreateParamsStreaming;
+		expect(sent.fallback_credit_token).toBe("fct_deep");
+		const content = sent.messages[1]?.content;
+		const replayed = Array.isArray(content) ? content.find(block => block.type === "tool_use") : undefined;
+		expect(replayed?.type === "tool_use" && nestingOf(replayed.input)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+	}, 30_000);
+
+	it("redeems deep server-tool input in both the echoed prefix and stored turn", async () => {
+		const { client, calls } = fakeClient(attempt =>
+			attempt === 1
+				? [
+						messageStart(),
+						...toolUseBlock(0, "srvtoolu_deep", "web_search", nestedChainJson(), { type: "server_tool_use" }),
+						...messageEnd("refusal", {
+							stop_details: {
+								type: "refusal",
+								category: "cyber",
+								explanation: null,
+								fallback_credit_token: "fct_server",
+								fallback_has_prefill_claim: true,
+							},
+						}),
+					]
+				: textEvents("Resumed"),
+		);
+		const refused = await streamAnthropic(model, context, { client }).result();
+		expect(refused.fallbackCreditHandle?.token, refused.errorMessage).toBe("fct_server");
+		const redeemed = await streamAnthropic(fallbackModel, context, {
+			client,
+			fallbackCreditRedemption: refused.fallbackCreditHandle,
+		}).result();
+		expect(redeemed.stopReason, redeemed.errorMessage).toBe("stop");
+		expect(calls).toHaveLength(2);
+		const sent = calls[1]?.params as unknown as MessageCreateParamsStreaming;
+		expect(sent.fallback_credit_token).toBe("fct_server");
+		const continuation = sent.messages.at(-1)?.content;
+		const echoed = Array.isArray(continuation)
+			? continuation.find(block => block.type === "server_tool_use")
+			: undefined;
+		expect(echoed?.type === "server_tool_use" && nestingOf(echoed.input)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+		const stored = redeemed.content.find(block => block.type === "anthropicServerTool");
+		expect(stored?.block.type === "server_tool_use" && nestingOf(stored.block.input)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+	}, 30_000);
+
+	it("freezes deep tool input sent whole in content_block_start", async () => {
+		const { client } = fakeClient(() => [
+			messageStart(),
+			...wholeBlock(0, { type: "tool_use", id: "toolu_inline", name: "inspect", input: nestedChain() }),
+			...messageEnd("refusal", {
+				stop_details: {
+					type: "refusal",
+					category: "cyber",
+					explanation: null,
+					fallback_credit_token: "fct_inline",
+				},
+			}),
+		]);
+		const refused = await streamAnthropic(model, context, { client }).result();
+		expect(refused.fallbackCreditHandle?.token, refused.errorMessage).toBe("fct_inline");
+		const frozen = refused.fallbackCreditHandle?.refusedContent?.find(block => block.type === "toolCall");
+		expect(frozen && nestingOf(frozen.arguments)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
+	}, 30_000);
 
 	describe("demoted cross-model reasoning", () => {
 		// Gemini's reasoning crosses APIs and Kimi's signature cannot verify on official Anthropic,
