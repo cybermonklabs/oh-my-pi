@@ -3293,7 +3293,8 @@ async function nativeChildImport(root: string, file: string, id: string): Promis
 	assert(isOutcome(entry), `${id}: setup: the native receipt holds no outcome`);
 	const logged = isRecord(log) && Array.isArray(log.events) ? log.events : null;
 	assert(
-		logged?.every(item => isRecord(item) && typeof item.file === "string" && typeof item.phase === "string"),
+		logged !== null &&
+			logged.every(item => isRecord(item) && typeof item.file === "string" && typeof item.phase === "string"),
 		`${id}: setup: the native receipt holds no fixture log`,
 	);
 	state(id).events.push(...logged);
