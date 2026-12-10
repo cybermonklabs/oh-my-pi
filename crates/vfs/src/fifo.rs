@@ -229,6 +229,12 @@ impl<T> FifoOpen<T> {
 
 /// Starts the thread that opens `node` with `open`, unless the open is
 /// cancelled before it gets there.
+///
+/// The thread starts with every signal blocked but those a fault raises in
+/// the faulting thread itself ([`SignalsBlocked`]): a signal sent to the
+/// process then goes to a thread of the caller's that takes it, never to
+/// this one, which would record it late (a shell's handler only records a
+/// signal, and its main thread may act on later input first).
 fn spawn_helper<T, F>(
 	shared: Arc<Shared<T>>,
 	node: Arc<Node>,
@@ -238,6 +244,9 @@ where
 	T: Send + 'static,
 	F: FnOnce(&Path, bool) -> io::Result<T> + Send + 'static,
 {
+	// The new thread inherits the calling thread's mask, so it never runs
+	// with the signals open; the guard restores the caller's mask.
+	let _blocked = SignalsBlocked::new();
 	thread::Builder::new()
 		.name("fifo-open".to_owned())
 		.stack_size(64 << 10)
@@ -281,6 +290,74 @@ where
 				w.wake();
 			}
 		})
+}
+
+/// Blocks every signal but [`SignalsBlocked::FAULTS`] in the calling thread
+/// until dropped, which restores the mask it found, a block of glibc's
+/// signals 32 and 33 included ([`restore_mask`]).
+struct SignalsBlocked(libc::sigset_t);
+
+impl SignalsBlocked {
+	/// The signals a fault raises in the thread that faults: never blocked.
+	/// Linux delivers such a signal with its default action when the thread
+	/// blocks it, so the process would die without a crash handler's report.
+	const FAULTS: [libc::c_int; 6] =
+		[libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS];
+
+	fn new() -> Self {
+		// SAFETY: plain data, filled by sigfillset / pthread_sigmask.
+		let mut blocked: libc::sigset_t = unsafe { std::mem::zeroed() };
+		// SAFETY: as above.
+		let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+		// SAFETY: both sets are valid for the calls, and each signal number
+		// is a valid one.
+		unsafe {
+			libc::sigfillset(&raw mut blocked);
+			for sig in Self::FAULTS {
+				libc::sigdelset(&raw mut blocked, sig);
+			}
+			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
+		}
+		// `old` is the kernel's answer, glibc's signals 32 and 33 included:
+		// glibc leaves them out only of a set it sets.
+		Self(old)
+	}
+}
+
+impl Drop for SignalsBlocked {
+	fn drop(&mut self) {
+		restore_mask(&self.0);
+	}
+}
+
+/// Put back `old`, the mask `pthread_sigmask` read from the calling thread.
+/// On Linux with the system call on the kernel's 64-signal set, the first
+/// word of `old`: glibc's `pthread_sigmask` leaves its internal signals 32
+/// and 33 out of a set it sets, so it would drop a block of them the thread
+/// had (one made with the system call). The twin of
+/// `omp_shell::sys::restore_mask`, which this crate cannot call: omp-shell
+/// depends on it.
+fn restore_mask(old: &libc::sigset_t) {
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	{
+		const _: () = assert!(size_of::<libc::sigset_t>() >= size_of::<u64>());
+		// SAFETY: `old` is an initialized set at least as large as the
+		// kernel's, which the kernel only reads; no old set is wanted.
+		unsafe {
+			libc::syscall(
+				libc::SYS_rt_sigprocmask,
+				libc::SIG_SETMASK,
+				std::ptr::from_ref(old).cast::<u64>(),
+				std::ptr::null_mut::<u64>(),
+				size_of::<u64>(),
+			)
+		};
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
+	{
+		// SAFETY: `old` is the mask pthread_sigmask gave this thread.
+		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut()) };
+	}
 }
 
 impl<T> Drop for FifoOpen<T> {
