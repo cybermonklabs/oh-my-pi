@@ -491,8 +491,14 @@ function registerScopeBindings(node: StructuralAstNode, scope: BindingScope): vo
 	}
 	if (isClassScopeNode(node)) addPatternBindings(scope, node.id);
 	if (node.type === "CatchClause") addPatternBindings(scope, node.param);
-	if (node.type === "TSEnumDeclaration") addPatternBindings(scope, node.id, node.declare === true);
-	if (node.type === "TSModuleDeclaration") addPatternBindings(scope, node.id, !namespaceEmitsValue(node));
+	// Babel does not bind enum or namespace names, but their emitted values
+	// still shadow wrapper names in the runtime kind and capability analyses.
+	if (
+		(node.type === "TSEnumDeclaration" && node.declare !== true) ||
+		(node.type === "TSModuleDeclaration" && namespaceEmitsValue(node))
+	) {
+		forEachPatternName(node.id, name => scope.valueNames?.add(name));
+	}
 	const erased = !declaresValue(node);
 
 	if (node.type === "ImportDeclaration") {
@@ -4256,15 +4262,15 @@ function nativeModuleKind(
 		facts.ambientUses.some(
 			use =>
 				isLiveCommonJsUse(use) &&
-				(use.binding !== "module-var" || (!esSyntax && (use.name === "module" || use.name === "exports"))),
+				(use.name === "module" || use.name === "exports") &&
+				(use.binding !== "module-var" || !esSyntax),
 		)
 	) {
 		return "commonjs";
 	}
 	if (!esSyntax && (facts.topLevelThis || facts.withStatement)) return "commonjs";
-	// require() forces the .mjs/.mts module hint, clears it for .jsx/.tsx,
-	// and supplies the CommonJS fallback for .cjs/.cts. E/entry reaches use
-	// the package hint instead; none of these suffixes beats a live marker.
+	// A synchronous require supplies suffix hints before the fallback uses of
+	// require, __filename and __dirname. Only module/exports force a wrapper.
 	const forcedEsm = reach === "require" && (extension === ".mjs" || extension === ".mts");
 	const ignorePackage = reach === "require" && (extension === ".jsx" || extension === ".tsx");
 	const hint = ignorePackage ? undefined : packageType;
@@ -4281,7 +4287,10 @@ function nativeModuleKind(
 	if (reach === "require" && (extension === ".cjs" || extension === ".cts")) return "commonjs";
 	if (hint === "module") return "esm";
 	if (hint === "commonjs") return "commonjs";
-	if ((extension === ".js" || extension === ".jsx") && !hasDecidingKindFact(facts)) return undefined;
+	if (facts.ambientUses.some(use => isLiveCommonJsUse(use) && use.binding !== "module-var")) return "commonjs";
+	if ((extension === ".js" || extension === ".jsx") && packageType === undefined && !hasDecidingKindFact(facts)) {
+		return undefined;
+	}
 	return "esm";
 }
 
@@ -4568,6 +4577,15 @@ function resolveExtensionCommonJsRequire(
 	importerPath: string,
 	sources?: ExtensionGraphSources,
 ): string | null {
+	if (specifier.startsWith("file:") && isAbsoluteOrFileUrlSpecifier(specifier)) {
+		let filePath: string;
+		try {
+			filePath = url.fileURLToPath(specifier);
+		} catch {
+			return null;
+		}
+		return resolveExtensionCommonJsRequire(filePath, importerPath, sources);
+	}
 	if (
 		specifier.startsWith(".") ||
 		(path.isAbsolute(specifier) && !specifier.includes("?") && !specifier.includes("#"))
@@ -5989,9 +6007,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 				} else if (isAbsoluteOrFileUrlSpecifier(specifier)) {
 					spelling = specifier.startsWith("file:") ? "file" : "absolute";
 					candidate = isRequired
-						? path.isAbsolute(specifier)
-							? resolveExtensionCommonJsRequire(specifier, origin, sources)
-							: null
+						? resolveExtensionCommonJsRequire(specifier, origin, sources)
 						: resolveAbsoluteOrFileUrlImport(specifier, file);
 				} else if (isBareExtensionDependencySpecifier(specifier)) {
 					spelling = "package";
