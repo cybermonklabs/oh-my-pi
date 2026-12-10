@@ -5002,4 +5002,136 @@ describe("H2 package module field", () => {
 					`${id}: the static import and each literal import() load the module target`,
 				).toEqual(Object.fromEntries(moduleReaches.map(reach => [reach, "module.mjs"])));
 			});
+
+	// The computed import() alone. These packages have no static or literal reach, and none has both a `module`
+	// and a `main` that resolve, so R1's seventh difference does not apply: each target is the one Bun gives at
+	// run time. Where `module` resolves, Bun takes `main` if it resolves, else `index` when the manifest names
+	// no `main`, else `module`.
+	interface ComputedFieldCell extends ModuleFieldCell {
+		/** The file that native's computed import() loads, which the setup guard requires. */
+		readonly target: string;
+	}
+	const computedFieldCells: Readonly<Record<string, ComputedFieldCell>> = {
+		"module-only": {
+			title: "a computed import() from an ES and a CommonJS file of a package root with module and no main or index loads module, as native",
+			specifier: "onlymod",
+			manifest: { module: "module.mjs" },
+			files: ["module.mjs"],
+			target: "module.mjs",
+		},
+		"module-index": {
+			title: "a computed import() from an ES and a CommonJS file of a package root with module, an index file and no main loads index, as native",
+			specifier: "modindex",
+			manifest: { module: "module.mjs" },
+			files: ["module.mjs", "index.js"],
+			target: "index.js",
+		},
+		"missing-main": {
+			title: "a computed import() from an ES and a CommonJS file of a package root with module, an index file and a main that does not exist loads module, as native",
+			specifier: "badmain",
+			manifest: { main: "absent.cjs", module: "module.mjs" },
+			files: ["module.mjs", "index.js"],
+			target: "module.mjs",
+		},
+	};
+	/**
+	 * The extension, its CommonJS file and the dependency, which each file reaches by a computed import(). With
+	 * `staticReach`, the ES file also imports the package statically and records what that import loads.
+	 */
+	function computedFieldFiles(name: string, cell: ComputedFieldCell, staticReach = false): Record<string, string> {
+		const packageName = cell.specifier.split("/")[0];
+		// The specifier, built when the import runs.
+		const computed = `${JSON.stringify(cell.specifier.split("/"))}.join("/")`;
+		const files: Record<string, string> = {
+			"package.json": pkg(name),
+			[`node_modules/${packageName}/package.json`]: JSON.stringify({
+				name: packageName,
+				version: "1.0.0",
+				...cell.manifest,
+			}),
+			"e.mjs": [
+				...(staticReach ? [`import { marker } from ${JSON.stringify(cell.specifier)};`] : []),
+				'import cjsReaches from "./c.cjs";',
+				"const settle = async reach => {",
+				"\ttry {",
+				"\t\treturn await reach();",
+				"\t} catch (error) {",
+				'\t\treturn "throws " + (error?.constructor?.name ?? typeof error);',
+				"\t}",
+				"};",
+				"const facts = {",
+				...(staticReach ? ["\tstatic: marker,"] : []),
+				`\tesComputed: await settle(async () => (await import(${computed})).marker),`,
+				"\t...(await cjsReaches(settle)),",
+				"};",
+				`${ref(name)}.events.push({ file: "reaches", phase: "complete", facts });`,
+				"export const key = import.meta.url;",
+				"",
+			].join("\n"),
+			"c.cjs": [
+				"module.exports = async settle => ({",
+				`\tcjsComputed: await settle(async () => (await import(${computed})).marker),`,
+				"});",
+				"",
+			].join("\n"),
+		};
+		for (const file of cell.files) {
+			files[`node_modules/${packageName}/${file}`] = file.endsWith(".cjs")
+				? `module.exports = { marker: ${JSON.stringify(file)} };\n`
+				: `export const marker = ${JSON.stringify(file)};\n`;
+		}
+		return files;
+	}
+	for (const [cellName, cell] of Object.entries(computedFieldCells))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`C-MODULE-FIELD.${cellName}/${family} ${cell.title}`, async () => {
+				const id = `C-MODULE-FIELD.${cellName}.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(computedFieldFiles(nativeId, cell));
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const [nativeFacts] = loggedFacts(nativeId, "reaches");
+				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+				expect(nativeFacts, `${id}: setup: each native computed import loads ${cell.target}`).toEqual({
+					esComputed: cell.target,
+					cjsComputed: cell.target,
+				});
+				const root = await writePackage(computedFieldFiles(id, cell));
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				const [loaderFacts] = loggedFacts(id, "reaches");
+				assert(isRecord(loaderFacts), `${id}: setup: the load logs its reaches`);
+				console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+				expect(loaderFacts, `${id}: each computed import loads native's target`).toEqual(nativeFacts);
+			});
+
+	// The same shapes with a static import of the package beside the computed ones. A target of the package is
+	// then in the graph, and each computed import() must still take native's order: `index.js` for `modindex`,
+	// whatever the static import put in the graph.
+	for (const [cellName, cell] of Object.entries(computedFieldCells))
+		for (const family of ["mtime", "omp-context"] as const)
+			it(`C-MODULE-FIELD.${cellName}.static/${family} with a static import of the package beside it, ${cell.title}`, async () => {
+				const id = `C-MODULE-FIELD.${cellName}.static.${family}`;
+				const nativeId = `${id}.native`;
+				const familyKey = family === "mtime" ? /\?mtime=\d+$/ : /\?omp-context=\d+$/;
+				const nativeRoot = await writePackage(computedFieldFiles(nativeId, cell, true));
+				const native = await nativeChildImport(nativeRoot, "e.mjs", nativeId);
+				expect(native.ok, `${id}: setup: native imports the entry`).toBe(true);
+				const [nativeFacts] = loggedFacts(nativeId, "reaches");
+				assert(isRecord(nativeFacts), `${id}: setup: the native child logs its reaches`);
+				expect(
+					nativeFacts,
+					`${id}: setup: native's static import and each computed import load ${cell.target}`,
+				).toEqual({ static: cell.target, esComputed: cell.target, cjsComputed: cell.target });
+				const root = await writePackage(computedFieldFiles(id, cell, true));
+				const mod = await load(path.join(root, "e.mjs"), family === "mtime" ? "default" : "memo");
+				expect(String(mod.key), `${id}: setup: the entry's key has the load's family`).toMatch(familyKey);
+				const [loaderFacts] = loggedFacts(id, "reaches");
+				assert(isRecord(loaderFacts), `${id}: setup: the load logs its reaches`);
+				console.info(JSON.stringify({ case: id, bun: Bun.version, native: nativeFacts, loader: loaderFacts }));
+				expect(loaderFacts, `${id}: the static import and each computed import load native's target`).toEqual(
+					nativeFacts,
+				);
+			});
 });
