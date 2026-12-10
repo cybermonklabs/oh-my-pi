@@ -2332,8 +2332,9 @@ export class CommandController {
 		readerModel?: Model,
 		/**
 		 * `"outside"` only from a person's action (`/compact`, a queued `/compact`, a model switch, plan
-		 * approve-and-compact): it ends the session's cyber-policy hold. A `/loop` compaction passes none,
-		 * and an extension's `ctx.compact()` keeps its own `CompactOptions.origin`.
+		 * approve-and-compact); a `/loop` compaction passes none, and an extension's `ctx.compact()` keeps
+		 * its own `CompactOptions.origin`. The session's compaction gets it, and it changes no behaviour: no
+		 * input ends the cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 		 */
 		origin?: CompactOptions["origin"],
 	): Promise<CompactionOutcome> {

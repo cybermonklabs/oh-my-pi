@@ -2564,8 +2564,8 @@ export class SessionAdvisors {
 			return false;
 		}
 		// A cyber-policy refusal closes every OpenAI route to the walk below (and to the main agent and
-		// every other advisor) until a person's next prompt; it is not an account policy, so no
-		// credential rotation either.
+		// every other advisor) until its deadline (`retry.cyberPolicyCooldownMs`); no input ends it. It is not an
+		// account policy, so no credential rotation either.
 		this.#host.recordCyberPolicyRefusal(assistantFailure ?? error);
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
