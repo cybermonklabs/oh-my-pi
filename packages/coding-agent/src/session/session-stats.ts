@@ -3,15 +3,23 @@ import {
 	calculatePromptTokens,
 	findTranscriptUsageAnchor,
 	isTranscriptUsageAnchor,
-	type SessionMessageEntry,
+	promptTokensOmitOutput,
+	type TranscriptUsageAnchor,
 	usageTailStart,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Model, ProviderResponseMetadata, Usage } from "@oh-my-pi/pi-ai";
+import {
+	isSurvivingAssistant,
+	latestHistoryRewriteAt,
+	withCredentialRedaction,
+	withoutUnreplayedBlocks,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { type } from "@oh-my-pi/omptype";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 
 import type { ContextUsage } from "../extensibility/extensions/types";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import {
 	computeNonMessageBreakdown,
 	computeNonMessageTokens,
@@ -41,6 +49,8 @@ interface PendingContextSnapshot {
 	 * compaction (older epoch) so the latter never out-ranks this snapshot.
 	 */
 	epoch: number;
+	/** Image policy under which this snapshot was counted. */
+	imagePlaceholder: string | undefined;
 }
 
 /** Capabilities the stats tracker borrows from its owning session. */
@@ -50,6 +60,66 @@ export interface SessionStatsTrackerHost {
 	sessionManager: SessionManager;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;
+}
+
+/** The request whose replay of the provider anchor's answer is counted. */
+export interface ContextAnswerReader {
+	tokenizer: Tokenizer;
+	model: Model | undefined;
+	excludedMessage?: AgentMessage;
+}
+
+export interface ContextAnswer {
+	message: AgentMessage;
+	tokens: number;
+	readerTokens: number;
+}
+
+type UsageAnchor = Pick<TranscriptUsageAnchor, "index" | "message">;
+
+/** The image policy captured at conversion time, stamped on the reply before it is persisted. */
+export const kRequestImagePlaceholder = Symbol("request-image-placeholder");
+
+function holdsImage(message: AgentMessage): boolean {
+	switch (message.role) {
+		case "user":
+		case "developer":
+		case "custom":
+		case "hookMessage":
+		case "toolResult":
+			return Array.isArray(message.content) && message.content.some(block => block.type === "image");
+		case "bashExecution":
+			return (message.images?.length ?? 0) > 0;
+		case "fileMention":
+			return message.files.some(file => file.image !== undefined);
+		case "compactionSummary":
+			return message.blocks
+				? message.blocks.some(block => block.type === "image")
+				: (message.images?.length ?? 0) > 0;
+		default:
+			return false;
+	}
+}
+
+/** Provider usage can anchor only the image policy it charged, or an image-free legacy prompt. */
+function sentImagesAsCounted(
+	assistant: AssistantMessage,
+	messages: readonly AgentMessage[],
+	anchorIndex: number,
+	tokenizer: Tokenizer,
+): boolean {
+	const recorded = assistant.contextSnapshot?.imagePlaceholder;
+	if (recorded !== undefined) return (recorded ?? undefined) === tokenizer.imagePlaceholder;
+	if (tokenizer.imagePlaceholder === undefined) return true;
+	for (let index = 0; index < anchorIndex; index++) {
+		if (holdsImage(messages[index])) return false;
+	}
+	return true;
+}
+
+/** Server-inserted result blocks are not generated output and are not covered by usage.output. */
+function isServerToolResult(block: AssistantMessage["content"][number]): boolean {
+	return block.type === "anthropicServerTool" && block.block.type !== "server_tool_use";
 }
 
 function correctedPromptTokens(assistant: AssistantMessage): number {
@@ -115,21 +185,80 @@ export class SessionStatsTracker {
 		});
 	}
 
-	/**
-	 * Provider anchor `anchor`'s base for {@link #anchoredUsedTokens}: its
-	 * corrected prompt, and what the next request carries of its own output:
-	 * its text, the thinking that replays and its tool-call arguments, which its
-	 * prompt buckets do not hold. The output is counted as the request renders
-	 * it, and at most the output the provider reported for the turn, since an
-	 * opaque reasoning payload is billed at the reasoning's size, not its byte
-	 * size. A provider-reported context occupancy (`usage.contextTokens`)
-	 * already holds the turn.
-	 */
-	#anchorBaseTokens(anchor: AssistantMessage): number {
-		const promptTokens = correctedPromptTokens(anchor);
-		if (anchor.usage.contextTokens !== undefined) return promptTokens;
-		const carried = this.#tokenizer.countMessage(anchor);
-		return promptTokens + (anchor.usage.output > 0 ? Math.min(anchor.usage.output, carried) : carried);
+	/** The generated answer is capped at reported output; replayed server-tool results are charged in full. */
+	#answerTokens(anchor: UsageAnchor, messages: readonly AgentMessage[], reader: ContextAnswerReader): number {
+		const { tokenizer, model, excludedMessage } = reader;
+		const message = messages[anchor.index];
+		if (message === excludedMessage || message.role !== "assistant" || !isSurvivingAssistant(message, model)) {
+			return 0;
+		}
+		const latestTurnIndex = messages.findLastIndex(
+			candidate =>
+				candidate !== excludedMessage && candidate.role === "assistant" && isSurvivingAssistant(candidate, model),
+		);
+		const count = (turn: AssistantMessage): number =>
+			latestTurnIndex === anchor.index ? tokenizer.countLatestTurn(turn) : tokenizer.countMessage(turn);
+		const output = message.usage.output;
+		const capped = (tokens: number): number => (output > 0 ? Math.min(output, tokens) : tokens);
+		const replayed = this.#replayedAnswer(message, anchor.index, messages, model);
+		if (!replayed.content.some(isServerToolResult)) return capped(count(replayed));
+		const generated = replayed.content.filter(block => !isServerToolResult(block));
+		const results = replayed.content.filter(isServerToolResult);
+		return capped(count({ ...replayed, content: generated })) + count({ ...replayed, content: results });
+	}
+
+	/** Apply the request's credential, history-binding, malformed-call and redaction rules before counting. */
+	#replayedAnswer(
+		message: AssistantMessage,
+		index: number,
+		messages: readonly AgentMessage[],
+		model: Model | undefined,
+	): AssistantMessage {
+		const credentialId =
+			model && message.credentialId !== undefined
+				? this.#host.modelRegistry.authStorage.oauth
+						.accounts(model.provider, this.#host.agent.sessionId)
+						.find(account => account.active)?.credentialId
+				: undefined;
+		const request = { credentialId, historyRewrittenAt: latestHistoryRewriteAt(messages, index) };
+		const replay = () => withoutUnreplayedBlocks(message, model, request);
+		const settings = this.#host.session.settings;
+		return settings
+			? withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), replay)
+			: replay();
+	}
+
+	/** Newest usable provider anchor under the active request's image policy and compaction epoch. */
+	#usageAnchor(
+		branchEntries: readonly SessionEntry[],
+		activeMessages: readonly AgentMessage[],
+	): UsageAnchor | undefined {
+		const pending = this.#pendingContextSnapshot;
+		const tokenizer = this.#tokenizer;
+		if (branchEntries.length === 0) {
+			if (pending) return undefined;
+			const live = findTranscriptUsageAnchor(activeMessages);
+			return live && sentImagesAsCounted(live.message, activeMessages, live.index, tokenizer) ? live : undefined;
+		}
+		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
+		for (let entryIndex = branchEntries.length - 1; entryIndex > compactionIndex; entryIndex--) {
+			const entry = branchEntries[entryIndex];
+			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
+			const message = entry.message;
+			let index = activeMessages.indexOf(message);
+			if (index === -1) {
+				index = activeMessages.findIndex(
+					candidate => candidate.role === "assistant" && candidate.timestamp === message.timestamp,
+				);
+			}
+			const epoch = message.contextSnapshot?.compactionEpoch ?? 0;
+			const outranksPending = !pending || (index >= pending.cutoffCount && epoch >= pending.epoch);
+			return index !== -1 && outranksPending && sentImagesAsCounted(message, activeMessages, index, tokenizer)
+				? { message, index }
+				: undefined;
+		}
+		return undefined;
 	}
 
 	/**
@@ -301,55 +430,28 @@ export class SessionStatsTracker {
 		current: Required<NonMessageSnapshot>,
 		pendingMessages?: AgentMessage[],
 	): { usedTokens: number; anchored: boolean } {
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		let usedTokens = 0;
-		let anchored = false;
 		const pendingTokens =
 			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
-		const pending = this.#pendingContextSnapshot;
-
-		let anchorEntry: SessionMessageEntry | undefined;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			anchorEntry = entry;
-			break;
-		}
-
 		const activeMessages = this.#host.agent.state.messages;
-		let anchorIndex = -1;
-		let anchorAssistant: AssistantMessage | undefined;
-		if (anchorEntry?.message.role === "assistant") {
-			const assistant = anchorEntry.message;
-			anchorAssistant = assistant;
-			anchorIndex = activeMessages.indexOf(assistant);
-			if (anchorIndex === -1) {
-				anchorIndex = activeMessages.findIndex(
-					message => message.role === "assistant" && message.timestamp === assistant.timestamp,
-				);
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), activeMessages);
+		const pending = this.#pendingContextSnapshot;
+		let usedTokens: number;
+		let anchored = true;
+		if (anchor) {
+			let base = correctedPromptTokens(anchor.message);
+			if (promptTokensOmitOutput(anchor.message.usage)) {
+				base += this.#answerTokens(anchor, activeMessages, { tokenizer, model: this.#host.model() });
 			}
-		}
-
-		const anchorEpoch = anchorAssistant?.contextSnapshot?.compactionEpoch ?? 0;
-		const useAnchor =
-			anchorAssistant !== undefined &&
-			anchorIndex !== -1 &&
-			(!pending || (anchorIndex >= pending.cutoffCount && anchorEpoch >= pending.epoch));
-		if (useAnchor && anchorAssistant) {
-			anchored = true;
 			usedTokens = this.#anchoredUsedTokens(
-				this.#anchorBaseTokens(anchorAssistant),
-				anchorAssistant.contextSnapshot ?? current,
+				base,
+				anchor.message.contextSnapshot ?? current,
 				current,
-				usageTailStart(activeMessages, anchorIndex),
+				usageTailStart(activeMessages, anchor.index),
 				activeMessages,
 				pendingTokens,
 				tokenizer,
 			);
-		} else if (pending) {
-			anchored = true;
+		} else if (pending && pending.imagePlaceholder === tokenizer.imagePlaceholder) {
 			usedTokens = this.#anchoredUsedTokens(
 				pending.promptTokens,
 				pending,
@@ -359,24 +461,8 @@ export class SessionStatsTracker {
 				pendingTokens,
 				tokenizer,
 			);
-		}
-
-		if (!anchored && !pending && branchEntries.length === 0) {
-			const liveAnchor = findTranscriptUsageAnchor(activeMessages);
-			if (liveAnchor) {
-				usedTokens = this.#anchoredUsedTokens(
-					this.#anchorBaseTokens(liveAnchor.message),
-					liveAnchor.message.contextSnapshot ?? current,
-					current,
-					usageTailStart(activeMessages, liveAnchor.index),
-					activeMessages,
-					pendingTokens,
-					tokenizer,
-				);
-				anchored = true;
-			}
-		}
-		if (!anchored) {
+		} else {
+			anchored = false;
 			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
 		}
 		return { usedTokens, anchored };
@@ -424,6 +510,18 @@ export class SessionStatsTracker {
 			tokens: usedTokens,
 			contextWindow,
 			percent: contextWindow > 0 ? (usedTokens / contextWindow) * 100 : 0,
+		};
+	}
+
+	/** Anchor answer included in the status figure, compared with another request's replay of it. */
+	getContextAnswer(reader: ContextAnswerReader): ContextAnswer | undefined {
+		const messages = this.#host.agent.state.messages;
+		const anchor = this.#usageAnchor(this.#host.sessionManager.getBranchView(), messages);
+		if (!anchor || !promptTokensOmitOutput(anchor.message.usage)) return undefined;
+		return {
+			message: messages[anchor.index],
+			tokens: this.#answerTokens(anchor, messages, { tokenizer: this.#tokenizer, model: this.#host.model() }),
+			readerTokens: this.#answerTokens(anchor, messages, reader),
 		};
 	}
 
@@ -497,9 +595,16 @@ export class SessionStatsTracker {
 	}
 
 	/** Sets or clears the in-flight context snapshot. */
-	setPendingSnapshot(snapshot: Omit<PendingContextSnapshot, "epoch" | "toolSchemaTokens"> | undefined): void {
+	setPendingSnapshot(
+		snapshot: Omit<PendingContextSnapshot, "epoch" | "toolSchemaTokens" | "imagePlaceholder"> | undefined,
+	): void {
 		this.#pendingContextSnapshot = snapshot
-			? { ...snapshot, toolSchemaTokens: this.#currentToolSchemaTokens(), epoch: this.#compactionEpoch }
+			? {
+					...snapshot,
+					toolSchemaTokens: this.#currentToolSchemaTokens(),
+					epoch: this.#compactionEpoch,
+					imagePlaceholder: this.#tokenizer.imagePlaceholder,
+				}
 			: undefined;
 		this.#contextUsageRevision++;
 	}

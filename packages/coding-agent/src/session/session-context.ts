@@ -3,6 +3,7 @@ import { customMessageEntryMessage, isUserRequestEntry, textContent } from "./tr
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import {
 	canReplayRemoteCompaction,
+	compactionKeptStart,
 	getAnthropicCompactionPayload,
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
@@ -794,7 +795,8 @@ export function buildSessionContext(
 					: compactionIdx;
 		let historyRewriteAt: number | undefined;
 		if (anthropicPayload !== undefined) {
-			const firstRetained = path[retainedStart < compactionIdx ? retainedStart : compactionIdx + 1];
+			const keptStart = compactionKeptStart(path, compaction, compactionIdx);
+			const firstRetained = path[keptStart < compactionIdx ? keptStart : compactionIdx + 1];
 			// The message's own time, not the entry's: an assistant message is
 			// stamped when its stream starts and saved after it ends, so a marker
 			// derived from the entry would postdate that turn and strip its thinking.
@@ -886,6 +888,10 @@ export function buildSessionContext(
 		// turns visible instead of showing only the summary and post-compaction.
 		if (!remoteReplacementHistory || options?.transcript) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId).
+			const retainedStart =
+				options?.transcript && firstKeptIdx === -1
+					? compactionIdx
+					: compactionKeptStart(path, compaction, compactionIdx);
 			if (retainedStart < compactionIdx) {
 				let displayStartIdx = retainedStart;
 				if (options?.transcript) {

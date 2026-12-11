@@ -339,6 +339,7 @@ import { SessionModelRestoreError } from "./session/model-restore-error";
 import { resolvePrewalkTarget } from "./session/prewalk-target";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
+import { kRequestImagePlaceholder } from "./session/session-stats";
 import { SettingsToolCallLoopGuard } from "./session/settings-tool-call-loop-guard";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -5584,12 +5585,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// whose blocks would otherwise be normalized and published for nothing.
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
-		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const converted = convertToLlm(messages, reader, secrets.obfuscator);
-			if (cfgImagesBlockImages.get(settings)) {
-				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
-			}
-			const activeModel = agent?.state.model ?? model;
+		const imagePlaceholder = (activeModel: Model | undefined): string | undefined => {
+			if (cfgImagesBlockImages.get(settings)) return "Image reading is disabled.";
 			// Leave images in place when `images.describeForTextModels` will replace them in
 			// `transformProviderContext`. Stripping first leaves only the omitted placeholder,
 			// so this turn (and later ones) never see the vision description.
@@ -5598,12 +5595,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				!sendsImageInputOnWire(activeModel) &&
 				!shouldDescribeImagesForTextModel(activeModel, settings)
 			) {
-				return replaceLlmImagesWithText(
-					converted,
-					"[image omitted: the active model does not support image input]",
-				);
+				return "[image omitted: the active model does not support image input]";
 			}
-			return converted;
+			return undefined;
+		};
+		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
+			const converted = convertToLlm(messages, reader, secrets.obfuscator);
+			const placeholder = imagePlaceholder(reader ?? agent?.state.model ?? model);
+			return placeholder === undefined ? converted : replaceLlmImagesWithText(converted, placeholder);
 		};
 
 		// Final convertToLlm: live provider replay drops API-level refusal errors,
@@ -5915,8 +5914,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// construction but reads `enabled` per turn through a getter, so
 		// mid-session settings UI toggles take effect without a session recreate.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
-		/** The main request in flight: the provider it went to, and the model it went out as (the prompt cache's key). */
-		let mainRequest: { provider: string; cacheModelKey: string } | undefined;
+		/** Main request identity, captured independently of setting changes while its response streams. */
+		let mainRequest: { provider: string; cacheModelKey: string; dispatched: boolean } | undefined;
+		let convertedImagePlaceholder: string | null = null;
+		let mainRequestImagePlaceholder: string | null = null;
 
 		agent = new Agent({
 			initialState: {
@@ -5935,7 +5936,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// The Kimi Code format the requests go out in, read per call as `primaryStreamFn` adds it: the strict
 			// hash, the fallback lookup and the declared tools read the model the request goes out as in it.
 			kimiApiFormatResolver: () => resolveKimiApiFormat(settings),
-			convertToLlm: convertToLlmFinal,
+			convertToLlm: (messages, reader) => {
+				convertedImagePlaceholder = imagePlaceholder(reader ?? agent?.state.model ?? model) ?? null;
+				return convertToLlmFinal(messages, reader);
+			},
+			imagePlaceholder,
 			onPayload,
 			onResponse,
 			sessionId: providerSessionId,
@@ -5990,10 +5995,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				mainRequest = {
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
+					dispatched: false,
 				};
+				mainRequestImagePlaceholder = convertedImagePlaceholder;
+				const request = mainRequest;
+				const loopHold = merged.beforeDispatch;
+				const markDispatched = () => {
+					loopHold?.onDispatch?.();
+					request.dispatched = true;
+				};
+				const beforeDispatch = loopHold
+					? Object.assign(() => loopHold(), { isClosed: loopHold.isClosed, onDispatch: markDispatched })
+					: Object.assign(() => {}, { onDispatch: markDispatched });
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					beforeDispatch,
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
@@ -6094,10 +6111,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the key its own requests go out under.
 		agent.subscribe(event => {
 			if (event.type === "message_end" && event.message.role === "assistant" && mainRequest !== undefined) {
-				(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
-					kUsageLimitRequestProvider
-				] = mainRequest.provider;
-				event.message.promptCacheModelKey = mainRequest.cacheModelKey;
+				const issued = event.message as typeof event.message & {
+					[kUsageLimitRequestProvider]?: string;
+					[kRequestImagePlaceholder]?: string | null;
+				};
+				issued[kUsageLimitRequestProvider] = mainRequest.provider;
+				issued[kRequestImagePlaceholder] = mainRequestImagePlaceholder;
+				if (
+					mainRequest.dispatched ||
+					event.message.content.some(block => block.type !== "text" || block.text.length > 0)
+				) {
+					event.message.promptCacheModelKey = mainRequest.cacheModelKey;
+				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequest = undefined;
 			}

@@ -104,4 +104,33 @@ describe("prepareCompaction reset boundary", () => {
 		// The previous summary already covers what came before the kept tail.
 		expect(covered).not.toContain("PRE request");
 	});
+
+	test("a native compaction across reset covers every turn after its snapshot", () => {
+		const snapshot = user("PRE snapshot request");
+		const entries: SessionEntry[] = [
+			snapshot,
+			assistant("PRE answer after the snapshot"),
+			resetBoundary(),
+			...turn("LIVE request"),
+			{
+				...base(),
+				type: "compaction",
+				summary: "NATIVE SUMMARY",
+				firstKeptEntryId: "",
+				providerReplayThroughEntryId: snapshot.id,
+				tokensBefore: 0,
+				preserveData: {
+					anthropicCompaction: { provider: "anthropic", content: "NATIVE SUMMARY", signature: "sig" },
+				},
+			},
+			...turn("TAIL one"),
+			...turn("TAIL two"),
+		];
+		const prep = prepare(entries);
+		expect(prep.previousSummary).toBe("NATIVE SUMMARY");
+		const covered = prep.summarized + prep.kept;
+		expect(covered).toContain("LIVE request");
+		expect(covered).toContain("LIVE request answer");
+		expect(covered).toContain("PRE answer after the snapshot");
+	});
 });

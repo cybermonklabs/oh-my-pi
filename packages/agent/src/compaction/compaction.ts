@@ -314,15 +314,15 @@ export function calculateContextTokens(
 	return Math.max(0, raw - orchestrationTotal);
 }
 
+/** Whether the provider prompt buckets leave out this turn's own output. */
+export function promptTokensOmitOutput(usage: Usage): boolean {
+	return usage.contextTokens === undefined && usage.input + usage.cacheRead + usage.cacheWrite > 0;
+}
+
 export function calculatePromptTokens(usage: Usage): number {
-	if (usage.contextTokens !== undefined) {
-		return Math.max(0, usage.contextTokens);
-	}
-	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-	if (promptTokens > 0) {
-		return promptTokens;
-	}
-	return calculateContextTokens(usage);
+	return promptTokensOmitOutput(usage)
+		? usage.input + usage.cacheRead + usage.cacheWrite
+		: calculateContextTokens(usage);
 }
 
 export function hasContextTokenUsage(usage: Usage): boolean {
@@ -1675,22 +1675,9 @@ function prepareCompactionUnlabeled(
 			}
 		}
 	} else if (previousCompaction) {
-		// Local and Anthropic summaries exclude the retained tail, whose
-		// original entries precede the compaction record.
-		for (let i = 0; i < prevCompactionIndex; i++) {
-			if (pathEntries[i].id === previousCompaction.firstKeptEntryId) {
-				boundaryStart = i;
-				break;
-			}
-		}
-		if (previousCompaction.firstKeptEntryId === "" && previousCompaction.providerReplayThroughEntryId) {
-			// An empty snapshot tail can still have turns appended during
-			// background compaction; those start after the summarized snapshot.
-			const snapshotIdx = pathEntries.findIndex(
-				entry => entry.id === previousCompaction.providerReplayThroughEntryId,
-			);
-			if (snapshotIdx >= 0 && snapshotIdx < prevCompactionIndex) boundaryStart = snapshotIdx + 1;
-		}
+		// The next preparation covers exactly the retained tail, even when it starts before an older reset.
+		const keptStart = compactionKeptStart(pathEntries, previousCompaction, prevCompactionIndex);
+		if (keptStart < prevCompactionIndex) boundaryStart = keptStart;
 	}
 
 	// Keep original IDs beside the converted messages so estimation, cutting,

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import type { Message, Usage } from "@oh-my-pi/pi-ai";
 import { getDialectDefinition } from "@oh-my-pi/pi-ai/dialect";
+import { pyValue, stringifyJson } from "@oh-my-pi/pi-ai/dialect/rendering";
+import { DEEP_LEVELS, nestedChain, nestedChainJson } from "./helpers/deep-nesting";
 import { userMessage } from "./helpers/uai7";
 
 function usage(): Usage {
@@ -131,5 +133,31 @@ describe("dialect transcript rendering", () => {
 		const out = getDialectDefinition("anthropic").renderTranscript(siblings);
 		expect(out).toContain("Assistant: <thinking>\nfirst\nsecond\n</thinking>");
 		expect(out).not.toContain("first\n</thinking>\n<thinking>\nsecond");
+	});
+});
+
+describe("deep transcript arguments", () => {
+	it("renders deeply nested JSON and Python arguments without losing the leaf", () => {
+		const args = nestedChain({ leaf: "bottom" });
+		expect(stringifyJson(args)).toBe(nestedChainJson());
+		expect(pyValue(args)).toBe(`${'{"next": '.repeat(DEEP_LEVELS)}{"leaf": "bottom"}${"}".repeat(DEEP_LEVELS)}`);
+	});
+	it("renders deeply nested Gemma arguments as a tool call", () => {
+		const out = getDialectDefinition("gemma").renderToolCall({
+			type: "toolCall",
+			id: "call-deep",
+			name: "inspect",
+			arguments: nestedChain(),
+		});
+		expect(out).toContain(`${"{next:".repeat(DEEP_LEVELS)}{leaf:<|\"|>bottom<|\"|>}${"}".repeat(DEEP_LEVELS)}`);
+	});
+	it("keeps scalar, sparse-array and inherited-key rendering contracts", () => {
+		expect(pyValue({ enabled: true, empty: null, list: ["line\nbreak", false] })).toBe(
+			'{"enabled": True, "empty": None, "list": ["line\\nbreak", False]}',
+		);
+		expect(pyValue([, "x"])).toBe('[, "x"]');
+		const inherited = Object.assign(Object.create({ base: true }), { own: 1 });
+		expect(pyValue(inherited)).toBe('{"own": 1, "base": True}');
+		expect(stringifyJson({ count: 3n })).toBe('{"count":"3"}');
 	});
 });

@@ -31,7 +31,6 @@ import {
 	incompleteOutputError,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversationForSummary,
-	toolResultSummaryText,
 } from "./utils";
 
 // ============================================================================
@@ -81,7 +80,7 @@ export interface GenerateBranchSummaryOptions {
 	reserveTokens?: number;
 	/** Optional metadata forwarded to the underlying API request (e.g. user_id for session attribution). */
 	metadata?: Record<string, unknown>;
-	/** Convert app-specific messages before serializing the branch summary prompt. */
+	/** Convert app-specific rows before rendering and budgeting the summarizer's transcript. */
 	convertToLlm?: ConvertToLlm;
 	/**
 	 * Optional telemetry handle. When provided, the branch summary LLM call is
@@ -210,20 +209,9 @@ function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 }
 
 /**
- * Tokens `message` adds to the summarizer's input, which is the branch
- * serialized as plain text: tool results truncated as serialization truncates
- * them, assistants without their native replay items or opaque reasoning
- * payloads, which the text never carries.
+ * The text generateBranchSummary sends between its <conversation> tags.
  */
-function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer): number {
-	if (message.role === "assistant") {
-		return tokenizer.countMessage({ ...message, providerPayload: undefined }, { excludeEncryptedReasoning: true });
-	}
-	if (message.role !== "toolResult") return tokenizer.countMessage(message);
-	const text = toolResultSummaryText(message.content);
-	if (!text) return 0;
-	return tokenizer.countMessage({ ...message, content: [{ type: "text", text }] });
-}
+export type BranchTranscript = (messages: AgentMessage[]) => string;
 
 /**
  * Prepare entries for summarization with token budget.
@@ -236,12 +224,15 @@ function estimateBranchSummaryTokens(message: AgentMessage, tokenizer: Tokenizer
  * - Existing branch_summary entries' details (for cumulative tracking)
  *
  * @param entries - Entries in chronological order
- * @param tokenBudget - Maximum tokens to include (0 = no limit)
+ * @param tokenizer - Counts the summarizer's tokens
+ * @param tokenBudget - Maximum transcript tokens to include (0 = no limit)
+ * @param transcript - The rendered transcript the summary request sends for selected rows
  */
 export function prepareBranchEntries(
 	entries: SessionEntry[],
 	tokenizer: Tokenizer,
 	tokenBudget: number = 0,
+	transcript: BranchTranscript = rows => serializeConversationForSummary(defaultConvertToLlm(rows)),
 ): BranchPreparation {
 	const messages: AgentMessage[] = [];
 	const fileOps = snapcompact.createFileOps();
@@ -256,6 +247,8 @@ export function prepareBranchEntries(
 		}
 	}
 
+	const transcriptTokens = (rows: AgentMessage[]): number => tokenizer.countTokens(transcript(rows));
+
 	// Second pass: walk from newest to oldest, adding messages until token budget
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
@@ -265,15 +258,22 @@ export function prepareBranchEntries(
 		// Extract file ops from assistant messages (tool calls)
 		extractFileOpsFromMessage(message, fileOps);
 
-		const tokens = estimateBranchSummaryTokens(message, tokenizer);
+		const tokens = transcriptTokens([message]);
 
 		// Check budget before adding
 		if (tokenBudget > 0 && totalTokens + tokens > tokenBudget) {
+			// A converter can shorten a row only when it is beside the newer selected rows.
+			const withRow = transcriptTokens([message, ...messages]);
+			if (withRow <= tokenBudget) {
+				messages.unshift(message);
+				totalTokens = withRow;
+				continue;
+			}
 			// If this is a summary entry, try to fit it anyway as it's important context
 			if (entry.type === "compaction" || entry.type === "branch_summary") {
 				if (totalTokens < tokenBudget * 0.9) {
 					messages.unshift(message);
-					totalTokens += tokens;
+					totalTokens = withRow;
 				}
 			}
 			// Stop - we've hit the budget
@@ -282,6 +282,30 @@ export function prepareBranchEntries(
 
 		messages.unshift(message);
 		totalTokens += tokens;
+	}
+
+	// Joint conversion can grow the transcript too; separators belong to no individual row.
+	// Preserve a summary entry admitted past the budget above, but otherwise retain a fitting newest suffix.
+	if (tokenBudget > 0) {
+		const allowance = Math.max(tokenBudget, totalTokens);
+		totalTokens = transcriptTokens(messages);
+		if (totalTokens > allowance) {
+			let over = 0;
+			let fits = messages.length;
+			let fitTokens = 0;
+			while (fits - over > 1) {
+				const start = (over + fits) >>> 1;
+				const startTokens = transcriptTokens(messages.slice(start));
+				if (startTokens <= allowance) {
+					fits = start;
+					fitTokens = startTokens;
+				} else {
+					over = start;
+				}
+			}
+			messages.splice(0, fits);
+			totalTokens = fitTokens;
+		}
 	}
 
 	return { messages, fileOps, totalTokens };
@@ -306,36 +330,37 @@ export async function generateBranchSummary(
 	options: GenerateBranchSummaryOptions,
 ): Promise<BranchSummaryResult> {
 	const { model, apiKey, signal, customInstructions, reserveTokens = 16384, metadata } = options;
+	const convertToLlm = options.convertToLlm ?? defaultConvertToLlm;
 
 	// Token budget = context window minus reserved space for prompt + response
 	const contextWindow = model.contextWindow || 128000;
 	const tokenBudget = contextWindow - reserveTokens;
 	const tokenizer = new Tokenizer(model);
 
-	const { messages: branchMessages, fileOps } = prepareBranchEntries(entries, tokenizer, tokenBudget);
+	const readsThinking = snapcompact.readerIncludesThinking(model);
+	const dialect = preferredDialect(model.id);
+	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const transcript: BranchTranscript = rows =>
+		serializeConversationForSummary(
+			convertToLlm(
+				readsThinking
+					? rows
+					: rows.map(row =>
+							row.role === "compactionSummary"
+								? { ...row, summary: snapcompact.textWithoutThinking(row.summary) }
+								: row,
+						),
+			),
+			dialect,
+			dropThinking,
+		);
+	const { messages: branchMessages, fileOps } = prepareBranchEntries(entries, tokenizer, tokenBudget, transcript);
 
 	if (branchMessages.length === 0) {
 		return { summary: "No content to summarize" };
 	}
 
-	// A snapcompact summary rendered for another model may carry reasoning
-	// sections and their legend, which Claude refuses (issue #6093).
-	const messages = snapcompact.readerIncludesThinking(model)
-		? branchMessages
-		: branchMessages.map(message =>
-				message.role === "compactionSummary"
-					? { ...message, summary: snapcompact.textWithoutThinking(message.summary) }
-					: message,
-			);
-
-	// Transform to LLM-compatible messages, then serialize to text
-	// Serialization prevents the model from treating it as a conversation to continue
-	const llmMessages = (options.convertToLlm ?? defaultConvertToLlm)(messages);
-	const conversationText = serializeConversationForSummary(
-		llmMessages,
-		preferredDialect(model.id),
-		resolveCatalogPolicy(model).classifierCotExtraction === true,
-	);
+	const conversationText = transcript(branchMessages);
 
 	// Build prompt
 	const instructions = customInstructions || BRANCH_SUMMARY_PROMPT;

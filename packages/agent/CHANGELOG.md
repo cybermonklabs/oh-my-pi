@@ -24,10 +24,11 @@
 - An `AgentRouteHook` (and `AgentLoopConfig.chooseRoute`) may answer at once, not as a `Promise`: a run whose hook keeps its route that way takes no asynchronous step before its first request, as a run without a hook
 - Added `errorDisplayMessage` and `errorRetryAfterMs` to proxy error events, keeping shown diagnostics and header retry timing separate from provider text ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 - Added `PruneResult.pruned`, a list of exported `ToolResultPrune` records (each blanked tool result's entry id, notice, and `prunedAt`), and `blankToolResult()`, which applies one record to a loaded copy of its tool result.
+- Added `AgentOptions.imagePlaceholder`, `Agent.imagePlaceholderFor()` and `TokenizerOptions.imagePlaceholder` so image-block counts follow the text a request sends instead of pixels.
 
 ### Changed
 
-- Prune passes look up tool calls before the compaction boundary in an index built once per boundary and branch, instead of re-reading that history on every pass that misses a call
+- Prune and shake reuse a session-owned `PrefixToolCallCache`, invalidated on history edits and released when the conversation ends.
 
 ### Fixed
 
@@ -36,6 +37,10 @@
 - With full message-content capture on, a request whose history holds a tool call or result nested more than about 40,000 levels deep no longer fails with `Maximum call stack size exceeded` while its input messages are recorded, nor spends 1.5 s or more on each request recording them, and a tool span records such a tool call's arguments and result as JSON instead of `[object Object]`
 - The context figure that the status line, compaction and the rate-limit fallback read now counts `$` Python output, `@file` mentions and a `!` command's terminal images, and no longer counts a `!!` or `$$` output that no request carries
 - Counting a stored custom message whose content is neither text nor blocks no longer throws
+- Branch summaries budget the rendered transcript, including turn labels, separators, image descriptions and app-message conversion.
+- Context counts add the latest answer as the next request replays it, cap generated output at reported usage, and charge native server-tool results only to readers that replay them.
+- Changing image policy invalidates provider-usage anchors that counted images differently, including changes made while a request was in flight.
+- Prune, shake, date reminders and compaction retained tails follow the latest `/clear` boundary and any later compaction's kept history.
 - After a compaction that kept no entry (an Anthropic native compaction that summarizes everything), the prune and shake passes start at that compaction, or at the turns added while it ran, instead of walking, and reading, the whole history on every pass
 - OpenAI V1 remote compaction (`/responses/compact`) omits `configuration_update` items. Append-only models keep tool results intact between compactions.
 - Prepared input and its companions stay together. Live steering defers the whole group when its companions must wait. If a preview goes stale, the loop rebuilds it once without counting a model call. If the new preview is still stale, nothing is sent: the loop records claimed input without the invalid preview and returns undelivered input to its queue.

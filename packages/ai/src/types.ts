@@ -1614,6 +1614,11 @@ export interface ContextSnapshot {
 	 * and must not override the rebased estimate.
 	 */
 	compactionEpoch?: number;
+	/**
+	 * Text the request carried instead of each image, or null when it carried pixels.
+	 * Absent on older snapshots. Prompt usage can anchor only counts under the same image policy.
+	 */
+	imagePlaceholder?: string | null;
 	lastMessageTimestamp?: number;
 }
 

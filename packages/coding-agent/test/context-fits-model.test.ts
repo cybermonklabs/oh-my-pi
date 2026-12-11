@@ -5,13 +5,20 @@
  */
 import { describe, expect, it } from "bun:test";
 import { cloneJsonTree } from "@oh-my-pi/pi-utils";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import { Agent, type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { findTranscriptUsageAnchor } from "@oh-my-pi/pi-agent-core/compaction";
+import type { AssistantMessage, ImageContent, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	type ContextAnswerReader,
+	SessionStatsTracker,
+	type SessionStatsTrackerHost,
+} from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 
 const active = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.1-sol");
@@ -55,26 +62,46 @@ const codexTurn = (text: string, timestamp: number) => responsesTurn(active, tex
 function maintenance(
 	messages: AgentMessage[],
 	options: {
+		activeModel?: Model;
+		tracked?: boolean;
+		imagePlaceholder?: (model: Model) => string | undefined;
 		usageTokens?: number;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		sessionManager?: SessionManager;
 	} = {},
 ): SessionMaintenance {
-	const agent = new Agent({ initialState: { model: active, systemPrompt: [], tools: [], messages } });
+	const activeModel = options.activeModel ?? active;
+	const agent = new Agent({
+		initialState: { model: activeModel, systemPrompt: [], tools: [], messages },
+		imagePlaceholder: options.imagePlaceholder,
+	});
 	const sessionManager = options.sessionManager ?? SessionManager.inMemory();
+	const stats = options.tracked
+		? new SessionStatsTracker({
+				session: {},
+				agent,
+				sessionManager,
+				model: () => activeModel,
+			} as unknown as SessionStatsTrackerHost)
+		: undefined;
 	const host = {
 		agent,
 		settings: Settings.isolated({ "compaction.reserveTokens": 200 }),
-		model: () => active,
+		model: () => activeModel,
 		messages: () => agent.state.messages,
 		nonMessageTokenSource: () => ({}),
 		providerSessionState: options.providerSessionState,
 		sessionManager,
-		buildDisplaySessionContext: (model: Model = active) => sessionManager.buildSessionContext({ model }),
+		buildDisplaySessionContext: (model: Model = activeModel) => sessionManager.buildSessionContext({ model }),
 		getContextUsage: ({ contextWindow }: { contextWindow: number }) =>
 			options.usageTokens === undefined
 				? undefined
 				: { tokens: options.usageTokens, contextWindow, percent: (options.usageTokens / contextWindow) * 100 },
+		getContextAnswer: () => undefined,
+		...(stats && {
+			getContextUsage: (usageOptions: { contextWindow: number }) => stats.getContextUsage(usageOptions),
+			getContextAnswer: (reader: ContextAnswerReader) => stats.getContextAnswer(reader),
+		}),
 	} as unknown as SessionMaintenanceHost;
 	return new SessionMaintenance(host);
 }
@@ -250,4 +277,250 @@ describe("SessionMaintenance.contextFitsModel", () => {
 		expect(maintenance(live, { sessionManager }).contextFitsModel(claude)).toBe(false);
 		expect(maintenance(live, { sessionManager }).contextFitsModel(claude, liveFailed)).toBe(true);
 	}, 30_000);
+
+	it.each(["thinking", "server-tool"] as const)(
+		"prices a latest %s answer for the reader, not just its producing model",
+		kind => {
+			const claudeApi = getBundledModel("anthropic", "claude-opus-5-5");
+			const bedrock = getBundledModel("amazon-bedrock", "global.anthropic.claude-opus-5-5");
+			const content: AssistantMessage["content"] =
+				kind === "thinking"
+					? [{ type: "thinking", thinking: "Check call sites.", thinkingSignature: "s".repeat(4_000) }]
+					: [
+							{
+								type: "anthropicServerTool",
+								block: {
+									type: "server_tool_use",
+									id: "srvtoolu_1",
+									name: "web_search",
+									input: { query: "call sites" },
+								},
+							},
+							{
+								type: "anthropicServerTool",
+								block: {
+									type: "web_search_tool_result",
+									tool_use_id: "srvtoolu_1",
+									content: [
+										{
+											type: "web_search_result",
+											url: "https://example.com/a.ts",
+											title: "a.ts",
+											encrypted_content: "e".repeat(10_000),
+										},
+									],
+								},
+							},
+						];
+			const answer: AssistantMessage = {
+				...codexTurn("", 2),
+				api: claudeApi.api,
+				provider: claudeApi.provider,
+				model: claudeApi.id,
+				providerPayload: undefined,
+				content: [...content, { type: "text", text: "The call sites are in a.ts." }],
+				usage: {
+					input: 10_000,
+					output: kind === "thinking" ? 3_000 : 300,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: kind === "thinking" ? 13_000 : 10_300,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			};
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendMessage(user("Find the call sites.", 1));
+			sessionManager.appendMessage(answer);
+			if (kind === "server-tool") {
+				expect(
+					[claudeApi, bedrock].map(
+						target =>
+							transformMessages([answer], target)
+								.flatMap(message => (message.role === "assistant" ? message.content : []))
+								.filter(block => block.type === "anthropicServerTool").length,
+					),
+				).toEqual([2, 0]);
+			}
+			const fits = (target: Model) =>
+				maintenance(sessionManager.buildSessionContext().messages, {
+					activeModel: claudeApi,
+					tracked: true,
+					sessionManager,
+				}).contextFitsModel({ ...target, contextWindow: 14_117 });
+			expect(fits(bedrock)).toBe(true);
+			expect(fits(claudeApi)).toBe(false);
+		},
+	);
+
+	it("does not charge a text-only candidate the active vision model's pixels", () => {
+		const vision = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const screenshot: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
+		const retained: AgentMessage[] = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "What do these show?" }, screenshot, screenshot],
+				timestamp: 0,
+			},
+			{
+				...codexTurn("Two screenshots.", 1),
+				api: vision.api,
+				provider: vision.provider,
+				model: vision.id,
+				providerPayload: undefined,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			},
+			user("And then?", 2),
+		];
+		const options = {
+			activeModel: vision,
+			usageTokens: new Tokenizer(vision).countMessages(retained),
+			imagePlaceholder: (model: Model) =>
+				model.input.includes("image")
+					? undefined
+					: "[image omitted: the active model does not support image input]",
+		};
+		expect(
+			maintenance(retained, options).contextFitsModel({
+				...vision,
+				id: `${vision.id}-text-only`,
+				input: ["text"],
+				contextWindow: 2_000,
+			}),
+		).toBe(true);
+		expect(maintenance(retained, options).contextFitsModel({ ...vision, contextWindow: 2_000 })).toBe(false);
+	});
+
+	it("counts both models independently after switching away from the usage producer", () => {
+		const opus = getBundledModel("anthropic", "claude-opus-4-8");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		expect(new Tokenizer(opus).imageTokens(null)).toBeGreaterThan(new Tokenizer(sonnet).imageTokens(null));
+		const screenshot: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
+		const retained: AgentMessage[] = [
+			{
+				role: "user",
+				content: [{ type: "text", text: "What do these show?" }, screenshot, screenshot],
+				timestamp: 0,
+			},
+			{
+				...codexTurn("Two screenshots.", 1),
+				api: opus.api,
+				provider: opus.provider,
+				model: opus.id,
+				providerPayload: undefined,
+				usage: {
+					input: 1_000,
+					output: 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 1_010,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			},
+			user("And then?", 2),
+		];
+		expect(findTranscriptUsageAnchor(retained)?.message.model).toBe(opus.id);
+		const opusTokens = new Tokenizer(opus).countMessages(retained);
+		const sonnetTokens = new Tokenizer(sonnet).countMessages(retained);
+		const fits = (model: Model, budget: number) =>
+			maintenance(retained, { activeModel: sonnet, usageTokens: opusTokens }).contextFitsModel({
+				...model,
+				contextWindow: Math.ceil(budget / 0.85),
+			});
+		expect(fits(opus, opusTokens + 50)).toBe(true);
+		expect(fits(sonnet, sonnetTokens + 50)).toBe(true);
+		expect(fits(opus, opusTokens - 100)).toBe(false);
+		expect(fits(sonnet, sonnetTokens - 100)).toBe(false);
+	});
+
+	it("counts a non-active usage producer's tail with its own image price", () => {
+		const opus = getBundledModel("anthropic", "claude-opus-4-8");
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const screenshot: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
+		const question = user("Why does the build fail?");
+		const answer: AssistantMessage = {
+			...codexTurn("Send the build log.", 1),
+			api: sonnet.api,
+			provider: sonnet.provider,
+			model: sonnet.id,
+			providerPayload: undefined,
+		};
+		const screenshots: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text: "Here is the log." }, screenshot, screenshot],
+			timestamp: 2,
+		};
+		const retained = [question, answer, screenshots];
+		const usageTokens =
+			new Tokenizer(sonnet).countMessages([question, answer]) + new Tokenizer(opus).countMessage(screenshots);
+		const sonnetTokens = new Tokenizer(sonnet).countMessages(retained);
+		expect(usageTokens).toBeGreaterThan(sonnetTokens + 50);
+		const fits = (budget: number) =>
+			maintenance(retained, { activeModel: opus, usageTokens }).contextFitsModel({
+				...sonnet,
+				contextWindow: Math.ceil(budget / 0.85),
+			});
+		expect(fits(sonnetTokens + 50)).toBe(true);
+		expect(fits(sonnetTokens - 100)).toBe(false);
+	});
+
+	it.each(["thinking", "server-tool"] as const)(
+		"charges a non-active candidate for native %s content it replays",
+		kind => {
+			const opus = getBundledModel("anthropic", kind === "thinking" ? "claude-opus-5" : "claude-opus-4-8");
+			const sibling = getBundledModel("anthropic", kind === "thinking" ? "claude-opus-5-5" : "claude-sonnet-4-5");
+			const content: AssistantMessage["content"] =
+				kind === "thinking"
+					? [{ type: "thinking", thinking: "Check the call sites.", thinkingSignature: "c2lnbmF0dXJl" }]
+					: [
+							{
+								type: "anthropicServerTool",
+								block: {
+									type: "server_tool_use",
+									id: "srvtoolu_1",
+									name: "web_search",
+									input: { query: "release notes" },
+								},
+							},
+							{
+								type: "anthropicServerTool",
+								block: {
+									type: "web_search_tool_result",
+									tool_use_id: "srvtoolu_1",
+									content: [{ type: "web_search_result", encrypted_content: "c".repeat(8_000) }],
+								},
+							},
+						];
+			const answer: AssistantMessage = {
+				...codexTurn("", 1),
+				api: opus.api,
+				provider: opus.provider,
+				model: opus.id,
+				providerPayload: undefined,
+				content: [...content, { type: "text", text: "Done." }],
+				usage: {
+					input: 100,
+					output: kind === "thinking" ? 5_000 : 10,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 5_100,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			};
+			const retained = [user("Question?"), answer, user("And then?", 2)];
+			const options = {
+				activeModel: kind === "thinking" ? sibling : opus,
+				usageTokens: kind === "thinking" ? 5_200 : 2_200,
+			};
+			const target = kind === "thinking" ? opus : sibling;
+			expect(maintenance(retained, options).contextFitsModel({ ...target, contextWindow: 2_000 })).toBe(false);
+			expect(maintenance(retained, options).contextFitsModel(candidate)).toBe(true);
+		},
+	);
 });

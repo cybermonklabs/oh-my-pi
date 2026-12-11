@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
-import type { Api, AssistantMessage, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model, ProviderSessionState, UserMessage } from "@oh-my-pi/pi-ai";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { adoptFactoryReplay } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
@@ -16,6 +16,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { nestedChain } from "../../ai/test/helpers/deep-nesting";
 import { Agent } from "../src/agent";
 import type { SessionMessageEntry } from "../src/compaction/entries";
+import { createCompactionSummaryMessage } from "../src/compaction/messages";
 import { applyShakeRegions, collectShakeRegions, RESCUE_SHAKE_CONFIG } from "../src/compaction/shake";
 import { Tokenizer, tokenizerEncodingForModel } from "../src/tokenizer";
 import type { AgentMessage } from "../src/types";
@@ -249,6 +250,25 @@ describe("countMessage", () => {
 	test("counts 0 for custom content no request carries", () => {
 		expect(count({ role: "custom", customType: "note", content: undefined, display: false, timestamp: 0 })).toBe(0);
 	});
+});
+
+test("charges blocked images and archive frames as their image placeholder text", () => {
+	const image: ImageContent = { type: "image", data: "A".repeat(40_000), mimeType: "image/png" };
+	const notice = "Image reading is disabled.";
+	const tokenizer = new Tokenizer(undefined, { imagePlaceholder: notice });
+	const withImage: UserMessage = { role: "user", content: [{ type: "text", text: "see" }, image], timestamp: 0 };
+	const asSent: UserMessage = {
+		role: "user",
+		content: [
+			{ type: "text", text: "see" },
+			{ type: "text", text: notice },
+		],
+		timestamp: 0,
+	};
+	const archived = createCompactionSummaryMessage("summary", 1000, new Date(0).toISOString(), { images: [image] });
+	const summary = createCompactionSummaryMessage("summary", 1000, new Date(0).toISOString());
+	expect(tokenizer.countMessage(withImage)).toBe(tokenizer.countMessage(asSent));
+	expect(tokenizer.countMessage(archived)).toBe(tokenizer.countMessage(summary) + tokenizer.countTokens(notice));
 });
 
 // The coding-agent's app roles count what its `convertToLlm` sends for them: a `$` cell or `@file`

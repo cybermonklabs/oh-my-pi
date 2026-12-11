@@ -38,26 +38,14 @@ export function collectToolCallsById(
  * read from those entries, arguments included.
  */
 interface PrefixToolCalls {
+	readonly revision: number;
 	readonly length: number;
 	readonly boundary: SessionEntry;
 	readonly entryById: Map<string, SessionEntry>;
 	readonly resolved: Map<string, AgentToolCall>;
 }
 
-/**
- * The latest prefix index by the first entry of its branch. A branch prefix is
- * the path from the root to its boundary, so one index serves every pass while
- * the boundary and the branch stay; a new boundary or another branch replaces
- * it, so an older compaction's index never outlives the next one built for the
- * session.
- */
-const prefixToolCalls = new WeakMap<SessionEntry, PrefixToolCalls>();
-
-function prefixToolCallIndex(entries: readonly SessionEntry[], length: number): PrefixToolCalls {
-	const first = entries[0];
-	const boundary = entries[length];
-	const cached = prefixToolCalls.get(first);
-	if (cached && cached.length === length && cached.boundary === boundary) return cached;
+function indexPrefixToolCalls(entries: readonly SessionEntry[], length: number, revision: number): PrefixToolCalls {
 	const entryById = new Map<string, SessionEntry>();
 	for (let i = 0; i < length; i++) {
 		const entry = entries[i];
@@ -66,21 +54,44 @@ function prefixToolCallIndex(entries: readonly SessionEntry[], length: number): 
 			if (block.type === "toolCall") entryById.set(block.id, entry);
 		}
 	}
-	const index: PrefixToolCalls = { length, boundary, entryById, resolved: new Map() };
-	prefixToolCalls.set(first, index);
-	return index;
+	return { revision, length, boundary: entries[length], entryById, resolved: new Map() };
 }
 
-function prefixToolCall(index: PrefixToolCalls, id: string): AgentToolCall | undefined {
-	const resolved = index.resolved.get(id);
-	if (resolved !== undefined) return resolved;
-	const entry = index.entryById.get(id);
-	if (entry?.type !== "message" || entry.message.role !== "assistant") return undefined;
-	const call = entry.message.content.findLast(
-		(block): block is AgentToolCall => block.type === "toolCall" && block.id === id,
-	);
-	if (call !== undefined) index.resolved.set(id, call);
-	return call;
+/**
+ * A session-owned cache of calls before one compaction boundary. A different boundary or revision replaces it.
+ * The owner must change revision on in-place history edits, and clear the cache when releasing the history.
+ * Appends need no revision change because they do not change the prefix.
+ */
+export class PrefixToolCallCache {
+	readonly #revision: () => number;
+	#index: PrefixToolCalls | undefined;
+
+	constructor(revision: () => number) {
+		this.#revision = revision;
+	}
+
+	get(entries: readonly SessionEntry[], length: number, id: string): AgentToolCall | undefined {
+		const revision = this.#revision();
+		let index = this.#index;
+		if (!index || index.revision !== revision || index.length !== length || index.boundary !== entries[length]) {
+			index = indexPrefixToolCalls(entries, length, revision);
+			this.#index = index;
+		}
+		const resolved = index.resolved.get(id);
+		if (resolved !== undefined) return resolved;
+		const entry = index.entryById.get(id);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return undefined;
+		const call = entry.message.content.findLast(
+			(block): block is AgentToolCall => block.type === "toolCall" && block.id === id,
+		);
+		if (call !== undefined) index.resolved.set(id, call);
+		return call;
+	}
+
+	/** Release all entries and calls retained by the index. */
+	clear(): void {
+		this.#index = undefined;
+	}
 }
 
 /**
@@ -115,28 +126,27 @@ export function resolveBoundaryIndex(entries: readonly SessionEntry[], keepBound
 
 /**
  * Tool-call lookup for results in the sent region `entries[start, end)`.
- * Calls there are indexed eagerly; the summarized-away prefix is indexed only
- * on the first miss, once per boundary and branch (see
- * {@link prefixToolCallIndex}), so lookups match a whole-branch scan while
- * repeated passes never walk history the boundary already excludes.
+ * Calls there are indexed eagerly; the summarized-away prefix is indexed only on the first miss.
+ * A session passes its PrefixToolCallCache to reuse that index across passes.
  */
 export class SentToolCalls {
 	readonly #entries: readonly SessionEntry[];
 	readonly #start: number;
 	readonly #sent: Map<string, AgentToolCall>;
-	#prefix: PrefixToolCalls | undefined;
+	#prefix: PrefixToolCallCache | undefined;
 
-	constructor(entries: readonly SessionEntry[], start: number) {
+	constructor(entries: readonly SessionEntry[], start: number, prefix?: PrefixToolCallCache) {
 		this.#entries = entries;
 		this.#start = start;
 		this.#sent = collectToolCallsById(entries, start);
+		this.#prefix = prefix;
 	}
 
 	get(id: string): AgentToolCall | undefined {
 		const call = this.#sent.get(id);
 		if (call !== undefined || this.#start === 0) return call;
-		this.#prefix ??= prefixToolCallIndex(this.#entries, this.#start);
-		return prefixToolCall(this.#prefix, id);
+		this.#prefix ??= new PrefixToolCallCache(() => 0);
+		return this.#prefix.get(this.#entries, this.#start, id);
 	}
 }
 
