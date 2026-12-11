@@ -39,6 +39,7 @@ rust_test(
     crate = ":grep-searcher",
     edition = "2024",
     env = {"LIBTEST_BOUND_RUN_BUDGET": "300"},
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     tags = [
         "noclippy",
         "norustfmt",
