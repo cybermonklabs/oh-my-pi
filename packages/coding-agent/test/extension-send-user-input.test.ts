@@ -1180,11 +1180,40 @@ describe("pi.sendUserInput", () => {
 		const release = Promise.withResolvers<void>();
 		const correcting = Promise.withResolvers<void>();
 		const releaseCorrection = Promise.withResolvers<void>();
-		const models = spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
 		const otherImage = await new Bun.Image(Buffer.from(ONE_PIXEL_PNG, "base64"))
 			.resize(8, 4, { fit: "fill", filter: "nearest" })
 			.png()
 			.toBase64();
+		const expectedImages = await imageLoading.normalizeModelContextImages(
+			[ONE_PIXEL_PNG, otherImage].map(data => ({ type: "image" as const, mimeType: "image/png", data })),
+			{ model: { ...model, input: ["text"] }, autoResize: true },
+		);
+		if (!expectedImages) throw new Error("Expected normalized test images");
+		// Each image is described at request time for the text-only model, and each gets its own description.
+		const descriptions = new Map([
+			[expectedImages[0]!.data, "the first attachment, a single pixel"],
+			[expectedImages[1]!.data, "the second attachment, eight pixels wide and four high"],
+		]);
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/messages") {
+					return new Response("Unexpected vision request", { status: 404 });
+				}
+				const body = await request.text();
+				const description = [...descriptions].find(([data]) => body.includes(data))?.[1];
+				return streamedAnswer(
+					1,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text: description ?? "an image this input did not attach" }],
+					"end_turn",
+				);
+			},
+		});
+		const models = spyOn(modelRegistry, "getAvailable").mockReturnValue([{ ...model, baseUrl: server.url.origin }]);
+		const getApiKey = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const resolver = spyOn(modelRegistry, "resolver").mockImplementation(() => async () => "test-key");
 		let pathToKeep: string | undefined;
 		let pathToBlock: string | undefined;
 		let heldCorrection = false;
@@ -1279,16 +1308,19 @@ describe("pi.sendUserInput", () => {
 				) {
 					throw new Error("Expected the original tagged image input in the transcript");
 				}
-				const expectedImages = await imageLoading.normalizeModelContextImages(
-					[ONE_PIXEL_PNG, otherImage].map(data => ({ type: "image" as const, mimeType: "image/png", data })),
-					{ model: { ...model, input: ["text"] }, autoResize: true },
-				);
-				if (!expectedImages) throw new Error("Expected normalized test images");
 				expect(recorded.message.content.filter(part => part.type === "image")).toEqual(expectedImages);
+				const accepted: string[] = [];
 				for (const attachment of [pathToKeep!, pathToBlock!]) {
 					const bytes = await fs.readFile(attachment);
 					expect(path.parse(attachment).name).toBe(`image-${Bun.hash(bytes.toString("base64")).toString(16)}`);
+					// The retried request and the saved sidecar both hold this image's own accepted description.
+					const description = descriptions.get(bytes.toString("base64"));
+					if (!description) throw new Error(`Expected ${attachment} to hold one of the attached images`);
+					accepted.push(description);
+					expect(sent).toContain(`<image path="local://${path.basename(attachment)}">\n${description}\n</image>`);
+					expect(await fs.readFile(`${attachment}.description.md`, "utf8")).toBe(description);
 				}
+				expect(accepted.sort()).toEqual([...descriptions.values()].sort());
 				return;
 			}
 			expect(mock.calls).toHaveLength(1);
@@ -1302,6 +1334,10 @@ describe("pi.sendUserInput", () => {
 			).toBe(false);
 			expect(await Bun.file(pathToKeep!).exists()).toBe(false);
 			expect((await fs.stat(pathToBlock!)).isDirectory()).toBe(true);
+			// No saved description of the withdrawn input remains: the occupying directory is all the root holds.
+			expect(await Bun.file(`${pathToKeep!}.description.md`).exists()).toBe(false);
+			expect(await Bun.file(`${pathToBlock!}.description.md`).exists()).toBe(false);
+			expect(await fs.readdir(path.dirname(pathToKeep!))).toEqual([path.basename(pathToBlock!)]);
 			await session.prompt("a later independent request");
 			expect(mock.calls).toHaveLength(2);
 			const next = mock.calls[1]!.context.messages.map(messageText).join("\n");
@@ -1311,6 +1347,9 @@ describe("pi.sendUserInput", () => {
 			release.resolve();
 			releaseCorrection.resolve();
 			await Promise.allSettled([running, aborting]);
+			server.stop(true);
+			resolver.mockRestore();
+			getApiKey.mockRestore();
 			models.mockRestore();
 		}
 	});

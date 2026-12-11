@@ -13178,13 +13178,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A `^` mention in a non-synthetic prompt mints a new alias. The hidden
 		// session-agent notice (which tells the model about the alias) must ride
 		// with the message via prependMessages — not as a separate steer — so the
-		// model sees both in the same turn (#14093). A queued prompt announces only
-		// the aliases it references and nothing queued ahead of it announces. The notice
-		// is built where its message is queued, after every await above, and counts as
-		// coming for any model call until the message is queued ({@link #holdPreparingNotices}).
+		// model sees both in the same turn (#14093). A queued prompt, whether it found the
+		// session busy at once or lost the idle race during the awaits below, announces only
+		// the aliases it references and nothing queued ahead of it announces. The notice is
+		// built where its message is queued, after every await, and counts as coming for any
+		// model call until the message is queued ({@link #holdPreparingNotices}).
 		// A tagged input's own mentions ride as a preview ({@link #queuedPromptNotices}).
-		const queuedNotices = (takeNotice: () => CustomMessage | undefined): CustomMessage[] =>
-			options?.synthetic ? keywordNotices : this.#queuedPromptNotices(keywordNotices, admission, takeNotice);
+		const queuedNotices = (mode: "steer" | "followUp" | "aside"): CustomMessage[] =>
+			options?.synthetic
+				? keywordNotices
+				: this.#queuedPromptNotices(keywordNotices, admission, () =>
+						this.#takeQueuedSessionAgentNotice(expandedText, mode),
+					);
 
 		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) are not user turns.
 		const noteUserTurn = options?.userInitiated ?? !options?.synthetic;
@@ -13218,7 +13223,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
-				prependMessages: queuedNotices(() => this.#takeQueuedSessionAgentNotice(expandedText, streamingBehavior)),
+				prependMessages: queuedNotices(streamingBehavior),
 				rawText: typedText,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: heldSteer
@@ -13316,9 +13321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
-				prependMessages: queuedNotices(() =>
-					this.#tools.takeSessionAgentNotice([...this.agent.state.messages, ...this.#inFlightSessionAgentNotices]),
-				),
+				prependMessages: queuedNotices(streamingBehavior),
 				rawText: typedText,
 				tag: options?.tag,
 				inputAdmission: admission,
@@ -13532,9 +13535,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Queued deliveries bypass the idle-turn notice injection, so a queued user
 		// skill prompt carries the session-agent notice itself, like a queued typed
-		// prompt (#14093), built where it is queued as #dispatchPrompt builds it.
-		const queuedNotices = (takeNotice: () => CustomMessage | undefined): CustomMessage[] =>
-			skillDetails ? this.#queuedPromptNotices(keywordNotices, admission, takeNotice) : keywordNotices;
+		// prompt (#14093), with only the aliases it references, built where it is queued as
+		// #dispatchPrompt builds it.
+		const queuedNotices = (mode: "steer" | "followUp" | "aside"): CustomMessage[] =>
+			skillDetails
+				? this.#queuedPromptNotices(keywordNotices, admission, () =>
+						this.#takeQueuedSessionAgentNotice(textContent, mode),
+					)
+				: keywordNotices;
 
 		if (options?.queueOnly || this.isStreaming) {
 			this.#pendingRunSetups.delete(outcome);
@@ -13550,7 +13558,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
-				prependMessages: queuedNotices(() => this.#takeQueuedSessionAgentNotice(textContent, streamingBehavior)),
+				prependMessages: queuedNotices(streamingBehavior),
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
@@ -13611,9 +13619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
 				preprocessed: { content: preparedMessage.content },
-				prependMessages: queuedNotices(() =>
-					this.#tools.takeSessionAgentNotice([...this.agent.state.messages, ...this.#inFlightSessionAgentNotices]),
-				),
+				prependMessages: queuedNotices(streamingBehavior),
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
