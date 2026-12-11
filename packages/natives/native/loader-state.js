@@ -910,9 +910,9 @@ function configureGrammarDir(bindings, nativesDir) {
 
 
 /**
- * Path a compiled binary loads its addon from: this build's `embedded-<hash>/`
- * path when it embeds an addon (the shared `versionedDir/<filename>` path is
- * never probed then), else the shared one.
+ * Path a compiled binary loads its addon from: this build's
+ * `<version>/embedded-<sha256>/<filename>` when it embeds an addon (the shared
+ * `versionedDir/<filename>` path is never probed then), else the shared one.
  */
 function compiledAddonPath(ctx) {
 	const file = matchingEmbeddedAddonFile(ctx);
@@ -938,7 +938,7 @@ function buildHelpMessage(ctx) {
 
 /**
  * Initialize the loader context: resolves every path and policy decision once
- * so the inner load loop stays a pure require/validate pipeline. Called from
+ * so the inner load loop stays a pure dlopen/validate pipeline. Called from
  * `loadNative()` rather than at module scope so importing pure helpers from
  * this file doesn't trigger filesystem probes.
  */
@@ -1114,13 +1114,12 @@ export function loadNative() {
 			return load(candidate);
 		} catch (err) {
 			let failure = err;
-			// Once: a file of this process's cache directory that was not there when it was
-			// loaded (`MODULE_NOT_FOUND`), though the check before found it, whether cleanup has
-			// put it back since or not.
+			// Retry this build's own cached candidate once after an open failure, even
+			// if cleanup put it back before the catch. Other errors must still surface.
 			if (
 				((embeddedFile && candidate === embeddedAddonPath(ctx.versionedDir, embeddedFile)) ||
-					(ctx.stageFromNodeModules && path.dirname(candidate) === ctx.versionedDir)) &&
-				(failure?.code === "MODULE_NOT_FOUND" || !io.existsSync(candidate)) &&
+					(ctx.stageFromNodeModules && candidate === path.join(ctx.versionedDir, ctx.addonFilename))) &&
+				(failure?.code === "ERR_DLOPEN_FAILED" || failure?.code === "MODULE_NOT_FOUND") &&
 				restoreCachedAddon(ctx, embeddedFile, errors, candidate)
 			) {
 				try {

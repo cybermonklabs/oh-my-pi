@@ -40,12 +40,22 @@ interface ProbeResult {
 	error?: string;
 	/** With `PROBE_TWICE`, whether a second `loadNative()` returned the same object. */
 	sameBindings?: boolean;
+	/** With `PROBE_COUNT`, every literal filename passed to dlopen, including failed opens. */
+	openedPaths?: string[];
 }
 
 const PROBE = `
 import * as loader from "./native/loader-state.js";
 import { createRequire } from "node:module";
 
+const openedPaths = [];
+if (process.env.PROBE_COUNT) {
+	const dlopen = process.dlopen;
+	process.dlopen = (addonModule, filename, ...rest) => {
+		openedPaths.push(filename);
+		return dlopen.call(process, addonModule, filename, ...rest);
+	};
+}
 const describe = exports => ({
 	ok: true,
 	exports: Object.keys(exports).sort().map(name => [name, typeof exports[name]]),
@@ -67,6 +77,7 @@ try {
 } catch (error) {
 	result = { ok: false, error: error instanceof Error ? error.message : String(error) };
 }
+if (process.env.PROBE_COUNT) result.openedPaths = openedPaths;
 process.stdout.write(JSON.stringify(result));
 process.exit(0);
 `;
@@ -177,13 +188,18 @@ describe.skipIf(!hasHostAddon)("openNativeAddon", () => {
 		expect(result).toMatchObject({ ok: true, path: addonPath, sameBindings: true });
 	}, 60_000);
 
-	it("fails with the file and dlopen's reason when the addon cannot be opened", async () => {
+	it("reports dlopen's file and reason without retrying a broken ordinary candidate", async () => {
 		// With a `?` in the directory `require` fails with "Cannot find module" before reading the file.
-		const { addonPath, result } = await probeNativesDir(`broken-q${QUESTION}x`, {}, "not an addon\n");
+		const { addonPath, result } = await probeNativesDir(
+			`broken-q${QUESTION}x`,
+			{ PROBE_COUNT: "1" },
+			"not an addon\n",
+		);
 		expect(result.ok).toBe(false);
 		const line = result.error?.split("\n").find(entry => entry.startsWith(`- ${addonPath}: `));
 		const reason = line?.slice(`- ${addonPath}: `.length) ?? "";
 		expect(reason).not.toBe("");
 		expect(reason).not.toContain("Cannot find module");
+		expect(result.openedPaths?.filter(candidate => candidate === addonPath)).toEqual([addonPath]);
 	}, 60_000);
 });
